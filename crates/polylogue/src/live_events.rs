@@ -37,6 +37,8 @@ mod pending;
 pub(crate) use pending::{PendingLines, SharedStatus};
 
 #[cfg(test)]
+pub(crate) mod fake_codex;
+#[cfg(test)]
 mod tests;
 
 /// Descendants of a session with an open tool call are read this often.
@@ -52,9 +54,10 @@ pub(crate) struct Paths {
     pub spool: PathBuf,
     /// Claude Code's per-process registry directory.
     pub claude_sessions: PathBuf,
-    /// Codex's app-server control socket, and the program that proxies it.
+    /// Codex's app-server control socket.
     pub codex_socket: PathBuf,
-    pub codex_program: PathBuf,
+    /// Where the status reader says whether that socket answers.
+    pub codex_reach: CodexReach,
 }
 
 /// What `/proc/<pid>/stat` says about a process.
@@ -549,6 +552,40 @@ impl Registry {
     }
 }
 
+/// Whether Codex's app-server answers, as the status reader last found it:
+/// the reason its last connection failed, until one succeeds. Acts that
+/// would reach the app-server read it and report it unavailable at once
+/// rather than waiting on a socket known not to answer; daemon status shows
+/// it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CodexReach(std::sync::Arc<std::sync::Mutex<Option<(PathBuf, String)>>>);
+
+impl CodexReach {
+    fn failed(&self, socket: &Path, reason: String) {
+        *polylogue_model::unpoisoned(self.0.lock()) = Some((socket.to_owned(), reason));
+    }
+
+    fn connected(&self) {
+        *polylogue_model::unpoisoned(self.0.lock()) = None;
+    }
+
+    /// Why the app-server behind `socket` cannot be reached now, if the
+    /// reader found so.
+    pub(crate) fn unavailable(&self, socket: &Path) -> Option<String> {
+        polylogue_model::unpoisoned(self.0.lock())
+            .as_ref()
+            .filter(|(failed, _)| failed == socket)
+            .map(|(_, reason)| reason.clone())
+    }
+
+    /// Why the app-server cannot be reached now, for daemon status.
+    pub(crate) fn reason(&self) -> Option<String> {
+        polylogue_model::unpoisoned(self.0.lock())
+            .as_ref()
+            .map(|(_, reason)| reason.clone())
+    }
+}
+
 /// How long the Codex status reader waits for one answer from the
 /// app-server before it drops the connection and connects again later.
 const CODEX_ANSWER: Duration = Duration::from_secs(2);
@@ -560,65 +597,221 @@ pub(crate) struct CodexRefusal {
     error: Value,
 }
 
-/// A JSON-RPC connection to Codex's shared app-server through `codex
-/// app-server proxy`, which carries newline-delimited JSON between its
-/// stdio and the daemon's control socket.
+/// An act that may have reached Codex's app-server: a frame that did not go
+/// out whole, or a request sent whose answer did not come.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CodexUnsure(String);
+
+/// A JSON-RPC connection to Codex's shared app-server over its control
+/// socket. The socket speaks WebSocket (Codex 0.174's `app-server --listen
+/// unix://`): each JSON-RPC message is one text frame. One reader thread
+/// takes frames as they come; requests and answers are written between its
+/// reads.
 pub(crate) struct CodexConnection {
-    pub(crate) child: std::process::Child,
-    input: std::process::ChildStdin,
+    socket:
+        std::sync::Arc<std::sync::Mutex<tungstenite::WebSocket<std::os::unix::net::UnixStream>>>,
     lines: crossbeam_channel::Receiver<Value>,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Why the reader ended the connection, when it was for a reason of its
+    /// own (a message over the size limit).
+    ended: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Writers waiting for the connection, whom the reader lets in first.
+    writers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// A frame did not go out whole, so the connection was dropped.
+    abandoned: bool,
     next_id: u64,
     /// Notifications and server requests that arrived while an answer was
     /// awaited, in arrival order.
     pending: Vec<Value>,
+    /// The app-server's user agent from `initialize`: which Codex answered.
+    pub(crate) user_agent: String,
+}
+
+/// How long the reader holds the connection for one read before it lets a
+/// writer in.
+const CODEX_READ_SLICE: Duration = Duration::from_millis(20);
+
+/// The largest WebSocket frame or message read from Codex's app-server.
+/// `thread/resume` answers with every turn of a thread, so this bounds the
+/// threads Polylogue can reattach to; long Codex threads reach hundreds of
+/// megabytes of events, whose turns are a fraction of that. The library
+/// checks a frame's declared length against it before reserving room, and
+/// a message is held about three times over (frame, text, parsed value), so
+/// this stays well inside the daemon's memory limit. A thread whose answer
+/// is larger is refused with a reason naming the limit.
+const CODEX_MESSAGE_LIMIT: usize = 1 << 30;
+
+/// Why a Codex app-server could not be talked to: its control socket does
+/// not speak the WebSocket JSON-RPC this Polylogue speaks.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Codex's app-server control socket {socket} did not accept a WebSocket JSON-RPC connection \
+     ({cause}); Polylogue speaks the transport of Codex 0.174's `app-server --listen unix://`"
+)]
+pub(crate) struct CodexTransport {
+    socket: String,
+    cause: String,
 }
 
 impl CodexConnection {
-    /// Starts `program app-server proxy --sock SOCKET` and initializes the
-    /// session.
-    pub(crate) fn open(program: &Path, socket: &Path) -> std::io::Result<Self> {
-        use std::io::BufRead;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new(program)
-            .args(["app-server", "proxy", "--sock"])
-            .arg(socket)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let input = child.stdin.take().expect("piped stdin");
-        let output = child.stdout.take().expect("piped stdout");
+    /// Connects to the control socket at `socket` and initializes the
+    /// session. A socket that refuses the WebSocket upgrade, or a peer that
+    /// does not answer `initialize`, is refused with [`CodexTransport`].
+    pub(crate) fn open(socket: &Path) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let refused = |cause: String| {
+            std::io::Error::other(CodexTransport {
+                socket: socket.display().to_string(),
+                cause,
+            })
+        };
+        let stream = crate::socket::connect_within(socket, CODEX_ANSWER)?;
+        stream.set_read_timeout(Some(CODEX_ANSWER))?;
+        stream.set_write_timeout(Some(CODEX_ANSWER))?;
+        let limits = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(CODEX_MESSAGE_LIMIT))
+            .max_frame_size(Some(CODEX_MESSAGE_LIMIT));
+        let (websocket, _) =
+            tungstenite::client::client_with_config("ws://localhost/", stream, Some(limits))
+                .map_err(|error| refused(format!("handshake: {error}")))?;
+        websocket
+            .get_ref()
+            .set_read_timeout(Some(CODEX_READ_SLICE))?;
+        let socket_handle = Arc::new(Mutex::new(websocket));
+        let open = Arc::new(AtomicBool::new(true));
+        let ended = Arc::new(Mutex::new(None));
+        let writers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sender, lines) = crossbeam_channel::unbounded();
-        polylogue_model::spawn_named("polylogue-codex", move || {
-            for line in std::io::BufReader::new(output).lines() {
-                let Ok(line) = line else { return };
-                if let Ok(value) = serde_json::from_str::<Value>(&line)
-                    && sender.send(value).is_err()
-                {
-                    return;
+        {
+            let socket_handle = Arc::clone(&socket_handle);
+            let open = Arc::clone(&open);
+            let ended = Arc::clone(&ended);
+            let writers = Arc::clone(&writers);
+            polylogue_model::spawn_named("polylogue-codex", move || {
+                // The connection is closed however the reader ends, a panic
+                // included.
+                struct Closes(Arc<AtomicBool>);
+                impl Drop for Closes {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
                 }
-            }
-        })?;
+                let _closes = Closes(Arc::clone(&open));
+                while open.load(Ordering::Acquire) {
+                    // A writer waiting for the connection goes first: the
+                    // lock is not fair, and a reader taking it back after
+                    // each slice could keep a writer out for seconds.
+                    if writers.load(Ordering::Acquire) > 0 {
+                        std::thread::sleep(CODEX_READ_SLICE / 4);
+                        continue;
+                    }
+                    let read = polylogue_model::unpoisoned(socket_handle.lock()).read();
+                    match read {
+                        Ok(tungstenite::Message::Text(text)) => {
+                            if let Ok(value) = serde_json::from_str::<Value>(text.as_str())
+                                && sender.send(value).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(tungstenite::Message::Close(_)) => break,
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(error))
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            // Let a writer in between reads.
+                            std::thread::yield_now();
+                        }
+                        Err(tungstenite::Error::Capacity(cause)) => {
+                            *polylogue_model::unpoisoned(ended.lock()) = Some(format!(
+                                "Codex's app-server sent a message larger than the {} MiB \
+                                 Polylogue reads ({cause}); the thread stays readable \
+                                 through its transcript",
+                                CODEX_MESSAGE_LIMIT >> 20
+                            ));
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        }
         let mut connection = Self {
-            child,
-            input,
+            socket: socket_handle,
             lines,
+            open,
+            ended,
+            writers,
+            abandoned: false,
             next_id: 0,
             pending: Vec::new(),
+            user_agent: String::new(),
         };
-        connection.call(
-            "initialize",
-            json!({"clientInfo": {"name": "polylogue", "version": env!("CARGO_PKG_VERSION")}}),
-        )?;
+        let answer = connection
+            .call(
+                "initialize",
+                json!({"clientInfo": {"name": "polylogue", "version": env!("CARGO_PKG_VERSION")}}),
+            )
+            .map_err(|error| refused(format!("initialize: {error}")))?;
+        connection.user_agent = answer.str("userAgent").unwrap_or_default().to_owned();
         connection.notify("initialized", Value::Null)?;
         Ok(connection)
     }
 
+    /// Sends one message. One that does not go out whole drops the
+    /// connection: its rest stays in the WebSocket library's write buffer,
+    /// and anything later written on the connection (another act, the reply
+    /// to a ping, the close) would send it after it was reported failed.
+    /// Such a message may have reached the app-server ([`CodexUnsure`]); one
+    /// refused before anything was written did not.
     fn send(&mut self, message: &Value) -> std::io::Result<()> {
-        let mut bytes = serde_json::to_vec(message)?;
-        bytes.push(b'\n');
-        self.input.write_all(&bytes)?;
-        self.input.flush()
+        use std::sync::atomic::Ordering;
+        let text = serde_json::to_string(message)?;
+        self.writers.fetch_add(1, Ordering::AcqRel);
+        let mut socket = polylogue_model::unpoisoned(self.socket.lock());
+        self.writers.fetch_sub(1, Ordering::AcqRel);
+        if !self.open.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                self.why_closed("the connection to Codex's app-server is closed"),
+            ));
+        }
+        let Err(error) = socket.send(tungstenite::Message::text(text)) else {
+            return Ok(());
+        };
+        // Shut down under the lock, so the reader thread writes nothing in
+        // between.
+        self.open.store(false, Ordering::Release);
+        self.abandoned = true;
+        let _ = socket.get_ref().shutdown(std::net::Shutdown::Both);
+        Err(match error {
+            tungstenite::Error::Io(cause) => std::io::Error::new(
+                cause.kind(),
+                CodexUnsure(format!(
+                    "a message to Codex's app-server did not go out whole: {cause}"
+                )),
+            ),
+            refused => std::io::Error::other(refused),
+        })
+    }
+
+    /// `what`, with the reason the reader ended the connection, if it did.
+    fn why_closed(&self, what: &str) -> String {
+        match &*polylogue_model::unpoisoned(self.ended.lock()) {
+            Some(reason) => format!("{what}: {reason}"),
+            None => what.to_owned(),
+        }
+    }
+
+    /// Whether this side dropped the connection after a message did not go
+    /// out whole; the app-server may still hold what it was serving.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.abandoned
     }
 
     pub(crate) fn notify(&mut self, method: &str, params: Value) -> std::io::Result<()> {
@@ -638,10 +831,14 @@ impl CodexConnection {
         let deadline = Instant::now() + CODEX_ANSWER;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            // The request went out: without an answer it may have been
+            // acted on.
             let message = self.lines.recv_timeout(left).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("codex app-server did not answer {method}"),
+                    CodexUnsure(
+                        self.why_closed(&format!("codex app-server did not answer {method}")),
+                    ),
                 )
             })?;
             if message.u64("id") == Some(id) && message.get("method").is_none() {
@@ -682,9 +879,9 @@ impl CodexConnection {
         }
     }
 
-    /// Whether the proxy to the app-server still runs.
+    /// Whether the connection to the app-server is still open.
     pub(crate) fn is_running(&mut self) -> bool {
-        self.child.try_wait().is_ok_and(|exit| exit.is_none())
+        self.open.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The notifications and server requests received so far.
@@ -698,8 +895,13 @@ impl CodexConnection {
 
 impl Drop for CodexConnection {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut socket = polylogue_model::unpoisoned(self.socket.lock());
+        // A connection already closed, or dropped after a failed send,
+        // writes nothing more.
+        if self.open.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let _ = socket.close(None);
+            let _ = socket.flush();
+        }
     }
 }
 
@@ -732,12 +934,12 @@ pub(crate) enum WaitOutcome<T> {
 /// registry line per thread whose status changed, the status object whole.
 /// A thread that leaves the loaded list is written `notLoaded`.
 pub(crate) struct CodexStatus {
-    program: PathBuf,
     socket: PathBuf,
+    reach: CodexReach,
     connection: Option<CodexConnection>,
     seen: BTreeMap<String, Value>,
-    /// After a failed connection: how long the reader waits before starting
-    /// another proxy, and when it may.
+    /// After a failed connection: how long the reader waits before
+    /// connecting again, and when it may.
     backoff: Duration,
     retry_at: Option<Instant>,
 }
@@ -752,10 +954,10 @@ pub(crate) fn next_codex_backoff(previous: Duration) -> Duration {
 }
 
 impl CodexStatus {
-    pub(crate) fn new(program: PathBuf, socket: PathBuf) -> Self {
+    pub(crate) fn new(socket: PathBuf, reach: CodexReach) -> Self {
         Self {
-            program,
             socket,
+            reach,
             connection: None,
             seen: BTreeMap::new(),
             backoff: Duration::ZERO,
@@ -763,19 +965,30 @@ impl CodexStatus {
         }
     }
 
-    /// Drops the connection and waits longer before the next proxy, so a
-    /// silent or failing app-server never turns into a stream of proxies.
-    fn connection_failed(&mut self) {
+    /// Drops the connection and waits longer before the next one, so a
+    /// silent or failing app-server never turns into a stream of attempts.
+    /// The first failure after a working connection, or after start, is
+    /// logged with its reason; the retries that follow are not.
+    fn connection_failed(&mut self, reason: &dyn std::fmt::Display) {
+        self.reach.failed(&self.socket, reason.to_string());
+        if self.backoff.is_zero() {
+            polylogue_store::log!(
+                warning,
+                "codex status reader: no connection to the app-server: {reason}"
+            );
+        }
         self.connection = None;
         self.backoff = next_codex_backoff(self.backoff);
         self.retry_at = Some(Instant::now() + self.backoff);
     }
 
     /// Lines for thread statuses that changed since the last read. One
-    /// connection, and so one proxy process, serves every read while the
-    /// app-server answers.
+    /// connection serves every read while the app-server answers.
     pub(crate) fn read(&mut self, now: jiff::Timestamp) -> Vec<Value> {
         if !self.socket.exists() {
+            // Nothing listens: an act's own connection fails at once, and
+            // a workstation without Codex is not a failure to report.
+            self.reach.connected();
             self.connection = None;
             self.backoff = Duration::ZERO;
             self.retry_at = None;
@@ -785,10 +998,19 @@ impl CodexStatus {
             if self.retry_at.is_some_and(|at| Instant::now() < at) {
                 return Vec::new();
             }
-            match CodexConnection::open(&self.program, &self.socket) {
-                Ok(connection) => self.connection = Some(connection),
-                Err(_) => {
-                    self.connection_failed();
+            match CodexConnection::open(&self.socket) {
+                Ok(connection) => {
+                    if !self.backoff.is_zero() {
+                        polylogue_store::log!(
+                            info,
+                            "codex status reader: connected to {}",
+                            connection.user_agent
+                        );
+                    }
+                    self.connection = Some(connection);
+                }
+                Err(error) => {
+                    self.connection_failed(&error);
                     return Vec::new();
                 }
             }
@@ -798,12 +1020,13 @@ impl CodexStatus {
         };
         match Self::statuses(connection) {
             Ok(current) => {
+                self.reach.connected();
                 self.backoff = Duration::ZERO;
                 self.retry_at = None;
                 self.changes(current, now)
             }
-            Err(_) => {
-                self.connection_failed();
+            Err(error) => {
+                self.connection_failed(&error);
                 Vec::new()
             }
         }
@@ -882,7 +1105,7 @@ impl CodexStatus {
         let message = match connection.next(timeout, stop) {
             WaitOutcome::Arrived(message) => message,
             WaitOutcome::Closed => {
-                self.connection_failed();
+                self.connection_failed(&"the app-server closed the connection");
                 return WaitOutcome::Closed;
             }
             other @ (WaitOutcome::Quiet | WaitOutcome::Stopped) => return other,
@@ -1196,7 +1419,7 @@ pub(crate) fn run(
     // it is waiting.
     let (codex_stop, codex_stopped) = crossbeam_channel::bounded::<()>(0);
     let codex = {
-        let reader = CodexStatus::new(paths.codex_program.clone(), paths.codex_socket.clone());
+        let reader = CodexStatus::new(paths.codex_socket.clone(), paths.codex_reach.clone());
         let (spool, boot, clock, stop) = (
             paths.spool.clone(),
             boot.clone(),

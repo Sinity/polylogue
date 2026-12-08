@@ -324,7 +324,6 @@ pub(crate) fn start_with_prepared_index(
                         .join("app-server-control/app-server-control.sock")
                 })
                 .unwrap_or_default(),
-            "codex".into(),
             act_reports,
         ),
         serving_writer: Arc::new(std::sync::RwLock::new(writes)),
@@ -438,8 +437,8 @@ pub(crate) fn start_with_prepared_index(
         claude_sessions: polylogue_sources::origin::by_name("claude-code")
             .map(|origin| settings.root(origin.root).join("sessions"))
             .unwrap_or_default(),
-        codex_socket: runtime.daemon.acts.codex().1,
-        codex_program: runtime.daemon.acts.codex().0,
+        codex_socket: runtime.daemon.acts.codex(),
+        codex_reach: runtime.daemon.acts.codex_reach(),
     };
     let clock = settings.clock.clone();
     runtime.live_events = Some(polylogue_model::spawn_named("polylogue-live", move || {

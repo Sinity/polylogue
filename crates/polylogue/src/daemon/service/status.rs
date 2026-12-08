@@ -769,6 +769,7 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
             .acts
             .host_reattachment_failures
             .load(std::sync::atomic::Ordering::Relaxed),
+        codex_unreachable: d.acts.codex_reach().reason(),
         live_event_lines,
         last_error: spool_error,
     }

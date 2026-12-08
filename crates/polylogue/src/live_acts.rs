@@ -5,7 +5,7 @@
 //! `daemon::service::acts`.
 
 use crate::hosting::SendFailure;
-use crate::live_events::{CodexConnection, CodexRefusal};
+use crate::live_events::{CodexConnection, CodexRefusal, CodexUnsure};
 use polylogue_model::JsonExt as _;
 use polylogue_model::LockExt as _;
 use polylogue_model::SessionId;
@@ -44,6 +44,12 @@ pub(crate) fn headless_resume(session: &SessionId, text: &str) -> Option<Vec<Str
 /// tracked from its notifications.
 pub(crate) struct HostedCodex {
     connection: CodexConnection,
+    /// Which connection this is, counted across the daemon: request IDs are
+    /// numbered per connection.
+    connection_number: u64,
+    /// The control socket it was reached through, to connect again after
+    /// this side dropped the connection.
+    socket: PathBuf,
     thread: String,
     turn: Option<String>,
     /// Requests awaiting an answer, oldest first: (request ID, method,
@@ -54,8 +60,8 @@ pub(crate) struct HostedCodex {
 impl HostedCodex {
     /// Starts an empty thread in `cwd`; its first turn is a [`Self::send`]
     /// made once that turn's delivery is recorded.
-    pub(crate) fn create(program: &Path, socket: &Path, cwd: &str) -> std::io::Result<Self> {
-        let mut connection = CodexConnection::open(program, socket)?;
+    pub(crate) fn create(socket: &Path, cwd: &str) -> std::io::Result<Self> {
+        let mut connection = CodexConnection::open(socket)?;
         let started = connection.call("thread/start", json!({"cwd": cwd}))?;
         let thread = started
             .pointer("/thread/id")
@@ -64,6 +70,8 @@ impl HostedCodex {
             .to_owned();
         Ok(Self {
             connection,
+            connection_number: next_connection(),
+            socket: socket.to_owned(),
             thread,
             turn: None,
             requests: VecDeque::new(),
@@ -72,8 +80,8 @@ impl HostedCodex {
 
     /// Connects again to a thread the shared app-server kept, after a
     /// daemon restart: `thread/resume` subscribes this connection to it.
-    pub(crate) fn reattach(program: &Path, socket: &Path, thread: &str) -> std::io::Result<Self> {
-        let mut connection = CodexConnection::open(program, socket)?;
+    pub(crate) fn reattach(socket: &Path, thread: &str) -> std::io::Result<Self> {
+        let mut connection = CodexConnection::open(socket)?;
         let resumed = connection.call("thread/resume", json!({"threadId": thread}))?;
         let turn = resumed
             .pointer("/thread/turns")
@@ -84,6 +92,8 @@ impl HostedCodex {
             .map(str::to_owned);
         Ok(Self {
             connection,
+            connection_number: next_connection(),
+            socket: socket.to_owned(),
             thread: thread.to_owned(),
             turn,
             requests: VecDeque::new(),
@@ -92,6 +102,20 @@ impl HostedCodex {
 
     pub(crate) fn thread(&self) -> &str {
         &self.thread
+    }
+
+    /// Connects to the thread again when this side dropped the connection
+    /// after a message did not go out whole. Requests pending on the old
+    /// connection are not carried over: one may have been answered.
+    fn connect_again(&mut self) -> std::io::Result<()> {
+        if self.connection.abandoned() {
+            // Nothing of the act was written yet, whatever the reconnection
+            // met: its failure is never the act's `unknown`.
+            *self = Self::reattach(&self.socket, &self.thread).map_err(|error| {
+                std::io::Error::new(error.kind(), format!("connecting again: {error}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Ends a thread that never got its first turn: the app-server archives
@@ -139,23 +163,14 @@ impl HostedCodex {
         }
     }
 
-    /// Steers the running turn, or starts a turn when none runs. A refusal
-    /// the app-server answered is `NotSent`; a connection that failed after
-    /// writing began is `Unknown`.
+    /// Steers the running turn, or starts a turn when none runs: `Unknown`
+    /// when the request may have reached the app-server, else `NotSent`.
     pub(crate) fn send(&mut self, text: &str) -> Result<(), SendFailure> {
-        self.submit(text).map_err(|error| {
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<CodexRefusal>())
-            {
-                SendFailure::NotSent(error.to_string())
-            } else {
-                SendFailure::Unknown(error.to_string())
-            }
-        })
+        self.submit(text).map_err(act_failure)
     }
 
     fn submit(&mut self, text: &str) -> std::io::Result<()> {
+        self.connect_again()?;
         self.absorb();
         let input = json!([{"type": "text", "text": text}]);
         match self.turn.clone() {
@@ -171,22 +186,66 @@ impl HostedCodex {
         .map(drop)
     }
 
-    /// Answers the oldest pending approval request.
-    pub(crate) fn answer(&mut self, approve: bool, text: Option<&str>) -> std::io::Result<()> {
+    /// The oldest pending request, as an answer will name it.
+    fn shown(&mut self) -> Option<ShownRequest> {
         self.absorb();
+        let (id, method, params) = self.requests.front()?;
+        Some(ShownRequest {
+            id: shown_id(id),
+            seen: Some(SeenRequest {
+                connection: self.connection_number,
+                method: method.clone(),
+                params: params.clone(),
+            }),
+        })
+    }
+
+    /// Answers the request `shown` names, and no other: the pending request
+    /// on the same connection with the same ID, method and parameters. A
+    /// connection made since then numbers its requests afresh, so there
+    /// the request is the same one only when the app-server sends it again
+    /// with the same method and parameters. Anything else is refused before
+    /// a byte is written.
+    pub(crate) fn answer(
+        &mut self,
+        shown: &ShownRequest,
+        approve: bool,
+        text: Option<&str>,
+    ) -> std::io::Result<()> {
+        let seen = shown
+            .seen
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("the request was not shown by this thread"))?;
+        self.connect_again()?;
+        self.absorb();
+        let same_connection = self.connection_number == seen.connection;
         // The request stays pending until the app-server has been sent the
-        // answer, so a failed answer can be given again.
-        let (id, method, params) = self
+        // answer, so an answer refused before it was written can be given
+        // again; one that may have gone out drops the connection, and the
+        // request with it.
+        let at = self
             .requests
-            .front()
-            .ok_or_else(|| std::io::Error::other("no request is pending on the hosted thread"))?;
+            .iter()
+            .position(|(id, method, params)| {
+                *method == seen.method
+                    && *params == seen.params
+                    && (!same_connection || shown_id(id) == shown.id)
+            })
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "request {} is no longer pending on the hosted thread; nothing was answered",
+                    shown.id
+                ))
+            })?;
+        let (id, method, params) = &self.requests[at];
         let result = answer_result(method, params, approve, text)?;
         self.connection.answer(id, result)?;
-        self.requests.pop_front();
+        self.requests.remove(at);
         Ok(())
     }
 
     pub(crate) fn interrupt(&mut self) -> std::io::Result<()> {
+        self.connect_again()?;
         self.absorb();
         let turn = self
             .turn
@@ -238,7 +297,7 @@ pub(crate) fn answer_result(
 /// A session Polylogue holds a control connection to.
 pub(crate) enum HostedSession {
     /// A Codex thread on the shared app-server.
-    Codex(HostedCodex),
+    Codex(Box<HostedCodex>),
     /// A session a `polylogue internal host` process holds (Claude Code
     /// stream-json, ACP).
     Stdio(crate::hosting::HostedStdio),
@@ -254,22 +313,33 @@ impl HostedSession {
         }
     }
 
+    /// Answers the pending request `shown` names, and no other.
     fn answer(
         &mut self,
+        shown: &ShownRequest,
         approve: bool,
         text: Option<&str>,
-    ) -> std::io::Result<Option<crate::protocol::acts::AnswerCancellation>> {
+    ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
         match self {
-            Self::Codex(h) => h.answer(approve, text).map(|()| None),
+            Self::Codex(h) => h.answer(shown, approve, text).map(|()| None),
+            // A host's connection is never made again: its IDs are its own.
+            Self::Stdio(h) if h.request().as_deref() != Some(shown.id.as_str()) => {
+                Err(std::io::Error::other(format!(
+                    "request {} is no longer the pending one; nothing was answered",
+                    shown.id
+                )))
+            }
             Self::Stdio(h) => h.answer(approve, text),
         }
+        .map_err(act_failure)
     }
 
-    fn interrupt(&mut self) -> std::io::Result<()> {
+    fn interrupt(&mut self) -> Result<(), SendFailure> {
         match self {
             Self::Codex(h) => h.interrupt(),
             Self::Stdio(h) => h.interrupt(),
         }
+        .map_err(act_failure)
     }
 
     /// Ends a session that never got its first turn.
@@ -284,19 +354,58 @@ impl HostedSession {
     /// exited closed it.
     fn open(&mut self) -> bool {
         match self {
-            Self::Codex(h) => h.connection.is_running(),
+            // A connection this side dropped is connected again by the
+            // next act.
+            Self::Codex(h) => h.connection.is_running() || h.connection.abandoned(),
             Self::Stdio(h) => h.open(),
         }
     }
 
-    fn request(&mut self) -> Option<String> {
+    fn request(&mut self) -> Option<ShownRequest> {
         match self {
-            Self::Codex(h) => {
-                h.absorb();
-                h.requests.front().map(|(id, _, _)| id.to_string())
-            }
-            Self::Stdio(h) => h.request(),
+            Self::Codex(h) => h.shown(),
+            Self::Stdio(h) => h.request().map(|id| ShownRequest { id, seen: None }),
         }
+    }
+}
+
+/// A pending request as it was shown, which an answer names: its ID, and
+/// for a Codex thread what identifies it beyond the connection's numbering.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShownRequest {
+    pub(crate) id: String,
+    seen: Option<SeenRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SeenRequest {
+    connection: u64,
+    method: String,
+    params: Value,
+}
+
+/// The next Codex connection's number.
+fn next_connection() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A Codex request's ID as an answer names it: its JSON text.
+fn shown_id(id: &Value) -> String {
+    id.to_string()
+}
+
+/// What a failed act on a hosted connection did: `Unknown` when it may
+/// have reached the harness ([`CodexUnsure`]), else `NotSent`, which
+/// includes a refusal the app-server answered ([`CodexRefusal`]).
+fn act_failure(error: std::io::Error) -> SendFailure {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<CodexUnsure>())
+    {
+        SendFailure::Unknown(error.to_string())
+    } else {
+        SendFailure::NotSent(error.to_string())
     }
 }
 
@@ -373,8 +482,10 @@ pub(crate) struct LiveActs {
     acting: Mutex<std::collections::BTreeSet<String>>,
     acted: std::sync::Condvar,
     permission_hook: OnceLock<()>,
-    /// The program that proxies Codex's control socket, and the socket.
-    codex: Mutex<(PathBuf, PathBuf)>,
+    /// Codex's app-server control socket.
+    codex: Mutex<PathBuf>,
+    /// Whether it answers, as the status reader last found it.
+    codex_reach: crate::live_events::CodexReach,
     /// The hosted sessions' records and host sockets.
     pub(crate) hosts: PathBuf,
     /// The hook spool, whose `registry/` hosts write status lines to.
@@ -391,7 +502,6 @@ impl LiveActs {
         hosts: PathBuf,
         spool: PathBuf,
         codex_socket: PathBuf,
-        codex_program: PathBuf,
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
@@ -405,7 +515,8 @@ impl LiveActs {
             acting: Mutex::new(std::collections::BTreeSet::new()),
             acted: std::sync::Condvar::new(),
             permission_hook: OnceLock::new(),
-            codex: Mutex::new((codex_program, codex_socket)),
+            codex: Mutex::new(codex_socket),
+            codex_reach: crate::live_events::CodexReach::default(),
             reports: Mutex::new(reports),
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
@@ -413,15 +524,33 @@ impl LiveActs {
         }
     }
 
-    /// The program that proxies Codex's control socket, and the socket.
-    pub(crate) fn codex(&self) -> (PathBuf, PathBuf) {
+    /// Codex's app-server control socket.
+    pub(crate) fn codex(&self) -> PathBuf {
         self.codex.locked().clone()
+    }
+
+    /// Where the status reader records whether Codex's app-server answers.
+    pub(crate) fn codex_reach(&self) -> crate::live_events::CodexReach {
+        self.codex_reach.clone()
+    }
+
+    /// The control socket an act reaches Codex through, or `unavailable` at
+    /// once when the status reader found that it does not answer.
+    pub(crate) fn codex_for_act(&self) -> std::io::Result<PathBuf> {
+        let socket = self.codex();
+        match self.codex_reach.unavailable(&socket) {
+            Some(reason) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("unavailable: Codex's app-server does not answer: {reason}"),
+            )),
+            None => Ok(socket),
+        }
     }
 
     /// Points the Codex client at a fixture app-server.
     #[cfg(test)]
-    pub(crate) fn set_codex(&self, program: PathBuf, socket: PathBuf) {
-        *self.codex.locked() = (program, socket);
+    pub(crate) fn set_codex(&self, socket: PathBuf) {
+        *self.codex.locked() = socket;
     }
 
     fn report(&self, report: Report) -> bool {
@@ -485,7 +614,7 @@ impl LiveActs {
 
     /// The oldest request a hosted session waits on, by its protocol's
     /// request ID.
-    pub(crate) fn host_request(&self, session: &SessionId) -> Option<String> {
+    pub(crate) fn host_request(&self, session: &SessionId) -> Option<ShownRequest> {
         self.with_hosted(session, |h| Ok(h.request()))
             .ok()
             .flatten()
@@ -630,7 +759,7 @@ impl LiveActs {
     /// each session connected again with what its relay knows.
     pub(crate) fn reattach(&self) -> Vec<Reattached> {
         use polylogue_model::live::channel::HostProtocol;
-        let (codex_program, codex_socket) = self.codex();
+        let codex_socket = self.codex_for_act();
         let mut reattached = Vec::new();
         for item in crate::hosting::records(&self.hosts) {
             let (key, record) = match item {
@@ -657,17 +786,21 @@ impl LiveActs {
                 continue;
             };
             let hosted = match record.protocol {
-                HostProtocol::CodexAppServer => HostedCodex::reattach(
-                    &codex_program,
-                    &codex_socket,
-                    record.protocol_session.as_deref().unwrap_or_default(),
-                )
-                .map(|hosted| {
-                    (
-                        HostedSession::Codex(hosted),
-                        crate::hosting::HostHello::default(),
-                    )
-                }),
+                HostProtocol::CodexAppServer => codex_socket
+                    .as_ref()
+                    .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+                    .and_then(|socket| {
+                        HostedCodex::reattach(
+                            socket,
+                            record.protocol_session.as_deref().unwrap_or_default(),
+                        )
+                    })
+                    .map(|hosted| {
+                        (
+                            HostedSession::Codex(Box::new(hosted)),
+                            crate::hosting::HostHello::default(),
+                        )
+                    }),
                 _ => crate::hosting::HostedStdio::reattach(
                     &crate::hosting::socket_path(&self.hosts, &key),
                     &record,
@@ -735,13 +868,13 @@ impl LiveActs {
     fn with_hosted<T>(
         &self,
         session: &SessionId,
-        act: impl FnOnce(&mut HostedSession) -> std::io::Result<T>,
-    ) -> Result<T, String> {
+        act: impl FnOnce(&mut HostedSession) -> Result<T, SendFailure>,
+    ) -> Result<T, SendFailure> {
         let handle = self
             .handle(session)
-            .ok_or_else(|| "the session is not hosted".to_owned())?;
+            .ok_or_else(|| SendFailure::NotSent("the session is not hosted".into()))?;
         let mut connection = handle.locked();
-        act(&mut connection).map_err(|e| e.to_string())
+        act(&mut connection)
     }
 
     /// Sends a message to a hosted session: `true` when written now,
@@ -767,16 +900,19 @@ impl LiveActs {
             })
     }
 
+    /// Answers the request of a hosted session that `shown` names, as
+    /// [`Self::host_request`] gave it.
     pub(crate) fn host_answer(
         &self,
         session: &SessionId,
+        shown: &ShownRequest,
         approve: bool,
         text: Option<&str>,
-    ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, String> {
-        self.with_hosted(session, |h| h.answer(approve, text))
+    ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
+        self.with_hosted(session, |h| h.answer(shown, approve, text))
     }
 
-    pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), String> {
+    pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), SendFailure> {
         self.with_hosted(session, HostedSession::interrupt)
     }
 

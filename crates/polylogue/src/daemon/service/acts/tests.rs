@@ -226,33 +226,56 @@ fn an_answer_needs_a_pending_request() {
     assert_eq!(value["error"]["kind"], "refused");
 }
 
-/// A fixture Codex app-server behind `codex app-server proxy`: each
-/// `thread/start` makes thread `t<N>`; each `turn/start` is written to
-/// `turns`.
-fn fake_codex(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let program = dir.join("codex");
-    std::fs::write(
-        &program,
-        r#"#!/bin/sh
-dir=$(dirname "$0")
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  [ -z "$id" ] && continue
-  case "$line" in
-    *'"thread/start"'*)
-      n=$(cat "$dir/threads" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$dir/threads"
-      printf '{"id":%s,"result":{"thread":{"id":"t%s"}}}\n' "$id" "$n" ;;
-    *'"turn/start"'*) printf '%s\n' "$line" >> "$dir/turns"; printf '{"id":%s,"result":{}}\n' "$id" ;;
-    *'"thread/archive"'*) printf '%s\n' "$line" >> "$dir/archived"; printf '{"id":%s,"result":{}}\n' "$id" ;;
-    *) printf '{"id":%s,"result":{}}\n' "$id" ;;
-  esac
-done
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program
+/// A Codex app-server in its own directory: each `thread/start` makes
+/// thread `t<N>`; each `turn/start` is written to `turns` there.
+struct CodexFixture {
+    dir: tempfile::TempDir,
+    _server: crate::live_events::fake_codex::FakeCodex,
+}
+
+impl CodexFixture {
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+fn fake_codex() -> CodexFixture {
+    use crate::live_events::fake_codex::FakeCodex;
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().to_owned();
+    let threads = std::sync::atomic::AtomicU64::new(0);
+    let server = FakeCodex::start(
+        &dir.path().join("app-server-control.sock"),
+        Vec::new(),
+        move |request| {
+            match request["method"].as_str() {
+                Some("thread/start") => {
+                    let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    return json!({"thread": {"id": format!("t{n}")}});
+                }
+                Some(method @ ("turn/start" | "thread/archive")) => {
+                    let log = if method == "turn/start" {
+                        "turns"
+                    } else {
+                        "archived"
+                    };
+                    let mut lines = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(files.join(log))
+                        .unwrap();
+                    writeln!(lines, "{request}").unwrap();
+                }
+                _ => {}
+            }
+            json!({})
+        },
+    );
+    CodexFixture {
+        dir,
+        _server: server,
+    }
 }
 
 /// The first turns the fixture app-server was given, in order.
@@ -267,12 +290,11 @@ fn turns(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-fn hosted_codex(d: &test_daemon::TestDaemon) -> tempfile::TempDir {
-    let fixture = tempfile::tempdir().unwrap();
-    let program = fake_codex(fixture.path());
+fn hosted_codex(d: &test_daemon::TestDaemon) -> CodexFixture {
+    let fixture = fake_codex();
     d.daemon
         .acts
-        .set_codex(program, fixture.path().join("app-server-control.sock"));
+        .set_codex(fixture.path().join("app-server-control.sock"));
     fixture
 }
 
@@ -981,8 +1003,8 @@ fn a_start_request_id_names_one_start_and_unaccepted_sessions_end() {
     let conflict = serde_json::to_value(start("look at something else")).unwrap();
     assert_eq!(conflict["error"]["kind"], "conflict", "{conflict}");
     // A thread created for a start that was never accepted.
-    let (program, socket) = d.daemon.acts.codex();
-    let orphan = crate::live_acts::HostedCodex::create(&program, &socket, "/home/op").unwrap();
+    let socket = d.daemon.acts.codex();
+    let orphan = crate::live_acts::HostedCodex::create(&socket, "/home/op").unwrap();
     d.daemon
         .acts
         .record_codex(

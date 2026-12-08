@@ -1349,7 +1349,7 @@ pub(crate) fn answer(
     };
     // A hosted session's requests come to Polylogue's connection; an
     // observed one's from its permission hook, into its live facts.
-    let (reference, tool, input) = if chosen == Channel::Protocol {
+    let (reference, tool, input, shown) = if chosen == Channel::Protocol {
         let Some(request) = d.acts.host_request(session) else {
             return Ok(error(
                 polylogue_model::Code::Refused,
@@ -1357,9 +1357,10 @@ pub(crate) fn answer(
             ));
         };
         (
-            format!("request:{session}#{request}"),
+            format!("request:{session}#{}", request.id),
             Value::Null,
             Value::Null,
+            Some(request),
         )
     } else {
         let Some(pending) = reach.facts.pending_request else {
@@ -1372,6 +1373,7 @@ pub(crate) fn answer(
             request_reference(session, pending.at),
             Value::String(pending.tool),
             pending.input,
+            None,
         )
     };
     let starter = (chosen == Channel::Protocol)
@@ -1437,7 +1439,12 @@ pub(crate) fn answer(
     }
     match chosen {
         Channel::Protocol => {
-            let result = d.acts.host_answer(session, approve, text.as_deref());
+            let result = match &shown {
+                Some(shown) => d.acts.host_answer(session, shown, approve, text.as_deref()),
+                None => Err(SendFailure::NotSent(
+                    "the hosted session showed no request".into(),
+                )),
+            };
             let (outcome, what, detail, cancellation, note) = match result {
                 Ok(None) => (
                     ActOutcome::Delivered,
@@ -1453,10 +1460,17 @@ pub(crate) fn answer(
                     Some(cancellation),
                     None,
                 ),
-                Err(reason) => (
+                Err(SendFailure::NotSent(reason)) => (
                     ActOutcome::NotSent,
                     DeliveryOutcome::NotSent,
                     format!("failed({reason})"),
+                    None,
+                    Some(reason),
+                ),
+                Err(SendFailure::Unknown(reason)) => (
+                    ActOutcome::Unknown,
+                    DeliveryOutcome::Unknown,
+                    format!("the answer could not be confirmed: {reason}"),
                     None,
                     Some(reason),
                 ),
@@ -1681,13 +1695,18 @@ pub(crate) fn interrupt(
                 "interrupted over the hosted connection".to_owned(),
                 reply(ActOutcome::Delivered, None),
             ),
-            Err(reason) => (
+            Err(SendFailure::NotSent(reason)) => (
                 DeliveryOutcome::NotSent,
                 format!("failed({reason})"),
                 error(
                     polylogue_model::Code::Refused,
                     format!("not_sent: failed({reason})"),
                 ),
+            ),
+            Err(SendFailure::Unknown(reason)) => (
+                DeliveryOutcome::Unknown,
+                format!("the interrupt could not be confirmed: {reason}"),
+                reply(ActOutcome::Unknown, Some(reason)),
             ),
         },
         Err(refusal) => (
@@ -1992,12 +2011,13 @@ fn start_session(
     let failed = |e: std::io::Error| Failure::io(format!("{}: {e}", protocol.as_str()));
     let (created, session) = match protocol {
         HostProtocol::CodexAppServer => {
-            let hosted = crate::live_acts::HostedCodex::create(
-                &d.acts.codex().0,
-                &d.acts.codex().1,
-                &new.cwd.to_string_lossy(),
-            )
-            .map_err(failed)?;
+            let hosted = d
+                .acts
+                .codex_for_act()
+                .and_then(|socket| {
+                    crate::live_acts::HostedCodex::create(&socket, &new.cwd.to_string_lossy())
+                })
+                .map_err(failed)?;
             let session =
                 match d
                     .acts
@@ -2064,9 +2084,10 @@ fn start_session(
                     hosted.abandon();
                     d.acts.release_host(&session);
                 }
-                _ => d
-                    .acts
-                    .hold(&session, crate::live_acts::HostedSession::Codex(hosted)),
+                _ => d.acts.hold(
+                    &session,
+                    crate::live_acts::HostedSession::Codex(Box::new(hosted)),
+                ),
             }
             sent
         }
