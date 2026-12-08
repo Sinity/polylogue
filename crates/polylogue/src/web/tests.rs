@@ -1126,6 +1126,7 @@ mod pages;
 mod authorship;
 mod content;
 mod notes;
+mod place;
 mod search_api;
 mod stops;
 mod tls;
