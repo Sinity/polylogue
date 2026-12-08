@@ -1315,3 +1315,50 @@ fn a_query_reading_names_its_question_and_its_counted_rows() {
         "{text}"
     );
 }
+
+/// A single word is a sessions search whose unit the caller does not name.
+/// Asked with `fields` that add to the unit's own, the socket and an MCP
+/// tool call return the same columns: the sessions' own, then the message
+/// count and cost, then the search's rank.
+#[test]
+fn a_word_search_takes_added_columns_on_every_surface() {
+    let d = test_daemon::start("the parser prompt");
+    let arguments = json!({"selection":"parser","fields":["+messages","+cost"]});
+    let socket = crate::test_answers::ok(
+        crate::test_daemon::Call::new("rows", arguments.clone()).answer(&d.daemon),
+    );
+    let columns = |reply: &serde_json::Value| -> Vec<String> {
+        reply["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let expected = [
+        "id",
+        "origin",
+        "kind",
+        "title",
+        "started",
+        "last_active",
+        "cwd",
+        "repo",
+        "messages",
+        "cost",
+        // A ranked search's own last column.
+        "rank",
+    ];
+    assert_eq!(columns(&socket["reply"]), expected);
+    assert_eq!(socket["reply"]["rows"][0]["messages"], 1);
+    // One prompt and no model response: nothing is priced, so no cost.
+    assert!(socket["reply"]["rows"][0]["cost"].is_null(), "{socket}");
+    let archive = polylogue_store::Archive::at(&d.daemon.archive.root);
+    let mcp = crate::mcp::tests::structured_call_as(
+        &archive,
+        "rows",
+        arguments.as_object().unwrap().clone(),
+        "added-columns",
+    );
+    assert_eq!(columns(&mcp.value().unwrap()["reply"]), expected);
+}

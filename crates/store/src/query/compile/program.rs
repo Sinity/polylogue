@@ -647,6 +647,33 @@ impl<'a> Compiler<'a> {
             .iter()
             .filter_map(|child| child.rows.as_ref().ok().map(|rows| rows.unit.name()))
             .collect();
+        // Columns added to the unit's own: each where the unit has the
+        // field, and not under a name a column or an attached list has, so
+        // one request reads the same over whichever unit it turns out to be.
+        if let FieldSelection::Added(fields) = &selection.field_selection {
+            for field in fields {
+                let name = column_name(field);
+                if polylogue_query::fields::lookup(scope.unit, field).is_none()
+                    || columns.iter().any(|c| c.name == name)
+                    || attached.contains(&name.as_str())
+                {
+                    continue;
+                }
+                let (expression, kind) = self.expr(field, scope, 0)?;
+                let reference = Self::field_reference(field, scope);
+                columns.push(Column {
+                    name: name.clone(),
+                    kind,
+                    reference,
+                });
+                cols.push((
+                    name,
+                    Self::display_value(&expression, kind),
+                    kind,
+                    reference,
+                ));
+            }
+        }
         for (name, expression, kind, reference) in std::mem::take(&mut self.shown) {
             if !columns.iter().any(|c| c.name == name) && !attached.contains(&name.as_str()) {
                 columns.push(Column {

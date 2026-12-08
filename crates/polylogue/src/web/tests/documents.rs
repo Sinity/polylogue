@@ -254,3 +254,34 @@ fn a_short_session_reference_reads_its_session_over_http() {
         assert!(html.contains("session:claude-code:s1"), "{html}");
     });
 }
+
+/// The API takes the same added columns as the socket and MCP.
+#[test]
+fn the_rows_api_takes_added_columns() {
+    let r = reader();
+    rt().block_on(async {
+        let (status, _, raw) = send(
+            &r,
+            authed(get(
+                "/api/v1/rows?selection=parser&fields=%2Bmessages&fields=%2Bcost",
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let columns: Vec<&str> = reply["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            &columns[columns.len() - 3..],
+            ["messages", "cost", "rank"],
+            "{raw}"
+        );
+        assert_eq!(reply["rows"][0]["messages"], 1, "{raw}");
+    });
+}
