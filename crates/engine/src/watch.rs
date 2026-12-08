@@ -55,6 +55,9 @@ pub(super) struct Roots {
     /// What a test does each time the watches have been made.
     #[cfg(test)]
     watched: Option<Box<dyn FnMut() + Send>>,
+    /// What a test does before a new directory under a root is watched.
+    #[cfg(test)]
+    watching_directory: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Roots {
@@ -66,12 +69,23 @@ impl Roots {
         let changes = Arc::new(Mutex::new(Changes::default()));
         let recorded = Arc::clone(&changes);
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            let mut changes = recorded.locked();
-            let pending = changes.pending();
-            changes.record(result);
-            if !pending && changes.pending() {
-                let _ = wake.send(LoopMsg::Changed);
+            #[cfg(feature = "faults")]
+            let subject = match &result {
+                Ok(event) => format!("{:?} {:?}", event.kind, event.paths),
+                Err(_) => String::new(),
+            };
+            {
+                let mut changes = recorded.locked();
+                let pending = changes.pending();
+                changes.record(result);
+                if !pending && changes.pending() {
+                    let _ = wake.send(LoopMsg::Changed);
+                }
             }
+            // notify's own watch on a directory this event reports created
+            // is made only after this handler returns.
+            #[cfg(feature = "faults")]
+            let _ = polylogue_store::fault::check("watch.event", &subject);
         })?;
         let mut roots = Self {
             watcher,
@@ -80,6 +94,8 @@ impl Roots {
             retry: false,
             #[cfg(test)]
             watched: None,
+            #[cfg(test)]
+            watching_directory: None,
         };
         match roots.refresh(config, stop) {
             Ok(true) => {}
@@ -90,9 +106,49 @@ impl Roots {
         Ok(roots)
     }
 
-    /// What the watcher saw since the last call.
+    /// What the watcher saw since the last call. A directory created under
+    /// a recursively watched root is watched before this returns, so the
+    /// caller's look at it finds what was written there before, and what is
+    /// written later is reported.
     pub fn take(&mut self) -> Changes {
-        self.read_changes()
+        let mut changes = self.read_changes();
+        self.watch_new_directories(&mut changes);
+        changes
+    }
+
+    /// notify reports a directory created under a recursive watch before it
+    /// watches that directory itself. A file written in between would be
+    /// reported by no watch and missed by a look made before it was
+    /// written, until the next walk. Watching the directory here, on the
+    /// loop's thread and before the look, closes that gap; notify's own
+    /// later watch on it is the same watch.
+    fn watch_new_directories(&mut self, changes: &mut Changes) {
+        for path in &changes.paths {
+            let under_recursive_root = path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| self.active.get(ancestor) == Some(&true));
+            if !under_recursive_root
+                || !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+            {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(watching) = &mut self.watching_directory {
+                watching();
+            }
+            if let Err(error) = self.watcher.watch(path, RecursiveMode::Recursive) {
+                // Gone again, or not readable: the look at the path or the
+                // walk finds what is there.
+                changes.full = true;
+                if path.exists() {
+                    changes.errors.push(polylogue_model::Failure::new(
+                        "source watch",
+                        &crate::EngineError::from(error),
+                    ));
+                }
+            }
+        }
     }
 
     pub fn has_changes(&self) -> bool {
