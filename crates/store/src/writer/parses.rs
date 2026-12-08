@@ -180,7 +180,8 @@ pub(crate) fn start_replacement(
 }
 
 /// Ends the replacement of a chain's parse, once the statements it did not
-/// make again are withdrawn (`withdrew` says whether any were): when the
+/// make again are withdrawn (`differ` says whether its messages and events
+/// differ from those of the parse before): when the
 /// new parse states anything else than the one before it, every session
 /// either names is composed whole and what either states outside sessions
 /// is composed by name. A parse that states the same changes nothing.
@@ -189,13 +190,10 @@ pub(crate) fn finish_replacement(
     changes: &crate::change_summary::ChangeSummary,
     (input_pk, chain): (i64, i64),
     restated: super::session_rows::Restated,
-    withdrew: bool,
+    differ: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if restated.changed
-        || withdrew
-        || super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated
-    {
+    if differ || super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated {
         restated.named.changed(tx, touched)?;
         super::statements::Named::read(
             tx,
