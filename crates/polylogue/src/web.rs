@@ -419,7 +419,6 @@ pub fn router(web: Arc<Web>) -> Router {
         .route("/auth", get(auth_page).post(auth_exchange))
         .route("/assets/auth.js", get(auth_js))
         .route("/assets/{*path}", get(asset))
-        .route("/assets/live.js", get(live_js))
         .nest("/api/v1", api::routes())
         .layer(middleware::from_fn_with_state(Arc::clone(&web), guard))
         .with_state(web)
@@ -663,35 +662,68 @@ async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) ->
     web_shell::assets::secure(response)
 }
 
-/// Answers one operation for a view, in a blocking task, as the typed reply
-/// in the JSON form the page renders. Leaving the page cancels it.
-pub(crate) async fn view<O>(
+/// What one operation answered for a view, with the lines that repeat it.
+pub(crate) struct Asked {
+    pub answer: Answer<Value>,
+    /// The command line a person runs for the request, as the operation
+    /// table writes it; empty for a request refused before it had a form.
+    pub command: String,
+    /// The MCP call of the same request.
+    pub tool_call: Option<String>,
+}
+
+/// Asks one read-only operation for a view the way `GET /api/v1/…` asks
+/// it: the request built from the same query values, with its policy,
+/// deadline, freshness and identity, answered by the executor every
+/// client's request takes. Leaving the page cancels it.
+pub(crate) async fn ask(
     web: &Arc<Web>,
     lifetime: &Lifetime,
-    arguments: O::Arguments,
-    cursor: Option<String>,
-) -> Answer<Value>
-where
-    O: crate::daemon::handler::Operation,
-    O::Arguments: Send,
-    O::Reply: Send,
-{
-    let daemon = Arc::clone(&web.daemon);
+    row: &'static crate::commands::Command,
+    values: &[(String, String)],
+) -> Asked {
+    let request = match api::get_request(row, values) {
+        Ok(request) => request,
+        Err(failure) => {
+            return Asked {
+                answer: Answer::error(failure),
+                command: String::new(),
+                tool_call: None,
+            };
+        }
+    };
+    let command = crate::protocol::person_line(&request);
+    let tool_call = polylogue_render::web::tool_call(crate::commands::declarations(), &request);
     let caller = lifetime.caller(
         &Default::default(),
         lifetime.authorship(&web.daemon.callers, false),
     );
-    let mut cancel = polylogue_store::cancellation::CancelOnDrop::new(caller.stop.clone());
-    let answer = tokio::task::spawn_blocking(move || {
-        crate::daemon::handler::ask::<O>(&daemon, arguments, cursor, &caller)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        crate::daemon::Failure::internal("the view's task ended without an answer").answer()
-    });
-    cancel.disarm();
-    let answer = answer.map(|reply| serde_json::to_value(reply).unwrap_or_default());
-    browser_response(answer, &web.daemon.archive.root)
+    let answer = match api::execute(web, request, caller).await {
+        api::HttpReply::Answer(answer, _) => browser_response(*answer, &web.daemon.archive.root),
+        api::HttpReply::Stream(_) => {
+            crate::daemon::Failure::internal("a view's request answered with a stream").answer()
+        }
+    };
+    Asked {
+        answer,
+        command,
+        tool_call,
+    }
+}
+
+/// The row of the line: a selection and its steps.
+pub(crate) fn line_row() -> &'static crate::commands::Command {
+    crate::daemon::handler::row_of::<crate::daemon::service::line::Line>()
+        .expect("the line has a row")
+}
+
+/// The query values of a listing: a selection and, where given, its page size.
+fn listing(selection: &str, page_size: Option<u64>) -> Vec<(String, String)> {
+    let mut values = vec![("selection".to_owned(), selection.to_owned())];
+    if let Some(size) = page_size {
+        values.push(("page_size".to_owned(), size.to_string()));
+    }
+    values
 }
 
 /// Archive paths never reach a browser, in values, failures or notes: the
@@ -716,10 +748,13 @@ fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
 /// The status strip of every view: the words of `status --line`, as a
 /// status bar on the command line shows them.
 pub(crate) async fn status_strip(web: &Arc<Web>, lifetime: &Lifetime) -> maud::Markup {
-    let status =
-        view::<crate::daemon::service::handlers::Status>(web, lifetime, Default::default(), None)
-            .await;
-    pages::status_strip(&status)
+    pages::status_strip(&status(web, lifetime).await.answer)
+}
+
+async fn status(web: &Arc<Web>, lifetime: &Lifetime) -> Asked {
+    let row = crate::daemon::handler::row_of::<crate::daemon::service::handlers::Status>()
+        .expect("status has a row");
+    ask(web, lifetime, row, &[]).await
 }
 
 /// All answer details appear together before the view's content.
@@ -786,39 +821,27 @@ fn failed(strip: &maud::Markup, status: StatusCode, kind: &str, message: &str) -
     (status, Html(pages::error_page(kind, message).render(strip))).into_response()
 }
 
-/// The line of a view: a selection, with the reasons for its rows when asked.
-fn line(selection: String, page_size: Option<u64>, why: bool) -> crate::protocol::line::Rows {
-    crate::protocol::line::Rows {
-        selection: Some(selection),
-        page_size: page_size.and_then(std::num::NonZeroU64::new),
-        why,
-        ..Default::default()
-    }
-}
-
-type Line = crate::daemon::service::line::Line;
-
 async fn home(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
 ) -> HttpResponse {
-    let status =
-        view::<crate::daemon::service::handlers::Status>(&web, &lifetime, Default::default(), None)
-            .await;
-    let sessions = view::<Line>(
-        &web,
-        &lifetime,
-        line("sessions".into(), Some(pages::RECENT_SESSIONS), false),
-        None,
-    )
-    .await;
+    let sessions = listing("sessions", Some(pages::RECENT_SESSIONS));
+    let (status, sessions) = tokio::join!(
+        status(&web, &lifetime),
+        ask(&web, &lifetime, line_row(), &sessions)
+    );
     answer_page(
-        &pages::status_strip(&status),
+        &pages::status_strip(&status.answer),
         &[
-            (&status, "polylogue status"),
-            (&sessions, "polylogue --page-size 30 -- sessions"),
+            (&status.answer, &status.command),
+            (&sessions.answer, &sessions.command),
         ],
-        || pages::home(status.value().unwrap(), &sessions.value().unwrap()["reply"]),
+        || {
+            pages::home(
+                status.answer.value().unwrap(),
+                &sessions.answer.value().unwrap()["reply"],
+            )
+        },
     )
 }
 
@@ -829,6 +852,9 @@ struct CostQuery {
     q: String,
 }
 
+/// `/search?q=QUERY` is the line `QUERY` with no steps: the reader route's
+/// request under the query field's name, with every option of that request
+/// (`page_size`, `why`, `deadline`, `fresh`, …) under its own.
 async fn search(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
@@ -841,23 +867,16 @@ async fn search(
     if query.trim().is_empty() {
         return Redirect::to("/").into_response();
     }
-    let paging = pages::Paging::from_pairs(&pairs);
-    let (strip, answer) = tokio::join!(
-        status_strip(&web, &lifetime),
-        view::<Line>(
-            &web,
-            &lifetime,
-            line(query.to_owned(), paging.page_size, paging.why),
-            paging.cursor.clone(),
-        )
-    );
-    let cli = pages::query_command(query, paging.why, paging.cursor.as_deref());
-    answer_page_keeping(&strip, &[(&answer, &cli)], query, "", || {
-        let report = crate::commands::declarations()
-            .render_text("rows", &answer, command_surface::TextStyle::Plain)
-            .unwrap_or_default();
-        pages::search(query, &answer.value().unwrap()["reply"], &paging, &report)
-    })
+    let trail = pages::Paging::from_pairs(&pairs);
+    let values: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(name, _)| !pages::Paging::owns(name))
+        .map(|(name, value)| {
+            let name = if name == "q" { "selection" } else { name };
+            (name.to_owned(), value.clone())
+        })
+        .collect();
+    reader::render(&web, &lifetime, &values, Some(trail)).await
 }
 
 /// Cost uses the cost measure and its session selection, as the CLI does.
@@ -871,50 +890,60 @@ async fn cost(
     } else {
         p.q.trim()
     };
-    let text = pages::cost_query(scope);
-    let cli = pages::query_command(&text, false, None);
-    let (strip, answer) = tokio::join!(
+    let measure = listing(&pages::cost_query(scope), None);
+    let (strip, usage) = tokio::join!(
         status_strip(&web, &lifetime),
-        view::<Line>(&web, &lifetime, line(text, None, false), None)
+        ask(&web, &lifetime, line_row(), &measure)
     );
     answer_page_keeping(
         &strip,
-        &[(&answer, &cli)],
+        &[(&usage.answer, &usage.command)],
         "",
         &pages::cost_form(scope),
-        || pages::cost(scope, &answer.value().unwrap()["reply"]["data"]),
+        || {
+            pages::cost(
+                scope,
+                &usage.answer.value().unwrap()["reply"]["data"],
+                &usage.command,
+            )
+            .with_tool_call(usage.tool_call.clone())
+        },
     )
 }
 
 /// One logical day as queries: its sessions, their usage during the day,
-/// its month by day and the same day in other years.
+/// its month by day and the same day in other years, asked together.
 async fn day(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
     UrlPath(date): UrlPath<String>,
 ) -> HttpResponse {
-    let strip = status_strip(&web, &lifetime).await;
     let Ok(date) = date.parse::<jiff::civil::Date>() else {
         return failed(
-            &strip,
+            &status_strip(&web, &lifetime).await,
             StatusCode::BAD_REQUEST,
             "bad_request",
             "a day is written YYYY-MM-DD",
         );
     };
-    let mut answers = Vec::new();
-    for query in pages::day_queries(date) {
-        let cli = pages::query_command(&query, false, None);
-        let answer = view::<Line>(&web, &lifetime, line(query, None, false), None).await;
-        answers.push((answer, cli));
-    }
-    let details = answers
+    let queries = pages::day_queries(date).map(|query| listing(&query, None));
+    let one = |values| ask(&web, &lifetime, line_row(), values);
+    let (strip, sessions, usage, month, years) = tokio::join!(
+        status_strip(&web, &lifetime),
+        one(&queries[0]),
+        one(&queries[1]),
+        one(&queries[2]),
+        one(&queries[3])
+    );
+    let asked = [sessions, usage, month, years];
+    let details = asked
         .iter()
-        .map(|(answer, cli)| (answer, cli.as_str()))
+        .map(|asked| (&asked.answer, asked.command.as_str()))
         .collect::<Vec<_>>();
     answer_page(&strip, &details, || {
-        let replies = std::array::from_fn(|i| answers[i].0.value().unwrap()["reply"].clone());
-        pages::day(date, &replies)
+        let replies = std::array::from_fn(|i| asked[i].answer.value().unwrap()["reply"].clone());
+        let commands = std::array::from_fn(|i| asked[i].command.as_str());
+        pages::day(date, &replies, &commands).with_tool_call(asked[0].tool_call.clone())
     })
 }
 
@@ -1007,14 +1036,6 @@ async fn auth_js() -> HttpResponse {
             (header::CACHE_CONTROL, "no-store"),
         ],
         include_str!("web/assets/auth.js"),
-    )
-        .into_response()
-}
-
-async fn live_js() -> HttpResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("web/assets/live.js"),
     )
         .into_response()
 }

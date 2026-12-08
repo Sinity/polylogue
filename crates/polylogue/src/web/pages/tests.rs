@@ -10,7 +10,7 @@ fn partial_cost_and_unknown_denominators_match_cli_accounting() {
         "reported_cost": {"known": null, "unpriced_messages": 2},
         "by_model": [], "price_catalog": "synthetic"
     });
-    let page = cost("repo:<script>", &report).render(&maud::html! {});
+    let page = cost("repo:<script>", &report, "polylogue cost").render(&maud::html! {});
     assert!(page.contains(
         "unknown responses in 2 sessions · input 40 known + unknown response usage · cached 0"
     ));
@@ -19,30 +19,6 @@ fn partial_cost_and_unknown_denominators_match_cli_accounting() {
     ));
     assert!(!page.contains("repo:<script>"));
     assert!(page.contains("repo:&lt;script&gt;"));
-}
-
-#[test]
-fn identical_cell_text_links_only_by_its_column_reference() {
-    let id = "same:opaque";
-    let data = json!({"columns":[
-        {"name":"session","kind":"text","reference":"session"},
-        {"name":"document","kind":"text","reference":"document"},
-        {"name":"message","kind":"text","reference":"message"},
-        {"name":"annotation","kind":"text","reference":"annotation"},
-        {"name":"id","kind":"text"}],
-        "rows":[{"session":id,"document":id,"message":id,"annotation":id,"id":id}],"count":1});
-    let page = results_table(&data).unwrap();
-    assert_eq!(page.matches("href=\"/s/same%3Aopaque\"").count(), 1);
-    assert_eq!(page.matches("href=\"/d/same%3Aopaque\"").count(), 1);
-    assert_eq!(page.matches("<td>same:opaque</td>").count(), 1);
-    assert_eq!(page.matches("href=\"/m/same%3Aopaque\"").count(), 1);
-    assert_eq!(page.matches("href=\"/a/same%3Aopaque\"").count(), 1);
-    assert!(!page.contains("dedicated readers are unavailable"));
-    let old = json!({"unit":"sessions","shape":"rows","columns":[{"name":"id","kind":"text"}],"rows":[{"id":id}],"count":1});
-    assert!(
-        !results_table(&old).unwrap().contains("href="),
-        "columns without references must not be guessed"
-    );
 }
 
 #[test]
@@ -116,7 +92,7 @@ fn result_paging_carries_the_way_back_and_bounds_it() {
         before: 4,
         ..Paging::default()
     };
-    let page = search("messages", &data("c4"), &third, "").render(&maud::html! {});
+    let page = search("messages", &data("c4"), &third, "", "").render(&maud::html! {});
     assert!(
         page.contains("<span class=\"range\">Rows 5–6</span>"),
         "{page}"
@@ -166,7 +142,7 @@ fn result_paging_carries_the_way_back_and_bounds_it() {
         before: 8,
         ..Paging::default()
     };
-    let page = search("messages", &data("c5"), &stranded, "").render(&maud::html! {});
+    let page = search("messages", &data("c5"), &stranded, "", "").render(&maud::html! {});
     assert!(
         page.contains(">First</a>") && !page.contains(">Previous</a>"),
         "{page}"
@@ -177,13 +153,13 @@ fn result_paging_carries_the_way_back_and_bounds_it() {
         ..stranded.clone()
     };
     assert!(
-        !search("messages", &data("c5"), &unplaced, "")
+        !search("messages", &data("c5"), &unplaced, "", "")
             .render(&maud::html! {})
             .contains("class=\"range\"")
     );
     // A section's continuation keeps the options its cursor was issued with.
     assert_eq!(
         next_results("sessions", Some(30), &data("c2")),
-        "<nav class=\"paging\" aria-label=\"Result pages\"><a rel=\"next\" data-next href=\"/search?q=sessions&amp;why=false&amp;page_size=30&amp;cursor=c2&amp;before=2\">Next</a></nav>"
+        "<nav class=\"paging\" aria-label=\"Result pages\"><a rel=\"next\" data-next href=\"/search?q=sessions&amp;page_size=30&amp;cursor=c2&amp;before=2\">Next</a></nav>"
     );
 }

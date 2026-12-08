@@ -9,6 +9,8 @@ pub struct Paging {
     /// one listing asks with the same ones.
     pub why: bool,
     pub page_size: Option<u64>,
+    /// The columns the listing was asked with, when it named them.
+    pub fields: Vec<String>,
     /// The cursor this page was read from; `None` on the first page.
     pub cursor: Option<String>,
     /// The pages between the first and this one, each `OFFSET.CURSOR`.
@@ -20,11 +22,12 @@ pub struct Paging {
 }
 
 impl Default for Paging {
-    /// The first page of a search: reasons asked, the default page size.
+    /// The first page of a listing, asked as every client asks it.
     fn default() -> Self {
         Self {
-            why: true,
+            why: false,
             page_size: None,
+            fields: Vec::new(),
             cursor: None,
             back: Vec::new(),
             cut: false,
@@ -46,8 +49,13 @@ impl Paging {
                 .map(|(_, value)| value.as_str())
         };
         Self {
-            why: one("why") != Some("false"),
+            why: one("why") == Some("true"),
             page_size: one("page_size").and_then(|value| value.parse().ok()),
+            fields: pairs
+                .iter()
+                .filter(|(key, _)| key == "fields")
+                .map(|(_, value)| value.clone())
+                .collect(),
             cursor: one("cursor").map(str::to_owned),
             back: pairs
                 .iter()
@@ -59,6 +67,12 @@ impl Paging {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0),
         }
+    }
+
+    /// Whether a query value of the results URL is this trail's, not the
+    /// request's.
+    pub fn owns(name: &str) -> bool {
+        matches!(name, "back" | "cut" | "before")
     }
 
     /// The first page of a view's section, listed with these options and
@@ -73,11 +87,14 @@ impl Paging {
 
     fn url(&self, query: &str) -> String {
         let mut url = format!("/search?q={}", encode_id(query));
-        if !self.why {
-            url.push_str("&why=false");
+        if self.why {
+            url.push_str("&why=true");
         }
         if let Some(size) = self.page_size {
             let _ = write!(url, "&page_size={size}");
+        }
+        for field in &self.fields {
+            let _ = write!(url, "&fields={}", encode_id(field));
         }
         if let Some(cursor) = &self.cursor {
             let _ = write!(url, "&cursor={}", encode_id(cursor));
@@ -138,6 +155,7 @@ impl Paging {
         Self {
             why: self.why,
             page_size: self.page_size,
+            fields: self.fields.clone(),
             ..Self::default()
         }
     }
@@ -186,17 +204,50 @@ impl Paging {
     }
 }
 
-/// `report` is the reply as the command line prints it, shown when the
-/// reply is not rows: a measure's report reads here as it does there.
-pub fn search(query: &str, data: &Value, paging: &Paging, report: &str) -> Page {
-    let cli = query_command(query, paging.why, paging.cursor.as_deref());
-    let mut body = format!("<h1>Results for <code>{}</code></h1>", esc(query));
-    match results_table(data) {
-        Some(table) => body.push_str(&table),
+/// A listing as the search view: what it shows of what matched, for which
+/// query, then the rows and the pages around them. `report` is the reply as
+/// the command line prints it, shown when the reply is not rows: a
+/// measure's report reads here as it does there. `command` is the command
+/// line of the request.
+pub fn search(query: &str, data: &Value, paging: &Paging, report: &str, command: &str) -> Page {
+    let mut body = String::new();
+    match results(data, true) {
+        Some(rows) => {
+            let _ = write!(
+                body,
+                "<h1 class=\"summary\">{} <span class=\"for\">for</span> <code>{}</code></h1><p class=\"meta\">",
+                esc(&polylogue_render::results::summary(data)),
+                esc(query)
+            );
+            if data["ranked"] == true {
+                body.push_str("Ordered by relevance. ");
+            }
+            // The reasons for these rows are the same request with `why`.
+            if !paging.why {
+                let explained = Paging {
+                    why: true,
+                    ..paging.clone()
+                };
+                let _ = write!(
+                    body,
+                    "<a href=\"{}\">Explain these rows</a>",
+                    esc(&explained.url(query))
+                );
+            }
+            body.push_str("</p>");
+            body.push_str(&rows);
+        }
         None => {
-            let _ = write!(body, "<pre class=\"report\">{}</pre>", esc(report));
+            let _ = write!(
+                body,
+                "<h1 class=\"summary\"><code>{}</code></h1><pre class=\"report\">{}</pre>",
+                esc(query),
+                esc(report)
+            );
         }
     }
     body.push_str(&paging.navigation(query, data));
-    layout(&format!("Search: {query}"), query, &cli, &body).in_section(Section::Search)
+    let mut page = layout(query, query, command, &body).in_section(Section::Search);
+    page.handle = data["resolved"]["query"].as_str().map(str::to_owned);
+    page
 }

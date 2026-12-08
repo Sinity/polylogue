@@ -54,7 +54,7 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
             "{body}"
         );
         assert!(
-            body.contains("Command: <code>polylogue --request-id REQUEST -- sessions</code>"),
+            body.contains("Command: <code>polylogue -- sessions</code>"),
             "{body}"
         );
     });
@@ -114,6 +114,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
             &answer.value().unwrap()["reply"],
             &Default::default(),
             "",
+            "polylogue sessions",
         )
     });
     rt().block_on(async {
@@ -268,6 +269,6 @@ fn failed_search_commands_keep_option_words_in_the_selection() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_copy_command(&body, "polylogue --why -- '--bad ('");
+        assert_copy_command(&body, "polylogue -- '--bad ('");
     });
 }

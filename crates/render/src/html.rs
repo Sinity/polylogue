@@ -47,10 +47,14 @@ pub(crate) fn value<T: Display>(state: &ValueState<T>) -> Markup {
 }
 
 pub(crate) fn header(header: &ReadHeader) -> Markup {
-    visible_controls(header_markup(header))
+    visible_controls(header_markup(header, None))
 }
-fn header_markup(header: &ReadHeader) -> Markup {
-    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else { (&header.target) } } p class="meta" { code { (&header.target) } " · " (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&header.figures)) }
+/// `query` is given by the web reader for a reading of a query's rows: the
+/// query as it was written heads the page, and its reference is the page's
+/// handle beside the footer line (`web::read`). An export names the
+/// reference here.
+fn header_markup(header: &ReadHeader, query: Option<&str>) -> Markup {
+    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else if let Some(query) = query { code { (query) } } @else { (&header.target) } } p class="meta" { @if query.is_none() { code { (&header.target) } " · " } (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&header.figures)) }
     }
 }
 /// Named figures as a definition list, each value with its state.
@@ -342,7 +346,7 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
         forms,
     };
     html! { nav class="message-controls" aria-label="Message" {
-        a href=(format!("/m/{}", encode_url_component(&message.to_string()))) { "Permalink" }
+        a href=(format!("/m/{}", encode_url_component(&message.to_string()))) title=(reference) { "Permalink" }
         " " a href=(message_url(&message, "around=3")) { "In conversation" }
         " " (copy.render(html! {}))
     } }
@@ -364,7 +368,10 @@ fn item_markup(
     };
     Ok(
         html! { section class="read-item" data-row="" tabindex="-1" data-reference=(&item.source.reference) data-block=[item.source.block] { @match &item.kind {
-            ItemKind::MessageHeader { header } => { h2 { time { (crate::encode::message_time(&header.time, zone, false)) } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } code { (&item.source.reference) } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
+            // The web reader's header reads as time, who, model: the time's
+            // recorded quality is its title, and the message's reference is
+            // in its controls, where an export prints both.
+            ItemKind::MessageHeader { header } => { h2 { @if rendering.reader { @let (clock, quality) = crate::encode::message_clock(&header.time, zone); time title=[quality] { (clock) } } @else { time { (crate::encode::message_time(&header.time, zone, false)) } } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } @if !rendering.reader { code { (&item.source.reference) } } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
             ItemKind::Text { text } => { div class="archived-text" { (markdown(text)) } },
             ItemKind::Thinking { words,content } => { @match content {
                 ThinkingContent::Text { text } => { details class="thinking" { summary { "thinking (" (value(words)) " words)" } pre { (text) } } },
@@ -456,16 +463,18 @@ pub fn reader_items(
         })
         .collect()
 }
-/// A page of the web reader.
+/// A page of the web reader. `query` is the text of the query whose rows
+/// the page reads, when it reads a query.
 pub(crate) fn document(
     document: &ReadDocument,
     commands: Option<&OperationDeclarations>,
+    query: Option<&str>,
 ) -> Result<Markup, Failure> {
     let zone = crate::encode::header_zone(&document.header);
     let mut days = crate::encode::Days::default();
     let sections = reader_items(document, commands)?;
     Ok(
-        html! { article class="read-document" { (header(&document.header)) @for (item, section) in document.items.iter().zip(sections) { @if let Some(day) = days.announce(item, &zone) { p class="day" { (day) } } (section) } (footer(&document.footer, commands)?) } },
+        html! { article class="read-document" { (visible_controls(header_markup(&document.header, query))) @for (item, section) in document.items.iter().zip(sections) { @if let Some(day) = days.announce(item, &zone) { p class="day" { (day) } } (section) } (footer(&document.footer, commands)?) } },
     )
 }
 /// Shared design tokens are embedded directly in the export. This is the same

@@ -560,51 +560,6 @@ pub(crate) fn row_of<O: Operation>() -> Option<&'static Command> {
     })
 }
 
-/// Answers one in-process request for operation `O` with typed arguments
-/// and a typed answer: the web views, the daemon's own pages and tests.
-pub(crate) fn ask<O: Operation>(
-    daemon: &Daemon,
-    arguments: O::Arguments,
-    cursor: Option<String>,
-    caller: &Caller,
-) -> Answer<O::Reply> {
-    let Some(row) = row_of::<O>() else {
-        return Failure::internal("the operation has no row").answer();
-    };
-    let mut request = command_surface::RunnableRequest::new(
-        row.name,
-        match serde_json::to_value(&arguments) {
-            Ok(value) => value,
-            Err(error) => return Failure::internal(error).answer(),
-        },
-        polylogue_store::user_writes::new_request_id(),
-    );
-    request.cursor = cursor;
-    let _running = match daemon.requests.enter() {
-        Ok(running) => running,
-        Err(failure) => return failure.answer(),
-    };
-    let mut output = CollectedReply::default();
-    let events = Transport {
-        output: RefCell::new(&mut output),
-        written: Cell::new(false),
-    };
-    let answer = respond::<O>(
-        &AcceptedRequest {
-            daemon,
-            row,
-            request: &request,
-            caller,
-        },
-        arguments,
-        &events,
-    );
-    if events.written.get() {
-        return Failure::internal("an in-process caller was sent events").answer();
-    }
-    answer
-}
-
 /// The steps every request takes once decoded: its policy, its checks, its
 /// one read limit, then its operation on this thread under that limit.
 fn respond<O: Operation>(

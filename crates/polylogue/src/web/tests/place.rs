@@ -24,8 +24,14 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+/// The rows of a listing: a table's, or the hits of rows found by their text.
 fn rows(html: &str) -> Vec<&str> {
-    html_elements(html, "<tr class=\"hit\"", "</tr>")
+    let hits = html_elements(html, "<li class=\"hit\"", "</li>");
+    if hits.is_empty() {
+        html_elements(html, "<tr class=\"hit\"", "</tr>")
+    } else {
+        hits
+    }
 }
 
 fn range(html: &str) -> &str {
@@ -119,7 +125,7 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
         assert_eq!(rows(&home).len(), 30, "{home}");
         let next = link(&home, "Next").expect("Home continues");
         assert!(
-            next.starts_with("/search?q=sessions&why=false&page_size=30&cursor="),
+            next.starts_with("/search?q=sessions&page_size=30&cursor="),
             "{next}"
         );
         let more = page(&r, &next).await;

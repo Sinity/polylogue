@@ -2,7 +2,6 @@
 //! (`polylogue_render::web::Page`), which the reader's pages use too.
 
 use polylogue_render::html::escape as esc;
-use polylogue_render::{results, shell_quote};
 use web_shell::encode_url_component as encode_id;
 mod cost;
 mod day;
@@ -40,50 +39,24 @@ pub fn status_strip(status: &command_surface::Answer<Value>) -> maud::Markup {
     } }
 }
 
-/// The command line a view's query runs as, shown as the page's "copy as
-/// CLI" line and in its failure details.
-pub(crate) fn query_command(query: &str, why: bool, cursor: Option<&str>) -> String {
-    let mut command = String::from("polylogue");
-    if why {
-        command.push_str(" --why");
-    }
-    if let Some(cursor) = cursor {
-        command.push_str(&format!(" --cursor {}", shell_quote(cursor)));
-    }
-    command.push_str(&format!(" -- {}", shell_quote(query)));
-    command
-}
-
-/// A reply's rows as a table, or `None` for a reply that is not rows (a
-/// measure's report). Navigation follows compiler-owned column reference
-/// metadata.
-fn results_table(data: &Value) -> Option<String> {
+/// A reply's rows as the shared renderer draws them, or `None` for a reply
+/// that is not rows (a measure's report). `counted` leaves out the count
+/// line, for a view whose heading gives it.
+fn results(data: &Value, counted: bool) -> Option<String> {
     if !data["rows"].is_array() || !data["columns"].is_array() {
         return None;
     }
-    let mut table_data = data.clone();
-    if let Some(table) = table_data.as_object_mut() {
-        table.remove("next");
+    let mut rows = data.clone();
+    if let Some(reply) = rows.as_object_mut() {
+        reply.remove("next");
     }
-    let mut table = Vec::new();
-    let _ = results::linked_html(&table_data, &mut table, &|column, value| {
-        let id = value.as_str()?;
-        let route = match column["reference"].as_str()? {
-            "session" => "s",
-            "document" => "d",
-            "message" => "m",
-            "annotation" => "a",
-            // A hit opens at its message, with the messages around it.
-            "hit" => return Some(format!("/m/{}?around=3", encode_id(id))),
-            _ => return None,
-        };
-        Some(format!("/{route}/{}", encode_id(id)))
-    });
-    Some(String::from_utf8_lossy(&table).into_owned())
+    let mut html = Vec::new();
+    let _ = polylogue_render::results::linked_html(&rows, &mut html, counted);
+    Some(String::from_utf8_lossy(&html).into_owned())
 }
 /// A section's rows, or that its query gave none to show.
 fn rows_or_none(data: &Value) -> String {
-    results_table(data).unwrap_or_else(|| "<p>No rows.</p>".into())
+    results(data, false).unwrap_or_else(|| "<p>No rows.</p>".into())
 }
 
 /// The continuation of a section's rows, read on in the search page with

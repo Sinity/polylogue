@@ -22,23 +22,70 @@ fn terminal(data: &Value) -> String {
     String::from_utf8(out).unwrap()
 }
 
+fn html(data: &Value, counted: bool) -> String {
+    let mut out = vec![];
+    linked_html(data, &mut out, counted).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// Rows found by their text are a list of hits: the facts of each row on
+/// one line, then its passage with the match marked, linked to the message
+/// it is in.
 #[test]
 fn html_escapes_and_marks() {
     let mut a = answer();
     a["rows"][1]["id"] = json!("<b>");
-    let mut out = vec![];
-    linked_html(&a, &mut out, &|_, _| None).unwrap();
     assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "<table class=\"results\">\n\
-         <thead><tr><th>id</th><th>cost</th><th>snippet</th></tr></thead><tbody>\n\
-         <tr class=\"hit\" tabindex=\"-1\"><td>claude-code:a</td><td>$1.50</td><td>let's use <mark>chrono</mark>, not time</td></tr>\n\
-         <tr class=\"hit\" tabindex=\"-1\"><td>&lt;b&gt;</td><td>–</td><td></td></tr>\n\
-         </tbody></table>\n\
-         <p>2 of 3 rows</p>\n\
-         <p>more: --cursor abc</p>\n\
-         <p>a note</p>\n"
+        html(&a, false),
+        "<ol class=\"hits\">\n\
+         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">claude-code:a</span> · <span title=\"cost\">$1.50</span></span></div><p class=\"passage\"><a href=\"/m/m?around=3\">let's use <mark>chrono</mark>, not time</a></p></li>\n\
+         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><span class=\"hit-facts\"><span title=\"id\">&lt;b&gt;</span></span></div></li>\n\
+         </ol>\n\
+         <p class=\"meta\">2 of 3 rows</p>\n\
+         <p class=\"meta\">a note</p>\n"
     );
+    // A page whose heading gives the summary leaves the count line out.
+    assert_eq!(summary(&a), "2 of 3 rows");
+    assert!(!html(&a, true).contains("2 of 3 rows"));
+}
+
+/// A session found by its text is headed by its title, linked to its page.
+/// Its facts are one time to the minute, its reference, then its other
+/// columns, a column asked for beside the defaults among them; a missing
+/// value is left out, and so is what the reference, the order of the list
+/// or the session's page already says (origin, rank, last activity, that
+/// it is a main session).
+#[test]
+fn a_session_hit_is_headed_by_its_linked_title() {
+    let data = json!({
+        "unit": "sessions",
+        "columns": [
+            {"name": "id", "kind": "text", "reference": "session"},
+            {"name": "origin", "kind": "text"},
+            {"name": "kind", "kind": "text"},
+            {"name": "title", "kind": "text"},
+            {"name": "started", "kind": "time"},
+            {"name": "last_active", "kind": "time"},
+            {"name": "cwd", "kind": "text"},
+            {"name": "repo", "kind": "text"},
+            {"name": "messages", "kind": "number"},
+            {"name": "rank", "kind": "number"},
+        ],
+        "rows": [{
+            "id": "claude-code:s1", "origin": "claude-code", "kind": "main", "title": "Date <parsing>",
+            "started": "2026-10-02T10:00:00+02:00", "last_active": "2026-10-02T11:15:00+02:00",
+            "cwd": "/home/op/morrow", "repo": null, "messages": 18, "rank": -1.25,
+            "snippet": {"text": "use chrono", "marks": [[4, 10]], "session": "claude-code:s1", "message": "claude-code:m1"},
+        }],
+        "count": 1,
+    });
+    assert_eq!(
+        html(&data, true),
+        "<ol class=\"hits\">\n\
+         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><a class=\"hit-title\" href=\"/s/claude-code%3As1\">Date &lt;parsing&gt;</a> <span class=\"hit-facts\"><time title=\"started 2026-10-02T10:00:00+02:00\" datetime=\"2026-10-02T10:00:00+02:00\">2026-10-02 10:00</time> · <span title=\"id\">claude-code:s1</span> · <span title=\"cwd\">/home/op/morrow</span> · <span title=\"messages\">18</span></span></div><p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p></li>\n\
+         </ol>\n"
+    );
+    assert_eq!(summary(&data), "1 session");
 }
 
 #[test]
@@ -85,31 +132,52 @@ fn an_empty_answer_says_no_rows_unless_a_part_failed() {
 
 #[test]
 fn linked_html_escapes_targets_and_keeps_links_in_their_own_cells() {
-    let data = json!({"columns":[{"name":"id","reference":"document"},{"name":"title"}],"rows":[{"id":"<same>","title":"<same>"}],"count":1});
-    let mut out = vec![];
-    linked_html(&data, &mut out, &|column, _| {
-        (column["reference"] == "document").then(|| "/d/x\"<&".into())
-    })
-    .unwrap();
-    let html = String::from_utf8(out).unwrap();
+    let data = json!({"columns":[{"name":"id","reference":"document"},{"name":"title"}],"rows":[{"id":"<same>\"&","title":"<same>\"&"}],"count":1});
+    let html = html(&data, false);
     assert!(
-        html.contains("<a href=\"/d/x&quot;&lt;&amp;\">&lt;same&gt;</a>"),
+        html.contains("<a href=\"/d/%3Csame%3E%22%26\">&lt;same&gt;&quot;&amp;</a>"),
         "{html}"
     );
-    assert!(html.contains("<td>&lt;same&gt;</td>"), "{html}");
+    assert!(html.contains("<td>&lt;same&gt;&quot;&amp;</td>"), "{html}");
+}
+
+/// A column that holds references links each cell to the reader's page for
+/// that kind of reference, and a column that holds none links nothing.
+#[test]
+fn cells_link_by_their_column_reference() {
+    let id = "same:opaque";
+    let data = json!({"columns":[
+        {"name":"session","kind":"text","reference":"session"},
+        {"name":"document","kind":"text","reference":"document"},
+        {"name":"message","kind":"text","reference":"message"},
+        {"name":"annotation","kind":"text","reference":"annotation"},
+        {"name":"run","kind":"text","reference":"run"},
+        {"name":"id","kind":"text"}],
+        "rows":[{"session":id,"document":id,"message":id,"annotation":id,"run":"699c3910-1175-495f-b9ca-3efad613eefd","id":id}],"count":1});
+    let page = html(&data, false);
+    for href in [
+        "/s/same%3Aopaque",
+        "/d/same%3Aopaque",
+        "/m/same%3Aopaque",
+        "/a/same%3Aopaque",
+        "/rows?selection=run%3A699c3910-1175-495f-b9ca-3efad613eefd&amp;steps=read",
+    ] {
+        assert_eq!(
+            page.matches(&format!("href=\"{href}\"")).count(),
+            1,
+            "{href} in {page}"
+        );
+    }
+    assert_eq!(page.matches("<td>same:opaque</td>").count(), 1);
 }
 
 #[test]
-fn row_markup_stays_data_and_link_schemes_are_checked() {
+fn row_markup_stays_data() {
     let data = json!({"columns":[{"name":"text"}],"rows":[{"text":"<script>stored()</script> [x](javascript:foo)"}],"count":1});
-    let mut out = vec![];
-    linked_html(&data, &mut out, &|_, _| None).unwrap();
-    let text = String::from_utf8(out).unwrap();
+    let text = html(&data, false);
     assert!(!text.contains("<script>"));
     assert!(text.contains("&lt;script&gt;"));
-    let mut out = vec![];
-    linked_html(&data, &mut out, &|_, _| Some("javascript:stored()".into())).unwrap();
-    assert!(!String::from_utf8(out).unwrap().contains("href="));
+    assert!(!text.contains("href="));
 }
 
 #[test]
@@ -130,9 +198,7 @@ fn money_cells_never_round_a_known_amount_to_zero() {
     a["rows"][1]["cost"] = serde_json::from_str("0.00001234").unwrap();
     let t = terminal(&a);
     assert!(t.contains("$0.0000123"), "{t}");
-    let mut out = vec![];
-    linked_html(&a, &mut out, &|_, _| None).unwrap();
-    let t = String::from_utf8(out).unwrap();
+    let t = html(&a, false);
     assert!(t.contains("$0.0000123"), "{t}");
 }
 
@@ -145,9 +211,7 @@ fn duration_columns_keep_their_unit() {
         "rows": [{"wall": 1250, "wait": 2.5}, {"wall": null, "wait": 3}],
         "count": 2, "next": null, "notes": [], "incomplete": [],
     });
-    let mut out = vec![];
-    linked_html(&data, &mut out, &|_, _| None).unwrap();
-    let html = String::from_utf8(out).unwrap();
+    let html = html(&data, false);
     assert!(html.contains("<td>1250 ms</td><td>2.5 s</td>"), "{html}");
     assert!(html.contains("<td>–</td><td>3 s</td>"), "{html}");
 }
@@ -163,9 +227,7 @@ fn html_opens_the_rows_a_cell_holds() {
         }],
         "count": 1,
     });
-    let mut out = vec![];
-    linked_html(&data, &mut out, &|_, _| None).unwrap();
-    let table = String::from_utf8(out).unwrap();
+    let table = html(&data, false);
     assert!(
         table.contains(concat!(
             "<td><details><summary>[2 rows]</summary><table><thead><tr>",
@@ -196,30 +258,19 @@ fn html_links_a_hit_to_its_message_and_names_the_session_it_is_in() {
         ],
         "count": 2,
     });
-    let mut out = vec![];
-    linked_html(&data, &mut out, &|column, value| {
-        let id = value.as_str()?;
-        let id = id.replace(':', "%3A");
-        match column["reference"].as_str()? {
-            "session" => Some(format!("/s/{id}")),
-            "hit" => Some(format!("/m/{id}?around=3")),
-            _ => None,
-        }
-    })
-    .unwrap();
-    let table = String::from_utf8(out).unwrap();
+    let list = html(&data, false);
     assert!(
-        table.contains(
-            "<td><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></td>"
+        list.contains(
+            "<p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p>"
         ),
-        "{table}"
+        "{list}"
     );
     // A hit in a session the row folds in says where it is.
     assert!(
-        table.contains(concat!(
-            "<td><a href=\"/m/claude-code%3Am2?around=3\">survey crates</a> ",
-            "<span class=\"hit-session\">↳ in <a href=\"/s/claude-code%3Achild\">session:claude-code:child</a></span></td>"
+        list.contains(concat!(
+            "<p class=\"passage\"><a href=\"/m/claude-code%3Am2?around=3\">survey crates</a> ",
+            "<span class=\"hit-session\">↳ in <a href=\"/s/claude-code%3Achild\">session:claude-code:child</a></span></p>"
         )),
-        "{table}"
+        "{list}"
     );
 }
