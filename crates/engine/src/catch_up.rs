@@ -27,7 +27,7 @@ use polylogue_model::Failure;
 use polylogue_store::read::OrderKey;
 use polylogue_store::{ReadPool, WriterSender};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -71,8 +71,9 @@ pub(crate) struct CatchUp {
     /// Inputs a parse is in flight for.
     in_flight: HashSet<String>,
     /// Inputs the archive committed again while their parse was in flight:
-    /// their chains are judged when it ends, from the state it leaves.
-    read_after: HashSet<String>,
+    /// their chains are judged when it ends, from the state it leaves. True
+    /// for one that only the walk found, whose chains stay the walk's.
+    read_after: HashMap<String, bool>,
     /// Inputs whose last parse the writer has taken and may not have
     /// committed: their chains are judged after a commit.
     uncommitted: HashSet<String>,
@@ -115,7 +116,7 @@ impl CatchUp {
             chunk,
             ready: BTreeMap::new(),
             in_flight: HashSet::new(),
-            read_after: HashSet::new(),
+            read_after: HashMap::new(),
             uncommitted: HashSet::new(),
             walk: Walk::Wanted,
             looked_through: 0,
@@ -139,13 +140,24 @@ impl CatchUp {
     /// Judges the chains of `inputs` at the next step, whatever the
     /// archive committed: an import waits to know whether they are pending.
     pub(crate) fn judge(&mut self, inputs: impl IntoIterator<Item = String>) {
-        self.read_after.extend(inputs);
+        for input in inputs {
+            self.read_later(input, false);
+        }
+    }
+
+    /// Judges the chains of `input` at a later step, as the walk's when
+    /// `walked` and nothing else asked for it.
+    fn read_later(&mut self, input: String, walked: bool) {
+        self.read_after
+            .entry(input)
+            .and_modify(|later| *later &= walked)
+            .or_insert(walked);
     }
 
     /// Reads now the chains that wait to be tried again.
     pub(crate) fn retry_now(&mut self) {
         for (input, _) in self.retries.due(Instant::now() + RETRY_AFTER) {
-            self.read_after.insert(input);
+            self.read_later(input, false);
         }
     }
 
@@ -186,7 +198,7 @@ impl CatchUp {
             || self.looked_through < position
             || inputs
                 .iter()
-                .any(|input| self.in_flight.contains(input) || self.read_after.contains(input))
+                .any(|input| self.in_flight.contains(input) || self.read_after.contains_key(input))
             || self
                 .ready
                 .values()
@@ -243,7 +255,7 @@ impl CatchUp {
             }
         }
         for (input, _) in self.retries.due(Instant::now()) {
-            self.read_after.insert(input);
+            self.read_later(input, false);
         }
         self.begin_walk(report)?;
         self.read_set_aside(report)?;
@@ -331,9 +343,20 @@ impl CatchUp {
         }
         let (inputs, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.read_after)
             .into_iter()
-            .partition(|input| !self.in_flight.contains(input));
+            .partition(|(input, _)| !self.in_flight.contains(input));
         self.read_after.extend(later);
-        self.read_inputs(inputs, false, report)
+        let (walked, committed): (Vec<_>, Vec<_>) =
+            inputs.into_iter().partition(|(_, walked)| *walked);
+        self.read_inputs(
+            committed.into_iter().map(|(input, _)| input).collect(),
+            false,
+            report,
+        )?;
+        self.read_inputs(
+            walked.into_iter().map(|(input, _)| input).collect(),
+            true,
+            report,
+        )
     }
 
     /// Judges the chains of `inputs` from one read. An input a parse is in
@@ -349,7 +372,10 @@ impl CatchUp {
         inputs.retain(|input| {
             let in_flight = self.in_flight.contains(input);
             if in_flight {
-                self.read_after.insert(input.clone());
+                self.read_after
+                    .entry(input.clone())
+                    .and_modify(|later| *later &= walked)
+                    .or_insert(walked);
             }
             !in_flight
         });
@@ -482,7 +508,7 @@ impl CatchUp {
             if !chain.go_on_from(&self.reads)? {
                 // The chain's state is not the one it was read as pending
                 // from: it is judged again.
-                self.read_after.insert(input);
+                self.read_later(input, chain.walked);
                 continue;
             }
             // Dropped only at a stop, where the chain stays pending by its
@@ -517,7 +543,9 @@ impl CatchUp {
             End::Stopped | End::Refused => {
                 self.uncommitted.insert(input.clone());
                 if !stopping {
-                    self.read_after.insert(input);
+                    // A chain the walk found stays the walk's: its parts
+                    // go on into the writer's open batch.
+                    self.read_later(input, chain.walked);
                 }
             }
             End::Content { failure, recorded } => {

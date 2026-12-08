@@ -787,10 +787,10 @@ fn a_loop_told_to_stop_begins_nothing_more() {
     );
 }
 
-/// A capture held between two ranges while a new index comes to serve goes
-/// on storing through the index that serves now, and nothing fails.
+/// A capture held between two ranges while a new index is ready to serve
+/// goes on, the new index serves once it has ended, and nothing fails.
 #[test]
-fn a_capture_under_way_when_a_new_index_serves_goes_on() {
+fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_after_it() {
     fault::clear();
     let w = ClaudeHome::new();
     w.append("kept.jsonl", &user("k1", "kept", "kept"));
@@ -820,6 +820,7 @@ fn a_capture_under_way_when_a_new_index_serves_goes_on() {
         fault::wait_held_within(Duration::from_secs(60)),
         "the long file's third range was never read"
     );
+    fault::arm("index.new.finished", "", Action::Record, 0, u32::MAX);
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
         serving,
@@ -827,11 +828,20 @@ fn a_capture_under_way_when_a_new_index_serves_goes_on() {
         reply,
     })
     .unwrap();
+    // The new index is finished, and finished again, while the capture is
+    // under way: it does not serve before the capture has ended.
+    until("the new index finished twice", || {
+        fault::recorded("index.new.finished").len() >= 2
+    });
+    assert!(
+        answer.try_recv().is_err(),
+        "the new index served with a capture under way"
+    );
+    fault::release();
     answer
         .recv_timeout(Duration::from_secs(60))
         .expect("the request is answered")
         .expect("the new index serves");
-    fault::release();
     until("the whole file", || w.texts("long").len() == 40);
     stop.cancel();
     let summary = looping.join().unwrap().unwrap();

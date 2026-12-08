@@ -645,10 +645,16 @@ impl<T> Policy<T> {
     }
 
     /// Whether a worker may be lent out: no task waits that a worker
-    /// could be given now (one that waits for room does not count) and
-    /// another worker stays free.
+    /// could be given now or that waits for room, and another worker stays
+    /// free. Room comes from the writers taking in what they hold; a lent
+    /// worker's summary would give them more to write, and each summary
+    /// write that later folds read ends the writer's batch.
     pub(crate) fn lend(&mut self) -> bool {
-        if self.stopped || self.has_work() || self.running + self.lent + 1 >= self.workers {
+        if self.stopped
+            || self.returning > 0
+            || !matches!(self.pick(), Pick::Nothing)
+            || self.running + self.lent + 1 >= self.workers
+        {
             return false;
         }
         self.lent += 1;

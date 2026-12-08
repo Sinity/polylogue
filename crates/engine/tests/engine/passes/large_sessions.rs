@@ -46,10 +46,10 @@ fn a_session_past_the_parameter_limit_exports_whole() {
 
 /// A long session two files state, parsed into a fresh index in many parts
 /// under a workers' share of two parts beside many short chains, is
-/// composed whole once for each batch the writer commits, and the writer's
-/// batches end by its own bounds or a reader, not at each part: a part
-/// that waits for room ends no batch (docs/architecture.md, When a batch
-/// commits).
+/// composed whole once for each batch the writer commits, and no batch
+/// ends because a part waits for room: the writer is told nothing more is
+/// coming only once the pool is idle (docs/architecture.md, When a batch
+/// commits). Summary writes that later folds read still end batches.
 #[test]
 fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
     const CHUNK: u64 = 8 << 10;
@@ -87,15 +87,23 @@ fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
     config.bytes_in_flight = 2 * CHUNK;
     let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
     let mut e = Engine::new(config, archive).unwrap();
-    let before = polylogue_store::writer::record().sessions_composed_whole;
+    let before = polylogue_store::writer::record();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let composed = polylogue_store::writer::record().sessions_composed_whole - before;
+    let after = polylogue_store::writer::record();
+    let composed = after.sessions_composed_whole - before.sessions_composed_whole;
+    let batches = after.batches - before.batches;
+    // Batches ended because nothing more was coming (`Ended::NothingComing`).
+    let idle_ends = after.batches_ended[3] - before.batches_ended[3];
     let parts = lines.len() as u64 / CHUNK;
     assert!(parts >= 80, "{parts} parts of each file");
     assert!(
-        composed * 8 <= parts,
-        "the session was composed whole {composed} times over {parts} parts of each file"
+        composed <= batches,
+        "the session was composed whole {composed} times in {batches} batches"
+    );
+    assert!(
+        idle_ends <= 1,
+        "{idle_ends} batches ended as if nothing more were coming, over {parts} parts of each file"
     );
     assert_eq!(w.texts("copied").len(), MESSAGES);
 }
