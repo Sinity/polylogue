@@ -810,6 +810,10 @@ pub(crate) enum SendFailure {
     Unknown(String),
 }
 
+/// The callback a delivered prompt's failure is reported through: its
+/// delivery and the agent's error.
+pub(crate) type FailedCallback = Arc<dyn Fn(&str, String) + Send + Sync>;
+
 /// The callback that learns how many messages wait behind the running turn.
 pub(crate) type QueueChanged = Arc<dyn Fn(usize) + Send + Sync>;
 
@@ -827,6 +831,11 @@ struct StdioState {
     queued: VecDeque<(String, Option<String>)>,
     /// Reports the outcome of a queued message once it is sent or dropped.
     on_sent: Option<SendCallback>,
+    /// Reports a delivered prompt the harness then answered with an error.
+    on_failed: Option<FailedCallback>,
+    /// Failures that arrived before `on_failed` was given (the reader runs
+    /// from the hello on), reported once it is.
+    failed_early: Vec<(String, String)>,
     /// Claude Code: user messages written and not yet answered by a result;
     /// all but the first wait for the running turn.
     turns: usize,
@@ -998,6 +1007,20 @@ impl StdioState {
                     let id = &message["id"];
                     if self.prompts.contains(id) {
                         self.prompts.retain(|p| p != id);
+                        // A delivered prompt the agent answered with an
+                        // error ran and failed.
+                        if let (Some(error), Some(delivery)) = (
+                            message.get("error"),
+                            id.as_str()
+                                .and_then(|id| id.strip_prefix(DELIVERY_PROMPT_PREFIX)),
+                        ) {
+                            match &self.on_failed {
+                                Some(on_failed) => on_failed(delivery, error.to_string()),
+                                None => self
+                                    .failed_early
+                                    .push((delivery.to_owned(), error.to_string())),
+                            }
+                        }
                         // A finished prompt's permission requests are moot.
                         self.requests.clear();
                         if let Some((next, delivery)) = self.queued.pop_front() {
@@ -1072,6 +1095,8 @@ impl HostedStdio {
             prompts,
             queued: VecDeque::new(),
             on_sent: None,
+            on_failed: None,
+            failed_early: Vec::new(),
             turns,
             on_queue: None,
             queue_reported: 0,
@@ -1265,6 +1290,15 @@ impl HostedStdio {
             .0
             .locked()
             .write(&json!({"polylogue_host": {"stop": true}}));
+    }
+
+    /// Reports a delivered prompt the harness answered with an error.
+    pub(crate) fn on_failed(&self, on_failed: FailedCallback) {
+        let mut state = self.state.0.locked();
+        for (delivery, detail) in std::mem::take(&mut state.failed_early) {
+            on_failed(&delivery, detail);
+        }
+        state.on_failed = Some(on_failed);
     }
 
     /// Reports queued messages' outcomes through `on_sent`.

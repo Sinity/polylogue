@@ -330,8 +330,15 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
                 process_identified: true,
                 ..Default::default()
             };
+            let no_roots = |_: &polylogue_model::SessionId| None;
             let call = crate::operation::Caller::from_peer(
                 &registry,
+                &crate::wake::Checks {
+                    calling_process: None,
+                    registry: std::path::Path::new("/nonexistent"),
+                    host: &crate::inbox::Host::this(),
+                    root_of: &no_roots,
+                },
                 &caller,
                 via,
                 polylogue_store::cancellation::Cancellation::default(),

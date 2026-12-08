@@ -1257,12 +1257,19 @@ fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
     ))
 }
 
+/// Whether the harness process `process` has run Polylogue's hook: its
+/// spool file in `spool`, which the hook appends to as it runs, holds a line.
+pub(crate) fn ran_in(spool: &Path, process: &polylogue_model::live::ProcessIdentity) -> bool {
+    let key = spool::ProcessKey::from_identity(process.pid, Some(process));
+    std::fs::metadata(spool::path(spool, &key)).is_ok_and(|meta| meta.len() > 0)
+}
+
 /// Records `in_conversation` for each delivery this session's hook handed
 /// over that its own transcript now shows ([`handed_over::settle`]).
 fn in_conversation(startup: &Startup, session: &SessionId) {
     let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
     let settled = crate::mailbox::update_handed_over(&dir, session, false, |entries| {
-        let kept = handed_over::settle(entries, handed_over::transcript_after, |id| {
+        let settled = handed_over::settle(entries, handed_over::transcript_after, |id| {
             receipt(
                 startup,
                 id,
@@ -1270,7 +1277,7 @@ fn in_conversation(startup: &Startup, session: &SessionId) {
                 "in the recipient's transcript",
             )
         });
-        (kept, ())
+        (settled.kept, ())
     });
     if let Err(error) = settled {
         report("could not read the handed-over messages", &error);
@@ -1400,7 +1407,7 @@ fn permission_output(data: &Value) -> Option<Value> {
 mod environment;
 pub(crate) mod event_session;
 use event_session::EventUse;
-mod handed_over;
+pub(crate) mod handed_over;
 mod settings;
 pub use settings::{HarnessVersion, install, probe_version, settings_path};
 

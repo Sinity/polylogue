@@ -31,7 +31,7 @@ struct Process {
 #[derive(Clone)]
 enum OpenCall {
     /// The session its hook event belongs to for authorship.
-    Session(HookIdentity),
+    Session(HookCall),
     /// A call of `harness` whose session no rule decides: a subagent of a
     /// harness with no subagent rule, or one whose ID names no session.
     Undecided(Harness),
@@ -40,7 +40,7 @@ enum OpenCall {
 impl OpenCall {
     fn harness(&self) -> &Harness {
         match self {
-            Self::Session(identity) => &identity.session.harness,
+            Self::Session(call) => &call.identity.session.harness,
             Self::Undecided(harness) => harness,
         }
     }
@@ -78,6 +78,25 @@ struct Payload {
     agent_id: Option<String>,
 }
 
+/// The harness's hook record of an open tool call.
+#[derive(Clone, Debug)]
+pub struct HookCall {
+    /// The session the call belongs to for authorship: a subagent's own.
+    pub identity: HookIdentity,
+    /// The session the event names, whose process runs the call: a
+    /// subagent's parent.
+    pub process_session: AgentSession,
+}
+
+/// Who a call is by ([`OpenCalls::author`]).
+pub struct CallAuthor {
+    pub authorship: Authorship,
+    /// The session `self` names for the call.
+    pub session: Option<AgentSession>,
+    /// The harness's open tool call that decided it.
+    pub hook: Option<HookCall>,
+}
+
 impl OpenCalls {
     pub fn new(directory: PathBuf) -> Self {
         Self {
@@ -91,14 +110,18 @@ impl OpenCalls {
     /// it. A subagent's call is the subagent's; a call whose session no rule
     /// decides is the agent of its harness with no session, never the
     /// session its process started under (nor, for want of a harness, the
-    /// operator).
-    pub fn author(&self, caller: &CallerEvidence, via: Via) -> (Authorship, Option<AgentSession>) {
+    /// operator). The hook identity that decided it, if one did, comes with
+    /// it.
+    pub fn author(&self, caller: &CallerEvidence, via: Via) -> CallAuthor {
         let open = caller
             .harness_pid
             .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller));
+        let mut hook = None;
         let authorship = match open {
-            Some(OpenCall::Session(identity)) => {
-                command_surface::author_of(caller, via, Some(&identity))
+            Some(OpenCall::Session(call)) => {
+                let authorship = command_surface::author_of(caller, via, Some(&call.identity));
+                hook = Some(call);
+                authorship
             }
             Some(OpenCall::Undecided(harness)) => {
                 let undecided = CallerEvidence {
@@ -108,7 +131,11 @@ impl OpenCalls {
                     ambiguous_harness: false,
                     ..caller.clone()
                 };
-                return (command_surface::author_of(&undecided, via, None), None);
+                return CallAuthor {
+                    authorship: command_surface::author_of(&undecided, via, None),
+                    session: None,
+                    hook: None,
+                };
             }
             None => command_surface::author_of(caller, via, None),
         };
@@ -116,7 +143,11 @@ impl OpenCalls {
             Author::Agent(session) => Some(session.clone()),
             _ => caller.session.clone(),
         };
-        (authorship, session)
+        CallAuthor {
+            authorship,
+            session,
+            hook,
+        }
     }
 
     #[cfg(test)]
@@ -131,7 +162,7 @@ impl OpenCalls {
         caller: &CallerEvidence,
     ) -> Option<HookIdentity> {
         match self.open_call(key, caller)? {
-            OpenCall::Session(identity) => Some(identity),
+            OpenCall::Session(call) => Some(call.identity),
             OpenCall::Undecided(_) => None,
         }
     }
@@ -227,6 +258,12 @@ impl Process {
         // harness whose session that rule does not decide stays open as
         // undecided, so its author is not taken from the calling process.
         let harness = super::Harness::parse(&event.provider);
+        let agent_session = |session: &polylogue_model::SessionId| {
+            AgentSession::new(
+                Harness::new(session.origin().as_str().to_owned())?,
+                session.native().to_string(),
+            )
+        };
         let decided = harness
             .zip(event.session_id.or(event.payload.session_id))
             .and_then(|(harness, native)| {
@@ -236,20 +273,20 @@ impl Process {
                 let session = super::event_session::session_for(
                     super::EventUse::Authorship,
                     harness,
-                    root,
+                    root.clone(),
                     agent.as_deref(),
                 )?;
-                AgentSession::new(
-                    Harness::new(session.origin().as_str().to_owned())?,
-                    session.native().to_string(),
-                )
+                Some((agent_session(&session)?, agent_session(&root)?))
             });
         let identity = match decided {
-            Some(session) => Some(OpenCall::Session(HookIdentity {
-                harness_pid: event.harness_pid,
-                tool_call_id: tool.clone(),
-                session,
-                agent_id: None,
+            Some((session, process_session)) => Some(OpenCall::Session(HookCall {
+                identity: HookIdentity {
+                    harness_pid: event.harness_pid,
+                    tool_call_id: tool.clone(),
+                    session,
+                    agent_id: None,
+                },
+                process_session,
             })),
             None => harness
                 .and_then(|harness| Harness::new(harness.origin().to_owned()))

@@ -13,6 +13,8 @@ pub struct Caller {
     /// Computed once from the peer's evidence and the channel; its `via`
     /// is the channel that carried the request.
     pub authorship: Authorship,
+    /// Whether it may wake or start a session ([`crate::wake`]).
+    pub wake: polylogue_reading::operation::Wake,
     pub calling_session: Option<String>,
     /// The caller's working directory, against which relative paths
     /// resolve; HTTP callers have none and name absolute paths.
@@ -33,19 +35,24 @@ pub struct Caller {
 
 impl Caller {
     /// A caller whose author is computed from the peer's facts, how it came,
-    /// and the open tool call of the peer's harness, if one matches.
+    /// and the open tool call of the peer's harness, if one matches; whether
+    /// it may wake a session is checked against the harnesses' own records.
     pub fn from_peer(
         open_calls: &crate::hook::open_calls::OpenCalls,
+        checks: &crate::wake::Checks<'_>,
         evidence: &command_surface::CallerEvidence,
         via: command_surface::Via,
         stop: Cancellation,
     ) -> Self {
         // `self` names the session the call is the author of: a subagent's
         // call is the subagent's, not the process's starting session.
-        let (authorship, calling_session) = open_calls.author(evidence, via);
+        let called = open_calls.author(evidence, via);
+        let authorship: Authorship = called.authorship.into();
+        let wake = crate::wake::decide(evidence, called.hook.as_ref(), &authorship, checks);
         Self {
-            authorship: authorship.into(),
-            calling_session: calling_session.as_ref().map(ToString::to_string),
+            authorship,
+            wake,
+            calling_session: called.session.as_ref().map(ToString::to_string),
             cwd: None,
             stop,
             outer_deadline: None,
@@ -66,6 +73,7 @@ impl Caller {
                 None,
             )
             .into(),
+            wake: polylogue_reading::operation::Wake::default(),
             calling_session: None,
             cwd: None,
             stop,
@@ -96,6 +104,7 @@ impl Caller {
             invocation.at = at;
         }
         invocation
+            .with_wake(self.wake.clone())
             .with_accepted_request(Some(Arc::new(request.clone())))
             .with_calling_session(self.calling_session.clone())
             .with_working_directory(self.cwd.clone())

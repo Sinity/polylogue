@@ -112,8 +112,19 @@ pub(crate) fn identity(pid: u32) -> Option<ProcessIdentity> {
     })
 }
 
+/// The process identity of `pid` now, on this boot, when it runs: a zombie
+/// has exited and answers nothing.
+pub(crate) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
+    let stat = stat(Path::new("/proc"), pid).filter(|stat| !stat.zombie)?;
+    Some(ProcessIdentity {
+        boot: boot_id()?,
+        pid,
+        start: stat.start,
+    })
+}
+
 /// When this boot started, in milliseconds, from `btime` in `/proc/stat`.
-fn boot_time_ms() -> Option<i64> {
+pub(crate) fn boot_time_ms() -> Option<i64> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let seconds: i64 = text
         .lines()

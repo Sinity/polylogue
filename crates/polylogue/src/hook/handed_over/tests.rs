@@ -11,22 +11,28 @@ fn hook_context(text: &str) -> String {
 }
 
 /// Only an item the harness inserted into the session's own conversation
-/// shows a delivery: its hook context or a user turn. The same reference in
-/// a tool result, a queued prompt, a hook's printed output or a side
+/// shows a delivery: its hook context or the user turn it made of a message
+/// its inbox took (origin `peer`). The same reference in a tool result, a
+/// queued prompt, a hook's printed output, a typed prompt or a side
 /// conversation shows nothing.
 #[test]
 fn only_harness_inserted_items_show_a_delivery() {
     let ids = vec!["d1".to_owned()];
     let message = "Message from operator (delivery:d1, annotation:a1):\nrebase";
     assert_eq!(shown(&hook_context(message), &ids), ["d1"]);
-    let user_turn = line(json!({"type": "user", "message": {"role": "user", "content": message}}));
+    let peer = json!({"kind": "peer", "from": "unknown", "verifiedPeerPid": 4242});
+    let user_turn = line(json!({"type": "user", "isMeta": true, "origin": peer,
+        "message": {"role": "user", "content": format!("Another Claude session sent a message:\n{message}")}}));
     assert_eq!(shown(&user_turn, &ids), ["d1"]);
-    let user_blocks = line(json!({"type": "user", "message": {"role": "user",
-        "content": [{"type": "text", "text": message}]}}));
+    let user_blocks = line(
+        json!({"type": "user", "origin": peer, "message": {"role": "user",
+        "content": [{"type": "text", "text": format!("Another Claude session sent a message:\n{message}")}]}}),
+    );
     assert_eq!(shown(&user_blocks, &ids), ["d1"]);
     let not_shown = [
         line(json!({"type": "user", "message": {"role": "user",
             "content": [{"type": "tool_result", "tool_use_id": "t1", "content": message}]}})),
+        line(json!({"type": "user", "message": {"role": "user", "content": message}})),
         line(json!({"type": "queue-operation", "operation": "enqueue", "content": message})),
         line(
             json!({"type": "attachment", "attachment": {"type": "hook_success", "stdout": message}}),
@@ -43,16 +49,62 @@ fn only_harness_inserted_items_show_a_delivery() {
     }
 }
 
-/// A reference names one delivery: `delivery:r-1` is not shown by a text
-/// naming `delivery:r-10`, nor by a longer word ending in `delivery`.
+/// A message is shown by its own header only: the header of `delivery:r-1`
+/// is not that of `r-10`, `r` or `r.1`.
 #[test]
-fn a_reference_is_matched_as_a_whole_token() {
-    assert!(names_delivery("see delivery:r-1, then", "r-1"));
-    assert!(names_delivery("delivery:r-1\nnext", "r-1"));
-    assert!(names_delivery("(delivery:r-1)", "r-1"));
-    assert!(!names_delivery("see delivery:r-10, then", "r-1"));
-    assert!(!names_delivery("redelivery:r-1", "r-1"));
-    assert!(names_delivery("delivery:r-10 and delivery:r-1.", "r-1"));
+fn a_header_names_one_delivery() {
+    let header = |id: &str| message_header("operator", id, "annotation:a1");
+    let context = |id: &str| hook_context(&format!("{}\nrebase", header(id)));
+    let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        shown(&context("r-1"), &ids(&["r-1", "r-10", "r", "r.1"])),
+        ["r-1"]
+    );
+    assert_eq!(
+        shown(&context("r.1:2"), &ids(&["r", "r.1", "r.1:2"])),
+        ["r.1:2"]
+    );
+}
+
+/// A later item that only quotes a delivery's reference shows nothing,
+/// though the harness inserted it: a subagent's report or another
+/// session's message (peer turns without Polylogue's header at the start
+/// of their message), a peer turn with no socket peer verified, or a hook
+/// context (a brief, another message) that mentions the reference inside a
+/// block. A hook context whose later block is the message shows it.
+#[test]
+fn a_later_item_quoting_a_reference_shows_nothing() {
+    let ids = vec!["d1".to_owned()];
+    let message = format!(
+        "{}\nrebase",
+        message_header("operator", "d1", "annotation:a1")
+    );
+    let quoting = [
+        line(json!({"type": "user", "isMeta": true,
+            "origin": {"kind": "peer", "from": "general-purpose", "senderTaskId": "t1",
+                "body": "done; see delivery:d1"},
+            "message": {"role": "user", "content": "Another Claude session sent a message:\n<agent-message from=\"general-purpose\">\ndone; see delivery:d1"}})),
+        line(json!({"type": "user", "isMeta": true,
+            "origin": {"kind": "peer", "from": "uds:/run/user/1000/cc-socks/9.sock",
+                "verifiedPeerPid": 9, "body": format!("about this one:\n{message}")},
+            "message": {"role": "user", "content": "Another Claude session sent a message:\n<cross-session-message>"}})),
+        line(json!({"type": "user", "isMeta": true,
+            "origin": {"kind": "peer", "from": "unknown"},
+            "message": {"role": "user", "content": format!("Another Claude session sent a message:\n{message}")}})),
+        hook_context("[polylogue brief delivery:b1]\nOpen deliveries: delivery:d1 (unknown)"),
+        hook_context(&format!(
+            "{}\nwhat became of\n{message}",
+            message_header("operator", "d2", "annotation:a2")
+        )),
+    ];
+    for item in quoting {
+        assert!(shown(&item, &ids).is_empty(), "{item}");
+    }
+    let joined = hook_context(&format!(
+        "{}\nfirst\n\n{message}",
+        message_header("operator", "d2", "annotation:a2")
+    ));
+    assert_eq!(shown(&joined, &ids), ["d1"]);
 }
 
 fn note(transcript: &Path, offset: u64, ids: &[&str]) -> HandedOver {
@@ -69,14 +121,15 @@ fn note(transcript: &Path, offset: u64, ids: &[&str]) -> HandedOver {
 fn a_reference_before_the_hand_over_shows_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s1.jsonl");
-    let before = hook_context("an older note naming delivery:d1");
+    let before = hook_context(&message_header("operator", "d1", "annotation:a1"));
     std::fs::write(&path, &before).unwrap();
     let offset = before.len() as u64;
     let mut recorded = Vec::new();
     let kept = settle(vec![note(&path, offset, &["d1"])], transcript_after, |id| {
         recorded.push(id.to_owned());
         true
-    });
+    })
+    .kept;
     assert!(recorded.is_empty());
     assert_eq!(kept, [note(&path, offset, &["d1"])]);
 }
@@ -89,22 +142,25 @@ fn an_unrecorded_confirmation_and_a_missing_transcript_keep_the_note() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s1.jsonl");
     let missing = settle(vec![note(&path, 0, &["d1"])], transcript_after, |_| true);
-    assert_eq!(missing, [note(&path, 0, &["d1"])]);
-    let shown_line = hook_context("Message (delivery:d1, annotation:a1)");
+    assert!(!missing.complete, "a transcript not read");
+    assert_eq!(missing.kept, [note(&path, 0, &["d1"])]);
+    let shown_line = hook_context(&message_header("operator", "d1", "annotation:a1"));
     std::fs::write(&path, &shown_line).unwrap();
-    let failed = settle(missing, transcript_after, |_| false);
+    let failed = settle(missing.kept, transcript_after, |_| false);
+    assert!(!failed.complete, "a confirmation not recorded");
     assert_eq!(
-        failed,
+        failed.kept,
         [note(&path, 0, &["d1"])],
         "the position stays before the line"
     );
     let mut recorded = Vec::new();
-    let settled = settle(failed, transcript_after, |id| {
+    let settled = settle(failed.kept, transcript_after, |id| {
         recorded.push(id.to_owned());
         true
     });
     assert_eq!(recorded, ["d1"]);
-    assert!(settled.is_empty());
+    assert!(settled.complete);
+    assert!(settled.kept.is_empty());
 }
 
 /// A subagent whose file was not there at the hand-over is found under one
@@ -120,35 +176,39 @@ fn a_subagent_transcript_is_found_where_it_appears() {
     assert_eq!(located(&recorded), run.join("agent-a1.jsonl"));
 }
 
-/// Not yet: a user item the harness wrote for the transcript only (a
-/// compaction summary, a transcript-only record) is shown as a user turn.
+/// A user item the harness wrote for the transcript only (a compaction
+/// summary, a transcript-only record) shows nothing, even from a peer.
 #[test]
-#[ignore = "transcript-only and compaction-summary user records still count; fixed with the native routes"]
 fn transcript_only_user_records_show_nothing() {
     let ids = vec!["d1".to_owned()];
     for flag in ["isCompactSummary", "isVisibleInTranscriptOnly"] {
         let mut item = serde_json::json!({"type": "user",
-            "message": {"role": "user", "content": "notes naming delivery:d1"}});
+            "origin": {"kind": "peer", "verifiedPeerPid": 9},
+            "message": {"role": "user", "content": format!("Another Claude session sent a message:\n{}", message_header("operator", "d1", "annotation:a1"))}});
         item[flag] = serde_json::json!(true);
         assert!(shown(&line(item), &ids).is_empty(), "{flag}");
     }
 }
 
-/// Not yet: a person's own prompt that quotes a reference is taken for the
-/// harness inserting the delivery.
+/// A person's own prompt that quotes a reference is no insertion by the
+/// harness: it has no peer origin.
 #[test]
-#[ignore = "a human prompt quoting the reference still counts; the inserted item must be told from typed text, fixed with the native routes"]
 fn a_typed_prompt_quoting_a_reference_shows_nothing() {
     let typed = line(serde_json::json!({"type": "user", "userType": "external",
-        "message": {"role": "user", "content": "what happened to delivery:d1?"}}));
+        "message": {"role": "user", "content": "Message from operator (delivery:d1, annotation:a1):\nwhat happened?"}}));
     assert!(shown(&typed, &["d1".to_owned()]).is_empty());
 }
 
-/// Not yet: an ID followed by `.` or `:` and more of a longer ID matches
-/// the shorter one.
+/// A session's transcript not there at the hand-over is found under any
+/// project directory once it appears, the harness may name its project
+/// directory otherwise than the one derived from the session's directory.
 #[test]
-#[ignore = "IDs may contain dots and colons, so the token boundary must be the ID set's own; fixed with the native routes"]
-fn a_longer_dotted_or_colon_id_does_not_name_a_shorter_one() {
-    assert!(!names_delivery("see delivery:r.1 now", "r"));
-    assert!(!names_delivery("see delivery:r:1 now", "r"));
+fn a_sessions_transcript_is_found_under_any_project_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = dir.path().join("projects/-home-op-work/s1.jsonl");
+    assert_eq!(located(&recorded), recorded);
+    let actual = dir.path().join("projects/-home-op-work-1a2b3c");
+    std::fs::create_dir_all(&actual).unwrap();
+    std::fs::write(actual.join("s1.jsonl"), "").unwrap();
+    assert_eq!(located(&recorded), actual.join("s1.jsonl"));
 }

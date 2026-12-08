@@ -1,94 +1,140 @@
-//! Evidence that a delivery a hook handed over entered its addressee's
-//! conversation: the delivery's reference, as a whole token, in an item the
+//! Evidence that a delivery handed over to a session (by its hook, or
+//! through its inbox) entered its addressee's conversation: an item the
 //! harness itself inserted into the addressee's own transcript after the
-//! hand-over (the hook context it attached, or a user turn). A reference in a
-//! tool result, a queued but not dequeued prompt, a hook's printed output, a
-//! side conversation, or before the hand-over is no such evidence.
+//! hand-over that carries the delivery's message, recognised by the item's
+//! structure and by Polylogue's header ([`message_header`]) at the start of
+//! the message. The item is the hook context the harness attached, or the
+//! user turn its inbox made of a message from another process. A reference
+//! anywhere else (a tool result, a queued but not dequeued prompt, a hook's
+//! printed output, a side conversation, a prompt a person typed, a
+//! subagent's report, a later message or brief that quotes the reference, a
+//! record kept for the transcript only, or anything before the hand-over)
+//! is no such evidence.
 use crate::mailbox::HandedOver;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The texts a Claude Code transcript line carries into the model's
-/// conversation as the harness's own insertion: a hook's additional
-/// context, or a user turn's text (a tool result is the tool's output, not
-/// an insertion). A side conversation's lines carry none for the session.
-fn inserted_texts(line: &Value) -> Vec<&str> {
-    fn strings(value: &Value) -> Vec<&str> {
-        match value {
-            Value::String(text) => vec![text.as_str()],
-            Value::Array(items) => items
-                .iter()
-                .filter_map(|item| match item {
-                    Value::String(text) => Some(text.as_str()),
-                    Value::Object(block) if block.get("type") == Some(&Value::from("text")) => {
-                        block.get("text").and_then(Value::as_str)
-                    }
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-    if line["isSidechain"] == true {
-        return Vec::new();
-    }
-    match line["type"].as_str() {
-        Some("attachment") if line["attachment"]["type"] == "hook_additional_context" => {
-            strings(&line["attachment"]["content"])
-        }
-        Some("user") => strings(&line["message"]["content"]),
+/// The first line of a message Polylogue hands to a session: who sent it,
+/// its delivery, and the message annotation's family.
+pub(crate) fn message_header(author: &str, delivery: &str, family: &str) -> String {
+    format!("Message from {author} (delivery:{delivery}, {family}):")
+}
+
+/// Whether `line` is [`message_header`] for the delivery `id`.
+fn is_message_header(line: &str, id: &str) -> bool {
+    line.starts_with("Message from ")
+        && line.ends_with("):")
+        && line.contains(&format!(" (delivery:{id}, "))
+}
+
+/// The texts of a message's content: a string, or its text blocks.
+fn strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(block) if block.get("type") == Some(&Value::from("text")) => {
+                    block.get("text").and_then(Value::as_str)
+                }
+                _ => None,
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
 
-/// Whether `text` names `delivery:<id>` as a whole reference: the ID is not
-/// the start of a longer ID (`…-1` inside `…-10`), and `delivery` is not the
-/// end of a longer word.
-pub(crate) fn names_delivery(text: &str, id: &str) -> bool {
-    let reference = format!("delivery:{id}");
-    let id_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    text.match_indices(&reference).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + reference.len()..].chars().next();
-        !before.is_some_and(id_char) && !after.is_some_and(id_char)
-    })
+/// Whether a Claude Code transcript line is an item the harness inserted
+/// into the session's own conversation carrying the message of delivery
+/// `id`:
+/// - a hook's additional context in which a block (the start of the
+///   context, or a part after a blank line, as the hook joins the messages
+///   it hands over) begins with the message's header;
+/// - a user turn the harness's inbox made of a message from another
+///   process (`origin.kind` `peer`, with the socket peer it verified),
+///   whose message (`origin.body`, or the content after the harness's
+///   first line) begins with the header. Polylogue writes plain messages,
+///   so its own are never another session's report or envelope.
+///
+/// A side conversation's lines, a compaction summary and a record kept for
+/// the transcript only are no turn put before the model as sent.
+fn carries(line: &Value, id: &str) -> bool {
+    if line["isSidechain"] == true
+        || line["isCompactSummary"] == true
+        || line["isVisibleInTranscriptOnly"] == true
+    {
+        return false;
+    }
+    let first_line_is_header = |text: &str| {
+        text.lines()
+            .next()
+            .is_some_and(|first| is_message_header(first, id))
+    };
+    match line["type"].as_str() {
+        Some("attachment") if line["attachment"]["type"] == "hook_additional_context" => {
+            strings(&line["attachment"]["content"])
+                .into_iter()
+                .any(|text| {
+                    std::iter::once(text)
+                        .chain(text.match_indices("\n\n").map(|(at, _)| &text[at + 2..]))
+                        .any(first_line_is_header)
+                })
+        }
+        Some("user")
+            if line["origin"]["kind"] == "peer" && line["origin"]["verifiedPeerPid"].is_u64() =>
+        {
+            match line["origin"]["body"].as_str() {
+                Some(body) => first_line_is_header(body),
+                None => strings(&line["message"]["content"])
+                    .into_iter()
+                    .filter_map(|text| text.split_once('\n').map(|(_, message)| message))
+                    .any(first_line_is_header),
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The deliveries among `ids` that the complete transcript lines `lines`
 /// show inserted into the conversation.
 pub(crate) fn shown<'a>(lines: &str, ids: &'a [String]) -> Vec<&'a str> {
-    let texts: Vec<Value> = lines
+    let items: Vec<Value> = lines
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
     ids.iter()
-        .filter(|id| {
-            texts
-                .iter()
-                .flat_map(inserted_texts)
-                .any(|text| names_delivery(text, id))
-        })
+        .filter(|id| items.iter().any(|item| carries(item, id)))
         .map(String::as_str)
         .collect()
 }
 
-/// The transcript a note watches: its recorded path, or, for a subagent
-/// whose file was not there at the hand-over, the same file under one of
-/// the session's workflow directories.
+/// The transcript a note watches: its recorded path, or, where the file
+/// was not there at the hand-over, the same file where it appears: for a
+/// subagent under one of the session's workflow directories, for a
+/// session under any project directory (the recorded one is derived from
+/// the session's directory, and the harness may name its project
+/// directory otherwise).
 pub(crate) fn located(recorded: &Path) -> PathBuf {
     if recorded.exists() {
         return recorded.to_owned();
     }
     let found = (|| {
         let file = recorded.file_name()?;
-        let subagents = recorded.parent()?;
-        if subagents.file_name()? != "subagents" {
-            return None;
-        }
-        std::fs::read_dir(subagents.join("workflows"))
+        let parent = recorded.parent()?;
+        let candidates = if parent.file_name()? == "subagents" {
+            parent.join("workflows")
+        } else {
+            let projects = parent.parent()?;
+            if projects.file_name()? != "projects" {
+                return None;
+            }
+            projects.to_owned()
+        };
+        std::fs::read_dir(candidates)
             .ok()?
             .filter_map(Result::ok)
-            .map(|run| run.path().join(file))
+            .map(|directory| directory.path().join(file))
             .find(|path| path.exists())
     })();
     found.unwrap_or_else(|| recorded.to_owned())
@@ -110,6 +156,13 @@ pub(crate) fn transcript_after(path: &Path, offset: u64) -> std::io::Result<(Str
     Ok((String::from_utf8_lossy(&bytes).into_owned(), read_to))
 }
 
+/// What [`settle`] left: the notes still waiting, and whether every note's
+/// transcript was read and every delivery it showed was recorded.
+pub(crate) struct Settled {
+    pub kept: Vec<HandedOver>,
+    pub complete: bool,
+}
+
 /// Settles what the notes' transcripts now show: each delivery shown is
 /// handed to `record`, and goes from its note once `record` took it. A note
 /// whose transcript cannot be read now waits as it is. Its position moves
@@ -119,10 +172,23 @@ pub(crate) fn settle(
     entries: Vec<HandedOver>,
     read: impl Fn(&Path, u64) -> std::io::Result<(String, u64)>,
     mut record: impl FnMut(&str) -> bool,
-) -> Vec<HandedOver> {
+) -> Settled {
     let mut kept = Vec::new();
+    let mut complete = true;
+    // Each transcript is looked for once per pass, and a note follows its
+    // transcript to where it was found, so the next pass finds it with one
+    // `stat`.
+    let mut found = std::collections::BTreeMap::<PathBuf, PathBuf>::new();
     for mut entry in entries {
-        let Ok((lines, read_to)) = read(&located(&entry.transcript), entry.offset) else {
+        let path = found
+            .entry(entry.transcript.clone())
+            .or_insert_with(|| located(&entry.transcript))
+            .clone();
+        if path.exists() {
+            entry.transcript = path;
+        }
+        let Ok((lines, read_to)) = read(&entry.transcript, entry.offset) else {
+            complete = false;
             kept.push(entry);
             continue;
         };
@@ -139,6 +205,7 @@ pub(crate) fn settle(
             unrecorded |= !recorded;
             !recorded
         });
+        complete &= !unrecorded;
         if !unrecorded {
             entry.offset = read_to;
         }
@@ -146,7 +213,7 @@ pub(crate) fn settle(
             kept.push(entry);
         }
     }
-    kept
+    Settled { kept, complete }
 }
 
 #[cfg(test)]

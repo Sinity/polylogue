@@ -416,6 +416,12 @@ impl Call {
         self.caller.authorship = authorship;
         self
     }
+    /// Whether the caller may wake or start a session, as the transport
+    /// would establish it from the calling process.
+    pub(crate) fn wake(mut self, wake: polylogue_reading::operation::Wake) -> Self {
+        self.caller.wake = wake;
+        self
+    }
     /// Sent by the operator: the author the daemon computes for a command
     /// line with a controlling terminal and no harness identity.
     pub(crate) fn by_operator(self) -> Self {

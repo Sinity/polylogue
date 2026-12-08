@@ -1,7 +1,58 @@
-use super::{cli, json, line, printed_cli, query_rows, start_daemon_with, wait_status};
+use super::{json, line, query_rows, start_daemon_with, wait_status};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::{Command, Output};
+
+/// The session these commands run in: waking and starting sessions is for
+/// the operator's terminal and identified local agent sessions, so they run
+/// as a tool call of an agent session whose harness process this test
+/// process stands for, with the registry record Claude Code keeps for it
+/// (pid, start time, session, written now).
+const CALLER: &str = "e2e-caller";
+
+fn as_agent(env: &crate::Fixture, command: &mut Command) {
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let start = stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .unwrap()
+        .to_owned();
+    let registry = env.sandbox().home().join(".claude/sessions");
+    std::fs::create_dir_all(&registry).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    std::fs::write(
+        registry.join(format!("{pid}.json")),
+        json!({"pid": pid, "sessionId": CALLER, "procStart": start, "updatedAt": now as u64})
+            .to_string(),
+    )
+    .unwrap();
+    command
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", CALLER);
+}
+
+fn cli(env: &crate::Fixture, args: &[&str]) -> Output {
+    let mut command = env.command();
+    as_agent(env, &mut command);
+    command.args(args).output().unwrap()
+}
+
+fn printed_cli(env: &crate::Fixture, line: &str) -> Output {
+    let mut shell = Command::new("sh");
+    env.environment(&mut shell);
+    as_agent(env, &mut shell);
+    let script = format!("polylogue() {{ \"$POLYLOGUE_TEST_BINARY\" \"$@\"; }}\n{line}");
+    shell
+        .env("POLYLOGUE_TEST_BINARY", crate::BIN)
+        .args(["-c", &script])
+        .output()
+        .unwrap()
+}
 
 fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::Daemon) {
     let home = root.join("home");
@@ -548,7 +599,9 @@ fn first_turns(root: &Path) -> usize {
 
 /// Starts `start --request-id ID` without waiting for its answer.
 fn start_in_background(env: &crate::Fixture, root: &Path, id: &str) -> std::process::Child {
-    env.command()
+    let mut command = env.command();
+    as_agent(env, &mut command);
+    command
         .args([
             "--json",
             "--request-id",
@@ -790,12 +843,18 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
     let outcome = || delivery_outcome(&env, &delivery)[0]["outcome"].clone();
     assert_eq!(outcome(), "delivered");
 
-    // The reference in a subagent's transcript, then an event of the
+    let context = serde_json::from_str::<Value>(printed.trim()).unwrap()["hookSpecificOutput"]
+        ["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The context in a subagent's transcript, then an event of the
     // subagent and one of s1 itself: neither is evidence for s1.
     append(
         &child,
-        &json!({"type": "attachment", "content": format!("Message (delivery:{delivery})")})
-            .to_string(),
+        &json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
+            "content": [&context]}})
+        .to_string(),
     );
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, Some("a1"));
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
@@ -805,7 +864,7 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
     append(
         &main,
         &json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
-            "content": [format!("Message from operator (delivery:{delivery})")]}})
+            "content": [&context]}})
         .to_string(),
     );
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
@@ -860,4 +919,27 @@ fn the_change_feed_carries_deliveries_and_their_outcomes() {
     );
     let (_, after_outcome) = feed(Some(&recorded));
     assert!(after_outcome.contains(&delivery), "{after_outcome:?}");
+}
+
+/// A command line with no terminal and no harness behind it (a script)
+/// starts no session, while the same command from an identified local
+/// agent session does (session-control.md, who may wake a session).
+#[test]
+fn a_script_starts_no_session() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 3\n");
+    let args = ["--json", "start", "Plan the release", "--in", "claude-code"];
+    let script = super::cli(&env, &args);
+    assert_eq!(script.status.code(), Some(3), "{script:?}");
+    let refused = json(&script);
+    assert_eq!(refused["error"]["kind"], "refused", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("unsupported: waking or starting a session is for"),
+        "{refused}"
+    );
+    // The agent's start gets as far as the harness, which exits.
+    assert_eq!(cli(&env, &args).status.code(), Some(4));
 }

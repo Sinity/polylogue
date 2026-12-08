@@ -42,7 +42,9 @@ impl Verb for Send {
                     match acts::role_instance(d, name, now)? {
                         Some(session) => session,
                         None => {
-                            let delivery = if acts::role_cwd(d, name)?.is_some() {
+                            let delivery = if let Err(why) = acts::may_wake(call.invocation) {
+                                format!("refused: unsupported: {why}")
+                            } else if acts::role_cwd(d, name)?.is_some() {
                                 "hosted".to_owned()
                             } else {
                                 format!(
@@ -66,7 +68,12 @@ impl Verb for Send {
                 }
                 let delivery =
                     would_reach(call, &session, SessionAct::Send { live: several }, several, |_, way| {
-                        channel_words(way).to_owned()
+                        match (way, acts::may_wake(call.invocation)) {
+                            (Channel::Inbox | Channel::Resume, Err(why)) => {
+                                format!("refused: unsupported: {why}")
+                            }
+                            _ => channel_words(way).to_owned(),
+                        }
                     })?;
                 Ok(format!(
                     "would send {:?} to {target}: {delivery}",
@@ -84,6 +91,9 @@ fn channel_words(way: Channel) -> &'static str {
         Channel::Protocol => "hosted",
         Channel::Hook => "mailbox",
         Channel::Resume => "resumed headlessly",
+        Channel::Inbox => {
+            "the session's inbox socket, which wakes an idle session and acknowledges nothing"
+        }
     }
 }
 
@@ -100,13 +110,20 @@ fn would_reach(
     let d = call.daemon;
     let now = d.config.requests.now().unix_ms();
     Ok(match acts::session_state(d, session, now)? {
-        Some(reach) if only_running && !reach.state.running() && !reach.subagent => {
-            format!("skipped: {}", reach.state.as_str())
+        Some(reach) => {
+            let probe = reach.probe(&d.acts, session);
+            if only_running
+                && !polylogue_model::live::channel::runs(reach.state, &probe)
+                && !reach.subagent
+            {
+                format!("skipped: {}", reach.state.as_str())
+            } else {
+                match channel(act, reach.state, &probe) {
+                    Ok(way) => describe(&reach.facts, way),
+                    Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
+                }
+            }
         }
-        Some(reach) => match channel(act, reach.state, &reach.probe(&d.acts, session)) {
-            Ok(way) => describe(&reach.facts, way),
-            Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
-        },
         None if only_running => "skipped: ended".to_owned(),
         None => "refused: session missing".to_owned(),
     })

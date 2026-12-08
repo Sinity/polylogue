@@ -110,11 +110,25 @@ fn acts_dry_run_reports_channels_and_permissions() {
     let report = crate::test_answers::ok(Call::new("rows", json!({
         "selection": "session:claude-code:s1", "dry_run": true,
         "steps": [{"verb": "send", "text": "continue"}, {"verb": "answer", "value": "allow"}, {"verb": "interrupt"}],
-    })).id("acts-dry").answer(&d.daemon));
+    })).id("acts-dry").wake(polylogue_reading::operation::Wake::Operator).answer(&d.daemon));
     let steps = report["reply"]["steps"].as_array().unwrap();
     assert_eq!(
         steps[0]["outcome"]["would"],
         "would send \"continue\" to claude-code:s1: resumed headlessly"
+    );
+    // A caller that may not wake a session is told so before it sends.
+    let refused = crate::test_answers::ok(
+        Call::new(
+            "rows",
+            json!({"selection": "session:claude-code:s1", "dry_run": true,
+                "steps": [{"verb": "send", "text": "continue"}]}),
+        )
+        .id("acts-dry-refused")
+        .answer(&d.daemon),
+    );
+    assert_eq!(
+        refused["reply"]["steps"][0]["outcome"]["would"],
+        "would send \"continue\" to claude-code:s1: refused: unsupported: waking or starting a session is for the operator's command line and agent sessions on this machine: no calling process was identified"
     );
     assert_eq!(
         steps[1]["outcome"]["would"],

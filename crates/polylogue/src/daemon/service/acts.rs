@@ -22,7 +22,7 @@ use command_surface::{Answer, TextStyle};
 use polylogue_model::live::channel::{Channel, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserOutcome, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, SessionId};
-use polylogue_reading::operation::Invocation;
+use polylogue_reading::operation::{Invocation, Wake};
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -372,17 +372,14 @@ pub(crate) fn role_instance(
         if !instructed {
             continue;
         }
-        // A session just started has no live events yet; its open
-        // connection says it runs. Live state that is not settled may hide
-        // a running instance, so it counts as running, and so does one the
-        // index has not taken in while it catches up: a second instance
-        // starts only once the first has stopped by settled live state.
-        let running = d.acts.is_hosted(&id)
-            || match reader.live_state(&started.session, now)? {
-                Some(s) => !live_settled(d, &s) || s.view.state.running(),
-                None => d.status_snapshot.catching_up(),
-            };
-        if running {
+        // A second instance starts only once the first is known to have
+        // stopped; an instance the index has not taken in yet, with the
+        // index caught up, never ran.
+        let state = reader.live_state(&started.session, now)?;
+        if !matches!(
+            running(d, &id, state.as_ref()),
+            Running::Stopped | Running::Absent
+        ) {
             return Ok(Some(id));
         }
     }
@@ -448,6 +445,61 @@ pub(crate) struct Reach {
     pub subagent: bool,
     /// Its live state is settled ([`live_settled`]).
     pub settled: bool,
+}
+
+/// Whether a session runs, as every act that would resume it or start
+/// another instance in its place asks: by its harness's own live record
+/// when there is one (a live record is found only for a running process,
+/// whatever the archive's lagging state says), by its open hosted
+/// connection, and otherwise by its live state once settled.
+#[derive(Debug)]
+pub(crate) enum Running {
+    /// The harness's own live record names it ([`crate::inbox::find`]).
+    LiveRecord(crate::inbox::Inbox),
+    /// Polylogue hosts it.
+    Hosted,
+    /// Its settled live state says it runs.
+    Archive,
+    /// Its settled live state says it stopped.
+    Stopped,
+    /// Its live state is not settled: it may be running.
+    Unsettled,
+    /// No live state, with the index caught up.
+    Absent,
+}
+
+pub(crate) fn running(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+) -> Running {
+    match running_apart_from_hosting(d, session, state) {
+        Running::LiveRecord(inbox) => Running::LiveRecord(inbox),
+        _ if d.acts.is_hosted(session) => Running::Hosted,
+        other => other,
+    }
+}
+
+/// [`running`] leaving out Polylogue's own hosting: what letting go of a
+/// hosted session's connection asks, since that connection is what makes
+/// it hosted.
+fn running_apart_from_hosting(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+) -> Running {
+    if let Some(inbox) =
+        crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
+    {
+        return Running::LiveRecord(inbox);
+    }
+    match state {
+        Some(state) if !live_settled(d, state) => Running::Unsettled,
+        Some(state) if state.view.state.running() => Running::Archive,
+        Some(_) => Running::Stopped,
+        None if d.status_snapshot.catching_up() => Running::Unsettled,
+        None => Running::Absent,
+    }
 }
 
 /// Whether a session's live state is settled: its summary does not wait to
@@ -519,21 +571,21 @@ pub(crate) fn session_state(
 /// not settled may be running, and is refused `session_unsettled`
 /// (`polylogue_model::live::channel::resumable`).
 pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(), Failure> {
-    let Some(reach) = session_state(d, session, now(d))? else {
-        return Ok(());
+    let state = d.reads.reader()?.live_state(&session.to_string(), now(d))?;
+    let how = match running(d, session, state.as_ref()) {
+        Running::Stopped | Running::Absent => return Ok(()),
+        Running::Unsettled => {
+            return Err(Failure::refused(
+                "session_unsettled: its live state is not settled yet and it may be running; resume it once it is",
+            ));
+        }
+        Running::LiveRecord(_) => "running by its harness's own record",
+        Running::Hosted => "hosted here",
+        Running::Archive => state.as_ref().map_or("running", |s| s.view.state.as_str()),
     };
-    if reach.state.running() {
-        return Err(Failure::refused(format!(
-            "session_running: the session is {}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`",
-            reach.state.as_str()
-        )));
-    }
-    if !polylogue_model::live::channel::resumable(reach.state, reach.settled) {
-        return Err(Failure::refused(
-            "session_unsettled: its live state is not settled yet and it may be running; resume it once it is",
-        ));
-    }
-    Ok(())
+    Err(Failure::refused(format!(
+        "session_running: the session is {how}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`"
+    )))
 }
 
 /// Submits a new hosted message and records the result before confirming
@@ -598,6 +650,116 @@ fn protocol_send(
         note,
         started: None,
     })
+}
+
+/// How every outcome a session's inbox gives a delivery begins.
+const INBOX: &str = "inbox: ";
+
+/// Whether the caller may wake or start a session: deliver to an idle one
+/// through its inbox, resume an ended one, start a hosted one (a start, a
+/// role's new instance, a continuation in another harness). The transport
+/// established who may from the calling process ([`crate::wake`]); the
+/// refusal names why this caller may not.
+pub(crate) fn may_wake(invocation: &Invocation) -> Result<(), String> {
+    match invocation.wake() {
+        Wake::Operator | Wake::Agent(_) => Ok(()),
+        Wake::Refused(why) => Err(format!(
+            "waking or starting a session is for the operator's command line and agent sessions on this machine: {why}"
+        )),
+    }
+}
+
+/// [`may_wake`] as a refusal of the whole act.
+fn refuse_wake(invocation: &Invocation) -> Result<(), Failure> {
+    may_wake(invocation).map_err(|why| Failure::refused(format!("unsupported: {why}")))
+}
+
+/// Writes an accepted message to a Claude Code session's own inbox. The
+/// inbox answers nothing, so a write it took is `unknown` (handed toward
+/// the session), and the hand-over is noted beside the session's flag; the
+/// session's hook, or the daemon's live worker for a session without one,
+/// records `in_conversation` once the session's transcript shows the
+/// message ([`settle_handed_over`]). An inbox no longer found, a socket
+/// that took nothing, or a session with a hook that is no longer idle
+/// right before the write (the inbox was chosen for its being idle) is
+/// `not_sent`.
+fn inbox_send(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    delivery: &str,
+    pack: &str,
+) -> Result<DeliveredSession, Failure> {
+    let row = |outcome, reason, note: Option<String>| DeliveredSession {
+        session: session.clone(),
+        delivery: Some(delivery.to_owned()),
+        channel: Some(Channel::Inbox),
+        outcome,
+        reason,
+        note,
+        started: None,
+    };
+    let not_sent = |message: String| -> Result<DeliveredSession, Failure> {
+        let reason = NotSentReason::Failed { message };
+        record_outcome(
+            d,
+            invocation,
+            delivery,
+            DeliveryOutcome::NotSent,
+            format!("{INBOX}{reason}"),
+        )?;
+        Ok(row(ActOutcome::NotSent, Some(reason), None))
+    };
+    let Some(inbox) = crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
+    else {
+        return not_sent("the session's inbox is gone".into());
+    };
+    let offset = inbox
+        .transcript
+        .as_deref()
+        .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()));
+    let needs_idle = crate::hook::ran_in(&d.acts.spool, &inbox.process);
+    let detail = match crate::inbox::send(
+        &inbox,
+        &d.acts.claude_sessions(),
+        session,
+        &d.acts.inbox_host(),
+        needs_idle,
+        pack,
+    ) {
+        Err(crate::inbox::SendError::NotSent(message)) => return not_sent(message),
+        Err(crate::inbox::SendError::Unknown(message)) => message,
+        Ok(()) => "written to the session's inbox socket, which acknowledges nothing".into(),
+    };
+    record_outcome(
+        d,
+        invocation,
+        delivery,
+        DeliveryOutcome::Unknown,
+        format!("{INBOX}{detail}"),
+    )?;
+    if let (Some(transcript), Some(offset)) = (inbox.transcript, offset) {
+        let noted =
+            crate::mailbox::update_handed_over(d.acts.mail(), session, true, |mut entries| {
+                entries.push(crate::mailbox::HandedOver {
+                    transcript,
+                    offset,
+                    deliveries: vec![delivery.to_owned()],
+                });
+                (entries, ())
+            });
+        if let Err(error) = noted {
+            d.acts
+                .mailbox_failed(&format!("note the inbox message for {session}"), error);
+        }
+    }
+    Ok(row(
+        ActOutcome::Unknown,
+        None,
+        Some(format!(
+            "{detail}; it starts a turn in an idle session whose inbound setting accepts it, and is recorded in_conversation once the session's transcript shows it"
+        )),
+    ))
 }
 
 /// Settles what the hosted sessions connected again at start can tell:
@@ -749,7 +911,18 @@ fn previous_send(
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with(RESUMED))
         });
-    let (channel, waiting) = if prepared.sender == DeliverySender::Act {
+    // A direct act went to a hosted connection or to the session's inbox,
+    // whose events say so; one with no event yet went to the inbox unless
+    // the session is hosted.
+    let inbox = events.iter().any(|event| {
+        event
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(INBOX))
+    }) || (events.is_empty() && !d.acts.is_hosted(session));
+    let (channel, waiting) = if prepared.sender == DeliverySender::Act && inbox {
+        (Channel::Inbox, Waiting::Nowhere)
+    } else if prepared.sender == DeliverySender::Act {
         let queued = d.acts.host_queued(session, delivery);
         (
             Channel::Protocol,
@@ -769,7 +942,8 @@ fn previous_send(
         session: session.clone(),
         delivery: Some(delivery.into()),
         // A refusal took no channel.
-        channel: (outcome != ActOutcome::NotSent || resumed).then_some(channel),
+        channel: (outcome != ActOutcome::NotSent || resumed || channel == Channel::Inbox)
+            .then_some(channel),
         outcome,
         reason,
         note: repeat_note(at, note),
@@ -818,7 +992,10 @@ fn message_text(
         message.into(),
         message.into(),
     ));
-    let mut pack = format!("Message from {author} (delivery:{delivery}, {family}):\n{text}\n");
+    let mut pack = format!(
+        "{}\n{text}\n",
+        crate::hook::handed_over::message_header(author, delivery, &family)
+    );
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
     }
@@ -959,9 +1136,10 @@ pub(crate) fn send(
                 &reach.probe(&d.acts, session),
             )
         });
-        let hosted = matches!(chosen, Some(Ok(Channel::Protocol)));
-        // The archive keeps hosted messages out of the mailbox. For the
-        // others, hold the claim until the channel takes the delivery.
+        // A direct act (a hosted connection, the session's inbox) is kept
+        // out of the mailbox by its sender. For the others, hold the claim
+        // until the channel takes the delivery.
+        let hosted = matches!(chosen, Some(Ok(Channel::Protocol | Channel::Inbox)));
         if !hosted {
             let _claims = d.acts.claim_lock();
             d.acts.take(vec![(delivery.clone(), ())]);
@@ -1019,6 +1197,13 @@ pub(crate) fn send(
             continue;
         };
         let row = match chosen {
+            // Waking an idle session or resuming an ended one is the wake
+            // rule's; the delivery is recorded refused with its reason, and,
+            // like any refusal, took no channel.
+            Ok(Channel::Inbox | Channel::Resume) if may_wake(invocation).is_err() => {
+                let message = may_wake(invocation).err().unwrap_or_default();
+                not_sent(None, NotSentReason::Unsupported { message })?
+            }
             Ok(Channel::Hook) => {
                 d.acts
                     .hand_to_hook(&delivery, session)
@@ -1079,6 +1264,7 @@ pub(crate) fn send(
                 not_sent(Some(Channel::Resume), reason)?
             }
             Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
+            Ok(Channel::Inbox) => inbox_send(d, invocation, session, &delivery, &pack)?,
             Err(refusal) => not_sent(
                 None,
                 if refusal.reason == "session_unsettled" {
@@ -1182,17 +1368,25 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     // ended. Pending sessions keep their flags raised, so the sweep after
     // the catch-up decides them.
     let index_current = !d.status_snapshot.catching_up();
-    // Even then a session has stopped only by its recorded live facts
-    // (`LiveSession::stopped`). Mail is pending only through the hook
-    // channel, which needs hook facts when it is sent, so absent facts mean
-    // emptied by a recompute or not computed yet, never an end.
-    // A hosted session that ended needs no connection or record.
+    // Even then a session has ended only when it does not run ([`running`]:
+    // no live harness record, not hosted, settled live state not running)
+    // and, beyond that, by its recorded live facts (`LiveSession::stopped`):
+    // mail is pending only through the hook channel, which needs hook facts
+    // when it is sent, so absent facts mean emptied by a recompute or not
+    // computed yet, never an end.
+    // A hosted session that ended needs no connection or record; its own
+    // connection does not count against that.
     if index_current {
         for session in d.acts.hosted_sessions() {
             let ended = match reader.live_state(&session.to_string(), now) {
-                Ok(state) => state.is_some_and(|s| {
-                    s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
-                }),
+                Ok(state) => {
+                    state.as_ref().is_some_and(|s| {
+                        s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
+                    }) && matches!(
+                        running_apart_from_hosting(d, &session, state.as_ref()),
+                        Running::Stopped
+                    )
+                }
                 Err(error) => {
                     d.acts
                         .mailbox_failed(&format!("read live state for {session}"), error);
@@ -1254,11 +1448,12 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             .map(|item| (item.id().to_owned(), ()))
             .collect();
         // A session the caught-up index does not know is missing; one it
-        // knows ends only by `stopped`.
-        let ended = match &state {
-            None => Some(None),
-            Some(state) if state.stopped() => Some(Some(state.view.state)),
-            Some(_) => None,
+        // knows ends only by `stopped`; neither while it runs by its live
+        // harness record or its hosted connection.
+        let ended = match (&state, running(d, &id, state.as_ref())) {
+            (None, Running::Absent) => Some(None),
+            (Some(state), Running::Stopped) if state.stopped() => Some(Some(state.view.state)),
+            _ => None,
         };
         match ended.filter(|_| index_current) {
             Some(state) => stopped.push((id, state, pending)),
@@ -1293,6 +1488,189 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
         if let Err(error) = crate::mailbox::lower(d.acts.mail(), &session) {
             d.acts
                 .mailbox_failed(&format!("lower the flag for {session}"), error);
+        }
+    }
+    settle_handed_over(d, &invocation, now);
+}
+
+/// What the settle pass last saw of a session's handed-over record: the
+/// pass settles a record again only when this changes, or when
+/// [`RESCAN_HANDED_OVER_MS`] has passed since it last did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandedOverSeen {
+    /// The record file, each recorded transcript's size (`None` while it
+    /// does not exist), and whether the session has stopped or has no live
+    /// state ([`running`]).
+    record: Option<polylogue_store::FileFacts>,
+    transcripts: Vec<Option<u64>>,
+    stopped: bool,
+    /// When the pass last settled it.
+    settled_at: i64,
+    /// When the pass first saw the session stopped with the record still
+    /// undecided.
+    stopped_since: Option<i64>,
+}
+
+/// How often a record nothing observable changed for is settled again: a
+/// transcript the harness wrote under a project directory other than the
+/// one noted is found only by looking under all of them, which a pass does
+/// at most once per record, and this often.
+pub(crate) const RESCAN_HANDED_OVER_MS: i64 = 5 * 60 * 1000;
+
+/// How long a record stays undecided after its session stopped: then its
+/// deliveries are recorded `unknown` (seen is not claimed, nothing is sent
+/// again) and the record goes. A stopped session's process appends nothing
+/// more; the wait covers a transcript flushed, captured or indexed late and
+/// several rescans for one under another project directory, all of which
+/// take seconds to minutes, and bounds the records kept to sessions that
+/// stopped within it.
+pub(crate) const CLOSE_HANDED_OVER_MS: i64 = 60 * 60 * 1000;
+
+/// Records `in_conversation` for each handed-over delivery its addressee's
+/// transcript now shows, for every session with a handed-over record
+/// ([`crate::hook::handed_over::settle`]): a session without a hook (whose
+/// messages only its inbox took) has no hook to do it. A record is settled
+/// again only when its file, a recorded transcript's size or whether its
+/// session runs changed, or every [`RESCAN_HANDED_OVER_MS`]; an unchanged
+/// record costs a few `stat`s and no write. A session that stopped
+/// ([`running`]: no live harness record, not hosted, settled live state not
+/// running) can show nothing more: its record goes once every transcript in
+/// it was read and every delivery shown recorded. A record still undecided
+/// [`CLOSE_HANDED_OVER_MS`] after the pass first saw its session stopped,
+/// or with no live state at all while the index is caught up, is closed
+/// with its deliveries recorded `unknown`. A session that may be running
+/// keeps its record.
+fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
+    let sessions = match crate::mailbox::with_handed_over(d.acts.mail()) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            d.acts.mailbox_failed("read handed-over records", error);
+            return;
+        }
+    };
+    let mut seen = polylogue_model::LockExt::locked(&d.acts.handed_over_seen);
+    seen.retain(|session, _| sessions.iter().any(|s| s.to_string() == *session));
+    for session in sessions {
+        let key = session.to_string();
+        let stopped = || {
+            let state = d
+                .reads
+                .reader()
+                .ok()
+                .and_then(|reader| reader.live_state(&key, now).ok())
+                .flatten();
+            running(d, &session, state.as_ref())
+        };
+        // Stopped by its settled live state: its record goes once read in
+        // full. No live state at all with the index caught up (a session
+        // never captured) decides nothing at once, but such a record is
+        // closed after the wait like one of a stopped session.
+        let gone = |running: &Running| matches!(running, Running::Stopped | Running::Absent);
+        let observed = |stopped: bool| -> Option<(Option<polylogue_store::FileFacts>, Vec<Option<u64>>, bool)> {
+            let path = crate::mailbox::handed_over_path(d.acts.mail(), &session);
+            let record = std::fs::metadata(&path)
+                .ok()
+                .map(|meta| polylogue_store::FileFacts::of(&meta));
+            let entries = crate::mailbox::handed_over(d.acts.mail(), &session).ok()?;
+            let transcripts = entries
+                .iter()
+                .map(|entry| std::fs::metadata(&entry.transcript).ok().map(|m| m.len()))
+                .collect();
+            Some((record, transcripts, stopped))
+        };
+        let Some((record, transcripts, now_stopped)) = observed(gone(&stopped())) else {
+            d.acts.mailbox_failed(
+                &format!("read the handed-over record of {session}"),
+                "unreadable",
+            );
+            continue;
+        };
+        let previous = seen.get(&key).cloned();
+        let unchanged = previous.as_ref().is_some_and(|p| {
+            p.record == record
+                && p.transcripts == transcripts
+                && p.stopped == now_stopped
+                && now - p.settled_at < RESCAN_HANDED_OVER_MS
+        });
+        let stopped_since = now_stopped.then(|| {
+            previous
+                .as_ref()
+                .and_then(|p| p.stopped_since)
+                .unwrap_or(now)
+        });
+        let closing = stopped_since.is_some_and(|since| now - since >= CLOSE_HANDED_OVER_MS);
+        if unchanged && !closing {
+            continue;
+        }
+        let settled = crate::mailbox::update_handed_over(
+            d.acts.mail(),
+            &session,
+            false,
+            |entries| {
+                let settled = crate::hook::handed_over::settle(
+                    entries,
+                    crate::hook::handed_over::transcript_after,
+                    |id| {
+                        outcome_event(
+                            d,
+                            invocation,
+                            id,
+                            DeliveryOutcome::InConversation,
+                            "in the recipient's transcript".into(),
+                        )
+                        .is_ok()
+                    },
+                );
+                // Decided under the record's lock, so an inbox hand-over
+                // noted meanwhile is either read above or left alone.
+                let running = stopped();
+                if matches!(running, Running::Stopped) && settled.complete {
+                    return (Vec::new(), ());
+                }
+                if gone(&running) && closing {
+                    let kept: Vec<_> = settled
+                        .kept
+                        .into_iter()
+                        .filter_map(|mut entry| {
+                            entry.deliveries.retain(|id| {
+                                outcome_event(
+                                    d,
+                                    invocation,
+                                    id,
+                                    DeliveryOutcome::Unknown,
+                                    "its session stopped and its transcript never showed it; whether it was seen is not known".into(),
+                                )
+                                .is_err()
+                            });
+                            (!entry.deliveries.is_empty()).then_some(entry)
+                        })
+                        .collect();
+                    return (kept, ());
+                }
+                (settled.kept, ())
+            },
+        );
+        if let Err(error) = settled {
+            d.acts
+                .mailbox_failed(&format!("settle handed-over messages of {session}"), error);
+            continue;
+        }
+        match observed(now_stopped) {
+            Some((record, transcripts, stopped)) if record.is_some() => {
+                seen.insert(
+                    key,
+                    HandedOverSeen {
+                        record,
+                        transcripts,
+                        stopped,
+                        settled_at: now,
+                        stopped_since,
+                    },
+                );
+            }
+            _ => {
+                seen.remove(&key);
+            }
         }
     }
 }
@@ -1761,6 +2139,20 @@ pub(crate) fn run_reports(
                 let _ = queue_lines.append(&daemon.acts.spool, &boot, &[line]);
             }
             Report::Sent { delivery, sent } => record_sent(&daemon, &delivery, sent),
+            Report::Failed { delivery, detail } => {
+                let invocation = daemon.invocation(
+                    &polylogue_reading::operation::Context::worker_authorship("hosted"),
+                );
+                if let Err(error) = outcome_event(
+                    &daemon,
+                    &invocation,
+                    &delivery,
+                    DeliveryOutcome::Failed,
+                    format!("failed(the agent answered the prompt with an error: {detail})"),
+                ) {
+                    daemon.acts.delivery_write_failed(&delivery, &error.message);
+                }
+            }
             Report::Resume(run, started) => resume_session(&daemon, run, started),
             Report::DeliveryWrite { id, written } => match written.recv() {
                 Ok(Ok(_)) => {}
@@ -1845,33 +2237,47 @@ enum QueuedRun {
 /// view by transcript growth ends when its window passes, with no commit.
 const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Decides a queued run from its session's live state, read after the run
-/// before it ended at `ended_at` (Unix ms). Live state that is absent or
-/// whose summary waits to be computed again (a recompute of the live tables
-/// empties the facts) says nothing either way, and neither does any live
-/// state while the index catches up (the caller passes none then). A session running with no
-/// activity after `ended_at` runs only by the finished run's own recent
-/// growth or events, whose end the index has not taken in yet. Recorded live
-/// facts are not required: a harness without hooks has only its
-/// transcript's growth, and its view turns `ended` once the growth window
-/// passes, so requiring facts would keep its message waiting for good.
-fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> QueuedRun {
-    let Some(state) = state.filter(|state| !state.summary_pending) else {
-        return QueuedRun::Wait;
-    };
-    if state.resumable() {
-        return QueuedRun::Resume;
-    }
-    let active_since = state
-        .facts
-        .last_at
-        .into_iter()
-        .chain(state.last_active_at)
-        .any(|at| at > ended_at);
-    if active_since {
-        QueuedRun::Hook
-    } else {
-        QueuedRun::Wait
+/// Decides a queued run of `session` from whether it runs ([`running`]),
+/// with its live state `state` read after the run before it ended at
+/// `ended_at` (Unix ms). A session that stopped is resumed. One its
+/// harness's own live record names runs, resumed by hand: its hook takes
+/// the message when its process has run Polylogue's hook, and otherwise the
+/// message waits until the process ends, so it is never resumed on top of
+/// it. Live state that is absent or not settled says nothing either way. A
+/// session running by its live state with no activity after `ended_at`
+/// runs only by the finished run's own recent growth or events, whose end
+/// the index has not taken in yet. Recorded live facts are not required: a
+/// harness without hooks has only its transcript's growth, and its view
+/// turns `ended` once the growth window passes, so requiring facts would
+/// keep its message waiting for good.
+fn queued_run(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+    ended_at: i64,
+) -> QueuedRun {
+    match running(d, session, state) {
+        Running::Stopped => QueuedRun::Resume,
+        Running::Unsettled | Running::Absent => QueuedRun::Wait,
+        Running::LiveRecord(inbox) if crate::hook::ran_in(&d.acts.spool, &inbox.process) => {
+            QueuedRun::Hook
+        }
+        Running::LiveRecord(_) => QueuedRun::Wait,
+        Running::Hosted | Running::Archive => {
+            let active_since = state.is_some_and(|state| {
+                state
+                    .facts
+                    .last_at
+                    .into_iter()
+                    .chain(state.last_active_at)
+                    .any(|at| at > ended_at)
+            });
+            if active_since {
+                QueuedRun::Hook
+            } else {
+                QueuedRun::Wait
+            }
+        }
     }
 }
 
@@ -1882,24 +2288,19 @@ fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> Qu
 /// bound: expiring would have to pick resume or hook without the evidence.
 fn settled(daemon: &Daemon, session: &SessionId, ended_at: i64) -> Option<QueuedRun> {
     let stop = daemon.archive.stop();
-    let session = session.to_string();
     loop {
         if stop.is_cancelled() {
             return None;
         }
         let seen = daemon.status.changes();
-        let state = daemon
-            .reads
-            .reader()
-            .ok()
-            .filter(|_| !daemon.status_snapshot.catching_up())
-            .and_then(|reader| {
-                reader
-                    .live_state(&session, daemon.clock.now_ms())
-                    .ok()
-                    .flatten()
-            });
-        match queued_run(state.as_ref(), ended_at) {
+        // An unreadable live state is no live state: it decides nothing.
+        let state = daemon.reads.reader().ok().and_then(|reader| {
+            reader
+                .live_state(&session.to_string(), daemon.clock.now_ms())
+                .ok()
+                .flatten()
+        });
+        match queued_run(daemon, session, state.as_ref(), ended_at) {
             QueuedRun::Wait => {}
             decided => return Some(decided),
         }
@@ -2305,7 +2706,11 @@ fn recorded_outcome(
         ),
         Some(DeliveryOutcome::NotSent) => (
             ActOutcome::NotSent,
-            Some(NotSentReason::from_detail(&detail.unwrap_or_default())),
+            Some(NotSentReason::from_detail(
+                detail
+                    .as_deref()
+                    .map_or("", |detail| detail.strip_prefix(INBOX).unwrap_or(detail)),
+            )),
             None,
         ),
         Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, None, detail),
@@ -2367,6 +2772,7 @@ fn start(
         }
         return Ok(started_reply(first_turn_of(act, true)?, request_id));
     }
+    refuse_wake(invocation)?;
     let role = role_name
         .map(|name| role(d, invocation, name))
         .transpose()?;
@@ -2454,6 +2860,7 @@ fn message_new_instance(
     text: &str,
     about: Option<&str>,
 ) -> Result<Answer<SendReply>, Failure> {
+    refuse_wake(invocation)?;
     let Some(cwd) = role_cwd(d, &role.name)? else {
         return Ok(error(
             polylogue_model::Code::Refused,
@@ -2632,6 +3039,7 @@ pub(crate) fn resume_in(
             (first_turn_of(act, true)?, at, true)
         }
         None => {
+            refuse_wake(invocation)?;
             let briefing = briefing(d, invocation, c)?;
             let Some(cwd) = briefing.cwd else {
                 return Ok(error(

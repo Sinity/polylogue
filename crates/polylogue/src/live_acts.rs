@@ -413,6 +413,8 @@ fn act_failure(error: std::io::Error) -> SendFailure {
 /// records outcomes and runs resumes; the acts hold no reference to the
 /// daemon.
 pub(crate) enum Report {
+    /// A delivered prompt the harness answered with an error.
+    Failed { delivery: String, detail: String },
     /// A message that waited for a running prompt was written, or dropped.
     Sent {
         delivery: String,
@@ -488,12 +490,20 @@ pub(crate) struct LiveActs {
     codex_reach: crate::live_events::CodexReach,
     /// The hosted sessions' records and host sockets.
     pub(crate) hosts: PathBuf,
+    /// Claude Code's per-process registry, which names each running
+    /// session's messaging socket, and the directories it binds those
+    /// sockets in.
+    inbox: Mutex<(PathBuf, Vec<PathBuf>)>,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
     reports: Mutex<std::sync::mpsc::Sender<Report>>,
     pub(crate) delivery_write_failures: AtomicU64,
     pub(crate) mailbox_failures: AtomicU64,
     pub(crate) host_reattachment_failures: AtomicU64,
+    /// What the daemon's settle pass last saw of each session's
+    /// handed-over record ([`crate::daemon::service::acts::HandedOverSeen`]).
+    pub(crate) handed_over_seen:
+        Mutex<BTreeMap<String, crate::daemon::service::acts::HandedOverSeen>>,
 }
 
 impl LiveActs {
@@ -502,9 +512,11 @@ impl LiveActs {
         hosts: PathBuf,
         spool: PathBuf,
         codex_socket: PathBuf,
+        claude_sessions: PathBuf,
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
+            inbox: Mutex::new((claude_sessions, crate::inbox::Host::this().socket_dirs)),
             hosts,
             spool,
             mail,
@@ -521,12 +533,32 @@ impl LiveActs {
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
             host_reattachment_failures: AtomicU64::new(0),
+            handed_over_seen: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Codex's app-server control socket.
     pub(crate) fn codex(&self) -> PathBuf {
         self.codex.locked().clone()
+    }
+
+    /// Claude Code's per-process registry directory.
+    pub(crate) fn claude_sessions(&self) -> PathBuf {
+        self.inbox.locked().0.clone()
+    }
+
+    /// How the inbox lookup checks a registry record against this host.
+    pub(crate) fn inbox_host(&self) -> crate::inbox::Host<'static> {
+        crate::inbox::Host {
+            socket_dirs: self.inbox.locked().1.clone(),
+            ..crate::inbox::Host::this()
+        }
+    }
+
+    /// Points the inbox lookup at a fixture registry and socket directory.
+    #[cfg(test)]
+    pub(crate) fn set_inbox(&self, registry: PathBuf, socket_dirs: Vec<PathBuf>) {
+        *self.inbox.locked() = (registry, socket_dirs);
     }
 
     /// Where the status reader records whether Codex's app-server answers.
@@ -709,6 +741,13 @@ impl LiveActs {
                 let _ = reports.send(Report::Sent {
                     delivery: delivery.to_owned(),
                     sent,
+                });
+            }));
+            let reports = self.reports.locked().clone();
+            stdio.on_failed(Arc::new(move |delivery: &str, detail| {
+                let _ = reports.send(Report::Failed {
+                    delivery: delivery.to_owned(),
+                    detail,
                 });
             }));
             let reports = self.reports.locked().clone();
@@ -991,11 +1030,24 @@ pub(crate) fn probe(
     settled: bool,
 ) -> Probe {
     let harness = session.origin().as_str().to_owned();
+    let hosted = acts.is_hosted(session);
+    let declared_inbox = polylogue_model::live::channel::harness(&harness).is_some_and(|h| h.inbox);
+    // The harness's own live record of the session's process, read now; a
+    // hosted session or a subagent has its own routes.
+    let live = (declared_inbox && !subagent && !hosted)
+        .then(|| crate::inbox::find(&acts.claude_sessions(), session, &acts.inbox_host()))
+        .flatten();
+    let hooks = match &live {
+        Some(inbox) => crate::hook::ran_in(&acts.spool, &inbox.process),
+        None => facts.root.is_some() || facts.hook_activity.is_some(),
+    };
     Probe {
         subagent,
         settled,
-        hosted: acts.is_hosted(session),
-        hooks: facts.root.is_some() || facts.hook_activity.is_some(),
+        inbox: live.is_some(),
+        idle: live.and_then(|inbox| inbox.idle),
+        hosted,
+        hooks,
         permission_hook: polylogue_model::live::channel::harness(&harness)
             .is_some_and(|h| h.permission_hook.is_some())
             && acts.permission_hook(),

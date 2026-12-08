@@ -82,6 +82,17 @@ pub fn lower(dir: &Path, session: &SessionId) -> std::io::Result<()> {
 /// The sessions whose flag is up. A mailbox that was never created has none;
 /// any other read failure is an error.
 pub fn flagged(dir: &Path) -> std::io::Result<Vec<SessionId>> {
+    sessions_named(dir, |name| Some(name))
+}
+
+/// Every session with a handed-over record ([`HandedOver`]).
+pub fn with_handed_over(dir: &Path) -> std::io::Result<Vec<SessionId>> {
+    sessions_named(dir, |name| name.strip_suffix(".handed-over"))
+}
+
+/// The sessions whose file under `dir`, with `stem` taking the encoded
+/// native ID from its name, `file_name` would have written.
+fn sessions_named(dir: &Path, stem: fn(&str) -> Option<&str>) -> std::io::Result<Vec<SessionId>> {
     let origins = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
@@ -95,7 +106,11 @@ pub fn flagged(dir: &Path) -> std::io::Result<Vec<SessionId>> {
         };
         for session in sessions {
             let session = session?;
-            if let Some(native) = session.file_name().to_str().and_then(native_of)
+            if let Some(native) = session
+                .file_name()
+                .to_str()
+                .and_then(stem)
+                .and_then(native_of)
                 && let Ok(id) = SessionId::parse(&format!(
                     "{}:{native}",
                     origin.file_name().to_string_lossy()
@@ -135,15 +150,31 @@ pub struct HandedOver {
     pub deliveries: Vec<String>,
 }
 
-fn handed_over_path(dir: &Path, session: &SessionId) -> PathBuf {
+/// Where a session's handed-over record is.
+pub fn handed_over_path(dir: &Path, session: &SessionId) -> PathBuf {
     let mut path = flag(dir, session).into_os_string();
     path.push(".handed-over");
     PathBuf::from(path)
 }
 
+/// The session's handed-over record as it is now, read without its lock:
+/// the record is replaced whole by a rename, so a read sees one version.
+/// Empty when there is none.
+pub fn handed_over(dir: &Path, session: &SessionId) -> std::io::Result<Vec<HandedOver>> {
+    match std::fs::read_to_string(handed_over_path(dir, session)) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Runs `change` over the session's handed-over record under an exclusive
 /// lock, so concurrent hooks of one session never lose a line; an empty
-/// result removes the file. `None` when there is no record.
+/// result removes the file, and an unchanged one leaves it as it is.
+/// `None` when there is no record.
 pub fn update_handed_over<T>(
     dir: &Path,
     session: &SessionId,
@@ -183,12 +214,15 @@ pub fn update_handed_over<T>(
     };
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    let entries = text
+    let entries: Vec<HandedOver> = text
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
+    let before = entries.clone();
     let (kept, value) = change(entries);
-    if kept.is_empty() {
+    if kept == before && !kept.is_empty() {
+        // Nothing to write.
+    } else if kept.is_empty() {
         std::fs::remove_file(&path)?;
     } else {
         let mut out = String::new();

@@ -9,6 +9,8 @@ fn probe(hosted: bool, hooks: bool, permission_hook: bool, headless_resume: bool
         headless_resume,
         subagent: false,
         settled: true,
+        inbox: false,
+        idle: None,
     }
 }
 
@@ -98,16 +100,71 @@ fn every_act_on_a_subagent_is_refused() {
     }
 }
 
+/// A message takes a running session's inbox when the harness says now that
+/// the session is idle, or when the session has no hook; a session in a
+/// turn, or whose state the harness does not say, takes its hook; a hosted
+/// session its connection; no other act uses the inbox. A session whose
+/// inbox was found runs whatever the archive's state says.
+#[test]
+fn a_message_takes_the_inbox_only_on_the_harnesss_own_word() {
+    let with = |hooks: bool, hosted: bool, idle: Option<bool>| Probe {
+        inbox: true,
+        idle,
+        ..probe(hosted, hooks, true, true)
+    };
+    let send = |p: &Probe| channel(SessionAct::Send { live: false }, LiveState::Working, p);
+    assert_eq!(send(&with(true, false, Some(true))), Ok(Channel::Inbox));
+    assert_eq!(send(&with(true, false, Some(false))), Ok(Channel::Hook));
+    assert_eq!(send(&with(true, false, None)), Ok(Channel::Hook));
+    assert_eq!(send(&with(false, false, None)), Ok(Channel::Inbox));
+    assert_eq!(send(&with(true, true, Some(true))), Ok(Channel::Protocol));
+    assert_eq!(
+        channel(
+            SessionAct::Notice,
+            LiveState::Idle,
+            &with(true, false, Some(true))
+        ),
+        Ok(Channel::Hook)
+    );
+    // The archive's lagging state says ended, but the harness's own record
+    // says the session runs: it is never resumed.
+    let lagging = |p: &Probe| channel(SessionAct::Send { live: false }, LiveState::Ended, p);
+    assert_eq!(lagging(&with(true, false, Some(true))), Ok(Channel::Inbox));
+    assert_eq!(lagging(&with(true, false, Some(false))), Ok(Channel::Hook));
+    assert_eq!(
+        lagging(&Probe {
+            inbox: false,
+            ..with(true, false, None)
+        }),
+        Ok(Channel::Resume)
+    );
+    assert!(matches!(
+        channel(
+            SessionAct::Resume,
+            LiveState::Ended,
+            &with(true, false, Some(true))
+        ),
+        Err(Refusal {
+            reason: "session_running",
+            ..
+        })
+    ));
+}
+
+/// A notice reaches only a running session, and a session Polylogue hosts
+/// runs while its connection is open whatever its live state reads.
 #[test]
 fn a_notice_never_starts_or_resumes_a_session() {
     use LiveState::*;
     let everything = probe(true, true, true, true);
     let observed = probe(false, true, true, true);
     for state in [Ended, Stale] {
-        for probe in [&everything, &observed] {
-            let refused = channel(SessionAct::Notice, state, probe).unwrap_err();
-            assert_eq!(refused.reason, "session_not_live");
-        }
+        let refused = channel(SessionAct::Notice, state, &observed).unwrap_err();
+        assert_eq!(refused.reason, "session_not_live");
+        assert_eq!(
+            channel(SessionAct::Notice, state, &everything),
+            Ok(Channel::Protocol)
+        );
     }
     for state in [Working, Waiting, Idle, Unknown] {
         assert_eq!(
@@ -149,6 +206,8 @@ fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
         headless_resume: harness.headless_resume.is_some(),
         subagent: false,
         settled: true,
+        inbox: false,
+        idle: None,
     }
 }
 
@@ -260,5 +319,30 @@ fn an_unsettled_session_is_never_resumed() {
             channel(SessionAct::Send { live: false }, state, &settled),
             Ok(Channel::Resume)
         );
+    }
+}
+
+/// A session Polylogue hosts runs while its connection is open, whatever
+/// its settled live state reads: a message goes over the connection and
+/// nothing resumes it headlessly (live-sessions.md, control channels).
+#[test]
+fn a_hosted_session_is_never_resumed_whatever_its_state_reads() {
+    for harness in HARNESSES.iter().filter(|harness| harness.host.is_some()) {
+        let mut probe = declared_probe(harness, true);
+        probe.hooks = false;
+        for state in [LiveState::Ended, LiveState::Stale] {
+            assert_eq!(
+                channel(SessionAct::Send { live: false }, state, &probe),
+                Ok(Channel::Protocol),
+                "{} {state:?}",
+                harness.name
+            );
+            assert_eq!(
+                channel(SessionAct::Resume, state, &probe).map_err(|refusal| refusal.reason),
+                Err("session_running"),
+                "{} {state:?}",
+                harness.name
+            );
+        }
     }
 }
