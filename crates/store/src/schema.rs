@@ -297,8 +297,7 @@ pub(crate) fn index_columns(i: &Connection) -> Result<Vec<(String, HashSet<Strin
     let names: Vec<String> = i
         .prepare(
             "SELECT name FROM main.sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'
-             AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'fts_%'
-             AND name NOT LIKE 'tool_call_trigram%'",
+             AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%' AND name NOT LIKE 'fts_%'",
         )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;

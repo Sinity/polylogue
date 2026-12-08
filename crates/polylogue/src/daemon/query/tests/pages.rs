@@ -390,7 +390,7 @@ fn search_text_committed_between_pages_continues_without_reporting_a_session_edi
     )
     .unwrap()
     .execute(
-        "INSERT INTO search_pending(text_id, fts_table)
+        "INSERT INTO search_pending(entry_key, fts_table)
          SELECT id, 1 FROM text WHERE indexed & 1 <> 0 LIMIT 1",
         [],
     )

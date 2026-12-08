@@ -3,12 +3,13 @@
 //! the query language (`polylogue_query`), which applies the units'
 //! visibility rules; this module splits words as the index does, writes the
 //! statements that search the full-text files, and cuts a query result's
-//! snippet. The entries are held in several files beside the index
-//! ([`files`]) and ranked with the statistics of all of them ([`rank`]). The
-//! search thread computes entries shortly after their text commits
-//! (`search_pending`) and the writer applies them, and a flush writes every
-//! waiting entry before it returns; a recomputed search group queues every
-//! text again ([`files::refill`]).
+//! snippet. The entries, the trigram entries of tool calls among them, are
+//! held in several files beside the index ([`files`]) and ranked with the
+//! statistics of all of them ([`rank`]). The search threads write entries
+//! shortly after their text or tool call commits (`search_pending`) and the
+//! writer settles the queue, and a flush writes every waiting entry before
+//! it returns; a recomputed search group queues every text and tool call
+//! again ([`files::refill`]).
 //!
 //! The indexes are contentless: a hit is a `text.id`, and its snippet is
 //! selected and cut from stored text.

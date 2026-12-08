@@ -44,12 +44,10 @@ fn many_tool_calls_remove_search_entries_and_keep_another_session() {
         let command = format!("echo syntheticcommand{pk}");
         let path = format!("/synthetic/path/{pk}");
         tx.execute("INSERT INTO tool_call(pk,session_pk,call_block_pk,tool,command,path,outcome) VALUES(?1,?2,?1,'shell',?3,?4,'unknown')",params![pk,session,command,path]).unwrap();
-        tx.execute(
-            "INSERT INTO tool_call_trigram(rowid,command,path) VALUES(?1,?2,?3)",
-            params![pk, command, path],
-        )
-        .unwrap();
     }
+    tx.commit().unwrap();
+    crate::text_rows::index_pending(&db).unwrap();
+    let tx = db.transaction().unwrap();
     remove(
         &tx,
         1,
@@ -68,28 +66,20 @@ fn many_tool_calls_remove_search_entries_and_keep_another_session() {
         .unwrap(),
         (4097, 2, "echo syntheticcommand4097".to_owned())
     );
-    // The external-content index has no triggers: only the removal's own
-    // 'delete' entries take the removed session's commands and paths out.
+    tx.commit().unwrap();
+    // The removal queues each removed call, whose entry then leaves.
+    crate::text_rows::index_pending(&db).unwrap();
+    let tx = &db;
     for term in ["syntheticcommand1", "/synthetic/path/1"] {
         assert_eq!(
-            tx.query_row(
-                "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
-                [crate::search::holds_every_sequence(term)],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0,
+            crate::text_rows::tool_calls_holding(tx, term),
+            Vec::<i64>::new(),
             "{term}"
         );
     }
     assert_eq!(
-        tx.query_row(
-            "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
-            [crate::search::holds_every_sequence("syntheticcommand4097")],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        4097
+        crate::text_rows::tool_calls_holding(tx, "syntheticcommand4097"),
+        vec![4097]
     );
 }
 

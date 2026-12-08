@@ -504,13 +504,100 @@ fn a_tool_result_pairs_with_its_call_in_either_order() {
         );
         let hits = r
             .query(
-                "SELECT COUNT(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH '\"car\" AND \"arg\" AND \"rgo\"'",
+                &format!(
+                    "SELECT COUNT(*) AS n FROM ({})",
+                    (0..crate::search::files::FILES)
+                        .map(|n| format!(
+                            "SELECT f.rowid FROM search_{n}.tool_call_trigram f WHERE f.tool_call_trigram MATCH '\"car\" AND \"arg\" AND \"rgo\"'"
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" UNION ALL ")
+                ),
                 &[],
             )
             .unwrap();
         assert_eq!(hits[0]["n"], 1);
         items::assert_matches_rows(&w, "s");
     }
+}
+
+/// A tool call written while search is behind is stored but not found by a
+/// substring of its command or path, and the reader is told search text is
+/// pending; once search catches up it is found, and a value it does not
+/// hold finds nothing at either point.
+#[cfg(feature = "faults")]
+#[test]
+fn a_tool_call_written_during_a_build_is_found_after_catch_up() {
+    use crate::fault::{self, Action};
+    let w = test_archive();
+    fault::clear();
+    // Background search walks fail; only a flush's finish writes entries.
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
+    let call = |command: &str| {
+        let mut call = text_message("c", "s", Role::Assistant, "", Some("tool_use"));
+        call.blocks = vec![Block::ToolCall {
+            written_text: None,
+            run_by_script: false,
+            call_id: Some("t1".into()),
+            tool: Some("Bash".into()),
+            action: polylogue_model::ToolAction::Shell,
+            input: Json::Null,
+            command: Some(command.into()),
+            path: Some("/home/op/narwhal/src/lib.rs".into()),
+        }];
+        batch("i", Route::Live, 0, vec![row(0, call)], &["s"])
+    };
+    let stored = w
+        .store_reading(call("cargo walrus --release"), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let options = crate::fixture::options::query_options(
+        "2026-09-21T14:13:20Z",
+        "Europe/Warsaw",
+        4,
+        &["claude-code"],
+    );
+    let found = |condition: &str| -> usize {
+        let program =
+            crate::query::compile::compile(&format!("tool_calls where {condition}"), &options)
+                .unwrap();
+        pool.reader().unwrap().query_rows(&program).unwrap().len()
+    };
+    let conditions = [
+        "command:\"walrus\"",
+        "path:\"narwhal\"",
+        "command:\"beluga\"",
+    ];
+    let pending = || pool.reader().unwrap().status(&[]).unwrap().search_pending;
+    assert_eq!(found("tool:Bash"), 1);
+    assert_eq!(conditions.map(found), [0, 0, 0]);
+    assert!(pending() > 0);
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    fault::clear();
+    assert_eq!(conditions.map(found), [1, 1, 0]);
+    assert_eq!(pending(), 0);
+
+    // A re-parse that states another command: until search catches up the
+    // call's entry still holds the old command, which the call no longer
+    // holds, so neither command finds it; after, the new one does.
+    let mut reparsed = call("cargo beluga --release");
+    reparsed.change = Change::Reparse {
+        chain: stored.chain,
+    };
+    reparsed.observation = None;
+    for step in &mut reparsed.parse {
+        step.prepare();
+    }
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
+    w.store_reading(reparsed, None).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!((found(conditions[0]), found(conditions[2])), (0, 0));
+    assert!(pending() > 0);
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    fault::clear();
+    assert_eq!(conditions.map(found), [0, 1, 1]);
+    assert_eq!(pending(), 0);
 }
 
 #[test]

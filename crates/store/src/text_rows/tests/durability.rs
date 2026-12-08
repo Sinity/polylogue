@@ -57,3 +57,40 @@ fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
     assert_eq!(ranked(&conn), ranked(&once));
     assert_eq!(ranked(&conn).len(), 3);
 }
+
+/// A tool call whose changed entry its file committed before the process
+/// died keeps its queue row; the next start writes the entry again, and a
+/// search finds the call by its new command only, before and after.
+#[test]
+fn a_crash_after_a_tool_call_entry_is_written_is_completed_by_a_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = installed(dir.path());
+    let conn = open_write(&path, cache::SETUP).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.execute(
+        "INSERT INTO tool_call(pk,session_pk,call_block_pk,tool,command,path,outcome)
+         VALUES (7,1,7,'shell','cargo walrus',NULL,'ok')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    conn.execute("UPDATE tool_call SET command='git beluga' WHERE pk=7", [])
+        .unwrap();
+    fault::clear();
+    fault::arm("search.before_queue", "", Action::Fail, 0, 1);
+    assert!(index_pending(&conn).is_err());
+    fault::clear();
+    drop(conn);
+
+    let conn = open_write(&path, cache::SETUP).unwrap();
+    let none: Vec<i64> = Vec::new();
+    let holding = |value: &str| tool_calls_holding(&conn, value);
+    assert_eq!(
+        (holding("walrus"), holding("beluga")),
+        (none.clone(), vec![7])
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 1);
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!(count(&conn, "SELECT count(*) FROM search_pending"), 0);
+    assert_eq!((holding("walrus"), holding("beluga")), (none, vec![7]));
+}

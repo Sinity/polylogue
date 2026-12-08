@@ -464,8 +464,9 @@ store's module documentation, not of this page.
   statements, the same inputs give the same index, row for row
   ([testing](testing.md#properties)).
 - **Composition writes the session rows and nothing else.** What follows
-  from them (search membership, the trigram index on tool calls) is kept by
-  the index schema as they change ([search](search.md#index-maintenance));
+  from them (search membership, the queue of entries for the full-text
+  files) is kept by the index schema as they change
+  ([search](search.md#index-maintenance));
   session summaries are computed by their own worker.
 - **Session-grain values have one mechanism.** A value of one session that
   is not a column of one of its rows (its counts, spans, values, live facts,

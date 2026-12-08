@@ -291,7 +291,7 @@ fn search_membership_follows_the_blocks_that_hold_a_text() {
         conn.query_row(
             &format!(
                 "SELECT indexed || ':' || coalesce((SELECT group_concat(fts_table) FROM
-                     (SELECT fts_table FROM search_pending WHERE text_id={id} ORDER BY fts_table)), '')
+                     (SELECT fts_table FROM search_pending WHERE entry_key={id} ORDER BY fts_table)), '')
                  FROM text WHERE id={id}"
             ),
             [],
@@ -339,37 +339,51 @@ fn search_membership_follows_the_blocks_that_hold_a_text() {
     assert_eq!((group(&conn), entries(&conn)), ("0:".into(), (0, 0)));
 }
 
+/// A tool call's trigram entry follows its command and path through the
+/// queue: an added, changed or removed call is found as it was until the
+/// search work runs, and as it is after.
 #[test]
 fn the_trigram_index_follows_tool_calls() {
     let conn = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&conn).unwrap();
     conn.pragma_update(None, "foreign_keys", false).unwrap();
-    let matches = |value: &str| -> i64 {
-        conn.query_row(
-            "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
-            [crate::search::holds_every_sequence(value)],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
+    let holding = |value: &str| crate::text_rows::tool_calls_holding(&conn, value);
+    let none: Vec<i64> = Vec::new();
     conn.execute(
         "INSERT INTO tool_call(pk,session_pk,call_block_pk,tool,command,path,outcome)
-         VALUES (1,1,1,'shell','cargo walrus','/home/op/narwhal.rs','ok')",
+         VALUES (5,1,1,'shell','cargo walrus','/home/op/narwhal.rs','ok')",
         [],
     )
     .unwrap();
-    assert_eq!((matches("walrus"), matches("narwhal")), (1, 1));
-    conn.execute("UPDATE tool_call SET command='git beluga' WHERE pk=1", [])
+    assert_eq!(holding("walrus"), none);
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!((holding("walrus"), holding("narwhal")), (vec![5], vec![5]));
+    conn.execute("UPDATE tool_call SET command='git beluga' WHERE pk=5", [])
         .unwrap();
-    assert_eq!((matches("walrus"), matches("beluga")), (0, 1));
-    conn.execute("DELETE FROM tool_call WHERE pk=1", [])
+    assert_eq!(
+        (holding("walrus"), holding("beluga")),
+        (vec![5], none.clone())
+    );
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!(
+        (holding("walrus"), holding("beluga")),
+        (none.clone(), vec![5])
+    );
+    conn.execute("DELETE FROM tool_call WHERE pk=5", [])
         .unwrap();
-    assert_eq!((matches("command:beluga"), matches("path:narwhal")), (0, 0));
-    conn.execute(
-        "INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('integrity-check', 1)",
-        [],
-    )
-    .unwrap();
+    assert_eq!(index_pending(&conn).unwrap(), 1);
+    assert_eq!(
+        (holding("beluga"), holding("narwhal")),
+        (none.clone(), none)
+    );
+    for n in 0..crate::search::files::FILES {
+        let file = crate::search::files::schema(n);
+        conn.execute(
+            &format!("INSERT INTO {file}.tool_call_trigram(tool_call_trigram, rank) VALUES ('integrity-check', 1)"),
+            [],
+        )
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "faults")]
@@ -395,7 +409,7 @@ fn search_work_follows_the_queue_instead_of_text_history() {
     assert_eq!(text(&conn, "walrus", 2, true), id);
     // A text removed before indexing must not strand the queue or enter FTS.
     conn.execute(
-        "INSERT INTO search_pending(text_id,fts_table) VALUES (?1,1)",
+        "INSERT INTO search_pending(entry_key,fts_table) VALUES (?1,1)",
         [i64::MAX],
     )
     .unwrap();
@@ -446,7 +460,7 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     remove(&conn, orca).unwrap();
     insert_alone(&conn, Some(orca), b"beluga-hash", "beluga", 1);
     conn.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id,fts_table) VALUES (?1,1)",
+        "INSERT OR IGNORE INTO search_pending(entry_key,fts_table) VALUES (?1,1)",
         [orca],
     )
     .unwrap();

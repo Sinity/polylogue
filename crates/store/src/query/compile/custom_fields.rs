@@ -843,10 +843,19 @@ pub(crate) fn tool_call_text(
         if v.chars().count() >= 3 && !v.contains('\0') {
             let holds_all = c.text_param(&crate::search::holds_every_sequence(&v));
             let lowered = c.text_param(&v.to_lowercase());
+            // The trigram entries are split among the full-text files by
+            // the call's key.
+            let holding = (0..crate::search::files::FILES)
+                .map(|n| {
+                    let file = crate::search::files::schema(n);
+                    format!("SELECT f.rowid FROM {file}.tool_call_trigram f WHERE f.tool_call_trigram MATCH {holds_all}")
+                })
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ");
             // A call without the value is unknown for the condition, as
             // the shorter values' `instr` already makes it.
             parts.push(format!(
-                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}) AND instr(pl_lower({t}.{name}), {lowered}) > 0 END"
+                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN ({holding}) AND instr(pl_lower({t}.{name}), {lowered}) > 0 END"
             ));
         } else {
             let p = c.text_param(&v.to_lowercase());

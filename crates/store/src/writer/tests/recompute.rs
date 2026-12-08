@@ -218,13 +218,7 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
                     .unwrap();
                 out.push(format!("{schema}.totals {totals:?}"));
             }
-            let commands: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
-                    [crate::search::holds_every_sequence("cargo")],
-                    |r| r.get(0),
-                )
-                .unwrap();
+            let commands = crate::text_rows::tool_calls_holding(&conn, "cargo").len();
             out.push(format!("tool_call_trigram cargo {commands}"));
         }
     }

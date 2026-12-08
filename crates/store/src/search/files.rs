@@ -226,8 +226,8 @@ fn in_schema(sql: &str, schema: &str) -> String {
 
 /// The search group's refill (layout GROUPS.md): after the group's tables
 /// are recreated, every text a block or document block holds is a member
-/// of the indexes its blocks' kinds name and waits for its entry, the
-/// trigram index on tool calls is rebuilt, and the alternates' search text
+/// of the indexes its blocks' kinds name and waits for its entry, every
+/// tool call waits for its trigram entry, and the alternates' search text
 /// is taken again from authored.db. The search thread then writes the
 /// entries through the ordinary queue. Returns how many entries wait. The
 /// caller holds the index writer's transaction.
@@ -249,16 +249,17 @@ pub(crate) fn refill(conn: &Connection) -> Result<u64> {
            AND NOT EXISTS (SELECT 1 FROM document_block WHERE text_id = text.id)",
         [],
     )?;
-    let waiting = conn.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
+    let texts = conn.execute(
+        "INSERT OR IGNORE INTO search_pending(entry_key, fts_table)
          SELECT t.id, b.bit FROM text t JOIN (SELECT 1 AS bit UNION ALL SELECT 2) b
          ON t.indexed & b.bit <> 0",
         [],
     )?;
-    conn.execute(
-        "INSERT INTO tool_call_trigram(tool_call_trigram) VALUES ('rebuild')",
-        [],
+    let calls = conn.execute(
+        "INSERT OR IGNORE INTO search_pending(entry_key, fts_table) SELECT pk, ?1 FROM tool_call",
+        [crate::text_rows::TOOL_CALL_TRIGRAM],
     )?;
+    let waiting = texts + calls;
     crate::alternates::project(conn)?;
     Ok(waiting as u64)
 }

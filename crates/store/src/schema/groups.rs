@@ -32,7 +32,7 @@ pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
 pub const CAPTURE_FACTS_VERSION: u32 = 1;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
-pub const SEARCH_VERSION: u32 = 1;
+pub const SEARCH_VERSION: u32 = 2;
 
 /// One group of index tables.
 pub struct Group {

@@ -12,7 +12,7 @@ use crate::{Result, StoreError};
 mod groups;
 use crate::row::{Rows as _, row};
 pub(crate) use groups::{PreparedTexts, column, joined, read};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 /// The row of a complete text hash: the stored one, or a new row holding
 /// the prepared body.
@@ -47,7 +47,7 @@ pub(crate) fn mark_searched(conn: &Connection, id: i64, bit: i64) -> Result<()> 
     )?;
     if changed != 0 {
         conn.execute(
-            "INSERT OR IGNORE INTO search_pending(text_id, fts_table) VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO search_pending(entry_key, fts_table) VALUES (?1, ?2)",
             params![id, bit],
         )?;
     }
@@ -70,21 +70,58 @@ pub(crate) type SearchKey = (i64, i64);
 pub(crate) const FIRST_SEARCH_KEY: SearchKey = (i64::MIN, i64::MIN);
 pub(crate) const LAST_SEARCH_KEY: SearchKey = (i64::MAX, i64::MAX);
 
+/// The queue's index number of the trigram index on tool calls; 1 and 2
+/// are the bits of `text.indexed`.
+pub(crate) const TOOL_CALL_TRIGRAM: i64 = 3;
+
 #[derive(Debug)]
 struct SearchEntry {
-    text_id: i64,
+    /// A text's ID, or a tool call's key for [`TOOL_CALL_TRIGRAM`].
+    entry_key: i64,
     fts_table: i64,
     /// What the entry becomes: `None` when the text is no longer a member
-    /// of the index (or no longer exists), so its entry leaves.
-    text: Option<EntryText>,
+    /// of the index (or no longer exists), or the tool call is gone, so its
+    /// entry leaves.
+    content: Option<EntryContent>,
 }
 
 #[derive(Debug)]
-struct EntryText {
-    /// The text's content hash when it was read: an entry applies only to
-    /// the same content.
-    hash: Vec<u8>,
-    folded: String,
+enum EntryContent {
+    Text {
+        /// The text's content hash when it was read: an entry applies only
+        /// to the same content.
+        hash: Vec<u8>,
+        folded: String,
+    },
+    /// A tool call's command and path as read; an entry applies only while
+    /// the call holds the same.
+    ToolCall {
+        command: Option<String>,
+        path: Option<String>,
+    },
+}
+
+/// What an entry was written from, compared with the index before its queue
+/// row is settled ([`current`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WrittenFrom {
+    Text(Vec<u8>),
+    ToolCall {
+        command: Option<String>,
+        path: Option<String>,
+    },
+}
+
+impl EntryContent {
+    fn written_from(&self) -> WrittenFrom {
+        match self {
+            Self::Text { hash, .. } => WrittenFrom::Text(hash.clone()),
+            Self::ToolCall { command, path } => WrittenFrom::ToolCall {
+                command: command.clone(),
+                path: path.clone(),
+            },
+        }
+    }
 }
 
 impl SearchEntries {
@@ -97,21 +134,21 @@ impl SearchEntries {
     pub(crate) fn last_key(&self) -> Option<SearchKey> {
         self.entries
             .last()
-            .map(|last| (last.text_id, last.fts_table))
+            .map(|last| (last.entry_key, last.fts_table))
     }
 }
 
 row! {
-    /// A queued change to a text's full-text entry.
+    /// A queued change to an entry in the full-text files.
     struct PendingEntry {
-        text_id: i64,
+        entry_key: i64,
         fts_table: i64,
     }
     statements {
-        const NEXT = "SELECT text_id, fts_table FROM search_pending
-            WHERE (text_id, fts_table) > (?1, ?2) AND (text_id, fts_table) <= (?3, ?4)
-              AND (?6 IS NULL OR ((text_id % ?7) + ?7) % ?7 = ?6)
-            ORDER BY text_id, fts_table LIMIT ?5";
+        const NEXT = "SELECT entry_key, fts_table FROM search_pending
+            WHERE (entry_key, fts_table) > (?1, ?2) AND (entry_key, fts_table) <= (?3, ?4)
+              AND (?6 IS NULL OR ((entry_key % ?7) + ?7) % ?7 = ?6)
+            ORDER BY entry_key, fts_table LIMIT ?5";
     }
 }
 
@@ -144,23 +181,39 @@ pub(crate) fn pending_entries(
     )?;
     let mut entries = Vec::new();
     let mut bytes = 0;
-    for PendingEntry { text_id, fts_table } in pending {
-        let member: Option<Vec<u8>> = tx.value(
-            "SELECT hash FROM text WHERE id = ?1 AND indexed & ?2 <> 0",
-            [text_id, fts_table],
-        )?;
-        let text = match member {
-            Some(hash) => {
-                let (folded, length) = folded_text(read(&tx, text_id)?);
-                bytes += length;
-                Some(EntryText { hash, folded })
+    for PendingEntry {
+        entry_key,
+        fts_table,
+    } in pending
+    {
+        let content = if fts_table == TOOL_CALL_TRIGRAM {
+            let call: Option<(Option<String>, Option<String>)> = tx
+                .prepare_cached("SELECT command, path FROM tool_call WHERE pk = ?1")?
+                .query_row([entry_key], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            call.map(|(command, path)| {
+                bytes +=
+                    command.as_ref().map_or(0, String::len) + path.as_ref().map_or(0, String::len);
+                EntryContent::ToolCall { command, path }
+            })
+        } else {
+            let member: Option<Vec<u8>> = tx.value(
+                "SELECT hash FROM text WHERE id = ?1 AND indexed & ?2 <> 0",
+                [entry_key, fts_table],
+            )?;
+            match member {
+                Some(hash) => {
+                    let (folded, length) = folded_text(read(&tx, entry_key)?);
+                    bytes += length;
+                    Some(EntryContent::Text { hash, folded })
+                }
+                None => None,
             }
-            None => None,
         };
         entries.push(SearchEntry {
-            text_id,
+            entry_key,
             fts_table,
-            text,
+            content,
         });
         if bytes >= byte_limit {
             break;
@@ -171,30 +224,55 @@ pub(crate) fn pending_entries(
 }
 
 /// Whether a computed change still answers its queue row: the row is there
-/// and the text's membership and content are what the change was computed
-/// from. A change overtaken by a later write is left for the next read.
-fn current(conn: &Connection, text_id: i64, fts_table: i64, hash: Option<&[u8]>) -> Result<bool> {
-    let current = match hash {
-        Some(hash) => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
-             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0 AND hash = ?3)",
-            params![text_id, fts_table, hash],
+/// and the text's membership and content, or the tool call's command and
+/// path, are what the change was computed from (`None`: the text is no
+/// member, or the call is gone). A change overtaken by a later write is left
+/// for the next read.
+fn current(
+    conn: &Connection,
+    entry_key: i64,
+    fts_table: i64,
+    from: Option<&WrittenFrom>,
+) -> Result<bool> {
+    macro_rules! queued_and {
+        ($condition:literal) => {
+            concat!(
+                "SELECT EXISTS(SELECT 1 FROM search_pending WHERE entry_key = ?1 AND fts_table = ?2) AND ",
+                $condition
+            )
+        };
+    }
+    let current = match from {
+        Some(WrittenFrom::Text(hash)) => conn.value(
+            queued_and!(
+                "EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0 AND hash = ?3)"
+            ),
+            params![entry_key, fts_table, hash],
+        )?,
+        Some(WrittenFrom::ToolCall { command, path }) => conn.value(
+            queued_and!(
+                "EXISTS(SELECT 1 FROM tool_call WHERE pk = ?1 AND command IS ?3 AND path IS ?4)"
+            ),
+            params![entry_key, fts_table, command, path],
+        )?,
+        None if fts_table == TOOL_CALL_TRIGRAM => conn.value(
+            queued_and!("NOT EXISTS(SELECT 1 FROM tool_call WHERE pk = ?1)"),
+            params![entry_key, fts_table],
         )?,
         None => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND fts_table = ?2)
-             AND NOT EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0)",
-            params![text_id, fts_table],
+            queued_and!("NOT EXISTS(SELECT 1 FROM text WHERE id = ?1 AND indexed & ?2 <> 0)"),
+            params![entry_key, fts_table],
         )?,
     };
     Ok(current == Some(true))
 }
 
 /// The entries a search thread wrote into its full-text file, for the index
-/// writer to settle ([`settle_entries`]): each text, index and the content
-/// hash its entry was written from (`None` for a removed entry).
+/// writer to settle ([`settle_entries`]): each entry's key, index and what
+/// it was written from (`None` for a removed entry).
 #[derive(Debug, Default)]
 pub(crate) struct WrittenEntries {
-    entries: Vec<(i64, i64, Option<Vec<u8>>)>,
+    entries: Vec<(i64, i64, Option<WrittenFrom>)>,
 }
 
 impl WrittenEntries {
@@ -222,9 +300,9 @@ pub(crate) fn write_file_entries(
     let snapshot = index.unchecked_transaction()?;
     let mut entries = Vec::with_capacity(computed.entries.len());
     for entry in computed.entries {
-        let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&snapshot, entry.text_id, entry.fts_table, hash)? {
-            entries.push(entry);
+        let from = entry.content.as_ref().map(EntryContent::written_from);
+        if current(&snapshot, entry.entry_key, entry.fts_table, from.as_ref())? {
+            entries.push((entry, from));
         }
     }
     snapshot.finish()?;
@@ -233,19 +311,9 @@ pub(crate) fn write_file_entries(
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut written = Vec::with_capacity(entries.len());
-    for entry in entries {
-        write_entry(
-            &tx,
-            "main",
-            crate::search::table_of_bit(entry.fts_table),
-            entry.text_id,
-            entry.text.as_ref().map(|text| text.folded.as_str()),
-        )?;
-        written.push((
-            entry.text_id,
-            entry.fts_table,
-            entry.text.map(|text| text.hash),
-        ));
+    for (entry, from) in entries {
+        write_any_entry(&tx, "main", &entry)?;
+        written.push((entry.entry_key, entry.fts_table, from));
     }
     tx.commit()?;
     Ok(WrittenEntries { entries: written })
@@ -262,10 +330,12 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
     crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
     let tx = crate::unit::Unit::begin(conn)?;
     let mut settled = 0;
-    for (text_id, fts_table, hash) in &written.entries {
-        if current(&tx, *text_id, *fts_table, hash.as_deref())? {
-            tx.prepare_cached("DELETE FROM search_pending WHERE text_id = ?1 AND fts_table = ?2")?
-                .execute(params![text_id, fts_table])?;
+    for (entry_key, fts_table, from) in &written.entries {
+        if current(&tx, *entry_key, *fts_table, from.as_ref())? {
+            tx.prepare_cached(
+                "DELETE FROM search_pending WHERE entry_key = ?1 AND fts_table = ?2",
+            )?
+            .execute(params![entry_key, fts_table])?;
             settled += 1;
         }
     }
@@ -288,19 +358,41 @@ pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Resu
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut applied = Vec::new();
     for entry in &computed.entries {
-        let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&tx, entry.text_id, entry.fts_table, hash)? {
-            set_entry(
-                &tx,
-                entry.text_id,
-                entry.fts_table,
-                entry.text.as_ref().map(|text| text.folded.as_str()),
-            )?;
-            applied.push((entry.text_id, entry.fts_table, hash.map(<[u8]>::to_vec)));
+        let from = entry.content.as_ref().map(EntryContent::written_from);
+        if current(&tx, entry.entry_key, entry.fts_table, from.as_ref())? {
+            let file = crate::search::files::schema(crate::search::files::file_of(entry.entry_key));
+            write_any_entry(&tx, &file, entry)?;
+            applied.push((entry.entry_key, entry.fts_table, from));
         }
     }
     tx.commit()?;
     settle_entries(conn, &WrittenEntries { entries: applied })
+}
+
+/// The tool calls whose trigram entries, in any full-text file attached to
+/// `conn`, hold every three-character sequence of `value`, in key order.
+#[cfg(test)]
+pub(crate) fn tool_calls_holding(conn: &Connection, value: &str) -> Vec<i64> {
+    let union = (0..crate::search::files::FILES)
+        .map(|n| {
+            let file = crate::search::files::schema(n);
+            format!(
+                "SELECT f.rowid FROM {file}.tool_call_trigram f WHERE f.tool_call_trigram MATCH ?1"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let mut calls: Vec<i64> = conn
+        .prepare(&union)
+        .unwrap()
+        .query_map([crate::search::holds_every_sequence(value)], |row| {
+            row.get(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    calls.sort_unstable();
+    calls
 }
 
 /// Drains a test archive's committed search work without a running writer.
@@ -333,17 +425,60 @@ fn folded_text(text: String) -> (String, usize) {
     (folded, length)
 }
 
-/// Makes text `id`'s entry in the index `bit` names hold `folded`, or
-/// removes it, in the file that holds the text's entries. Writing the same
-/// entry twice leaves one.
-#[cfg(test)]
-fn set_entry(conn: &Connection, id: i64, bit: i64, folded: Option<&str>) -> Result<()> {
-    let file = crate::search::files::schema(crate::search::files::file_of(id));
-    let table = crate::search::table_of_bit(bit);
-    write_entry(conn, &file, table, id, folded)
+/// Writes or removes `entry` in the file attached as `file`.
+fn write_any_entry(conn: &Connection, file: &str, entry: &SearchEntry) -> Result<()> {
+    match &entry.content {
+        Some(EntryContent::ToolCall { command, path }) => write_tool_call_entry(
+            conn,
+            file,
+            entry.entry_key,
+            Some((command.as_deref(), path.as_deref())),
+        ),
+        None if entry.fts_table == TOOL_CALL_TRIGRAM => {
+            write_tool_call_entry(conn, file, entry.entry_key, None)
+        }
+        Some(EntryContent::Text { folded, .. }) => write_entry(
+            conn,
+            file,
+            crate::search::table_of_bit(entry.fts_table),
+            entry.entry_key,
+            Some(folded),
+        ),
+        None => write_entry(
+            conn,
+            file,
+            crate::search::table_of_bit(entry.fts_table),
+            entry.entry_key,
+            None,
+        ),
+    }
 }
 
-/// [`set_entry`] in the file attached as `file` (`main` for a file opened
+/// Makes tool call `pk`'s trigram entry in the file attached as `file` hold
+/// its command and path, or removes it. The table keeps no content, so an
+/// entry leaves by its key alone (`contentless_delete`); writing the same
+/// entry twice leaves one.
+fn write_tool_call_entry(
+    conn: &Connection,
+    file: &str,
+    pk: i64,
+    call: Option<(Option<&str>, Option<&str>)>,
+) -> Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM {file}.tool_call_trigram WHERE rowid = ?1"
+    ))?
+    .execute([pk])?;
+    if let Some((command, path)) = call {
+        conn.prepare_cached(&format!(
+            "INSERT INTO {file}.tool_call_trigram(rowid, command, path) VALUES (?1, ?2, ?3)"
+        ))?
+        .execute(params![pk, command, path])?;
+    }
+    Ok(())
+}
+
+/// Makes text `id`'s entry in the ranked index `table` hold `folded`, or
+/// removes it, in the file attached as `file` (`main` for a file opened
 /// alone), keeping the file's totals ([`crate::search::files`]): an entry
 /// removed takes its tokens, read from FTS5's record of each entry's length,
 /// out of them, and one written adds its own.
@@ -409,7 +544,7 @@ fn entry_length(size: &[u8]) -> Option<i64> {
 /// group leaves once nothing names it.
 pub(crate) fn remove(i: &Connection, id: i64) -> Result<()> {
     i.execute(
-        "INSERT OR IGNORE INTO search_pending(text_id, fts_table)
+        "INSERT OR IGNORE INTO search_pending(entry_key, fts_table)
          SELECT ?1, bit FROM (SELECT 1 AS bit UNION ALL SELECT 2)
          WHERE (SELECT indexed FROM text WHERE id = ?1) & bit <> 0",
         [id],

@@ -49,7 +49,7 @@ const SKIPPED_TABLES: &[&str] = &[
 
 /// Virtual tables and the tables SQLite keeps for them.
 fn is_full_text(table: &str) -> bool {
-    table.starts_with("tool_call_trigram") || table.starts_with("alternate_fts")
+    table.starts_with("alternate_fts")
 }
 
 /// How one column enters a row: left out, or as this SQL expression over
@@ -350,7 +350,7 @@ const FULL_TEXT_AND_TOTALS: &[&str] = &[
     "search totals",
     "search text_fts terms",
     "search output_fts terms",
-    "tool_call_trigram terms",
+    "search tool_call_trigram terms",
     "alternate_fts terms",
     "transcript totals",
 ];
