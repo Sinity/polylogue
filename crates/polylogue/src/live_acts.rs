@@ -470,6 +470,13 @@ impl Drop for ActLock<'_> {
 }
 
 /// What the daemon keeps for live-session acts.
+/// How long a send waits for an inbox message to show in its session's
+/// conversation. The inbox acknowledges nothing, and an idle session that
+/// accepts a message shows it within about a second (0.45 to 0.93 s on real
+/// sessions); three seconds leaves room for a loaded machine while keeping
+/// the reply prompt.
+pub(crate) const INBOX_SEEN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub(crate) struct LiveActs {
     mail: PathBuf,
     claims: Mutex<()>,
@@ -494,6 +501,9 @@ pub(crate) struct LiveActs {
     /// session's messaging socket, and the directories it binds those
     /// sockets in.
     inbox: Mutex<(PathBuf, Vec<PathBuf>)>,
+    /// How long a send waits for an inbox message to show in its session's
+    /// conversation ([`INBOX_SEEN_WAIT`]).
+    inbox_seen_wait: Mutex<std::time::Duration>,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
     reports: Mutex<std::sync::mpsc::Sender<Report>>,
@@ -517,6 +527,7 @@ impl LiveActs {
     ) -> Self {
         Self {
             inbox: Mutex::new((claude_sessions, crate::inbox::Host::this().socket_dirs)),
+            inbox_seen_wait: Mutex::new(INBOX_SEEN_WAIT),
             hosts,
             spool,
             mail,
@@ -559,6 +570,17 @@ impl LiveActs {
     #[cfg(test)]
     pub(crate) fn set_inbox(&self, registry: PathBuf, socket_dirs: Vec<PathBuf>) {
         *self.inbox.locked() = (registry, socket_dirs);
+    }
+
+    /// How long a send waits for an inbox message to show in its session's
+    /// conversation before it replies `unknown`.
+    pub(crate) fn inbox_seen_wait(&self) -> std::time::Duration {
+        *self.inbox_seen_wait.locked()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inbox_seen_wait(&self, wait: std::time::Duration) {
+        *self.inbox_seen_wait.locked() = wait;
     }
 
     /// Where the status reader records whether Codex's app-server answers.

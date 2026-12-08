@@ -65,6 +65,18 @@ impl Target {
         }
     }
     fn matches(&self, prepared: &PreparedRequest) -> bool {
+        // Each later event of a delivery is a request of its own whose
+        // effect carries the delivery again; the delivery's record is the
+        // request that created it.
+        if matches!(self, Self::Delivery { .. })
+            && !matches!(
+                prepared.request.write,
+                polylogue_model::user::UserWrite::Deliver(_)
+                    | polylogue_model::user::UserWrite::Delivered(_)
+            )
+        {
+            return false;
+        }
         self.matches_effect(&prepared.effect)
     }
     fn matches_effect(&self, effect: &polylogue_model::authored::AuthoredEffect) -> bool {

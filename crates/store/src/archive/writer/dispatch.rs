@@ -27,6 +27,10 @@ impl ParentLifetime {
             None => crate::read::limit::ReadLimit::without_deadline(cancellation),
         }
     }
+    /// The caller's bound on the whole request, when it gave one.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
     /// Whether the producer still waits for this operation. The process's
     /// stop does not withdraw it: the writer finishes what it was handed
     /// before it exits.

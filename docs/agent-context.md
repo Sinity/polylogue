@@ -191,7 +191,7 @@ Each outcome is an event on the delivery. Its outcome is the deciding event, the
 
 **Delivery use.** A derivation over the recipient session records `used` when a later message written by the recipient's model, or a tool call it made, contains the delivery's ID or one of its `refs`; that message or call is the record of use. There is no window: it runs on the recipient's new messages through the one derivation path ([measures.md](measures.md#rules)). `used` shows the content was referred to, not that it was understood or accepted, and it is never a session link.
 
-**Query:** the `deliveries` unit, with fields `id`, `sender`, `event`, `author`, `recipient`, `recipient_kind`, `cwd`, `outcome`, `used`, `at`, `bytes`, `refs`. For example `polylogue 'deliveries outcome:unknown since:1d'` lists hand-overs no one confirmed.
+**Query:** the `deliveries` unit, with fields `id`, `sender`, `event`, `author`, `recipient`, `recipient_kind`, `cwd`, `outcome`, `used`, `at`, `bytes`, `refs`. For example `polylogue 'deliveries where outcome:unknown since:1d'` lists hand-overs no one confirmed.
 
 ## Advisories
 
