@@ -128,7 +128,12 @@ pub fn validate_links<'a>(
                     reference,
                     Reference::Repo(_) | Reference::Cwd(_) | Reference::Page(_)
                 ),
-                LinkRole::SlotOf | LinkRole::MemberOf => matches!(reference, Reference::Page(_)),
+                // A slot is on the page, never on one revision of its record.
+                LinkRole::SlotOf => matches!(
+                    reference,
+                    Reference::Page(RevisionReference { revision: None, .. })
+                ),
+                LinkRole::MemberOf => matches!(reference, Reference::Page(_)),
                 LinkRole::RoleOf => matches!(reference, Reference::Role(_)),
                 _ => true,
             }

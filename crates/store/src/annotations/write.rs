@@ -464,7 +464,30 @@ fn accept(
     let mut first = None;
     let mut written = false;
     let mut parts = Vec::with_capacity(statements.len());
-    for PreparedStatement { statement, unique } in prepared {
+    let mut pages = pages::PlannedPages::new(
+        &request.id,
+        &prepared
+            .iter()
+            .map(|prepared| &prepared.statement)
+            .collect::<Vec<_>>(),
+    );
+    let mut withdrew = false;
+    for (
+        index,
+        PreparedStatement {
+            mut statement,
+            mut unique,
+        },
+    ) in prepared.into_iter().enumerate()
+    {
+        // A page record that later records of the request are placed on
+        // makes the page only when no page has the name; it never revises
+        // the record of the page that has it.
+        if pages.before(conn, index, &mut statement)?
+            && let Some(unique) = &mut unique
+        {
+            unique.when_held = authored::WhenHeld::Already;
+        }
         let mut revises = Vec::new();
         let mut withdraws = Vec::new();
         for link in &statement.links {
@@ -482,6 +505,7 @@ fn accept(
                 _ => {}
             }
         }
+        withdrew |= !withdraws.is_empty();
         let write = Write {
             kind: statement.kind.as_str().into(),
             key: statement.key.clone(),
@@ -491,10 +515,11 @@ fn accept(
             withdraws,
             unique,
         };
-        match plan
+        let placed = plan
             .add(write)
-            .map_err(|refused| refusal(&statement, refused))?
-        {
+            .map_err(|refused| refusal(&statement, refused))?;
+        pages.after(index, &statement, &placed)?;
+        match placed {
             Placed::Written { revision, .. } => {
                 first.get_or_insert_with(|| revision.rev.clone());
                 parts.push(UserOutcome {
@@ -578,7 +603,13 @@ fn accept(
             current_revisions::recompute(conn, [fact.root.clone()].into())?;
         }
     }
+    let restored = if withdrew {
+        planned.affected_roots.clone()
+    } else {
+        Default::default()
+    };
     current_revisions::recompute(conn, planned.affected_roots)?;
+    pages::check_restored_names(conn, &restored)?;
     Ok((
         UserOutcome {
             id: first.expect("a nonempty request places at least one write"),

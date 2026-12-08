@@ -4,6 +4,7 @@
 //! places now.
 use super::*;
 use crate::Reader;
+use polylogue_model::annotation::NewAnnotation;
 
 /// The page a reference names.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +156,202 @@ pub(crate) fn slots(conn: &Connection, root: &str) -> Result<Vec<Annotation>> {
         get(conn, id)?.ok_or_else(|| StoreError::stored_data("a slot link names no annotation"))
     })
     .collect()
+}
+
+fn is_page_root(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?1 AND kind='page')",
+        )?
+        .query_row([id], |row| row.get(0))?)
+}
+
+fn no_page(reference: &Reference) -> StoreError {
+    polylogue_model::Reason::SlotOfNoPage {
+        reference: reference.to_string(),
+    }
+    .into()
+}
+
+/// The pages the records of one request are placed on, decided while the
+/// request is planned, inside its transaction.
+///
+/// A request may write a page record and, after it, records that name that
+/// record by its planned ID: slots placed on the page, a note about it.
+/// Such a record makes the page when no page has the name. When one has
+/// (another request made it first), the record is not written, so the page
+/// that exists keeps its title and layout, and the later records name that
+/// page's root instead. A slot therefore always links to a page's root: one
+/// already stored, or one this request starts.
+pub(crate) struct PlannedPages {
+    ids: Vec<String>,
+    /// Per statement: a page record that later statements are placed on.
+    makes: Vec<bool>,
+    /// The planned ID of each page record placed so far, with its root.
+    roots: std::collections::BTreeMap<String, String>,
+}
+
+impl PlannedPages {
+    pub(crate) fn new(request: &str, statements: &[&NewAnnotation]) -> Self {
+        let count = statements.len();
+        let ids: Vec<String> = (1..=count)
+            .map(|n| authored::write_id(request, n, count))
+            .collect();
+        let makes = statements
+            .iter()
+            .enumerate()
+            .map(|(index, statement)| {
+                let own = polylogue_model::page::page_reference(&ids[index]);
+                statement.kind == AnnotationKind::Page
+                    && !statement
+                        .links
+                        .iter()
+                        .any(|link| link.role == LinkRole::Revises)
+                    && statements[index + 1..]
+                        .iter()
+                        .any(|later| later.links.iter().any(|link| link.reference == own))
+            })
+            .collect();
+        Self {
+            ids,
+            makes,
+            roots: Default::default(),
+        }
+    }
+
+    /// Before statement `index` is planned: its links to a page record of
+    /// this request name that page's root, and its `slot_of` link must name
+    /// a page's root. Says whether the statement makes a page only when no
+    /// page has its name.
+    pub(crate) fn before(
+        &self,
+        conn: &Connection,
+        index: usize,
+        statement: &mut NewAnnotation,
+    ) -> Result<bool> {
+        for link in &mut statement.links {
+            let Reference::Page(RevisionReference {
+                root,
+                revision: None,
+            }) = &link.reference
+            else {
+                continue;
+            };
+            if let Some(actual) = self.roots.get(root) {
+                link.reference = polylogue_model::page::page_reference(actual);
+            }
+        }
+        for link in &statement.links {
+            if link.role != LinkRole::SlotOf {
+                continue;
+            }
+            let on_a_page = match &link.reference {
+                Reference::Page(RevisionReference {
+                    root,
+                    revision: None,
+                }) => self.roots.values().any(|made| made == root) || is_page_root(conn, root)?,
+                _ => false,
+            };
+            if !on_a_page {
+                return Err(no_page(&link.reference));
+            }
+        }
+        Ok(self.makes[index])
+    }
+
+    /// After statement `index` is planned: a page record's root is the
+    /// family it starts or revises, or the page that already has its name.
+    pub(crate) fn after(
+        &mut self,
+        index: usize,
+        statement: &NewAnnotation,
+        placed: &authored::Placed,
+    ) -> Result<()> {
+        if statement.kind != AnnotationKind::Page {
+            return Ok(());
+        }
+        let roots: BTreeSet<&str> = match placed {
+            authored::Placed::Written { revision, .. } => [revision.root.as_str()].into(),
+            authored::Placed::Already { heads } => {
+                heads.iter().map(|head| head.root.as_str()).collect()
+            }
+        };
+        match roots.into_iter().collect::<Vec<_>>().as_slice() {
+            [root] => {
+                self.roots
+                    .insert(self.ids[index].clone(), (*root).to_owned());
+                Ok(())
+            }
+            // Several pages carry the name: neither is chosen.
+            roots => Err(StoreError::Ambiguous {
+                reference: format!("page:{}", statement.key.as_deref().unwrap_or_default()),
+                candidates: roots
+                    .iter()
+                    .map(|root| polylogue_model::page::page_reference(root).to_string())
+                    .collect(),
+            }),
+        }
+    }
+}
+
+/// A record restored from a bundle or the stream was accepted where it was
+/// written, so its page exists there; here the page may arrive after its
+/// slots. What can be checked is checked when both ends are present: a
+/// `slot_of` link never names a stored record that is not a page's root.
+pub(crate) fn check_arriving(conn: &Connection, fact: &AnnotationFact) -> Result<()> {
+    use rusqlite::OptionalExtension as _;
+    for link in &fact.links {
+        let (LinkRole::SlotOf, Reference::Page(page)) = (link.role, &link.reference) else {
+            continue;
+        };
+        let stored: Option<(String, String)> = conn
+            .prepare_cached("SELECT root,kind FROM authored.annotation WHERE id=?1")?
+            .query_row([&page.root], |row| <(String, String)>::try_from(row))
+            .optional()?;
+        if stored.is_some_and(|(root, kind)| root != page.root || kind != "page") {
+            return Err(no_page(&link.reference));
+        }
+    }
+    if fact.kind != AnnotationKind::Page || fact.id != fact.root {
+        let own = polylogue_model::page::page_reference(&fact.id);
+        let placed_on: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM authored.annotation_link WHERE ref=?1 AND role='slot_of')",
+            )?
+            .query_row([own.to_string()], |row| row.get(0))?;
+        if placed_on {
+            return Err(no_page(&own));
+        }
+    }
+    Ok(())
+}
+
+/// After a request with withdrawals: no page it made current again (a
+/// restored page, or an earlier revision whose name returns) carries a name
+/// another current page has. One page is current per name, and a page that
+/// is not current holds no name, so its name may have been taken meanwhile.
+pub(crate) fn check_restored_names(conn: &Connection, roots: &BTreeSet<String>) -> Result<()> {
+    use rusqlite::OptionalExtension as _;
+    let mut held = conn.prepare_cached(
+        "SELECT a.key,o.root FROM authored.annotation a
+         JOIN authored.annotation_current c ON c.id=a.id AND c.state='current'
+         JOIN authored.annotation o ON o.kind='page' AND o.key=a.key AND o.root<>a.root
+         JOIN authored.annotation_current oc ON oc.id=o.id AND oc.state='current'
+         WHERE a.root=?1 AND a.kind='page' ORDER BY o.root LIMIT 1",
+    )?;
+    for root in roots {
+        let taken: Option<(String, String)> = held
+            .query_row([root], |row| <(String, String)>::try_from(row))
+            .optional()?;
+        if let Some((name, holder)) = taken {
+            return Err(polylogue_model::Reason::PageNameHeld {
+                name,
+                holder: polylogue_model::page::page_reference(&holder).to_string(),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 impl Reader<'_> {
