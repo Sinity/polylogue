@@ -190,6 +190,60 @@ fn a_parse_recompute_starts_the_import_scan_over() {
     );
 }
 
+/// Recreating a group drops its tables whole: no row of them is deleted
+/// one by one (with foreign keys on, `DROP TABLE` deletes every row first,
+/// checking each against the tables that reference it, whose indexes may
+/// already be gone: a time quadratic in the group's size), and nothing
+/// outside the group is left referring to its rows.
+#[test]
+fn a_recreated_group_drops_its_tables_without_deleting_their_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        conn.execute_batch(group.sql).unwrap();
+    }
+    let mut versions: std::collections::BTreeMap<String, GroupIdentity> = GROUPS
+        .iter()
+        .map(|g| (g.name.to_owned(), identity(g)))
+        .collect();
+    const ROWS: i64 = 3_000;
+    conn.execute_batch(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{ROWS})
+         INSERT INTO content_group(id, hash, length, body) SELECT i, randomblob(32), 1, x'00' FROM n;
+         INSERT INTO text(hash, group_id, start, length) SELECT randomblob(32), id, 0, 1 FROM content_group;"
+    ))
+    .unwrap();
+    versions.get_mut("parse").unwrap().rule += 1;
+    crate::meta_set(
+        &conn,
+        "group_versions",
+        serde_json::to_string(&versions).unwrap(),
+    )
+    .unwrap();
+    let before = conn.total_changes();
+    assert_eq!(
+        check_groups(&conn).unwrap(),
+        GroupCheck::Recompute(vec!["parse", "summary", "active_path", "live", "search"])
+    );
+    let changed = conn.total_changes() - before;
+    assert!(
+        changed < ROWS as u64,
+        "recreating the group changed {changed} rows of the {} it held",
+        2 * ROWS
+    );
+    let foreign_keys: bool = conn
+        .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+        .unwrap();
+    assert!(foreign_keys, "foreign keys are on again");
+    let dangling: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(dangling, 0);
+}
+
 #[test]
 fn a_changed_base_group_starts_the_index_empty() {
     let conn = Connection::open_in_memory().unwrap();

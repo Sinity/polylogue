@@ -104,23 +104,12 @@ fn session_hrefs(html: &str) -> Vec<&str> {
 
 fn assert_reader_items(html: &str, page: &polylogue_model::read::ReadPage) {
     assert_eq!(html.matches("role=\"alert\"").count(), 0, "{html}");
-    let zone =
-        jiff::tz::TimeZone::get(page.document.header.zone.as_deref().unwrap_or("UTC")).unwrap();
-    let expected = page
-        .document
-        .items
-        .iter()
-        .map(|item| {
-            polylogue_render::html::item(
-                item,
-                polylogue_render::html::DEFAULT_INLINE_IMAGE_BYTES,
-                &zone,
-                Some(crate::commands::declarations()),
-            )
+    let expected =
+        polylogue_render::html::reader_items(&page.document, Some(crate::commands::declarations()))
             .unwrap()
-            .into_string()
-        })
-        .collect::<Vec<_>>();
+            .into_iter()
+            .map(|section| section.into_string())
+            .collect::<Vec<_>>();
     assert_eq!(
         html_elements(html, "<section class=\"read-item\"", "</section>"),
         expected
@@ -1135,6 +1124,7 @@ mod documents;
 mod pages;
 
 mod authorship;
+mod content;
 mod notes;
 mod search_api;
 mod stops;
@@ -1243,6 +1233,7 @@ async fn read_items(
                 position,
                 until,
                 total,
+                ..
             } = &item.kind
             {
                 // A text cut at a page bound: the item is its source with

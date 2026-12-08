@@ -40,7 +40,8 @@ pub fn read(
     frame.status = caught_up(&page.snapshot.missing);
     let body = html! {
         (missing_notice(&page.snapshot.missing, &frame.command))
-        nav class="read-views" aria-label="Read view" { @for view in View::ALL { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } }
+        @let views = views_for(&page.document.header);
+        @if views.len() > 1 { nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
         (navigation(page, table)?)
         (crate::html::document(&page.document, Some(table))?)
         (navigation(page, table)?)
@@ -59,6 +60,46 @@ pub fn read(
             .render(&body, &|body: &Markup| body.clone())
             .into_string(),
     ))
+}
+/// The views the page's target can be read in, as docs/reading.md gives
+/// what each view reads, with the page's own view always among them: the
+/// switcher offers no view the target would refuse.
+fn views_for(header: &polylogue_model::read::ReadHeader) -> Vec<View> {
+    use polylogue_model::Reference;
+    use polylogue_model::read::HeaderKind;
+    let fitting: &[View] = match (Reference::parse(&header.target), &header.kind) {
+        (Ok(Reference::Session(_)), _) => &[
+            View::Transcript,
+            View::Dialogue,
+            View::Overview,
+            View::Context,
+            View::Tree,
+            View::Changes,
+            View::Live,
+            View::Raw,
+        ],
+        (Ok(Reference::Message(_)), _) => &[
+            View::Transcript,
+            View::Dialogue,
+            View::Context,
+            View::Raw,
+            View::Trace,
+        ],
+        (Ok(Reference::Block { .. } | Reference::ToolCall(..)), _) => {
+            &[View::Transcript, View::Trace]
+        }
+        (Ok(Reference::Document(_)), _) | (_, HeaderKind::Document { .. }) => {
+            &[View::Transcript, View::Raw]
+        }
+        (_, HeaderKind::Query { .. } | HeaderKind::SavedQuery(_)) => {
+            &[View::Transcript, View::Dialogue]
+        }
+        _ => &[View::Transcript],
+    };
+    View::ALL
+        .into_iter()
+        .filter(|view| fitting.contains(view) || *view == header.view)
+        .collect()
 }
 fn navigation(page: &ReadPage, table: &OperationDeclarations) -> Result<Markup, Failure> {
     Ok(html! { nav class="paging" aria-label="Content pages" {

@@ -505,7 +505,7 @@ fn archived_html_and_dangerous_urls_stay_inert() {
         output,
         concat!(
             "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
-            "<div class=\"archived-text\"><p><a href=\"#\">bad</a> <a href=\"#\">encoded</a> <a href=\"https://example.test/a.png\">pic</a> &lt;img src=x onerror=alert(1)&gt;</p>\n",
+            "<div class=\"archived-text\"><p><span class=\"unlinked\">bad</span> <code class=\"unlinked-target\">javascript:alert%281%29</code> <span class=\"unlinked\">encoded</span> <code class=\"unlinked-target\">javascript:foo</code> <a href=\"https://example.test/a.png\">pic</a> &lt;img src=x onerror=alert(1)&gt;</p>\n",
             "&lt;script&gt;bad()&lt;/script&gt;</div></section>"
         )
     );
@@ -1357,9 +1357,9 @@ fn orphan_result_names_its_recorded_call_id_in_every_prose_format() {
         "▸ result for unknown call orphan  unknown  ok\n",
         "▸ result for unknown call orphan  unknown  ok\n",
         concat!(
-            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test#0\"><details class=\"tool-call\">",
-            "<summary>▸ result for unknown call orphan  <code><span class=\"value-state\" data-state=\"unknown\">unknown</span></code>  ",
-            "<span class=\"value-state\" data-state=\"known\">ok</span></summary></details></section>"
+            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test#0\"><p class=\"tool-call\">",
+            "▸ result for unknown call orphan  <code><span class=\"value-state\" data-state=\"unknown\">unknown</span></code>  ",
+            "<span class=\"value-state\" data-state=\"known\">ok</span></p></section>"
         ),
     );
 }

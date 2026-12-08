@@ -198,6 +198,25 @@ fn flag_value(word: &str, assigned: Option<&str>) -> Result<bool, Refusal> {
             .map_err(|_| Refusal::new(Code::BadValue, format!("{word} needs true or false")))
     })
 }
+/// Why a `--deadline` value is refused, and the milliseconds it is when it
+/// is written as a duration (`40s`): the option takes milliseconds or `none`
+/// on every surface, so the refusal names the value to type.
+pub(crate) fn deadline_refusal(value: &str) -> Option<(String, Option<i64>)> {
+    if value == "none" || value.parse::<u64>().is_ok() {
+        return None;
+    }
+    Some(match crate::notices::duration(value) {
+        Some(milliseconds) => (
+            format!("--deadline takes milliseconds or none; {value} is --deadline {milliseconds}"),
+            Some(milliseconds),
+        ),
+        None => (
+            "--deadline takes milliseconds or none; 40 seconds is --deadline 40000".into(),
+            None,
+        ),
+    })
+}
+
 /// The value of an option: the text after `=`, else the next word.
 fn value(args: &[String], index: &mut usize, assigned: Option<&str>) -> Result<String, Refusal> {
     if let Some(assigned) = assigned {
@@ -227,7 +246,27 @@ fn line_option(
         return Ok(true);
     }
     match word {
-        "--deadline" => line.deadline = Some(value(args, index, assigned)?),
+        "--deadline" => {
+            let text = value(args, index, assigned)?;
+            if let Some((message, milliseconds)) = deadline_refusal(&text) {
+                let refusal = Refusal {
+                    position: Some(*index),
+                    ..Refusal::new(Code::BadValue, message)
+                };
+                return Err(match milliseconds {
+                    Some(milliseconds) => {
+                        let mut corrected = args.to_vec();
+                        corrected[*index] = match assigned {
+                            Some(_) => format!("--deadline={milliseconds}"),
+                            None => milliseconds.to_string(),
+                        };
+                        refusal.at(*index, &corrected)
+                    }
+                    None => refusal,
+                });
+            }
+            line.deadline = Some(text)
+        }
         "--request-id" => line.request_id = Some(value(args, index, assigned)?),
         "--wait" => line.wait = Some(value(args, index, assigned)?),
         _ => return Ok(false),

@@ -152,11 +152,23 @@ pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
         Some(SelectionWord::References(references)) => (None, references.clone()),
         None => (None, vec![]),
     };
-    let arguments = json!({"selection": selection, "references": references,
+    let mut arguments = json!({"selection": selection, "references": references,
         "steps": parsed.steps.iter().map(|step| step.step.clone()).collect::<Vec<_>>(),
-        "all": parsed.line.all, "dry_run": parsed.line.dry_run, "explain": parsed.line.explain,
         "page_size": parsed.listing.page_size, "fields": parsed.listing.fields,
-        "why": parsed.listing.why, "wait": parsed.line.wait });
+        "wait": parsed.line.wait });
+    // A flag left off stays out of the request, as it stays out of a line
+    // printed from the request: the rerun a deadline offers holds only what
+    // was typed.
+    for (name, set) in [
+        ("all", parsed.line.all),
+        ("dry_run", parsed.line.dry_run),
+        ("explain", parsed.line.explain),
+        ("why", parsed.listing.why),
+    ] {
+        if set {
+            arguments[name] = Value::Bool(true);
+        }
+    }
     let mut words = vec!["rows".into()];
     if parsed.line.json {
         words.push("--json".into());

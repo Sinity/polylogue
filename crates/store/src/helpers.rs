@@ -6,12 +6,19 @@ pub trait ConnExt {
     fn scalar_optional<T: FromSql>(&self, sql: &str, params: impl Params) -> Result<Option<T>>;
     fn exists(&self, sql: &str, params: impl Params) -> Result<bool>;
 }
+// The statements are kept prepared: parsing one again for every call was
+// about four percent of the index writer's time.
 impl ConnExt for Connection {
     fn scalar<T: FromSql>(&self, sql: &str, params: impl Params) -> Result<T> {
-        Ok(self.query_row(sql, params, |row| row.get(0))?)
+        Ok(self
+            .prepare_cached(sql)?
+            .query_row(params, |row| row.get(0))?)
     }
     fn scalar_optional<T: FromSql>(&self, sql: &str, params: impl Params) -> Result<Option<T>> {
-        Ok(self.query_row(sql, params, |row| row.get(0)).optional()?)
+        Ok(self
+            .prepare_cached(sql)?
+            .query_row(params, |row| row.get(0))
+            .optional()?)
     }
     fn exists(&self, sql: &str, params: impl Params) -> Result<bool> {
         self.scalar(sql, params)

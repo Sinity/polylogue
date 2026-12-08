@@ -258,6 +258,11 @@ fn parsed(c: &Command, m: &ArgMatches) -> Result<ParsedCommand, String> {
                 words.push(format!("--{name}"));
             }
         } else if let Some(value) = m.try_get_one::<String>(name).ok().flatten() {
+            if name == "deadline"
+                && let Some((message, _)) = line::deadline_refusal(value)
+            {
+                return Err(message);
+            }
             words.extend([format!("--{name}"), value.clone()]);
         }
     }

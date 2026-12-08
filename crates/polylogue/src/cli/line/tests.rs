@@ -53,7 +53,7 @@ fn save_name_optional_before_verb() {
 fn leading_options_accept_the_equals_spelling() {
     let spaced = parsed(&[
         "--deadline",
-        "5s",
+        "5000",
         "--page-size",
         "10",
         "--fields",
@@ -62,13 +62,13 @@ fn leading_options_accept_the_equals_spelling() {
         "sessions",
     ]);
     let equals = parsed(&[
-        "--deadline=5s",
+        "--deadline=5000",
         "--page-size=10",
         "--fields=id,at",
         "--why=true",
         "sessions",
     ]);
-    assert_eq!(equals.line.deadline.as_deref(), Some("5s"));
+    assert_eq!(equals.line.deadline.as_deref(), Some("5000"));
     assert_eq!(equals.line.deadline, spaced.line.deadline);
     assert_eq!(equals.listing.page_size.map(|size| size.get()), Some(10));
     assert_eq!(equals.listing.fields, ["id", "at"]);
@@ -605,4 +605,47 @@ fn a_corrected_line_puts_a_verb_option_after_its_verb() {
         let (line, _) = shell_arguments(&refused(&words).try_line.unwrap());
         parsed(&line.iter().map(String::as_str).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
+    let error = refused(&["--deadline", "40s", "sessions"]);
+    assert_eq!(error.code, Code::BadValue);
+    assert_eq!(
+        error.message,
+        "--deadline takes milliseconds or none; 40s is --deadline 40000"
+    );
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue --deadline 40000 sessions")
+    );
+    let error = refused(&["sessions", "read", "--deadline=500ms"]);
+    assert_eq!(
+        error.message,
+        "--deadline takes milliseconds or none; 500ms is --deadline 500"
+    );
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue sessions read --deadline=500")
+    );
+    let error = refused(&["--deadline", "soon", "sessions"]);
+    assert_eq!(
+        error.message,
+        "--deadline takes milliseconds or none; 40 seconds is --deadline 40000"
+    );
+    assert_eq!(error.try_line, None);
+    assert_eq!(
+        parsed(&["--deadline", "none", "sessions"])
+            .line
+            .deadline
+            .as_deref(),
+        Some("none")
+    );
+    assert_eq!(
+        parsed(&["--deadline", "40000", "sessions"])
+            .line
+            .deadline
+            .as_deref(),
+        Some("40000")
+    );
 }

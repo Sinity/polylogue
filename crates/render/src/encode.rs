@@ -308,7 +308,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 }
                 self.line(&item.source.reference)?;
                 for annotation in &header.annotations {
-                    self.line(&annotation_text(annotation, self.format))?;
+                    self.line(&annotation_text(annotation))?;
                 }
             }
             ItemKind::Text { text } => {
@@ -451,6 +451,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 position,
                 until,
                 total,
+                ..
             } => {
                 if position.character > 0 {
                     self.line(&format!(
@@ -540,7 +541,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                     self.line(&line)?;
                 }
                 for annotation in annotations {
-                    self.line(&annotation_text(annotation, self.format))?;
+                    self.line(&annotation_text(annotation))?;
                 }
                 if let Some(open) = open {
                     self.line(&self.call_text(open)?)?;
@@ -1404,7 +1405,7 @@ pub(crate) fn lineage_text(lineage: &polylogue_model::read::SessionLineage) -> S
     }
 }
 
-pub(crate) fn annotation_text(annotation: &AnnotationMark, format: Format) -> String {
+pub(crate) fn annotation_text(annotation: &AnnotationMark) -> String {
     let key = annotation
         .key
         .as_ref()
@@ -1415,10 +1416,7 @@ pub(crate) fn annotation_text(annotation: &AnnotationMark, format: Format) -> St
     } else {
         format!(": {}", annotation.value)
     };
-    match format {
-        Format::Html => format!("◆ {}{key}{value} · {}", annotation.kind, annotation.author),
-        _ => format!("◆ {}{key}{value} ({})", annotation.kind, annotation.author),
-    }
+    format!("◆ {}{key}{value} ({})", annotation.kind, annotation.author)
 }
 
 pub(crate) fn saved_query_header_line(kind: &HeaderKind) -> Option<String> {

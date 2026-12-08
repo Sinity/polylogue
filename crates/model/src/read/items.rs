@@ -327,12 +327,20 @@ pub enum ItemKind {
     /// (`item_hash` digests its complete encoding) and the piece's first
     /// character; `position.character`, `until` and `total` count the
     /// text's Unicode characters. Joining a text's pieces gives back the
-    /// text, and the item is that source with that text.
+    /// text, and the item is that source with that text. A piece ends
+    /// before a line that starts a block where the page has one in its
+    /// second half, else before a line.
     TextPiece {
         text: String,
         position: ItemPlace,
         until: u64,
         total: u64,
+        /// The lines of the Markdown construct the piece starts inside: a
+        /// code fence's opening line, or a table's header rows. They are
+        /// not part of the text; a renderer reads the piece after them, so
+        /// that it shows as it did in the whole text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opens_inside: Option<String>,
     },
 }
 

@@ -151,3 +151,35 @@ fn duration_columns_keep_their_unit() {
     assert!(html.contains("<td>1250 ms</td><td>2.5 s</td>"), "{html}");
     assert!(html.contains("<td>–</td><td>3 s</td>"), "{html}");
 }
+
+#[test]
+fn html_opens_the_rows_a_cell_holds() {
+    let data = json!({
+        "columns": [{"name": "tool", "kind": "text"}, {"name": "calls", "kind": "rows"}, {"name": "tags", "kind": "rows"}],
+        "rows": [{
+            "tool": "Bash",
+            "calls": [{"target": "ls", "outcome": "ok"}, {"target": "<b>", "exit": 2}],
+            "tags": ["one", "two"],
+        }],
+        "count": 1,
+    });
+    let mut out = vec![];
+    linked_html(&data, &mut out, &|_, _| None).unwrap();
+    let table = String::from_utf8(out).unwrap();
+    assert!(
+        table.contains(concat!(
+            "<td><details><summary>[2 rows]</summary><table><thead><tr>",
+            "<th>target</th><th>outcome</th><th>exit</th></tr></thead><tbody>",
+            "<tr><td>ls</td><td>ok</td><td>–</td></tr>",
+            "<tr><td>&lt;b&gt;</td><td>–</td><td>2</td></tr>",
+            "</tbody></table></details></td>"
+        )),
+        "{table}"
+    );
+    assert!(
+        table.contains(
+            "<td><details><summary>[2 rows]</summary><ul><li>one</li><li>two</li></ul></details></td>"
+        ),
+        "{table}"
+    );
+}

@@ -6,9 +6,9 @@ use crate::encode::page::{absent_line, cell_text, source_line};
 pub(super) fn slot(
     item: &ReadItem,
     slot: &SlotItem,
-    zone: &jiff::tz::TimeZone,
-    commands: Option<&OperationDeclarations>,
+    rendering: &Rendering<'_>,
 ) -> Result<Markup, Failure> {
+    let zone = rendering.zone;
     Ok(
         html! { div class="page-slot" data-slot=(&slot.slot) data-position=(&slot.position) {
             @if let Some(caption) = &slot.caption { p class="caption" { (caption) } }
@@ -26,7 +26,7 @@ pub(super) fn slot(
                     p class="source" { (source_line(author, session.as_deref(), time, &item.source.reference, *state, zone)) }
                 },
                 SlotContent::Card { card: shown } => {
-                    (card(shown, zone, commands)?)
+                    (card(shown, rendering)?)
                     p class="source" { "shows " code { (&item.source.reference) } }
                 },
                 SlotContent::Query { query, table } => {
