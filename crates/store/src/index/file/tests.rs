@@ -344,3 +344,34 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         crate::search::files::verify_identity(&index).unwrap();
     }
 }
+
+/// Status shows the archive commits the serving index has taken in now,
+/// not the ones it held when the archive opened (docs/architecture.md,
+/// Durability: the index file).
+#[test]
+fn status_shows_the_commits_the_index_has_taken_in_since_the_open() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    let mut w = WriterArchive::new();
+    let opened = w.archive.index_state().unwrap();
+    w.write("s", prose("s", 1, 1_000, "neutral prompt"));
+    let archive = archive_position(&w.archive.paths).unwrap();
+    assert!(archive.inputs > 0);
+    let sender = w.writer.sender();
+    sender.followed(archive, None).unwrap();
+    let status = w.archive.index_status(&sender).unwrap();
+    assert_eq!(
+        status.files.installed,
+        InstalledIndex::Current {
+            archive: archive_id(&w.archive),
+            position: archive,
+        }
+    );
+    // What the open found stays as it was; only the position moves.
+    assert_eq!(
+        opened.installed,
+        InstalledIndex::Current {
+            archive: archive_id(&w.archive),
+            position: Position::default(),
+        }
+    );
+}

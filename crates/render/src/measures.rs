@@ -126,18 +126,28 @@ fn usage_at(u: &Value, indent: &str) -> String {
             u["price_catalog"].as_str().unwrap_or("")
         ));
         if let Some(models) = unpriced_models(&u["unpriced_models"]) {
-            out.push_str(&format!("no price, cost unknown: {models} responses\n"));
+            out.push_str(&format!("cost unknown: {models} responses\n"));
         }
     }
     out
 }
 
-/// `[[model, count], ...]` as `model (count), ...`, or `None` when empty.
+/// `[{model, reason, count}, ...]` as `model (reason, count), ...`, or
+/// `None` when empty.
 fn unpriced_models(models: &Value) -> Option<String> {
     let models = models
         .as_array()?
         .iter()
-        .map(|m| format!("{} ({})", m[0].as_str().unwrap_or(""), m[1]))
+        .map(|m| {
+            let reason =
+                serde_json::from_value::<polylogue_model::price::Unpriced>(m["reason"].clone())
+                    .map_or_else(|_| m["reason"].to_string(), |reason| reason.words());
+            format!(
+                "{} ({reason}, {})",
+                m["model"].as_str().unwrap_or(""),
+                m["count"]
+            )
+        })
         .collect::<Vec<_>>();
     (!models.is_empty()).then(|| models.join(", "))
 }
@@ -169,9 +179,7 @@ fn recorded_usage(usage: &Value, indent: &str) -> String {
         usage["unpriced_observations"]
     ));
     if let Some(models) = unpriced_models(&usage["unpriced_models"]) {
-        text.push_str(&format!(
-            "{indent}no price, cost unknown: {models} observations\n"
-        ));
+        text.push_str(&format!("{indent}cost unknown: {models} observations\n"));
     }
     text
 }

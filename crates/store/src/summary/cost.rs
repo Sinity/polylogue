@@ -15,35 +15,45 @@ pub(super) const SUMMARY: Summary = Summary {
     }),
 };
 
+/// The `message m` columns a response's cost is computed from, in the
+/// order [`usage_at`] reads them.
+pub(crate) const USAGE_COLUMNS: &str = "m.input_tokens, m.output_tokens, m.cache_read_tokens, \
+     m.cache_write_tokens, m.reasoning_tokens, m.cache_write_1h_tokens, m.service_tier, m.speed";
+
+/// The usage in [`USAGE_COLUMNS`], read from `row` starting at column `first`.
+pub(crate) fn usage_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Usage> {
+    let n = |i| {
+        row.get::<_, Option<i64>>(first + i)
+            .map(|v| v.map(|v| v as u64))
+    };
+    Ok(Usage {
+        input: n(0)?,
+        output: n(1)?,
+        cached_input: n(2)?,
+        cache_write: n(3)?,
+        reasoning: n(4)?,
+        cache_write_1h: n(5)?,
+        service_tier: row.get(first + 6)?,
+        speed: row.get(first + 7)?,
+    })
+}
+
 /// The session's messages whose cost changes, with their new cost.
 fn compute(
     conn: &Connection,
     session_pk: i64,
     catalog: &Catalog,
 ) -> Result<Vec<(i64, Option<i64>)>> {
-    let mut read = conn.prepare_cached(
-        "SELECT pk, model, input_tokens, output_tokens, cache_read_tokens,
-                cache_write_tokens, reasoning_tokens, cache_write_1h_tokens, service_tier,
-                speed, cost_nusd, at
-         FROM message WHERE session_pk = ?1",
-    )?;
+    let mut read = conn.prepare_cached(&format!(
+        "SELECT pk, model, cost_nusd, at, {USAGE_COLUMNS} FROM message m WHERE session_pk = ?1"
+    ))?;
     let rows = read.query_map([session_pk], |r| {
-        let n = |i| r.get::<_, Option<i64>>(i).map(|v| v.map(|v| v as u64));
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Option<String>>(1)?,
-            Usage {
-                input: n(2)?,
-                output: n(3)?,
-                cached_input: n(4)?,
-                cache_write: n(5)?,
-                reasoning: n(6)?,
-                cache_write_1h: n(7)?,
-                service_tier: r.get(8)?,
-                speed: r.get(9)?,
-            },
-            r.get::<_, Option<i64>>(10)?,
-            r.get::<_, Option<i64>>(11)?,
+            usage_at(r, 4)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
         ))
     })?;
     let mut changed = Vec::new();

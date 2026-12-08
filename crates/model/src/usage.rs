@@ -17,8 +17,10 @@ pub struct Usage {
     pub output: Option<u64>,
     /// Reasoning tokens, when the source reports them.
     pub reasoning: Option<u64>,
-    /// The part of `cache_write` written with a one-hour lifetime, which is
-    /// billed at a higher rate than the default five-minute writes.
+    /// The part of `cache_write` written with the vendor's longer lifetime,
+    /// billed at a higher rate than the default writes: Anthropic's one-hour
+    /// writes (the default is five minutes) and OpenAI's 12-hour writes (the
+    /// default is 30 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h: Option<u64>,
     // The provider's service tier as recorded. A tier other than standard is
