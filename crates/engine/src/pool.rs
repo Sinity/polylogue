@@ -114,10 +114,14 @@ impl Work<Context> for Named {
         self.work.part(context, hand)
     }
 
-    fn set_aside(&mut self) {
+    fn kept_aside(&self) -> u64 {
+        self.work.kept_aside()
+    }
+
+    fn set_aside(&mut self, keep: bool) {
         // A test records that a task made room.
         let _ = polylogue_store::fault::check("pool.give_way", "");
-        self.work.set_aside();
+        self.work.set_aside(keep);
     }
 
     fn end(self: Box<Self>, cut: Option<Cut>) -> Reply {

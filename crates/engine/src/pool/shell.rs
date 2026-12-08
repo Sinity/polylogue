@@ -48,10 +48,17 @@ pub(crate) trait Work<C>: Send {
     /// pool may then run that part later, on any worker.
     fn part(&mut self, context: &C, hand: &Hand<C>) -> bool;
 
+    /// The bytes it keeps between two parts if it is set aside now (a
+    /// parse the rows it settled, which later records name).
+    fn kept_aside(&self) -> u64 {
+        0
+    }
+
     /// Lets go of what it holds only to save work between two parts (an
-    /// open reader with its buffers): it is not counted while the task
-    /// waits.
-    fn set_aside(&mut self) {}
+    /// open reader with its buffers). It keeps what [`Self::kept_aside`]
+    /// counts when `keep`, and otherwise lets go of that too and reads it
+    /// again when it goes on.
+    fn set_aside(&mut self, _keep: bool) {}
 
     /// Ends the task, after its last part or cut short, and returns what
     /// gives its result to its owner.
@@ -266,6 +273,13 @@ impl<C: Send + Sync + 'static> Shell<C> {
         locked(&self.state)
     }
 
+    /// The stop request was made or the pool is closed: no thread is made
+    /// for what would be refused anyway.
+    fn stopping(&self) -> bool {
+        let state = self.state();
+        state.halted || state.closed
+    }
+
     /// What a test checks the pool's rules by: the policy's figures, the
     /// tasks not yet answered, and the threads made.
     #[cfg(test)]
@@ -343,6 +357,9 @@ impl<C: Send + Sync + 'static> Shell<C> {
     /// and threads that cannot be made, are errors the caller sees: it
     /// takes a task out of its own queue only after this said yes.
     pub(crate) fn admit(self: &Arc<Self>, kind: Kind, rank: Rank) -> Result<bool, Refused> {
+        if self.stopping() {
+            return Err(Refused::Stopped);
+        }
         self.start()?;
         let state = self.state();
         if state.halted || state.closed || state.policy.stopped() {
@@ -534,7 +551,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
     /// Lends an idle worker to `job` when no task waits and another
     /// worker stays free.
     pub(crate) fn lend(self: &Arc<Self>, job: Job) -> bool {
-        if self.start().is_err() {
+        if self.stopping() || self.start().is_err() {
             return false;
         }
         let mut state = self.state();
@@ -557,7 +574,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
 /// What a worker does with a task after one of its parts.
 enum Next<C> {
     GoOn(Held<Task<C>>),
-    SetAside(Held<Task<C>>),
+    SetAside(Held<Task<C>>, bool),
     /// The task ends, with the bytes it kept for its writer.
     End(Task<C>, Option<Cut>, u64),
 }
@@ -635,7 +652,7 @@ fn work<C: Send + Sync + 'static>(
                 let work = &mut held.task.work;
                 catch_unwind(AssertUnwindSafe(|| {
                     let more = work.part(&shell.context, &hand);
-                    (more, work.bytes())
+                    (more, work.bytes(), work.kept_aside())
                 }))
             };
             let mut state = shell.state();
@@ -645,18 +662,18 @@ fn work<C: Send + Sync + 'static>(
                     let cut = Cut::Panicked(panic_text(&panic));
                     Next::End(state.policy.ended(held), Some(cut), 0)
                 }
-                Ok((false, _)) => {
+                Ok((false, ..)) => {
                     // What it kept stays counted until it is answered.
                     let (task, kept) = state.policy.ended_kept(held);
                     Next::End(task, None, kept)
                 }
-                Ok((true, bytes)) => {
+                Ok((true, bytes, aside)) => {
                     if state.halted || state.closed {
                         Next::End(state.policy.ended(held), Some(Cut::Stopped), 0)
                     } else {
-                        match state.policy.part_ended(&mut held, bytes) {
+                        match state.policy.part_ended(&mut held, bytes, aside) {
                             After::GoOn => Next::GoOn(held),
-                            After::SetAside => Next::SetAside(held),
+                            After::SetAside { keep } => Next::SetAside(held, keep),
                             After::Stopped => Next::End(held.task, Some(Cut::Stopped), 0),
                         }
                     }
@@ -672,9 +689,9 @@ fn work<C: Send + Sync + 'static>(
                     shell.wake_for_work();
                     break Some((task, cut, kept));
                 }
-                Next::SetAside(mut aside) => {
+                Next::SetAside(mut aside, keep) => {
                     let work = &mut aside.task.work;
-                    let let_go = catch_unwind(AssertUnwindSafe(|| work.set_aside()));
+                    let let_go = catch_unwind(AssertUnwindSafe(|| work.set_aside(keep)));
                     let mut state = shell.state();
                     break match let_go {
                         Ok(()) => match state.policy.put_back(aside) {

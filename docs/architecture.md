@@ -531,26 +531,30 @@ version, or the index is being built again. There is no second builder.
   and a long file stored range by range, work in parts and are set aside
   between two when a task that goes before them waits; a file being
   written now waits for at most the part in hand. A task set aside holds
-  no worker and none of the bytes that are counted; a parse keeps its
-  parser's state and the rows it has settled, which later records name.
-  A re-parse under a new
+  no worker; a parse keeps its parser's state, and the rows it has settled,
+  which later records name, while they fit beside what the other tasks set
+  aside keep (below). Otherwise it lets go of them and reads them from the
+  chain's committed rows when it goes on. A re-parse under a new
   parser version keeps the parts it has staged for its one transaction,
   and an export's parse keeps its scan, so neither is set aside once
   begun; nor is a task of one part (a document, a compressed rollout, an
   export file being stored). With two workers or more one worker is
   always free of such tasks, and takes a file written now at once. With
   one worker that file waits for the task in hand to end.
-- **Memory at the workers.** Two sums are counted against the workers'
+- **Memory at the workers.** Three sums are counted against the workers'
   share of the memory budget (a sixteenth, at most 512 MiB), and each
   stays within it or is one holder alone. One is the bytes of parts,
-  running or handed to a writer that has not committed them. The other is
-  the stored length of each chain being parsed again, from its first part
-  until its transaction has committed: what it stages, on the archive's
-  disk, waits that long. A task whose bytes do not fit waits for room; a
-  chain to be parsed again that waits holds no other task up, so a file
-  written now never waits for one. Not counted: the rows a parse has
-  settled, running or set aside (at most twice as many parses as workers
-  are begun at once), and an export's deliveries.
+  running or handed to a writer that has not taken them in, each byte
+  once: a part's bytes are the writer's from its hand-over. The second is
+  the stored length of each chain being parsed again and of each export
+  being parsed, from its first part until a writer has committed what it
+  made: what a re-parse stages, on the archive's disk, and an export's
+  scan wait that long. The third is the rows the parses set aside keep,
+  counted at about two and a half times the bytes they were read from,
+  which is at least what they hold. A task whose bytes do not fit waits
+  for room; a chain to be parsed again that waits holds no other task up,
+  so a file written now never waits for one. Not counted: the rows a
+  running parse has settled.
 - **A stop.** After a stop request no task is let in, none is given to a
   worker, waiting ones are answered as stopped and running ones end after
   their part; the loop then takes results and begins or publishes nothing.
@@ -586,9 +590,10 @@ version, or the index is being built again. There is no second builder.
   While it is built, the serving index parses what the archive commits and
   leaves the chains its own walk found to the new index, which will hold
   them. The new index comes to serve although the archive keeps committing:
-  once it has been finished and the archive had moved meanwhile, capture
-  starts nothing until it serves, which takes the time to parse what was
-  committed since. The build belongs to the request that asked for it: when
+  once it has been finished and the archive had moved meanwhile, or a
+  capture was under way that may commit through the writer it took,
+  capture starts nothing until it serves, which takes the time to parse
+  what was committed since. The build belongs to the request that asked for it: when
   that request is cancelled or its deadline passes, the build is given up
   and its files are removed. A chain whose parse fails for a cause other
   than its bytes does not keep the new index from serving: it stays pending
@@ -663,7 +668,9 @@ after the one before it committed, a database capture its next batch), or
 when a group brought no rows and is answered once the index has followed the
 archive commit that stored it. Otherwise, during catch-up, when the parse
 pool has nothing more in flight, when no group has come for 250 ms, or when
-the batch covers 200,000 rows, 512 MB of input or 20 seconds. A live change
+the batch covers 200,000 rows, 512 MB of input or 20 seconds. A part that
+waits for room ends no batch: the writer makes that room by taking in what
+it holds. A live change
 arriving while a catch-up batch is open is written into it and commits it,
 so it is readable as fast as with no catch-up running.
 

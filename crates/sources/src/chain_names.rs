@@ -135,6 +135,20 @@ pub struct ChainNames<B> {
     opened: HashMap<SessionId, (u64, MessageId)>,
     /// Each message's session.
     sessions: HashMap<MessageId, SessionId>,
+    /// About what the maps above hold, in bytes ([`Self::held_bytes`]).
+    held: u64,
+}
+
+/// What one entry of the maps holds besides a response's row: its key and
+/// value (IDs of a few dozen bytes each) and the map's own slot.
+const ENTRY_BYTES: u64 = 240;
+
+/// What a response's row holds, from the bytes it was read from: parsed,
+/// a record's blocks and fields take up to about two and a half times its
+/// bytes (measured on real Claude Code chains and on the synthetic one in
+/// the sources' streaming tests), with its key beside them.
+fn row_bytes(row: &MessageRow) -> u64 {
+    row.end.saturating_sub(row.offset) * 5 / 2 + ENTRY_BYTES
 }
 
 impl<B: EarlierRows> ChainNames<B> {
@@ -147,38 +161,65 @@ impl<B: EarlierRows> ChainNames<B> {
             written: HashMap::new(),
             opened: HashMap::new(),
             sessions: HashMap::new(),
+            held: 0,
         }
+    }
+
+    /// About how many bytes the rows settled in this run hold: what a
+    /// parse set aside keeps unless it lets go of them.
+    pub fn held_bytes(&self) -> u64 {
+        self.held
     }
 
     /// Settles a step and keeps what later steps of the run name it by.
     pub fn settle(&mut self, out: &mut Output) -> Result<(), SettleError<B::Error>> {
         let written = settle(out, self)?;
+        let entry = |new: bool| if new { ENTRY_BYTES } else { 0 };
         for row in &out.messages {
+            let mut new_session = false;
             let opened = self
                 .opened
                 .entry(row.message.session.clone())
-                .or_insert((row.offset, row.message.id.clone()));
+                .or_insert_with(|| {
+                    new_session = true;
+                    (row.offset, row.message.id.clone())
+                });
             if row.offset >= opened.0 {
                 *opened = (row.offset, row.message.id.clone());
             }
-            self.sessions
-                .insert(row.message.id.clone(), row.message.session.clone());
+            self.held += entry(new_session);
+            let new = self
+                .sessions
+                .insert(row.message.id.clone(), row.message.session.clone())
+                .is_none();
+            self.held += entry(new);
             if let Some(key) = &row.response {
-                self.responses
-                    .insert((row.message.session.clone(), key.clone()), row.clone());
+                self.held += row_bytes(row);
+                if let Some(replaced) = self
+                    .responses
+                    .insert((row.message.session.clone(), key.clone()), row.clone())
+                {
+                    self.held -= row_bytes(&replaced);
+                }
             }
         }
         for alias in &out.aliases {
-            self.aliases
-                .insert(alias.name.clone(), alias.target.clone());
+            let new = self
+                .aliases
+                .insert(alias.name.clone(), alias.target.clone())
+                .is_none();
+            self.held += entry(new);
         }
         for number in written {
             self.content
                 .entry(number.name.clone())
                 .or_default()
                 .push(number.source_start);
-            self.written
-                .insert((number.name, number.written_at), number.occurrence);
+            let new = self
+                .written
+                .insert((number.name, number.written_at), number.occurrence)
+                .is_none();
+            self.held += entry(new) + 8;
         }
         Ok(())
     }

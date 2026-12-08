@@ -487,8 +487,10 @@ enum Reading {
 struct Records {
     stored: StoredChain,
     state: Option<Json>,
-    /// The rows settled so far, which later records name.
-    names: Names,
+    /// The rows settled so far, which later records name. A parse set
+    /// aside may let go of them; its next part opens them again over the
+    /// chain's committed rows.
+    names: Option<Names>,
     /// The open reader, kept from part to part while the parse runs on:
     /// read forward, a chain decodes each blob once.
     source: Option<read::ImportedBlobReader>,
@@ -565,12 +567,28 @@ impl<'p> ChainParse<'p> {
         }
     }
 
+    /// The bytes it keeps between two parts if it is set aside now: the
+    /// rows a parse that extends what the index holds has settled. A
+    /// re-parse and an export's parse are never set aside.
+    pub(crate) fn kept_aside(&self) -> u64 {
+        match &self.reading {
+            Some(Reading::Records(records)) if matches!(self.write, Some(Write::Extend { .. })) => {
+                records.names.as_ref().map_or(0, Names::held_bytes)
+            }
+            _ => 0,
+        }
+    }
+
     /// Closes the reader it keeps between parts: a parse that waits holds
-    /// no decoded blob.
-    pub(crate) fn set_aside(&mut self) {
+    /// no decoded blob. Unless `keep`, it lets go of the rows it settled
+    /// too, and its next part reads them from the chain's committed rows.
+    pub(crate) fn set_aside(&mut self, keep: bool) {
         if let Some(Reading::Records(records)) = &mut self.reading {
             records.source = None;
             records.read_to = self.reached.at;
+            if !keep && matches!(self.write, Some(Write::Extend { .. })) {
+                records.names = None;
+            }
         }
     }
 
@@ -696,7 +714,7 @@ impl<'p> ChainParse<'p> {
         self.reading = Some(Reading::Records(Box::new(Records {
             stored,
             state,
-            names,
+            names: Some(names),
             source: None,
             chunk,
             span: chunk,
@@ -797,6 +815,31 @@ impl<'p> ChainParse<'p> {
 }
 
 impl Records {
+    /// Opens the rows the chain's parse settled where it stands, after it
+    /// let go of them: over the rows its hand-overs committed. Where the
+    /// index's state of the chain does not stand there yet, the parse ends
+    /// as refused and the chain is judged again from that state.
+    fn names_at(
+        &mut self,
+        chain: &Pending,
+        reached: &Reached,
+        write: &mut Write,
+    ) -> Result<(), Ended> {
+        if self.names.is_some() {
+            return Ok(());
+        }
+        let Write::Extend { writer, last } = write else {
+            unreachable!("only a parse that extends lets go of its names");
+        };
+        if let Some(answer) = last.take() {
+            committed(answer)?;
+        }
+        let version = chain.origin.parse_version();
+        let names = chain_names::open(writer, &chain.input.id, chain.chain, &version, reached.at)?;
+        self.names = Some(names.ok_or(Ended(End::Refused))?);
+        Ok(())
+    }
+
     /// One part of the chain's records. A range that ends at the stored
     /// length is the last: what is left after its last complete record is
     /// a record still being written, which the same part finds out.
@@ -810,6 +853,7 @@ impl Records {
     ) -> Result<bool, Ended> {
         let stop = context.archive.stop();
         let parser = chain.parser();
+        self.names_at(chain, reached, write)?;
         while reached.at < chain.stored {
             stop.check()?;
             let from = reached.at;
@@ -848,7 +892,7 @@ impl Records {
                 bytes,
                 &range,
                 &mut self.state,
-                &mut self.names,
+                self.names.as_mut().expect("opened above"),
             )?;
             source.consume(parsed_to);
             if !rows.parts.is_empty() {
@@ -970,8 +1014,12 @@ impl Work<Context> for ParseTask {
         self.parse.part(context, hand)
     }
 
-    fn set_aside(&mut self) {
-        self.parse.set_aside();
+    fn kept_aside(&self) -> u64 {
+        self.parse.kept_aside()
+    }
+
+    fn set_aside(&mut self, keep: bool) {
+        self.parse.set_aside(keep);
     }
 
     fn end(self: Box<Self>, cut: Option<Cut>) -> Reply {

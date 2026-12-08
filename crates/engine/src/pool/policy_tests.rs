@@ -45,6 +45,16 @@ const SPECS: [Spec; 8] = [
 ];
 
 impl Spec {
+    /// What a task of this kind keeps between two parts after `done` of
+    /// them: a parse that extends the index's rows keeps the rows it
+    /// settled, one byte for each part read.
+    fn kept_aside(self, done: u32) -> u64 {
+        match self {
+            Self::Live | Self::Walked => u64::from(done),
+            _ => 0,
+        }
+    }
+
     fn parts(self) -> u32 {
         match self {
             Self::Changed | Self::WalkedDocument | Self::Rollout => 1,
@@ -109,6 +119,8 @@ enum Logged {
     End(usize),
     GoOn(usize),
     SetAside(usize),
+    /// Set aside, letting go of what it would keep.
+    LetGo(usize),
     Commit,
 }
 
@@ -144,6 +156,8 @@ struct Model {
     waited: Vec<Option<Waited>>,
     ranks: Vec<Rank>,
     done: Vec<bool>,
+    /// By task id: what a task set aside keeps while it waits.
+    aside: std::collections::HashMap<usize, u64>,
     log: Vec<Logged>,
 }
 
@@ -165,6 +179,7 @@ impl Model {
             waited: Vec::new(),
             ranks: Vec::new(),
             done: Vec::new(),
+            aside: std::collections::HashMap::new(),
             log: Vec::new(),
         }
     }
@@ -246,6 +261,21 @@ impl Model {
         if begun > self.workers * super::policy::BEGUN_PER_WORKER {
             self.fail(&format!("{begun} tasks are begun and not ended"));
         }
+        // What tasks set aside keep while they wait is counted, and is
+        // within the limit or one task's: a task that would keep more lets
+        // go of it.
+        let (aside, keeping) = (self.aside.values().sum::<u64>(), self.aside.len());
+        if figures.aside != aside {
+            self.fail(&format!(
+                "{} bytes are counted as kept aside and {aside} are kept",
+                figures.aside
+            ));
+        }
+        if aside > LIMIT && keeping > 1 {
+            self.fail(&format!(
+                "{aside} bytes are kept aside by {keeping} tasks, over the limit of {LIMIT}"
+            ));
+        }
         // What is counted is what running tasks and the writer hold, each
         // byte once: a part handed to the writer is the writer's, and a
         // task that waits or is set aside holds nothing. Each of the two
@@ -315,6 +345,7 @@ impl Model {
                         let first = held.task.parts_left == held.task.spec.parts();
                         self.log.push(Logged::Run(id, held.task.spec));
                         self.waited[id] = None;
+                        self.aside.remove(&id);
                         self.begun(id, first);
                         self.held.push(held);
                     }
@@ -370,16 +401,25 @@ impl Model {
                         self.policy.ended(held);
                     }
                 } else {
-                    match self.policy.part_ended(&mut held, bytes) {
+                    let spec = held.task.spec;
+                    let kept = spec.kept_aside(spec.parts() - held.task.parts_left);
+                    match self.policy.part_ended(&mut held, bytes, kept) {
                         After::GoOn => {
                             self.log.push(Logged::GoOn(id));
                             self.begun(id, false);
                             self.held.push(held);
                         }
-                        After::SetAside => {
-                            self.log.push(Logged::SetAside(id));
+                        After::SetAside { keep } => {
+                            self.log.push(if keep {
+                                Logged::SetAside(id)
+                            } else {
+                                Logged::LetGo(id)
+                            });
                             if keeps {
                                 self.fail("a task that keeps what it made was set aside");
+                            }
+                            if keep && kept > 0 {
+                                self.aside.insert(id, kept);
                             }
                             assert!(self.policy.put_back(held).is_ok());
                         }
@@ -576,7 +616,10 @@ fn of_two_tasks_of_one_rank_the_one_begun_goes_first() {
     // Its next part does not fit beside what a writer holds: it is set
     // aside, behind the task that arrived meanwhile.
     policy.hold(1, 0);
-    assert_eq!(policy.part_ended(&mut begun, 1), After::SetAside);
+    assert_eq!(
+        policy.part_ended(&mut begun, 1, 0),
+        After::SetAside { keep: true }
+    );
     assert!(policy.put_back(begun).is_ok());
     policy.release(1);
     let Ask::Run(next) = policy.ask() else {
@@ -657,7 +700,7 @@ fn a_stop_refuses_everything() {
         // A task that was running ends at its part.
         if let Some(mut held) = model.held.pop() {
             if held.task.parts_left > 1 {
-                assert_eq!(model.policy.part_ended(&mut held, 1), After::Stopped);
+                assert_eq!(model.policy.part_ended(&mut held, 1, 0), After::Stopped);
             } else {
                 model.policy.ended(held);
             }

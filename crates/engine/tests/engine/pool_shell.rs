@@ -118,7 +118,11 @@ impl Work<()> for Counted {
         self.parts > 0
     }
 
-    fn set_aside(&mut self) {
+    fn kept_aside(&self) -> u64 {
+        1
+    }
+
+    fn set_aside(&mut self, _keep: bool) {
         assert!(self.panics != Panics::SetAside, "setting aside panics");
     }
 
@@ -220,8 +224,8 @@ impl Tasks {
             "the closed pool still holds something: {figures:?}"
         );
         assert_eq!(
-            (figures.in_flight, figures.kept),
-            (0, 0),
+            (figures.in_flight, figures.kept, figures.aside),
+            (0, 0, 0),
             "bytes stay counted with every task answered: {figures:?}"
         );
         let (alive, most) = sys::alive();
@@ -541,6 +545,27 @@ fn a_task_that_can_run_goes_to_an_idle_worker_while_another_is_being_ended() {
             count = answered.1.wait(count).unwrap();
         }
         drop(count);
+        shell.close();
+    });
+}
+
+/// A pool whose stop request was made before it started makes no thread:
+/// handing in and lending are refused without one.
+#[test]
+fn a_pool_stopped_before_it_started_makes_no_thread() {
+    explore(|| {
+        let shell = shell(3);
+        shell.halt();
+        let lender = {
+            let shell = Arc::clone(&shell);
+            shuttle::thread::spawn(move || shell.lend(Box::new(|| {})))
+        };
+        assert!(matches!(
+            shell.admit(Kind::Other, Rank::Changed),
+            Err(Refused::Stopped)
+        ));
+        assert!(!lender.join().unwrap());
+        assert_eq!(sys::alive(), (0, 0), "threads were made for a stopped pool");
         shell.close();
     });
 }

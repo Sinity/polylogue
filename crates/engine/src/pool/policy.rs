@@ -122,6 +122,9 @@ pub(crate) struct Held<T> {
     pub shape: Shape,
     /// When it was first taken.
     begun: u64,
+    /// The bytes it keeps while it is set aside, once [`Policy::part_ended`]
+    /// let it keep them.
+    aside: u64,
 }
 
 /// What a worker that asks for work is told.
@@ -159,8 +162,10 @@ enum Pick {
 pub(crate) enum After {
     /// Its next part, on the same worker.
     GoOn,
-    /// It waits again: [`Policy::put_back`] follows.
-    SetAside,
+    /// It waits again: [`Policy::put_back`] follows. It keeps what it would
+    /// keep between two parts when `keep`; otherwise it lets go of it and
+    /// reads it again when it goes on.
+    SetAside { keep: bool },
     /// A stop was requested: the task is ended there.
     Stopped,
 }
@@ -173,6 +178,8 @@ struct Entry<T> {
     since: u64,
     /// When it was first taken, if it was.
     begun: Option<u64>,
+    /// The bytes it keeps while it waits, counted in [`Figures::aside`].
+    aside: u64,
 }
 
 /// What a test checks the rules by.
@@ -183,6 +190,8 @@ pub(crate) struct Figures {
     /// Bytes of the tasks that keep what they made, from their first part
     /// until a writer has committed it.
     pub kept: u64,
+    /// Bytes tasks set aside keep while they wait.
+    pub aside: u64,
     /// Running tasks of each reserved kind: long, walk, export.
     pub places: [usize; 3],
     /// Tasks a worker holds.
@@ -210,6 +219,7 @@ pub(crate) struct Policy<T> {
     lent: usize,
     in_flight: u64,
     kept: u64,
+    aside: u64,
     returning: usize,
     /// Counts arrivals and returns: a waiting task's place in time.
     clock: u64,
@@ -247,6 +257,7 @@ impl<T> Policy<T> {
             lent: 0,
             in_flight: 0,
             kept: 0,
+            aside: 0,
             returning: 0,
             clock: 0,
             by_rank: 0,
@@ -258,6 +269,7 @@ impl<T> Policy<T> {
         Figures {
             in_flight: self.in_flight,
             kept: self.kept,
+            aside: self.aside,
             places: self.places,
             running: self.running,
             running_long: self.running_long,
@@ -326,6 +338,7 @@ impl<T> Policy<T> {
             shape,
             since: self.clock,
             begun: None,
+            aside: 0,
         });
         Ok(())
     }
@@ -495,6 +508,7 @@ impl<T> Policy<T> {
             Pick::Run(at, share) => (at, share),
         };
         let entry = self.tasks.remove(at).expect("the task chosen");
+        self.aside -= entry.aside;
         self.by_rank = if share { 0 } else { self.by_rank + 1 };
         match entry.shape.rank {
             Rank::New(_) => self.stored_new_last = true,
@@ -512,6 +526,7 @@ impl<T> Policy<T> {
             task: entry.task,
             shape: entry.shape,
             begun: entry.begun.unwrap_or(self.clock),
+            aside: 0,
         })
     }
 
@@ -524,8 +539,12 @@ impl<T> Policy<T> {
         self.running_long -= usize::from(shape.long);
     }
 
-    /// A part of `held` ended and another follows, holding `bytes`.
-    pub(crate) fn part_ended(&mut self, held: &mut Held<T>, bytes: u64) -> After {
+    /// A part of `held` ended and another follows, holding `bytes`. Set
+    /// aside, it would keep `aside` bytes while it waits (a parse the rows
+    /// it settled): it keeps them when they fit beside what the tasks set
+    /// aside keep, within the limit or as the one task that keeps any, and
+    /// otherwise lets go of them.
+    pub(crate) fn part_ended(&mut self, held: &mut Held<T>, bytes: u64, aside: u64) -> After {
         self.uncount(&held.shape);
         held.shape.bytes = 0;
         let after = if self.stopped {
@@ -534,7 +553,9 @@ impl<T> Policy<T> {
             && (self.goes_before(held.shape.rank) || !self.fits(&held.shape, bytes))
         {
             self.returning += 1;
-            After::SetAside
+            let keep = self.aside == 0 || self.aside.saturating_add(aside) <= self.limit;
+            held.aside = if keep { aside } else { 0 };
+            After::SetAside { keep }
         } else {
             After::GoOn
         };
@@ -544,7 +565,7 @@ impl<T> Policy<T> {
                 self.count(&held.shape, bytes);
                 self.by_rank += 1;
             }
-            After::SetAside | After::Stopped => {
+            After::SetAside { .. } | After::Stopped => {
                 self.leave(&held.shape);
                 held.shape.bytes = bytes;
             }
@@ -587,11 +608,13 @@ impl<T> Policy<T> {
             return Err(held.task);
         }
         self.clock += 1;
+        self.aside += held.aside;
         self.tasks.push_back(Entry {
             task: held.task,
             shape: held.shape,
             since: self.clock,
             begun: Some(held.begun),
+            aside: held.aside,
         });
         Ok(())
     }
@@ -650,6 +673,7 @@ impl<T> Policy<T> {
     /// are handed back to be ended as stopped.
     pub(crate) fn stop(&mut self) -> Vec<T> {
         self.stopped = true;
+        self.aside = 0;
         self.tasks.drain(..).map(|entry| entry.task).collect()
     }
 
