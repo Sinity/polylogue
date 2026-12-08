@@ -141,10 +141,12 @@ in
   };
   # The installed name is stable across configuration changes. Services use
   # that profile path and put only the application in their restart trigger.
-  # Each archive's spools and collector state are its own: the archive's
-  # polylogue.toml names `state_home` under stateHome, and a caller's
-  # `--state-home`, after the wrapper's arguments, overrides it
-  # (docs/installing.md, several archives on one machine).
+  # Each archive's spools and collector state are its own: the default
+  # archive's polylogue.toml names stateHome itself, where an installation
+  # has always kept them, and each additional archive's names
+  # stateHome/polylogue-archives/COMMAND. A caller's `--state-home`, after
+  # the wrapper's arguments, overrides it (docs/installing.md, several
+  # archives on one machine).
   wrapper =
     {
       name,
@@ -154,6 +156,8 @@ in
       configHome,
       dataHome,
       stateHome,
+      # The default archive keeps stateHome; additional archives take their own.
+      default,
       cacheHome,
       runtimeDir,
     }:
@@ -177,7 +181,12 @@ in
           ''
       }
       exec -a "$0" ${lib.getExe package} --archive ${lib.escapeShellArg archive.path} --config ${
-        configDirectory (archive // { stateHome = "${stateHome}/polylogue-archives/${name}"; })
+        configDirectory (
+          archive
+          // {
+            stateHome = if default then stateHome else "${stateHome}/polylogue-archives/${name}";
+          }
+        )
       }/polylogue/polylogue.toml "$@"
     '';
 }

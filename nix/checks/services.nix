@@ -18,7 +18,22 @@ let
     archive = "${special}/archive";
     second = "${special}/second archive";
   };
-  mainLock = "${expected.XDG_STATE_HOME}/polylogue-archives/polylogue-main/polylogue/daemon.lock";
+  # The default archive keeps the state directory an installation has always
+  # used; an upgrade must read the token, collector progress and unread spool
+  # lines already there.
+  mainLock = "${expected.XDG_STATE_HOME}/polylogue/daemon.lock";
+  existingState = pkgs.writeShellScript "polylogue-existing-state" ''
+    set -eu
+    state=${pkgs.lib.escapeShellArg "${expected.XDG_STATE_HOME}/polylogue"}
+    mkdir -p "$state/drive/ai-studio"
+    printf '{}' > "$state/drive/token.json"
+    printf '%s' '{"version":1,"accepted":{},"undownloadable_revisions":{"prompt":{"revision":"2026-01-01T00:00:00Z"}}}' \
+      > "$state/drive/ai-studio/.revisions.json"
+    # An unread hook line, written where hooks wrote before this version.
+    printf '%s' '{"session_id":"0b6f8e2a-4c1d-4e3f-9a8b-7c6d5e4f3a2b","hook_event_name":"SessionStart","source":"startup","cwd":"${home}"}' \
+      | ${home}/.nix-profile/bin/polylogue --state-home ${pkgs.lib.escapeShellArg expected.XDG_STATE_HOME} internal hook SessionStart --harness claude-code
+    test -n "$(find "$state/hooks" -name '*.ndjson')"
+  '';
   expectedFile = pkgs.writeText "polylogue-service-paths.json" (builtins.toJSON expected);
   # A one-commit repository with an origin remote, made at build time: the
   # guest has no git of its own. `root` holds the commit the hook must report.
@@ -70,6 +85,8 @@ pkgs.testers.runNixOSTest {
         services.polylogue = {
           enable = true;
           package = polylogue;
+          # Started by the test once the existing state is in place.
+          autoStart = false;
           defaultArchive = "main";
           # Two declared archives start together; each reads its own state
           # directory, so both serve (docs/installing.md, several archives).
@@ -90,7 +107,10 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@1000.service")
+    machine.wait_for_unit("home-manager-alice.service")
     systemctl = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user"
+    machine.succeed("runuser -u alice -- ${existingState}")
+    machine.succeed(systemctl + " start polylogue-main.service polylogue-second.service")
     machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service")
     machine.wait_until_succeeds(systemctl + " is-active polylogue-second.service")
     pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))

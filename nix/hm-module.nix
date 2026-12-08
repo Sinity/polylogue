@@ -12,7 +12,7 @@ let
   deployment = import ./lib/deployment.nix { inherit lib pkgs packageFor; };
   selected = deployment.defaultArchive cfg;
   wrappers = lib.mapAttrs (
-    _: archive:
+    name: archive:
     deployment.wrapper {
       name = archive.command;
       package = cfg.package;
@@ -21,6 +21,7 @@ let
       configHome = config.xdg.configHome;
       dataHome = config.xdg.dataHome;
       stateHome = config.xdg.stateHome;
+      default = name == selected;
       cacheHome = config.xdg.cacheHome;
       runtimeDir = null;
     }

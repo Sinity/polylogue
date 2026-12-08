@@ -35,7 +35,8 @@ while not Path(expected["archive"], "index", "index.db").is_file():
 config = Path(os.fsdecode(argv[argv.index(b"--config") + 1]))
 deployment = tomllib.loads(config.read_text())
 assert deployment["archive"] == expected["archive"], deployment
-main_state = Path(expected["XDG_STATE_HOME"], "polylogue-archives", "polylogue-main")
+# The default archive keeps the state home it has always used.
+main_state = Path(expected["XDG_STATE_HOME"])
 assert deployment["state_home"] == str(main_state), deployment
 
 
@@ -58,6 +59,30 @@ second = subprocess.run(
 answer = json.loads(second.stdout)
 assert answer["outcome"] == "ok" and answer["value"]["pid"] == second_pid, answer
 assert answer["value"]["archive"] == expected["second"], answer
+
+
+def existing_state_is_read():
+    """The token, collector progress and unread hook line placed before the
+    first start, in the state directory earlier versions used, are what
+    the default archive's daemon reads."""
+    deadline = time.monotonic() + 60
+    while True:
+        status = json.loads(subprocess.run(
+            [str(profile / "polylogue"), "--json", "status"],
+            check=True, capture_output=True, timeout=30,
+        ).stdout)
+        counts = status["value"]["files"]["counts"] if status["value"].get("files") else []
+        read = [c for c in counts if c["origin"] == "hook-spool" and c["state"] == "read"]
+        if read and read[0]["count"] >= 1:
+            break
+        assert time.monotonic() < deadline, status
+        time.sleep(0.5)
+    notes = status["notes"]
+    assert not any("not authorized" in note for note in notes), notes
+    assert "Drive declined to serve 1 AI Studio prompt revision" in notes, notes
+
+
+existing_state_is_read()
 for name in ("polylogue", "plg", "plog", "polylogue-main"):
     status = subprocess.run(
         [str(profile / name), "--json", "status"],
