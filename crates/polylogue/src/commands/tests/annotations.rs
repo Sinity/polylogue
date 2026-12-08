@@ -89,10 +89,10 @@ fn rows_declares_closed_authored_steps_and_uses_the_write_tool() {
         .unwrap_err();
     assert_eq!(refusal.kind, command_surface::FailureKind::BadRequest);
     assert_eq!(refusal.message, "edit: unknown argument bases");
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "rows",
         json!({"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"hello"}]}),
-        "authored".into(),
+        "authored",
     );
     let call = crate::mcp::tests::tool_call("rows", request.arguments.clone(), &request.request_id);
     assert_eq!(call["name"], "polylogue_write");

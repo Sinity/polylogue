@@ -12,10 +12,10 @@ const ENDLESS: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FRO
 fn sql(id: &str, deadline: command_surface::Deadline) -> command_surface::RunnableRequest {
     command_surface::Request {
         deadline,
-        ..crate::client::request(
+        ..command_surface::RunnableRequest::new(
             "dev sql",
             serde_json::json!({ "statement": ENDLESS }),
-            id.into(),
+            id,
         )
     }
 }
@@ -121,10 +121,10 @@ fn a_hang_up_stops_a_read_on_http() {
 #[test]
 fn a_stream_cut_by_the_daemon_stopping_ends_with_shutting_down() {
     let mut daemon = test_daemon::start("stream cut by a stop");
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "rows",
         serde_json::json!({"selection":"session:claude-code:s1","steps":[{"verb":"read","follow":true}]}),
-        "cut-by-stop".into(),
+        "cut-by-stop",
     );
     let archive = daemon.daemon.address();
     let (first, began) = std::sync::mpsc::channel();

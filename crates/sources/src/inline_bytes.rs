@@ -34,14 +34,15 @@ pub(crate) fn decode(
     Ok(keep(decode_bytes(data)?, blobs))
 }
 
-/// Fills an attachment from a claimed inline value: its blob and size, or
-/// why the bytes did not decode.
+/// Fills an attachment from the decoded bytes of a claimed inline value: its
+/// blob and size, or why the bytes did not decode. The caller picks the
+/// decoder its source's spelling needs.
 pub(crate) fn attach(
     attachment: &mut polylogue_model::Attachment,
-    data: Option<&str>,
+    decoded: Result<Vec<u8>, AttachmentFailure>,
     blobs: &mut Vec<ExtractedBlob>,
 ) {
-    match decode(data, blobs) {
+    match decoded.map(|bytes| keep(bytes, blobs)) {
         Ok((hash, size)) => {
             attachment.blob = Some(hash);
             attachment.size = Some(size);
@@ -50,7 +51,7 @@ pub(crate) fn attach(
     }
 }
 
-pub(crate) fn keep(bytes: Vec<u8>, blobs: &mut Vec<ExtractedBlob>) -> (BlobHash, u64) {
+fn keep(bytes: Vec<u8>, blobs: &mut Vec<ExtractedBlob>) -> (BlobHash, u64) {
     let hash = BlobHash::of(&bytes);
     let size = bytes.len() as u64;
     blobs.push(ExtractedBlob { hash, size, bytes });
