@@ -427,19 +427,30 @@ fn prepared<T>(
 type EmitRecord<'a> =
     dyn FnMut(&ReadRecord, SelectionLocator, Option<u64>) -> Result<bool, Error> + 'a;
 
-fn selected_source(
-    reader: &Reader<'_>,
+/// Whether an item of a row's reading is in the selection. `session_messages`
+/// holds the messages of the row's session once the first item asked: a
+/// session's parents are the same for every message of it, so they are read
+/// once for the row, not once for each message.
+fn selected_source<'reader, 'pool>(
+    reader: &'reader Reader<'pool>,
     selection: &PreparedSelection<'_>,
     target: Option<&ReadTarget>,
     options: &ReadOptions,
     near: Option<&polylogue_store::selection::NearFn<'_>>,
+    session_messages: &std::cell::OnceCell<polylogue_store::read::MessageSelection<'reader, 'pool>>,
     source: &Source,
 ) -> Result<bool, Error> {
     if let (Some(ReadTarget::Session(session)), Some(message)) = (target, &source.message) {
-        return Ok(reader
-            .select_messages(session, options.inherited())?
-            .locate(Some(message))?
-            .is_some());
+        let messages = match session_messages.get() {
+            Some(messages) => messages,
+            None => {
+                let messages = reader.select_messages(session, options.inherited())?;
+                session_messages.get_or_init(|| messages)
+            }
+        };
+        // Whether it is there, not where: its place costs a count of the
+        // messages before it.
+        return Ok(messages.message_key(message)?.is_some());
     }
     let reference =
         polylogue_model::Reference::parse(&source.reference).map_err(Error::not_yet_available)?;

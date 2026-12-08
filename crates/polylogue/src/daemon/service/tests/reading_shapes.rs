@@ -1170,3 +1170,75 @@ fn context_removals_are_one_line_per_unit_and_the_budget_bounds_the_page() {
     let bytes = serde_json::to_vec(&page.document.items).unwrap().len();
     assert!(bytes < 8_000, "a 300-token page holds {bytes} bytes");
 }
+
+/// A session `id` of one prompt and `calls` tool calls, each with its result.
+fn session_with_calls(dir: &std::path::Path, id: &str, calls: usize) {
+    let mut lines = user(&format!("{id}-u"), id, "2026-03-01T10:00:00Z", "run them");
+    for n in 0..calls {
+        lines.push_str(&line(json!({
+            "type": "assistant", "uuid": format!("{id}-a{n}"), "sessionId": id,
+            "timestamp": "2026-03-01T10:00:01Z",
+            "message": {"id": format!("msg_{id}_{n}"), "role": "assistant", "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": format!("{id}-call-{n}"), "name": "Bash",
+                             "input": {"command": format!("step {n}")}}]}
+        })));
+        lines.push_str(&line(json!({
+            "type": "user", "uuid": format!("{id}-r{n}"), "sessionId": id,
+            "timestamp": "2026-03-01T10:00:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": format!("{id}-call-{n}"), "content": "done"}]}
+        })));
+    }
+    std::fs::write(dir.join(format!("{id}.jsonl")), lines).unwrap();
+}
+
+/// A session read through a query (here a bare ID prefix) reads the
+/// messages its page shows: it numbers them as it reads them instead of
+/// ranking the whole session first, and asks whether a call's message is in
+/// the selection by its key, not by its place. The first page of a session
+/// of 8,001 messages costs about what the first page of one of 81 costs.
+#[test]
+fn a_page_of_a_queried_session_costs_the_same_at_any_depth() {
+    const SHORT: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+    const LONG: &str = "0e5f6a7b-0000-4000-8000-000000000008";
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let dir = home.join(".claude/projects/-p");
+            session_with_calls(&dir, SHORT, 40);
+            session_with_calls(&dir, LONG, 4_000);
+        },
+        8_082,
+        2,
+    );
+    let steps = |prefix: &str| {
+        let limit = polylogue_store::read::limit::ReadLimit::new(
+            std::time::Duration::from_secs(60),
+            Default::default(),
+        );
+        let page = crate::test_answers::read(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"selection":prefix,"steps":[{"verb":"read","budget":2000}]}),
+            )
+            .within(&limit)
+            .answer(&d.daemon),
+        );
+        let calls = page
+            .document
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::Call { .. }))
+            .count();
+        (limit.sqlite_steps(), calls)
+    };
+    let (short, short_calls) = steps(&SHORT[..8]);
+    let (long, long_calls) = steps(&LONG[..8]);
+    // The same window of each: as many calls asked about.
+    assert!(short_calls >= 2, "{short_calls} calls");
+    assert_eq!(short_calls, long_calls);
+    assert!(
+        long < short * 2,
+        "the first page of 8,001 messages took {long} SQLite steps, of 81 took {short}"
+    );
+}
