@@ -10,11 +10,7 @@
 //!   application the operator started (a terminal emulator's window). A
 //!   service's processes (a script's unit, the remote gateway and every
 //!   shell it runs) stay in their service's cgroup, so a pseudo-terminal
-//!   they open does not make them the operator. What a process of the same
-//!   user can still do is ask the user's service manager to start it in a
-//!   new scope (`systemd-run --user --scope`) and open a terminal there;
-//!   nothing local tells that apart from the operator's own terminal, and
-//!   it takes those deliberate steps rather than a variable.
+//!   they open does not make them the operator.
 //! - **An agent session** is a caller whose nearest harness ancestor is a
 //!   live process the harness's own record names as running that session:
 //!   for Claude Code its per-process registry record, checked as the inbox
@@ -27,6 +23,12 @@
 //!   the call names the subagent.
 //! - Anything else is refused with the reason, and so is any request over
 //!   HTTP, from the browser extension or from the desktop application.
+//!
+//! This holds for callers that reach Polylogue through its own interfaces.
+//! A process already running arbitrary commands as the same user can pass
+//! as either (a terminal in a scope, a registry record or hook event naming
+//! its own process) and can reach sessions without Polylogue anyway; the
+//! page says so.
 use crate::hook::open_calls::HookCall;
 use command_surface::{CallerEvidence, HookIdentity};
 use polylogue_model::authorship::{Authorship, Channel as Via};
