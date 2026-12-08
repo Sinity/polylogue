@@ -122,9 +122,18 @@ fn encoded_preparation_crash_child() {
     let root = std::path::PathBuf::from(root);
     let path = root.join("archive");
     let (archive, _lock) = Archive::open_or_create(&path).unwrap();
-    let _prepared = archive
-        .prepare_bytes(b"unaccepted encoded source".as_slice())
-        .unwrap();
+    // Incompressible and past the largest encoding held in memory, so the
+    // preparation lives in a staged file.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let bytes: Vec<u8> = (0..(crate::staging::MEMORY_ENCODING + (1 << 20)))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    let _prepared = archive.prepare_bytes(bytes.as_slice()).unwrap();
     std::fs::write(root.join("ready"), b"ready").unwrap();
     loop {
         std::thread::park();
@@ -160,13 +169,10 @@ fn open_releases_encoded_preparations_after_process_death() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let path = directory.path().join("archive");
-        // A small encoding is held in memory: nothing is staged on disk
-        // while the process lives, so nothing is left once it dies.
+        // The live process holds its encoding in one staged file, which its
+        // death leaves behind.
         let staging = crate::paths::HomePaths::of(&path).staging_dir();
-        assert_eq!(
-            std::fs::read_dir(&staging).map_or(0, |entries| entries.count()),
-            0
-        );
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1);
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let (archive, _lock) = Archive::open_or_create(&path).unwrap();

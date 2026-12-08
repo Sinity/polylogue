@@ -470,6 +470,287 @@ fn delivery_filters_read_string_refs_and_structured_omissions_without_reparsing_
     }
 }
 
+/// `root = "…"` is an exact comparison that keeps case; `root:…` is a prefix.
+#[test]
+fn explicit_identity_equality_is_exact_and_a_bare_value_is_a_prefix() {
+    use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
+    let fixture = archive_of(vec![one_prompt("test:a")]);
+    for (n, root) in ["Root:Case", "root:case", "Root:CaseExtra"]
+        .into_iter()
+        .enumerate()
+    {
+        fixture
+            .writer
+            .archive()
+            .restore_annotation(
+                AnnotationFact {
+                    id: root.into(),
+                    root: root.into(),
+                    kind: AnnotationKind::from_name("note").unwrap(),
+                    key: None,
+                    value: Some(serde_json::json!("synthetic note")),
+                    author: polylogue_model::Author::Operator,
+                    via: polylogue_model::authorship::Channel::Cli,
+                    machine: "another-machine".into(),
+                    created_at: Some(
+                        polylogue_model::Timestamp::from_unix_ms(1_000 + n as i64).unwrap(),
+                    ),
+                    valid_until: None,
+                    links: vec![AnnotationLink {
+                        role: LinkRole::About,
+                        reference: polylogue_model::Reference::parse("session:test:a").unwrap(),
+                        seen_hash: None,
+                        quote: None,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.page_size = None;
+    options.fields = vec!["root".into()];
+    let roots = |text: &str| -> Vec<String> {
+        let program = crate::query::compile(text, &options).unwrap();
+        reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["root"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        roots(r#"annotations where root = "Root:Case" current:true"#),
+        ["Root:Case"]
+    );
+    assert_eq!(
+        roots(r#"annotations where root = "Root:CaseE" current:true"#),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        roots(r#"annotations where root:"Root:CaseE" current:true"#),
+        ["Root:CaseExtra"]
+    );
+}
+
+/// `via` filters annotations by the channel they were written through, as
+/// it does runs and alternates.
+#[test]
+fn annotations_are_filtered_by_the_channel_they_were_written_through() {
+    use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
+    use polylogue_model::authorship::Channel;
+    let fixture = archive_of(vec![one_prompt("test:a")]);
+    for (id, via) in [
+        ("by-mcp", Channel::Mcp),
+        ("by-cli", Channel::Cli),
+        ("by-web", Channel::Web),
+    ] {
+        fixture
+            .writer
+            .archive()
+            .restore_annotation(
+                AnnotationFact {
+                    id: id.into(),
+                    root: id.into(),
+                    kind: AnnotationKind::from_name("note").unwrap(),
+                    key: None,
+                    value: Some(serde_json::json!("synthetic note")),
+                    author: polylogue_model::Author::Operator,
+                    via,
+                    machine: "another-machine".into(),
+                    created_at: Some(polylogue_model::Timestamp::from_unix_ms(1_000).unwrap()),
+                    valid_until: None,
+                    links: vec![AnnotationLink {
+                        role: LinkRole::About,
+                        reference: polylogue_model::Reference::parse("session:test:a").unwrap(),
+                        seen_hash: None,
+                        quote: None,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.page_size = None;
+    options.fields = vec!["id".into()];
+    let ids = |text: &str| -> Vec<String> {
+        let program = crate::query::compile(text, &options).unwrap();
+        let mut ids: Vec<String> = reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids("annotations where via:mcp"), ["by-mcp"]);
+    assert_eq!(ids("annotations where via:web"), ["by-web"]);
+    assert_eq!(ids("annotations where via:hook"), Vec::<String>::new());
+}
+
+/// A feed after a position holds the changes numbered past each part of it:
+/// the index's sessions and removals and authored.db's annotations. A change
+/// at the position itself was already delivered.
+#[test]
+fn a_feed_after_a_position_holds_exactly_the_changes_beyond_it() {
+    let fixture = archive_of(vec![one_prompt("test:a")]);
+    fixture.note("note", None, Some("synthetic note"), "session:test:a");
+    fixture.writer.derive().unwrap();
+    let pool = fixture.reads().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
+    // A removal numbered after everything the position names.
+    let removed = position.index + 1;
+    let index = rusqlite::Connection::open(fixture.archive.index_db()).unwrap();
+    index
+        .execute(
+            "INSERT INTO vanished_session(session_id, commit_number) VALUES('test:gone', ?1)",
+            [removed],
+        )
+        .unwrap();
+    let session_seq: i64 = index
+        .query_row(
+            "SELECT MAX(commit_number, COALESCE(live_commit_number, 0), COALESCE(summary_commit_number, 0)) FROM session",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.page_size = None;
+    options.fields = vec!["kind".into(), "ref".into()];
+    let rows = |after: String| -> Vec<(String, String)> {
+        let program = crate::query::compile(
+            &format!("feed where after:{after} | sort by kind"),
+            &options,
+        )
+        .unwrap();
+        reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row["kind"].as_str().unwrap().to_owned(),
+                    row["ref"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let at =
+        |index: i64, authored: i64| format!("{}:{index}:0:{authored}:0", position.index_instance);
+    let kinds = |rows: Vec<(String, String)>| -> Vec<String> {
+        rows.into_iter().map(|(kind, _)| kind).collect()
+    };
+    assert!(position.authored > 0 && position.index > 0);
+    // Everything numbered at or before the position is delivered; only the
+    // later removal is news.
+    assert_eq!(
+        rows(at(position.index, position.authored)),
+        [("removed".to_owned(), "test:gone".to_owned())]
+    );
+    // One step earlier on each counter returns what it numbers.
+    assert_eq!(
+        kinds(rows(at(removed, position.authored - 1))),
+        ["annotation"]
+    );
+    assert_eq!(
+        kinds(rows(at(session_seq - 1, position.authored))),
+        ["removed", "session"]
+    );
+    assert_eq!(kinds(rows(at(session_seq, position.authored))), ["removed"]);
+    assert_eq!(
+        kinds(rows(at(removed, position.authored))),
+        Vec::<String>::new()
+    );
+}
+
+/// A delivery's outcome is the event that went furthest in the hand-over
+/// whatever the events' order; `used` never decides, and a delivery with no
+/// deciding event is `prepared`.
+#[test]
+fn a_deliverys_outcome_is_its_furthest_event_not_its_latest() {
+    use polylogue_model::user::{Delivery, UserWrite};
+    use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender};
+    let archive = crate::fixture::writer::WriterArchive::new();
+    let user = |id: &str, write| {
+        archive
+            .writer
+            .archive()
+            .user(crate::fixture::authored::operator_request(id.into(), write))
+            .unwrap();
+    };
+    for id in ["failed-then-delivered", "delivered-then-used", "waiting"] {
+        user(
+            id,
+            UserWrite::Deliver(Delivery {
+                recipient_kind: "session".into(),
+                recipient_id: Some("codex:not-yet-captured".into()),
+                sender: DeliverySender::Hook,
+                event: DeliveryEvent::Advice,
+                cwd: None,
+                text: "synthetic pointer".into(),
+                refs: vec![],
+                left_out: vec![],
+                read_position: None,
+            }),
+        );
+    }
+    for (event, delivery, outcome) in [
+        ("event-1", "failed-then-delivered", DeliveryOutcome::Failed),
+        (
+            "event-2",
+            "failed-then-delivered",
+            DeliveryOutcome::Delivered,
+        ),
+        ("event-3", "delivered-then-used", DeliveryOutcome::Delivered),
+        ("event-4", "delivered-then-used", DeliveryOutcome::Used),
+    ] {
+        user(
+            event,
+            UserWrite::DeliveryEvent {
+                delivery: delivery.into(),
+                outcome,
+                detail: None,
+            },
+        );
+    }
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.page_size = None;
+    options.fields = vec!["id".into(), "outcome".into()];
+    let program = crate::query::compile("deliveries | sort by id", &options).unwrap();
+    let page = reader.query_page(&program, None).unwrap();
+    let outcomes: Vec<(&str, &str)> = page
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap(),
+                row["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("delivered-then-used", "delivered"),
+            ("failed-then-delivered", "failed"),
+            ("waiting", "prepared"),
+        ]
+    );
+}
+
 /// The count cache keeps its newest 64 answers at one read position and
 /// every count still comes from its own query.
 #[test]

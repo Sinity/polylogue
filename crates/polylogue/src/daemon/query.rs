@@ -543,6 +543,8 @@ pub(crate) fn accepted_population(
         count: Some(rows.len() as u64),
         rows,
         references: selected.resolved.clone(),
+        offset: 0,
+        previous: None,
         next: None,
         ranked: saved.ranked.unwrap_or(false),
         notes: saved.notes.unwrap_or_default(),
@@ -622,7 +624,7 @@ fn save_measure(
         run: None,
         query: None,
     };
-    let mut after = None;
+    let mut place = page::Place::default();
     let mut data = None;
     loop {
         let page = reader.with_query_context(&program, ask.near, || {
@@ -630,7 +632,7 @@ fn save_measure(
                 reader,
                 &program,
                 &program.clock.day,
-                after.clone(),
+                &place,
                 &paging,
                 resolved.clone(),
             )
@@ -654,7 +656,7 @@ fn save_measure(
             break;
         };
         let cursor = page::open(&next, &seal, plan.query_id(), &position, index, options)?;
-        after = Some(page::check(&cursor, &program, options, false)?);
+        place = page::check(&cursor, &program, options, false)?;
     }
     let columns = vec![
         polylogue_query::Column {
@@ -998,13 +1000,14 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     let mut program = reader.lower_plan(&plan, &opts)?;
     reader.validate_selection(&program)?;
     prepare_measure(&mut program, ask.page_size)?;
-    let after = cursor
+    let place = cursor
         .as_ref()
         .map(|cursor| {
             page::check(cursor, &program, &opts, ask.why)
                 .map_err(|failure| cursor_failure(failure, ask.text))
         })
-        .transpose()?;
+        .transpose()?
+        .unwrap_or_default();
     let mut context = match cursor {
         Some(cursor) => cursor.context,
         None => page::context(
@@ -1060,7 +1063,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                     reader,
                     &program,
                     &program.clock.day,
-                    after,
+                    &place,
                     &paging,
                     resolved,
                 )
@@ -1097,13 +1100,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     execute()
 }
 
-/// Prepare one page after `after`, before its optional population count.
+/// Prepare the page at `place`, before its optional population count.
 /// `day` is the logical day its times resolved in.
 fn answer(
     reader: &Reader<'_>,
     program: &Program,
     day: &DaySetting,
-    after: Option<Vec<Value>>,
+    place: &page::Place,
     paging: &page::Paging<'_>,
     resolved: crate::protocol::query::ResolvedQuery,
 ) -> Result<QueryAnswer, Failure> {
@@ -1114,7 +1117,8 @@ fn answer(
         let (definition, _) = super::measure::find_checked(&measure.what)?;
         let window = (measure.since, measure.until);
         if definition.paging().is_some() {
-            let (rows, next) = read_page(reader, program, &after, paging)?;
+            // A paged measure is read forward only: its pages append.
+            let PageRows { rows, next, .. } = read_page(reader, program, place, paging)?;
             let data = super::measure::page(reader, &measure.what, program, rows, window, day)?;
             return Ok(QueryAnswer::measure(Answer::PagedMeasure(PagedMeasure {
                 measure: measure.what.clone(),
@@ -1148,7 +1152,12 @@ fn answer(
             resolved,
         })));
     }
-    let (mut rows, next) = read_page(reader, program, &after, paging)?;
+    let PageRows {
+        mut rows,
+        offset,
+        previous,
+        next,
+    } = read_page(reader, program, place, paging)?;
 
     polylogue_store::read::limit::ReadLimit::set_stage("attached rows");
     if program.shape == Shape::Rows {
@@ -1215,6 +1224,8 @@ fn answer(
             rows,
             references,
             count: None,
+            offset,
+            previous,
             next,
             ranked: program.ranked,
             notes,
@@ -1243,19 +1254,69 @@ fn prepare_measure(program: &mut Program, page_size: Option<u64>) -> Result<(), 
     Ok(())
 }
 
+/// One page of rows with its place in the listing and the cursors of the
+/// pages on either side.
+struct PageRows {
+    rows: Vec<Value>,
+    /// The rows the listing showed before this page.
+    offset: u64,
+    previous: Option<String>,
+    next: Option<String>,
+}
+
 /// Row selection for queries and paged measures uses the same SQL and cursor.
+/// A page read back from a later one ends where that page began, so paging
+/// back and forth shows the same pages while the archive stands still; no
+/// caller keeps the cursors it has passed.
 fn read_page(
     reader: &Reader<'_>,
     program: &Program,
-    after: &Option<Vec<Value>>,
+    place: &page::Place,
     paging: &page::Paging<'_>,
-) -> Result<(Vec<Value>, Option<String>), Failure> {
-    let page = reader.query_page(program, after.as_deref())?;
-    let next = match page.rows.last() {
-        Some(last) if page.more => Some(page::after_row(program, last, paging)?),
+) -> Result<PageRows, Failure> {
+    let (page, offset, more_before) = match (&place.position, place.before) {
+        (Some(position), true) => {
+            let page = reader.query_page_before(program, position)?;
+            let offset = if page.more {
+                place.offset.saturating_sub(page.rows.len() as u64)
+            } else {
+                0
+            };
+            let more_before = page.more;
+            // The row this page was read back from follows it.
+            (
+                polylogue_store::query::execute::QueryPage { more: true, ..page },
+                offset,
+                more_before,
+            )
+        }
+        (position, _) => (
+            reader.query_page(program, position.as_deref())?,
+            place.offset,
+            position.is_some(),
+        ),
+    };
+    let shown = page.rows.len() as u64;
+    let previous = match page.rows.first() {
+        Some(first) if more_before => Some(page::beside_row(program, first, paging, true, offset)?),
         _ => None,
     };
-    Ok((page.rows, next))
+    let next = match page.rows.last() {
+        Some(last) if page.more => Some(page::beside_row(
+            program,
+            last,
+            paging,
+            false,
+            offset + shown,
+        )?),
+        _ => None,
+    };
+    Ok(PageRows {
+        rows: page.rows,
+        offset,
+        previous,
+        next,
+    })
 }
 
 /// What one read transaction read: the index instance and the

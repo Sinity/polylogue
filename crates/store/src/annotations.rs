@@ -24,6 +24,8 @@ pub(crate) use saved::{
     named_revision, saved_query_snapshot, saved_revision_number, single_named_current,
 };
 pub(crate) mod imports;
+pub(crate) mod pages;
+pub use pages::StoredPage;
 mod read;
 pub(crate) mod seen;
 pub(crate) mod settings;
@@ -366,6 +368,7 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
         }
         let record = header(&annotation);
         check_revision_links(conn, &record)?;
+        pages::check_arriving(conn, &annotation)?;
         let slots = slots_of(conn, &annotation)?;
         insert(conn, &annotation, &slots, counter)?;
         written.push(record);

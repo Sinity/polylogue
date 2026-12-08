@@ -318,7 +318,7 @@ impl Operation for Status {
         } else {
             super::super::verify::run(call.daemon, manifest.as_deref())
         };
-        Ok(status::with_verification(status, checked))
+        Ok(status::with_verification(call.daemon, status, checked))
     }
 }
 

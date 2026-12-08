@@ -125,6 +125,18 @@ pub struct NoteStep {
     /// When it stops holding
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<String>,
+    /// On a page: the section the note or heading goes under; a title no heading has makes the section
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// With as heading: the heading's level, 1 to 6 (default 2)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    /// With as page: linear, board or table (default linear)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// With as page: how the page enters briefs: off, contents or full (default contents)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
 }
 
 /// `tag NAME`: label each row.
@@ -170,11 +182,11 @@ pub struct JudgeStep {
     pub reason: Option<String>,
 }
 
-/// `save [NAME]`: name the question as query:NAME and keep this line's rows as result:ID; watch tells you when rows start matching.
+/// `save [NAME]`: name the question as query:NAME and keep this line's rows as result:ID; watch tells you when rows start matching; page:NAME places each row on that page as a slot.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SaveStep {
-    /// The saved query's name
+    /// The saved query's name, or page:NAME to place the rows on a page
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("argument_form" = "positional"))]
     pub name: Option<String>,
@@ -190,6 +202,40 @@ pub struct SaveStep {
     /// The denominator query of a measure or aggregate figure
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denominator: Option<String>,
+    /// With page:NAME: the section the slots go under; a title no heading has makes the section
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// With page:NAME: how each slot shows its row: text, excerpt, card or table
+    #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
+    /// With page:NAME: place the selection's question as one query slot that runs at each read
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    /// With page:NAME: show exactly the selected revisions
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
+    /// With page:NAME: the slot's column in the board layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i64>,
+    /// With page:NAME: the slot's row in the board layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i64>,
+    /// With page:NAME: the slot's width in the board layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<i64>,
+    /// With page:NAME: the slot's height in the board layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<i64>,
+}
+
+impl SaveStep {
+    /// The step places its rows on a page (`save page:NAME`) instead of
+    /// keeping them as a saved result.
+    pub fn places(&self) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("page:"))
+    }
 }
 
 /// `send TEXT`: send text to each session: a running one gets it at its next tool call or prompt (an idle Claude Code session at once, through its inbox), one ended session is resumed with it, and a web chat turn waits for the operator's approval.

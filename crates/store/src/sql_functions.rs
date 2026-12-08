@@ -25,7 +25,8 @@
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
 //!   `pl_source_alias(values, fallback)`: model rules over stored names;
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
-//!   `pl_reference_session(reference)`: references printed and read by the
+//!   `pl_reference_session(reference)`, `pl_reference_page(reference)`:
+//!   references printed and read by the
 //!   one parser (`sql_functions/references.rs`);
 //! - `pl_live(live_facts, grew_at, now, part)`: one part of a session's live
 //!   view at `now` ([`polylogue_model::live::view`]): `state`, `until`,

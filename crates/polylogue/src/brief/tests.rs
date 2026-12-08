@@ -83,9 +83,11 @@ fn a_checkout_root_joins_the_scope() {
 
 #[test]
 fn start_sources_parse_from_harness_names() {
+    assert_eq!(StartSource::parse("startup"), StartSource::Startup);
+    assert_eq!(StartSource::parse("resume"), StartSource::Resume);
+    assert_eq!(StartSource::parse("clear"), StartSource::Clear);
     assert_eq!(StartSource::parse("compact"), StartSource::Compact);
     assert_eq!(StartSource::parse("anything"), StartSource::Startup);
-    assert_eq!(StartSource::parse("resume"), StartSource::Resume);
 }
 
 #[test]
@@ -153,6 +155,94 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
             search_summary.more
         ),
         (2, 1, false)
+    );
+}
+
+/// A hit in the caller's directory ranks above the same text elsewhere, and
+/// the directory's other history is not read to rank it: the brief costs
+/// about what it does with no directory.
+#[test]
+fn recall_ranks_toward_the_directory_from_its_hits_alone() {
+    let mut f = WriterArchive::new();
+    let here = (0..1500)
+        .map(|n| {
+            said(
+                "test:here",
+                &format!("test:here-{n:04}"),
+                Role::Assistant,
+                Some(T0 + n),
+                vec![text("unrelated history of this directory")],
+            )
+        })
+        .chain([said(
+            "test:here",
+            "test:here-hit",
+            Role::Assistant,
+            Some(T0),
+            vec![text("the quokka plan")],
+        )])
+        .collect();
+    f.write_session(
+        session_of("test:here", Some("here"), Some("/home/op/proj"), Some(T0)),
+        here,
+    );
+    // The same text elsewhere and later: recency alone would put it first.
+    f.write_session(
+        session_of(
+            "test:elsewhere",
+            Some("elsewhere"),
+            Some("/home/op/other"),
+            Some(T0),
+        ),
+        vec![said(
+            "test:elsewhere",
+            "test:elsewhere-hit",
+            Role::Assistant,
+            Some(T0 + 10_000),
+            vec![text("the quokka plan")],
+        )],
+    );
+    let pool = f.reads().unwrap();
+    let recall = |cwd: Option<&str>| {
+        let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
+        let brief = limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            brief_of(
+                &reader,
+                &SharedSessionsByDirectory::default(),
+                &BriefRequest::Words {
+                    text: "quokka".into(),
+                    cwd: cwd.map(Into::into),
+                    for_session: None,
+                    cursor: None,
+                },
+                "d1",
+                &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+                Default::default(),
+            )
+            .unwrap()
+        });
+        let hits = brief
+            .refs
+            .iter()
+            .filter(|reference| reference.starts_with("message:"))
+            .cloned()
+            .collect::<Vec<_>>();
+        (hits, limit.sqlite_steps())
+    };
+    let (anywhere, anywhere_steps) = recall(None);
+    assert_eq!(
+        anywhere,
+        ["message:test:elsewhere-hit", "message:test:here-hit"]
+    );
+    let (toward, toward_steps) = recall(Some("/home/op/proj"));
+    assert_eq!(
+        toward,
+        ["message:test:here-hit", "message:test:elsewhere-hit"]
+    );
+    assert!(
+        toward_steps < anywhere_steps * 3,
+        "without a directory {anywhere_steps} steps, toward one {toward_steps}"
     );
 }
 
