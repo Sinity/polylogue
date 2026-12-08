@@ -1211,6 +1211,97 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
     );
 }
 
+/// A message stated after one with a later time (its own time reaches back
+/// before what a stored state of the span fold had settled) makes a run that
+/// resumes from that state start over from the first row. The run from the
+/// first row keeps the state before its first unanswered call, so the
+/// appends after it, each answering the call before it, fold from there and
+/// read only their own rows, not the whole session again each time.
+#[test]
+fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
+    const FIRST: u64 = 1_201;
+    const APPENDS: u64 = 4;
+    const PER_APPEND: u64 = 8;
+    let w = test_archive();
+    // Even messages make a call, odd ones carry its result.
+    let said = |n: u64, at: i64| {
+        let mut m = if n % 2 == 0 {
+            let mut m = message(&format!("m{n}"), Role::Assistant, "work");
+            m.blocks.push(Block::ToolCall {
+                call_id: Some(format!("call-{n}")),
+                tool: Some("exec_command".into()),
+                action: polylogue_model::ToolAction::Shell,
+                input: Json::Null,
+                written_text: None,
+                command: Some(format!("step {n}")),
+                path: None,
+                run_by_script: false,
+            });
+            m
+        } else {
+            let mut m = message(&format!("m{n}"), Role::User, "");
+            m.blocks = vec![Block::ToolResult {
+                reported_duration_ms: None,
+                call_id: Some(format!("call-{}", n - 1)),
+                outcome: ToolOutcome::Ok,
+                output: Some("done".into()),
+                data: None,
+                attachments: vec![],
+            }];
+            m
+        };
+        m.at = Timestamp::from_unix_ms(at);
+        m
+    };
+    // Past two stored states; one message near the end is stated with a
+    // time from early in the session.
+    let rows = (0..FIRST)
+        .map(|n| {
+            let at = 1_000_000 + n as i64 * 1_000;
+            row(n / 13, said(n, at))
+        })
+        .chain(std::iter::once({
+            let mut late = message("late", Role::User, "a prompt stated late");
+            late.at = Timestamp::from_unix_ms(2_000);
+            row(85, late)
+        }))
+        .collect();
+    w.store_reading(
+        batch("i1", Route::Live, 0, rows, &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.derive().unwrap();
+    let before = crate::summary::rows_summarized();
+    for a in 0..APPENDS {
+        let rows = (0..PER_APPEND)
+            .map(|i| {
+                let n = FIRST + a * PER_APPEND + i;
+                row(
+                    100 * (a + 1) + i * 10,
+                    said(n, 1_000_000 + n as i64 * 1_000),
+                )
+            })
+            .collect();
+        w.store_reading(
+            batch("i1", Route::Live, 100 * (a + 1), rows, &["s"]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        w.writer.derive().unwrap();
+    }
+    let read = crate::summary::rows_summarized() - before;
+    // Each append reads its own rows and again the message whose call its
+    // first message answers.
+    let appended = APPENDS * PER_APPEND;
+    assert!(
+        read <= appended + 2 * APPENDS,
+        "{read} session rows folded for {appended} rows appended in {APPENDS} appends to a session of {FIRST}"
+    );
+}
+
 /// Appending to a long session folds each row once, whatever the session's
 /// length: a fold resumes from the end state of the one before it, however
 /// large that state (the span fold keeps a time per tool command, so it
