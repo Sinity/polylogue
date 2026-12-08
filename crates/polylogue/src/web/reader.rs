@@ -19,17 +19,14 @@ pub(super) async fn rows(
     Extension(lifetime): Extension<Lifetime>,
     Query(parameters): Query<Vec<(String, String)>>,
 ) -> HttpResponse {
-    render(&web, &lifetime, &parameters, None).await
+    render(&web, &lifetime, &parameters).await
 }
 
-/// Answers the line `parameters` give and renders it. `trail` is where a
-/// page of search results sits among the pages read before it, which only
-/// the search URL carries.
+/// Answers the line `parameters` give and renders it.
 pub(super) async fn render(
     web: &Arc<Web>,
     lifetime: &Lifetime,
     parameters: &[(String, String)],
-    trail: Option<pages::Paging>,
 ) -> HttpResponse {
     let row = row();
     let request = match super::api::get_request(row, parameters) {
@@ -122,22 +119,15 @@ pub(super) async fn render(
             // Its pages continue in the search page, which asks with the
             // options a cursor is bound to (`why`, the chosen fields).
             let listing = match (&line, Rows::deserialize(&request.arguments)) {
-                (Some(LineAnswer::Listing(_)), Ok(rows)) => {
-                    rows.selection.map(|selection| {
-                        // A continued listing reached without its trail
-                        // knows neither the pages before it nor how many
-                        // rows they held.
-                        let paging = trail.clone().unwrap_or(pages::Paging {
-                            why: rows.why,
-                            page_size: rows.page_size.map(std::num::NonZeroU64::get),
-                            fields: rows.fields.clone(),
-                            cut: request.cursor.is_some(),
-                            cursor: request.cursor.clone(),
-                            ..Default::default()
-                        });
-                        (selection, paging)
-                    })
-                }
+                (Some(LineAnswer::Listing(_)), Ok(rows)) => rows.selection.map(|selection| {
+                    let paging = pages::Paging {
+                        why: rows.why,
+                        page_size: rows.page_size.map(std::num::NonZeroU64::get),
+                        fields: rows.fields.clone(),
+                        cursor: request.cursor.clone(),
+                    };
+                    (selection, paging)
+                }),
                 _ => None,
             };
             let mut response =
@@ -236,7 +226,7 @@ async fn object(
         ("steps".to_owned(), "read".to_owned()),
     ];
     line.extend(parameters);
-    render(web, lifetime, &line, None).await
+    render(web, lifetime, &line).await
 }
 
 pub(super) async fn session(

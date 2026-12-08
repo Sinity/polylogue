@@ -882,16 +882,14 @@ async fn search(
     if query.trim().is_empty() {
         return Redirect::to("/").into_response();
     }
-    let trail = pages::Paging::from_pairs(&pairs);
     let values: Vec<(String, String)> = pairs
         .iter()
-        .filter(|(name, _)| !pages::Paging::owns(name))
         .map(|(name, value)| {
             let name = if name == "q" { "selection" } else { name };
             (name.to_owned(), value.clone())
         })
         .collect();
-    reader::render(&web, &lifetime, &values, Some(trail)).await
+    reader::render(&web, &lifetime, &values).await
 }
 
 /// Cost asks its three queries over one session scope together: usage,

@@ -180,6 +180,31 @@ fn row_markup_stays_data() {
     assert!(!text.contains("href="));
 }
 
+/// A page past the first says which rows it holds, and a text view names
+/// the cursor that reads the page before it beside the one that reads on.
+#[test]
+fn a_later_page_says_its_rows_and_the_way_back() {
+    let mut later = answer();
+    later["offset"] = json!(4);
+    later["count"] = json!(9);
+    later["previous"] = json!("c2");
+    let text = terminal(&later);
+    assert!(
+        text.ends_with("rows 5–6 of 9\nmore: --cursor abc\nback: --cursor c2\na note\n"),
+        "{text}"
+    );
+    later["unit"] = json!("sessions");
+    assert_eq!(summary(&later), "sessions 5–6 of 9");
+    later["count"] = Value::Null;
+    assert_eq!(summary(&later), "sessions 5–6; count deferred");
+    // The first page keeps its words, and names no way back.
+    let first = terminal(&answer());
+    assert!(
+        first.ends_with("2 of 3 rows\nmore: --cursor abc\na note\n"),
+        "{first}"
+    );
+}
+
 #[test]
 fn a_deferred_count_does_not_hide_returned_rows() {
     let mut answer = answer();

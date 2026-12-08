@@ -87,10 +87,11 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
             link(&second, "First").as_deref(),
             Some("/search?q=messages")
         );
-        assert_eq!(
-            link(&second, "Previous").as_deref(),
-            Some("/search?q=messages")
-        );
+        // Back from the second page is the first page's rows and range.
+        let start = page(&r, &link(&second, "Previous").unwrap()).await;
+        assert_eq!(rows(&start), rows(&first));
+        assert_eq!(range(&start), range(&first));
+        assert_eq!(link(&start, "Previous"), None);
 
         let third = page(&r, &link(&second, "Next").unwrap()).await;
         assert_eq!(
@@ -103,8 +104,8 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
         assert_eq!(rows(&back), rows(&second));
         assert_eq!(range(&back), range(&second));
         assert_eq!(
-            link(&back, "Previous").as_deref(),
-            Some("/search?q=messages")
+            rows(&page(&r, &link(&back, "Previous").unwrap()).await),
+            rows(&first)
         );
         assert_eq!(
             rows(&page(&r, &link(&back, "Next").unwrap()).await),

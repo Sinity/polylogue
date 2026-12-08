@@ -512,7 +512,12 @@ fn count_line(data: &Value, things: &str) -> String {
         1 => things.strip_suffix('s').unwrap_or(things),
         _ => things,
     };
+    // A page past the first says which rows it holds.
+    let first = data["offset"].as_u64().unwrap_or(0) + 1;
+    let last = first - 1 + shown as u64;
     match count {
+        Some(count) if first > 1 => format!("{things} {first}–{last} of {count}"),
+        None if first > 1 => format!("{things} {first}–{last}; count deferred"),
         Some(0) if !incomplete => format!("no {things}"),
         Some(count) if shown as u64 == count => format!("{count} {}", named(count)),
         Some(count) => format!("{shown} of {count} {things}"),
@@ -520,14 +525,22 @@ fn count_line(data: &Value, things: &str) -> String {
     }
 }
 
+/// The line that reads the page before this one.
+fn previous_page(data: &Value) -> Option<String> {
+    data["previous"]
+        .as_str()
+        .map(|previous| format!("back: --cursor {previous}"))
+}
+
 fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> io::Result<()> {
     let mut lines = vec![];
     if !counted {
         lines.push(count_line(data, "rows"));
     }
-    // A page of the web reader continues by its own links.
-    if let Some(next) = next_page(data).filter(|_| format != Format::Html) {
-        lines.push(next);
+    // A page of the web reader continues, and goes back, by its own links.
+    if format != Format::Html {
+        lines.extend(next_page(data));
+        lines.extend(previous_page(data));
     }
     for n in data["incomplete"]
         .as_array()

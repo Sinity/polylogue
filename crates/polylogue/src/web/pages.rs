@@ -46,12 +46,8 @@ fn results(data: &Value, counted: bool) -> Option<String> {
     if !data["rows"].is_array() || !data["columns"].is_array() {
         return None;
     }
-    let mut rows = data.clone();
-    if let Some(reply) = rows.as_object_mut() {
-        reply.remove("next");
-    }
     let mut html = Vec::new();
-    let _ = polylogue_render::results::linked_html(&rows, &mut html, counted);
+    let _ = polylogue_render::results::linked_html(data, &mut html, counted);
     Some(String::from_utf8_lossy(&html).into_owned())
 }
 /// A section's rows, or that its query gave none to show.
@@ -62,9 +58,8 @@ fn rows_or_none(data: &Value) -> String {
 /// The continuation of a section's rows, read on in the search page with
 /// the page size the section was listed with.
 fn next_results(query: &str, page_size: Option<u64>, data: &Value) -> String {
-    let shown = data["rows"].as_array().map_or(0, Vec::len) as u64;
     Paging::section(page_size)
-        .next(query, data, shown)
+        .next(query, data)
         .map(|href| {
             format!(
                 "<nav class=\"paging\" aria-label=\"Result pages\"><a rel=\"next\" data-next href=\"{}\">Next</a></nav>",
