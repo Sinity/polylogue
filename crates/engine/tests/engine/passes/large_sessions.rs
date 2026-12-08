@@ -50,10 +50,16 @@ fn a_session_past_the_parameter_limit_exports_whole() {
 /// ends because a part waits for room: the writer is told nothing more is
 /// coming only once the pool is idle (docs/architecture.md, When a batch
 /// commits). Summary writes that later folds read still end batches.
+///
+/// Each part of the copy waits for the part before it to commit, which a
+/// batch nobody waits for does after the writer's idle wait: the test takes
+/// about that wait per part whatever the machine, and each whole
+/// composition reads the whole session. So the session is a few dozen small
+/// parts of a short file, not a hundred parts of most of a megabyte.
 #[test]
 fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
-    const CHUNK: u64 = 8 << 10;
-    const MESSAGES: usize = 3_000;
+    const CHUNK: u64 = 2 << 10;
+    const MESSAGES: usize = 100;
     const SHORT: usize = 400;
     let w = ClaudeHome::new();
     let mut lines = String::new();
@@ -61,7 +67,7 @@ fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
         lines += &user(
             &format!("u{i}"),
             "copied",
-            &format!("quokka prompt {i} {}", "x".repeat(200)),
+            &format!("quokka prompt {i} {}", "x".repeat(600)),
         );
     }
     // The second file states every message the first does: each part of
@@ -96,7 +102,7 @@ fn a_long_session_in_many_parts_is_composed_whole_once_per_batch() {
     // Batches ended because nothing more was coming (`Ended::NothingComing`).
     let idle_ends = after.batches_ended[3] - before.batches_ended[3];
     let parts = lines.len() as u64 / CHUNK;
-    assert!(parts >= 80, "{parts} parts of each file");
+    assert!(parts >= 24, "{parts} parts of each file");
     assert!(
         composed <= batches,
         "the session was composed whole {composed} times in {batches} batches"
