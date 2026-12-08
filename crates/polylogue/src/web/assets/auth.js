@@ -17,4 +17,9 @@ export async function authenticate({ document = globalThis.document, location = 
     auth.textContent = "Sign-in could not reach the daemon. Run polylogue web again.";
   }
 }
-if (typeof document !== "undefined") void authenticate();
+// A sign-in page left open takes a new link's token: the browser reuses the
+// tab for `/auth#TOKEN` and only the fragment changes.
+export function watchFragment(target = globalThis, run = authenticate) {
+  target.addEventListener?.("hashchange", () => void run());
+}
+if (typeof document !== "undefined") { void authenticate(); watchFragment(); }

@@ -265,8 +265,41 @@ fn html(
             }
         }
         if with_snippet {
-            let s = marked(&row["snippet"], "<mark>", "</mark>", escape).unwrap_or_default();
-            write!(out, "<td>{s}</td>")?;
+            let snippet = &row["snippet"];
+            let s = marked(snippet, "<mark>", "</mark>", escape).unwrap_or_default();
+            // The hit opens at its message. A hit in another session than
+            // the row's (a subagent or continuation the row folds in) says
+            // which, so the match is found where the row's own session
+            // does not hold it.
+            let link = |reference: &str, value: &Value| {
+                target(&serde_json::json!({ "reference": reference }), value)
+                    .filter(|href| crate::html::safe_url(href))
+            };
+            write!(out, "<td>")?;
+            match link("hit", &snippet["message"]) {
+                Some(href) => write!(out, "<a href=\"{}\">{s}</a>", escape(&href))?,
+                None => write!(out, "{s}")?,
+            }
+            let own = descriptors
+                .iter()
+                .find(|column| column["reference"] == "session")
+                .and_then(|column| row[column["name"].as_str()?].as_str());
+            if let Some(session) = snippet["session"]
+                .as_str()
+                .filter(|session| Some(*session) != own)
+                && own.is_some()
+            {
+                let name = escape(&format!("session:{session}"));
+                match link("session", &snippet["session"]) {
+                    Some(href) => write!(
+                        out,
+                        " <span class=\"hit-session\">↳ in <a href=\"{}\">{name}</a></span>",
+                        escape(&href)
+                    )?,
+                    None => write!(out, " <span class=\"hit-session\">↳ in {name}</span>")?,
+                }
+            }
+            write!(out, "</td>")?;
         }
         writeln!(out, "</tr>")?;
     }

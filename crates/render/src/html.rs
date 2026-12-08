@@ -173,20 +173,6 @@ fn reference(text: &str, rendering: &Rendering<'_>) -> Markup {
 fn message_url(message: &polylogue_model::MessageId, option: &str) -> String {
     format!("/m/{}?{option}", encode_path_segment(&message.to_string()))
 }
-/// A GET carries a line whose steps only read (docs/web.md, routes); any
-/// other ready call is shown as its command, never as a link the reader
-/// would refuse.
-fn only_reads(request: &command_surface::RunnableRequest) -> bool {
-    request
-        .arguments
-        .get("steps")
-        .and_then(serde_json::Value::as_array)
-        .is_none_or(|steps| {
-            steps
-                .iter()
-                .all(|step| matches!(step["verb"].as_str(), Some("read" | "brief")))
-        })
-}
 fn ready(call: &ReadyCall, commands: Option<&OperationDeclarations>) -> Result<Markup, Failure> {
     let commands = commands.ok_or_else(|| {
         Failure::new(
@@ -195,11 +181,8 @@ fn ready(call: &ReadyCall, commands: Option<&OperationDeclarations>) -> Result<M
         )
     })?;
     let cli = commands.cli_command(&call.request)?;
-    let url = crate::ready::reader_url(commands, &call.request)
-        .ok()
-        .filter(|_| only_reads(&call.request));
     Ok(
-        html! { @if let Some(url) = url { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
+        html! { @if let Ok(url) = crate::ready::reader_url(commands, &call.request) { a class="ready-call" href=(url) { (cli) } } @else { code class="ready-call" { (cli) } } },
     )
 }
 /// The notes after an attachment's description, shared with the text encoders.
