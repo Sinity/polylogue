@@ -1818,6 +1818,17 @@ proptest! {
     fn any_arrival_order_and_division_gives_the_same_rows(case in case()) {
         same_rows_in_any_order(case)?;
     }
+
+    /// The same, with sessions composed whole in pages of one or two event
+    /// IDs.
+    #[test]
+    fn any_arrival_order_gives_the_same_rows_in_pages_of_one_or_two_events(
+        case in case(),
+        events in 1usize..=2,
+    ) {
+        crate::writer::session_rows::set_events_per_page(events);
+        same_rows_in_any_order(case)?;
+    }
 }
 
 /// The same property over two thousand cases, on every core.

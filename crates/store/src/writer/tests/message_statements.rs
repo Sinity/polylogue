@@ -333,3 +333,78 @@ fn a_content_named_message_a_rewrite_dropped_is_not_shown_whichever_chain_is_par
     );
     assert_eq!(statements.len(), 3);
 }
+
+/// A capture log restating whole conversations, in two records: the first
+/// states `a` and `b`, the second states them again with `c` after them.
+fn restating_records() -> Batch {
+    let step = |range: std::ops::Range<u64>, rows: Vec<MessageRow>, at_end: bool| {
+        let mut step = ParsePart::new(
+            Output {
+                sessions: vec![Session::new(sid("s"), SessionKind::Main)],
+                messages: rows,
+                ..Output::default()
+            },
+            counts(1),
+            range,
+            at_end,
+        );
+        step.repeats_whole_conversations = true;
+        step.parse_version = "synthetic=1".into();
+        step
+    };
+    let mut read = batch("log", Route::Capture, 0, Vec::new(), &["s"]);
+    read.parse = vec![
+        step(
+            0..50,
+            vec![
+                row(10, said("a", "first", 1_000)),
+                row(20, said("b", "second", 2_000)),
+            ],
+            false,
+        ),
+        step(
+            50..100,
+            vec![
+                row(60, said("a", "first", 1_000)),
+                row(70, said("b", "second", 2_000)),
+                row(80, said("c", "third", 3_000)),
+            ],
+            true,
+        ),
+    ];
+    read
+}
+
+#[test]
+fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states() {
+    let w = test_archive();
+    w.store_reading(restating_records(), Some(&SOURCE_RECORD))
+        .unwrap();
+    // Another input states one more message of the session.
+    w.store_reading(
+        stating("other", Route::Live, vec![said("d", "fourth", 4_000)]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let before = (rows(&w, SHOWN), rows(&w, STATEMENTS));
+    assert_eq!(texts(&w), ["first", "second", "third", "fourth"]);
+
+    // Each message is stated twice on the way: the replacement's first
+    // statement of `a` differs from the one the parse before ends with, its
+    // last one does not. So the session is not composed whole: `a` and
+    // `b`, whose statements moved on the way, are composed again; `c`,
+    // stated once as before, and the other input's `d` are not.
+    let mut again = restating_records();
+    let mut parse = Replacement::new().unwrap();
+    for step in &mut again.parse {
+        parse.push(step).unwrap();
+    }
+    let composed = || crate::writer::record::record().messages;
+    let before_composed = composed();
+    w.writer
+        .replace_chain(again.input, 1, again.length, parse)
+        .unwrap();
+    assert_eq!(composed() - before_composed, 2);
+    assert_eq!((rows(&w, SHOWN), rows(&w, STATEMENTS)), before);
+}

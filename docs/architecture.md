@@ -441,8 +441,10 @@ store's module documentation, not of this page.
   no message of composes nothing: only the marks of repeated messages are
   computed again.) A parse replaced by one that states the same (a
   parser version that reads the chain as the version before it did) changes
-  nothing: the statements are compared one by one, and the rows the
-  replacement removes and writes again by a digest of what they held.
+  nothing: each message and event is compared by what the chain's last
+  statement of it says, wherever its content is stored (a chain that restates
+  whole conversations states a message many times on its way there), and the
+  rows the replacement removes and writes again by a digest of what they held.
 - **A session is composed whole once for a batch.** The units of one writer
   batch (each a group of parsed chains) only name the sessions to compose
   whole; a unit composes what its own statements changed, and the named
@@ -638,7 +640,9 @@ no write waits on another writer's lock.
 
 **Memory is bounded by streaming.** Memory does not grow with the number of
 chains, sessions or texts: the largest single record, text or message is the
-largest thing held whole. No valid input is refused or cut for its size. The
+largest thing held whole. A session composed whole is read statement by
+statement: the writer keeps the IDs of its messages and events and reads
+their statements again a page at a time as it composes them. No valid input is refused or cut for its size. The
 process's allowance is the memory the system has available when it starts,
 at most the smallest memory limit in its control group and its ancestors.
 Parse workers follow the physical cores the process may use, capped by the

@@ -95,6 +95,31 @@ impl MessageStatement {
 
     /// Whether both say the same of the message. Statements of one version
     /// in the same stored piece name the same texts.
+    /// What it says, wherever its content is stored.
+    pub(crate) fn said(&self) -> Said {
+        let said = format!(
+            "{:?}",
+            (
+                (
+                    self.place(),
+                    self.order_time,
+                    self.at,
+                    self.start,
+                    self.length,
+                    self.route,
+                    self.completion,
+                    self.content_named,
+                ),
+                &self.session,
+                &self.hash,
+                &self.layout,
+                &self.response_key,
+                &self.content_name,
+            )
+        );
+        blake3::hash(said.as_bytes()).into()
+    }
+
     fn says_the_same(&self, other: &Self) -> bool {
         let placed = |held: &Self| {
             (
@@ -380,40 +405,53 @@ pub(crate) fn of_chain(
     Ok(found)
 }
 
-/// Every message statement made under the stated session ID `session`.
-pub(crate) fn of_session(conn: &Connection, session: &str) -> Result<Vec<MessageStatement>> {
-    let mut found = Vec::new();
-    statements(
+/// Visits every message statement made under the stated session ID
+/// `session`, one at a time: a session's statements are never held at once.
+pub(crate) fn each_of_session(
+    conn: &Connection,
+    session: &str,
+    visit: impl FnMut(MessageStatement) -> Result<()>,
+) -> Result<()> {
+    each(
         conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
-        [session],
-        &mut found,
-    )?;
-    statements(
-        conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
-        [session],
-        &mut found,
-    )?;
-    statements(
-        conn,
-        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
-        [session],
-        &mut found,
-    )?;
-    Ok(found)
+        &[
+            format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
+            format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
+            format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
+        ],
+        session,
+        visit,
+    )
 }
 
-/// The statements on the rows a shown session holds.
-pub(crate) fn shown_in(conn: &Connection, session_pk: i64) -> Result<Vec<MessageStatement>> {
-    let mut found = Vec::new();
-    statements(
+/// Visits the statements on the rows a shown session holds, one at a time.
+pub(crate) fn each_shown_in(
+    conn: &Connection,
+    session_pk: i64,
+    visit: impl FnMut(MessageStatement) -> Result<()>,
+) -> Result<()> {
+    each(
         conn,
-        &format!("SELECT {ON_ROW} WHERE m.session_pk=?1"),
-        [session_pk],
-        &mut found,
-    )?;
-    Ok(found)
+        &[format!("SELECT {ON_ROW} WHERE m.session_pk=?1")],
+        session_pk,
+        visit,
+    )
+}
+
+fn each(
+    conn: &Connection,
+    reads: &[String],
+    param: impl rusqlite::ToSql,
+    mut visit: impl FnMut(MessageStatement) -> Result<()>,
+) -> Result<()> {
+    for sql in reads {
+        let mut query = conn.prepare_cached(sql)?;
+        let mut rows = query.query([&param])?;
+        while let Some(row) = rows.next()? {
+            visit(statement(row)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// The statement on the row of the message shown under `id`.
@@ -545,13 +583,19 @@ pub(crate) struct Restated {
     /// What it stated outside its messages and events
     /// ([`crate::writer::statements::stated_outside_rows`]).
     pub stated: [u8; 32],
-    /// The messages and events stated again.
-    pub messages: std::collections::HashSet<String>,
-    pub events: std::collections::HashSet<String>,
-    /// The new parse made a statement of a message or an event that the
-    /// one before did not make, or made it otherwise.
-    pub changed: bool,
+    /// The messages and events stated again, each with what the parse
+    /// before said of it ([`Said`]) when it stated it. Whether the new
+    /// parse says otherwise is judged from its last statement of each,
+    /// once the replacement has made them all: a chain that restates
+    /// whole conversations states a message many times on its way there.
+    pub messages: HashMap<String, Option<Said>>,
+    pub events: HashMap<String, Option<Said>>,
 }
+
+/// A digest of what a statement says of its message or event, wherever
+/// its content is stored: two statements with the same digest compose
+/// alike.
+pub(crate) type Said = [u8; 32];
 
 /// Whether another statement stands with `held`'s for its message: one
 /// beside the row it is on, or the row's own when it stands beside one.
@@ -609,7 +653,9 @@ pub(super) fn withdraw(
 }
 
 /// Withdraws the message statements a chain made before its replacement
-/// began and has not made again; says whether there were any.
+/// began and has not made again. Says whether its statements differ from
+/// those of the parse before: one withdrawn, one new, or one that says
+/// otherwise.
 pub(in crate::writer) fn withdraw_unrestated(
     tx: &Connection,
     input_pk: i64,
@@ -617,14 +663,17 @@ pub(in crate::writer) fn withdraw_unrestated(
     restated: &Restated,
     touched: &mut ChangedNames,
 ) -> Result<bool> {
-    let mut withdrew = false;
+    let mut differ = false;
     for held in of_chain(tx, input_pk, chain)? {
-        if !restated.messages.contains(&held.id) {
-            withdraw(tx, &held, touched)?;
-            withdrew = true;
+        match restated.messages.get(&held.id) {
+            None => {
+                withdraw(tx, &held, touched)?;
+                differ = true;
+            }
+            Some(before) => differ |= *before != Some(held.said()),
         }
     }
-    Ok(withdrew)
+    Ok(differ)
 }
 
 /// Where a chain's messages of one session end.
@@ -953,7 +1002,7 @@ pub(in crate::writer) fn read(
             !replacing
                 || touched.replaced[&(chain.input_pk, chain.chain)]
                     .messages
-                    .contains(&own.id)
+                    .contains_key(&own.id)
         });
         keeps[i] = once.insert(&ids[i])
             && !own.is_some_and(|own| {
@@ -1028,7 +1077,7 @@ pub(in crate::writer) fn read(
                 || (replacing
                     && !touched.replaced[&(chain.input_pk, chain.chain)]
                         .messages
-                        .contains(&held.id))
+                        .contains_key(&held.id))
             {
                 continue;
             }
@@ -1227,7 +1276,7 @@ pub(in crate::writer) fn write(
                     && (!replacing
                         || touched.replaced[&(chain.input_pk, chain.chain)]
                             .messages
-                            .contains(&own.id)) =>
+                            .contains_key(&own.id)) =>
             {
                 let previous = parses::read_known_parse(
                     tx,
@@ -1261,7 +1310,8 @@ pub(in crate::writer) fn write(
                 .get_mut(&(chain.input_pk, chain.chain))
                 .expect("a replacement")
                 .messages
-                .insert(id.clone());
+                .entry(id.clone())
+                .or_insert_with(|| own.map(MessageStatement::said));
         }
         // A merge is a new value: its content and texts are prepared here.
         let (layout, hash, content, keys) = match merged {
@@ -1355,13 +1405,6 @@ pub(in crate::writer) fn write(
             ),
         };
         parses::write_hook_fields(tx, chain, step, i, id, own.is_some())?;
-        if replacing && !own.is_some_and(|own| own.says_the_same(&held)) {
-            touched
-                .replaced
-                .get_mut(&(chain.input_pk, chain.chain))
-                .expect("a replacement")
-                .changed = true;
-        }
         match own {
             Some(own) if own.says_the_same(&held) => continue,
             Some(own) => {

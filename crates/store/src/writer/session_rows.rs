@@ -25,6 +25,8 @@ mod events;
 mod insert;
 mod links;
 mod messages;
+#[cfg(test)]
+pub(crate) use events::set_events_per_page;
 pub(crate) use events::{ChangedEvent, event_parses};
 pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,
@@ -453,22 +455,28 @@ impl<'c> CompositionWork<'_, 'c> {
                 }
             }
         }
+        // A session composed whole is read statement by statement, and only
+        // the IDs of its messages are kept: each message is composed from
+        // its own statements, read when it is composed.
+        let tx = self.tx();
         for session in &whole_sessions {
             for stated in self.ids.stated(session)? {
-                for held in messages::of_session(self.tx(), &stated)? {
+                messages::each_of_session(tx, &stated, |held| {
                     message_ids
                         .entry(self.shown_message(&held)?)
                         .or_default()
                         .record((held.stored.group, held.stored.start));
-                }
+                    Ok(())
+                })?;
             }
             if let Some(pk) = self.session_pk(session)? {
-                for held in messages::shown_in(self.tx(), pk)? {
+                messages::each_shown_in(tx, pk, |held| {
                     if let Some(row) = held.row() {
                         message_ids.entry(row.id.clone()).or_default();
                     }
                     message_ids.entry(self.shown_message(&held)?).or_default();
-                }
+                    Ok(())
+                })?;
             }
         }
         let whole_sessions: Vec<String> = whole_sessions.into_iter().collect();

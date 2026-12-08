@@ -54,6 +54,7 @@ mod summary_folds;
 mod tool_durations;
 mod unreported_derive_failures;
 mod usage_range;
+mod whole_session_memory;
 mod written_text;
 
 fn write_test_rows(
