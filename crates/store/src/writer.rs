@@ -44,8 +44,8 @@ mod batch;
 mod capture;
 pub(crate) mod chain;
 mod compose;
-mod derive_thread;
-pub use derive_thread::SummaryJob;
+mod summary_thread;
+pub use summary_thread::SummaryJob;
 pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
@@ -119,7 +119,7 @@ enum IndexWriterMessage {
     /// Wait for the summary pass over the sessions marked pending; answered with
     /// the number of sessions summarized. The summary worker runs on its own
     /// after each commit; this only waits for it.
-    Derive(SyncSender<Result<u64>>, Option<SearchReply>),
+    Summarize(SyncSender<Result<u64>>, Option<SearchReply>),
     FinishSearch(SearchReply),
     /// How many sessions wait for their summaries.
     SummariesPending(SyncSender<Result<u64>>),
@@ -132,10 +132,10 @@ enum IndexWriterMessage {
     /// Work asked for again by the operator: a group recompute queued, an
     /// origin's chains made pending, or how many of those still wait.
     Again(Again, SyncSender<Result<u64>>),
-    /// One wave of derived values from the summary worker, answered with
+    /// One step of derived values from the summary worker, answered with
     /// which sessions it applied; `true` when a caller waits to read them,
     /// and the answer then follows their commit.
-    DeriveWrite(
+    SummaryWrite(
         Box<crate::summary::Write>,
         bool,
         SyncSender<Result<Vec<bool>>>,
@@ -170,7 +170,7 @@ struct IndexWriter {
 /// message that the receiver will never process.
 #[derive(Clone)]
 struct WriterQueue {
-    summary_workers: Arc<Mutex<Option<derive_thread::SummaryWorkers>>>,
+    summary_workers: Arc<Mutex<Option<summary_thread::SummaryWorkers>>>,
     bulk: Arc<Mutex<Option<SyncSender<IndexWriterMessage>>>>,
     /// A second sender into the queue that only wakes the writer to follow
     /// the archive. Its lock is held only for one `try_send`, never while a
@@ -561,7 +561,7 @@ impl IndexWriter {
                 stop.child(),
                 archive.memory_budget().search_cache_mib(),
             )?,
-            derive: derive_thread::DeriveThread::start(
+            summaries: summary_thread::SummaryThread::start(
                 Arc::clone(&files),
                 queue.clone(),
                 stop.child(),
@@ -572,7 +572,9 @@ impl IndexWriter {
 
         // Sessions left marked by an earlier run are summarized without a
         // caller asking.
-        inner.derive.request(derive_thread::DeriveWaiter::Nobody);
+        inner
+            .summaries
+            .request(summary_thread::SummaryWaiter::Nobody);
         let handle = polylogue_model::spawn_named(WRITER_THREAD, move || inner.run(&rx))?;
         Ok(Self {
             queue,
@@ -824,13 +826,13 @@ impl WriterSender {
     /// work queued by then is settled; returns the sessions summarized. The
     /// worker runs on its own after every commit, newest activity first;
     /// this is for a caller that must see the result (`--until-idle`, tests).
-    pub fn derive(&self) -> Result<u64> {
+    pub fn summarize(&self) -> Result<u64> {
         let (search, wait) = sync_channel(1);
-        let derived = self
+        let summarized = self
             .index
-            .ask(|reply| IndexWriterMessage::Derive(reply, Some(search)))?;
+            .ask(|reply| IndexWriterMessage::Summarize(reply, Some(search)))?;
         wait.recv().map_err(|_| StoreError::WriterGone)??;
-        Ok(derived)
+        Ok(summarized)
     }
 
     /// Settles full-text work queued when this request reaches the writer.
@@ -867,7 +869,7 @@ impl WriterSender {
     /// Waits until earlier batches are committed and their memory charges
     /// are released, then returns what was written since the previous flush.
     /// Outside a first build what it reports is also derived and searchable;
-    /// a first build derives and indexes once, when it ends.
+    /// a first build summarize_waits and indexes once, when it ends.
     pub fn flush(&self) -> Result<WriteReport> {
         let (search, wait) = sync_channel(1);
         let mut report = self.flush_at(Some(search))?;
@@ -883,7 +885,7 @@ impl WriterSender {
         Ok(report)
     }
 
-    /// Commits queued rows; the engine derives once its round is complete.
+    /// Commits queued rows; the engine summarize_waits once its round is complete.
     pub fn flush_rows(&self) -> Result<WriteReport> {
         self.flush_at(None)
     }
@@ -904,7 +906,7 @@ impl WriterSender {
 }
 
 struct IndexWriterThread {
-    /// Ends a derive pass or a first build's ending early.
+    /// Ends a summary pass or a first build's ending early.
     stop: crate::cancellation::Cancellation,
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
     /// The existing archive writers' committed position.
@@ -920,8 +922,8 @@ struct IndexWriterThread {
     /// The search thread ([`search_thread`]): woken after each commit, and
     /// allowed to write once the index is out of a first build.
     search: Search,
-    /// Runs derive passes, sending their values here to be applied.
-    derive: derive_thread::DeriveThread,
+    /// Runs summary passes, sending their values here to be applied.
+    summaries: summary_thread::SummaryThread,
     location: Archive,
     /// Sessions whose current pending summaries serve a foreground write.
     /// Background arrivals keep their live deadline until the final summary
@@ -1177,7 +1179,8 @@ impl IndexWriterThread {
         if after.derived_from {
             // The summaries of the sessions this commit touched are computed
             // beside the rows, newest activity first, without a caller asking.
-            self.derive.request(derive_thread::DeriveWaiter::Nobody);
+            self.summaries
+                .request(summary_thread::SummaryWaiter::Nobody);
         }
         self.report.transactions += after.units;
     }
@@ -1216,13 +1219,13 @@ impl IndexWriterThread {
 
     fn run(&mut self, rx: &Receiver<IndexWriterMessage>) {
         let mut flushes = Vec::new();
-        let mut derives = Vec::new();
+        let mut summarize_waits = Vec::new();
         let mut pending_counts = Vec::new();
         let mut censuses = Vec::new();
         let mut stage_runs = Vec::new();
         let mut recomputes = Vec::new();
         let mut agains = Vec::new();
-        let mut derive_writes = Vec::new();
+        let mut summary_writes = Vec::new();
         let mut search_writes = Vec::new();
         let mut search_fences = Vec::new();
         let mut assets = Vec::new();
@@ -1324,7 +1327,7 @@ impl IndexWriterThread {
                     held_back.push_back(IndexWriterMessage::Batch(parsed));
                     false
                 }
-                m @ (IndexWriterMessage::DeriveWrite(_, false, _)
+                m @ (IndexWriterMessage::SummaryWrite(_, false, _)
                 | IndexWriterMessage::SearchSettle(..))
                     if copying =>
                 {
@@ -1392,8 +1395,8 @@ impl IndexWriterThread {
                     false
                 }
 
-                IndexWriterMessage::Derive(reply, search) => {
-                    derives.push((reply, search));
+                IndexWriterMessage::Summarize(reply, search) => {
+                    summarize_waits.push((reply, search));
                     false
                 }
                 IndexWriterMessage::FinishSearch(reply) => {
@@ -1420,8 +1423,8 @@ impl IndexWriterThread {
                     agains.push((again, reply));
                     false
                 }
-                IndexWriterMessage::DeriveWrite(write, waited_for, reply) => {
-                    derive_writes.push((write, waited_for, reply));
+                IndexWriterMessage::SummaryWrite(write, waited_for, reply) => {
+                    summary_writes.push((write, waited_for, reply));
                     false
                 }
                 IndexWriterMessage::SearchSettle(entries, reply) => {
@@ -1462,7 +1465,7 @@ impl IndexWriterThread {
                         && matches!(
                             &next,
                             IndexWriterMessage::Wake
-                                | IndexWriterMessage::DeriveWrite(_, false, _)
+                                | IndexWriterMessage::SummaryWrite(_, false, _)
                                 | IndexWriterMessage::SearchSettle(..)
                         );
                     if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes)
@@ -1479,9 +1482,9 @@ impl IndexWriterThread {
             if !group.is_empty() {
                 crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));
             }
-            // A fold reads the first wave's marks on another connection.
+            // A fold reads the unordered step's marks on another connection.
             // Its acknowledgement, like a reader's, needs the outer commit.
-            for (write, waited_for, reply) in derive_writes.drain(..) {
+            for (write, waited_for, reply) in summary_writes.drain(..) {
                 let _doing = crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(&self.index, &write);
                 match &result {
@@ -1552,7 +1555,7 @@ impl IndexWriterThread {
                     && agains.is_empty()
                     && recomputes.is_empty()
                     && search_fences.is_empty()
-                    && derives.is_empty()
+                    && summarize_waits.is_empty()
                     && assets.is_empty()
                     && coverage.is_empty()
                     && live_clock.is_empty()
@@ -1641,11 +1644,11 @@ impl IndexWriterThread {
             for reply in search_fences.drain(..) {
                 self.finish_search(reply);
             }
-            for (reply, search) in derives.drain(..) {
+            for (reply, search) in summarize_waits.drain(..) {
                 if let Some(search) = search {
                     self.finish_search(search);
                 }
-                self.request_derive(derive_thread::DeriveWaiter::Derive(reply));
+                self.request_summary(summary_thread::SummaryWaiter::Summarize(reply));
             }
             for (staged, reply) in assets.drain(..) {
                 let changes = |inner: &Self| inner.index.total_changes();
@@ -1680,7 +1683,7 @@ impl IndexWriterThread {
                 }
                 if let Some(search) = search {
                     self.finish_search(search);
-                    self.request_derive(derive_thread::DeriveWaiter::Flush(
+                    self.request_summary(summary_thread::SummaryWaiter::Flush(
                         reply,
                         Box::new(report),
                     ));
@@ -1694,12 +1697,12 @@ impl IndexWriterThread {
         }
         self.commit_batch(record::Ended::Reader);
         self.log_copier.stop();
-        // A derive pass waiting for a write this loop will not apply ends.
+        // A summary pass waiting for a write this loop will not apply ends.
         drop(held_back);
         for message in rx.try_iter() {
             drop(message);
         }
-        self.derive.stop();
+        self.summaries.stop();
         self.search.stop();
         let closed = self.follow_archive();
         self.published.close();
@@ -1867,11 +1870,11 @@ impl IndexWriterThread {
         Ok(())
     }
 
-    /// Starts a derive pass on the derive thread, answering `waiting` once
+    /// Starts a summary pass on the summary thread, answering `waiting` once
     /// it is done; the writer goes on with other work meanwhile. Here the
     /// writer marks sessions whose derivation version moved. The archive
     /// follower handles alternate text and the search worker handles FTS.
-    fn request_derive(&mut self, waiting: derive_thread::DeriveWaiter) {
+    fn request_summary(&mut self, waiting: summary_thread::SummaryWaiter) {
         let prepared = self
             .until_stopped(|inner| {
                 if inner.stop.is_cancelled() {
@@ -1882,30 +1885,30 @@ impl IndexWriterThread {
             })
             .and_then(|prepared| prepared.ok_or(StoreError::WriterGone));
         match (prepared, waiting) {
-            (Ok(()), waiting) => self.derive.request(waiting),
-            (Err(StoreError::WriterGone), derive_thread::DeriveWaiter::Derive(reply)) => {
+            (Ok(()), waiting) => self.summaries.request(waiting),
+            (Err(StoreError::WriterGone), summary_thread::SummaryWaiter::Summarize(reply)) => {
                 let _ = reply.send(Err(StoreError::WriterGone));
             }
-            (Err(e), derive_thread::DeriveWaiter::Derive(reply)) => {
+            (Err(e), summary_thread::SummaryWaiter::Summarize(reply)) => {
                 let _ = reply.send(Err(StoreError::Failed(polylogue_model::Failure::new(
-                    "derive", &e,
+                    "summary", &e,
                 ))));
             }
-            (Err(e), derive_thread::DeriveWaiter::Flush(reply, mut report)) => {
+            (Err(e), summary_thread::SummaryWaiter::Flush(reply, mut report)) => {
                 report
                     .errors
-                    .push(polylogue_model::Failure::new("derive", &e));
+                    .push(polylogue_model::Failure::new("summary", &e));
                 let _ = reply.send(Ok(*report));
             }
-            (Err(e), derive_thread::DeriveWaiter::Session(request)) => {
+            (Err(e), summary_thread::SummaryWaiter::Session(request)) => {
                 request.answer(Err(StoreError::Failed(polylogue_model::Failure::new(
-                    "derive", &e,
+                    "summary", &e,
                 ))));
             }
-            (Err(e), derive_thread::DeriveWaiter::Nobody) => {
+            (Err(e), summary_thread::SummaryWaiter::Nobody) => {
                 self.report
                     .errors
-                    .push(polylogue_model::Failure::new("derive", &e));
+                    .push(polylogue_model::Failure::new("summary", &e));
             }
         }
     }

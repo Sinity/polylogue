@@ -324,7 +324,7 @@ fn derived_rows_between_pages_continue_the_pages_and_report_each_session_once() 
     // The sessions' rows are written while the summary worker is held, so
     // their summaries are derived between the two pages.
     let mut fixture = WriterArchive::new();
-    let pause = fixture.writer.sender().pause_derive_for_test();
+    let pause = fixture.writer.sender().pause_summary_for_test();
     for (session, messages) in three_sessions() {
         let input = format!("input-{}", session.id.native().as_str());
         fixture.write_from_underived(&input, session, messages);
@@ -337,7 +337,7 @@ fn derived_rows_between_pages_continue_the_pages_and_report_each_session_once() 
         .unwrap()
         .to_owned();
     pause.release();
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     assert_eq!(
         fixture_query(&fixture, "sessions | sort by id", Some(&page_cursor), 1).unwrap()["rows"][0]
             ["id"],
@@ -361,7 +361,7 @@ fn derived_rows_between_pages_continue_the_pages_and_report_each_session_once() 
     let current = fixture_query(&fixture, "sessions | sort by id", None, 100).unwrap();
     assert_eq!(current["rows"][0]["title"], "derived a");
     let finished = changes["read_position"].clone();
-    assert_eq!(fixture.writer.derive().unwrap(), 0);
+    assert_eq!(fixture.writer.summarize().unwrap(), 0);
     let after = fixture_query(
         &fixture,
         &format!("feed where after:{}", finished["cursor"].as_str().unwrap()),

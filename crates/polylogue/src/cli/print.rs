@@ -629,7 +629,7 @@ pub fn idle_summary(summary: &polylogue_engine::RunSummary) -> String {
         ("bytes read", work.bytes_read),
         ("bytes stored", work.bytes_stored),
         ("messages written", work.messages_written),
-        ("sessions derived", work.sessions_derived),
+        ("sessions derived", work.sessions_summarized),
     ] {
         let _ = writeln!(out, "  {name:<17} {n}");
     }

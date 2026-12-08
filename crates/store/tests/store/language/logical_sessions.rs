@@ -19,7 +19,7 @@ fn continuation_folds_into_its_root() {
     let w = logical_work();
     for derived in [false, true] {
         if derived {
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
         }
         for cwd in ["/w/c", "/w/d", "/w/e"] {
             assert_eq!(
@@ -108,7 +108,7 @@ fn restate_with_link(w: &mut WriterArchive, child: Session, link: polylogue_mode
 #[test]
 fn unresolved_ancestry_stays_separate_and_does_not_use_a_stale_root() {
     let mut w = logical_work();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     // A second recorded parent makes the old, previously derived root invalid.
     restate_with_link(
         &mut w,

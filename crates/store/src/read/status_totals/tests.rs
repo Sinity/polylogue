@@ -30,7 +30,7 @@ fn exercise(sessions: u32) -> usize {
         output,
         u64::from(sessions),
     );
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let old = pool.reader().unwrap();
     let cold = old.running_candidates(now).unwrap().at(now);

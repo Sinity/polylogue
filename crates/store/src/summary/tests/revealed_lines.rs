@@ -46,12 +46,12 @@ fn hidden() -> (WriterArchive, Connection, i64, i64) {
     (world, conn, session, message)
 }
 
-/// A message the first wave reveals is written into the lines of the same
+/// A message the unordered step reveals is written into the lines of the same
 /// round from its blocks: the summary worker reads it, not the writer.
 #[test]
 fn a_revealed_message_gets_its_lines_from_its_blocks() {
     let (world, conn, session, _) = hidden();
-    assert!(world.writer.derive().unwrap() > 0);
+    assert!(world.writer.summarize().unwrap() > 0);
     let expected = crate::summary::lines::computed_entries(&conn, session).unwrap();
     let actual = crate::items::stored_entries(&conn, session, 0).unwrap();
     assert_eq!(actual, expected);
@@ -70,7 +70,7 @@ fn adjacent_messages_read_each_shared_content_group_once() {
     let mut world = WriterArchive::new();
     let mut messages = prose("session", 1, 1_000, "first message");
     messages.extend(prose("session", 2, 2_000, "one more message"));
-    let pause = world.writer.sender().pause_derive_for_test();
+    let pause = world.writer.sender().pause_summary_for_test();
     world.write_underived("session", messages);
     pause.wait().unwrap();
 
@@ -143,7 +143,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     crate::summary::mark(&conn, session, &first, None).unwrap();
     let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
     crate::summary::apply(&conn, &hide).unwrap();
-    world.writer.derive().unwrap();
+    world.writer.summarize().unwrap();
     assert_ne!(message_count(), expected_count);
     assert_ne!(
         crate::items::stored_entries(&conn, session, 0).unwrap(),
@@ -172,7 +172,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     drop(conn);
 
     world.restart();
-    world.writer.derive().unwrap();
+    world.writer.summarize().unwrap();
     let conn = crate::archive::open_read(&world.archive.index_db()).unwrap();
     assert_eq!(
         one(&world, "SELECT message_count FROM session"),
@@ -212,7 +212,7 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
                     replacement,
                 )
                 .unwrap();
-            world.writer.derive().unwrap();
+            world.writer.summarize().unwrap();
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM message", [], |row| row
                     .get::<_, i64>(0))

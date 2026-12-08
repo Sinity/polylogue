@@ -195,5 +195,5 @@ fn writer_uses_catalog_derivation_and_keeps_provider_reported_cost_separate() {
         w.rows("SELECT count(*) AS n FROM summary_state WHERE name = 'cost'"),
         vec![json!({"n": 1})]
     );
-    assert_eq!(w.writer.derive().unwrap(), 0);
+    assert_eq!(w.writer.summarize().unwrap(), 0);
 }

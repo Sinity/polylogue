@@ -116,7 +116,7 @@ fn deriving_again_changes_nothing() {
             })]
         )
     );
-    assert_eq!(w.writer.derive().unwrap(), 0);
+    assert_eq!(w.writer.summarize().unwrap(), 0);
     assert_eq!(links(&w), before);
 }
 
@@ -410,7 +410,7 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
     )
     .unwrap();
     drop(conn);
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(
         w.rows("SELECT url FROM pull_request_link"),
         vec![json!({"url": "https://github.com/Sinity/polylogue/pull/6300"})]

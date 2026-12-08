@@ -52,7 +52,7 @@ fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
     w.write_underived("root", prose("root", 1, 2_000, "a second synthetic prompt"));
     for derived in [false, true] {
         if derived {
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
         }
         let pool = crate::ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();

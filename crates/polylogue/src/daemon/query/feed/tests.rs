@@ -49,7 +49,7 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
     fixture.note("note", None, Some("synthetic note"), "session:test:000");
     // The note's summaries and search work commit after it; the target
     // position is read once they have.
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     // A position from an index that was since rebuilt, before any authored
     // commit.
     let result = batch(&fixture, Some("old-generation:8:0:0:0"));
@@ -102,7 +102,7 @@ fn the_archive_side_continues_across_an_index_rebuild() {
     let mut fixture = WriterArchive::new();
     fixture.write_many(vec![prompted("test:a"), prompted("test:b")]);
     fixture.note("note", None, Some("synthetic note"), "session:test:a");
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     let authored = fixture
         .reads()
         .unwrap()

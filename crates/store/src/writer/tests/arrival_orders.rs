@@ -873,7 +873,7 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
             flushed(&build.w);
             assert_custody(&build.w, &format!("after {op:?} of {ops:?}"));
             if schedule.derive[n % schedule.derive.len()] {
-                build.w.writer.derive().unwrap();
+                build.w.writer.summarize().unwrap();
             }
         }
     }

@@ -14,19 +14,19 @@
 //! change of one of those rows computes the path again; a walk whose rows
 //! outside the session changed while it ran is not applied and runs again.
 
-use super::{Kind, Summary, SummaryTrigger, Version};
+use super::{Cause, Kind, Summary, Version};
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "active_path",
     version: Version::Rules(7),
-    kind: Kind::Marks {
+    kind: Kind::Unordered {
         compute: |conn, pk, out| {
             (out.active_path, out.active_path_elsewhere) = compute(conn, pk)?;
             Ok(())
         },
-        when: SummaryTrigger::WholeSession,
+        cause: Cause::WholeSession,
     },
 };
 

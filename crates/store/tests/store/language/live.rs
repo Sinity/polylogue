@@ -442,7 +442,7 @@ fn stored_facts_equal_applying_the_stored_lines() {
     for line in &lines {
         hooks(&mut w, std::slice::from_ref(line));
     }
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     // The expected rows: the lines applied in (time, offset) order.
     let mut ordered: Vec<_> = lines.iter().enumerate().collect();
     ordered.sort_by_key(|(i, (_, _, min, _))| (*min, *i));

@@ -9,7 +9,7 @@ use std::time::Duration;
 #[test]
 fn independent_folds_leave_the_coordinator_free_for_a_reader() {
     let mut fixture = WriterArchive::new();
-    let pause = fixture.writer.sender().pause_derive_for_test();
+    let pause = fixture.writer.sender().pause_summary_for_test();
     for (n, name) in ["foreground", "older", "newer"].into_iter().enumerate() {
         fixture.write_underived(
             name,
@@ -62,7 +62,7 @@ fn independent_folds_leave_the_coordinator_free_for_a_reader() {
                 .with_fold_workers(Some(workers))
                 .run(
                     &read,
-                    &mut |wave| send_wave(&sender, wave),
+                    &mut |step| send_step(&sender, step),
                     &|| false,
                     &|| {
                         if submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
@@ -103,17 +103,17 @@ fn independent_folds_leave_the_coordinator_free_for_a_reader() {
     }
 }
 
-fn send_wave(sender: &WriterSender, write: Write) -> Result<Vec<bool>> {
+fn send_step(sender: &WriterSender, write: Write) -> Result<Vec<bool>> {
     sender
         .index
-        .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
+        .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), true, reply))
 }
 
 #[test]
 fn a_large_fold_publishes_its_result_before_lending_another_session() {
     let mut fixture = WriterArchive::new();
     let sender = fixture.writer.sender();
-    let pause = sender.pause_derive_for_test();
+    let pause = sender.pause_summary_for_test();
     let prompt = |name, id, at| {
         message(
             id,
@@ -163,7 +163,7 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
         .with_fold_workers(Some(workers))
         .run(
             &read,
-            &mut |wave| send_wave(&sender, wave),
+            &mut |step| send_step(&sender, step),
             &|| false,
             &Vec::new,
             true,

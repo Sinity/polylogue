@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 pub(super) const SUMMARY: Summary = Summary {
     name: "session",
     version: Version::Rules(7),
-    kind: Kind::AfterFolds,
+    kind: Kind::AfterOrdered,
 };
 
 /// The fold the session's columns read: each input's time, the span of the

@@ -1579,7 +1579,7 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
 /// recomputes the live tables as `dev recompute live` does; the summaries
 /// run again once the returned pause is released.
 fn recompute_live(d: &test_daemon::TestDaemon) -> polylogue_store::writer::DispatchPause {
-    let pause = d.daemon.writer().pause_derive_for_test();
+    let pause = d.daemon.writer().pause_summary_for_test();
     let writer = d.daemon.writer();
     writer
         .again(polylogue_store::writer::Again::Group("live".into()))
@@ -1694,7 +1694,7 @@ fn a_session_without_live_events_is_resumed_only_on_settled_state() {
         send_to_s1(&d, "send-settled"),
         (Some(Channel::Resume), Some(NotSentReason::DirectoryUnknown))
     );
-    let pause = d.daemon.writer().pause_derive_for_test();
+    let pause = d.daemon.writer().pause_summary_for_test();
     std::fs::OpenOptions::new()
         .append(true)
         .open(d.home.join(".claude/projects/-p/s1.jsonl"))

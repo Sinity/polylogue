@@ -55,7 +55,7 @@ fn move_events(restart: bool) -> SessionEvents {
         .push(Session::new(copy.clone(), SessionKind::Main));
     input.parse[0].output.events.push(copied_event(&copy));
     w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     if restart {
         w.writer.stop();
         w.archive = w.archive.reopened();
@@ -79,7 +79,7 @@ fn move_events(restart: bool) -> SessionEvents {
     w.store_reading(declare("ambiguous", &ambiguous), Some(&SOURCE_RECORD))
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let released = selected(&w, &[copy.clone(), known, ambiguous]);
     let original = copied_event(&copy);
     assert_eq!(released[0].1, [(event_reference(&original), original)]);
@@ -141,7 +141,7 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
             .chain;
         (batch, chain)
     });
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let sessions = [copy, known.clone()];
     let before = selected(&w, &sessions);
     assert!(before[0].1.is_empty());
@@ -177,7 +177,7 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
         .collect();
     let results = w.writer.store_group(group).unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(selected(&w, &sessions), before);
 }
 
@@ -220,7 +220,7 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     facts.aliases.push(copy.clone());
     native.parse[0].output.sessions.push(facts);
     w.store_reading(native, Some(&SOURCE_RECORD)).unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
 
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let found: Vec<(String, String, i64)> = index
@@ -283,7 +283,7 @@ fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
     let mut moved = first.clone();
     moved.parse[0].output.messages[0].message.session = sid("y");
     let read = |w: &TestArchive| {
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         let r = pool.reader().unwrap();
         let items = r.item_index(&sid("x")).unwrap().map(|items| items.entries);
@@ -302,7 +302,7 @@ fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
         .store_reading(first, Some(&SOURCE_RECORD))
         .unwrap()
         .chain;
-    lost.writer.derive().unwrap();
+    lost.writer.summarize().unwrap();
     let mut parse = Replacement::new().unwrap();
     let mut replacement = moved.clone();
     parse.push(&mut replacement.parse[0]).unwrap();

@@ -1,7 +1,7 @@
 use super::*;
 use polylogue_model::attachment_binding::{AttachmentBinding, AttachmentNamespace, AttachmentSlot};
 use polylogue_model::bundle::{self, Record};
-use polylogue_model::{Attachment, BlobHash, Block, MessageId};
+use polylogue_model::{Attachment, BlobHash, MessageId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::sync::Arc;
@@ -62,25 +62,19 @@ impl Reader<'_> {
             params![message.to_string(),block.to_string(),i64::try_from(block).ok()],
             |r| Ok((r.get(0)?, crate::content::ContentPiece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
             .ok_or_else(||StoreError::NotFound(format!("attachment block {message}:{block}")))?;
-        let source = match crate::ordered_blocks::body(
+        let body = crate::ordered_blocks::body(
             conn,
             &mut crate::content::Reader::default(),
             piece,
             false,
-        )? {
-            Block::Image(a) | Block::File(a) if attachment_index == 0 => a,
-            Block::ToolResult { attachments, .. } => attachments
-                .into_iter()
-                .nth(attachment_index)
-                .ok_or_else(|| StoreError::NotFound("tool result attachment index".into()))?,
-            _ => {
-                return Err(polylogue_model::Reason::NoSuchAttachment {
-                    message: message.to_string(),
-                    block,
-                    attachment: attachment_index,
-                }
-                .into());
+        )?;
+        let Some(source) = body.attachments().get(attachment_index).cloned() else {
+            return Err(polylogue_model::Reason::NoSuchAttachment {
+                message: message.to_string(),
+                block,
+                attachment: attachment_index,
             }
+            .into());
         };
         let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
         let scopes = attachment_scopes(conn, &source_input, source_chain, is_ai_studio)?;

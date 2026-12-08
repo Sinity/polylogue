@@ -175,7 +175,7 @@ fn write(w: &TestArchive, batches: impl IntoIterator<Item = Batch>) {
     }
     let report = w.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
             .replace_chain(b.input, 1, b.length, parse)
             .unwrap();
     }
-    reparsed.writer.derive().unwrap();
+    reparsed.writer.summarize().unwrap();
     let fresh = test_archive();
     write(&fresh, fixture(true));
     let reverse = test_archive();
@@ -389,7 +389,7 @@ fn retracting_the_winner_restores_complete_structured_payloads() {
             parse,
         )
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     assert_eq!(r.messages(&sid("hash-order"), false).unwrap(), [original]);
@@ -772,7 +772,7 @@ fn a_session_stated_later_in_a_reading_is_not_removed_mid_transaction() {
     w.writer
         .replace_chain(replacement.input, 1, replacement.length, parse)
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(
         pool.reader()
             .unwrap()
@@ -831,7 +831,7 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
     w.writer
         .replace_chain(winner.input, 1, winner.length, parse)
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert!(changed() > moved);
     assert_eq!(
         pool.reader()
@@ -1007,7 +1007,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     w.writer
         .replace_chain(messages.input.clone(), 1, 100, parse)
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(
         json!(positions()),
         json!([
@@ -1029,7 +1029,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     w.writer
         .replace_chain(messages.input, 1, 100, parse)
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(
         json!(positions()),
         json!([
@@ -1083,7 +1083,7 @@ fn messages_without_session_facts_show_a_transcript_in_either_reparse_order() {
         let mut parse = Replacement::new().unwrap();
         parse.push(&mut events.parse[0]).unwrap();
         w.writer.replace_chain(events.input, 1, 100, parse).unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         if !messages_first {
             assert_eq!(transcript(), [json!({"has_transcript": 0})]);
             write(&w, [messages]);
@@ -1167,7 +1167,7 @@ fn status_lists_capture_faults_by_kind() {
 /// and the unread `user.extra` field as the test's inputs make them, and the
 /// row totals counted again from the rows.
 fn assert_totals(w: &TestArchive, parse_states: &[(&str, u64)], unread: u64) {
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     let status = r.status(&crate::fixture::synthetic_contracts()).unwrap();
@@ -1293,7 +1293,7 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
         }
         assert_totals(&w, &states, 4 - replaced);
     }
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_totals(&w, &[("no_parser", 2), ("parsing", 2)], 0);
 }
 
@@ -1389,7 +1389,7 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     let stored = w.store_reading(back, Some(&[b'a'; 100])).unwrap();
     assert_eq!(stored.chain, 1);
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
 }
 
@@ -1433,6 +1433,6 @@ fn a_rewrite_back_shows_the_earlier_chain_of_a_file_without_session_facts() {
     let stored = w.store_reading(back, Some(&[b'a'; 100])).unwrap();
     assert_eq!(stored.chain, 1);
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
 }

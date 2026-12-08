@@ -84,7 +84,7 @@ fn finish(writer: &WriterSender) -> Result<(), EngineError> {
         .recompute_step(crate::run::RECOMPUTE_STEP_ROWS)?
         .is_some()
     {}
-    writer.derive()?;
+    writer.summarize()?;
     Ok(())
 }
 

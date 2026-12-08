@@ -1,35 +1,28 @@
 //! Session summaries: every value of one session that is not a column of
 //! one of its rows, each a declared, versioned summary computed from the
-//! session's assembled rows (docs/measures.md, convergence).
+//! session's rows (docs/measures.md, Session summaries).
 //!
-//! The code that assembles a session's rows marks it pending in the same
-//! transaction (`summary_due`, [`mark`]), with the earliest row key its
+//! The code that composes a session's rows marks it pending in the same
+//! transaction (`summary_pending`, [`mark`]), with the earliest row key its
 //! changes reached; a summary whose version moved marks every session. The
-//! summary worker takes the due sessions, a bounded number per round, and
-//! finds them through the marks alone: its cost follows the sessions that
-//! changed, never the archive.
+//! summary thread finds sessions through the marks alone, a bounded number
+//! per round, so its cost follows the sessions that changed.
 //!
-//! A round runs in two waves. The first computes the summaries that mark
-//! rows of the session (duplicates, the active path) and those with causes
-//! outside its rows (lineage), each over what it needs; the second folds
-//! the session's rows from the nearest stored state before the earliest
-//! change, which the first wave's changed rows can move earlier
-//! ([`fold::Run`]), computes the session's own columns from its records
-//! and the folds, and writes its transcript lines from the last line the
-//! earliest change can reach ([`lines`]). A reader that needs a due
-//! session's lines asks the worker for it ([`ask`]); the worker computes
-//! asked sessions ahead of further background folds. An idle parse worker may
-//! compute a fold on its own read connection; the writer
-//! only applies the resulting [`Write`]s ([`apply`]), and only while the
-//! session's [`Token`] is the one its inputs were read under, so a value
-//! computed from rows that changed meanwhile is never stored and the
-//! session stays pending. The installed writer applies computed values, and
-//! no value is kept by adding and subtracting what a change contributed.
+//! The page's three rules, as the code keeps them. A session is summarized
+//! when its rows stop changing ([`settle`], [`QUIET_FOR`]) or when someone
+//! waits for it ([`ask`], a caller of [`Pass::run`] that takes every
+//! session). For each session the unordered summaries run first, in one
+//! step whose marked rows can move where the ordered summaries start; then
+//! the ordered summaries resume from the nearest saved state before the
+//! earliest change ([`ordered`]), followed by the session's own columns and
+//! its transcript lines ([`lines`]). The writer only applies the resulting
+//! [`Write`]s ([`apply`]), and only while the session's [`Token`] is the one
+//! its inputs were read under, so a value computed from rows that changed
+//! meanwhile is never stored and the session stays pending.
 //!
-//! A row summary (a message's cost, a shell call's normalized command) is
-//! written with its row by the same function, so it runs here only when its
-//! version moves. A private build runs the same waves with each assembled
-//! batch in memory, then settles work needing its complete index.
+//! A row value (a message's cost, a shell call's normalized command) is
+//! not a summary: the writer writes it with its row by the same function,
+//! and it is computed here only when its version moves ([`RowValue`]).
 
 use crate::ConnExt as _;
 use crate::{Result, StoreError};
@@ -75,37 +68,65 @@ struct Summary {
     kind: Kind,
 }
 
+/// The kinds of session summary (docs/measures.md, The declaration).
 #[derive(Clone, Copy)]
 enum Kind {
-    /// A value of one row, written by the writer with the row: computed
-    /// here only when its version moves.
-    Row(fn(&Connection, i64, &Catalog, &mut Output) -> Result<()>),
-    /// Computed from what it reads of the session, in the first wave, when
-    /// a dependency changed or a complete recomputation was requested.
-    Marks {
+    /// Computed from what it reads of the session, before the ordered
+    /// summaries, when its cause is marked: it marks rows of the session
+    /// (duplicates, the active path), which moves where the ordered
+    /// summaries start, or it has a cause of its own (lineage).
+    Unordered {
         compute: fn(&Connection, i64, &mut Output) -> Result<()>,
-        when: SummaryTrigger,
+        cause: Cause,
     },
-    /// A fold ([`fold`]): every fold runs in the second wave.
-    OrderedSummary,
-    /// Reads the marked session rows without traversing their order.
-    AfterMarks(fn(&Connection, i64, &mut Output) -> Result<()>),
-    /// Computed in the second wave from the folds and the session's
-    /// records.
-    AfterFolds,
-    /// The transcript lines ([`lines`]), computed in the second wave from
-    /// the last line the earliest change can reach.
+    /// An ordered summary ([`ordered`]), resumed from saved state.
+    Ordered,
+    /// Reads the rows the unordered summaries marked, in no order.
+    AfterUnordered(fn(&Connection, i64, &mut Output) -> Result<()>),
+    /// Computed from the ordered summaries and the session's records.
+    AfterOrdered,
+    /// The transcript lines ([`lines`]), from the last line the earliest
+    /// change can reach.
     Lines,
 }
 
-/// What makes a first-wave summary run, besides its version moving.
+/// What makes an unordered summary run, besides its version moving.
 #[derive(Clone, Copy)]
-enum SummaryTrigger {
-    /// A complete recomputation, or explicit invalidation of the summary
-    /// when its inputs changed ([`invalidate_marks`]).
+enum Cause {
+    /// A change from the session's first row (`summary_pending.from_order`
+    /// at the start), or its stored state cleared when what it read changed
+    /// ([`invalidate_marks`]).
     WholeSession,
-    /// Its explicit ancestry changed (`summary_due.lineage`).
+    /// Its explicit ancestry changed (`summary_pending.lineage`).
     Lineage,
+}
+
+/// A value of one row (a message's cost, a shell call's normalized
+/// command): not a session summary, since the writer writes it with its row
+/// by the same function; it is computed here, for a session's rows, only
+/// when its version moves.
+#[derive(Clone, Copy)]
+struct RowValue {
+    /// Its key in `summary_state`; stable across versions.
+    name: &'static str,
+    version: Version,
+    compute: fn(&Connection, i64, &Catalog, &mut Output) -> Result<()>,
+}
+
+/// Every row value.
+const ROW_VALUES: &[RowValue] = &[tool_calls::COMMAND_NORM, cost::ROW_VALUE];
+
+/// The name and version of every summary in [`ALL`], then of every row
+/// value: the places the pass's resolved versions and a session's computed
+/// derivations refer to.
+fn declared() -> impl Iterator<Item = (&'static str, Version)> {
+    ALL.iter()
+        .map(|summary| (summary.name, summary.version))
+        .chain(ROW_VALUES.iter().map(|row| (row.name, row.version)))
+}
+
+fn name_of(place: usize) -> &'static str {
+    declared().nth(place).expect("a declared place").0
 }
 
 /// Rule versions stay readable; catalog-derived rows also name the complete
@@ -131,7 +152,7 @@ const fn folded(name: &'static str, version: i64) -> Summary {
     Summary {
         name,
         version: Version::Rules(version),
-        kind: Kind::OrderedSummary,
+        kind: Kind::Ordered,
     }
 }
 
@@ -140,8 +161,6 @@ const ALL: &[Summary] = &[
     lineage::SUMMARY,
     duplicates::SUMMARY,
     active_path::SUMMARY,
-    tool_calls::COMMAND_NORM,
-    cost::SUMMARY,
     folded(
         <counts::Counts as ordered::OrderedSummary>::NAME,
         <counts::Counts as ordered::OrderedSummary>::VERSION,
@@ -184,7 +203,7 @@ const ALL: &[Summary] = &[
     },
 ];
 
-/// What one session's summaries computed in one wave: the rows the writer
+/// What one session's summaries computed in one step: the rows the writer
 /// writes for them, and only those.
 #[derive(Default)]
 pub(crate) struct Output {
@@ -219,10 +238,9 @@ pub(crate) struct Output {
 }
 
 pub(crate) fn current_versions() -> Result<BTreeMap<String, String>> {
-    Ok(ALL
-        .iter()
+    Ok(declared()
         .zip(active_versions()?)
-        .map(|(d, v)| (d.name.to_owned(), v.clone()))
+        .map(|((name, _), v)| (name.to_owned(), v.clone()))
         .collect())
 }
 
@@ -266,7 +284,7 @@ pub(crate) fn mark(
 /// Each background write starts this quiet interval again, including a
 /// complete one-event file. A live chain still being parsed waits at most
 /// this long; a live completion or a reader's request does not wait.
-pub(crate) const SETTLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Records when marked sessions are ready to summarize. Background changes
 /// wait for a quiet interval across input boundaries. Foreground priority
@@ -408,7 +426,9 @@ fn active_versions() -> Result<&'static [String]> {
 }
 
 fn versions(catalog: &Catalog) -> Result<Vec<String>> {
-    ALL.iter().map(|d| d.version.resolve(catalog)).collect()
+    declared()
+        .map(|(_, version)| version.resolve(catalog))
+        .collect()
 }
 
 /// Marks every session pending for a shipped summary whose version moved since
@@ -444,10 +464,9 @@ impl<'a> Pass<'a> {
         } else {
             self::versions(catalog)?
         };
-        let current: BTreeMap<&str, &str> = ALL
-            .iter()
+        let current: BTreeMap<&str, &str> = declared()
             .zip(&versions)
-            .map(|(d, v)| (d.name, v.as_str()))
+            .map(|((name, _), v)| (name, v.as_str()))
             .collect();
         let stored: Option<String> = crate::meta_get(index, "summary_versions")?;
         let stored: BTreeMap<String, String> = match stored {
@@ -514,14 +533,14 @@ impl<'a> Pass<'a> {
     }
 
     /// Computes rounds of due sessions until none is left below the last
-    /// round, reading through `read` and writing each wave through `write`;
+    /// round, reading through `read` and writing each step through `write`;
     /// returns the sessions done. Sessions are taken newest activity first,
     /// once each, so one whose rows change while it is computed stays pending
     /// for the next pass instead of being retried here.
     /// Sessions readers wait for (`asked`) are computed before the next
     /// session of a round. Sessions whose background changes are still
     /// settling, or whose live chain is unfinished ([`settle`]), wait for
-    /// [`SETTLE_AFTER`] unless `waiting` says to take them too (a caller
+    /// [`QUIET_FOR`] unless `waiting` says to take them too (a caller
     /// that waits for every summary).
     pub(crate) fn run(
         &self,
@@ -538,7 +557,7 @@ impl<'a> Pass<'a> {
                 i64::MAX
             } else {
                 polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms()
-                    - SETTLE_AFTER.as_millis() as i64
+                    - QUIET_FOR.as_millis() as i64
             },
             whole: FromStartCount::default(),
         };
@@ -586,9 +605,9 @@ impl<'a> Pass<'a> {
                 if let Some(pk) = pk {
                     self.compute(
                         read,
-                        &mut |mut wave| {
-                            wave.reader_waits = true;
-                            write(wave)
+                        &mut |mut step| {
+                            step.reader_waits = true;
+                            write(step)
                         },
                         vec![pk],
                         stopping,
@@ -612,7 +631,7 @@ impl<'a> Pass<'a> {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Computes the next due sessions below `progress.below` through both waves;
+    /// Computes the next due sessions below `progress.below` through both steps;
     /// `None` when none are left.
     fn round(
         &self,
@@ -650,7 +669,7 @@ impl<'a> Pass<'a> {
             .map(Some)
     }
 
-    /// Computes `due` through both waves; returns the sessions applied.
+    /// Computes `due` through both steps; returns the sessions applied.
     fn compute(
         &self,
         read: &Connection,
@@ -660,7 +679,7 @@ impl<'a> Pass<'a> {
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         whole: &mut FromStartCount,
     ) -> Result<u64> {
-        // The first wave: summaries that mark rows or have their own causes.
+        // The unordered step: summaries that mark rows or have their own causes.
         let mut taken = Vec::new();
         let mut first = Vec::new();
         // Sessions gone since they were marked: their marks are cleared.
@@ -691,12 +710,17 @@ impl<'a> Pass<'a> {
             let mut output = Output::default();
             let mut computed = Vec::new();
             for &i in &stale {
-                match ALL[i].kind {
-                    Kind::Row(compute) => compute(snapshot, pk, self.catalog, &mut output)?,
-                    Kind::Marks { compute, .. } => compute(snapshot, pk, &mut output)?,
-                    Kind::OrderedSummary | Kind::AfterMarks(_) | Kind::AfterFolds | Kind::Lines => {
-                        continue;
-                    }
+                match ALL.get(i).map(|summary| summary.kind) {
+                    None => (ROW_VALUES[i - ALL.len()].compute)(
+                        snapshot,
+                        pk,
+                        self.catalog,
+                        &mut output,
+                    )?,
+                    Some(Kind::Unordered { compute, .. }) => compute(snapshot, pk, &mut output)?,
+                    Some(
+                        Kind::Ordered | Kind::AfterUnordered(_) | Kind::AfterOrdered | Kind::Lines,
+                    ) => continue,
                 }
                 computed.push(i);
             }
@@ -850,36 +874,37 @@ impl<'a> Pass<'a> {
             let (name, version) = row?;
             stored.insert(name, version);
         }
-        let moved = |i: usize| stored.get(ALL[i].name) != Some(&self.versions[i]);
-        let folds_moved =
-            (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::OrderedSummary) && moved(i));
+        let moved = |i: usize| stored.get(name_of(i)) != Some(&self.versions[i]);
+        let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Ordered) && moved(i));
         let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
-        let after_marks_only = pending.from == Key::past_every_row()
+        let after_unordered_only = pending.from == Key::past_every_row()
             && !pending.lineage
             && !pending.repo_lookup
             && ALL
                 .iter()
                 .enumerate()
-                .any(|(i, summary)| moved(i) && matches!(summary.kind, Kind::AfterMarks(_)))
+                .any(|(i, summary)| moved(i) && matches!(summary.kind, Kind::AfterUnordered(_)))
             && (0..ALL.len())
                 .filter(|&i| moved(i))
                 .map(|i| ALL[i].kind)
-                .all(|kind| matches!(kind, Kind::AfterMarks(_)));
-        let stale = (0..ALL.len())
+                .all(|kind| matches!(kind, Kind::AfterUnordered(_)));
+        let stale = (0..ALL.len() + ROW_VALUES.len())
             .filter(|&i| {
                 moved(i)
-                    || match ALL[i].kind {
-                        Kind::Row(_) => false,
-                        Kind::Marks {
-                            when: SummaryTrigger::WholeSession,
+                    || match ALL.get(i).map(|summary| summary.kind) {
+                        None => false,
+                        Some(Kind::Unordered {
+                            cause: Cause::WholeSession,
                             ..
-                        } => pending.from.is_start(),
-                        Kind::Marks {
-                            when: SummaryTrigger::Lineage,
+                        }) => pending.from.is_start(),
+                        Some(Kind::Unordered {
+                            cause: Cause::Lineage,
                             ..
-                        } => pending.lineage,
-                        Kind::AfterMarks(_) => true,
-                        Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines => !after_marks_only,
+                        }) => pending.lineage,
+                        Some(Kind::AfterUnordered(_)) => true,
+                        Some(Kind::Ordered | Kind::AfterOrdered | Kind::Lines) => {
+                            !after_unordered_only
+                        }
                     }
             })
             .collect();
@@ -917,16 +942,16 @@ impl Fold {
             ..
         } = self;
         if Token::read(snapshot, pk)?.map(|(t, _)| t) != Some(token) {
-            // Its rows changed since its first wave: it stays pending.
+            // Its rows changed since its unordered step: it stays pending.
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
         if stale
             .iter()
-            .all(|&i| matches!(ALL[i].kind, Kind::AfterMarks(_)))
+            .all(|&i| matches!(ALL[i].kind, Kind::AfterUnordered(_)))
         {
             let mut output = Output::default();
-            compute_after_marks(snapshot, pk, &stale, &mut output)?;
+            compute_after_unordered(snapshot, pk, &stale, &mut output)?;
             return Ok(Some((
                 SessionWrite {
                     pk,
@@ -949,7 +974,7 @@ impl Fold {
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
-        compute_after_marks(snapshot, pk, &stale, &mut output)?;
+        compute_after_unordered(snapshot, pk, &stale, &mut output)?;
         session::compute(snapshot, pk, &mut output)?;
         repository::compute(snapshot, pk, &mut output)?;
         let doing = crate::activity::doing_on("writing transcript lines", id.clone());
@@ -977,10 +1002,12 @@ impl Fold {
             .iter()
             .copied()
             .filter(|&i| {
-                matches!(
-                    ALL[i].kind,
-                    Kind::OrderedSummary | Kind::AfterMarks(_) | Kind::AfterFolds | Kind::Lines
-                )
+                ALL.get(i).is_some_and(|summary| {
+                    matches!(
+                        summary.kind,
+                        Kind::Ordered | Kind::AfterUnordered(_) | Kind::AfterOrdered | Kind::Lines
+                    )
+                })
             })
             .collect();
         drop(tx);
@@ -998,14 +1025,14 @@ impl Fold {
     }
 }
 
-fn compute_after_marks(
+fn compute_after_unordered(
     conn: &Connection,
     pk: i64,
     stale: &[usize],
     output: &mut Output,
 ) -> Result<()> {
     for &i in stale {
-        if let Kind::AfterMarks(compute) = ALL[i].kind {
+        if let Some(Kind::AfterUnordered(compute)) = ALL.get(i).map(|summary| summary.kind) {
             compute(conn, pk, output)?;
         }
     }
@@ -1115,17 +1142,17 @@ impl Token {
     }
 }
 
-/// One wave of one round: what the summary worker computed, for the writer
+/// One step of one round: what the summary worker computed, for the writer
 /// to apply ([`apply`]).
 pub(crate) struct Write {
     sessions: Vec<SessionWrite>,
-    /// The round's last wave: an applied session's mark is cleared.
+    /// The round's last step: an applied session's mark is cleared.
     finish: bool,
     pub(crate) reader_waits: bool,
 }
 
 impl Write {
-    /// The fold reads this wave's marks from a separate connection.
+    /// The fold reads this step's marks from a separate connection.
     pub(crate) fn precedes_folds(&self) -> bool {
         !self.finish
     }
@@ -1140,16 +1167,16 @@ impl Write {
 struct SessionWrite {
     pk: i64,
     token: Token,
-    /// The summaries computed, as places in [`ALL`].
+    /// The summaries and row values computed, as places in [`declared`].
     computed: Vec<usize>,
     output: Output,
-    /// An earlier row reached by the first wave's marks.
+    /// An earlier row reached by the unordered step's marks.
     restart: Option<Key>,
     /// Where the folds started and the states they kept, when they ran.
     folded: Option<(Key, Vec<ordered::ResumeState>)>,
 }
 
-/// Applies one wave in one transaction of `index`: each session's outputs
+/// Applies one step in one transaction of `index`: each session's outputs
 /// and summary versions, only while its token is the one its inputs were
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
@@ -1195,7 +1222,7 @@ fn apply_in(tx: &Connection, write: &Write, counter: i64) -> Result<Vec<bool>> {
             ordered::keep(tx, session.pk, after, kept)?;
         }
         for &i in &session.computed {
-            state.execute(params![ALL[i].name, session.pk, versions[i]])?;
+            state.execute(params![name_of(i), session.pk, versions[i]])?;
         }
         if !session.computed.is_empty() {
             // Its summaries reach the change feed; its own rows did not

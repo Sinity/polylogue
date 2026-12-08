@@ -1,6 +1,6 @@
-//! The derive thread: it runs derive passes beside the writer, reading each
+//! The summary thread: it runs summary passes beside the writer, reading each
 //! session's rows on its own read connection and computing its derived
-//! values there, and sends each wave's values to the writer, which only
+//! values there, and sends each step's values to the writer, which only
 //! applies them ([`crate::summary::apply`]). Parse batches and user writes
 //! are served while a derivation computes. A reader waiting for one due
 //! session's summary asks this thread directly
@@ -11,7 +11,7 @@ use super::*;
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
-pub(super) const THREAD: &str = "polylogue-derive";
+pub(super) const THREAD: &str = "polylogue-summary";
 
 /// A pending fold borrowed by an idle archive worker.
 pub type SummaryJob = Box<dyn FnOnce() + Send>;
@@ -37,22 +37,22 @@ impl WriterSender {
     }
 }
 
-/// Who waits for a derive pass.
-pub(super) enum DeriveWaiter {
-    /// [`WriterSender::derive`]: the sessions summarized.
-    Derive(SyncSender<Result<u64>>),
-    /// A flush that also derives: its report, sent once the pass is done.
+/// Who waits for a summary pass.
+pub(super) enum SummaryWaiter {
+    /// [`WriterSender::summarize`]: the sessions summarized.
+    Summarize(SyncSender<Result<u64>>),
+    /// A flush that also summarizes: its report, sent once the pass is done.
     Flush(SyncSender<Result<WriteReport>>, Box<WriteReport>),
-    /// A background pass, requested without waiting for its derived values.
+    /// A background pass, requested without waiting for its values.
     Nobody,
     /// One session a reader waits for.
     Session(crate::summary::ask::SummaryRequest),
 }
 
-/// The derive thread's handle. Dropping it stops the thread: a computation
+/// The summary thread's handle. Dropping it stops the thread: a computation
 /// in progress is interrupted.
-pub(super) struct DeriveThread {
-    requests: Option<Sender<DeriveWaiter>>,
+pub(super) struct SummaryThread {
+    requests: Option<Sender<SummaryWaiter>>,
     /// A child of the archive's stop request, also cancelled when the writer ends.
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
@@ -61,14 +61,14 @@ pub(super) struct DeriveThread {
     registration: u64,
 }
 
-impl DeriveThread {
+impl SummaryThread {
     pub(super) fn start(
         files: Arc<IndexFiles>,
         queue: WriterQueue,
         stopping: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
-        let (requests, rx) = channel::<DeriveWaiter>();
+        let (requests, rx) = channel::<SummaryWaiter>();
         let interrupt = Arc::new(Mutex::new(None));
         let thread = Worker {
             cache_mib,
@@ -84,8 +84,8 @@ impl DeriveThread {
         let asked = Mutex::new(requests.clone());
         let registration = files.summaries.serve(move |request| {
             if let Ok(asked) = asked.lock()
-                && let Err(refused) = asked.send(DeriveWaiter::Session(request))
-                && let DeriveWaiter::Session(request) = refused.0
+                && let Err(refused) = asked.send(SummaryWaiter::Session(request))
+                && let SummaryWaiter::Session(request) = refused.0
             {
                 request.answer(Ok(false));
             }
@@ -102,24 +102,24 @@ impl DeriveThread {
 
     /// Queues a pass; `waiting` is answered when it is done. The writer
     /// has marked what moved and committed everything the pass must see.
-    pub(super) fn request(&self, waiting: DeriveWaiter) {
+    pub(super) fn request(&self, waiting: SummaryWaiter) {
         let refused = match &self.requests {
             Some(requests) => requests.send(waiting).err().map(|e| e.0),
             None => Some(waiting),
         };
         match refused {
-            Some(DeriveWaiter::Derive(reply)) => {
+            Some(SummaryWaiter::Summarize(reply)) => {
                 let _ = reply.send(Err(StoreError::WriterGone));
             }
-            Some(DeriveWaiter::Flush(reply, mut report)) => {
+            Some(SummaryWaiter::Flush(reply, mut report)) => {
                 report.errors.push(polylogue_model::Failure::new(
-                    "derive",
+                    "summary",
                     &StoreError::WriterGone,
                 ));
                 let _ = reply.send(Ok(*report));
             }
-            Some(DeriveWaiter::Session(request)) => request.answer(Err(StoreError::WriterGone)),
-            Some(DeriveWaiter::Nobody) | None => {}
+            Some(SummaryWaiter::Session(request)) => request.answer(Err(StoreError::WriterGone)),
+            Some(SummaryWaiter::Nobody) | None => {}
         }
     }
 
@@ -139,7 +139,7 @@ impl DeriveThread {
     }
 }
 
-impl Drop for DeriveThread {
+impl Drop for SummaryThread {
     fn drop(&mut self) {
         self.stop();
     }
@@ -187,7 +187,7 @@ impl BackgroundFailures {
 }
 
 impl Worker {
-    fn run(mut self, requests: &Receiver<DeriveWaiter>) {
+    fn run(mut self, requests: &Receiver<SummaryWaiter>) {
         let mut queued = Vec::new();
         // Sessions left waiting for changes to settle: a pass nobody
         // asked for runs once they have waited long enough.
@@ -195,9 +195,11 @@ impl Worker {
         loop {
             if queued.is_empty() {
                 let next = if waiting_left {
-                    match requests.recv_timeout(crate::summary::SETTLE_AFTER) {
+                    match requests.recv_timeout(crate::summary::QUIET_FOR) {
                         Ok(first) => Ok(first),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(DeriveWaiter::Nobody),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            Ok(SummaryWaiter::Nobody)
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
                     }
                 } else {
@@ -213,12 +215,12 @@ impl Worker {
             // answered by one pass, which starts after all of them were made.
             let (asked, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut queued)
                 .into_iter()
-                .partition(|w| matches!(w, DeriveWaiter::Session(_)));
+                .partition(|w| matches!(w, SummaryWaiter::Session(_)));
             self.answer(
                 asked
                     .into_iter()
                     .filter_map(|w| match w {
-                        DeriveWaiter::Session(request) => Some(request),
+                        SummaryWaiter::Session(request) => Some(request),
                         _ => None,
                     })
                     .collect(),
@@ -233,7 +235,7 @@ impl Worker {
                 let mut asked = Vec::new();
                 for w in requests.try_iter() {
                     match w {
-                        DeriveWaiter::Session(request) => asked.push(request),
+                        SummaryWaiter::Session(request) => asked.push(request),
                         other => later.borrow_mut().push(other),
                     }
                 }
@@ -243,8 +245,8 @@ impl Worker {
             // commit leaves sessions whose changes are still settling.
             let every = waiting
                 .iter()
-                .any(|w| matches!(w, DeriveWaiter::Derive(_) | DeriveWaiter::Flush(..)));
-            let result = crate::timing::time(crate::timing::TimedStage::Derive, || {
+                .any(|w| matches!(w, SummaryWaiter::Summarize(_) | SummaryWaiter::Flush(..)));
+            let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
                 self.pass(&asked, every)
             });
             waiting_left = self
@@ -254,31 +256,31 @@ impl Worker {
             queued.extend(later.into_inner());
             for waiting in waiting {
                 match waiting {
-                    DeriveWaiter::Derive(reply) => {
+                    SummaryWaiter::Summarize(reply) => {
                         let _ = reply.send(match &result {
                             Ok(n) => Ok(*n),
                             Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
                             Err(e) => Err(StoreError::Failed(polylogue_model::Failure::new(
-                                "derive", e,
+                                "summary", e,
                             ))),
                         });
                     }
-                    DeriveWaiter::Flush(reply, mut report) => {
+                    SummaryWaiter::Flush(reply, mut report) => {
                         self.unreported.drain_into(&mut report.errors);
                         if let Err(e) = &result {
                             report
                                 .errors
-                                .push(polylogue_model::Failure::new("derive", e));
+                                .push(polylogue_model::Failure::new("summary", e));
                         }
                         let _ = reply.send(Ok(*report));
                     }
-                    DeriveWaiter::Nobody => {
+                    SummaryWaiter::Nobody => {
                         if let Err(e) = &result {
                             self.unreported
-                                .push(polylogue_model::Failure::new("derive", e));
+                                .push(polylogue_model::Failure::new("summary", e));
                         }
                     }
-                    DeriveWaiter::Session(_) => unreachable!("answered before the pass"),
+                    SummaryWaiter::Session(_) => unreachable!("answered before the pass"),
                 }
             }
         }
@@ -296,7 +298,7 @@ impl Worker {
         }) {
             Ok(pass) => pass,
             Err(e) => {
-                let failure = polylogue_model::Failure::new("derive", &e);
+                let failure = polylogue_model::Failure::new("summary", &e);
                 for request in asked {
                     request.answer(Err(StoreError::Failed(failure.clone())));
                 }
@@ -314,14 +316,14 @@ impl Worker {
                     .dispatch
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
                 // A reader waits to read these.
-                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
+                queue.ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), true, reply))
             },
             &|| stopping.is_cancelled(),
             asked,
         );
         if let Err(e) = result {
             self.unreported
-                .push(polylogue_model::Failure::new("derive", &e));
+                .push(polylogue_model::Failure::new("summary", &e));
         }
     }
 
@@ -383,12 +385,12 @@ impl Worker {
                 #[cfg(any(test, feature = "fixture"))]
                 queue
                     .dispatch
-                    .reach(DERIVE_COMPUTED, DispatchStage::Owned)?;
+                    .reach(SUMMARY_COMPUTED, DispatchStage::Owned)?;
                 // Background folds can share the open batch. Any earlier
-                // wave that the folds read is answered after it commits.
+                // step that the folds read is answered after it commits.
                 let waited_for = every || write.reader_waits;
                 queue.ask(|reply| {
-                    IndexWriterMessage::DeriveWrite(Box::new(write), waited_for, reply)
+                    IndexWriterMessage::SummaryWrite(Box::new(write), waited_for, reply)
                 })
             },
             &|| stopping.is_cancelled(),
@@ -408,26 +410,26 @@ impl Worker {
     }
 }
 
-/// The pause point between a wave's computation and its write, for tests
+/// The pause point between a step's computation and its write, for tests
 /// that hold a derivation as if it computed slowly.
 #[cfg(any(test, feature = "fixture"))]
-pub(super) const DERIVE_COMPUTED: &str = "derive: computed";
+pub(super) const SUMMARY_COMPUTED: &str = "summary: computed";
 
 #[cfg(any(test, feature = "fixture"))]
 const REQUESTED_SUMMARY_COMPUTED: &str = "requested summary: computed";
 
 #[cfg(any(test, feature = "fixture"))]
 impl WriterSender {
-    /// Holds the derive thread once it computed its next wave, before the
+    /// Holds the summary thread once it computed its next step, before the
     /// writer is sent anything, until the pause is released.
     #[cfg(any(test, feature = "fixture"))]
-    pub fn pause_derive_for_test(&self) -> DispatchPause {
+    pub fn pause_summary_for_test(&self) -> DispatchPause {
         self.index
             .dispatch
-            .pause(DERIVE_COMPUTED, DispatchStage::Owned)
+            .pause(SUMMARY_COMPUTED, DispatchStage::Owned)
     }
 
-    /// Holds the wave computed for a summary request before it is applied.
+    /// Holds the step computed for a summary request before it is applied.
     pub fn pause_requested_summary_for_test(&self) -> DispatchPause {
         self.index
             .dispatch

@@ -168,7 +168,7 @@ fn aggregate_counts_report_pending_and_compute_current_rows() {
     let mut archive = morrow();
     // A prompt appended to #8 while the summary worker is held: #8 is
     // pending until the worker folds it.
-    let pause = archive.writer.sender().pause_derive_for_test();
+    let pause = archive.writer.sender().pause_summary_for_test();
     let c8 = "claude-ai:abc-8";
     archive.write_from_underived(
         "input-abc-8",
@@ -201,7 +201,7 @@ fn unknown_session_endings_and_clock_sources_match_unknown_conditions() {
     );
     untimed.prompt_kind = None;
     archive.write_session(session("codex:untimed"), vec![untimed]);
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     // Each condition selects the untimed session and not every session.
     let total = q(&archive, "sessions where kind:*")["count"]
         .as_u64()

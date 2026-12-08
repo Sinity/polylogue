@@ -1,18 +1,18 @@
 //! API-equivalent message cost from recorded usage and the price catalog row
 //! in force at the message's time.
 
-use super::{Kind, Summary, Version};
+use super::{RowValue, Version};
 use crate::Result;
 use polylogue_model::{Catalog, Usage};
 use rusqlite::{Connection, params};
 
-pub(super) const SUMMARY: Summary = Summary {
+pub(super) const ROW_VALUE: RowValue = RowValue {
     name: "cost",
     version: Version::Catalog(2),
-    kind: Kind::Row(|conn, pk, catalog, out| {
+    compute: |conn, pk, catalog, out| {
         out.cost = compute(conn, pk, catalog)?;
         Ok(())
-    }),
+    },
 };
 
 /// The `message m` columns a response's cost is computed from, in the

@@ -76,7 +76,7 @@ pub(crate) fn wait_until_idle(daemon: &Daemon) {
         }
         if state.times_idle > summarized_after {
             summarized_after = state.times_idle;
-            daemon.writer().derive().unwrap();
+            daemon.writer().summarize().unwrap();
             continue;
         }
         status.wait_past(
@@ -277,7 +277,7 @@ impl TestDaemon {
             let passes = self.daemon.status.get().times_idle;
             if passes > 0 && summarized_after != Some(passes) {
                 summarized_after = Some(passes);
-                self.daemon.writer().derive().unwrap();
+                self.daemon.writer().summarize().unwrap();
             }
             let mut request = Call::new("status", serde_json::json!({}));
             request.deadline = command_surface::Deadline::None;

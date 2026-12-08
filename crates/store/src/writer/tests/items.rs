@@ -145,7 +145,7 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
         w.writer
             .replace_chain(input.input.clone(), 1, 100, replacement)
             .unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         assert_eq!(
             pool.reader()
@@ -218,7 +218,7 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         w.writer
             .replace_chain(input.input, 1, 100, replacement)
             .unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
@@ -394,7 +394,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     w.writer
         .replace_chain(main.input, 1, 100, replacement)
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(shown(), before);
     assert_eq!(
         pool.reader()
@@ -425,7 +425,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         .unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
     }
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let before = stored(&w, "s").entries;
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
@@ -463,7 +463,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     // The summary worker runs on its own after each commit and may already
     // have taken the session's pending mark: the removal marked it when its
     // summary is computed again by the time a summary pass ends.
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert!(
         crate::summary::rows_summarized() > folded,
         "source membership remains an input to session derivations"
@@ -907,7 +907,7 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         assert!(report.errors.is_empty(), "{report:?}");
         // The summary worker runs on its own after each commit: settle the
         // history's summaries so the window below counts only the append's.
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let before = stored(&w, "s");
 
         let settled = polylogue_model::batch::BackgroundUpdate {
@@ -929,7 +929,7 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         let (report, counted) = lines_counted(|| {
             w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
             let report = w.writer.flush().unwrap();
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
             report
         });
         assert!(report.errors.is_empty(), "{report:?}");
@@ -1126,7 +1126,7 @@ fn an_append_reads_no_event_rows_of_stored_history() {
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
         // As above: the window counts only the append's summary work.
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let before = stored(&w, "s");
 
         let mut appended = message("next", Role::User, "one more question");
@@ -1139,7 +1139,7 @@ fn an_append_reads_no_event_rows_of_stored_history() {
         let (report, counted) = lines_counted(|| {
             w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
             let report = w.writer.flush().unwrap();
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
             report
         });
         assert!(report.errors.is_empty(), "{report:?}");
@@ -1272,7 +1272,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
     )
     .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let before = crate::summary::rows_summarized();
     for a in 0..APPENDS {
         let rows = (0..PER_APPEND)
@@ -1290,7 +1290,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
         )
         .unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
     }
     let read = crate::summary::rows_summarized() - before;
     // Each append reads its own rows and again the message whose call its

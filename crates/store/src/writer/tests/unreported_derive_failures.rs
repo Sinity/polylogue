@@ -1,8 +1,8 @@
-use super::super::derive_thread::BackgroundFailures;
+use super::super::summary_thread::BackgroundFailures;
 use polylogue_model::Failure;
 
 fn derive(message: &str) -> Failure {
-    Failure::bug("derive", message)
+    Failure::bug("summary", message)
 }
 
 #[test]

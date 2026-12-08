@@ -83,7 +83,7 @@ fn pending_populations_do_not_serve_stale_values_and_single_reads_compute() {
     }
     // Answers appended while the summary worker is held: both sessions are
     // pending until it folds them.
-    let pause = f.writer.sender().pause_derive_for_test();
+    let pause = f.writer.sender().pause_summary_for_test();
     for (i, id) in ["codex:a", "codex:b"].into_iter().enumerate() {
         let mut answer = message_in(
             id,

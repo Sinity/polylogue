@@ -607,7 +607,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev sql",
         examples: &["polylogue dev sql 'SELECT id FROM v1_sessions'"],
-        help: "Read-only SQL. Programs read the views v1_sessions, v1_messages, v1_tool_calls, v1_links and v1_annotations, whose names and columns stay; the tables change with the index format",
+        help: "Read-only SQL. Programs read the views v1_sessions, v1_messages, v1_tool_calls, v1_links, v1_annotations and v2_annotations, whose names and columns stay; the tables change with the index format",
         reason: "Run expert read-only queries over the stable archive views",
         latency: command_surface::LatencyClass::Aggregate,
         run: CommandRunner::Daemon(daemon::<H::Sql>()),

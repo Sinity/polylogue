@@ -131,7 +131,7 @@ fn background_counts_read_committed_branch_marks() {
     // Keep the automatically scheduled summaries from taking this session.
     // Run the same background pass below, with its writes going through the
     // real writer queue and an unrelated catch-up group ahead of its marks.
-    let pause = sender.pause_derive_for_test();
+    let pause = sender.pause_summary_for_test();
     let message = |id, parent| {
         let mut message = text_message(id, "branched", Role::User, id, None);
         message.parent = parent;
@@ -185,7 +185,7 @@ fn background_counts_read_committed_branch_marks() {
             &read,
             &mut |write| {
                 if let Some(catch_up) = unrelated.take() {
-                    // The writer takes this wave next, after writing the
+                    // The writer takes this step next, after writing the
                     // catch-up group into its still-open transaction.
                     struct Release;
                     impl Drop for Release {
@@ -200,7 +200,7 @@ fn background_counts_read_committed_branch_marks() {
                     let (reply, received) = std::sync::mpsc::sync_channel(1);
                     sender
                         .index
-                        .send(IndexWriterMessage::DeriveWrite(
+                        .send(IndexWriterMessage::SummaryWrite(
                             Box::new(write),
                             false,
                             reply,
@@ -211,7 +211,7 @@ fn background_counts_read_committed_branch_marks() {
                 }
                 sender
                     .index
-                    .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), false, reply))
+                    .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), false, reply))
             },
             &|| false,
             &Vec::new,

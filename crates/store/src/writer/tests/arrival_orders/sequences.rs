@@ -994,7 +994,7 @@ fn a_session_a_capture_states_later_marks_the_same_repeated_messages() {
         for (name, read) in order {
             w.store_reading(read, Some(&bytes(name, 0))).unwrap();
             flushed(&w);
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
         }
         super::super::recompute::settled(&w);
         query(&w, "SELECT id, duplicate_of FROM message ORDER BY id")
@@ -1523,7 +1523,7 @@ fn fifty_chains(w: &TestArchive) -> Vec<String> {
         .unwrap();
     }
     flushed(w);
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     names
 }
 

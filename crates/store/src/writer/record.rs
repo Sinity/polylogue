@@ -314,7 +314,7 @@ pub(crate) fn content_decoded() {
     let thread = std::thread::current();
     match thread.name() {
         Some(super::WRITER_THREAD) => RECORD.locked().writer_decodes += 1,
-        Some(super::derive_thread::THREAD) => RECORD.locked().summary_decodes += 1,
+        Some(super::summary_thread::THREAD) => RECORD.locked().summary_decodes += 1,
         _ => {}
     }
 }

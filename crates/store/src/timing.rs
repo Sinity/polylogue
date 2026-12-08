@@ -33,8 +33,8 @@ polylogue_model::stored_names! {
         Commit => "commit",
         /// Syncing stored segments and the index.
         Sync => "sync",
-        /// Deriving session facts from written rows.
-        Derive => "derive",
+        /// Computing session summaries from written rows.
+        Summarize => "summarize",
     }
 }
 

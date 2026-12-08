@@ -3,17 +3,17 @@
 //! session moved on. The call's action comes from its origin's parser.
 
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
-use super::{Kind, Output, Summary, Version};
+use super::{Output, RowValue, Version};
 use crate::Result;
 use rusqlite::{Connection, params};
 
-pub(super) const COMMAND_NORM: Summary = Summary {
+pub(super) const COMMAND_NORM: RowValue = RowValue {
     name: "command_norm",
     version: Version::Rules(2),
-    kind: Kind::Row(|conn, pk, _, out| {
+    compute: |conn, pk, _, out| {
         out.command_norm = normalize(conn, pk)?;
         Ok(())
-    }),
+    },
 };
 
 /// A session's shell calls. The unary `+` keeps the planner off

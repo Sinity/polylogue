@@ -13,7 +13,7 @@ const SUM: &str = "kind:* | agg sum(messages)";
 /// A session is pending from the commit of its rows until the summary
 /// worker's pass over it is applied. Importing Morrow's two exports into an
 /// archive of its other six sessions commits #7's and #8's rows, then asks
-/// for their summaries; the derive thread is held once it has computed
+/// for their summaries; the summary thread is held once it has computed
 /// them and before the writer applies anything, and the reply then counts
 /// both sessions' rows and names them pending.
 #[test]
@@ -31,9 +31,9 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
 
     std::thread::scope(|scope| {
         // Either the background pass or the import receipt's explicit
-        // request can compute the first summary wave. Hold both paths so
+        // request can compute the unordered summaries. Hold both paths so
         // the query observes committed rows before any summary is applied.
-        let background = engine.writer().pause_derive_for_test();
+        let background = engine.writer().pause_summary_for_test();
         let requested = engine.writer().pause_requested_summary_for_test();
         let import = scope.spawn(|| morrow.import_exports(&mut engine));
         // #8's 4 messages and all 8 of #7's, once both exports are in:

@@ -302,7 +302,7 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
             replacement,
         )
         .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
 }
 
 /// Every stored summary of the archive's sessions, by natural keys.

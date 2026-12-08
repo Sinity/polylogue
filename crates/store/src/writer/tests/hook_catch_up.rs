@@ -77,7 +77,7 @@ fn background(w: &TestArchive, input: Batch) {
 fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<Vec<bool>> {
     sender
         .index
-        .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), false, reply))
+        .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), false, reply))
 }
 
 fn summaries(w: &TestArchive, waiting: bool) -> u64 {
@@ -156,7 +156,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
     const HOOKS: u64 = 32;
     let many = test_archive();
     let sender = many.writer.sender();
-    let pause = sender.pause_derive_for_test();
+    let pause = sender.pause_summary_for_test();
     opening(&many, MESSAGES);
     pause.wait().unwrap();
     assert_eq!(summaries(&many, true), 1);
@@ -204,7 +204,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
     // The same hook records in one file must produce the same transcript
     // as independently completed files, including counters and placement.
     let together = test_archive();
-    let pause = together.writer.pause_derive_for_test();
+    let pause = together.writer.pause_summary_for_test();
     opening(&together, MESSAGES);
     pause.wait().unwrap();
     assert_eq!(summaries(&together, true), 1);
@@ -219,7 +219,7 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
 fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     let w = test_archive();
     let sender = w.writer.sender();
-    let pause = sender.pause_derive_for_test();
+    let pause = sender.pause_summary_for_test();
     opening(&w, 4);
     pause.wait().unwrap();
     assert_eq!(summaries(&w, true), 1);
@@ -273,7 +273,7 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
 #[test]
 fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
     let w = test_archive();
-    let pause = w.writer.pause_derive_for_test();
+    let pause = w.writer.pause_summary_for_test();
     opening(&w, 4);
     pause.wait().unwrap();
     assert_eq!(summaries(&w, true), 1);
@@ -334,7 +334,7 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
 
     let w = test_archive();
     let sender = w.writer.sender();
-    let pause = sender.pause_derive_for_test();
+    let pause = sender.pause_summary_for_test();
     opening(&w, 4);
     pause.wait().unwrap();
     assert_eq!(summaries(&w, true), 1);
@@ -435,7 +435,7 @@ fn foreground_rows(w: &TestArchive, input: Batch) {
 #[test]
 fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     let w = test_archive();
-    let pause = w.writer.pause_derive_for_test();
+    let pause = w.writer.pause_summary_for_test();
     opening(&w, 4);
     pause.wait().unwrap();
     assert_eq!(summaries(&w, true), 1);
@@ -479,7 +479,7 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
 #[test]
 fn a_completed_live_change_stays_ready_through_later_background_and_live_parts() {
     let w = test_archive();
-    let pause = w.writer.pause_derive_for_test();
+    let pause = w.writer.pause_summary_for_test();
     opening(&w, 4);
     pause.wait().unwrap();
     assert_eq!(summaries(&w, true), 1);
@@ -515,7 +515,7 @@ fn a_completed_live_change_stays_ready_through_later_background_and_live_parts()
 #[test]
 fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
     let w = test_archive();
-    let pause = w.writer.pause_derive_for_test();
+    let pause = w.writer.pause_summary_for_test();
     opening(&w, 4);
     pause.wait().unwrap();
     let mut names = batch("session-alias", Route::Live, 0, Vec::new(), &["s"]);

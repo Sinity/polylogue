@@ -44,6 +44,10 @@ fn each_view_keeps_its_columns() {
             "v1_annotations",
             "id root kind key value author via machine created_at valid_until about current withdrawn conflict",
         ),
+        (
+            "v2_annotations",
+            "id root kind key value author via machine created_at valid_until about current withdrawn conflict",
+        ),
     ] {
         let stmt = conn.prepare(&format!("SELECT * FROM {view}")).unwrap();
         assert_eq!(stmt.column_names().join(" "), columns, "{view}");
@@ -247,4 +251,67 @@ fn the_sessions_view_leaves_out_stubs() {
         .unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["id"], "test:real");
+}
+
+/// `v2_annotations` gives an annotation's references as a JSON array in
+/// order, each exactly as written: a reference may hold spaces, which v1's
+/// space-joined text cannot tell from the separator. The array decodes to
+/// the references the annotation's links hold.
+#[test]
+fn the_second_annotation_view_keeps_each_reference_whole_and_in_order() {
+    use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
+    let f = WriterArchive::new();
+    let targets = ["session:test:s1", "cwd:/work space/project"];
+    // One annotation about both, as another archive wrote it.
+    let id = crate::user_writes::new_request_id();
+    f.writer
+        .archive()
+        .restore_annotation(
+            AnnotationFact {
+                id: id.clone(),
+                root: id.clone(),
+                kind: AnnotationKind::Tag,
+                key: Some("both".into()),
+                value: None,
+                author: polylogue_model::Author::Operator,
+                via: polylogue_model::authorship::Channel::Cli,
+                machine: "another-machine".into(),
+                created_at: polylogue_model::Timestamp::from_unix_ms(1_000),
+                valid_until: None,
+                links: targets
+                    .iter()
+                    .map(|target| AnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::parse(target).unwrap(),
+                        seen_hash: None,
+                        quote: None,
+                    })
+                    .collect(),
+            },
+            None,
+        )
+        .unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let rows = reader
+        .query(
+            "SELECT about FROM v2_annotations WHERE id = ?1",
+            &[crate::read::SqlValue::Text(id.clone())],
+        )
+        .unwrap();
+    let about: Vec<Reference> = serde_json::from_str(rows[0]["about"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        about,
+        [
+            Reference::parse("cwd:/work space/project").unwrap(),
+            Reference::parse("session:test:s1").unwrap()
+        ]
+    );
+    let v1 = reader
+        .query(
+            "SELECT about FROM v1_annotations WHERE id = ?1",
+            &[crate::read::SqlValue::Text(id)],
+        )
+        .unwrap();
+    assert_eq!(v1[0]["about"], "cwd:/work space/project session:test:s1");
 }

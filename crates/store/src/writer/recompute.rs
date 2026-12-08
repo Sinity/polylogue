@@ -120,7 +120,8 @@ impl IndexWriterThread {
             .locked()
             .committed(crate::completion::CommittedParts::CONTENT);
         self.search.wake();
-        self.derive.request(derive_thread::DeriveWaiter::Nobody);
+        self.summaries
+            .request(summary_thread::SummaryWaiter::Nobody);
         self.report.transactions += 1;
         Ok(Some(RecomputeProgress {
             group,

@@ -90,7 +90,7 @@ fn independent_usage_is_measured_once_without_fabricating_response_or_missing_us
         },
         5,
     );
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     let pool = crate::ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     let report = usage(&reader, &Selection::default()).unwrap();
@@ -381,7 +381,7 @@ fn recorded_usage_names_the_models_it_could_not_price() {
         },
         2,
     );
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     let pool = crate::ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     let recorded = usage(&reader, &Selection::default())
