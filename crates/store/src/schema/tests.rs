@@ -127,7 +127,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     conn.execute("INSERT INTO input_key(id) VALUES ('kept')", [])
         .unwrap();
-    versions.get_mut("parse").unwrap().rule += 1;
+    versions.get_mut("summary").unwrap().rule += 1;
     crate::meta_set(
         &conn,
         "group_versions",
@@ -136,7 +136,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     .unwrap();
     assert_eq!(
         check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["parse", "summary", "active_path", "live", "search"])
+        GroupCheck::Recompute(vec!["summary"])
     );
     let kept: i64 = conn
         .query_row("SELECT count(*) FROM input_key", [], |r| r.get(0))
@@ -146,15 +146,16 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
         crate::meta_get(&conn, "recompute_queue")
             .unwrap()
             .as_deref(),
-        Some(r#"["parse","summary","active_path","live","search"]"#)
+        Some(r#"["summary"]"#)
     );
 }
 
-/// A recompute of the `parse` group empties the import tables and starts
-/// their scan of import observations over, so the next refresh takes every
-/// import member in again; capture facts keep their rows.
+/// A changed `parse` group starts an empty index: every group but `base`
+/// and `capture_facts` depends on it, and dropping its tables would free
+/// most of the index's pages one by one. The open path leaves the file as
+/// it was, every row and identity in place.
 #[test]
-fn a_parse_recompute_starts_the_import_scan_over() {
+fn a_changed_parse_group_starts_the_index_empty_and_leaves_the_file_alone() {
     let conn = Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
     for group in GROUPS {
@@ -165,83 +166,21 @@ fn a_parse_recompute_starts_the_import_scan_over() {
         .map(|g| (g.name.to_owned(), identity(g)))
         .collect();
     conn.execute_batch(
-        "INSERT INTO import_member VALUES ('obs', 'import', 'input', 'member', NULL, NULL);
-         INSERT INTO file_walk(machine, observed_at, payload_json) VALUES ('m', 1, '{}');",
+        "INSERT INTO content_group(id, hash, length, body) VALUES (1, randomblob(32), 1, x'00');",
     )
-    .unwrap();
-    crate::meta_set(&conn, crate::assets::IMPORT_SCAN, "7").unwrap();
-    versions.get_mut("parse").unwrap().rule += 1;
-    crate::meta_set(
-        &conn,
-        "group_versions",
-        serde_json::to_string(&versions).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["parse", "summary", "active_path", "live", "search"])
-    );
-    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("SELECT count(*) FROM import_member"), 0);
-    assert_eq!(count("SELECT count(*) FROM file_walk"), 1);
-    assert_eq!(
-        crate::meta_get(&conn, crate::assets::IMPORT_SCAN).unwrap(),
-        None
-    );
-}
-
-/// Recreating a group drops its tables whole: no row of them is deleted
-/// one by one (with foreign keys on, `DROP TABLE` deletes every row first,
-/// checking each against the tables that reference it, whose indexes may
-/// already be gone: a time quadratic in the group's size), and nothing
-/// outside the group is left referring to its rows.
-#[test]
-fn a_recreated_group_drops_its_tables_without_deleting_their_rows() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    crate::sql_functions::register(&conn).unwrap();
-    for group in GROUPS {
-        conn.execute_batch(group.sql).unwrap();
-    }
-    let mut versions: std::collections::BTreeMap<String, GroupIdentity> = GROUPS
-        .iter()
-        .map(|g| (g.name.to_owned(), identity(g)))
-        .collect();
-    const ROWS: i64 = 3_000;
-    conn.execute_batch(&format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{ROWS})
-         INSERT INTO content_group(id, hash, length, body) SELECT i, randomblob(32), 1, x'00' FROM n;
-         INSERT INTO text(hash, group_id, start, length) SELECT randomblob(32), id, 0, 1 FROM content_group;"
-    ))
     .unwrap();
     versions.get_mut("parse").unwrap().rule += 1;
-    crate::meta_set(
-        &conn,
-        "group_versions",
-        serde_json::to_string(&versions).unwrap(),
-    )
-    .unwrap();
+    let recorded = serde_json::to_string(&versions).unwrap();
+    crate::meta_set(&conn, "group_versions", &recorded).unwrap();
+    let schema_before = schema_rows(&conn, "main").unwrap();
     let before = conn.total_changes();
+    assert_eq!(check_groups(&conn).unwrap(), GroupCheck::StartEmpty);
+    assert_eq!(conn.total_changes(), before);
+    assert_eq!(schema_rows(&conn, "main").unwrap(), schema_before);
     assert_eq!(
-        check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["parse", "summary", "active_path", "live", "search"])
+        crate::meta_get(&conn, "group_versions").unwrap(),
+        Some(recorded)
     );
-    let changed = conn.total_changes() - before;
-    assert!(
-        changed < ROWS as u64,
-        "recreating the group changed {changed} rows of the {} it held",
-        2 * ROWS
-    );
-    let foreign_keys: bool = conn
-        .pragma_query_value(None, "foreign_keys", |r| r.get(0))
-        .unwrap();
-    assert!(foreign_keys, "foreign keys are on again");
-    let dangling: i64 = conn
-        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(dangling, 0);
 }
 
 #[test]
@@ -249,7 +188,7 @@ fn a_changed_base_group_starts_the_index_empty() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(GROUPS[0].sql).unwrap();
     crate::meta_set(&conn, "group_versions", "{}").unwrap();
-    assert_eq!(check_groups(&conn).unwrap(), GroupCheck::BaseChanged);
+    assert_eq!(check_groups(&conn).unwrap(), GroupCheck::StartEmpty);
 }
 
 #[test]
