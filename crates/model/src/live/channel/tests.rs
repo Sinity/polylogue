@@ -151,16 +151,20 @@ fn a_message_takes_the_inbox_only_on_the_harnesss_own_word() {
     ));
 }
 
+/// A notice reaches only a running session, and a session Polylogue hosts
+/// runs while its connection is open whatever its live state reads.
 #[test]
 fn a_notice_never_starts_or_resumes_a_session() {
     use LiveState::*;
     let everything = probe(true, true, true, true);
     let observed = probe(false, true, true, true);
     for state in [Ended, Stale] {
-        for probe in [&everything, &observed] {
-            let refused = channel(SessionAct::Notice, state, probe).unwrap_err();
-            assert_eq!(refused.reason, "session_not_live");
-        }
+        let refused = channel(SessionAct::Notice, state, &observed).unwrap_err();
+        assert_eq!(refused.reason, "session_not_live");
+        assert_eq!(
+            channel(SessionAct::Notice, state, &everything),
+            Ok(Channel::Protocol)
+        );
     }
     for state in [Working, Waiting, Idle, Unknown] {
         assert_eq!(
@@ -315,5 +319,30 @@ fn an_unsettled_session_is_never_resumed() {
             channel(SessionAct::Send { live: false }, state, &settled),
             Ok(Channel::Resume)
         );
+    }
+}
+
+/// A session Polylogue hosts runs while its connection is open, whatever
+/// its settled live state reads: a message goes over the connection and
+/// nothing resumes it headlessly (live-sessions.md, control channels).
+#[test]
+fn a_hosted_session_is_never_resumed_whatever_its_state_reads() {
+    for harness in HARNESSES.iter().filter(|harness| harness.host.is_some()) {
+        let mut probe = declared_probe(harness, true);
+        probe.hooks = false;
+        for state in [LiveState::Ended, LiveState::Stale] {
+            assert_eq!(
+                channel(SessionAct::Send { live: false }, state, &probe),
+                Ok(Channel::Protocol),
+                "{} {state:?}",
+                harness.name
+            );
+            assert_eq!(
+                channel(SessionAct::Resume, state, &probe).map_err(|refusal| refusal.reason),
+                Err("session_running"),
+                "{} {state:?}",
+                harness.name
+            );
+        }
     }
 }

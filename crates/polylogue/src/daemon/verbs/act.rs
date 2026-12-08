@@ -110,13 +110,20 @@ fn would_reach(
     let d = call.daemon;
     let now = d.config.requests.now().unix_ms();
     Ok(match acts::session_state(d, session, now)? {
-        Some(reach) if only_running && !reach.state.running() && !reach.subagent => {
-            format!("skipped: {}", reach.state.as_str())
+        Some(reach) => {
+            let probe = reach.probe(&d.acts, session);
+            if only_running
+                && !polylogue_model::live::channel::runs(reach.state, &probe)
+                && !reach.subagent
+            {
+                format!("skipped: {}", reach.state.as_str())
+            } else {
+                match channel(act, reach.state, &probe) {
+                    Ok(way) => describe(&reach.facts, way),
+                    Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
+                }
+            }
         }
-        Some(reach) => match channel(act, reach.state, &reach.probe(&d.acts, session)) {
-            Ok(way) => describe(&reach.facts, way),
-            Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
-        },
         None if only_running => "skipped: ended".to_owned(),
         None => "refused: session missing".to_owned(),
     })

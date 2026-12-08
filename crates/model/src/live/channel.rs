@@ -293,10 +293,23 @@ fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
 /// session it does not host takes the session's inbox when the harness says
 /// now that the session is idle (a hook would wait for a turn that may
 /// never come), or when it has no hook; otherwise the hook, whose receipt
-/// acknowledges the hand-over. A session whose inbox was found runs, so it
-/// is never resumed, whatever its archived state reads. A session whose live
-/// state is not settled may be running whatever its state reads: a message
-/// takes a running session's channel, and nothing resumes it.
+/// acknowledges the hand-over. A session whose inbox was found, or that
+/// Polylogue hosts, runs, so it is never resumed, whatever its archived
+/// state reads. A session whose live state is not settled may be running
+/// whatever its state reads: a message takes a running session's channel,
+/// and nothing resumes it.
+///
+/// This is the daemon's one answer to whether a session runs (the live
+/// record, then the hosted connection, then settled live state), applied
+/// to the readings `probe` carries: this crate does no I/O, so the daemon
+/// takes the readings and passes them in rather than this function asking.
+/// Whether a session runs, from the readings `probe` carries: its inbox was
+/// found (the harness's own live record), Polylogue hosts it, or its live
+/// state says so.
+pub fn runs(state: LiveState, probe: &Probe) -> bool {
+    state.running() || probe.inbox || probe.hosted
+}
+
 pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
     let harness = &probe.harness;
     // A subagent's hooks fire inside its parent's process and its harness
@@ -330,7 +343,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
         SessionAct::Send { live } => {
             if probe.inbox && !probe.hosted && (probe.idle == Some(true) || !probe.hooks) {
                 Ok(Channel::Inbox)
-            } else if state.running() || probe.inbox {
+            } else if runs(state, probe) {
                 running_channel("a message")
             } else if !resumable(state, probe.settled) {
                 if probe.hosted || probe.hooks {
@@ -353,7 +366,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             }
         }
         SessionAct::Notice => {
-            if state.running() {
+            if runs(state, probe) {
                 running_channel("a notice")
             } else {
                 refuse(
@@ -388,7 +401,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             }
         }
         SessionAct::Interrupt => {
-            if !state.running() {
+            if !runs(state, probe) {
                 refuse(
                     "session_not_live",
                     format!("the session is {}; no turn runs", state.as_str()),
@@ -403,13 +416,15 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             }
         }
         SessionAct::Resume => {
-            if state.running() || probe.inbox {
+            if runs(state, probe) {
                 refuse(
                     "session_running",
                     format!(
                         "the session is {}",
                         if probe.inbox {
                             "running by its harness's own record"
+                        } else if probe.hosted {
+                            "hosted here"
                         } else {
                             state.as_str()
                         }

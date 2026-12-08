@@ -473,13 +473,25 @@ pub(crate) fn running(
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
 ) -> Running {
+    match running_apart_from_hosting(d, session, state) {
+        Running::LiveRecord(inbox) => Running::LiveRecord(inbox),
+        _ if d.acts.is_hosted(session) => Running::Hosted,
+        other => other,
+    }
+}
+
+/// [`running`] leaving out Polylogue's own hosting: what letting go of a
+/// hosted session's connection asks, since that connection is what makes
+/// it hosted.
+fn running_apart_from_hosting(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+) -> Running {
     if let Some(inbox) =
         crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
     {
         return Running::LiveRecord(inbox);
-    }
-    if d.acts.is_hosted(session) {
-        return Running::Hosted;
     }
     match state {
         Some(state) if !live_settled(d, state) => Running::Unsettled,
@@ -1356,17 +1368,25 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     // ended. Pending sessions keep their flags raised, so the sweep after
     // the catch-up decides them.
     let index_current = !d.status_snapshot.catching_up();
-    // Even then a session has stopped only by its recorded live facts
-    // (`LiveSession::stopped`). Mail is pending only through the hook
-    // channel, which needs hook facts when it is sent, so absent facts mean
-    // emptied by a recompute or not computed yet, never an end.
-    // A hosted session that ended needs no connection or record.
+    // Even then a session has ended only when it does not run ([`running`]:
+    // no live harness record, not hosted, settled live state not running)
+    // and, beyond that, by its recorded live facts (`LiveSession::stopped`):
+    // mail is pending only through the hook channel, which needs hook facts
+    // when it is sent, so absent facts mean emptied by a recompute or not
+    // computed yet, never an end.
+    // A hosted session that ended needs no connection or record; its own
+    // connection does not count against that.
     if index_current {
         for session in d.acts.hosted_sessions() {
             let ended = match reader.live_state(&session.to_string(), now) {
-                Ok(state) => state.is_some_and(|s| {
-                    s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
-                }),
+                Ok(state) => {
+                    state.as_ref().is_some_and(|s| {
+                        s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
+                    }) && matches!(
+                        running_apart_from_hosting(d, &session, state.as_ref()),
+                        Running::Stopped
+                    )
+                }
                 Err(error) => {
                     d.acts
                         .mailbox_failed(&format!("read live state for {session}"), error);
@@ -1428,11 +1448,12 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             .map(|item| (item.id().to_owned(), ()))
             .collect();
         // A session the caught-up index does not know is missing; one it
-        // knows ends only by `stopped`.
-        let ended = match &state {
-            None => Some(None),
-            Some(state) if state.stopped() => Some(Some(state.view.state)),
-            Some(_) => None,
+        // knows ends only by `stopped`; neither while it runs by its live
+        // harness record or its hosted connection.
+        let ended = match (&state, running(d, &id, state.as_ref())) {
+            (None, Running::Absent) => Some(None),
+            (Some(state), Running::Stopped) if state.stopped() => Some(Some(state.view.state)),
+            _ => None,
         };
         match ended.filter(|_| index_current) {
             Some(state) => stopped.push((id, state, pending)),

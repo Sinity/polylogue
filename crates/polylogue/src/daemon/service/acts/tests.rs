@@ -2259,3 +2259,46 @@ fn an_undecidable_record_is_closed_as_unknown() {
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, &delivery), ["unknown", "unknown"]);
 }
+
+/// The sweep that records pending messages of ended sessions `not_sent`
+/// asks whether a session runs the way every act does: a message waiting
+/// in the mailbox of a session whose harness's live record says it runs
+/// survives a sweep while the archive still reads it ended (the session
+/// resumed by hand before its start event is committed), and is recorded
+/// `not_sent:session_ended` once the process is gone (session-control.md,
+/// the mailbox).
+#[test]
+fn a_sweep_keeps_mail_of_a_session_its_live_record_says_runs() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("sweep", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    hook_events(
+        &d.config,
+        &[("claude-code", "s1", "SessionEnd", "2026-03-01T10:04:00Z")],
+    );
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", now)
+            .unwrap()
+    };
+    d.wait_for(|_| {
+        !d.daemon.status_snapshot.catching_up()
+            && state().is_some_and(|s| s.view.state == LiveState::Ended && s.stopped())
+    });
+    let (fixture, _received) = inbox_fixture(&d);
+    prepared(&d, "queued-by-hand", "rebase");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    super::finish_ended(&d.daemon, now, false);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, "queued-by-hand"), Vec::<String>::new());
+    assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    for entry in std::fs::read_dir(fixture.path().join("sessions")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    super::finish_ended(&d.daemon, now, false);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, "queued-by-hand"), ["not_sent"]);
+}
