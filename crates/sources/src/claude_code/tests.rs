@@ -1385,90 +1385,52 @@ fn prompt_writers_follow_what_the_harness_records() {
 }
 
 /// Text an agent or the harness composed is theirs when it arrives as a
-/// user turn, also where the record calls the turn typed: a side agent's
-/// note, another session's or a teammate's message, the plan a session
-/// starts from, a shell escape's output, the summary an older version wrote
-/// without its flag. Pasted material inside a person's own message stays
-/// the person's.
+/// user turn that no person is recorded to have submitted: another
+/// session's or a teammate's message in versions that name no writer, the
+/// plan a session starts from, a shell escape's output, the summary an older
+/// version wrote without its flag.
 #[test]
 fn user_turns_an_agent_or_the_harness_composed_carry_that_writer() {
     use polylogue_model::WrittenBy;
-    let prompt = |uuid: &str, text: &str, extra: Json| {
-        let mut record = json!({"type":"user","uuid":uuid,"sessionId":"s1","parentUuid":null,
-                                "entrypoint":"cli","message":{"role":"user","content":text}});
-        for (key, value) in extra.as_object().unwrap() {
-            record[key] = value.clone();
-        }
-        record
-    };
-    let typed = json!({"promptSource":"typed","origin":{"kind":"human"}});
     let records = [
-        prompt(
-            "side-note",
-            "Here is a note offered by a side agent:\n\n> Heads up: the check is still red.",
-            typed.clone(),
-        ),
-        prompt(
+        prompt_record(
             "peer",
             "Another Claude session sent a message:\n<teammate-message teammate_id=\"fixer\">Done.</teammate-message>",
             json!({}),
         ),
-        prompt(
+        prompt_record(
             "teammate",
             "<teammate-message teammate_id=\"fixer\" color=\"blue\">Task 3 is complete.</teammate-message>",
             json!({}),
         ),
-        prompt(
+        prompt_record(
             "team-notice",
             "<teammate-message teammate_id=\"system\">\n{\"type\":\"teammate_terminated\"}\n</teammate-message>",
             json!({}),
         ),
-        prompt(
+        prompt_record(
             "plan",
             "Implement the following plan:\n\n# Faster index\n\nBuild it in one pass.",
             json!({"planContent":"# Faster index\n\nBuild it in one pass."}),
         ),
-        prompt(
+        prompt_record(
             "shell-output",
             "<bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>",
             json!({}),
         ),
-        prompt("placeholder", "(no content)", json!({})),
-        prompt(
+        prompt_record("placeholder", "(no content)", json!({})),
+        prompt_record(
             "old-summary",
             "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:\nAnalysis: the tests pass.",
             json!({}),
         ),
-        prompt(
-            "pasted",
-            "what does this mean?\n\nHere is a note offered by a side agent:\n\n> Heads up",
-            typed.clone(),
-        ),
-        prompt(
-            "typed-plan",
+        prompt_record(
+            "unmarked-plan",
             "Implement the following plan:\n\n# Faster index",
-            typed,
+            json!({}),
         ),
     ];
-    let step = run(
-        &main_file("s1"),
-        &mut ParserState::default(),
-        &jsonl(&records),
-        0,
-    )
-    .unwrap();
-    let writers: Vec<_> = final_messages(&[step])
-        .iter()
-        .map(|m| {
-            (
-                m.id.native().as_str().to_owned(),
-                WrittenBy::of(m),
-                m.prompt_kind,
-            )
-        })
-        .collect();
     let expected = [
-        ("side-note", WrittenBy::Model, PromptKind::Model),
         ("peer", WrittenBy::Model, PromptKind::Model),
         ("teammate", WrittenBy::Model, PromptKind::Model),
         ("team-notice", WrittenBy::Harness, PromptKind::Harness),
@@ -1480,46 +1442,241 @@ fn user_turns_an_agent_or_the_harness_composed_carry_that_writer() {
             WrittenBy::Harness,
             PromptKind::CompactionSummary,
         ),
-        ("pasted", WrittenBy::Human, PromptKind::Prose),
-        ("typed-plan", WrittenBy::Human, PromptKind::Prose),
+        ("unmarked-plan", WrittenBy::Human, PromptKind::Prose),
     ]
     .map(|(id, writer, kind)| (id.to_owned(), writer, Some(kind)));
-    assert_eq!(writers, expected);
+    assert_eq!(prompt_writers(&main_file("s1"), &records), expected);
 }
 
-/// A run without a terminal took its prompts from the program that started
-/// it, so their writer is unknown. Versions that record no prompt source
-/// show such a run by the SDK entry point, and before that by the first
-/// prompt queued at the head of the file. A terminal session that happens
-/// to open with a queued prompt keeps its person.
+/// A user record of session `s1` entered at the terminal, with further
+/// fields.
+fn prompt_record(uuid: &str, text: &str, extra: Json) -> Json {
+    let mut record = json!({"type":"user","uuid":uuid,"sessionId":"s1","parentUuid":null,
+                            "entrypoint":"cli","message":{"role":"user","content":text}});
+    for (key, value) in extra.as_object().unwrap() {
+        record[key] = value.clone();
+    }
+    record
+}
+
+fn prompt_writers(
+    parser: &ClaudeCode,
+    records: &[Json],
+) -> Vec<(String, polylogue_model::WrittenBy, Option<PromptKind>)> {
+    let step = run(parser, &mut ParserState::default(), &jsonl(records), 0).unwrap();
+    final_messages(&[step])
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| {
+            (
+                m.id.native().as_str().to_owned(),
+                polylogue_model::WrittenBy::of(m),
+                m.prompt_kind,
+            )
+        })
+        .collect()
+}
+
+/// A turn the harness records as a person's is theirs whatever it opens
+/// with. A side agent's note is offered to the person, who submits it as
+/// their own message, usually with a reply under it.
 #[test]
-fn prompts_of_a_run_without_a_terminal_have_an_unknown_writer() {
+fn a_persons_turn_that_opens_with_an_offered_note_is_the_persons() {
+    use polylogue_model::WrittenBy;
+    let note = "Here is a note offered by a side agent:\n\n> Heads up: the check is still red.";
+    let records = [
+        prompt_record(
+            "note-and-reply",
+            &format!("{note}\n\nyes, fix that first, then land it"),
+            json!({"promptSource":"typed","origin":{"kind":"human"}}),
+        ),
+        prompt_record(
+            "note-only",
+            note,
+            json!({"promptSource":"queued","origin":{"kind":"human"}}),
+        ),
+    ];
+    let person = |id: &str| (id.to_owned(), WrittenBy::Human, Some(PromptKind::Prose));
+    assert_eq!(
+        prompt_writers(&main_file("s1"), &records),
+        [person("note-and-reply"), person("note-only")]
+    );
+}
+
+/// What a person quotes or pastes at the start of their own message does
+/// not change who submitted it: a harness notice, a reminder, a prompt
+/// written for an agent, another session's message, an earlier summary.
+/// Versions that record only the prompt source say the same by it.
+#[test]
+fn a_persons_turn_that_quotes_composed_text_is_the_persons() {
+    use polylogue_model::WrittenBy;
+    let human = json!({"promptSource":"typed","origin":{"kind":"human"}});
+    let records = [
+        prompt_record(
+            "notice",
+            "<task-notification><task-id>bg7</task-id><status>completed</status></task-notification>\nwhy did this one finish so late?",
+            human.clone(),
+        ),
+        prompt_record(
+            "reminder",
+            "<system-reminder>Plan mode is active.</system-reminder> is this still on?",
+            human.clone(),
+        ),
+        prompt_record(
+            "dispatch",
+            "You are a read-only reviewer. Review the change and report.\n\nuse this prompt for the next worker",
+            human.clone(),
+        ),
+        prompt_record(
+            "peer-quote",
+            "Another Claude session sent a message:\n<teammate-message teammate_id=\"fixer\">Done.</teammate-message>\n\ncheck whether that is true",
+            human.clone(),
+        ),
+        prompt_record(
+            "summary-quote",
+            "This session is being continued from a previous conversation that ran out of context. is what it printed; where is the rest?",
+            json!({"promptSource":"queued"}),
+        ),
+        prompt_record(
+            "shell-quote",
+            "<bash-stdout>error: no such table</bash-stdout> happens on every start",
+            json!({"promptSource":"typed"}),
+        ),
+    ];
+    let expected = [
+        "notice",
+        "reminder",
+        "dispatch",
+        "peer-quote",
+        "summary-quote",
+        "shell-quote",
+    ]
+    .map(|id| (id.to_owned(), WrittenBy::Human, Some(PromptKind::Prose)));
+    assert_eq!(prompt_writers(&main_file("s1"), &records), expected);
+}
+
+/// A slash command a person entered with arguments is their command.
+#[test]
+fn a_slash_command_with_typed_arguments_is_the_persons_command() {
+    use polylogue_model::WrittenBy;
+    let records = [
+        prompt_record(
+            "expanded",
+            "<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>finish the index rebuild and report</command-args>",
+            json!({"origin":{"kind":"human"}}),
+        ),
+        prompt_record(
+            "typed",
+            "/compact keep the decisions about the index",
+            json!({"promptSource":"typed"}),
+        ),
+    ];
+    let command = |id: &str| (id.to_owned(), WrittenBy::Human, Some(PromptKind::Command));
+    assert_eq!(
+        prompt_writers(&main_file("s1"), &records),
+        [command("expanded"), command("typed")]
+    );
+}
+
+/// A message a person types into a running subagent or fork is theirs,
+/// also in the wrapper some versions deliver it in; the prompts the
+/// delegating agent wrote around it stay that agent's.
+#[test]
+fn a_message_typed_into_a_subagent_is_the_persons() {
+    use polylogue_model::WrittenBy;
+    let agent = ClaudeCode {
+        file: File::Subagent {
+            stem: "agent-fork".into(),
+        },
+    };
+    let record = |uuid: &str, parent: Json, text: &str, extra: Json| {
+        let mut record = json!({"type":"user","uuid":uuid,"sessionId":"s1","agentId":"fork",
+                                "parentUuid":parent,"entrypoint":"cli",
+                                "message":{"role":"user","content":text}});
+        for (key, value) in extra.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        record
+    };
+    let records = [
+        record("task", Json::Null, "Fix the failing test.", json!({})),
+        record(
+            "typed",
+            json!("task"),
+            "the phone is unlocked now, go on",
+            json!({"origin":{"kind":"human"}}),
+        ),
+        record(
+            "wrapped",
+            json!("typed"),
+            "The user sent a new message while you were working:\nstatus report?",
+            json!({"origin":{"kind":"human"},"isMeta":true}),
+        ),
+    ];
+    assert_eq!(
+        prompt_writers(&agent, &records),
+        [
+            ("task".to_owned(), WrittenBy::Model, Some(PromptKind::Model)),
+            (
+                "typed".to_owned(),
+                WrittenBy::Human,
+                Some(PromptKind::Prose)
+            ),
+            (
+                "wrapped".to_owned(),
+                WrittenBy::Human,
+                Some(PromptKind::Prose)
+            ),
+        ]
+    );
+}
+
+/// The prompt a session was started with came from the program that
+/// started it, so its writer is unknown. Versions that record no prompt
+/// source show it by the SDK entry point, and before that by the prompt
+/// queued at the head of the file. What a person types afterwards in such
+/// a session is theirs, and so is the first prompt where the record names
+/// the terminal.
+#[test]
+fn the_prompt_a_session_was_started_with_has_an_unknown_writer() {
     use polylogue_model::WrittenBy;
     let enqueue = json!({"type":"queue-operation","operation":"enqueue","sessionId":"s1",
                          "timestamp":"2026-01-01T00:00:00Z","content":"Classify this title."});
-    let prompt = |entry: Option<&str>| {
-        let mut record = json!({"type":"user","uuid":"p1","sessionId":"s1","parentUuid":null,
-                                "message":{"role":"user","content":"Classify this title."}});
+    let prompt = |uuid: &str, text: &str, entry: Option<&str>| {
+        let mut record = json!({"type":"user","uuid":uuid,"sessionId":"s1","parentUuid":null,
+                                "message":{"role":"user","content":text}});
         if let Some(entry) = entry {
             record["entrypoint"] = json!(entry);
         }
         record
     };
-    let writer = |records: &[Json]| {
-        let step = run(
-            &main_file("s1"),
-            &mut ParserState::default(),
-            &jsonl(records),
-            0,
-        )
-        .unwrap();
-        let messages = final_messages(&[step]);
-        (WrittenBy::of(&messages[0]), messages[0].prompt_kind)
-    };
-    let unknown = (WrittenBy::Unknown, None);
-    let person = (WrittenBy::Human, Some(PromptKind::Prose));
-    assert_eq!(writer(&[prompt(Some("sdk-py"))]), unknown);
-    assert_eq!(writer(&[enqueue.clone(), prompt(None)]), unknown);
-    assert_eq!(writer(&[enqueue, prompt(Some("cli"))]), person);
-    assert_eq!(writer(&[prompt(None)]), person);
+    let first = |entry| prompt("p1", "Classify this title.", entry);
+    let unknown = |id: &str| (id.to_owned(), WrittenBy::Unknown, None);
+    let prose = |id: &str| (id.to_owned(), WrittenBy::Human, Some(PromptKind::Prose));
+    let parser = main_file("s1");
+    assert_eq!(
+        prompt_writers(&parser, &[first(Some("sdk-py"))]),
+        [unknown("p1")]
+    );
+    assert_eq!(
+        prompt_writers(
+            &parser,
+            &[
+                enqueue.clone(),
+                first(None),
+                prompt("p2", "now do the next one", None),
+                prompt("p3", "/exit", None),
+            ]
+        ),
+        [
+            unknown("p1"),
+            prose("p2"),
+            ("p3".to_owned(), WrittenBy::Human, Some(PromptKind::Command)),
+        ]
+    );
+    assert_eq!(
+        prompt_writers(&parser, &[enqueue, first(Some("cli"))]),
+        [prose("p1")]
+    );
+    assert_eq!(prompt_writers(&parser, &[first(None)]), [prose("p1")]);
 }

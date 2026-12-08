@@ -174,10 +174,11 @@ pub(crate) struct ParserState {
     sidechains: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_tasks: BTreeMap<String, BTreeMap<String, String>>,
-    /// The file opens with its first prompt queued, as a run without a
-    /// terminal (`claude -p`) writes it: a program supplied the prompts.
+    /// The file opened with a prompt queued and no prompt has followed
+    /// yet: the next one is the prompt the session was started with, which
+    /// a program supplied (`claude -p`, or a prompt on the command line).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    supplied_prompts: bool,
+    queued_prompt: bool,
 }
 
 impl ParserState {
@@ -755,7 +756,7 @@ impl ClaudeCode {
                 content,
                 session_kind,
                 delegated,
-                parser_state.supplied_prompts,
+                &mut parser_state.queued_prompt,
             )
         } else {
             None
@@ -900,23 +901,25 @@ impl ClaudeCode {
 
 /// Explicit authorship wins over the position of the prompt in the file.
 /// `None` when the writer is unknown: a prompt a program supplied (through
-/// the SDK, or to a run without a terminal), which may relay a person's
-/// words or another agent's. Versions that record no prompt source name
-/// the SDK as the record's entry point, and before that only the queued
-/// first prompt at the head of the file (`queued`) shows such a run.
+/// the SDK, or as the prompt a session was started with), which may relay a
+/// person's words or another agent's. Versions that record no prompt source
+/// name the SDK as the record's entry point; before that only the prompt
+/// queued at the head of the file shows it, and `queued` holds until that
+/// prompt has been read.
 fn prompt_kind(
     v: &Json,
     content: &Json,
     session_kind: SessionKind,
     delegated: bool,
-    queued: bool,
+    queued: &mut bool,
 ) -> Option<PromptKind> {
     if v.bool("isCompactSummary") == Some(true) {
         return Some(PromptKind::CompactionSummary);
     }
     let kind = blocks::prompt_kind(v, content);
-    let human = v.pointer("/origin/kind").and_then(Json::as_str) == Some("human");
+    let human = blocks::persons_turn(v);
     let written = matches!(kind, PromptKind::Prose | PromptKind::Command);
+    let started_with = written && std::mem::take(queued);
     if kind == PromptKind::Prose && session_kind == SessionKind::Compaction && !human {
         return None;
     }
@@ -926,7 +929,7 @@ fn prompt_kind(
     let entry = v.str("entrypoint").filter(|s| !s.is_empty());
     let supplied = v.str("promptSource") == Some("sdk")
         || entry.is_some_and(|e| e.starts_with("sdk"))
-        || queued && entry.is_none();
+        || started_with && entry.is_none();
     if !human && written && supplied {
         return None;
     }
@@ -1361,7 +1364,7 @@ impl Parser for ClaudeCode {
             return RecordOutcome::skipped("no type field");
         };
         if record.offset == 0 {
-            parser_state.supplied_prompts =
+            parser_state.queued_prompt =
                 ty == "queue-operation" && v.str("operation") == Some("enqueue");
         }
         // Worked out once, before the sidechain map below moves on.
