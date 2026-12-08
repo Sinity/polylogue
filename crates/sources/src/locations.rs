@@ -290,29 +290,13 @@ fn matches(names: &[&str], pattern: &str) -> bool {
         match segs.split_first() {
             None => names.is_empty(),
             Some((&"**", rest)) => (0..=names.len()).any(|n| components(&names[n..], rest)),
-            Some((seg, rest)) => names
-                .split_first()
-                .is_some_and(|(name, tail)| wildcard(seg, name) && components(tail, rest)),
+            Some((seg, rest)) => names.split_first().is_some_and(|(name, tail)| {
+                query_language::glob::matches(name, seg) && components(tail, rest)
+            }),
         }
     }
     let segs: Vec<&str> = pattern.split('/').filter(|seg| !seg.is_empty()).collect();
     components(names, &segs)
-}
-
-/// Whether `name` matches `pattern`, where `*` stands for any run of
-/// characters.
-fn wildcard(pattern: &str, name: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == name,
-        Some((head, tail)) => {
-            let Some(rest) = name.strip_prefix(head) else {
-                return false;
-            };
-            (0..=rest.len())
-                .filter(|&cut| rest.is_char_boundary(cut))
-                .any(|cut| wildcard(tail, &rest[cut..]))
-        }
-    }
 }
 
 pub const HERMES_ROOT: Root = Root {
