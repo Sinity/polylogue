@@ -232,12 +232,28 @@ pub struct Probe {
     /// The session runs inside another session (a subagent): no channel
     /// addresses it on its own.
     pub subagent: bool,
+    /// Its live state is settled: computed from all its rows, its summary
+    /// not waiting to be computed again ([`resumable`]).
+    pub settled: bool,
+}
+
+/// A session has stopped running, so a headless resume may start: its live
+/// state is settled and not running. For a session that recorded live
+/// events, the state comes from them. A settled session with no live events
+/// recorded has a harness that records none (no hooks installed for it),
+/// since its facts are computed from all its rows; its state comes from its
+/// transcript's growth, which ends once the live window passes. A session
+/// whose facts a recompute of the live tables emptied is never settled until
+/// they are computed again, so it never reads as stopped by growth alone.
+pub fn resumable(state: LiveState, settled: bool) -> bool {
+    settled && !state.running()
 }
 
 /// Why an act cannot reach a session now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refusal {
-    /// `unsupported`, `session_not_live` or `session_running`.
+    /// `unsupported`, `session_not_live`, `session_running` or
+    /// `session_unsettled`.
     pub reason: &'static str,
     pub detail: String,
 }
@@ -247,7 +263,9 @@ fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
 }
 
 /// The channel `act` takes to a session in `state` whose harness `probe`
-/// describes; preference: protocol, hook, resume.
+/// describes; preference: protocol, hook, resume. A session whose live
+/// state is not settled may be running whatever its state reads: a message
+/// takes a running session's channel, and nothing resumes it.
 pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
     let harness = &probe.harness;
     // A subagent's hooks fire inside its parent's process and its harness
@@ -271,10 +289,22 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             )
         }
     };
+    let unsettled = || {
+        refuse(
+            "session_unsettled",
+            "its live state is being computed again and it may be running; act again once it is computed".into(),
+        )
+    };
     match act {
         SessionAct::Send { live } => {
             if state.running() {
                 running_channel("a message")
+            } else if !resumable(state, probe.settled) {
+                if probe.hosted || probe.hooks {
+                    running_channel("a message")
+                } else {
+                    unsettled()
+                }
             } else if live {
                 refuse(
                     "session_not_live",
@@ -345,6 +375,8 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
                     "session_running",
                     format!("the session is {}", state.as_str()),
                 )
+            } else if !resumable(state, probe.settled) {
+                unsettled()
             } else if probe.headless_resume {
                 Ok(Channel::Resume)
             } else {

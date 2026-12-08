@@ -69,7 +69,7 @@ A subagent's live state is its parent's process plus its own `SubagentStart`/`Su
 
 1. **protocol**: a session Polylogue hosts ([Hosted sessions](session-control.md#hosted-sessions)): `send` steers or prompts it, `answer` replies to its oldest pending request, `interrupt` stops its turn.
 2. **hook**: the next context-accepting hook event of a running session whose events show the hook installed, through the mailbox; for `answer`, Claude Code's synchronous `PermissionRequest` hook, where the probe confirmed it.
-3. **resume**: the harness's headless resume (`claude --resume ID -p TEXT`, `codex exec resume ID TEXT`) for a session that ended or is stale.
+3. **resume**: the harness's headless resume (`claude --resume ID -p TEXT`, `codex exec resume ID TEXT`) for a session that ended or is stale by settled live state: its summary does not wait to be computed again. With live events recorded, its state comes from them; a settled session with none recorded belongs to a harness that records none, and its state comes from its transcript's growth. Until a session's state is settled (all through a recompute of the live tables, which empties its live facts) it may be running whatever its state reads, so nothing resumes it ([session-control.md](session-control.md#send)).
 
 A mechanism no probe confirmed is refused (`refused`, `unsupported`, naming the harness). A channel is never chosen by trying one and falling back: a failed channel records `not_sent:failed(<reason>)` and nothing else is tried.
 
