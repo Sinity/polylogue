@@ -133,7 +133,7 @@ A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that 
 
 ### The brief of a search
 
-`polylogue 'WORDS' brief` replies to "what is already known that bears on this". It fuses ranked lists ([search.md](search.md#recall)): messages holding every word in prose, every word in tool output, similarity to the whole text when vectors exist, and sessions in the `--cwd` repository.
+`polylogue 'WORDS' brief` replies to "what is already known that bears on this". It fuses ranked lists ([search.md](search.md#recall)): messages holding every word in prose, every word in tool output, similarity to the whole text when vectors exist, and the word hits in sessions of the `--cwd` directory once more.
 
 - Hits are grouped by session, each with its annotations (author, judgment), its `written_by`, and a datamarked snippet; the operator's decisions come first.
 - The reply states how it searched (indexes, hits, sessions, more). With vectors off and no exact hit it says so, in the words of [search.md](search.md#recall).

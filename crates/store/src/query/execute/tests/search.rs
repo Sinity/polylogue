@@ -942,6 +942,50 @@ fn project_search_with_a_time_bound_skips_older_messages() {
 }
 
 #[test]
+fn several_output_terms_read_one_hit_list_however_common_a_word_is() {
+    let mut fixture = WriterArchive::new();
+    let messages = [
+        ("test:both".to_owned(), "needle beside common".to_owned()),
+        ("test:needle".to_owned(), "needle alone".to_owned()),
+    ]
+    .into_iter()
+    .chain((0..2048).map(|n| {
+        (
+            format!("test:common-{n:05}"),
+            format!("common beside token{n:05}"),
+        )
+    }))
+    .map(|(id, text)| search_message("test:outputs", &id, Some(1000), &text, true))
+    .collect();
+    fixture.write_session(session_of("test:outputs", SessionKind::Main), messages);
+    analyze(&fixture);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let page = |query: &str| {
+        let program = crate::query::compile(query, &options_for_search()).unwrap();
+        let (rows, steps) = counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+        let mut ids = rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        (ids, reader.query_count(&program).unwrap(), steps)
+    };
+    let (rare, rare_count, rare_steps) = page("messages where output:needle");
+    assert_eq!(rare, ["test:both", "test:needle"]);
+    assert_eq!(rare_count, Some((2, 0)));
+    let (both, both_count, both_steps) = page("messages where output:needle output:common");
+    assert_eq!(both, ["test:both"]);
+    assert_eq!(both_count, Some((1, 0)));
+    // The 2,048 outputs that hold only the common word are never joined to
+    // their blocks: the pair costs about what the rare word alone does.
+    assert!(
+        both_steps < rare_steps * 2,
+        "the rare word alone took {rare_steps} steps, with the common word {both_steps}"
+    );
+}
+
+#[test]
 fn ranked_pages_do_not_repeat_many_hit_sessions() {
     for output in [false, true] {
         let fixture = many_hits(384, output);

@@ -15,7 +15,7 @@ Command, verb and unit names and saved query names are not searched as plain wor
 ## Terms
 
 - A bare word or `"phrase"` in a query matches prose: text blocks written by a person or a model, text whose author is unknown, and compaction summaries. Other harness prompts are excluded. Several words must all occur in the same message; `word*` is a prefix; there is no stemming.
-- `thinking:"…"` searches thinking blocks; `output:"…"` searches tool output (tool results and the bodies of Write, Edit and `apply_patch`). Words inside `annotations where …` search annotation values; in `documents`, document text.
+- `thinking:"…"` searches thinking blocks; `output:"…"` searches tool output (tool results and the bodies of Write, Edit and `apply_patch`). Several `output:` terms joined by AND are one search of that index for all of them, as several words are; so are several `thinking:` terms. Words inside `annotations where …` search annotation values; in `documents`, document text.
 - Compaction summaries are messages ([sessions.md](sessions.md#compaction-boundaries)) and are searched like prose.
 - `command ~ "…"` and `path ~ "…"` are substring matches through a trigram index on tool calls (three characters or more; shorter values scan within the other conditions); `input ~ "…"` narrows calls already selected.
 - `text ~ "…"` is a substring match on prose, through a trigram index over prose texts, for fragments a word tokenizer destroys (`7/10`, `v2.3.1`, `C++`, `--no-verify`). It filters; it does not rank.
@@ -123,7 +123,7 @@ Recall is the brief of a search: `polylogue 'WORDS' brief`, where the query hold
 2. tool output, the same way;
 3. annotations (claims, decisions, findings, lessons) whose value has any of the words;
 4. `similar:` to the whole text, when a vector for it exists;
-5. sessions in the `--cwd` directory, as a `fuse` list.
+5. the hits of lists 1 and 2 that lie in sessions of the `--cwd` directory, as one `fuse` list each. A directory list ranks hits only, so its cost follows the hits and not the directory's history.
 
 Words found in more than 20% of texts are dropped from the OR lists when the text has other words, and `notes` name them. Hits are grouped by session in fused order, with snippet, `found_in`, and the attached annotations and judgments, the operator's decisions first; text not written by the operator is labelled with its author. A budget cuts what is shown, never what is ranked. When exact search matches nothing and the semantic list did not run, the reply says so: "semantic search is off, so related work under other wording may exist". The query the brief shows can itself be run or saved like any query.
 
