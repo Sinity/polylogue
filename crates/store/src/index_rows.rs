@@ -3,7 +3,8 @@
 //! whatever order the inputs arrived in, however their rows were divided
 //! into transactions and whichever code wrote them. Row IDs are replaced by
 //! what they name (a message's ID, a text's hash), and the few values that
-//! follow the run instead of the inputs are left out ([`IGNORED`]).
+//! follow the run instead of the inputs are left out ([`SKIPPED_TABLES`],
+//! `column_expression`, `table_query`).
 //!
 //! [`compare`] reads two indexes and reports, per table, the rows only one
 //! of them holds. It is how a change to the write path is shown to keep the
@@ -15,141 +16,34 @@ use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-/// One value or table left out of the comparison, and why it may differ
-/// between two builds of the same inputs.
-pub struct Ignored {
-    pub table: &'static str,
-    /// `*` for the whole table.
-    pub column: &'static str,
-    pub reason: &'static str,
-}
-
-const ROW_ID: &str = "a row ID, assigned in the order rows were written; rows naming it are compared by what it names";
-const COMMIT: &str =
-    "a commit counter, which follows how the writes were divided into transactions";
-
-/// Everything the comparison leaves out.
-pub const IGNORED: &[Ignored] = &[
-    Ignored {
-        table: "*",
-        column: "pk",
-        reason: ROW_ID,
-    },
-    Ignored {
-        table: "*",
-        column: "commit_number, summary_commit_number, live_commit_number",
-        reason: COMMIT,
-    },
-    Ignored {
-        table: "text",
-        column: "id",
-        reason: ROW_ID,
-    },
-    Ignored {
-        table: "text",
-        column: "group_id, start",
-        reason: "a text is stored in the content group of the first parse that brought it, which follows arrival order; its hash, length and stored bytes are compared",
-    },
-    Ignored {
-        table: "text_key, content_group_key, event_key, row_key_state",
-        column: "*",
-        reason: "which texts and content groups are merged into their key tables follows when rounds ran; that each hash has one row is seen in the rows that name texts and groups",
-    },
-    Ignored {
-        table: "content_group",
-        column: "*",
-        reason: "content is packed into one group per parsed part, and a text into the group of the first parse that brought it, so which groups exist follows how files were divided and in which order they arrived; every row that names a piece of a group is compared by the piece's bytes instead",
-    },
-    Ignored {
-        table: "block, event, event_other_parse, message, message_other_parse",
-        column: "content_group, content_start",
-        reason: "where the piece lies in its group; the bytes there are compared",
-    },
-    Ignored {
-        table: "field_shape_occurrence",
-        column: "*",
-        reason: "one row per parsed part, with the inputs.db commit and observation ID of the run",
-    },
-    Ignored {
-        table: "field_shape_parse",
-        column: "state; first and last positions inside shapes",
-        reason: "the state holds the inputs.db commit numbers and observation IDs of the run, and a shape's positions count the parts its chain was parsed in; each shape's kind, path, counts and types are compared",
-    },
-    Ignored {
-        table: "field_shape_parse",
-        column: "rows with active = 0",
-        reason: "the shapes an earlier parse of the chain counted, by another parser version or before a parse that failed at its start: a record of what was parsed before, which one build of the final parses does not have",
-    },
-    Ignored {
-        table: "import_member",
-        column: "observation",
-        reason: "an observation ID holds its inputs.db commit number and a random part",
-    },
-    Ignored {
-        table: "summary_state",
-        column: "append_seq and rewrite_version in the state of transcript_lines",
-        reason: "they count how often lines were added and rewritten, which follows how the rows arrived; the state's line count, counts and links are compared as `transcript totals`",
-    },
-    Ignored {
-        table: "session_field_count",
-        column: "rows with count 0",
-        reason: "a value a session no longer has keeps a row with count 0, so Tab completion sees the removal; whether the session ever showed the value follows arrival order",
-    },
-    Ignored {
-        table: "summary_pending",
-        column: "marked, waiting_since",
-        reason: "how often and when a session was marked follows the transactions; both are empty once summaries are done",
-    },
-    Ignored {
-        table: "summary_resume",
-        column: "*",
-        reason: "saved fold states sit where each summary run ended, which follows how the rows arrived; the summaries they produce are compared",
-    },
-    Ignored {
-        table: "meta",
-        column: "*",
-        reason: "the index's own identity, secrets and commit positions",
-    },
-    Ignored {
-        table: "stage_run",
-        column: "*",
-        reason: "durations of the run",
-    },
-    Ignored {
-        table: "file_walk, file_census",
-        column: "*",
-        reason: "snapshots of the file walk stamped with the time of the run",
-    },
-    Ignored {
-        table: "vanished_session",
-        column: "*",
-        reason: "sessions that existed for a while and left, which follows arrival order",
-    },
-    Ignored {
-        table: "tool_call_trigram, alternate_fts",
-        column: "row IDs",
-        reason: "an entry is under its row's ID; the indexes are compared by their terms, with how many rows and occurrences each has",
-    },
-    Ignored {
-        table: "search files",
-        column: "which file holds an entry",
-        reason: "entries are split among the files by text row ID; the entries of all files are compared together by text hash and token counts, and the terms of all files with how many texts and occurrences each has",
-    },
-];
-
-/// Tables left out whole.
+/// Tables left out whole, because their rows follow the run rather than the
+/// inputs.
 const SKIPPED_TABLES: &[&str] = &[
+    // The index's own identity, secrets and commit positions.
     "meta",
+    // Durations of the run.
     "stage_run",
+    // Snapshots of the file walk stamped with the time of the run.
     "file_walk",
     "file_census",
+    // Saved fold states sit where each summary run ended; the summaries they
+    // produce are compared.
     "summary_resume",
+    // Sessions that existed for a while and left, which follows arrival order.
     "vanished_session",
+    // Content is packed into one group per parsed part, and a text into the
+    // group of the first parse that brought it, so which groups exist follows
+    // how files were divided and their arrival order; every row that names a
+    // piece of a group is compared by the piece's bytes instead.
     "content_group",
+    // Which texts and groups are merged into the key tables follows when the
+    // merges ran; that each hash has one row is seen in the rows naming them.
     "text_key",
     "content_group_key",
     "event_key",
     "row_key_state",
+    // One row per parsed part, with the inputs.db commit and observation ID
+    // of the run.
     "field_shape_occurrence",
 ];
 
@@ -163,13 +57,22 @@ fn is_full_text(table: &str) -> bool {
 fn column_expression(table: &str, column: &str) -> Option<String> {
     let named = |sql: &str| Some(sql.replace("{c}", column));
     match (table, column) {
+        // Commit counters follow how the writes were divided into transactions.
         (_, "commit_number" | "summary_commit_number" | "live_commit_number") => None,
+        // Row IDs are assigned in write order; rows naming one are compared
+        // by what it names.
         (_, "pk") => None,
+        // A text lies in the group of the first parse that brought it; its
+        // hash, length and bytes are compared.
         ("text", "id" | "group_id" | "start") => None,
+        // Where a piece lies in its group; the bytes there are compared.
         (
             "block" | "event" | "event_other_parse" | "message" | "message_other_parse",
             "content_group" | "content_start",
         ) => None,
+        // The state holds the run's inputs.db commits and observation IDs, and
+        // a shape's first and last positions count the parts its chain was
+        // parsed in; each shape's kind, path, counts and types are compared.
         ("field_shape_parse", "state") => None,
         ("field_shape_parse", "shapes") => Some(
             "(SELECT json_group_array(json_array(s.value ->> '$.k', s.value ->> '$.p',
@@ -179,10 +82,14 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
               FROM json_each(t.shapes) s)"
                 .to_owned(),
         ),
+        // An observation ID holds its inputs.db commit number and a random part.
         ("import_member", "observation") => None,
+        // The transcript lines' state counts how often lines were added and
+        // rewritten; its totals are compared as `transcript totals`.
         ("summary_state", "state") => {
             Some("(CASE WHEN t.name = 'transcript_lines' THEN NULL ELSE t.state END)".to_owned())
         }
+        // How often and when a session was marked follows the transactions.
         ("summary_pending", "marked" | "waiting_since") => None,
         (_, "input_pk") => named("(SELECT id FROM input_key WHERE pk = t.{c})"),
         (_, "session_pk") => named("(SELECT id FROM session WHERE pk = t.{c})"),
@@ -239,7 +146,11 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
         })
         .collect();
     let rows = match table {
+        // A value a session no longer has keeps a row with count 0 so Tab
+        // completion sees the removal; whether it ever showed follows arrival.
         "session_field_count" => " WHERE t.count > 0",
+        // Shapes an earlier parse of the chain counted, which one build of the
+        // final parses does not have.
         "field_shape_parse" => " WHERE t.active = 1",
         _ => "",
     };
