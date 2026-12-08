@@ -392,6 +392,7 @@ fn a_blank_search_returns_to_the_overview() {
 fn pages_and_api_never_carry_the_archive_path() {
     let r = reader();
     let root = r.web.daemon.archive.root.to_string_lossy().into_owned();
+    r.w.wait_for(|status| status["caught_up"] == true);
     rt().block_on(async {
         let req = authed(get("/api/v1/status")).body(Body::empty()).unwrap();
         let (s, _, body) = send(&r, req).await;
@@ -400,6 +401,12 @@ fn pages_and_api_never_carry_the_archive_path() {
         assert!(v.get("archive").is_none(), "{body}");
         assert!(!body.contains(&root), "{body}");
         assert_eq!(v["store"]["messages"], 1);
+        // The headline the daemon composed, as the socket gives it.
+        let socket = crate::test_answers::ok(
+            crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&r.web.daemon),
+        );
+        assert!(v["headline"]["line"].is_string(), "{body}");
+        assert_eq!(v["headline"], socket["headline"], "{body}");
         let (_, _, page) = send(&r, authed(get("/")).body(Body::empty()).unwrap()).await;
         assert!(!page.contains(&root));
         assert!(page.contains("/s/claude-code%3As1"), "{page}");
