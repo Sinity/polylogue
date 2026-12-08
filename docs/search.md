@@ -15,7 +15,7 @@ Command, verb and unit names and saved query names are not searched as plain wor
 ## Terms
 
 - A bare word or `"phrase"` in a query matches prose: text blocks written by a person or a model, text whose author is unknown, and compaction summaries. Other harness prompts are excluded. Several words must all occur in the same message; `word*` is a prefix; there is no stemming.
-- `thinking:"…"` searches thinking blocks; `output:"…"` searches tool output (tool results and the bodies of Write, Edit and `apply_patch`). Words inside `annotations where …` search annotation values; in `documents`, document text.
+- `thinking:"…"` searches thinking blocks; `output:"…"` searches tool output (tool results and the bodies of Write, Edit and `apply_patch`). Several `output:` terms joined by AND must all occur in one tool output, and several `thinking:` terms in one thinking block: each index is searched once for all of its terms, as it is for several words. That holds however the conjunction is written: in any order, in parentheses, or with part of it in a `| where` stage. Words inside `annotations where …` search annotation values; in `documents`, document text.
 - Compaction summaries are messages ([sessions.md](sessions.md#compaction-boundaries)) and are searched like prose.
 - `command ~ "…"` and `path ~ "…"` are substring matches through a trigram index on tool calls (three characters or more; shorter values scan within the other conditions); `input ~ "…"` narrows calls already selected.
 - `text ~ "…"` is a substring match on prose, through a trigram index over prose texts, for fragments a word tokenizer destroys (`7/10`, `v2.3.1`, `C++`, `--no-verify`). It filters; it does not rank.
@@ -30,15 +30,15 @@ Command, verb and unit names and saved query names are not searched as plain wor
 
 ## The search leg
 
-The compiler emits the non-text conditions as a filter plan plus a **search leg** (index, match expression, whether rank and order are needed). A word matching at most 256 eligible block occurrences uses the index directly. For larger index legs, the store chooses among three plans:
+The compiler emits the non-text conditions as a filter plan plus a **search leg** (index, match expression, whether rank and order are needed). A word matching at most 256 block occurrences uses the index directly. For larger index legs, the store chooses among three plans:
 
-- **scope drives** when the non-text scope has at most 256 text blocks, or 64 times its block count is below the word's document frequency;
+- **scope drives** when the non-text scope has at most 256 text blocks, or at most 4,096 and 8 times its block count is below the word's block occurrences. A larger scope never drives: its plan reads every one of its blocks, while the index stops at a full page;
 - **the index drives** otherwise: rank inside the index, filter by scope in rank order, and fetch rank batches of doubling size until the page is full, reading ties through;
 - **recency drives** for a recency order with a frequent word: walk the newest sessions' blocks newest first, checking each text.
 
 All three return the same rows in the same order. Rows are joined to blocks, messages and sessions only for the page and what fills it. The index prefix is combined into each parent row's best score before the cursor applies, so weaker later hits cannot reintroduce an earlier row. Prefix aggregation uses bounded temporary storage; cursors carry only order values.
 
-For this cost decision, the word's frequency counts eligible block occurrences before the non-text scope, including every block that shares an indexed text. The full-text vocabulary counts distinct stored texts; it can make a body repeated across thousands of messages look rare and underestimate expansion work. The store first checks for a rare index leg, so deciding a cheap search does not require walking a large scope with few eligible blocks. Otherwise it probes scope blocks and matching block occurrences together, stopping as soon as the 256-block or 64-to-one comparison is decided. The probe stores no prefix and changes only the physical plan.
+For this cost decision, the word's frequency counts block occurrences before the non-text scope, including every block that shares an indexed text. The full-text vocabulary counts distinct stored texts; it can make a body repeated across thousands of messages look rare and underestimate expansion work. Occurrences are counted in the index on block texts alone, without reading a block or message row, so the count includes the few blocks the search will not use and the probe stays cheaper than either plan. The store first checks for a rare index leg, so deciding a cheap search does not require walking a large scope with few eligible blocks. Otherwise it probes scope blocks and matching block occurrences together, stopping as soon as the 256-block, 8-to-one or 4,096-block comparison is decided: the probe reads at most 4,096 scope blocks and eight times as many occurrences, whatever the archive holds. The probe stores no prefix and changes only the physical plan.
 
 When scope drives a batch of snippets, eligible block identities are computed and stored once for the text probes and source selection. The planning probe streams those identities so deciding the plan does not first read the whole scope.
 
@@ -123,7 +123,7 @@ Recall is the brief of a search: `polylogue 'WORDS' brief`, where the query hold
 2. tool output, the same way;
 3. annotations (claims, decisions, findings, lessons) whose value has any of the words;
 4. `similar:` to the whole text, when a vector for it exists;
-5. sessions in the `--cwd` directory, as a `fuse` list.
+5. the hits of lists 1 and 2 that lie in sessions of the `--cwd` directory, as one `fuse` list each. A directory list ranks hits only, so its cost follows the hits and not the directory's history.
 
 Words found in more than 20% of texts are dropped from the OR lists when the text has other words, and `notes` name them. Hits are grouped by session in fused order, with snippet, `found_in`, and the attached annotations and judgments, the operator's decisions first; text not written by the operator is labelled with its author. A budget cuts what is shown, never what is ranked. When exact search matches nothing and the semantic list did not run, the reply says so: "semantic search is off, so related work under other wording may exist". The query the brief shows can itself be run or saved like any query.
 

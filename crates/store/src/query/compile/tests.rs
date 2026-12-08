@@ -887,6 +887,8 @@ mod stage_filters;
 
 mod extension_units;
 
+mod phrasings;
+
 #[test]
 fn explicit_reference_metadata_shadows_match_sources() {
     for query in [
