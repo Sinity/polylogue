@@ -563,6 +563,63 @@ fn a_hidden_copy_of_an_answers_end_is_not_a_second_message() {
         1
     );
 
+    // While the answer streams, the copy is written empty below the
+    // answer's later steps (a call, its result, a reasoning summary) and the
+    // answer is not finished yet; it is still a copy of that answer.
+    let in_progress = |n: Value| {
+        let mut n = n;
+        n["message"]["status"] = json!("in_progress");
+        n
+    };
+    let x1 = || json!({"turn_exchange_id": "x1"});
+    let p = run(conversation(
+        vec![
+            node("u", "user", text(&["Question"]), x1()),
+            in_progress(final_message("a", "First part of a long", x1())),
+            with(
+                node(
+                    "call",
+                    "assistant",
+                    json!({"content_type": "code", "text": "print(1)"}),
+                    x1(),
+                ),
+                "channel",
+                json!("commentary"),
+            ),
+            node(
+                "result",
+                "tool",
+                json!({"content_type": "execution_output", "text": "1"}),
+                x1(),
+            ),
+            node(
+                "recap",
+                "assistant",
+                json!({"content_type": "reasoning_recap", "content": "Thought"}),
+                x1(),
+            ),
+            in_progress(final_message(
+                "tail",
+                "",
+                json!({"turn_exchange_id": "x1", "is_visually_hidden_from_conversation": true}),
+            )),
+        ],
+        json!({"current_node": "tail"}),
+    ));
+    assert!(
+        messages(&p).iter().all(|m| m["id"] != "chatgpt:tail"),
+        "the streaming copy is not a message"
+    );
+    assert_eq!(
+        p["output"]["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["name"].as_str().unwrap(), a["target"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [("chatgpt:tail", "chatgpt:a")]
+    );
+
     // Hidden text of another turn exchange is a message of its own.
     let p = run(conversation(
         vec![
