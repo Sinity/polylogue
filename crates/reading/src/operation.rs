@@ -47,6 +47,7 @@ pub struct Invocation {
     pub authorship: Authorship,
     wake: Wake,
     calling_session: Option<String>,
+    process_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
     accepted_request: Option<Arc<command_surface::RunnableRequest>>,
     parent: Option<Arc<ParentLifetime>>,
@@ -69,6 +70,7 @@ impl Invocation {
             authorship,
             wake: Wake::default(),
             calling_session: None,
+            process_session: None,
             working_directory: None,
             accepted_request: None,
             parent: None,
@@ -85,6 +87,15 @@ impl Invocation {
     pub fn with_calling_session(mut self, session: Option<String>) -> Self {
         self.calling_session = session;
         self
+    }
+    /// The session whose harness process runs the call, when that is not
+    /// the calling session: a subagent's parent.
+    pub fn with_process_session(mut self, session: Option<String>) -> Self {
+        self.process_session = session;
+        self
+    }
+    pub fn process_session(&self) -> Option<&str> {
+        self.process_session.as_deref()
     }
     pub fn with_working_directory(mut self, directory: Option<std::path::PathBuf>) -> Self {
         self.working_directory = directory;
@@ -143,6 +154,7 @@ pub struct Context {
     pub authorship: Authorship,
     wake: Wake,
     calling_session: Option<String>,
+    process_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
     accepted_request: Option<Arc<command_surface::RunnableRequest>>,
     parent: Option<Arc<ParentLifetime>>,
@@ -164,6 +176,7 @@ impl Context {
             authorship: invocation.authorship,
             wake: invocation.wake,
             calling_session: invocation.calling_session,
+            process_session: invocation.process_session,
             working_directory: invocation.working_directory,
             accepted_request: invocation.accepted_request,
             parent: invocation.parent,
@@ -176,6 +189,7 @@ impl Context {
             authorship: self.authorship.clone(),
             wake: self.wake.clone(),
             calling_session: self.calling_session.clone(),
+            process_session: self.process_session.clone(),
             working_directory: self.working_directory.clone(),
             accepted_request: self.accepted_request.clone(),
             parent: self.parent.clone(),

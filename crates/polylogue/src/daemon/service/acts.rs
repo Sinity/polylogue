@@ -689,17 +689,18 @@ fn refuse_wake(invocation: &Invocation) -> Result<(), Failure> {
 /// the session), and the hand-over is noted beside the session's flag; the
 /// session's hook, or the daemon's live worker for a session without one,
 /// records `in_conversation` once the session's transcript shows the
-/// message ([`settle_handed_over`]). An inbox no longer found, a socket
-/// that took nothing, or a session with a hook that is no longer idle
-/// right before the write (the inbox was chosen for its being idle) is
-/// `not_sent`.
+/// message ([`settle_handed_over`]), and the send itself watches the
+/// transcript for a moment ([`await_inbox_seen`]). An inbox no longer
+/// found, a socket that took nothing, or a session with a hook that is no
+/// longer idle right before the write (the inbox was chosen for its being
+/// idle) is `not_sent`.
 fn inbox_send(
     d: &Daemon,
     invocation: &Invocation,
     session: &SessionId,
     delivery: &str,
     pack: &str,
-) -> Result<DeliveredSession, Failure> {
+) -> Result<(DeliveredSession, Option<InboxWatch>), Failure> {
     let row = |outcome, reason, note: Option<String>| DeliveredSession {
         session: session.clone(),
         delivery: Some(delivery.to_owned()),
@@ -709,7 +710,7 @@ fn inbox_send(
         note,
         started: None,
     };
-    let not_sent = |message: String| -> Result<DeliveredSession, Failure> {
+    let not_sent = |message: String| -> Result<(DeliveredSession, Option<InboxWatch>), Failure> {
         let reason = NotSentReason::Failed { message };
         record_outcome(
             d,
@@ -718,7 +719,7 @@ fn inbox_send(
             DeliveryOutcome::NotSent,
             format!("{INBOX}{reason}"),
         )?;
-        Ok(row(ActOutcome::NotSent, Some(reason), None))
+        Ok((row(ActOutcome::NotSent, Some(reason), None), None))
     };
     let Some(inbox) = crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
     else {
@@ -748,7 +749,13 @@ fn inbox_send(
         DeliveryOutcome::Unknown,
         format!("{INBOX}{detail}"),
     )?;
+    let mut watch = None;
     if let (Some(transcript), Some(offset)) = (inbox.transcript, offset) {
+        watch = Some(InboxWatch {
+            delivery: delivery.to_owned(),
+            transcript: transcript.clone(),
+            offset,
+        });
         let noted =
             crate::mailbox::update_handed_over(d.acts.mail(), session, true, |mut entries| {
                 entries.push(crate::mailbox::HandedOver {
@@ -763,13 +770,95 @@ fn inbox_send(
                 .mailbox_failed(&format!("note the inbox message for {session}"), error);
         }
     }
-    Ok(row(
-        ActOutcome::Unknown,
-        None,
-        Some(format!(
-            "{detail}; it starts a turn in an idle session whose inbound setting accepts it, and is recorded in_conversation once the session's transcript shows it"
-        )),
+    Ok((
+        row(
+            ActOutcome::Unknown,
+            None,
+            Some(format!(
+                "{detail}; it starts a turn in an idle session whose inbound setting accepts it, and is recorded in_conversation once the session's transcript shows it"
+            )),
+        ),
+        watch,
     ))
+}
+
+/// A message written to an inbox, and where its session's transcript ended
+/// before the write.
+struct InboxWatch {
+    delivery: String,
+    transcript: std::path::PathBuf,
+    offset: u64,
+}
+
+/// Waits a moment for the messages written to inboxes to show in their
+/// sessions' conversations, so a send reports what an idle session made of
+/// its message rather than an `unknown` that a moment later is settled. A
+/// message seen is recorded `in_conversation` and its row says so; one not
+/// seen by the bound ([`crate::live_acts::INBOX_SEEN_WAIT`], ended earlier
+/// by the request's own deadline or cancellation) stays `unknown`, and the
+/// session's hook or the settle pass records it later.
+fn await_inbox_seen(
+    d: &Daemon,
+    invocation: &Invocation,
+    mut watches: Vec<(usize, InboxWatch)>,
+    sent: &mut [DeliveredSession],
+) -> Result<(), Failure> {
+    let wait = d.acts.inbox_seen_wait();
+    let start = std::time::Instant::now();
+    let mut until = start + wait;
+    // Leave the reply time to go out before the caller's own deadline.
+    if let Some(deadline) = invocation
+        .parent_lifetime()
+        .and_then(|parent| parent.deadline())
+    {
+        until = until.min(
+            deadline
+                .checked_sub(std::time::Duration::from_millis(250))
+                .unwrap_or(start),
+        );
+    }
+    while !watches.is_empty() {
+        let mut kept = Vec::new();
+        for (row, watch) in watches {
+            let seen = crate::hook::handed_over::transcript_after(&watch.transcript, watch.offset)
+                .is_ok_and(|(lines, _)| {
+                    !crate::hook::handed_over::shown(&lines, std::slice::from_ref(&watch.delivery))
+                        .is_empty()
+                });
+            if seen {
+                record_outcome(
+                    d,
+                    invocation,
+                    &watch.delivery,
+                    DeliveryOutcome::InConversation,
+                    "in the recipient's transcript".into(),
+                )?;
+                sent[row].outcome = ActOutcome::InConversation;
+                sent[row].note = Some(
+                    "written to the session's inbox; its transcript shows the turn the harness made of it".into(),
+                );
+            } else {
+                kept.push((row, watch));
+            }
+        }
+        watches = kept;
+        if watches.is_empty()
+            || std::time::Instant::now() >= until
+            || invocation.check_parent_lifetime().is_err()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for (row, _) in watches {
+        if let Some(note) = &mut sent[row].note {
+            note.push_str(&format!(
+                "; not shown within {:.1} s of the write",
+                wait.as_secs_f64()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Settles what the hosted sessions connected again at start can tell:
@@ -988,12 +1077,34 @@ fn record_sent(d: &Daemon, delivery: &str, sent: Result<(), SendFailure>) {
     }
 }
 
+/// How the recipient reaches the sender with a reply. A subagent is
+/// addressed by no channel on its own, so a message a subagent wrote names
+/// its parent, the session whose process runs it, as where a reply goes;
+/// with no parent known, the note on the message is the reply.
+fn reply_line(invocation: &Invocation) -> String {
+    use polylogue_model::Author;
+    let send = "with a `send` step (tool `polylogue_act`)";
+    match (&invocation.authorship.author, invocation.process_session()) {
+        (Author::Agent(Some(_)), Some(parent)) => {
+            format!("Sent by a subagent of {parent}; reply to {parent} {send}.")
+        }
+        (Author::Agent(Some(session)), None)
+            if session.origin().as_str() == crate::hook::Harness::ClaudeCode.origin()
+                && session.native().as_str().starts_with("agent-") =>
+        {
+            "Sent by a subagent, which a send cannot reach; reply with the note.".into()
+        }
+        _ => format!("Reach the sender {send}."),
+    }
+}
+
 /// The message pack: the text, what it is about, how to answer, and the
 /// delivery reference.
 fn message_text(
     delivery: &str,
     message: &str,
     author: &str,
+    reply: &str,
     text: &str,
     about: Option<&str>,
 ) -> String {
@@ -1010,7 +1121,7 @@ fn message_text(
         pack.push_str(&format!("About: {about}\n"));
     }
     pack.push_str(&format!(
-        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `{first}`; use a `note` step with `as: finding` and your answer as `text`. Reach the sender with a `send` step (tool `polylogue_act`)."
+        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `{first}`; use a `note` step with `as: finding` and your answer as `text`. {reply}"
     ));
     pack
 }
@@ -1050,7 +1161,13 @@ pub(crate) fn send(
     // now name someone else.
     if let Some(first) = accepted_act(d, invocation, request_id)? {
         let role = role_of(&first.record.refs);
-        let pack = new_instance_message_text(request_id, &author_name, text, about.as_deref());
+        let pack = new_instance_message_text(
+            request_id,
+            &author_name,
+            &reply_line(invocation),
+            text,
+            about.as_deref(),
+        );
         let addressed = address(target).strip_prefix("role:").map(str::to_owned);
         if first.record.event != DeliveryEvent::FirstTurn
             || role.is_none()
@@ -1129,6 +1246,7 @@ pub(crate) fn send(
         },
     )?;
     let mut sent = Vec::new();
+    let mut watches = Vec::new();
     for (n, session) in sessions.iter().enumerate() {
         let delivery = format!("{request_id}-{n}");
         if message.repeat
@@ -1137,7 +1255,14 @@ pub(crate) fn send(
             sent.push(previous);
             continue;
         }
-        let pack = message_text(&delivery, &message.id, &author_name, text, about.as_deref());
+        let pack = message_text(
+            &delivery,
+            &message.id,
+            &author_name,
+            &reply_line(invocation),
+            text,
+            about.as_deref(),
+        );
         let reach = session_state(d, session, now)?;
         let chosen = reach.as_ref().map(|reach| {
             channel(
@@ -1274,7 +1399,13 @@ pub(crate) fn send(
                 not_sent(Some(Channel::Resume), reason)?
             }
             Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
-            Ok(Channel::Inbox) => inbox_send(d, invocation, session, &delivery, &pack)?,
+            Ok(Channel::Inbox) => {
+                let (row, watch) = inbox_send(d, invocation, session, &delivery, &pack)?;
+                if let Some(watch) = watch {
+                    watches.push((sent.len(), watch));
+                }
+                row
+            }
             Err(refusal) => not_sent(
                 None,
                 if refusal.reason == "session_unsettled" {
@@ -1290,6 +1421,7 @@ pub(crate) fn send(
         };
         sent.push(row);
     }
+    await_inbox_seen(d, invocation, watches, &mut sent)?;
     Ok(Answer::ok(SendReply {
         message: Some(message.id),
         deliveries: sent,
@@ -2705,9 +2837,8 @@ fn recorded_outcome(
             .and_then(|event| event.detail.clone())
     });
     match state {
-        Some(DeliveryOutcome::Delivered | DeliveryOutcome::InConversation) => {
-            (ActOutcome::Delivered, None, None)
-        }
+        Some(DeliveryOutcome::Delivered) => (ActOutcome::Delivered, None, None),
+        Some(DeliveryOutcome::InConversation) => (ActOutcome::InConversation, None, None),
         Some(DeliveryOutcome::Failed) => (
             ActOutcome::Delivered,
             None,
@@ -2849,6 +2980,7 @@ fn started_reply(first: FirstTurn, request_id: &str) -> Answer<StartedSession> {
 fn new_instance_message_text(
     delivery: &str,
     author: &str,
+    reply: &str,
     text: &str,
     about: Option<&str>,
 ) -> String {
@@ -2857,7 +2989,7 @@ fn new_instance_message_text(
         pack.push_str(&format!("About: {about}\n"));
     }
     pack.push_str(&format!(
-        "Answer with a note replying to `delivery:{delivery}` (`replies_to`, tool `polylogue_write`), or reach the sender with a `send` step (tool `polylogue_act`)."
+        "Answer with a note replying to `delivery:{delivery}` (`replies_to`, tool `polylogue_write`). {reply}"
     ));
     pack
 }
@@ -2883,7 +3015,13 @@ fn message_new_instance(
         ));
     };
     let author_name = invocation.authorship.author.to_string();
-    let pack = new_instance_message_text(request_id, &author_name, text, about);
+    let pack = new_instance_message_text(
+        request_id,
+        &author_name,
+        &reply_line(invocation),
+        text,
+        about,
+    );
     let first = match start_session(
         d,
         invocation,

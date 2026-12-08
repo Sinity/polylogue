@@ -60,6 +60,9 @@ polylogue_model::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ActOutcome {
         Delivered => "delivered",
+        /// Seen in the recipient's own conversation: its transcript shows
+        /// the turn the harness made of the message.
+        InConversation => "in_conversation",
         /// Recorded and held for its channel; its outcome is recorded later.
         Prepared => "prepared",
         /// A resumed run started with it.
