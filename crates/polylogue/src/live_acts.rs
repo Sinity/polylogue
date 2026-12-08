@@ -819,6 +819,18 @@ impl LiveActs {
             .any(|run| run.delivery == delivery)
     }
 
+    /// The next run queued for a session, left in the queue; with none
+    /// queued, the session's runs are finished.
+    pub(crate) fn queued_resume(&self, session: &SessionId) -> Option<ResumeRun> {
+        let mut resuming = self.resuming.locked();
+        let key = session.to_string();
+        let next = resuming.get(&key).and_then(|queue| queue.front().cloned());
+        if next.is_none() {
+            resuming.remove(&key);
+        }
+        next
+    }
+
     /// The run that follows a finished one, if any is queued.
     pub(crate) fn resume_finished(&self, session: &SessionId) -> Option<ResumeRun> {
         let mut resuming = self.resuming.locked();

@@ -1736,36 +1736,30 @@ fn resume_session(
     let daemon_for_runs = std::sync::Arc::clone(daemon);
     let spawned = polylogue_model::spawn_named("polylogue-resume", move || {
         let daemon = daemon_for_runs;
+        let session = run.session.clone();
         let mut next = Some(run);
         let mut started = Some(started);
         while let Some(run) = next.take() {
             resume_once(&daemon, &run, started.take());
-            next = daemon.acts.resume_finished(&run.session);
-            while let Some(candidate) = next.take() {
-                // A queued message waits for its session to stop running:
-                // if it runs again (resumed by hand), the message goes to
-                // its next hook instead of a second resume.
-                let running = daemon
-                    .reads
-                    .reader()
-                    .ok()
-                    .and_then(|r| {
-                        r.live_state(&candidate.session.to_string(), daemon.clock.now_ms())
-                            .ok()
-                            .flatten()
-                    })
-                    .is_some_and(|s| s.view.state.running());
-                if !running {
-                    next = Some(candidate);
+            let ended_at = daemon.clock.now_ms();
+            // A queued message stays queued until its session's live state
+            // has settled after the run that just ended: it is resumed if
+            // the session stopped, or handed to the session's next hook if
+            // it runs again (resumed by hand).
+            while let Some(queued) = daemon.acts.queued_resume(&session) {
+                let Some(next_step) = settled(&daemon, &session, ended_at) else {
+                    // The daemon stops: the message stays pending, and the
+                    // next start raises its session's flag.
+                    return;
+                };
+                daemon.acts.resume_finished(&session);
+                if next_step == QueuedRun::Resume {
+                    next = Some(queued);
                     break;
                 }
-                if let Err(error) = daemon
-                    .acts
-                    .hand_to_hook(&candidate.delivery, &candidate.session)
-                {
+                if let Err(error) = daemon.acts.hand_to_hook(&queued.delivery, &session) {
                     polylogue_store::log!(warning, "session mailbox update failed: {error}");
                 }
-                next = daemon.acts.resume_finished(&candidate.session);
             }
         }
     });
@@ -1786,6 +1780,80 @@ fn resume_session(
                     .delivery_write_failed(&queued.delivery, &write_error.message);
             }
         }
+    }
+}
+
+/// What a resumed run queued behind a finished one does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedRun {
+    /// Its session stopped running: resume it.
+    Resume,
+    /// Its session runs again, resumed by hand: its next hook takes the
+    /// message.
+    Hook,
+    /// Its live state has not settled yet.
+    Wait,
+}
+
+/// How often a waiting queued run looks again with nothing committed: a
+/// view by transcript growth ends when its window passes, with no commit.
+const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Decides a queued run from its session's live state, read after the run
+/// before it ended at `ended_at` (Unix ms). Live state that is absent or
+/// whose summary waits to be computed again (a recompute of the live tables
+/// empties the facts) says nothing either way. A session running with no
+/// activity after `ended_at` runs only by the finished run's own recent
+/// growth or events, whose end the index has not taken in yet. Recorded live
+/// facts are not required: a harness without hooks has only its
+/// transcript's growth, and its view turns `ended` once the growth window
+/// passes, so requiring facts would keep its message waiting for good.
+fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> QueuedRun {
+    let Some(state) = state.filter(|state| !state.summary_pending) else {
+        return QueuedRun::Wait;
+    };
+    if !state.view.state.running() {
+        return QueuedRun::Resume;
+    }
+    let active_since = state
+        .facts
+        .last_at
+        .into_iter()
+        .chain(state.last_active_at)
+        .any(|at| at > ended_at);
+    if active_since {
+        QueuedRun::Hook
+    } else {
+        QueuedRun::Wait
+    }
+}
+
+/// Waits until a queued run of `session` is decided ([`queued_run`]),
+/// looking again at each change the daemon reports and every
+/// [`SETTLE_LOOK`]; `None` once the daemon stops, which starts no run and
+/// hands nothing to a hook. The wait has no other
+/// bound: expiring would have to pick resume or hook without the evidence.
+fn settled(daemon: &Daemon, session: &SessionId, ended_at: i64) -> Option<QueuedRun> {
+    let stop = daemon.archive.stop();
+    let session = session.to_string();
+    loop {
+        if stop.is_cancelled() {
+            return None;
+        }
+        let seen = daemon.status.changes();
+        let state = daemon.reads.reader().ok().and_then(|reader| {
+            reader
+                .live_state(&session, daemon.clock.now_ms())
+                .ok()
+                .flatten()
+        });
+        match queued_run(state.as_ref(), ended_at) {
+            QueuedRun::Wait => {}
+            decided => return Some(decided),
+        }
+        daemon
+            .status
+            .wait_past(seen, std::time::Instant::now() + SETTLE_LOOK, Some(stop));
     }
 }
 

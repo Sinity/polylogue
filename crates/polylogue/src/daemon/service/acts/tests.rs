@@ -1253,3 +1253,203 @@ fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
     let (row, _) = reader.delivery("message-a").unwrap().unwrap();
     assert_eq!(row.events, Vec::<String>::new());
 }
+
+/// A message to `s1` claimed for a headless resume, as `send` leaves one.
+fn claimed_for_resume(d: &test_daemon::TestDaemon, id: &str) {
+    {
+        let _claims = d.daemon.acts.claim_lock();
+        d.daemon.acts.take(vec![(id.to_owned(), ())]);
+    }
+    prepared(d, id, id);
+}
+
+/// Starts a resumed run of `s1` that runs until `go` appears in `dir`, and
+/// queues behind it a run that leaves `resumed-b` in `dir` when it starts.
+fn queue_behind_a_run(d: &test_daemon::TestDaemon, dir: &std::path::Path) {
+    claimed_for_resume(d, "message-a");
+    claimed_for_resume(d, "message-b");
+    let run = |delivery: &str, script: &str| ResumeRun {
+        session: s1(),
+        delivery: delivery.into(),
+        argv: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: dir.into(),
+    };
+    let started = d
+        .daemon
+        .acts
+        .resume(run(
+            "message-a",
+            "while [ ! -e go ]; do sleep 0.01; done; touch ended-a",
+        ))
+        .unwrap()
+        .expect("the first run starts");
+    assert_eq!(started.recv().unwrap(), Ok(()));
+    assert!(
+        d.daemon
+            .acts
+            .resume(run("message-b", "touch resumed-b"))
+            .unwrap()
+            .is_none(),
+        "the second run queues"
+    );
+}
+
+/// Waits, looking again at each status change and often, until `done`.
+fn until(d: &test_daemon::TestDaemon, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never happened");
+        let seen = d.daemon.status.changes();
+        d.daemon.status.wait_past(
+            seen,
+            std::time::Instant::now() + std::time::Duration::from_millis(20),
+            None,
+        );
+    }
+}
+
+fn outcomes(d: &test_daemon::TestDaemon, delivery: &str) -> Vec<String> {
+    let reader = d.daemon.reads.reader().unwrap();
+    reader.delivery(delivery).unwrap().unwrap().0.events
+}
+
+/// A message queued behind a resumed run is decided only on settled live
+/// state: while a recompute of the live tables has emptied the facts of a
+/// session running by its hook events and its summary is pending, the
+/// message stays queued, no harness starts and nothing is recorded; once
+/// the summary shows the session resumed by hand after the run, its next
+/// hook takes the message (session-control.md, send, concurrency).
+#[test]
+fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:20:00Z"));
+    let ended_at = d.daemon.clock.now_ms();
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", ended_at)
+            .unwrap()
+    };
+    // The transcript last grew at 10:00, past the live window; a hook
+    // event at 10:15 says the session runs.
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:15:00Z",
+        )],
+    );
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Working));
+    let work = tempfile::tempdir().unwrap();
+    queue_behind_a_run(&d, work.path());
+
+    let pause = d.daemon.writer().pause_derive_for_test();
+    let writer = d.daemon.writer();
+    writer
+        .again(polylogue_store::writer::Again::Group("live".into()))
+        .unwrap();
+    let mut seen = false;
+    loop {
+        match writer.recompute_step(1_000).unwrap() {
+            Some(step) if step.group == "live" => seen = true,
+            Some(_) if !seen => {}
+            _ => break,
+        }
+    }
+    let wiped = state().unwrap();
+    assert_eq!(
+        (wiped.view.state, wiped.summary_pending),
+        (LiveState::Ended, true),
+        "the recompute leaves only the transcript's growth"
+    );
+    assert_eq!(super::queued_run(Some(&wiped), ended_at), QueuedRun::Wait);
+    // The first run ends at the clock's 10:20; the session is resumed by
+    // hand a minute later.
+    std::fs::write(work.path().join("go"), "").unwrap();
+    until(&d, || work.path().join("ended-a").exists());
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:21:00Z",
+        )],
+    );
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    pause.release();
+    let resumed_by_hand = "2026-03-01T10:21:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    d.wait_for(|_| state().is_some_and(|s| s.facts.last_at == Some(resumed_by_hand)));
+    assert_eq!(
+        super::queued_run(state().as_ref(), ended_at),
+        QueuedRun::Hook
+    );
+    until(&d, || {
+        crate::mailbox::raised(d.daemon.acts.mail(), &s1()) || !outcomes(&d, "message-b").is_empty()
+    });
+    assert_eq!(
+        (
+            outcomes(&d, "message-b"),
+            d.daemon.acts.handed_out("message-b"),
+            work.path().join("resumed-b").exists(),
+        ),
+        (Vec::<String>::new(), false, false),
+        "the hook takes the message and no harness started"
+    );
+    assert_eq!(claim_ids(&d), ["message-b"]);
+}
+
+/// Right after a resumed run exits, its own recent growth still shows the
+/// session running: the queued message is not handed to a hook that will
+/// never come, and once the run's end is in the index it is resumed
+/// (session-control.md, send, concurrency).
+#[test]
+fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("just resumed", at("2026-03-01T10:05:00Z"));
+    let ended_at = d.daemon.clock.now_ms();
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", ended_at)
+            .unwrap()
+    };
+    let work = tempfile::tempdir().unwrap();
+    queue_behind_a_run(&d, work.path());
+    std::fs::write(work.path().join("go"), "").unwrap();
+    until(&d, || work.path().join("ended-a").exists());
+    // The transcript grew at 10:00, within the live window, and no live
+    // event has said the run ended.
+    let growing = state().unwrap();
+    assert_eq!(
+        (growing.view.state, growing.facts_recorded),
+        (LiveState::Unknown, false)
+    );
+    assert_eq!(super::queued_run(Some(&growing), ended_at), QueuedRun::Wait);
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    // The run's own end arrives.
+    hook_events(
+        &d.config,
+        &[("claude-code", "s1", "SessionEnd", "2026-03-01T10:04:00Z")],
+    );
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Ended));
+    assert_eq!(
+        super::queued_run(state().as_ref(), ended_at),
+        QueuedRun::Resume
+    );
+    until(&d, || {
+        crate::mailbox::raised(d.daemon.acts.mail(), &s1()) || !outcomes(&d, "message-b").is_empty()
+    });
+    assert_eq!(outcomes(&d, "message-b"), ["delivered"]);
+    until(&d, || work.path().join("resumed-b").exists());
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+}
