@@ -197,10 +197,32 @@ fn item(
                 w: value.w.clone(),
                 h: value.h.clone(),
                 author: fact.author.clone(),
-                shows: shows(reader, context, slot)?,
+                shows: match shows(reader, context, slot) {
+                    Ok(shows) => shows,
+                    Err(failure) if ends_the_read(&failure) => return Err(failure),
+                    // One slot whose target cannot be read leaves the rest
+                    // of the page readable, and names why it is not shown.
+                    Err(failure) => SlotContent::Absent {
+                        state: TargetState::Missing,
+                        reason: Some(failure.error.message),
+                    },
+                },
             }),
         },
     })
+}
+
+/// The read's own deadline, its cancellation, the daemon stopping and a
+/// fault of the daemon end the page; any other failure is one slot's.
+fn ends_the_read(failure: &Failure) -> bool {
+    [
+        Code::DeadlineExceeded,
+        Code::Cancelled,
+        Code::ShuttingDown,
+        Code::Internal,
+    ]
+    .iter()
+    .any(|code| code.as_str() == failure.code())
 }
 
 /// What the slot shows now.
@@ -224,6 +246,7 @@ fn shows(
     let Some(target) = slot.about() else {
         return Ok(SlotContent::Absent {
             state: TargetState::Missing,
+            reason: None,
         });
     };
     let card = slot.slot.form == Some(SlotForm::Card);
@@ -243,6 +266,7 @@ fn shows(
             },
             None => SlotContent::Absent {
                 state: TargetState::Waiting,
+                reason: None,
             },
         }),
         // A name no page carries is a wanted page: the slot waits for it.
@@ -265,6 +289,7 @@ fn shows(
             }
             None => SlotContent::Absent {
                 state: TargetState::Waiting,
+                reason: None,
             },
         }),
         other => Ok(SlotContent::Card {
@@ -292,6 +317,7 @@ fn annotation(
             } else {
                 TargetState::Waiting
             },
+            reason: None,
         });
     };
     let fact = found.fact;
@@ -339,6 +365,7 @@ fn excerpt(
     if found.is_none() {
         return Ok(SlotContent::Absent {
             state: TargetState::Waiting,
+            reason: None,
         });
     }
     let seen = slot
@@ -399,12 +426,7 @@ fn rows(
     let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(context));
     let answer = match crate::daemon::query::page(reader, ask) {
         Ok(answer) => answer,
-        Err(failure)
-            if [Code::DeadlineExceeded.as_str(), Code::Cancelled.as_str()]
-                .contains(&failure.code()) =>
-        {
-            return Err(failure);
-        }
+        Err(failure) if ends_the_read(&failure) => return Err(failure),
         Err(failure) => {
             return Ok(ValueState::Error {
                 reason: failure.error.message,

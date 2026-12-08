@@ -50,8 +50,15 @@ fn printed(page: &RevisionReference) -> String {
     Reference::Page(page.clone()).to_string()
 }
 
-/// The page a reference names, which must not be withdrawn to be written.
+/// The page a write names: the page itself, not one revision of its record,
+/// and not withdrawn.
 fn stored(reader: &Reader<'_>, page: &RevisionReference) -> Result<Option<StoredPage>, Failure> {
+    if page.revision.is_some() {
+        return Err(Failure::bad_request(format!(
+            "{} names one revision of a page record, which is read; a write names the page",
+            printed(page)
+        )));
+    }
     let found = reader.page(page)?;
     if let Some(found) = &found
         && found.current.is_none()
@@ -62,6 +69,23 @@ fn stored(reader: &Reader<'_>, page: &RevisionReference) -> Result<Option<Stored
         )));
     }
     Ok(found)
+}
+
+/// The rows an annotation is about, each page among them by its root: the
+/// form every stored reference to a page holds, so a rename breaks none. A
+/// name no page has stays as written and attaches when the page is made.
+pub(crate) fn stored_references(
+    rows: &[Reference],
+    reader: &Reader<'_>,
+) -> Result<Vec<Reference>, Failure> {
+    rows.iter()
+        .map(|row| match row {
+            Reference::Page(page) if page.revision.is_none() => Ok(reader
+                .page(page)?
+                .map_or_else(|| row.clone(), |found| page_reference(&found.root))),
+            other => Ok(other.clone()),
+        })
+        .collect()
 }
 
 /// A name a new page may take.
@@ -461,13 +485,17 @@ pub(crate) fn save_options(step: &SaveStep) -> Option<&'static str> {
 /// one thing as another.
 fn form_of(target: &Reference, asked: Option<&str>) -> Result<Option<SlotForm>, Failure> {
     let (default, others) = SlotForm::of(target);
+    let shown = match target {
+        Reference::Query { .. } => "a live question".to_owned(),
+        other => other.to_string(),
+    };
     let asked = asked
         .map(|name| {
             SlotForm::from_name(name)
                 .filter(|form| *form == default || others.contains(form))
                 .ok_or_else(|| {
                     Failure::bad_value(format!(
-                        "--as {name:?}: {target} shows as {}",
+                        "--as {name:?}: {shown} shows as {}",
                         std::iter::once(default)
                             .chain(others.iter().copied())
                             .map(SlotForm::as_str)
@@ -490,8 +518,13 @@ fn form_of(target: &Reference, asked: Option<&str>) -> Result<Option<SlotForm>, 
     if !rendered {
         return Err(not_built(
             &format!(
-                "showing {target} as {} (place it with --as card)",
-                form.as_str()
+                "showing {shown} as {}{}",
+                form.as_str(),
+                if matches!(target, Reference::Query { .. }) {
+                    ""
+                } else {
+                    " (place it with --as card)"
+                }
             ),
             "pages.md#forms",
         )
@@ -527,18 +560,16 @@ pub(crate) fn save(
         h: step.h,
         ..Shown::default()
     };
-    if step.live {
-        let question = match &selection.given {
-            super::LineSubject::Query(text) => text.clone(),
-            super::LineSubject::Reference(reference @ Reference::Query { .. }) => {
-                reference.to_string()
-            }
-            _ => {
-                return Err(Failure::bad_request(
-                    "save page:NAME --live places a question: select a query, not rows",
-                ));
-            }
-        };
+    let question = match (&selection.given, step.live) {
+        (super::LineSubject::Query(text), true) => Some(text.clone()),
+        (_, true) => {
+            return Err(Failure::bad_request(
+                "save page:NAME --live places a question: select a query, not rows",
+            ));
+        }
+        (_, false) => None,
+    };
+    if let Some(question) = question {
         if step.fixed {
             return Err(Failure::bad_request(
                 "a live query slot runs at each read; --fixed does not apply to it",
@@ -594,6 +625,11 @@ pub(crate) fn save(
 /// page has stays as written and attaches when the page is made.
 fn target(reader: &Reader<'_>, row: &Reference, fixed: bool) -> Result<Reference, Failure> {
     Ok(match row {
+        Reference::Query { .. } => {
+            return Err(Failure::bad_request(format!(
+                "{row} goes on a page as a question: select it alone, with --live"
+            )));
+        }
         Reference::Annotation(revision) => {
             let found = reader
                 .annotation(revision)?
@@ -614,11 +650,7 @@ fn target(reader: &Reader<'_>, row: &Reference, fixed: bool) -> Result<Reference
                 }
             })
         }
-        Reference::Page(page) if page.revision.is_none() => match reader.page(page)? {
-            Some(found) => page_reference(&found.root),
-            None => row.clone(),
-        },
-        other => other.clone(),
+        other => stored_references(std::slice::from_ref(other), reader)?.remove(0),
     })
 }
 
@@ -642,9 +674,28 @@ pub(crate) fn edit(
             "--key {name:?} is not a page name: use lowercase words joined by `-`, grouped by `/`"
         )));
     }
-    let current = stored(&call.reader()?, page)?
+    let reader = call.reader()?;
+    let current = stored(&reader, page)?
         .and_then(|found| found.current)
         .ok_or_else(|| Failure::not_found(format!("no page {}", printed(page))))?;
+    if let Some(name) = &step.key {
+        let named = RevisionReference {
+            root: name.clone(),
+            revision: None,
+        };
+        // A name a page carried before a rename is free; a current page's
+        // is not.
+        if reader.page(&named)?.is_some_and(|other| {
+            other.root != current.fact.root
+                && other.current.is_some()
+                && other.earlier_name.is_none()
+        }) {
+            return Err(Failure::conflict(format!(
+                "page:{name} is another page; a page is renamed to a name no page has"
+            )));
+        }
+    }
+    drop(reader);
     let value = match &step.text {
         None => Change::Keep,
         Some(title) => {

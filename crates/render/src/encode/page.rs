@@ -36,11 +36,20 @@ pub(crate) fn absent_text(state: TargetState) -> &'static str {
     match state {
         TargetState::Waiting => "? waiting: not stored yet",
         TargetState::Withdrawn => "withdrawn",
-        TargetState::Missing => "nothing to show",
+        TargetState::Missing => "✗ not shown",
         TargetState::Changed => "≠ source changed",
         TargetState::Current => "✓",
         TargetState::Outside => "○ outside, not checked",
     }
+}
+
+/// The line of a slot whose target cannot be shown.
+pub(crate) fn absent_line(reference: &str, state: TargetState, reason: Option<&str>) -> String {
+    let mut line = format!("{reference} · {}", absent_text(state));
+    if let Some(reason) = reason {
+        line.push_str(&format!(": {reason}"));
+    }
+    line
 }
 
 /// The line under an excerpt: who wrote the quoted text, where and when,
@@ -168,11 +177,11 @@ impl<W: Write> Encoder<'_, W> {
                     _ => self.line("the query has no answer")?,
                 }
             }
-            SlotContent::Absent { state } => {
-                self.line(&format!(
-                    "{} · {}",
-                    item.source.reference,
-                    absent_text(*state)
+            SlotContent::Absent { state, reason } => {
+                self.line(&absent_line(
+                    &item.source.reference,
+                    *state,
+                    reason.as_deref(),
                 ))?;
             }
         }

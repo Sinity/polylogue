@@ -464,13 +464,15 @@ pub fn rule(id: FieldId) -> Rule {
         PagesBrief => Rule::NONE.sql("json_extract({r}.value,'$.brief')"),
         PagesTemplate => Rule::NONE.sql("json_extract({r}.value,'$.template')"),
         PagesSlots => Rule::NONE.sql(super::units::PAGE_SLOT_COUNT),
-        PagesLastChange => Rule::NONE.sql_fn(super::units::page_last_change),
+        PagesLastChange => Rule::NONE.sql(super::units::PAGE_LAST_CHANGE),
         PagesRoot => Rule::NONE.sql("{r}.root"),
         PagesAuthor => Rule::NONE.sql("{r}.author"),
         PagesShows => Rule::NONE.custom(custom::pages::shows),
         PagesSince => Rule::NONE.custom(custom::since),
         PagesUntil => Rule::NONE.custom(custom::until),
-        PagesMonthDay => Rule::NONE.sql("pl_month_day({r}.created_at)"),
+        PagesMonthDay => Rule::NONE.sql_fn(|a| {
+            format!("pl_month_day({})", a.expand(super::units::PAGE_LAST_CHANGE))
+        }),
         SlotsId => Rule::NONE.sql("{r}.id"),
         SlotsReference => Rule::NONE.sql("pl_reference('annotation',{r}.root,{r}.id)"),
         SlotsRoot => Rule::NONE.sql("{r}.root"),

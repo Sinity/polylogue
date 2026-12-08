@@ -556,6 +556,11 @@ fn wanted_pages_sections_and_refusals() {
         pages.rows("count-again", "slots where page:sections").len(),
         3
     );
+    // It holds the page by its root, as every stored reference does.
+    assert_eq!(
+        pages.rows("about", "annotations where kind:question | fields about"),
+        [json!({"about": "page:first-1.1"})]
+    );
 
     // Two sections may share a title; naming that title is then ambiguous
     // and writes nothing.
@@ -613,6 +618,27 @@ fn wanted_pages_sections_and_refusals() {
             json!({"verb": "note", "text": "T", "as": "heading"}),
             "bad_request",
             "note --as heading writes on a page: select page:NAME",
+        ),
+        (
+            "live-form",
+            "sessions where origin:codex",
+            json!({"verb": "save", "name": "page:sections", "live": true, "as": "chart"}),
+            "not_built",
+            "showing a live question as chart is not built yet; docs/pages.md#forms designs it",
+        ),
+        (
+            "revision",
+            "page:first-1.1@first-1.1",
+            json!({"verb": "note", "text": "T", "as": "heading"}),
+            "bad_request",
+            "page:first-1.1@first-1.1 names one revision of a page record, which is read; a write names the page",
+        ),
+        (
+            "taken-name",
+            "page:sections",
+            json!({"verb": "edit", "key": "flaky-ci"}),
+            "conflict",
+            "page:flaky-ci is another page; a page is renamed to a name no page has",
         ),
         (
             "save-option",

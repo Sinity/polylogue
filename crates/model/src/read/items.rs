@@ -399,9 +399,11 @@ pub enum SlotContent {
         table: ValueState<SlotTable>,
     },
     /// The target cannot be shown: it is not stored yet (for a page, a red
-    /// link) or it was withdrawn.
+    /// link), it was withdrawn, or reading it failed for the stated reason.
     Absent {
         state: crate::annotation::TargetState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 

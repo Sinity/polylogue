@@ -1424,13 +1424,14 @@ fn slot_link(a: &Aliases, role: &str) -> String {
     ))
 }
 
-pub(crate) fn page_last_change(a: &Aliases) -> String {
-    a.expand(
-        "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL \
-         SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation \
-         WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)",
-    )
+/// When a page last changed: the newest write of its record or of a slot
+/// placed on it.
+macro_rules! page_last_change {
+    () => {
+        "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)"
+    };
 }
+pub(crate) const PAGE_LAST_CHANGE: &str = page_last_change!();
 
 pub(crate) fn slot_page(a: &Aliases) -> String {
     page_name(&slot_link(a, "slot_of"))
@@ -1485,15 +1486,15 @@ static PAGES: UnitSpec = UnitSpec {
         ("brief", T("json_extract({r}.value,'$.brief')"), Text),
         ("template", T("json_extract({r}.value,'$.template')"), Text),
         ("slots", T(PAGE_SLOT_COUNT), Number),
-        ("last_change", Expr::Fn(page_last_change), Time),
+        ("last_change", T(PAGE_LAST_CHANGE), Time),
         ("root", T("{r}.root"), Text),
     ],
-    time: "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)",
+    time: PAGE_LAST_CHANGE,
     newest_first: true,
     session_order: false,
     order: None,
-    since: Some("{r}.created_at>={v}"),
-    until: Some("{r}.created_at<{v}"),
+    since: Some(concat!(page_last_change!(), ">={v}")),
+    until: Some(concat!(page_last_change!(), "<{v}")),
     session_pk: "",
     session_scope: None,
     search: Search::Substring("json_extract({r}.value,'$.title')"),

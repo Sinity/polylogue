@@ -156,6 +156,16 @@ fn page() -> ReadDocument {
             operator(),
             SlotContent::Absent {
                 state: polylogue_model::annotation::TargetState::Waiting,
+                reason: None,
+            },
+        ),
+        slot(
+            "s8",
+            "span:message:codex:m1#c=900-950",
+            operator(),
+            SlotContent::Absent {
+                state: polylogue_model::annotation::TargetState::Missing,
+                reason: Some("the span ends after its text".into()),
             },
         ),
     ];
@@ -213,6 +223,9 @@ slot annotation:s6 · placed by operator
 page:not-yet · ? waiting: not stored yet
 slot annotation:s7 · placed by operator
 
+span:message:codex:m1#c=900-950 · ✗ not shown: the span ends after its text
+slot annotation:s8 · placed by operator
+
 ";
 
 #[test]
@@ -269,7 +282,7 @@ slot annotation:s1 · placed by operator
 fn a_page_in_html_keeps_archived_markup_inert() {
     let html = encoded(Format::Html);
     let slots: Vec<&str> = html.split("<div class=\"page-slot\"").skip(1).collect();
-    assert_eq!(slots.len(), 8);
+    assert_eq!(slots.len(), 9);
     assert_eq!(
         slots[0].split("</div>").next().unwrap(),
         " data-slot=\"annotation:h1\" data-position=\"V\"><h3>Evidence</h3><p class=\"slot-reference\"><code>annotation:h1</code></p>"

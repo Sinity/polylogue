@@ -228,9 +228,9 @@ fn each(
     let query = selection
         .query_text()
         .ok_or_else(|| Failure::bad_request("a write needs rows"))?;
-    let resolved = selection.references()?.to_vec();
-    let targets = resolved.len();
     let reader = call.reader()?;
+    let resolved = super::page::stored_references(selection.references()?, &reader)?;
+    let targets = resolved.len();
     let all_tagged = if annotation.kind == AnnotationKind::Tag {
         let value = annotation
             .value

@@ -1,7 +1,7 @@
 //! A page's slots as HTML, in the linear layout. Page text is rendered as
 //! Markdown with raw HTML disabled, like every text the archive holds.
 use super::*;
-use crate::encode::page::{absent_text, cell_text, source_line};
+use crate::encode::page::{absent_line, cell_text, source_line};
 
 pub(super) fn slot(
     item: &ReadItem,
@@ -45,8 +45,8 @@ pub(super) fn slot(
                         _ => { p class="error" { "the query has no answer" } },
                     }
                 },
-                SlotContent::Absent { state } => {
-                    aside class="indicator" { code { (&item.source.reference) } " · " (absent_text(*state)) }
+                SlotContent::Absent { state, reason } => {
+                    aside class="indicator" { (absent_line(&item.source.reference, *state, reason.as_deref())) }
                 },
             }
             p class="slot-reference" { code { (&slot.slot) } }
