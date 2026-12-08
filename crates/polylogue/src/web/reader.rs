@@ -30,13 +30,18 @@ async fn render(
     let row = row();
     let request = match super::api::get_request(row, parameters) {
         Ok(request) => request,
-        Err(failure) => return failed_with(&failure),
+        Err(failure) => return failed_with(&status_strip(web, lifetime).await, &failure),
     };
     let caller = lifetime.caller(
         &Default::default(),
         lifetime.authorship(&web.daemon.callers, false),
     );
-    let (answer, step_status) = match super::api::execute(web, request.clone(), caller).await {
+    let (strip, reply) = tokio::join!(
+        status_strip(web, lifetime),
+        super::api::execute(web, request.clone(), caller)
+    );
+    let strip = &strip;
+    let (answer, step_status) = match reply {
         super::api::HttpReply::Answer(answer, step_status) => (*answer, step_status),
         super::api::HttpReply::Stream(response) => return response,
     };
@@ -44,7 +49,12 @@ async fn render(
     let mut answer = browser_response(answer, &web.daemon.archive.root);
     let line = match answer.value().map(LineAnswer::deserialize).transpose() {
         Ok(line) => line,
-        Err(error) => return failed_with(&Failure::new(FailureKind::Internal, error.to_string())),
+        Err(error) => {
+            return failed_with(
+                strip,
+                &Failure::new(FailureKind::Internal, error.to_string()),
+            );
+        }
     };
     // A single failed step is the failure of this view, with the line's details.
     if let Some(LineAnswer::Steps(steps)) = &line
@@ -55,7 +65,7 @@ async fn render(
     }
     let cli = match declarations.cli_command(&request) {
         Ok(cli) => cli,
-        Err(failure) => return failed_with(&failure),
+        Err(failure) => return failed_with(strip, &failure),
     };
     if let Some(LineAnswer::Steps(steps)) = &line
         && steps.steps.len() == 1
@@ -67,7 +77,10 @@ async fn render(
         let rows: Rows = match Rows::deserialize(&request.arguments) {
             Ok(rows) => rows,
             Err(error) => {
-                return failed_with(&Failure::new(FailureKind::Internal, error.to_string()));
+                return failed_with(
+                    strip,
+                    &Failure::new(FailureKind::Internal, error.to_string()),
+                );
             }
         };
         // A page past the start names where it starts, so another view of
@@ -86,10 +99,10 @@ async fn render(
         return match polylogue_render::web::read(page, declarations, &request, |view| {
             view_url(declarations, &request, rows.clone(), view, place.as_deref())
         }) {
-            Ok(html) => answer_page(&[(&answer, &cli)], || html),
+            Ok(page) => answer_page(strip, &[(&answer, &cli)], || page),
             Err(failure) => {
                 answer.outcome = command_surface::Outcome::Error(failure);
-                answer_page(&[(&answer, &cli)], String::new)
+                answer_page(strip, &[(&answer, &cli)], no_view)
             }
         };
     }
@@ -118,7 +131,7 @@ async fn render(
                 }
                 _ => None,
             };
-            let mut response = answer_page(&[(&answer, &cli)], || match &listing {
+            let mut response = answer_page(strip, &[(&answer, &cli)], || match &listing {
                 Some((selection, paging)) => {
                     pages::search(selection, &answer.value().unwrap()["reply"], paging, &text)
                 }
@@ -136,7 +149,7 @@ async fn render(
         }
         Err(failure) => {
             answer.outcome = command_surface::Outcome::Error(failure);
-            answer_page(&[(&answer, &cli)], String::new)
+            answer_page(strip, &[(&answer, &cli)], no_view)
         }
     }
 }
@@ -197,6 +210,7 @@ async fn object(
         .any(|(name, _)| matches!(name.as_str(), "target" | "selection" | "steps"))
     {
         return failed(
+            &status_strip(web, lifetime).await,
             StatusCode::BAD_REQUEST,
             "bad_request",
             "the object URL already supplies selection and its read step",
@@ -252,11 +266,17 @@ pub(super) async fn annotation(
             object(&web, &lifetime, reference.to_string(), parameters).await
         }
         Ok(_) => failed(
+            &status_strip(&web, &lifetime).await,
             StatusCode::BAD_REQUEST,
             "bad_request",
             "an annotation URL requires its natural reference",
         ),
-        Err(error) => failed(StatusCode::BAD_REQUEST, "bad_request", &error.to_string()),
+        Err(error) => failed(
+            &status_strip(&web, &lifetime).await,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            &error.to_string(),
+        ),
     }
 }
 

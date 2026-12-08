@@ -84,7 +84,7 @@ fn http_get(server: &crate::web::Server, path: &str) -> std::net::TcpStream {
 fn sql_path(deadline: &str) -> String {
     format!(
         "/api/v1/dev/sql?statement={}&deadline={deadline}",
-        polylogue_render::html::encode_path_segment(ENDLESS)
+        web_shell::encode_url_component(ENDLESS)
     )
 }
 

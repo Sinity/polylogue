@@ -93,9 +93,9 @@ pub fn http_url(
             };
             url.push(if first { '?' } else { '&' });
             first = false;
-            url.push_str(&crate::html::encode_path_segment(name));
+            url.push_str(&web_shell::encode_url_component(name));
             url.push('=');
-            url.push_str(&crate::html::encode_path_segment(&value));
+            url.push_str(&web_shell::encode_url_component(&value));
         }
     }
     Ok(url)

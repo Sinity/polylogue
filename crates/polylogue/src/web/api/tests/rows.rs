@@ -225,10 +225,7 @@ fn http_get_cursor_continues_read() {
                 .as_str()
                 .expect("read continuation carries its step cursor");
             assert!(cursors.insert(cursor.to_owned()), "repeated continuation");
-            uri = format!(
-                "{base}&cursor={}",
-                polylogue_render::html::encode_path_segment(cursor)
-            );
+            uri = format!("{base}&cursor={}", web_shell::encode_url_component(cursor));
         }
         assert!(!cursors.is_empty(), "the read must span pages");
         assert!(partial.is_empty(), "the read ended within an item");

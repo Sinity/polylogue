@@ -9,41 +9,98 @@ use polylogue_model::{
     read::{ReadPage, ReadyCall, View},
 };
 
+/// The navigation's sections, for the one a view belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Home,
+    Search,
+    Cost,
+}
+
+/// One view's content for the shared frame: every route renders through
+/// this, so the header, the footer command and the status strip are drawn
+/// one way.
+pub struct Page {
+    pub title: String,
+    /// The query field's text.
+    pub query: String,
+    /// The command line that reproduces the view.
+    pub command: String,
+    /// The MCP tool call that reproduces the view.
+    pub tool_call: Option<String>,
+    pub section: Option<Section>,
+    pub body: Markup,
+    pub left: Option<Markup>,
+    pub inspector: Option<Markup>,
+}
+
+impl Page {
+    pub fn new(title: &str, query: &str, command: &str, body: Markup) -> Self {
+        Self {
+            title: title.to_owned(),
+            query: query.to_owned(),
+            command: command.to_owned(),
+            tool_call: None,
+            section: None,
+            body,
+            left: None,
+            inspector: None,
+        }
+    }
+
+    pub fn in_section(mut self, section: Section) -> Self {
+        self.section = Some(section);
+        self
+    }
+
+    /// The page as a document, with `status` in the frame's status strip.
+    pub fn render(&self, status: &Markup) -> String {
+        let mut frame = web_shell::Frame::new(
+            web_shell::Product::Polylogue,
+            &self.title,
+            "/search",
+            &self.command,
+        );
+        frame.query = &self.query;
+        frame.tool_call = self.tool_call.as_deref().map(Into::into);
+        let navigation = navigation(self.section);
+        frame.navigation = &navigation;
+        frame.status = status.clone();
+        frame.left = self.left.clone();
+        frame.inspector = self.inspector.clone();
+        crate::terminal::escape(
+            &frame
+                .render(&self.body, &|body: &Markup| body.clone())
+                .into_string(),
+        )
+    }
+}
+
 pub fn read(
     page: &ReadPage,
     table: &OperationDeclarations,
     request: &RunnableRequest,
     view_url: impl Fn(View) -> Result<String, Failure>,
-) -> Result<String, Failure> {
+) -> Result<Page, Failure> {
     let title = page
         .document
         .header
         .title
         .value()
         .map_or(page.document.header.target.as_str(), String::as_str);
-    let mut frame = web_shell::Frame::for_request(
-        web_shell::Product::Polylogue,
-        title,
-        "/search",
-        table,
-        request,
-    )?;
+    let command = table.cli_command(request)?;
     let selection = request
         .arguments
         .str("selection")
         .unwrap_or(&page.snapshot.query);
-    let selection_display = field_text(selection);
-    frame.query = &selection_display;
-    frame.navigation = navigation_entries();
-    frame.status = caught_up(&page.snapshot.missing);
     let body = html! {
-        (missing_notice(&page.snapshot.missing, &frame.command))
+        (missing_notice(&page.snapshot.missing, &command))
         @let views = views_for(&page.document.header);
         @if views.len() > 1 { nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
         (jumps(&page.document.header))
-        (navigation(page, table)?)
+        (paging(page, table)?)
         (crate::html::document(&page.document, Some(table))?)
-        (navigation(page, table)?)
+        (paging(page, table)?)
         details class="read-position" { summary { "Recorded read position" } dl {
             dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
             dt { "Index" } dd { (page.snapshot.read_position.index) }
@@ -54,11 +111,12 @@ pub fn read(
             dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
         } }
     };
-    Ok(crate::terminal::escape(
-        &frame
-            .render(&body, &|body: &Markup| body.clone())
-            .into_string(),
-    ))
+    let mut page = Page::new(title, &field_text(selection), &command, body);
+    page.tool_call = table
+        .follow_up(command_surface::Via::Mcp, request)
+        .ok()
+        .map(|call| field_text(&call));
+    Ok(page)
 }
 /// The views the page's target can be read in, as docs/reading.md gives
 /// what each view reads, with the page's own view always among them: the
@@ -100,19 +158,23 @@ fn views_for(header: &polylogue_model::read::ReadHeader) -> Vec<View> {
         .filter(|view| fitting.contains(view) || *view == header.view)
         .collect()
 }
-/// The selection for the query field: as it was sent, so that sending the
-/// field unchanged asks the same question. Only a character a field cannot
-/// show (a control, a direction override) is written as its `\uXXXX` escape.
+/// Text for the query field and the footer's MCP call: as it was sent, so
+/// that sending it unchanged asks the same question. Only a character a
+/// page cannot show (a control, a direction override) is written as its
+/// `\uXXXX` escape, which the query language and JSON both read back.
 fn field_text(selection: &str) -> String {
     use std::fmt::Write as _;
     let mut text = String::with_capacity(selection.len());
     let mut one = [0; 4];
+    let mut units = [0; 2];
     for c in selection.chars() {
         let shown: &str = c.encode_utf8(&mut one);
         if crate::terminal::escape(shown).as_str() == shown {
             text.push(c);
         } else {
-            let _ = write!(text, "\\u{:04x}", c as u32);
+            for unit in c.encode_utf16(&mut units) {
+                let _ = write!(text, "\\u{unit:04x}");
+            }
         }
     }
     text
@@ -130,9 +192,9 @@ fn jumps(header: &polylogue_model::read::ReadHeader) -> Markup {
         return html! {};
     }
     let session = session.to_string();
-    let page = format!("/s/{}", crate::html::encode_path_segment(&session));
+    let page = format!("/s/{}", web_shell::encode_url_component(&session));
     let view = header.view.name();
-    let search = |query: String| format!("/search?q={}", crate::html::encode_path_segment(&query));
+    let search = |query: String| format!("/search?q={}", web_shell::encode_url_component(&query));
     html! { nav class="read-jumps" aria-label="Places in this session" {
         a href=(format!("{page}?view={view}")) { "Start" }
         a href=(format!("{page}?view={view}&last={LATEST_MESSAGES}")) { "Latest" }
@@ -150,7 +212,7 @@ fn jumps(header: &polylogue_model::read::ReadHeader) -> Markup {
 }
 /// How many messages the Latest link reads.
 const LATEST_MESSAGES: u64 = 20;
-fn navigation(page: &ReadPage, table: &OperationDeclarations) -> Result<Markup, Failure> {
+fn paging(page: &ReadPage, table: &OperationDeclarations) -> Result<Markup, Failure> {
     Ok(html! { nav class="paging" aria-label="Content pages" {
         @if let Some(call)=&page.document.footer.previous { (paging_link(call,"Previous",false,table)?) }
         @if let Some(call)=&page.document.footer.next { (paging_link(call,"Next",true,table)?) }
@@ -171,37 +233,20 @@ fn paging_link(
         }
     })
 }
-/// Whether the archive this page was read from had caught up.
-fn caught_up(missing: &[Missing]) -> Markup {
-    html! { @if polylogue_model::missing::degrades(missing) {
-        span data-state="behind" { "Catching up" }
-    } @else {
-        span data-state="current" { "Up to date" }
-    } }
-}
-/// Product destinations shared by every frame, independent of archived data.
-pub fn navigation_entries() -> &'static [web_shell::Navigation<'static>] {
-    const ENTRIES: [web_shell::Navigation<'static>; 3] = [
-        web_shell::Navigation {
-            label: "Home",
-            href: "/",
-            key: 'h',
-            current: false,
-        },
-        web_shell::Navigation {
-            label: "Search",
-            href: "/search",
-            key: 's',
-            current: false,
-        },
-        web_shell::Navigation {
-            label: "Cost and usage",
-            href: "/cost",
-            key: 'c',
-            current: false,
-        },
-    ];
-    &ENTRIES
+/// The sections the web serves, with the one this view belongs to marked.
+/// A section's key is its letter after `g`.
+fn navigation(current: Option<Section>) -> [web_shell::Navigation<'static>; 3] {
+    [
+        (Section::Home, "Home", "/", 'h'),
+        (Section::Search, "Search", "/search", 's'),
+        (Section::Cost, "Cost", "/cost", 'c'),
+    ]
+    .map(|(section, label, href, key)| web_shell::Navigation {
+        label,
+        href,
+        key,
+        current: current == Some(section),
+    })
 }
 
 fn missing_notice(missing: &[Missing], command: &str) -> Markup {

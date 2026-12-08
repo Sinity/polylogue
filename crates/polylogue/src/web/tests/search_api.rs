@@ -1,8 +1,8 @@
 //! Search operations use the same answers on the socket, HTTP and MCP.
 //! Blocking surfaces run outside the runtime used for HTTP exchanges.
 use super::*;
-use polylogue_render::html::encode_path_segment as enc;
 use serde_json::{Value, json};
+use web_shell::encode_url_component as enc;
 
 /// The rows of a query that matches something.
 fn data(r: &Reader, text: &str, cursor: Option<String>) -> Value {
