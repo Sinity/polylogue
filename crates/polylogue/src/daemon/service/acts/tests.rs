@@ -1067,9 +1067,9 @@ fn restart_over_an_empty_index(d: &mut test_daemon::TestDaemon) {
 
 /// A session the index does not know yet has not ended: a message pending
 /// to a running session across a restart that rebuilds the index stays
-/// pending with its flag raised, and one to a session that did end is
-/// recorded `not_sent` once the index has caught up (session-control.md,
-/// the mailbox).
+/// pending with its flag raised, and one to a session whose hook events
+/// say it ended is recorded `not_sent` once the index has caught up
+/// (session-control.md, the mailbox).
 #[test]
 fn a_start_over_an_empty_index_ends_no_message_to_a_running_session() {
     let mut running = test_daemon::start_with_clock("running", at("2026-03-01T10:05:00Z"));
@@ -1085,6 +1085,10 @@ fn a_start_over_an_empty_index_ends_no_message_to_a_running_session() {
     assert_eq!(claim_ids(&running), ["message-a"]);
 
     let mut ended = test_daemon::start_with_clock("ended", at("2026-03-02T10:00:00Z"));
+    hook_events(
+        &ended.config,
+        &[("claude-code", "s1", "SessionEnd", "2026-03-01T10:01:00Z")],
+    );
     prepared(&ended, "message-b", "second");
     crate::mailbox::raise(ended.daemon.acts.mail(), &s1()).unwrap();
     restart_over_an_empty_index(&mut ended);
@@ -1104,4 +1108,148 @@ fn a_start_over_an_empty_index_ends_no_message_to_a_running_session() {
     assert_eq!(row.events, ["not_sent"]);
     drop(reader);
     assert!(!crate::mailbox::raised(ended.daemon.acts.mail(), &s1()));
+}
+
+/// Appends hook events to the home's hook spool, as installed hooks write
+/// them: each `(provider, native session, event, time)`.
+fn hook_events(config: &polylogue_engine::Config, events: &[(&str, &str, &str, &str)]) {
+    use std::io::Write as _;
+    let spool = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    std::fs::create_dir_all(&spool).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spool.join("session-events.ndjson"))
+        .unwrap();
+    for (provider, session, event, at) in events {
+        let at_ns = at.parse::<jiff::Timestamp>().unwrap().as_nanosecond();
+        let line = json!({"at_ns": at_ns.to_string(), "event": event, "provider": provider,
+            "session_id": session, "payload": {"session_id": session}});
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+/// Live state that is absent or being recomputed says nothing about a
+/// session's end: while a recompute of the live tables has emptied the
+/// live facts and their summaries are not yet computed again, a session
+/// running by its hook events, whose transcript last grew long ago, keeps
+/// its pending message and raised flag, and its hosted connection
+/// (session-control.md, the mailbox).
+#[test]
+fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:30:00Z"));
+    let now = d.daemon.config.requests.now().unix_ms();
+    // Transcripts last grew at 10:00, past the live window; hook events at
+    // 10:25 say both sessions run.
+    let rollouts = d.home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    std::fs::write(
+        rollouts.join("rollout-2026-03-01T10-00-00-t1.jsonl"),
+        [
+            json!({"timestamp": "2026-03-01T10:00:00Z", "type": "session_meta",
+                "payload": {"id": "t1", "cwd": "/home/op/project"}}),
+            json!({"timestamp": "2026-03-01T10:00:00Z", "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "hosted work"}]}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>(),
+    )
+    .unwrap();
+    hook_events(
+        &d.config,
+        &[
+            (
+                "claude-code",
+                "s1",
+                "UserPromptSubmit",
+                "2026-03-01T10:25:00Z",
+            ),
+            ("codex", "t1", "UserPromptSubmit", "2026-03-01T10:25:00Z"),
+        ],
+    );
+    let state = |session: &str| {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state(session, now)
+            .unwrap()
+    };
+    let hosted = SessionId::parse("codex:t1").unwrap();
+    d.wait_for(|_| {
+        [s1(), hosted.clone()].iter().all(|session| {
+            state(&session.to_string()).is_some_and(|s| s.view.state == LiveState::Working)
+        })
+    });
+    // Hosting `codex:t1`: the fixture app-server's first thread is `t1`.
+    let fixture = hosted_codex(&d);
+    let request_id = polylogue_store::user_writes::new_request_id();
+    let work = tempfile::tempdir().unwrap();
+    let source = s1();
+    let started = crate::test_answers::json(
+        super::resume_in(
+            &d.daemon,
+            &invocation(&d),
+            &Continuation {
+                request_id: &request_id,
+                source: &source,
+                harness: "codex",
+                cwd: Some(work.path()),
+                at: None,
+                stop_source: false,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(started["session"], "codex:t1");
+    assert_eq!(turns(fixture.path()).len(), 1);
+    prepared(&d, "message-a", "first");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    finish_ended(&d.daemon, now, false);
+    assert_eq!(
+        d.daemon.acts.hosted_sessions(),
+        std::slice::from_ref(&hosted)
+    );
+    assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+
+    // Hold the summaries, so nothing fills the live facts again, and
+    // recompute the live tables as `dev recompute live` does.
+    let pause = d.daemon.writer().pause_derive_for_test();
+    let writer = d.daemon.writer();
+    writer
+        .again(polylogue_store::writer::Again::Group("live".into()))
+        .unwrap();
+    let mut seen = false;
+    loop {
+        match writer.recompute_step(1_000).unwrap() {
+            Some(step) if step.group == "live" => seen = true,
+            Some(_) if !seen => {}
+            _ => break,
+        }
+    }
+    let wiped = state("claude-code:s1").unwrap();
+    assert_eq!(
+        (wiped.facts.last_at, wiped.view.state),
+        (None, LiveState::Ended),
+        "the recompute leaves only the transcript's growth"
+    );
+    assert!(!d.daemon.status_snapshot.catching_up());
+    finish_ended(&d.daemon, now, false);
+    assert_eq!(
+        (
+            crate::mailbox::raised(d.daemon.acts.mail(), &s1()),
+            d.daemon.acts.hosted_sessions(),
+        ),
+        (true, vec![hosted]),
+        "the flag stays raised and the host is kept"
+    );
+    // Once the summaries run again, no outcome was recorded meanwhile.
+    pause.release();
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    let reader = d.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-a").unwrap().unwrap();
+    assert_eq!(row.events, Vec::<String>::new());
 }

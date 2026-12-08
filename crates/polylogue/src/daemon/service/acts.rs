@@ -1155,13 +1155,17 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     // ended. Pending sessions keep their flags raised, so the sweep after
     // the catch-up decides them.
     let index_current = !d.status_snapshot.catching_up();
+    // Even then a session has stopped only by its recorded live facts
+    // (`LiveSession::stopped`). Mail is pending only through the hook
+    // channel, which needs hook facts when it is sent, so absent facts mean
+    // emptied by a recompute or not computed yet, never an end.
     // A hosted session that ended needs no connection or record.
     if index_current {
         for session in d.acts.hosted_sessions() {
             let ended = match reader.live_state(&session.to_string(), now) {
-                Ok(state) => {
-                    state.is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Ended)
-                }
+                Ok(state) => state.is_some_and(|s| {
+                    s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
+                }),
                 Err(error) => {
                     d.acts
                         .mailbox_failed(&format!("read live state for {session}"), error);
@@ -1202,7 +1206,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             }
         };
         let state = match reader.live_state(&session, now) {
-            Ok(state) => state.map(|s| s.view.state),
+            Ok(state) => state,
             Err(error) => {
                 d.acts
                     .mailbox_failed(&format!("read live state for {session}"), error);
@@ -1222,15 +1226,23 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             .filter(|item| !d.acts.handed_out(item.id()))
             .map(|item| (item.id().to_owned(), ()))
             .collect();
-        if state.is_some_and(|state| state.running()) || !index_current {
-            if !pending.is_empty()
-                && let Err(error) = crate::mailbox::raise(d.acts.mail(), &id)
-            {
-                d.acts
-                    .mailbox_failed(&format!("raise the flag for {id}"), error);
+        // A session the caught-up index does not know is missing; one it
+        // knows ends only by `stopped`.
+        let ended = match &state {
+            None => Some(None),
+            Some(state) if state.stopped() => Some(Some(state.view.state)),
+            Some(_) => None,
+        };
+        match ended.filter(|_| index_current) {
+            Some(state) => stopped.push((id, state, pending)),
+            None => {
+                if !pending.is_empty()
+                    && let Err(error) = crate::mailbox::raise(d.acts.mail(), &id)
+                {
+                    d.acts
+                        .mailbox_failed(&format!("raise the flag for {id}"), error);
+                }
             }
-        } else {
-            stopped.push((id, state, pending));
         }
     }
     drop(reader);
