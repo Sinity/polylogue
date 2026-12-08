@@ -78,6 +78,26 @@ pub fn short_duration(ms: i64) -> String {
     }
 }
 
+/// A count as a person reads it: every digit with thousands separators
+/// below a million (`999,999`), then two decimals (`1.23M`, `4.50B`).
+pub fn count_words(n: u64) -> String {
+    match n {
+        0..1_000_000 => {
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        }
+        1_000_000..1_000_000_000 => format!("{:.2}M", n as f64 / 1e6),
+        _ => format!("{:.2}B", n as f64 / 1e9),
+    }
+}
+
 pub use polylogue_model::command::shell_quote;
 #[cfg(test)]
 mod tests;

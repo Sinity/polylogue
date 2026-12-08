@@ -22,18 +22,16 @@ pub fn layout(title: &str, query: &str, cli: &str, body: &str) -> Page {
     Page::new(title, query, cli, maud::PreEscaped(body.to_owned()))
 }
 
-/// The frame's status strip: the words of `status --line`, which a status
-/// bar on the command line shows, or why the status could not be read.
-pub fn status_strip(status: &command_surface::Answer<Value>, now_ms: i64) -> maud::Markup {
-    use serde::Deserialize as _;
-    let read = status
-        .value()
-        .map(crate::protocol::status::Answer::deserialize);
-    maud::html! { @match read {
-        Some(Ok(reply)) => {
-            span class="daemon-state" { (crate::cli::status_view::line(&reply, &crate::cli::problems(status), now_ms)) }
+/// The frame's status strip: the status reply's one-line form, the text
+/// `status --line` prints, marked with the headline's state; or why the
+/// status could not be read.
+pub fn status_strip(status: &command_surface::Answer<Value>) -> maud::Markup {
+    let headline = status.value().map(|reply| &reply["headline"]);
+    maud::html! { @match headline.and_then(|headline| Some((headline["line"].as_str()?, headline["state"].as_str()?))) {
+        Some((line, state)) => {
+            span class="daemon-state" data-headline=(state) { (line) }
         },
-        _ => {
+        None => {
             span class="daemon-state" data-state="unavailable" {
                 "status unavailable"
                 @if let command_surface::Outcome::Error(failure) = &status.outcome { ": " (&failure.message) }

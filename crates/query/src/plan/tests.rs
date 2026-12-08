@@ -445,7 +445,12 @@ fn recorded_definitions_do_not_reinterpret_live_search_words() {
     loaded
         .add_saved("recorded", &old, "revision", "root")
         .unwrap();
-    for words in ["\"annotations\"", "links", "changes"] {
+    // `links` names the unit of annotation links; the other two are words.
+    for (words, source) in [
+        ("\"annotations\"", "sessions"),
+        ("links", "links"),
+        ("changes", "sessions"),
+    ] {
         let before = prepare(words, &Bindings::default(), |_| Ok(())).unwrap();
         let after = prepare(words, &loaded, |_| Ok(())).unwrap();
         assert_eq!(before.query_id(), after.query_id(), "{words}");
@@ -455,7 +460,8 @@ fn recorded_definitions_do_not_reinterpret_live_search_words() {
             "{words}"
         );
         assert!(
-            matches!(after.expanded_query().query().source, Source::Unit{ref unit,..} if unit=="sessions")
+            matches!(after.expanded_query().query().source, Source::Unit{ref unit,..} if unit==source),
+            "{words}"
         );
     }
 }

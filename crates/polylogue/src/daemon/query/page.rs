@@ -221,12 +221,30 @@ pub(super) fn context(
     Ok(context)
 }
 
+/// Where a page sits in its listing: the row it is read from, on which
+/// side, and how many rows the listing showed before the page it came from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Place {
+    /// The order values of the row the page starts after or ends before;
+    /// none on the first page.
+    pub position: Option<Vec<Value>>,
+    /// The page ends before the row rather than starting after it.
+    pub before: bool,
+    /// Rows before the page for a page after the row; rows before the row
+    /// itself for a page before it.
+    pub offset: u64,
+}
+
+/// The sealed keys a cursor adds to its listing's context for its own page.
+const OFFSET: &str = "page_offset";
+const BEFORE: &str = "page_before";
+
 pub(super) fn check(
     cursor: &Continuation,
     program: &Program,
     options: &Options,
     why: bool,
-) -> Result<Vec<Value>, Failure> {
+) -> Result<Place, Failure> {
     if cursor.context.versions.get("binding") != Some(&binding(options, why)?)
         || cursor.after.values.len() != program.order.len()
     {
@@ -245,13 +263,31 @@ pub(super) fn check(
         &cursor.context,
         &program.resolved_times,
     )?;
-    Ok(cursor.after.values.clone())
+    // Every cursor states its page's offset; one without it was issued
+    // before pages said where they sit, and would misstate this one's.
+    let offset = cursor
+        .context
+        .versions
+        .get(OFFSET)
+        .and_then(|offset| offset.parse().ok())
+        .ok_or_else(|| Failure::stale_cursor("the cursor does not say where its page sits"))?;
+    Ok(Place {
+        position: Some(cursor.after.values.clone()),
+        before: cursor.context.versions.contains_key(BEFORE),
+        offset,
+    })
 }
 
-pub(super) fn after_row(
+/// The cursor of the page on one side of `row`: after it for the next page,
+/// before it for the previous one. `offset` is the rows before the page the
+/// cursor reads when it reads on, and the rows before `row` when it reads
+/// back.
+pub(super) fn beside_row(
     program: &Program,
     row: &Value,
     paging: &Paging<'_>,
+    before: bool,
+    offset: u64,
 ) -> Result<String, Failure> {
     let values: Vec<Value> = program
         .order
@@ -261,8 +297,15 @@ pub(super) fn after_row(
     // The complete product key is already total, with its stable identity last.
     let row_identity =
         serde_json::to_string(&values).map_err(|_| invalid("the row key cannot be encoded"))?;
+    let mut context = paging.context.clone();
+    context.versions.insert(OFFSET.into(), offset.to_string());
+    if before {
+        context.versions.insert(BEFORE.into(), "1".into());
+    } else {
+        context.versions.remove(BEFORE);
+    }
     let continuation = Continuation {
-        context: paging.context.clone(),
+        context,
         after: OrderPosition {
             values,
             row_identity,

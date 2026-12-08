@@ -515,13 +515,13 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         (
             K::Page,
             Some("project"),
-            Some(serde_json::json!({"title":"Project","layout":"linear"})),
+            Some(serde_json::json!({"title":"Project","layout":"linear","brief":"contents"})),
         ),
         (
             K::Slot,
             None,
             Some(
-                serde_json::json!({"section":"Evidence","position":0.5,"mode":"follow","heading":"Findings"}),
+                serde_json::json!({"parent":"annotation:evidence","position":"V","mode":"current","heading":{"text":"Findings","level":2}}),
             ),
         ),
         (K::Member, Some("reviewer"), None),
@@ -596,6 +596,8 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         title: "Project".into(),
         layout: Layout::Linear,
         template: None,
+        params: None,
+        brief: Brief::Contents,
     }));
     let reference = |text| Reference::parse(text).unwrap();
     for kind in K::ALL {
@@ -687,10 +689,14 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Signal => Value::Signal(Box::new(rule.clone())),
             K::Page => page_value.clone(),
             K::Slot => Value::Slot(Box::new(Slot {
-                section: "Evidence".into(),
-                position: number("0.5"),
-                mode: SlotMode::Follow,
-                heading: Some("Findings".into()),
+                parent: Some(Reference::parse("annotation:evidence").unwrap()),
+                position: authored::OrderKey::parse("V").unwrap(),
+                mode: SlotMode::Current,
+                form: None,
+                heading: Some(Heading {
+                    text: "Findings".into(),
+                    level: 2,
+                }),
                 query: None,
                 caption: None,
                 x: None,
@@ -768,7 +774,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             blind: None
         })))
     );
-    let mut page = serde_json::json!({"title":"Project","layout":"linear"});
+    let mut page = serde_json::json!({"title":"Project","layout":"linear","brief":"contents"});
     assert_eq!(
         decode(K::Page, Some("project"), Some(&page)),
         Ok(page_value)
@@ -778,7 +784,28 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         decode(K::Page, Some("project"), Some(&page))
             .unwrap_err()
             .message,
-        "unknown variant `freeform`, expected one of `linear`, `board`, `wiki`, `table`"
+        "unknown variant `freeform`, expected one of `linear`, `board`, `table`"
+    );
+    let slot = |value: Json| decode(K::Slot, None, Some(&value)).unwrap_err().message;
+    assert_eq!(
+        slot(
+            serde_json::json!({"position":"V","mode":"current","heading":{"text":"Findings","level":2},"query":"sessions"})
+        ),
+        "a slot is a heading or a query, not both"
+    );
+    assert_eq!(
+        slot(
+            serde_json::json!({"position":"V","mode":"current","heading":{"text":"Findings","level":7}})
+        ),
+        "a heading needs a title and a level from 1 through 6"
+    );
+    assert_eq!(
+        slot(serde_json::json!({"position":"V0","mode":"current"})),
+        "order key `V0` ends in 0; the shorter key without it is the same place"
+    );
+    assert_eq!(
+        slot(serde_json::json!({"parent":"annotation:heading@r2","position":"V","mode":"current"})),
+        "a slot's parent names a heading slot as annotation:<root>"
     );
     let signal = serde_json::json!({"name":"changed","query":"saved:recent"});
     assert_eq!(

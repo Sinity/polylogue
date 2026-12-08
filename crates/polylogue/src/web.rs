@@ -597,7 +597,7 @@ pub(crate) async fn status_strip(web: &Arc<Web>, lifetime: &Lifetime) -> maud::M
     let status =
         view::<crate::daemon::service::handlers::Status>(web, lifetime, Default::default(), None)
             .await;
-    pages::status_strip(&status, web.daemon.clock.now_ms())
+    pages::status_strip(&status)
 }
 
 /// All answer details appear together before the view's content.
@@ -691,7 +691,7 @@ async fn home(
     )
     .await;
     answer_page(
-        &pages::status_strip(&status, web.daemon.clock.now_ms()),
+        &pages::status_strip(&status),
         &[
             (&status, "polylogue status"),
             (&sessions, "polylogue --page-size 30 -- sessions"),

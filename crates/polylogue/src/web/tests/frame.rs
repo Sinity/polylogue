@@ -28,12 +28,12 @@ fn strip(html: &str) -> &str {
 fn every_view_marks_its_section_and_shows_the_status_line() {
     let r = reader();
     r.w.wait_for(|status| status["store"]["messages"] == 1);
-    // The words `polylogue status --line` prints for this daemon.
+    // The status reply's one-line form, which `polylogue status --line` prints.
     let status = crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&r.w.daemon);
-    let line = crate::cli::status_view::line(
-        &crate::protocol::status::Answer::deserialize(status.value().unwrap()).unwrap(),
-        &crate::cli::problems(&status),
-        r.w.daemon.clock.now_ms(),
+    let headline = &status.value().unwrap()["headline"];
+    let (line, state) = (
+        headline["line"].as_str().unwrap(),
+        headline["state"].as_str().unwrap(),
     );
     assert!(!line.is_empty());
     rt().block_on(async {
@@ -50,8 +50,8 @@ fn every_view_marks_its_section_and_shows_the_status_line() {
             assert_eq!(
                 strip(&body),
                 format!(
-                    "<span class=\"daemon-state\">{}</span>",
-                    polylogue_render::html::escape(&line)
+                    "<span class=\"daemon-state\" data-headline=\"{state}\">{}</span>",
+                    polylogue_render::html::escape(line)
                 ),
                 "{path}"
             );

@@ -54,15 +54,11 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
         .map(|(i, key)| (key.column.clone(), json!(i)))
         .collect();
     let row_values = Value::Object(row);
-    let token = after_row(
-        &program,
-        &row_values,
-        &Paging {
-            seal: &seal,
-            context,
-        },
-    )
-    .unwrap();
+    let paging = Paging {
+        seal: &seal,
+        context,
+    };
+    let token = beside_row(&program, &row_values, &paging, false, 40).unwrap();
     let opened = open(&token, &seal, query_id, &position(), (1, 2), &options).unwrap();
     assert_eq!(opened.context.clock, options.clock);
     assert_eq!(opened.context.random_seed, 9);
@@ -79,7 +75,22 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
         .collect();
     assert_eq!(
         check(&opened, &program, &options, false).unwrap(),
-        expected_after
+        Place {
+            position: Some(expected_after.clone()),
+            before: false,
+            offset: 40,
+        }
+    );
+    // The cursor of the page before the row is sealed with its side.
+    let back = beside_row(&program, &row_values, &paging, true, 40).unwrap();
+    let back = open(&back, &seal, query_id, &position(), (1, 2), &options).unwrap();
+    assert_eq!(
+        check(&back, &program, &options, false).unwrap(),
+        Place {
+            position: Some(expected_after),
+            before: true,
+            offset: 40,
+        }
     );
     // The cursor was read at index 3, archive 2 and index file (1, 2): a
     // reader that has advanced still honours it; one behind it, or on a
@@ -243,7 +254,7 @@ fn definition_order_does_not_retire_the_same_question() {
             revision: format!("{name}-revision"),
         })
         .to_vec();
-    let continuation = Continuation {
+    let mut continuation = Continuation {
         context: context(
             identity("sessions", &options).unwrap(),
             &position(),
@@ -259,6 +270,10 @@ fn definition_order_does_not_retire_the_same_question() {
             row_identity: "row-a".into(),
         },
     };
+    continuation
+        .context
+        .versions
+        .insert(OFFSET.into(), "0".into());
     program.definitions.reverse();
     check(&continuation, &program, &options, false).unwrap();
 }
@@ -270,7 +285,8 @@ fn resolution_vector_size_does_not_grow_the_authenticated_continuation() {
     let time = program.resolved_times[0].clone();
     program.resolved_times = vec![time; 2000];
     let query_id = identity("since:7d | sort by id", &options).unwrap();
-    let context = context(query_id, &position(), (1, 2), &options, &program, 9, false).unwrap();
+    let mut context = context(query_id, &position(), (1, 2), &options, &program, 9, false).unwrap();
+    context.versions.insert(OFFSET.into(), "0".into());
     let continuation = Continuation {
         context,
         after: OrderPosition {
