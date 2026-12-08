@@ -58,6 +58,7 @@ The archive is the directory `archive/` of the archive home. Each file has one w
 | `vector_failure` | one text the provider permanently refused for one embedding key |
 | `query_vector` | one query text's vector for one embedding key, kept so it is paid for once |
 | `key_revision` | a counter per embedding key, raised by each write of that key, so a cached vector set knows it is current |
+| `provider_call` | one request sent to a paid embedding provider: its model, its tokens, how many of them were inside the model's free allowance and what the rest cost ([search.md](search.md#spending)) |
 
 Archive tables carry no `CHECK` lists of enum values: the row codecs refuse an unknown value on write and on read.
 

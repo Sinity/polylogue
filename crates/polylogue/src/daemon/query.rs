@@ -742,6 +742,9 @@ impl QueryAnswer {
     }
 }
 
+/// What a listing's count always gets after its page, however late the page.
+const COUNT_MOMENT: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// An answer whose rows are ready before its optional explanation counts
 /// and exact count run.
 pub struct PreparedQuery<'read, 'pool> {
@@ -766,15 +769,25 @@ impl PreparedQuery<'_, '_> {
     }
 
     /// Completes a listing's page with its optional exact count, run on this
-    /// reader after the page under the request's deadline less the time its
-    /// reply needs. A count that runs out answers "count deferred" with the
-    /// command that runs it without a deadline.
+    /// reader after the page: under the default deadline until the page's
+    /// class budget is spent, so a ready page is never held for its count;
+    /// under a deadline the caller chose, or beside explanation counts,
+    /// until the deadline less the time the reply needs. A count that runs out answers "count deferred" with
+    /// the command that runs it without a deadline.
     pub(super) fn complete_within(
         self,
         limit: &polylogue_store::read::limit::ReadLimit,
     ) -> Result<QueryAnswer, Failure> {
         if let (Some(deadline), Some(left)) = (limit.deadline(), limit.remaining()) {
-            limit.stop_by(deadline - super::service::answer_reserve(left));
+            let reply = deadline - super::service::answer_reserve(left);
+            // Explanation counts were asked for: they keep the whole deadline.
+            // A page that used up its budget still leaves the count a moment,
+            // which a cached or cheap count needs and a costly one wastes.
+            let optional = limit
+                .optional_until()
+                .filter(|_| self.why_program.is_none())
+                .map(|at| at.max(std::time::Instant::now() + COUNT_MOMENT));
+            limit.stop_by(optional.map_or(reply, |at| at.min(reply)));
         }
         self.complete()
     }

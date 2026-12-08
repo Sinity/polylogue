@@ -841,3 +841,256 @@ fn invalid_text_links_refuse_the_whole_write_with_their_typed_reason() {
         );
     }
 }
+
+fn page_record(name: &str, title: &str, layout: &str) -> NewAnnotation {
+    statement(
+        AnnotationKind::Page,
+        Some(name),
+        json!({"title": title, "layout": layout, "brief": "full"}),
+        None,
+    )
+}
+fn slot_on(page: &str, position: &str) -> NewAnnotation {
+    NewAnnotation {
+        kind: AnnotationKind::Slot,
+        key: None,
+        value: Some(json!({"position": position, "mode": "current"})),
+        valid_until: None,
+        links: [
+            (LinkRole::SlotOf, page),
+            (LinkRole::About, "session:codex:subject"),
+        ]
+        .into_iter()
+        .map(|(role, target)| NewAnnotationLink {
+            role,
+            reference: reference(target),
+        })
+        .collect(),
+    }
+}
+fn written(
+    conn: &Connection,
+    id: &str,
+    statements: &[NewAnnotation],
+    seq: i64,
+) -> Result<UserOutcome> {
+    write(
+        conn,
+        &request(id),
+        statements,
+        seq,
+        &|_| Ok(None),
+        SettingMode::Standalone,
+    )
+}
+fn page_named(conn: &Connection, name: &str) -> pages::StoredPage {
+    let Reference::Page(page) = reference(&format!("page:{name}")) else {
+        unreachable!()
+    };
+    pages::lookup(conn, &page).unwrap().unwrap()
+}
+fn slots_on(conn: &Connection, root: &str) -> Vec<String> {
+    pages::slots(conn, root)
+        .unwrap()
+        .into_iter()
+        .map(|slot| slot.fact.id)
+        .collect()
+}
+/// Every `slot_of` link in the archive, with whether it names a page root.
+fn slot_links(conn: &Connection) -> Vec<(String, String, bool)> {
+    conn.prepare(
+        "SELECT l.annotation,l.ref,EXISTS(SELECT 1 FROM authored.annotation p
+           WHERE p.kind='page' AND p.id=p.root AND 'page:'||p.id=l.ref)
+         FROM authored.annotation_link l WHERE l.role='slot_of' ORDER BY l.annotation",
+    )
+    .unwrap()
+    .query_map([], |row| <(String, String, bool)>::try_from(row))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// Two requests make one new page at once. Each was prepared when no page
+/// had the name, so each carries a page record with the defaults and slots
+/// on the page it believes it makes. The second to commit places on the
+/// page the first made and leaves its record alone.
+#[test]
+fn a_concurrent_creator_places_on_the_page_that_exists() {
+    let conn = db();
+    written(
+        &conn,
+        "r1",
+        &[
+            page_record("foo", "Set by the first writer", "board"),
+            slot_on("page:r1.1", "V"),
+        ],
+        1,
+    )
+    .unwrap();
+    written(
+        &conn,
+        "r2",
+        &[
+            page_record("foo", "foo", "linear"),
+            slot_on("page:r2.1", "V"),
+            slot_on("page:r2.1", "k"),
+        ],
+        2,
+    )
+    .unwrap();
+    // The second page record was not written: one family has the name, and
+    // it says what its writer said.
+    assert_eq!(get(&conn, "r2.1").unwrap(), None);
+    let page = page_named(&conn, "foo");
+    assert_eq!(page.root, "r1.1");
+    assert_eq!(page.record.fact.id, "r1.1");
+    assert_eq!(
+        page.record.fact.value,
+        Some(json!({"title": "Set by the first writer", "layout": "board", "brief": "full"}))
+    );
+    // All three slots are on that page, and no slot names anything else.
+    assert_eq!(slots_on(&conn, "r1.1"), ["r1.2", "r2.2", "r2.3"]);
+    assert_eq!(
+        slot_links(&conn),
+        [
+            ("r1.2".into(), "page:r1.1".into(), true),
+            ("r2.2".into(), "page:r1.1".into(), true),
+            ("r2.3".into(), "page:r1.1".into(), true),
+        ]
+    );
+    // A page record written alone is a deliberate write and revises.
+    written(&conn, "r3", &[page_record("foo", "Retitled", "linear")], 3).unwrap();
+    let page = page_named(&conn, "foo");
+    assert_eq!(
+        (page.root.as_str(), page.record.fact.id.as_str()),
+        ("r1.1", "r3")
+    );
+    // A record that deliberately revises the page and is followed by a slot
+    // naming it: the slot names the page's root, not the revision.
+    let mut revision = page_record("foo", "Retitled again", "linear");
+    revision.links.push(NewAnnotationLink {
+        role: LinkRole::Revises,
+        reference: reference("annotation:r1.1@r3"),
+    });
+    written(&conn, "r4", &[revision, slot_on("page:r4.1", "t")], 4).unwrap();
+    assert_eq!(page_named(&conn, "foo").record.fact.id, "r4.1");
+    assert_eq!(slots_on(&conn, "r1.1"), ["r1.2", "r2.2", "r2.3", "r4.2"]);
+    assert!(
+        slot_links(&conn)
+            .iter()
+            .all(|(_, page, root)| page == "page:r1.1" && *root)
+    );
+}
+
+#[test]
+fn a_slot_is_stored_only_on_a_page_root() {
+    let conn = db();
+    written(&conn, "p1", &[page_record("foo", "Foo", "linear")], 1).unwrap();
+    written(&conn, "p2", &[page_record("foo", "Foo again", "linear")], 2).unwrap();
+    written(
+        &conn,
+        "n1",
+        &[statement(
+            AnnotationKind::Note,
+            None,
+            json!("a note"),
+            Some("session:codex:s"),
+        )],
+        3,
+    )
+    .unwrap();
+    for (id, target) in [
+        // No such record.
+        ("s1", "page:nowhere"),
+        // The page's name: a stored reference holds its root.
+        ("s2", "page:foo"),
+        // A later revision of the page record.
+        ("s3", "page:p2"),
+        // A record that is not a page.
+        ("s4", "page:n1"),
+    ] {
+        assert!(
+            matches!(
+                written(&conn, id, &[slot_on(target, "V")], 4),
+                Err(StoreError::Refused(Reason::SlotOfNoPage { reference })) if reference == target
+            ),
+            "{target}"
+        );
+        assert_eq!(get(&conn, id).unwrap(), None, "{target}");
+    }
+    // One revision of the record is never a place: the kind's rules refuse it.
+    assert!(matches!(
+        written(&conn, "s5", &[slot_on("page:p1@p2", "V")], 4),
+        Err(StoreError::Refused(Reason::BadAnnotationLinks { .. }))
+    ));
+    written(&conn, "s6", &[slot_on("page:p1", "V")], 4).unwrap();
+    assert_eq!(slot_links(&conn), [("s6".into(), "page:p1".into(), true)]);
+
+    // A restored record was accepted where it was written; its page may
+    // arrive after it, and what is present is still checked.
+    let restored = |id: &str,
+                    kind: AnnotationKind,
+                    key: Option<&str>,
+                    value: Json,
+                    links: &[(LinkRole, &str)]| AnnotationFact {
+        id: id.into(),
+        root: id.into(),
+        kind,
+        key: key.map(str::to_owned),
+        value: Some(value),
+        author: Author::Operator,
+        via: Channel::Cli,
+        machine: "elsewhere".into(),
+        created_at: None,
+        valid_until: None,
+        links: links
+            .iter()
+            .map(|(role, target)| AnnotationLink {
+                role: *role,
+                reference: reference(target),
+                seen_hash: None,
+                quote: None,
+            })
+            .collect(),
+    };
+    let slot = |id: &str, page: &str| {
+        restored(
+            id,
+            AnnotationKind::Slot,
+            None,
+            json!({"position": "V", "mode": "current"}),
+            &[(LinkRole::SlotOf, page)],
+        )
+    };
+    for page in ["page:p2", "page:n1"] {
+        assert!(
+            matches!(
+                apply(&conn, &[slot("a1", page)], 5),
+                Err(StoreError::Refused(Reason::SlotOfNoPage { reference })) if reference == page
+            ),
+            "{page}"
+        );
+    }
+    apply(&conn, &[slot("a2", "page:later")], 5).unwrap();
+    assert!(matches!(
+        apply(
+            &conn,
+            &[restored("later", AnnotationKind::Note, None, json!("not a page"), &[(LinkRole::About, "session:codex:s")])],
+            6
+        ),
+        Err(StoreError::Refused(Reason::SlotOfNoPage { reference })) if reference == "page:later"
+    ));
+    apply(
+        &conn,
+        &[restored(
+            "later",
+            AnnotationKind::Page,
+            Some("later"),
+            json!({"title": "Later", "layout": "linear", "brief": "off"}),
+            &[],
+        )],
+        6,
+    )
+    .unwrap();
+    assert_eq!(slots_on(&conn, "later"), ["a2"]);
+}

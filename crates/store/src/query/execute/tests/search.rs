@@ -941,6 +941,162 @@ fn project_search_with_a_time_bound_skips_older_messages() {
     );
 }
 
+/// Several `output:` terms mean one tool output holding them all, in every
+/// spelling of the conjunction: written together, grouped, or as a stage.
+#[test]
+fn output_terms_select_the_same_rows_however_the_conjunction_is_written() {
+    let mut fixture = WriterArchive::new();
+    for (session, repo, outputs) in [
+        // Both words in one output.
+        ("test:together", "/work/project", &["left beside right"][..]),
+        // One word in each of two outputs.
+        (
+            "test:apart",
+            "/work/project",
+            &["left alone", "right alone"][..],
+        ),
+        ("test:elsewhere", "/work/other", &["left beside right"][..]),
+    ] {
+        let mut row = session_of(session, SessionKind::Main);
+        row.repo = Some(repo.into());
+        let messages = outputs
+            .iter()
+            .enumerate()
+            .map(|(n, text)| {
+                search_message(session, &format!("{session}-{n}"), Some(1000), text, true)
+            })
+            .collect();
+        fixture.write_session(row, messages);
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for query in [
+        "sessions where output:left output:right repo:project",
+        "sessions where output:right repo:project output:left",
+        "sessions where (output:left repo:project) output:right",
+        "sessions where output:left repo:project | where output:right",
+    ] {
+        let program = crate::query::compile(query, &options_for_search()).unwrap();
+        let rows = reader.query_rows(&program).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+            ["test:together"],
+            "{query}"
+        );
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((1, 0)),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn several_output_terms_read_one_hit_list_however_common_a_word_is() {
+    let mut fixture = WriterArchive::new();
+    let messages = [
+        ("test:both".to_owned(), "needle beside common".to_owned()),
+        ("test:needle".to_owned(), "needle alone".to_owned()),
+    ]
+    .into_iter()
+    .chain((0..2048).map(|n| {
+        (
+            format!("test:common-{n:05}"),
+            format!("common beside token{n:05}"),
+        )
+    }))
+    .map(|(id, text)| search_message("test:outputs", &id, Some(1000), &text, true))
+    .collect();
+    fixture.write_session(session_of("test:outputs", SessionKind::Main), messages);
+    analyze(&fixture);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let page = |query: &str| {
+        let program = crate::query::compile(query, &options_for_search()).unwrap();
+        let (rows, steps) = counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+        let mut ids = rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        (ids, reader.query_count(&program).unwrap(), steps)
+    };
+    let (rare, rare_count, rare_steps) = page("messages where output:needle");
+    assert_eq!(rare, ["test:both", "test:needle"]);
+    assert_eq!(rare_count, Some((2, 0)));
+    let (both, both_count, both_steps) = page("messages where output:needle output:common");
+    assert_eq!(both, ["test:both"]);
+    assert_eq!(both_count, Some((1, 0)));
+    // The 2,048 outputs that hold only the common word are never joined to
+    // their blocks: the pair costs about what the rare word alone does.
+    assert!(
+        both_steps < rare_steps * 2,
+        "the rare word alone took {rare_steps} steps, with the common word {both_steps}"
+    );
+}
+
+/// A scope of a few hundred blocks drives the search whatever lies outside
+/// it: the planning probe counts occurrences up to a multiple of the scope
+/// and reads no block or message row to do it, and the plan it picks reads
+/// the scope. Neither follows the number of hits elsewhere.
+#[test]
+fn a_mid_sized_scope_costs_the_same_however_many_hits_lie_outside_it() {
+    let query = "messages where needle repo:project";
+    let program = crate::query::compile(query, &options_for_search()).unwrap();
+    let mut work = Vec::new();
+    for outside in [3000, 12_000] {
+        let mut fixture = WriterArchive::new();
+        let mut session = session_of("test:project", SessionKind::Main);
+        session.repo = Some("/work/project".into());
+        let messages = (0..300)
+            .map(|n| {
+                said(
+                    "test:project",
+                    &format!("test:plain-{n:03}"),
+                    Role::Assistant,
+                    Some(1000),
+                    "unrelated history",
+                )
+            })
+            .chain([said(
+                "test:project",
+                "test:inside",
+                Role::Assistant,
+                Some(3000),
+                "needle",
+            )])
+            .collect();
+        fixture.write_session(session, messages);
+        fixture.write_session(
+            session_of("test:outside", SessionKind::Main),
+            (0..outside)
+                .map(|n| {
+                    said(
+                        "test:outside",
+                        &format!("test:outside-{n:05}"),
+                        Role::Assistant,
+                        Some(1000),
+                        &format!("needle token{n:05}"),
+                    )
+                })
+                .collect(),
+        );
+        analyze(&fixture);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let (page, steps) = counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+        assert_eq!(
+            page.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+            ["test:inside"]
+        );
+        work.push(steps);
+    }
+    assert!(
+        work[1] * 2 < work[0] * 3,
+        "3,000 to 12,000 hits outside the scope: {work:?}"
+    );
+}
+
 #[test]
 fn ranked_pages_do_not_repeat_many_hit_sessions() {
     for output in [false, true] {
@@ -1307,5 +1463,48 @@ fn recency_sort_keeps_a_source_order_condition() {
             rows.iter().all(|row| row["id"] != "test:hit-000032"),
             "{query}"
         );
+    }
+}
+
+/// A read stopped while the index reads a row for ranking is a stopped
+/// read, at whichever step it stops: the interrupt reaches the statement
+/// the index runs for itself as well as the search's own.
+#[test]
+fn a_search_stopped_inside_the_index_is_a_stopped_read() {
+    use crate::{cancellation::Cancellation, read::limit::ReadLimit};
+    let fixture = many_hits(512, false);
+    let pool = fixture.reads().unwrap();
+    let program = crate::query::compile("messages where needle", &options_for_search()).unwrap();
+    for stop_at in (200..6000u64).step_by(7) {
+        let cancellation = Cancellation::default();
+        let limit = ReadLimit::without_deadline(cancellation.clone());
+        let outcome = limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let steps = Arc::new(AtomicU64::new(0));
+            let (counter, stop) = (Arc::clone(&steps), cancellation.clone());
+            let conn = reader.conn().unwrap();
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    let reached = counter.fetch_add(1, Ordering::Relaxed) + 1 == stop_at;
+                    if reached {
+                        stop.cancel();
+                    }
+                    reached
+                }),
+            )
+            .unwrap();
+            let outcome = reader
+                .query_page(&program, None)
+                .map(|page| page.rows.len());
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            (outcome, steps.load(Ordering::Relaxed))
+        });
+        match outcome {
+            (Err(SelectionError::Store(crate::StoreError::ReadCancelled)), _) => {}
+            // The page was complete before the step was reached.
+            (Ok(_), steps) if steps < stop_at => {}
+            other => panic!("stopped at step {stop_at}: {other:?}"),
+        }
     }
 }

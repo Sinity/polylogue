@@ -1,38 +1,48 @@
 //! `archive/vectors.db`, attached as `vectors`: purchased vectors keyed by
-//! embedding key and NFC text hash, never destroyed by a reindex.
+//! embedding key and NFC text hash, never destroyed by a reindex, and the
+//! record of what was sent to a paid provider (`provider_call`).
 //! The texts come from `index.db`'s `text` table; a vector outlives every
 //! index instance because the hash, not the row, names its text.
 //!
-//! Search holds every vector of one key in memory as int8 copies
-//! ([`LoadedVectors`]) and scores only the texts a query selects, each by its best
-//! chunk's dot product with a unit query vector, then re-scores the best
+//! A stored vector keeps the key of the model that made it. Search ranks one
+//! [`Space`] at a time: the keys of the models a provider documents as one
+//! space, at one dimension. It holds every vector of the space in memory in a
+//! compact form ([`LoadedVectors`], [`search`]) and scores only the texts a
+//! query selects, each by its best chunk, then re-scores the best
 //! [`RESCORED`] of them from their stored f32 values ([`Similarity`]). The
-//! daemon keeps loaded vectors by key revision (`key_revision`, raised by
-//! this writer in each transaction that changes a key's rows) read from the same SQLite
-//! snapshot as their rows, and brings them to a newer revision by reading
-//! only appended rows when the revision shows an append-only change
-//! ([`Vectors::append`]), and reloading the snapshot after a replacement,
-//! when a request needs that revision. [`writes`] is a coarse process-local invalidation
-//! counter for query continuations, not the identity of a loaded snapshot.
-//! Query vectors the provider answered are stored too
-//! ([`Vectors::query_vector`]), so a query text is paid for once and ranks
-//! with model calls off.
+//! compact form is also kept in a file beside the index ([`SearchFile`]), so
+//! a start does not read every stored value.
+//!
+//! The daemon keeps loaded vectors by space revision (the sum of
+//! `key_revision` over the space's keys, each raised by this writer in each
+//! transaction that changes a key's rows) read from the same SQLite snapshot
+//! as their rows, and brings them to another revision by reading only
+//! appended rows when the revision shows an append-only change
+//! ([`Vectors::bring`]), and reloading the snapshot after a replacement.
+//! [`writes`] is a coarse process-local invalidation counter for query
+//! continuations, not the identity of a loaded snapshot. Query vectors the
+//! provider answered are stored too ([`Vectors::query_vector`]), so a query
+//! text is paid for once and ranks with model calls off.
 
 use crate::ConnExt as _;
 use crate::archive::Archive;
-use crate::read::Reader;
-use crate::row::{Rows as _, Statement, TextKey, row};
+use crate::row::{Rows as _, Statement, row};
 use crate::{Result, StoreError};
-use polylogue_model::LockExt;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+
+mod prose;
+mod search;
+mod search_file;
+
+pub use prose::{ProseCursor, ProseText};
+pub use search::{LoadedVectors, RESCORED, SEARCH_DIMS, Similarity};
+pub use search_file::SearchFile;
 
 /// Commits that stored vectors in this process. Only the daemon
-/// writes `vectors.db` (its embedding build), so a copy
+/// writes `vectors.db` (its embedding fill), so a copy
 /// loaded at the same count holds what the file holds.
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -84,6 +94,62 @@ pub struct Vector {
     pub values: Vec<f32>,
 }
 
+/// The embedding keys one search ranks together: a single key, or the keys
+/// of the models a provider documents as sharing a space, at one dimension.
+/// Each stored vector keeps the key of the model that made it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Space {
+    /// What loaded vectors and counts are identified by.
+    pub name: String,
+    pub keys: Vec<String>,
+}
+
+impl From<&str> for Space {
+    /// The space of one embedding key.
+    fn from(key: &str) -> Self {
+        Self {
+            name: key.to_owned(),
+            keys: vec![key.to_owned()],
+        }
+    }
+}
+
+impl From<&String> for Space {
+    fn from(key: &String) -> Self {
+        key.as_str().into()
+    }
+}
+
+impl From<&Space> for Space {
+    fn from(space: &Space) -> Self {
+        space.clone()
+    }
+}
+
+impl Space {
+    fn keys_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(&self.keys)?)
+    }
+}
+
+/// One request sent to a paid provider, to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCall {
+    pub provider: String,
+    pub model: String,
+    /// A query text; otherwise documents.
+    pub query: bool,
+    pub inputs: u64,
+    /// The provider's count, or the request's upper bound when its answer
+    /// was lost (`reported` false).
+    pub tokens: u64,
+    pub reported: bool,
+    /// The model's one-time free allowance in tokens, and its price in
+    /// pico-USD per token beyond it, when the request was sent.
+    pub free_allowance: u64,
+    pub pico_usd_per_token: i128,
+}
+
 /// Vectors per embedding key, for `status`.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
@@ -110,9 +176,11 @@ row! {
         vector: Vec<u8>,
     }
     statements {
-        const QUERY = "SELECT vector FROM vectors.query_vector
-             WHERE substr(embedding_key, 1, length(?1)) = ?1 AND text_hash = ?2
-             ORDER BY embedding_key LIMIT 1";
+        // The first of the given key beginnings that holds the text wins.
+        const QUERY = "SELECT q.vector FROM json_each(?1) beginning JOIN vectors.query_vector q
+               ON substr(q.embedding_key, 1, length(beginning.value)) = beginning.value
+             WHERE q.text_hash = ?2
+             ORDER BY beginning.key, q.embedding_key LIMIT 1";
         const AT_ADDRESS = "SELECT vector FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3 AND chunk_chars = ?4";
     }
 }
@@ -123,7 +191,7 @@ row! {
         vector: Vec<u8>,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash, vector FROM vectors.vector WHERE embedding_key = ?1 AND text_hash IN (?2)";
+        const OF_TEXTS = "SELECT text_hash, vector FROM vectors.vector WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND text_hash IN (?2)";
     }
 }
 
@@ -133,7 +201,7 @@ row! {
         chunk: u32,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key=?1 AND chunk_chars=?2 AND text_hash IN (?3)";
+        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND chunk_chars=?2 AND text_hash IN (?3)";
     }
 }
 
@@ -142,7 +210,7 @@ row! {
         text_hash: Vec<u8>,
     }
     statements {
-        const OF_MODEL = "SELECT text_hash FROM vectors.vector_failure WHERE embedding_key=?1";
+        const OF_KEYS = "SELECT text_hash FROM vectors.vector_failure WHERE embedding_key IN (SELECT value FROM json_each(?1))";
     }
 }
 
@@ -159,14 +227,24 @@ row! {
 }
 
 row! {
-    struct ModelVector {
+    struct SpaceVector {
         id: i64,
         text_hash: Vec<u8>,
         dims: i64,
         vector: Vec<u8>,
     }
     statements {
-        const AFTER_ID = "SELECT id, text_hash, dims, vector FROM vectors.vector WHERE embedding_key = ?1 AND id > ?2 ORDER BY id";
+        const AFTER_ID = "SELECT id, text_hash, dims, vector FROM vectors.vector WHERE id > ?2 AND embedding_key IN (SELECT value FROM json_each(?1)) ORDER BY id";
+    }
+}
+
+row! {
+    struct KeyRevision {
+        embedding_key: String,
+        revision: i64,
+    }
+    statements {
+        const ALL = "SELECT embedding_key, revision FROM vectors.key_revision ORDER BY embedding_key";
     }
 }
 
@@ -195,47 +273,28 @@ row! {
 }
 
 row! {
-    struct ProseRow {
-        id: TextKey,
-        hash: Vec<u8>,
-        body: Option<Vec<u8>>,
-        start: i64,
-        length: i64,
+    /// What one model has been sent: since the archive began, and since the
+    /// start of a month.
+    #[derive(Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct ModelSent {
+        pub provider: String,
+        pub model: String,
+        /// Tokens sent since the archive began.
+        pub tokens: i64,
+        /// Of those, tokens inside the model's free allowance.
+        pub free_tokens: i64,
+        /// Requests since the month began, and what they cost in nano-USD.
+        pub month_calls: i64,
+        pub month_tokens: i64,
+        pub month_cost_nusd: i64,
     }
     statements {
-        const AFTER_ID = "SELECT t.id, t.hash, pl_group_body(g.body,g.at,g.length) AS body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
-                     WHERE t.indexed & 1 AND t.id > ?1
-                     AND EXISTS (SELECT 1 FROM block b JOIN message m ON m.pk=b.message_pk WHERE b.text_id=t.id)
-                     ORDER BY t.id LIMIT ?2";
-        const OF_SESSIONS = "SELECT t.id, t.hash, pl_group_body(g.body,g.at,g.length) AS body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
-                         WHERE t.indexed & 1 AND t.id > ?1
-                         AND t.id IN (SELECT b.text_id FROM block b JOIN message m ON m.pk=b.message_pk JOIN session s ON s.pk = b.session_pk
-                                      WHERE s.id IN (SELECT value FROM json_each(?3)))
-                         ORDER BY t.id LIMIT ?2";
-    }
-}
-
-row! {
-    struct SessionMember {
-        id: String,
-    }
-    statements {
-        const OF_ROOTS = "SELECT s.id FROM session s WHERE (?2) IN
-             (SELECT r.pk FROM session r WHERE r.id IN (SELECT value FROM json_each(?1)))
-             ORDER BY s.id";
-    }
-}
-
-impl ProseRow {
-    fn text(&self) -> Result<String> {
-        let body = self
-            .body
-            .as_deref()
-            .ok_or_else(|| StoreError::stored(2, "a text row has no group"))?;
-        crate::content::text(body, self.start, self.length).map_err(|error| match error {
-            StoreError::StoredValue { reason, .. } => StoreError::stored(2, reason),
-            other => other,
-        })
+        const SINCE = "SELECT provider, model, sum(tokens) AS tokens, sum(free_tokens) AS free_tokens,
+                    sum(sent_at >= ?1) AS month_calls,
+                    sum(CASE WHEN sent_at >= ?1 THEN tokens ELSE 0 END) AS month_tokens,
+                    sum(CASE WHEN sent_at >= ?1 THEN cost_nusd ELSE 0 END) AS month_cost_nusd
+             FROM vectors.provider_call GROUP BY provider, model ORDER BY provider, model";
     }
 }
 
@@ -244,19 +303,20 @@ pub(crate) fn declared_rows(
     index: &mut crate::row::Check<'_>,
     embeddings: &mut crate::row::Check<'_>,
 ) {
-    index.row::<ProseRow>();
-    index.row::<SessionMember>();
+    prose::declared_rows(index);
     embeddings.row::<VectorBytes>();
     embeddings.row::<TextVector>();
     embeddings.row::<TextChunk>();
     embeddings.row::<RefusedText>();
     embeddings.row::<PurchasedVector>();
-    embeddings.row::<ModelVector>();
+    embeddings.row::<SpaceVector>();
+    embeddings.row::<KeyRevision>();
     embeddings.row::<ModelCounts>();
+    embeddings.row::<ModelSent>();
 }
 
 /// The embeddings database. One process writes it (the daemon's embedding
-/// build); each reader owns its optional connection.
+/// fill); each reader owns its optional connection.
 pub struct Vectors {
     conn: Connection,
     writable: bool,
@@ -314,13 +374,24 @@ impl Vectors {
         Self::for_reader(archive, cache_kib, true, None)
     }
 
-    /// The stored vector of a query text (NFC) under an embedding key
-    /// starting with `prefix`, if one was stored.
-    pub fn query_vector(&self, prefix: &str, text: &str) -> Result<Option<Vec<f32>>> {
+    /// The identity of the archive this file belongs to.
+    pub fn archive_id(&self) -> Result<String> {
         let _read = self.read_transaction()?;
-        let found = self
-            .conn
-            .maybe(&VectorBytes::QUERY, params![prefix, query_text_hash(text)])?;
+        self.conn.scalar(
+            "SELECT value FROM vectors.meta WHERE key = 'archive_id'",
+            [],
+        )
+    }
+
+    /// The stored vector of a query text (NFC) under an embedding key
+    /// starting with one of `beginnings`, the earliest listed that holds
+    /// one.
+    pub fn query_vector(&self, beginnings: &[String], text: &str) -> Result<Option<Vec<f32>>> {
+        let _read = self.read_transaction()?;
+        let found = self.conn.maybe(
+            &VectorBytes::QUERY,
+            params![serde_json::to_string(beginnings)?, query_text_hash(text)],
+        )?;
         Ok(found.map(|row| floats(&row.vector)))
     }
 
@@ -334,6 +405,19 @@ impl Vectors {
         values: &[f32],
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
+        self.put_bought_query_vector(key, text, values, None, clock)
+    }
+
+    /// [`Self::put_query_vector`] together with the request that bought the
+    /// vector, in one transaction.
+    pub fn put_bought_query_vector(
+        &self,
+        key: &str,
+        text: &str,
+        values: &[f32],
+        call: Option<&ProviderCall>,
+        clock: &polylogue_model::WallClock,
+    ) -> Result<()> {
         let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_le_bytes()).collect();
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -344,12 +428,39 @@ impl Vectors {
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT(embedding_key, text_hash) DO NOTHING",
             params![key, query_text_hash(text), bytes, clock.now_ms()],
         )?;
+        if let Some(call) = call {
+            record_call(&tx, call, clock)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    /// The stored f32 vectors of `hashes` under `key`, every chunk of each.
-    fn stored(&self, key: &str, hashes: &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<Vec<f32>>>> {
+    /// Records a request that bought nothing to store: one whose answer was
+    /// lost after it was sent.
+    pub fn record_call(
+        &self,
+        call: &ProviderCall,
+        clock: &polylogue_model::WallClock,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        record_call(&tx, call, clock)?;
+        crate::fault::check("vectors.call", &call.model)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What each model has been sent since the archive began, and since
+    /// `month_start` (milliseconds).
+    pub fn sent(&self, month_start: i64) -> Result<Vec<ModelSent>> {
+        let _read = self.read_transaction()?;
+        self.conn.all(&ModelSent::SINCE, [month_start])
+    }
+
+    /// The stored f32 vectors of `hashes` under `keys`, every chunk of each.
+    fn stored(&self, keys: &[String], hashes: &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<Vec<f32>>>> {
         let mut out: HashMap<Vec<u8>, Vec<Vec<f32>>> = HashMap::new();
         if hashes.is_empty() {
             return Ok(out);
@@ -359,7 +470,7 @@ impl Vectors {
             .map(|index| format!("?{}", index + 2))
             .collect::<Vec<_>>()
             .join(",");
-        let mut arguments = vec![rusqlite::types::Value::Text(key.into())];
+        let mut arguments = vec![rusqlite::types::Value::Text(serde_json::to_string(keys)?)];
         arguments.extend(
             hashes
                 .iter()
@@ -400,41 +511,30 @@ impl Vectors {
         Ok(read)
     }
 
-    /// Missing chunk identities for one exact key and a page of whole texts.
-    pub fn missing_chunks(
+    /// The chunks stored for each of `hashes` under the space's keys, cut
+    /// at the current chunk length. A text without a vector is absent.
+    pub fn stored_chunks(
         &self,
-        key: &str,
-        texts: &[(Vec<u8>, usize)],
+        space: impl Into<Space>,
+        hashes: &[&[u8]],
     ) -> Result<HashMap<Vec<u8>, HashSet<u32>>> {
-        let _read = self.read_transaction()?;
-        let mut missing = texts
-            .iter()
-            .map(|(hash, chunks)| {
-                let chunks = (0..*chunks)
-                    .map(|chunk| {
-                        u32::try_from(chunk).map_err(|_| {
-                            StoreError::internal("embedding chunk identity is out of range")
-                        })
-                    })
-                    .collect::<Result<HashSet<_>>>()?;
-                Ok((hash.clone(), chunks))
-            })
-            .collect::<Result<HashMap<_, _>>>()?;
-        if texts.is_empty() {
-            return Ok(missing);
+        let mut stored: HashMap<Vec<u8>, HashSet<u32>> = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(stored);
         }
-        let placeholders = (0..texts.len())
+        let _read = self.read_transaction()?;
+        let placeholders = (0..hashes.len())
             .map(|index| format!("?{}", index + 3))
             .collect::<Vec<_>>()
             .join(",");
         let mut arguments = vec![
-            rusqlite::types::Value::Text(key.into()),
+            rusqlite::types::Value::Text(space.into().keys_json()?),
             rusqlite::types::Value::Integer(CHUNK_CHARS as i64),
         ];
         arguments.extend(
-            texts
+            hashes
                 .iter()
-                .map(|(hash, _)| rusqlite::types::Value::Blob(hash.clone())),
+                .map(|hash| rusqlite::types::Value::Blob(hash.to_vec())),
         );
         let select = TextChunk::OF_TEXTS;
         let statement = Statement::<TextChunk>::built(select.sql().replacen(
@@ -445,22 +545,48 @@ impl Vectors {
         let _ = self
             .conn
             .each(&statement, rusqlite::params_from_iter(arguments), |row| {
-                if let Some(chunks) = missing.get_mut(&row.text_hash) {
-                    chunks.remove(&row.chunk);
-                }
+                stored.entry(row.text_hash).or_default().insert(row.chunk);
                 Ok(ControlFlow::Continue(()))
             })?;
+        Ok(stored)
+    }
+
+    /// Missing chunk identities for one space and a page of whole texts,
+    /// each with its number of chunks.
+    pub fn missing_chunks(
+        &self,
+        space: impl Into<Space>,
+        texts: &[(Vec<u8>, usize)],
+    ) -> Result<HashMap<Vec<u8>, HashSet<u32>>> {
+        let hashes: Vec<&[u8]> = texts.iter().map(|(hash, _)| hash.as_slice()).collect();
+        let stored = self.stored_chunks(space, &hashes)?;
+        let mut missing = HashMap::new();
+        for (hash, chunks) in texts {
+            let held = stored.get(hash);
+            let mut absent = HashSet::new();
+            for chunk in 0..*chunks {
+                let chunk = u32::try_from(chunk).map_err(|_| {
+                    StoreError::internal("embedding chunk identity is out of range")
+                })?;
+                if !held.is_some_and(|held| held.contains(&chunk)) {
+                    absent.insert(chunk);
+                }
+            }
+            missing.insert(hash.clone(), absent);
+        }
         Ok(missing)
     }
 
-    /// Whole texts permanently refused for this exact embedding key.
-    pub fn rejected(&self, key: &str) -> Result<HashSet<Vec<u8>>> {
+    /// Whole texts permanently refused under one of the space's keys.
+    pub fn rejected(&self, space: impl Into<Space>) -> Result<HashSet<Vec<u8>>> {
         let _read = self.read_transaction()?;
         let mut rejected = HashSet::new();
-        let _ = self.conn.each(&RefusedText::OF_MODEL, [key], |row| {
-            rejected.insert(row.text_hash);
-            Ok(ControlFlow::Continue(()))
-        })?;
+        let _ = self
+            .conn
+            .each(&RefusedText::OF_KEYS, [space.into().keys_json()?], |row| {
+                rejected.insert(row.text_hash);
+                Ok(ControlFlow::Continue(()))
+            })?;
         Ok(rejected)
     }
 
@@ -472,6 +598,19 @@ impl Vectors {
         &mut self,
         key: &str,
         vectors: &[Vector],
+        clock: &polylogue_model::WallClock,
+    ) -> Result<()> {
+        self.put_bought(key, vectors, None, clock)
+    }
+
+    /// [`Self::put`] together with the request that bought the vectors, in
+    /// one transaction: a vector is stored exactly when its request is
+    /// counted.
+    pub fn put_bought(
+        &mut self,
+        key: &str,
+        vectors: &[Vector],
+        call: Option<&ProviderCall>,
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
         let tx = self
@@ -514,6 +653,10 @@ impl Vectors {
             }
         }
         raise_revision(&tx, key, stored)?;
+        if let Some(call) = call {
+            record_call(&tx, call, clock)?;
+        }
+        crate::fault::check("vectors.put", key)?;
         tx.commit()?;
         if stored > 0 {
             wrote();
@@ -624,106 +767,127 @@ impl Vectors {
         Ok(())
     }
 
-    /// An embedding key starting with `prefix` that has vectors, without
-    /// counting them.
-    pub fn key_with_prefix(&self, prefix: &str) -> Result<Option<String>> {
+    /// The space of the document keys that start with one of `beginnings`
+    /// (`provider/model/`) and hold vectors, named `name` with the
+    /// dimension in place of `{dims}`. Keys of several dimensions do not
+    /// share a space: the dimension with the most writes is the one ranked.
+    /// `None`: no such key.
+    pub fn space(&self, name: &str, beginnings: &[String]) -> Result<Option<Space>> {
         let _read = self.read_transaction()?;
-        self.conn.scalar_optional(
-            "SELECT embedding_key FROM vectors.vector WHERE substr(embedding_key, 1, length(?1)) = ?1 LIMIT 1",
-            [prefix],
+        // Dimension to its keys and their writes.
+        let mut by_dims: std::collections::BTreeMap<u32, (i64, Vec<String>)> = Default::default();
+        for row in self.conn.all(&KeyRevision::ALL, [])? {
+            let dims = beginnings.iter().find_map(|beginning| {
+                row.embedding_key
+                    .strip_prefix(beginning.as_str())?
+                    .strip_suffix("/document/unit")?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|dims| *dims > 0)
+            });
+            if let Some(dims) = dims {
+                let entry = by_dims.entry(dims).or_default();
+                entry.0 += row.revision;
+                entry.1.push(row.embedding_key);
+            }
+        }
+        Ok(by_dims
+            .into_iter()
+            .max_by_key(|(dims, (writes, _))| (*writes, *dims))
+            .map(|(dims, (_, keys))| Space {
+                name: name.replace("{dims}", &dims.to_string()),
+                keys,
+            }))
+    }
+
+    /// Revision of a space in this handle's SQLite read snapshot: the sum
+    /// of its keys' revisions.
+    pub fn revision(&self, space: impl Into<Space>) -> Result<i64> {
+        self.conn.scalar(
+            "SELECT coalesce(sum(revision), 0) FROM vectors.key_revision
+             WHERE embedding_key IN (SELECT value FROM json_each(?1))",
+            [space.into().keys_json()?],
         )
     }
 
-    /// Revision of an embedding key in this handle's SQLite read snapshot.
-    pub fn revision(&self, key: &str) -> Result<i64> {
-        Ok(self
-            .conn
-            .scalar_optional(
-                "SELECT revision FROM vectors.key_revision WHERE embedding_key = ?1",
-                [key],
-            )?
-            .unwrap_or(0))
+    /// Every vector of `space` in memory, for `similar:`, in the compact
+    /// form ([`search`]): similarities within about 1% of the stored ones,
+    /// which the f32 re-score of a query's best texts then corrects.
+    pub fn load(&self, space: impl Into<Space>) -> Result<LoadedVectors> {
+        self.bring(&LoadedVectors::empty(&space.into()))
     }
 
-    /// Every vector of `key` in memory, for `similar:`. Each value is kept as
-    /// one signed byte scaled by its vector's largest value: a quarter of
-    /// the size, and similarities within about 1% of the stored ones,
-    /// which keeps their order for ranking.
-    pub fn load(&self, key: &str) -> Result<LoadedVectors> {
-        self.append(&LoadedVectors::empty(key))
-    }
-
-    /// Refreshes `base` from this handle's snapshot. The writer raises a
-    /// key's revision once per row it changes ([`raise_revision`]). When the revision moved by
-    /// exactly the number of appended rows, sharing the earlier runs is
-    /// valid. Any other change, including replacement or paid-time update,
-    /// reloads the snapshot instead of keeping stale values below `through`.
-    pub fn append(&self, base: &LoadedVectors) -> Result<LoadedVectors> {
+    /// `base` brought to this handle's snapshot. The writer raises a key's
+    /// revision once per row it changes ([`raise_revision`]). When the
+    /// revision moved by exactly the number of appended rows, the earlier
+    /// records are shared; a snapshot older than `base` sees its first
+    /// records. Any other change, including replacement or paid-time
+    /// update, reads the snapshot whole instead of keeping stale values.
+    pub fn bring(&self, base: &LoadedVectors) -> Result<LoadedVectors> {
         let _read = self.read_transaction()?;
-        let revision = self.revision(&base.key)?;
-        let loaded = self.read_after(base, revision)?;
-        if base.through > 0
-            && revision.checked_sub(base.revision) != i64::try_from(loaded.rows_read).ok()
-        {
-            let mut full = self.read_after(&LoadedVectors::empty(&base.key), revision)?;
-            full.rows_read += loaded.rows_read;
-            return Ok(full);
+        let space = Space {
+            name: base.key.clone(),
+            keys: base.keys.clone(),
+        };
+        let revision = self.revision(&space)?;
+        if revision < base.revision {
+            let last: i64 = self
+                .conn
+                .scalar("SELECT coalesce(max(id), 0) FROM vectors.vector", [])?;
+            if let Some(part) = base.until(last, revision) {
+                return Ok(part);
+            }
+        } else if let Some(extension) = base.extended(revision) {
+            let loaded = self.read_after(extension, base.through())?;
+            if base.vectors() == 0
+                || revision.checked_sub(base.revision) == i64::try_from(loaded.rows_read).ok()
+            {
+                return Ok(loaded);
+            }
+            let mut whole = self.read_whole(&space, revision)?;
+            whole.rows_read += loaded.rows_read;
+            return Ok(whole);
         }
-        Ok(loaded)
+        self.read_whole(&space, revision)
     }
 
-    fn read_after(&self, base: &LoadedVectors, revision: i64) -> Result<LoadedVectors> {
-        let key = base.key.as_str();
-        crate::fault::check("vectors.read", key)?;
-        let mut loaded = LoadedVectors {
-            key: key.to_owned(),
-            revision,
-            dims: base.dims,
-            through: base.through,
-            rows_read: 0,
-            runs: base.runs.clone(),
-        };
-        let mut run = VectorRun::default();
+    fn read_whole(&self, space: &Space, revision: i64) -> Result<LoadedVectors> {
+        let extension = LoadedVectors::empty(space)
+            .extended(revision)
+            .expect("an empty set is whole");
+        let mut whole = self.read_after(extension, 0)?;
+        whole.reread = true;
+        whole.extends = None;
+        Ok(whole)
+    }
+
+    fn read_after(&self, mut extension: search::Extension, through: i64) -> Result<LoadedVectors> {
+        let (key, keys) = extension.space();
+        crate::fault::check("vectors.read", &key)?;
         let _ = self
             .conn
-            .each(&ModelVector::AFTER_ID, params![key, base.through], |row| {
-                loaded.through = row.id;
-                loaded.rows_read += 1;
+            .each(&SpaceVector::AFTER_ID, params![keys, through], |row| {
                 let dims = usize::try_from(row.dims).unwrap_or(0);
-                let bytes = row.vector;
-                if loaded.dims == 0 {
-                    loaded.dims = dims;
-                }
-                if dims != loaded.dims {
+                let expected = match extension.dims() {
+                    0 => dims,
+                    known => known,
+                };
+                if dims != expected {
                     return Err(StoreError::stored_data(format!(
-                        "a stored vector under {key} has {dims} values, not {}",
-                        loaded.dims
+                        "a stored vector under {key} has {dims} values, not {expected}"
                     )));
                 }
-                if bytes.len() != dims * 4 {
+                if row.vector.len() != dims * 4 {
                     return Err(StoreError::stored_data(format!(
                         "a stored vector under {key} has {} bytes, not {}",
-                        bytes.len(),
+                        row.vector.len(),
                         dims * 4
                     )));
                 }
-                let floats = floats(&bytes);
-                let largest = floats.iter().fold(0f32, |m, x| m.max(x.abs()));
-                let scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
-                let text = run.text(row.text_hash.into_boxed_slice());
-                run.text.push(text);
-                run.scale.push(scale);
-                run.values.extend(
-                    floats
-                        .iter()
-                        .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8),
-                );
+                extension.push(row.id, &row.text_hash, &floats(&row.vector))?;
                 Ok(ControlFlow::Continue(()))
             })?;
-        if !run.text.is_empty() {
-            loaded.push(run);
-        }
-        Ok(loaded)
+        Ok(extension.finish())
     }
 
     /// Every key that holds a vector or a refused text. A key counts its
@@ -748,70 +912,6 @@ impl Vectors {
     }
 }
 
-/// One prose text of the index, for embedding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProseText {
-    pub id: i64,
-    pub hash: Vec<u8>,
-    pub text: String,
-}
-
-impl Reader<'_> {
-    /// Physical members of the selected logical sessions, using the same
-    /// known-root predicate as session query folding. Unresolved ancestry
-    /// belongs to the session itself, not to an assumed ancestor.
-    pub fn logical_session_members(&self, roots: &[String]) -> Result<Vec<String>> {
-        if roots.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let statement = Statement::<SessionMember>::built(SessionMember::OF_ROOTS.sql().replacen(
-            "(?2)",
-            &crate::query::fields::logical_root("s"),
-            1,
-        ));
-        let roots = serde_json::to_string(roots)?;
-        Ok(conn
-            .all(&statement, [roots])?
-            .into_iter()
-            .map(|row| row.id)
-            .collect())
-    }
-
-    /// Indexed prose texts with current message membership, with IDs above
-    /// `after`, in ID order, at most `limit`. With
-    /// `sessions`, only texts of those sessions' blocks.
-    pub fn prose_texts(
-        &self,
-        after: i64,
-        limit: u64,
-        sessions: Option<&[String]>,
-    ) -> Result<Vec<ProseText>> {
-        let mut out = Vec::new();
-        let conn = self.conn()?;
-        let limit = limit as i64;
-        let after = TextKey(after);
-        let mut visit = |row: ProseRow| {
-            let text = row.text()?;
-            out.push(ProseText {
-                id: row.id.0,
-                hash: row.hash,
-                text,
-            });
-            Ok(ControlFlow::Continue(()))
-        };
-        let _ = match sessions {
-            None => conn.each(&ProseRow::AFTER_ID, params![after, limit], &mut visit)?,
-            Some(ids) => conn.each(
-                &ProseRow::OF_SESSIONS,
-                params![after, limit, serde_json::to_string(ids)?],
-                &mut visit,
-            )?,
-        };
-        Ok(out)
-    }
-}
-
 /// Little-endian f32 values.
 fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
@@ -825,7 +925,7 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 /// Raises `key`'s revision by `changed`, the `vector` and `vector_failure`
 /// rows of the key this transaction inserted, changed or deleted, in the
 /// same transaction. A loaded copy compares the revision with the rows it
-/// read after its last id ([`Vectors::append`]), so every changed row counts.
+/// read after its last id ([`Vectors::bring`]), so every changed row counts.
 fn raise_revision(tx: &Connection, key: &str, changed: i64) -> Result<()> {
     if changed == 0 {
         return Ok(());
@@ -843,295 +943,44 @@ fn query_text_hash(text: &str) -> Vec<u8> {
     blake3::hash(text.as_bytes()).as_bytes().to_vec()
 }
 
-/// Every vector of one embedding key, in memory, as runs in stored order.
-/// An append adds a run and merges it with the runs before it while they
-/// are no more than twice its size, so the set stays a few runs and each
-/// vector is copied a logarithmic number of times over the set's life.
-#[derive(Clone)]
-pub struct LoadedVectors {
-    pub key: String,
-    /// Model revision in the embeddings snapshot that supplied these rows.
-    pub revision: i64,
-    pub dims: usize,
-    /// The last stored row held.
-    through: i64,
-    /// Rows the load or extension that made this set read from the store.
-    pub rows_read: usize,
-    runs: Vec<Arc<VectorRun>>,
-}
-
-/// Consecutive stored vectors with their texts.
-#[derive(Default)]
-struct VectorRun {
-    /// Text hash to text number in this run, and back.
-    texts: HashMap<Box<[u8]>, u32>,
-    hashes: Vec<Box<[u8]>>,
-    /// Per vector: its text, and the factor its bytes are scaled by.
-    text: Vec<u32>,
-    scale: Vec<f32>,
-    values: Vec<i8>,
-    /// Vector numbers grouped by text: text `t`'s are
-    /// `by_text[starts[t]..starts[t + 1]]`. Built once a run is complete.
-    starts: Vec<u32>,
-    by_text: Vec<u32>,
-}
-
-impl VectorRun {
-    /// Groups the vectors by text, for scoring one text at a time.
-    fn indexed(mut self) -> Self {
-        let mut starts = vec![0u32; self.hashes.len() + 1];
-        for text in &self.text {
-            starts[*text as usize + 1] += 1;
-        }
-        for t in 1..starts.len() {
-            starts[t] += starts[t - 1];
-        }
-        let mut next = starts.clone();
-        let mut by_text = vec![0u32; self.text.len()];
-        for (v, text) in self.text.iter().enumerate() {
-            let at = &mut next[*text as usize];
-            by_text[*at as usize] = u32::try_from(v).unwrap_or(u32::MAX);
-            *at += 1;
-        }
-        self.starts = starts;
-        self.by_text = by_text;
-        self
-    }
-
-    fn vectors_of(&self, text: u32) -> &[u32] {
-        let text = text as usize;
-        &self.by_text[self.starts[text] as usize..self.starts[text + 1] as usize]
-    }
-
-    fn text(&mut self, hash: Box<[u8]>) -> u32 {
-        if let Some(text) = self.texts.get(&hash) {
-            return *text;
-        }
-        let next = u32::try_from(self.hashes.len()).unwrap_or(u32::MAX);
-        self.hashes.push(hash.clone());
-        self.texts.insert(hash, next);
-        next
-    }
-
-    /// `self` followed by `later`.
-    fn joined(&self, later: &VectorRun) -> VectorRun {
-        let mut out = VectorRun {
-            texts: self.texts.clone(),
-            hashes: self.hashes.clone(),
-            text: self.text.clone(),
-            scale: self.scale.clone(),
-            values: self.values.clone(),
-            starts: Vec::new(),
-            by_text: Vec::new(),
-        };
-        let renumbered: Vec<u32> = later
-            .hashes
-            .iter()
-            .map(|hash| out.text(hash.clone()))
-            .collect();
-        out.text
-            .extend(later.text.iter().map(|text| renumbered[*text as usize]));
-        out.scale.extend_from_slice(&later.scale);
-        out.values.extend_from_slice(&later.values);
-        out.texts.shrink_to_fit();
-        out.indexed()
-    }
-}
-
-impl LoadedVectors {
-    fn empty(key: &str) -> Self {
-        Self {
-            key: key.to_owned(),
-            revision: 0,
-            dims: 0,
-            through: 0,
-            rows_read: 0,
-            runs: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, run: VectorRun) {
-        let mut run = Arc::new(run.indexed());
-        while let Some(last) = self.runs.last()
-            && last.text.len() <= run.text.len() * 2
-        {
-            let earlier = self.runs.pop().expect("a last run");
-            run = Arc::new(earlier.joined(&run));
-        }
-        self.runs.push(run);
-    }
-
-    pub fn vectors(&self) -> usize {
-        self.runs.iter().map(|run| run.text.len()).sum()
-    }
-
-    /// The similarity of texts to `query`, a unit vector of the same
-    /// dimension, scored as a query asks for them: nothing is scored here.
-    pub fn similarity(self: &Arc<Self>, query: &[f32]) -> Result<Similarity> {
-        if query.len() != self.dims && self.vectors() > 0 {
-            return Err(StoreError::internal(format!(
-                "the query vector has {} values; vectors under {} have {}",
-                query.len(),
-                self.key,
-                self.dims
-            )));
-        }
-        Ok(Similarity {
-            loaded: Arc::clone(self),
-            query: query.to_vec(),
-            scores: Mutex::default(),
-            vectors_scored: AtomicUsize::new(0),
-            rescored: AtomicBool::new(false),
-        })
-    }
-
-    /// A text's best chunk similarity to `query` from the int8 copies, and
-    /// the vectors scored for it.
-    fn score(&self, hash: &[u8], query: &[f32]) -> (Option<f32>, usize) {
-        let dims = self.dims.max(1);
-        let mut best: Option<f32> = None;
-        let mut scored = 0;
-        for run in &self.runs {
-            let Some(&text) = run.texts.get(hash) else {
-                continue;
-            };
-            for &v in run.vectors_of(text) {
-                let v = v as usize;
-                let row = &run.values[v * dims..(v + 1) * dims];
-                let dot: f32 = row.iter().zip(query).map(|(a, q)| f32::from(*a) * q).sum();
-                let score = dot * run.scale[v];
-                best = Some(best.map_or(score, |best| best.max(score)));
-                scored += 1;
-            }
-        }
-        (best, scored)
-    }
-}
-
-/// Texts re-scored from their stored f32 vectors after the int8 pass: the
-/// best this many of the selected texts.
-pub const RESCORED: usize = 200;
-
-/// Texts' similarities to one query, looked up by text hash while a query
-/// runs (`pl_similarity`, [`Reader::with_similarity`]). A text is scored
-/// from the int8 copies when a query first asks for it, so the work is the
-/// selected rows' texts, not every loaded vector; [`Reader::rank_selection`]
-/// then re-scores the best [`RESCORED`] of them from their stored f32
-/// vectors, which fixes the order where quantization tied or misordered.
-pub struct Similarity {
-    loaded: Arc<LoadedVectors>,
-    query: Vec<f32>,
-    /// Each text asked for and its best chunk's score; `None`: no vector.
-    scores: Mutex<HashMap<Box<[u8]>, Option<f32>>>,
-    vectors_scored: AtomicUsize,
-    rescored: AtomicBool,
-}
-
-impl Similarity {
-    /// Exact model snapshot and seed supplying this query's scores.
-    pub(crate) fn count_inputs(&self) -> (&str, i64, usize, blake3::Hash) {
-        let mut query = blake3::Hasher::new();
-        for component in &self.query {
-            query.update(&component.to_bits().to_le_bytes());
-        }
-        (
-            &self.loaded.key,
-            self.loaded.revision,
-            self.loaded.dims,
-            query.finalize(),
-        )
-    }
-
-    /// No text's similarity is known: a `similar:` ranking whose query
-    /// vector could not be had keeps every row, unranked.
-    pub fn unknown() -> Self {
-        Self {
-            loaded: Arc::new(LoadedVectors::empty("")),
-            query: Vec::new(),
-            scores: Mutex::default(),
-            vectors_scored: AtomicUsize::new(0),
-            rescored: AtomicBool::new(false),
-        }
-    }
-
-    /// The best similarity of a text's chunks, which may sit in several runs.
-    pub fn of(&self, hash: &[u8]) -> Option<f32> {
-        let mut scores = self.scores.locked();
-        if let Some(score) = scores.get(hash) {
-            return *score;
-        }
-        let (score, scored) = self.loaded.score(hash, &self.query);
-        self.vectors_scored.fetch_add(scored, Ordering::Relaxed);
-        scores.insert(hash.into(), score);
-        score
-    }
-
-    /// Int8 vectors scored so far.
-    pub fn vectors_scored(&self) -> usize {
-        self.vectors_scored.load(Ordering::Relaxed)
-    }
-
-    /// Re-scores the best [`RESCORED`] texts scored so far from their
-    /// stored f32 vectors in `store`, once.
-    fn rescore(&self, store: &Vectors) -> Result<()> {
-        if self.rescored.load(Ordering::Acquire) || self.loaded.vectors() == 0 {
-            return Ok(());
-        }
-        let mut best: Vec<(Box<[u8]>, f32)> = self
-            .scores
-            .locked()
-            .iter()
-            .filter_map(|(hash, score)| Some((hash.clone(), (*score)?)))
-            .collect();
-        best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        best.truncate(RESCORED);
-        let hashes: Vec<&[u8]> = best.iter().map(|(hash, _)| &**hash).collect();
-        let stored = store.stored(&self.loaded.key, &hashes)?;
-        let mut scores = self.scores.locked();
-        for (hash, chunks) in stored {
-            let score = chunks
-                .iter()
-                .map(|values| values.iter().zip(&self.query).map(|(a, q)| a * q).sum())
-                .reduce(f32::max);
-            if let Some(score) = score {
-                scores.insert(hash.into_boxed_slice(), Some(score));
-            }
-        }
-        self.rescored.store(true, Ordering::Release);
-        Ok(())
-    }
-}
-
-impl Reader<'_> {
-    /// Scores the texts of the rows `members` selects (a statement whose
-    /// `_near` column asks `pl_similarity` for each selected row's texts)
-    /// from the int8 copies, then re-scores the best [`RESCORED`] from their
-    /// stored f32 vectors. Rows the query reads afterwards rank by these
-    /// scores.
-    pub(crate) fn rank_selection(
-        &self,
-        similarity: &Arc<Similarity>,
-        members: &str,
-        params: &[crate::SqlValue],
-    ) -> Result<()> {
-        if similarity.loaded.vectors() == 0 || similarity.rescored.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        crate::sql_functions::with_similarity(Arc::clone(similarity), || {
-            self.query_counts(
-                &format!("SELECT count(*), count(_near) FROM ({members})"),
-                params,
-            )
-        })?;
-        self.check()?;
-        similarity.rescore(&*self.vectors()?)
-    }
-
-    /// Runs `f` with `pl_similarity(text_hash)` answering from
-    /// `similarity`, on this thread, where the reader's queries run.
-    pub fn with_similarity<T>(&self, similarity: Arc<Similarity>, f: impl FnOnce() -> T) -> T {
-        crate::sql_functions::with_similarity(similarity, f)
-    }
+/// Inserts `call`'s row. The tokens inside the model's free allowance are
+/// those the allowance still had when this transaction ran; the rest cost
+/// the model's price, rounded once to nano-USD.
+fn record_call(
+    tx: &Connection,
+    call: &ProviderCall,
+    clock: &polylogue_model::WallClock,
+) -> Result<()> {
+    let sent: i64 = tx.scalar(
+        "SELECT coalesce(sum(tokens), 0) FROM vectors.provider_call WHERE provider = ?1 AND model = ?2",
+        params![call.provider, call.model],
+    )?;
+    let free_left = call
+        .free_allowance
+        .saturating_sub(u64::try_from(sent).unwrap_or(u64::MAX));
+    let free = call.tokens.min(free_left);
+    let cost = polylogue_model::money::rounded_quotient(
+        i128::from(call.tokens - free).saturating_mul(call.pico_usd_per_token),
+        1_000,
+    )
+    .and_then(|nusd| i64::try_from(nusd).ok())
+    .ok_or_else(|| StoreError::internal("a provider request's cost is out of range"))?;
+    tx.execute(
+        "INSERT INTO vectors.provider_call(sent_at, provider, model, input_type, inputs, tokens, reported, free_tokens, cost_nusd)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            clock.now_ms(),
+            call.provider,
+            call.model,
+            if call.query { "query" } else { "document" },
+            call.inputs as i64,
+            call.tokens as i64,
+            call.reported,
+            free as i64,
+            cost
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

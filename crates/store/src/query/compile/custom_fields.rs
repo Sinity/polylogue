@@ -3,6 +3,8 @@
 //! against other conditions. A special field in [`crate::query::fields::FIELDS`]
 //! names its rule here, so a field without one cannot be declared.
 
+pub(crate) mod pages;
+
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
 use polylogue_query::filter::{Filter, SpecialCondition, Test, TimeTest, closed_set_message};

@@ -30,11 +30,37 @@ fn every_declared_file_and_group_loads() {
         .unwrap();
 }
 
+/// The text of each `CHECK (…)` constraint in `sql`, parentheses balanced.
+fn check_constraints(sql: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = sql[from..].find("CHECK (") {
+        let start = from + at + "CHECK (".len();
+        let mut depth = 1;
+        let mut end = start;
+        for (offset, c) in sql[start..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                end = start + offset;
+                break;
+            }
+        }
+        found.push(&sql[start..end]);
+        from = end;
+    }
+    found
+}
+
 #[test]
 fn every_table_is_strict_and_no_check_lists_enum_values() {
     let mut sql: Vec<&str> = GROUPS.iter().map(|g| g.sql).collect();
     for file in ARCHIVE_FILES {
         let rows = declared_rows(&[file.base]).unwrap();
+        sql.push(file.base);
         for (kind, name, text) in rows {
             if kind == "table" {
                 assert!(
@@ -45,24 +71,28 @@ fn every_table_is_strict_and_no_check_lists_enum_values() {
         }
     }
     sql.push(SEARCH);
+    // Row codecs check the closed sets; a CHECK holds ranges, JSON validity
+    // and 0/1 flags, never a list of names.
     for part in sql {
-        assert!(!part.contains("@names("));
+        for check in check_constraints(part) {
+            assert!(!check.contains("IN ('"), "{check}");
+        }
     }
 }
 
 #[test]
 fn an_archive_file_is_created_reopened_and_refused_when_newer() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = attached(dir.path(), ArchiveSchema::Vectors);
-    assert_eq!(archive_file::open(&conn, &VECTORS, None, &id()).unwrap(), 1);
+    let conn = attached(dir.path(), ArchiveSchema::Queries);
+    assert_eq!(archive_file::open(&conn, &QUERIES, None, &id()).unwrap(), 1);
     assert_eq!(
-        archive_file::open(&conn, &VECTORS, Some(1), &id()).unwrap(),
+        archive_file::open(&conn, &QUERIES, Some(1), &id()).unwrap(),
         1
     );
-    conn.pragma_update(Some("vectors"), "user_version", 2)
+    conn.pragma_update(Some("queries"), "user_version", 2)
         .unwrap();
     assert!(matches!(
-        archive_file::open(&conn, &VECTORS, None, &id()),
+        archive_file::open(&conn, &QUERIES, None, &id()),
         Err(StoreError::NewerSchema {
             found: 2,
             current: 1,

@@ -88,7 +88,7 @@ pub struct UsageMeasure {
 }
 
 pub(crate) use crate::session_sql::{
-    RESPONSE_ROWS, cost_of, own_responses, own_responses_sum, unpriced_in,
+    cost_of, own_responses, own_responses_sum, response_rows, unpriced_in,
 };
 
 /// The responses `usage` sums, one row each: the own responses of the
@@ -480,9 +480,8 @@ pub(super) fn unknown_items(
     Ok(reader.conn()?.query_row(
         &format!(
             "SELECT count(*) FROM message m
-        WHERE m.role='assistant' AND m.written_by='model' AND {cond} AND (
-        json_extract(m.attrs_json,'$.production.response_boundary_unknown')=1 OR
-        EXISTS(SELECT 1 FROM event e WHERE e.session_pk=m.session_pk AND e.kind='response_boundaries_unknown'))"
+        WHERE m.role='assistant' AND m.written_by='model' AND {cond} AND {}",
+            crate::session_sql::response_boundary_unknown("m")
         ),
         rusqlite::params_from_iter(params.iter()),
         |row| row.get::<_, i64>(0).map(|n| n as u64),

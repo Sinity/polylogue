@@ -8,9 +8,9 @@
 //! plain style has the same layout without color, with ASCII bars.
 use crate::protocol::status::{Answer, Notices, RunningSessions};
 use command_surface::TextStyle;
-use polylogue_model::missing::{Missing, MissingKind, stages, time_left};
-use polylogue_render::short_duration;
+use polylogue_model::missing::{stages, time_left};
 use polylogue_render::terminal::escape as clean;
+use polylogue_render::{count_words, short_duration};
 use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Priority;
 use polylogue_store::read::FileState;
@@ -42,11 +42,12 @@ pub(crate) struct View<'a> {
     pub details: bool,
 }
 
-/// The view of `status` with `problems`, the answer's degraded reasons.
-pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> String {
-    let problems = problems_only(status, problems);
+/// The view of `status`: its headline as the daemon composed it, then the
+/// sections.
+pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
+    let problems: Vec<&String> = status.headline.problems.iter().collect();
     let mut out = String::new();
-    for (n, line) in header(status, &problems, view).iter().enumerate() {
+    for (n, line) in header(status, view).iter().enumerate() {
         let label = if n == 0 {
             view.label(&format!("{:<LABEL$}", "polylogue"))
         } else {
@@ -155,144 +156,35 @@ pub(crate) fn render(status: &Answer, problems: &[String], view: &View<'_>) -> S
     out
 }
 
-/// The degraded reasons less the missing work, which `NOW` says with its
-/// progress, and less the words of a reply without figures, which the
-/// headline says.
-fn problems_only<'a>(status: &Answer, problems: &'a [String]) -> Vec<&'a String> {
-    let said: Vec<String> = status.missing.iter().map(Missing::sentence).collect();
-    let figures = status.figures_from.words();
-    problems
-        .iter()
-        .filter(|problem| !said.contains(problem) && Some(problem.as_str()) != figures)
-        .collect()
-}
-
-/// What the daemon is doing or what most needs attention, in the words the
-/// view's headline and `--line` share.
-enum Headline {
-    /// No figures yet ([`crate::protocol::status::AnswersFrom::words`]).
-    NotReadYet(&'static str),
-    /// The first problem, and how many more follow.
-    Problem(String, usize),
-    /// Work that ends by itself: what, and the time left.
-    Working(String),
-    UpToDate(String),
-}
-
-impl Headline {
-    fn of(status: &Answer, problems: &[&String], view: &View<'_>) -> Self {
-        if let Some(words) = status.figures_from.words() {
-            return Self::NotReadYet(words);
-        }
-        if let Some(first) = problems.first() {
-            return Self::Problem(clean(first), problems.len() - 1);
-        }
-        let gaps: Vec<&Missing> = status.missing.iter().filter(|m| !m.is_note()).collect();
-        if !gaps.is_empty() {
-            let mut words = working_words(status, &gaps);
-            // Status's own estimate, the longest kind since they run at
-            // once; without one, the longest stage.
-            match &status.time_left {
-                Some(left) => words.push_str(&format!(
-                    " · {}",
-                    if left.left_seconds.is_some() {
-                        left.words.as_str()
-                    } else {
-                        "not enough yet to say how long"
-                    }
-                )),
-                None => {
-                    if let Some(latest) = gaps.iter().try_fold([0, 0], |[soonest, latest], gap| {
-                        gap.left_seconds
-                            .map(|[s, l]| [soonest.max(s), latest.max(l)])
-                    }) {
-                        words.push_str(&format!(" · {}", time_left(latest)));
-                    }
-                }
-            }
-            return Self::Working(words);
-        }
-        if !status.caught_up {
-            return Self::Working(
-                if status
-                    .work
-                    .iter()
-                    .any(|stage| stage.name == stages::IMPORT && stage.ended.is_none())
-                {
-                    "importing files"
-                } else {
-                    "checking for new files"
-                }
-                .into(),
-            );
-        }
-        let looped = &status.loop_status;
-        let checked = looped.last_report_at.map(|at| {
-            let nothing = if looped.last_report.inputs_changed == 0 {
-                ", nothing new"
-            } else {
-                ""
-            };
-            format!(" · checked {}{nothing}", view.minute(at.unix_ms()))
-        });
-        Self::UpToDate(format!("up to date{}", checked.unwrap_or_default()))
-    }
-
-    /// The headline as `--line` prints it; `up to date` without the time of
-    /// the last check when `checked` is false.
-    fn words(&self, checked: bool) -> String {
-        match self {
-            Self::UpToDate(_) if !checked => "up to date".into(),
-            Self::Problem(words, 0) | Self::Working(words) | Self::UpToDate(words) => words.clone(),
-            Self::NotReadYet(words) => (*words).to_owned(),
-            Self::Problem(words, more) => format!("{words} (+{more} more)"),
-        }
-    }
-}
-
-/// What the missing work is, as the headline says it.
-fn working_words(status: &Answer, gaps: &[&Missing]) -> String {
-    let only = |kind| gaps.iter().all(|m| m.kind == kind);
-    if gaps.iter().any(|m| m.kind == MissingKind::IndexBuilding) {
-        return "filling a new index from the stored files".into();
-    }
-    if only(MissingKind::SearchText) {
-        let count = gaps.iter().filter_map(|m| m.count).sum::<u64>();
-        let more = if gaps.iter().any(|m| m.at_least) {
-            "more than "
-        } else {
-            ""
-        };
-        return format!(
-            "search is filling: {more}{} texts not searchable yet",
-            count_words(count)
-        );
-    }
-    // A recompute after an upgrade carries its reason on its stage.
-    if let Some(stage) = status
-        .work
-        .iter()
-        .find(|stage| stage.reason.is_some() && stage.ended.is_none())
-    {
-        return format!("{} after the upgrade", stage.name);
-    }
-    "catching up".into()
-}
-
 /// The headline, then the daemon's facts dimmed: its pid, uptime, version,
 /// the web reader's address (`https://` when it serves TLS) and archive.
-fn header(status: &Answer, problems: &[&String], view: &View<'_>) -> Vec<String> {
-    let headline = match Headline::of(status, problems, view) {
-        Headline::NotReadYet(words) => view.paint("1;33", &format!("◐ {words}")),
-        Headline::Working(words) => view.paint("1;33", &format!("◐ {words}")),
-        Headline::Problem(first, more) => {
-            let more = match more {
+fn header(status: &Answer, view: &View<'_>) -> Vec<String> {
+    use crate::protocol::status::HeadlineState;
+    let words = clean(&status.headline.words);
+    let headline = match status.headline.state {
+        HeadlineState::NotReadYet | HeadlineState::Working => {
+            view.paint("1;33", &format!("◐ {words}"))
+        }
+        HeadlineState::Problem => {
+            let more = match status.headline.problems.len().saturating_sub(1) {
                 0 => String::new(),
                 n => format!("  (+{n} more under PROBLEMS)"),
             };
-            view.paint("1;33", &format!("⚠ {first}{more}"))
+            view.paint("1;33", &format!("⚠ {words}{more}"))
         }
-        Headline::UpToDate(words) => view.paint("1;32", &format!("✓ {words}")),
+        HeadlineState::UpToDate => {
+            // When the folders were last checked, in the reader's zone.
+            let looped = &status.loop_status;
+            let checked = looped.last_report_at.map(|at| {
+                let nothing = if looped.last_report.inputs_changed == 0 {
+                    ", nothing new"
+                } else {
+                    ""
+                };
+                format!(" · checked {}{nothing}", view.minute(at.unix_ms()))
+            });
+            view.paint("1;32", &format!("✓ {words}{}", checked.unwrap_or_default()))
+        }
     };
     let mut version = format!("polylogue {}", status.version.polylogue);
     if let Some(revision) = &status.version.revision {
@@ -620,6 +512,62 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
     }
     if let Some(error) = &status.vectors_error {
         lines.push(view.error(&format!("vector counts unavailable: {error}")));
+    }
+    if let Some(embedding) = &status.embedding {
+        let mut line = format!(
+            "embedding with {} {}: {}",
+            clean(&embedding.provider),
+            clean(&embedding.model),
+            clean(&embedding.state),
+        );
+        if embedding.vectors_stored > 0 {
+            line.push_str(&format!(
+                " · {} vectors stored since the start",
+                count_words(embedding.vectors_stored)
+            ));
+        }
+        lines.push(line);
+        if let Some(reason) = &embedding.reason {
+            lines.push(format!(
+                "embedding {}: {}",
+                clean(&embedding.state),
+                clean(reason)
+            ));
+        }
+        if let Some(spending) = &embedding.spending {
+            lines.push(format!(
+                "embedding spending in {}: {} of the {} limit, beyond the free tokens",
+                clean(&spending.month),
+                polylogue_model::money::usd_display(spending.spent.nusd()),
+                polylogue_model::money::usd_display(spending.limit.nusd()),
+            ));
+            // The allowance is account state the daemon cannot see: each
+            // line says whether it is stated or only assumed.
+            for model in &spending.models {
+                lines.push(format!(
+                    "embedding free tokens, {}: {} left of {} {} ({} sent)",
+                    clean(&model.model),
+                    count_words(model.free_tokens_left),
+                    count_words(model.free_tokens),
+                    if model.free_tokens_stated {
+                        "stated"
+                    } else {
+                        "assumed, not stated"
+                    },
+                    count_words(model.tokens_sent),
+                ));
+            }
+            if spending
+                .models
+                .iter()
+                .any(|model| !model.free_tokens_stated)
+            {
+                lines.push(
+                    "state an account's free tokens: `polylogue set embed.free_tokens.MODEL N`"
+                        .into(),
+                );
+            }
+        }
     }
     lines
 }
@@ -1265,74 +1213,6 @@ fn recent(status: &Answer, view: &View<'_>) -> Vec<String> {
     lines
 }
 
-/// `status --line`: the headline's words, the running and waiting counts,
-/// and each measured subscription window, grouped by tool
-/// (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`).
-/// A window not measured is left out; `--json` says why.
-pub(crate) fn line(status: &Answer, problems: &[String], now_ms: i64) -> String {
-    use polylogue_store::measure::quota::CurrentUse;
-    let problems = problems_only(status, problems);
-    let view = View {
-        style: TextStyle::Plain,
-        width: usize::MAX,
-        now_ms,
-        zone: &jiff::tz::TimeZone::UTC,
-        whole_log: false,
-        details: false,
-    };
-    let mut parts = vec![Headline::of(status, &problems, &view).words(false)];
-    if let Some(running) = &status.running {
-        parts.push(running.line(now_ms));
-    }
-    let mut tools: Vec<(&str, Vec<String>)> = Vec::new();
-    for window in &status.quota {
-        let CurrentUse::Measured { used_percent, .. } = window.state else {
-            continue;
-        };
-        let used = format!("{} {used_percent:.0}%", window_name(window.window_minutes));
-        match tools.iter_mut().find(|(tool, _)| *tool == window.tool) {
-            Some((_, windows)) => windows.push(used),
-            None => tools.push((&window.tool, vec![used])),
-        }
-    }
-    parts.extend(
-        tools
-            .into_iter()
-            .map(|(tool, windows)| format!("{} {}", clean(tool), windows.join(" "))),
-    );
-    parts.retain(|part| !part.is_empty());
-    parts.join(" · ")
-}
-
-/// The headline's words while work runs or a problem stands, `None` when
-/// up to date: what the daemon's service status line carries.
-pub(crate) fn headline(status: &Answer, problems: &[String], now_ms: i64) -> Option<String> {
-    let problems = problems_only(status, problems);
-    let view = View {
-        style: TextStyle::Plain,
-        width: usize::MAX,
-        now_ms,
-        zone: &jiff::tz::TimeZone::UTC,
-        whole_log: false,
-        details: false,
-    };
-    match Headline::of(status, &problems, &view) {
-        Headline::UpToDate(_) => None,
-        headline => Some(headline.words(false)),
-    }
-}
-
-/// A window's length as a status bar names it: `5h`, `7d`, `90m`.
-fn window_name(minutes: i64) -> String {
-    if minutes > 0 && minutes % (24 * 60) == 0 {
-        format!("{}d", minutes / (24 * 60))
-    } else if minutes > 0 && minutes % 60 == 0 {
-        format!("{}h", minutes / 60)
-    } else {
-        format!("{minutes}m")
-    }
-}
-
 impl View<'_> {
     fn paint(&self, code: &str, text: &str) -> String {
         match self.style {
@@ -1491,26 +1371,6 @@ fn strip(text: &str) -> String {
         }
     }
     out
-}
-
-/// Counts with thousands separators below a million, then in millions
-/// and billions with two decimals.
-fn count_words(n: u64) -> String {
-    match n {
-        0..1_000_000 => {
-            let digits = n.to_string();
-            let mut out = String::new();
-            for (i, c) in digits.chars().enumerate() {
-                if i > 0 && (digits.len() - i).is_multiple_of(3) {
-                    out.push(',');
-                }
-                out.push(c);
-            }
-            out
-        }
-        1_000_000..1_000_000_000 => format!("{:.2}M", n as f64 / 1e6),
-        _ => format!("{:.2}B", n as f64 / 1e9),
-    }
 }
 
 /// Bytes in binary units.

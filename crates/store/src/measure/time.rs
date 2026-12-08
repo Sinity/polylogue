@@ -224,12 +224,12 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
         .map(|(i, m)| (m.id.as_str(), i))
         .collect();
     let mut statement=conn.prepare_cached(&format!("SELECT t.tool,
-        coalesce(t.at,m.at),CASE WHEN rm.duplicate_of IS NULL AND coalesce(rm.on_active_path,1)=1 THEN rm.at END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
+        coalesce(t.at,m.at),CASE WHEN {shown_result} THEN rm.at END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
         t.action,t.command,t.command_norm
         FROM message m CROSS JOIN block b ON b.message_pk=m.pk CROSS JOIN tool_call t ON t.call_block_pk=b.pk
         LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
         WHERE {own} AND {}
-        ORDER BY m.session_order,m.id,b.position,t.call_id,t.command_norm,t.tool",session_sql::counts_as_action("t")))?;
+        ORDER BY m.session_order,m.id,b.position,t.call_id,t.command_norm,t.tool",session_sql::counts_as_action("t"),shown_result=session_sql::own_messages("rm",None)))?;
     let mut tools = Vec::new();
     let mut found = statement.query([pk])?;
     while let Some(r) = found.next()? {

@@ -334,27 +334,11 @@ fn fields_choose_the_columns() {
 }
 
 #[test]
-fn changes_continue_from_a_feed_position() {
-    let p = c("feed where after:generation:12:9:3:1");
-    let sql = statements(&p);
-    // Annotations follow the authored.db commit, removals and sessions the index.
-    assert!(sql.contains(".seq > 3) OR ("), "{sql}");
-    assert!(sql.contains(".seq > 12) OR"), "{sql}");
-    assert!(sql.contains(".changed > 12 OR"), "{sql}");
+fn a_feed_position_names_all_five_counters() {
+    c("feed where after:generation:12:9:3:1");
     assert!(
         compile_err("feed where after:generation:12:3")
             .contains("INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES")
-    );
-}
-
-#[test]
-fn deliveries_take_their_outcome_from_the_latest_event() {
-    let p = c("deliveries where sender:notice | sort by at desc");
-    let sql = statements(&p);
-    // The outcome is the latest event's, not a column of the delivery.
-    assert!(
-        sql.contains("SELECT e.outcome FROM authored.delivery_event e"),
-        "{sql}"
     );
 }
 
@@ -429,7 +413,7 @@ fn not_built_what(text: &str) -> String {
 #[test]
 fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
     for (text, unit) in [
-        ("pages", "pages"),
+        ("pastes", "pastes"),
         ("  prices", "prices"),
         ("commits since:1d", "commits"),
         ("attachments | count", "attachments"),
@@ -439,14 +423,17 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
             other => panic!("{text}: expected the unbuilt unit, got {other:?}"),
         }
     }
-    let error = compile("pages", &opts(&[])).unwrap_err();
+    let error = compile("pastes", &opts(&[])).unwrap_err();
     assert_eq!(error.kind(), polylogue_model::Code::NotBuilt);
-    assert!(error.to_string().contains("quote it: \"pages\""), "{error}");
+    assert!(
+        error.to_string().contains("quote it: \"pastes\""),
+        "{error}"
+    );
     for text in [
-        "\"pages\"",
-        "sessions where \"pages\"",
-        "pagination",
-        "since:1d pages",
+        "\"pastes\"",
+        "sessions where \"pastes\"",
+        "pasteboard",
+        "since:1d pastes",
     ] {
         compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
     }
@@ -696,15 +683,6 @@ fn near_builds_only_when_an_answer_needs_ranking() {
 }
 
 #[test]
-fn explicit_identity_equality_keeps_case_and_does_not_expand_a_prefix() {
-    let exact = c("annotations where root = \"Root:Case\" current:true");
-    assert!(exact.params.contains(&Param::Text("Root:Case".into())));
-    assert!(!statements(&exact).contains("root LIKE"));
-    let prefix = c("annotations where root:Root");
-    assert!(statements(&prefix).contains("root LIKE"));
-}
-
-#[test]
 fn kept_references_use_query_literals_without_splitting_their_ids() {
     let mut options = opts(&[]);
     let id = "source:λ | \"reader\".matches";
@@ -886,6 +864,8 @@ mod keyset_pages;
 mod stage_filters;
 
 mod extension_units;
+
+mod phrasings;
 
 #[test]
 fn explicit_reference_metadata_shadows_match_sources() {

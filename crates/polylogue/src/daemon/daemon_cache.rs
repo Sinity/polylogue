@@ -19,7 +19,7 @@
 use crate::embeddings::Provider;
 use polylogue_model::LockExt as _;
 use polylogue_store::Reader;
-use polylogue_store::vectors::{LoadedVectors, Similarity};
+use polylogue_store::vectors::{LoadedVectors, SearchFile, Similarity, Space};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -123,9 +123,15 @@ pub struct DaemonCache {
     clock: polylogue_model::WallClock,
     archive: polylogue_store::Archive,
     vectors: Mutex<VectorCache>,
+    /// Each space's search file beside the index.
+    search_files: Mutex<std::collections::HashMap<String, Arc<Mutex<SearchFile>>>>,
     query_vectors: Mutex<QueryVectors>,
     counts: Counts,
     resident: Mutex<polylogue_store::ResidentView>,
+    /// Embedding requests admitted and not yet recorded.
+    spending: crate::embeddings::Spending,
+    /// What the background fill last reported, for `status`.
+    embedding: Mutex<Option<crate::daemon::embedding::Status>>,
 }
 
 /// The cache lock guards only pointer swaps, never SQL or quantization, so
@@ -146,6 +152,9 @@ impl DaemonCache {
             archive: archive.clone(),
             clock,
             vectors: Mutex::default(),
+            search_files: Mutex::default(),
+            spending: Default::default(),
+            embedding: Mutex::default(),
             query_vectors: Mutex::new(QueryVectors {
                 recent: RecentlyUsed::new(QUERY_VECTORS),
                 loading: Default::default(),
@@ -155,27 +164,55 @@ impl DaemonCache {
         }
     }
 
-    /// The loaded vectors of the embedding key `similar:` ranks by, in the
+    /// The loaded vectors of the space `similar:` ranks by, in the
     /// reader's snapshot. `None`: no vectors for this provider.
     pub fn vectors(
         &self,
         reader: &Reader<'_>,
         provider: &Provider,
     ) -> Result<Option<Arc<LoadedVectors>>, String> {
-        let prefix = provider.key_prefix();
-        let key = reader
+        let space = reader
             .vectors()
-            .and_then(|store| store.key_with_prefix(&prefix))
+            .and_then(|store| provider.space(&store))
             .map_err(|e| e.to_string())?;
-        key.map(|key| self.vectors_of(reader, &key)).transpose()
+        space
+            .map(|space| self.vectors_of(reader, &space))
+            .transpose()
     }
 
-    /// One load per model and revision, performed on the requesting reader.
-    fn vectors_of(&self, reader: &Reader<'_>, key: &str) -> Result<Arc<LoadedVectors>, String> {
+    /// The search file of `space`, the one every load of it reads and saves.
+    fn search_file(
+        &self,
+        reader: &Reader<'_>,
+        space: &Space,
+    ) -> polylogue_store::Result<Arc<Mutex<SearchFile>>> {
+        if let Some(file) = self.search_files.locked().get(&space.name) {
+            return Ok(Arc::clone(file));
+        }
+        let archive_id = reader.vectors()?.archive_id()?;
+        Ok(Arc::clone(
+            self.search_files
+                .locked()
+                .entry(space.name.clone())
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(SearchFile::of(
+                        &self.archive,
+                        &archive_id,
+                        space,
+                    )))
+                }),
+        ))
+    }
+
+    /// One load per space and revision, performed on the requesting reader:
+    /// the newest held set, or else the search file, brought to the
+    /// reader's snapshot by the rows stored since.
+    fn vectors_of(&self, reader: &Reader<'_>, space: &Space) -> Result<Arc<LoadedVectors>, String> {
         reader.check().map_err(|error| error.to_string())?;
+        let key = space.name.as_str();
         let revision = reader
             .vectors()
-            .and_then(|store| store.revision(key))
+            .and_then(|store| store.revision(space))
             .map_err(|e| e.to_string())?;
         let address = (key.to_owned(), revision);
         let (flight, base, count_load) = loop {
@@ -193,11 +230,8 @@ impl DaemonCache {
             }
             let flight = Arc::new(SharedLoad::default());
             cache.loading.insert(address.clone(), Arc::clone(&flight));
-            let base = cache
-                .newest(key)
-                .filter(|set| set.revision < revision)
-                .cloned();
-            let count_load = cache.newest(key).is_none();
+            let base = cache.newest(key).cloned();
+            let count_load = base.is_none();
             break (flight, base, count_load);
         };
         // Even an unwinding load wakes the requests sharing its result.
@@ -227,18 +261,31 @@ impl DaemonCache {
             address,
             flight,
         };
-        let result = reader
-            .vectors()
-            .and_then(|store| match base {
-                Some(base) => store.append(&base),
+        // The file's lock covers reading and saving it, never the store read:
+        // loads of other revisions do not wait behind this one's rows.
+        let result = self.search_file(reader, space).and_then(|file| {
+            let base = match base {
+                Some(base) => Some(base),
                 None => {
                     if count_load {
                         self.counts.vector_loads.fetch_add(1, Ordering::Relaxed);
                     }
-                    store.load(key)
+                    file.locked().read(space)?.map(Arc::new)
                 }
-            })
-            .map(Arc::new);
+            };
+            let store = reader.vectors()?;
+            let set = match base {
+                Some(base) => store.bring(&base.in_space(space))?,
+                None => store.load(space)?,
+            };
+            drop(store);
+            // The file follows the store; a failed save costs the next
+            // start a longer read and nothing else.
+            if let Err(error) = file.locked().save(&set) {
+                polylogue_store::log!(warning, "saving the vector search file: {error}");
+            }
+            Ok(Arc::new(set))
+        });
         let abandoned = matches!(
             result,
             Err(polylogue_store::StoreError::ReadCancelled
@@ -298,6 +345,10 @@ impl DaemonCache {
         let query = query.map_err(|problem| {
             if problem == crate::embeddings::CALLS_OFF {
                 Reason::EmbeddingCallsOff {}
+            } else if let Some(problem) = problem.strip_prefix(crate::embeddings::PAUSED) {
+                Reason::EmbeddingLimit {
+                    problem: problem.into(),
+                }
             } else {
                 Reason::EmbeddingProvider { problem }
             }
@@ -316,8 +367,8 @@ impl DaemonCache {
         text: &str,
     ) -> Result<Arc<Vec<f32>>, String> {
         let text = &crate::embeddings::query_text(text);
-        // A query vector depends on the provider's model and the text only.
-        let key = &format!("{}\0{text}", provider.key_prefix());
+        // A query vector depends on the provider's space and the text only.
+        let key = &format!("{}\0{text}", provider.key_beginnings().join("\0"));
         // Check recent results and register a load under the same lock. A
         // completed load cannot leave a reader acting on an earlier miss.
         let (flight, leader) = {
@@ -377,12 +428,13 @@ impl DaemonCache {
     }
 
     /// The stored vector of `text` (NFC), or the provider's answer, stored
-    /// under its query key, when model calls are on.
+    /// under its query key, when model calls are on and the spending limits
+    /// admit the request: the configured model first, then the cheapest.
     fn stored_or_asked(&self, provider: &Provider, text: &str) -> Result<Vec<f32>, String> {
         // One page read at most: a lookup by key.
         const CACHE_KIB: i64 = 64;
         let stored = polylogue_store::vectors::Vectors::snapshot(&self.archive, CACHE_KIB)
-            .and_then(|store| store.query_vector(&provider.key_prefix(), text))
+            .and_then(|store| store.query_vector(&provider.key_beginnings(), text))
             .map_err(|e| e.to_string())?;
         if let Some(vector) = stored {
             return Ok(vector);
@@ -390,22 +442,47 @@ impl DaemonCache {
         if !provider.calls {
             return Err(crate::embeddings::CALLS_OFF.into());
         }
-        let vector = crate::embeddings::query_vector(provider, text).map_err(|e| e.to_string())?;
-        // A failed store keeps the ranking: the vector is kept in memory and
-        // asked for again only after the daemon restarts.
-        if let Err(error) = polylogue_store::vectors::Vectors::writer(&self.archive, CACHE_KIB)
-            .and_then(|store| {
-                store.put_query_vector(
-                    &provider.query_key(vector.len()),
-                    text,
-                    &vector,
-                    &self.clock,
-                )
-            })
-        {
-            polylogue_store::log!(error, "storing a query vector: {error}");
+        let store = polylogue_store::vectors::Vectors::writer(&self.archive, CACHE_KIB)
+            .map_err(|e| e.to_string())?;
+        // A query text takes the route of a text of one chunk: free tokens
+        // of either model before a paid one.
+        let mut paused = String::new();
+        for (model, tokens) in provider.routes(false) {
+            let model = &provider.models[model];
+            let bought = self.spending.buy(
+                &store,
+                provider,
+                model,
+                tokens,
+                std::slice::from_ref(&text.to_owned()),
+                true,
+                &self.clock,
+            );
+            let mut bought = match bought {
+                Ok(bought) => bought,
+                Err(crate::embeddings::EmbedError::Paused(reason)) => {
+                    paused = reason;
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            let vector = bought.vectors.remove(0);
+            // A failed store keeps the ranking: the vector is kept in memory
+            // and asked for again only after the daemon restarts. What it
+            // cost is counted all the same.
+            if let Err(error) = store.put_bought_query_vector(
+                &provider.query_key(&model.name, vector.len()),
+                text,
+                &vector,
+                bought.call.as_ref(),
+                &self.clock,
+            ) {
+                polylogue_store::log!(error, "storing a query vector: {error}");
+                bought.count(&store, &self.clock);
+            }
+            return Ok(vector);
         }
-        Ok(vector)
+        Err(format!("{}{paused}", crate::embeddings::PAUSED))
     }
 
     /// Drops everything; the next requests rebuild what they use.
@@ -450,6 +527,24 @@ impl DaemonCache {
                 }
             }),
         }
+    }
+
+    /// What admits and counts every request to a paid embedding provider.
+    pub(crate) fn spending(&self) -> &crate::embeddings::Spending {
+        &self.spending
+    }
+
+    /// Keeps what the fill reports; true when it differs from before.
+    pub(crate) fn set_embedding(&self, status: Option<crate::daemon::embedding::Status>) -> bool {
+        let mut held = self.embedding.locked();
+        let changed = *held != status;
+        *held = status;
+        changed
+    }
+
+    /// What the background embedding fill last reported.
+    pub(crate) fn embedding(&self) -> Option<crate::daemon::embedding::Status> {
+        self.embedding.locked().clone()
     }
 
     /// The resident set the last preparation filled, for `status`.

@@ -1,0 +1,555 @@
+//! The compact search form of one embedding space, in memory: every stored
+//! vector cut to its first [`SEARCH_DIMS`] values and kept as signed bytes,
+//! in stored order, with the text each belongs to. A query scores the texts
+//! it selects against these, then re-scores its best [`RESCORED`] from the
+//! stored f32 values ([`Similarity`]).
+//!
+//! Records are held in fixed blocks that later sets share: a set extended by
+//! appended rows copies only its last, partial block and the map from text
+//! to newest record. An earlier database snapshot sees a newer set's first
+//! records ([`LoadedVectors::until`]).
+
+use super::Vectors;
+use crate::read::Reader;
+use crate::{Result, StoreError};
+use polylogue_model::LockExt;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Values kept of each vector for the scan. The providers' vectors order
+/// their values by importance, so the first 512 of 1024 rank as the whole
+/// vector does; the f32 re-score reads all of them.
+pub const SEARCH_DIMS: usize = 512;
+
+/// Records per block.
+const BLOCK: usize = 16_384;
+
+/// A text hash as records hold it: at most this many bytes.
+pub(super) const HASH_BYTES: usize = 32;
+
+/// The largest value of a quantized query. A record's dot product with it
+/// stays far inside an i32 at any [`SEARCH_DIMS`].
+const QUERY_SCALE: f32 = 2047.0;
+
+/// Consecutive records, column by column.
+#[derive(Clone, Default)]
+struct Block {
+    /// The `vector` row each record was made from.
+    ids: Vec<i64>,
+    /// The text hash, zero-padded, and its length.
+    hashes: Vec<[u8; HASH_BYTES]>,
+    hash_lens: Vec<u8>,
+    /// The factor a record's bytes are scaled by.
+    scales: Vec<f32>,
+    /// The record before this one whose text shares its map key, or
+    /// `u32::MAX`.
+    earlier: Vec<u32>,
+    values: Vec<i8>,
+}
+
+/// One record as it is stored in a search file.
+pub(super) struct Record<'a> {
+    pub id: i64,
+    pub hash: &'a [u8],
+    pub scale: f32,
+    pub values: &'a [i8],
+}
+
+/// Every vector of one embedding space, as of one revision of its keys.
+#[derive(Clone)]
+pub struct LoadedVectors {
+    /// The space's name: the one embedding key, or the family's.
+    pub key: String,
+    pub(super) keys: Vec<String>,
+    /// The sum of the keys' revisions in the snapshot that supplied the rows.
+    pub revision: i64,
+    /// Values in each stored vector; 0 while the set is empty.
+    pub dims: usize,
+    /// Rows the load or extension that made this set read from the store.
+    pub rows_read: usize,
+    /// Read whole from the store instead of extending an earlier set: a
+    /// search file of the earlier set does not describe this one.
+    pub(super) reread: bool,
+    /// The revision and record count of the set this one extended.
+    pub(super) extends: Option<(i64, usize)>,
+    /// Records this set sees; the blocks may hold a newer set's too.
+    len: usize,
+    blocks: Vec<Arc<Block>>,
+    /// The newest record of each map key.
+    newest: Arc<HashMap<u64, u32>>,
+}
+
+/// The map key of a text hash: its first bytes and its length.
+fn map_key(hash: &[u8]) -> u64 {
+    let mut first = [0u8; 8];
+    let n = hash.len().min(8);
+    first[..n].copy_from_slice(&hash[..n]);
+    u64::from_le_bytes(first) ^ ((hash.len() as u64) << 56)
+}
+
+/// The first [`SEARCH_DIMS`] values of `values` at the length of the whole
+/// vector, so a unit vector stays one.
+fn leading(values: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    let kept = &values[..values.len().min(SEARCH_DIMS)];
+    let length = |values: &[f32]| {
+        values
+            .iter()
+            .map(|value| f64::from(*value) * f64::from(*value))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let factor = if kept.len() == values.len() {
+        1.0
+    } else {
+        let part = length(kept);
+        if part > 0.0 {
+            (length(values) / part) as f32
+        } else {
+            0.0
+        }
+    };
+    kept.iter().map(move |value| value * factor)
+}
+
+impl LoadedVectors {
+    pub(super) fn empty(space: &super::Space) -> Self {
+        Self {
+            key: space.name.clone(),
+            keys: space.keys.clone(),
+            revision: 0,
+            dims: 0,
+            rows_read: 0,
+            reread: false,
+            extends: None,
+            len: 0,
+            blocks: Vec::new(),
+            newest: Arc::default(),
+        }
+    }
+
+    pub fn vectors(&self) -> usize {
+        self.len
+    }
+
+    /// This set as the set of `space`, whose keys it is brought to next. A
+    /// model's first vector adds its key to a space; every row under a new
+    /// key is later than the rows this set holds.
+    pub fn in_space(&self, space: &super::Space) -> Self {
+        Self {
+            key: space.name.clone(),
+            keys: space.keys.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// Values kept of each vector for the scan.
+    pub fn search_dims(&self) -> usize {
+        self.dims.min(SEARCH_DIMS)
+    }
+
+    /// The `vector` row of the last record, 0 when empty.
+    pub(super) fn through(&self) -> i64 {
+        match self.len {
+            0 => 0,
+            len => self.id(len - 1),
+        }
+    }
+
+    pub(super) fn id(&self, record: usize) -> i64 {
+        self.blocks[record / BLOCK].ids[record % BLOCK]
+    }
+
+    /// Whether the blocks hold records this set does not see.
+    fn is_part(&self) -> bool {
+        self.blocks
+            .iter()
+            .map(|block| block.ids.len())
+            .sum::<usize>()
+            > self.len
+    }
+
+    /// This set as the snapshot that sees `vector` rows up to `id` and has
+    /// `revision` sees it, when only appended rows separate the two.
+    pub(super) fn until(&self, id: i64, revision: i64) -> Option<Self> {
+        let mut low = 0;
+        let mut high = self.len;
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            if self.id(middle) <= id {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let later = i64::try_from(self.len - low).ok()?;
+        (self.revision.checked_sub(revision) == Some(later)).then(|| Self {
+            revision,
+            rows_read: 0,
+            reread: false,
+            extends: None,
+            len: low,
+            ..self.clone()
+        })
+    }
+
+    /// This set followed by the rows a snapshot at `revision` appended.
+    /// `None` for a part of a newer set, which is never extended.
+    pub(super) fn extended(&self, revision: i64) -> Option<Extension> {
+        if self.is_part() {
+            return None;
+        }
+        let mut set = self.clone();
+        set.extends = Some((self.revision, self.len));
+        set.revision = revision;
+        set.rows_read = 0;
+        set.reread = false;
+        Some(Extension {
+            newest: (*self.newest).clone(),
+            set,
+        })
+    }
+
+    pub(super) fn record(&self, record: usize) -> Record<'_> {
+        let block = &self.blocks[record / BLOCK];
+        let at = record % BLOCK;
+        let dims = self.search_dims();
+        Record {
+            id: block.ids[at],
+            hash: &block.hashes[at][..usize::from(block.hash_lens[at])],
+            scale: block.scales[at],
+            values: &block.values[at * dims..(at + 1) * dims],
+        }
+    }
+
+    /// The records of `hash`'s text, newest first.
+    fn records_of<'a>(&'a self, hash: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        let mut next = self.newest.get(&map_key(hash)).copied();
+        std::iter::from_fn(move || {
+            loop {
+                let record = next.filter(|record| *record != u32::MAX)? as usize;
+                let block = &self.blocks[record / BLOCK];
+                let at = record % BLOCK;
+                next = Some(block.earlier[at]);
+                if record < self.len
+                    && &block.hashes[at][..usize::from(block.hash_lens[at])] == hash
+                {
+                    return Some(record);
+                }
+            }
+        })
+    }
+
+    /// The similarity of texts to `query`, a vector of the stored dimension,
+    /// scored as a query asks for them: nothing is scored here.
+    pub fn similarity(self: &Arc<Self>, query: &[f32]) -> Result<Similarity> {
+        if query.len() != self.dims && self.vectors() > 0 {
+            return Err(StoreError::internal(format!(
+                "the query vector has {} values; vectors under {} have {}",
+                query.len(),
+                self.key,
+                self.dims
+            )));
+        }
+        let leading: Vec<f32> = leading(query).collect();
+        let largest = leading
+            .iter()
+            .fold(0f32, |most, value| most.max(value.abs()));
+        let scale = if largest > 0.0 {
+            largest / QUERY_SCALE
+        } else {
+            1.0
+        };
+        Ok(Similarity {
+            loaded: Arc::clone(self),
+            query: query.to_vec(),
+            leading: leading
+                .iter()
+                .map(|value| (value / scale).round() as i16)
+                .collect(),
+            leading_scale: scale,
+            scores: (0..self.len).map(|_| AtomicU32::new(UNSCORED)).collect(),
+            exact: Mutex::default(),
+            vectors_scored: AtomicUsize::new(0),
+            rescored: AtomicBool::new(false),
+        })
+    }
+}
+
+/// A set being extended by appended rows.
+pub(super) struct Extension {
+    set: LoadedVectors,
+    newest: HashMap<u64, u32>,
+}
+
+impl Extension {
+    pub(super) fn dims(&self) -> usize {
+        self.set.dims
+    }
+
+    /// The space's name and its keys as a JSON list.
+    pub(super) fn space(&self) -> (String, String) {
+        (
+            self.set.key.clone(),
+            serde_json::to_string(&self.set.keys).expect("strings serialize"),
+        )
+    }
+
+    /// Appends the stored vector of `vector` row `id`.
+    pub(super) fn push(&mut self, id: i64, hash: &[u8], values: &[f32]) -> Result<()> {
+        let leading: Vec<f32> = leading(values).collect();
+        let largest = leading
+            .iter()
+            .fold(0f32, |most, value| most.max(value.abs()));
+        let scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
+        let bytes: Vec<i8> = leading
+            .iter()
+            .map(|value| (value / scale).round().clamp(-127.0, 127.0) as i8)
+            .collect();
+        if self.set.dims == 0 {
+            self.set.dims = values.len();
+        }
+        self.push_record(&Record {
+            id,
+            hash,
+            scale,
+            values: &bytes,
+        })?;
+        self.set.rows_read += 1;
+        Ok(())
+    }
+
+    /// Appends a record as a search file held it.
+    pub(super) fn push_record(&mut self, record: &Record<'_>) -> Result<()> {
+        if record.hash.len() > HASH_BYTES {
+            return Err(StoreError::stored_data(format!(
+                "a stored vector under {} names its text by {} bytes, more than a hash has",
+                self.set.key,
+                record.hash.len()
+            )));
+        }
+        let number = u32::try_from(self.set.len)
+            .ok()
+            .filter(|number| *number != u32::MAX)
+            .ok_or_else(|| StoreError::internal("more vectors than the search form numbers"))?;
+        if self.set.len.is_multiple_of(BLOCK) {
+            self.set.blocks.push(Arc::default());
+        }
+        let block = Arc::make_mut(self.set.blocks.last_mut().expect("a last block"));
+        let mut hash = [0u8; HASH_BYTES];
+        hash[..record.hash.len()].copy_from_slice(record.hash);
+        block.ids.push(record.id);
+        block.hashes.push(hash);
+        block.hash_lens.push(record.hash.len() as u8);
+        block.scales.push(record.scale);
+        block.earlier.push(
+            self.newest
+                .insert(map_key(record.hash), number)
+                .unwrap_or(u32::MAX),
+        );
+        block.values.extend_from_slice(record.values);
+        self.set.len += 1;
+        Ok(())
+    }
+
+    /// Sets the stored dimension of a set read from a search file.
+    pub(super) fn set_dims(&mut self, dims: usize) {
+        self.set.dims = dims;
+    }
+
+    pub(super) fn finish(mut self) -> LoadedVectors {
+        self.newest.shrink_to_fit();
+        self.set.newest = Arc::new(self.newest);
+        self.set
+    }
+}
+
+/// Texts re-scored from their stored f32 vectors after the scan: the best
+/// this many of the selected texts.
+pub const RESCORED: usize = 200;
+
+/// A record no query has scored: a NaN no dot product gives.
+const UNSCORED: u32 = u32::MAX;
+
+/// Texts' similarities to one query, looked up by text hash while a query
+/// runs (`pl_similarity`, [`Reader::with_similarity`]). A text is scored
+/// from the compact records when a query first asks for it, so the work is
+/// the selected rows' texts, not every loaded vector; [`Reader::rank_selection`]
+/// then re-scores the best [`RESCORED`] of them from their stored f32
+/// vectors, which fixes the order where the compact form tied or misordered.
+pub struct Similarity {
+    loaded: Arc<LoadedVectors>,
+    query: Vec<f32>,
+    /// The query's leading values as integers, and the factor they are
+    /// scaled by.
+    leading: Vec<i16>,
+    leading_scale: f32,
+    /// Each record's score as f32 bits, [`UNSCORED`] until asked for.
+    scores: Vec<AtomicU32>,
+    /// Texts re-scored from their stored vectors.
+    exact: Mutex<HashMap<Box<[u8]>, f32>>,
+    vectors_scored: AtomicUsize,
+    rescored: AtomicBool,
+}
+
+impl Similarity {
+    /// Exact model snapshot and seed supplying this query's scores.
+    pub(crate) fn count_inputs(&self) -> (&str, i64, usize, blake3::Hash) {
+        let mut query = blake3::Hasher::new();
+        for component in &self.query {
+            query.update(&component.to_bits().to_le_bytes());
+        }
+        (
+            &self.loaded.key,
+            self.loaded.revision,
+            self.loaded.dims,
+            query.finalize(),
+        )
+    }
+
+    /// No text's similarity is known: a `similar:` ranking whose query
+    /// vector could not be had keeps every row, unranked.
+    pub fn unknown() -> Self {
+        Self {
+            loaded: Arc::new(LoadedVectors::empty(&super::Space::default())),
+            query: Vec::new(),
+            leading: Vec::new(),
+            leading_scale: 1.0,
+            scores: Vec::new(),
+            exact: Mutex::default(),
+            vectors_scored: AtomicUsize::new(0),
+            rescored: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn loaded(&self) -> &LoadedVectors {
+        &self.loaded
+    }
+
+    pub(super) fn is_rescored(&self) -> bool {
+        self.rescored.load(Ordering::Acquire)
+    }
+
+    fn score(&self, record: usize) -> f32 {
+        let known = self.scores[record].load(Ordering::Relaxed);
+        if known != UNSCORED {
+            return f32::from_bits(known);
+        }
+        let stored = self.loaded.record(record);
+        let dot: i32 = stored
+            .values
+            .iter()
+            .zip(&self.leading)
+            .map(|(value, query)| i32::from(*value) * i32::from(*query))
+            .sum();
+        let score = dot as f32 * stored.scale * self.leading_scale;
+        self.scores[record].store(score.to_bits(), Ordering::Relaxed);
+        self.vectors_scored.fetch_add(1, Ordering::Relaxed);
+        score
+    }
+
+    /// The best similarity of a text's chunks.
+    pub fn of(&self, hash: &[u8]) -> Option<f32> {
+        if self.is_rescored()
+            && let Some(score) = self.exact.locked().get(hash)
+        {
+            return Some(*score);
+        }
+        self.loaded
+            .records_of(hash)
+            .map(|record| self.score(record))
+            .reduce(f32::max)
+    }
+
+    /// Compact records scored so far.
+    pub fn vectors_scored(&self) -> usize {
+        self.vectors_scored.load(Ordering::Relaxed)
+    }
+
+    /// Re-scores the best [`RESCORED`] texts scored so far from their
+    /// stored f32 vectors in `store`, once.
+    pub fn rescore(&self, store: &Vectors) -> Result<()> {
+        if self.is_rescored() || self.loaded.vectors() == 0 {
+            return Ok(());
+        }
+        let mut scored: Vec<(f32, usize)> = self
+            .scores
+            .iter()
+            .enumerate()
+            .filter_map(|(record, score)| {
+                let score = score.load(Ordering::Relaxed);
+                (score != UNSCORED).then(|| (f32::from_bits(score), record))
+            })
+            .collect();
+        let best_first =
+            |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        // A text's chunks are records of their own: its best one places it.
+        // The best records are taken a few times RESCORED at a time, until
+        // they name that many texts, so the whole selection is never sorted.
+        let mut best: Vec<&[u8]> = Vec::with_capacity(RESCORED);
+        let mut seen = std::collections::HashSet::new();
+        let mut taken = 0;
+        while best.len() < RESCORED && taken < scored.len() {
+            let more = (taken + RESCORED * 4).min(scored.len());
+            if more < scored.len() {
+                scored[taken..].select_nth_unstable_by(more - taken, best_first);
+            }
+            scored[taken..more].sort_unstable_by(best_first);
+            for (_, record) in &scored[taken..more] {
+                let hash = self.loaded.record(*record).hash;
+                if seen.insert(hash) {
+                    best.push(hash);
+                    if best.len() == RESCORED {
+                        break;
+                    }
+                }
+            }
+            taken = more;
+        }
+        let stored = store.stored(&self.loaded.keys, &best)?;
+        let mut exact = self.exact.locked();
+        for (hash, chunks) in stored {
+            let score = chunks
+                .iter()
+                .map(|values| values.iter().zip(&self.query).map(|(a, q)| a * q).sum())
+                .reduce(f32::max);
+            if let Some(score) = score {
+                exact.insert(hash.into_boxed_slice(), score);
+            }
+        }
+        self.rescored.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl Reader<'_> {
+    /// Scores the texts of the rows `members` selects (a statement whose
+    /// `_near` column asks `pl_similarity` for each selected row's texts)
+    /// from the compact records, then re-scores the best [`RESCORED`] from
+    /// their stored f32 vectors. Rows the query reads afterwards rank by
+    /// these scores.
+    pub(crate) fn rank_selection(
+        &self,
+        similarity: &Arc<Similarity>,
+        members: &str,
+        params: &[crate::SqlValue],
+    ) -> Result<()> {
+        if similarity.loaded().vectors() == 0 || similarity.is_rescored() {
+            return Ok(());
+        }
+        crate::sql_functions::with_similarity(Arc::clone(similarity), || {
+            self.query_counts(
+                &format!("SELECT count(*), count(_near) FROM ({members})"),
+                params,
+            )
+        })?;
+        self.check()?;
+        similarity.rescore(&*self.vectors()?)
+    }
+
+    /// Runs `f` with `pl_similarity(text_hash)` answering from
+    /// `similarity`, on this thread, where the reader's queries run.
+    pub fn with_similarity<T>(&self, similarity: Arc<Similarity>, f: impl FnOnce() -> T) -> T {
+        crate::sql_functions::with_similarity(similarity, f)
+    }
+}
