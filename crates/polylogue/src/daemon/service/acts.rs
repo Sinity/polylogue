@@ -373,11 +373,15 @@ pub(crate) fn role_instance(
             continue;
         }
         // A session just started has no live events yet; its open
-        // connection says it runs.
+        // connection says it runs. Live state that is not settled may hide
+        // a running instance, so it counts as running, and so does one the
+        // index has not taken in while it catches up: a second instance
+        // starts only once the first has stopped by settled live state.
         let running = d.acts.is_hosted(&id)
-            || reader
-                .live_state(&started.session, now)?
-                .is_some_and(|s| s.view.state.running());
+            || match reader.live_state(&started.session, now)? {
+                Some(s) => !live_settled(d, &s) || s.view.state.running(),
+                None => d.status_snapshot.catching_up(),
+            };
         if running {
             return Ok(Some(id));
         }
@@ -442,9 +446,17 @@ pub(crate) struct Reach {
     pub cwd: Option<String>,
     /// A subagent: no channel addresses it on its own.
     pub subagent: bool,
-    /// Its live state is settled: its summary does not wait to be computed
-    /// again (`LiveSession::resumable`).
+    /// Its live state is settled ([`live_settled`]).
     pub settled: bool,
+}
+
+/// Whether a session's live state is settled: its summary does not wait to
+/// be computed again and the index has caught up with the archive, so its
+/// facts are computed from all its rows. While the index catches up, a
+/// session with no recorded live events may be a hook session whose hook
+/// events are not read yet rather than one of a harness without hooks.
+fn live_settled(d: &Daemon, state: &polylogue_store::LiveSession) -> bool {
+    !state.summary_pending && !d.status_snapshot.catching_up()
 }
 
 impl Reach {
@@ -492,7 +504,7 @@ pub(crate) fn session_state(
     match reader.live_state(&session.to_string(), now)? {
         Some(s) => Ok(Some(Reach {
             state: s.view.state,
-            settled: !s.summary_pending,
+            settled: live_settled(d, &s),
             facts: s.facts,
             cwd: s.cwd,
             subagent,
@@ -518,7 +530,7 @@ pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(
     }
     if !polylogue_model::live::channel::resumable(reach.state, reach.settled) {
         return Err(Failure::refused(
-            "session_unsettled: its live state is being computed again and it may be running; resume it once it is computed",
+            "session_unsettled: its live state is not settled yet and it may be running; resume it once it is",
         ));
     }
     Ok(())
@@ -1836,7 +1848,8 @@ const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 /// Decides a queued run from its session's live state, read after the run
 /// before it ended at `ended_at` (Unix ms). Live state that is absent or
 /// whose summary waits to be computed again (a recompute of the live tables
-/// empties the facts) says nothing either way. A session running with no
+/// empties the facts) says nothing either way, and neither does any live
+/// state while the index catches up (the caller passes none then). A session running with no
 /// activity after `ended_at` runs only by the finished run's own recent
 /// growth or events, whose end the index has not taken in yet. Recorded live
 /// facts are not required: a harness without hooks has only its
@@ -1875,12 +1888,17 @@ fn settled(daemon: &Daemon, session: &SessionId, ended_at: i64) -> Option<Queued
             return None;
         }
         let seen = daemon.status.changes();
-        let state = daemon.reads.reader().ok().and_then(|reader| {
-            reader
-                .live_state(&session, daemon.clock.now_ms())
-                .ok()
-                .flatten()
-        });
+        let state = daemon
+            .reads
+            .reader()
+            .ok()
+            .filter(|_| !daemon.status_snapshot.catching_up())
+            .and_then(|reader| {
+                reader
+                    .live_state(&session, daemon.clock.now_ms())
+                    .ok()
+                    .flatten()
+            });
         match queued_run(state.as_ref(), ended_at) {
             QueuedRun::Wait => {}
             decided => return Some(decided),

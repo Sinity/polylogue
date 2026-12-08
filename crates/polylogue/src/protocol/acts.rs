@@ -106,7 +106,7 @@ pub enum NotSentReason {
     SessionNotLive {
         state: polylogue_model::live::LiveState,
     },
-    /// Its live state is being computed again, so it may be running: it
+    /// Its live state is not settled yet, so it may be running: it
     /// is neither resumed nor reached through a channel it may lack.
     #[error("session_unsettled")]
     SessionUnsettled,
