@@ -145,3 +145,6 @@ form.scope input{flex:1 1 16rem;min-width:0;font-family:var(--font-data)}
 table.days td.bar{width:60%;vertical-align:middle}
 table.days svg{display:block;width:100%;height:.5rem;background:var(--surface-sunk)}
 table.days rect{fill:var(--accent)}
+.status-line{margin:0 0 var(--space-3);font-size:var(--text-lg);font-weight:600;max-width:none}
+.status-line[data-headline=problem]{color:var(--partial-ink)}
+.status-line[data-headline=working],.status-line[data-headline=not_read_yet]{color:var(--muted-ink)}

@@ -83,13 +83,36 @@ fn partial_cost_and_unknown_denominators_match_cli_accounting() {
     assert!(page.contains("repo:&lt;script&gt;"));
 }
 
+/// Home's status line is the status reply's headline, with when the
+/// sources were last checked.
 #[test]
-fn the_overview_explains_unavailable_totals() {
-    let page = home_over(&json!({"store": null}));
+fn the_overview_leads_with_the_status_replys_headline() {
+    let status = json!({
+        "store": null,
+        "headline": {
+            "state": "problem",
+            "words": "a <source> is not authorized",
+            "problems": ["a <source> is not authorized", "prices.toml was refused"],
+            "line": "a <source> is not authorized (+1 more)",
+        },
+        "last_report_at": "2026-10-08T10:00:00Z",
+    });
+    let page = home_over(&status);
+    assert!(
+        page.contains(concat!(
+            "<p class=\"status-line\" data-headline=\"problem\">",
+            "a &lt;source&gt; is not authorized · checked 10:00</p>"
+        )),
+        "{page}"
+    );
+    // Up to date, with nothing else to say and no check yet.
+    let status = json!({"store": null, "headline": {"state": "up_to_date", "words": "up to date", "line": "up to date"}});
+    let page = home_over(&status);
     assert!(
         page.contains(
-            "<p class=\"view-state\">Archive totals: Archive totals are unavailable.</p>"
-        )
+            "<p class=\"status-line\" data-headline=\"up_to_date\">up to date</p><section"
+        ),
+        "{page}"
     );
 }
 
@@ -123,22 +146,11 @@ fn the_overview_shows_an_unknown_status_value_as_unknown_and_zero_as_zero() {
 }
 
 #[test]
-fn the_overview_names_unreadable_and_unread_totals() {
-    for (status, expected) in [
-        (
-            json!({"store":null,"totals_error":"index is unavailable"}),
-            "Totals could not be read: index is unavailable",
-        ),
-        (
-            json!({"store":null,"figures_from":{"kind":"not_read_yet","since":"start"}}),
-            "Figures not read yet since the daemon started.",
-        ),
-    ] {
-        let page = home_over(&status);
-        assert!(page.contains(&format!(
-            "<p class=\"view-state\">Archive totals: {expected}</p>"
-        )));
-    }
+fn the_overview_names_a_total_that_could_not_be_read() {
+    let page = home_over(&json!({"store":null,"totals_error":"index is unavailable"}));
+    assert!(
+        page.contains("<p class=\"view-state\">Totals could not be read: index is unavailable</p>")
+    );
 }
 
 /// A results page says which rows it shows and links the pages around it

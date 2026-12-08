@@ -68,6 +68,31 @@ pub fn home(
     recent: &Listed<'_>,
 ) -> Page {
     let mut body = String::from("<h1 class=\"visually-hidden\">Home</h1>");
+    // Times read in the zone of the logical day, which the listing names.
+    let zone = recent
+        .answer
+        .value()
+        .and_then(|value| value["reply"]["resolved"]["context"]["clock"]["day"]["zone"].as_str())
+        .and_then(|name| jiff::tz::TimeZone::get(name).ok())
+        .unwrap_or(jiff::tz::TimeZone::UTC);
+    // The status line is the reply's headline; the view adds only when the
+    // sources were last checked. The status answer's own details, above
+    // the view, list everything that needs attention.
+    let headline = &status["headline"];
+    if let (Some(words), Some(state)) = (headline["words"].as_str(), headline["state"].as_str()) {
+        let checked =
+            serde_json::from_value::<polylogue_model::Timestamp>(status["last_report_at"].clone())
+                .ok()
+                .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, &zone)))
+                .unwrap_or_default();
+        let _ = write!(
+            body,
+            "<p class=\"status-line\" data-headline=\"{}\">{}{}</p>",
+            esc(state),
+            esc(words),
+            esc(&checked)
+        );
+    }
     let store = &status["store"];
     if store.is_object() {
         body.push_str("<section class=\"cards\" aria-label=\"Archive\">");
@@ -103,41 +128,19 @@ pub fn home(
             ),
         });
         body.push_str("</section>");
-    } else {
-        let message = if let Some(error) = status["totals_error"].as_str() {
-            format!("Totals could not be read: {error}")
-        } else if let Some(words) = serde_json::from_value::<crate::protocol::status::FiguresFrom>(
-            status["figures_from"].clone(),
-        )
-        .ok()
-        .and_then(|from| from.words())
-        {
-            // The status reply's own wording, as the CLI view and --line show it.
-            let mut message = words.to_owned();
-            message[..1].make_ascii_uppercase();
-            format!("{message}.")
-        } else {
-            "Archive totals are unavailable.".to_owned()
-        };
+    } else if let Some(error) = status["totals_error"].as_str() {
+        // Why there are no figures is the headline's to say; an unreadable
+        // total says its own reason.
         let _ = write!(
             body,
-            "<p class=\"view-state\">Archive totals: {}</p>",
-            esc(&message)
+            "<p class=\"view-state\">Totals could not be read: {}</p>",
+            esc(error)
         );
     }
     body.push_str(&section("Waiting on you", WAITING, waiting, false));
     body.push_str(&section("Running", RUNNING, running, false));
     body.push_str(&section("Recent sessions", RECENT, recent, true));
     if let Some(origins) = status["origins"].as_array().filter(|rows| !rows.is_empty()) {
-        // Times read in the zone of the logical day, which the listing names.
-        let zone = recent
-            .answer
-            .value()
-            .and_then(|value| {
-                value["reply"]["resolved"]["context"]["clock"]["day"]["zone"].as_str()
-            })
-            .and_then(|name| jiff::tz::TimeZone::get(name).ok())
-            .unwrap_or(jiff::tz::TimeZone::UTC);
         body.push_str("<section class=\"home-section\"><h2>Sources</h2><div class=\"table-scroll\"><table class=\"results\"><thead><tr><th>origin</th><th>sessions</th><th>latest activity</th></tr></thead><tbody>");
         for origin in origins {
             let name = origin["origin"].as_str().unwrap_or_default();
