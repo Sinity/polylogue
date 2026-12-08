@@ -1225,7 +1225,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
     let w = test_archive();
     // Even messages make a call, odd ones carry its result.
     let said = |n: u64, at: i64| {
-        let mut m = if n % 2 == 0 {
+        let mut m = if n.is_multiple_of(2) {
             let mut m = message(&format!("m{n}"), Role::Assistant, "work");
             m.blocks.push(Block::ToolCall {
                 call_id: Some(format!("call-{n}")),
