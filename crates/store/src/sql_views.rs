@@ -48,6 +48,15 @@ pub const VIEWS: &[(&str, &str)] = &[
          rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \
          FROM authored.annotation a JOIN authored.annotation_current rs ON rs.id=a.id",
     ),
+    (
+        // `about` is a JSON array of the references in order: v1 joined
+        // them with spaces, which a reference may hold.
+        "v2_annotations",
+        "SELECT a.id,a.root,a.kind,a.key,a.value,a.author,a.via,a.machine,a.created_at,a.valid_until, \
+         (SELECT json_group_array(ref) FROM (SELECT ref FROM authored.annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
+         rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \
+         FROM authored.annotation a JOIN authored.annotation_current rs ON rs.id=a.id",
+    ),
 ];
 
 /// Creates the views on a read connection with the archive files attached
