@@ -192,7 +192,7 @@ pub struct SaveStep {
     pub denominator: Option<String>,
 }
 
-/// `send TEXT`: send text to each session: a running one gets it at its next tool call or prompt, one ended session is resumed with it, and a web chat turn waits for the operator's approval.
+/// `send TEXT`: send text to each session: a running one gets it at its next tool call or prompt (an idle Claude Code session at once, through its inbox), one ended session is resumed with it, and a web chat turn waits for the operator's approval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendStep {
