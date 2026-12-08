@@ -80,7 +80,8 @@ fn cli_answer(w: &test_daemon::TestDaemon, argv: &[&str], request_id: &str) -> (
         Ok(parsed) => parsed,
         Err(e) => return (Err(format!("bad_request: {e}")), None),
     };
-    let request = crate::client::request(c.name, values.request.arguments, request_id.into());
+    let request =
+        command_surface::RunnableRequest::new(c.name, values.request.arguments, request_id);
     let answer = crate::client::call_ready(&w.daemon.address(), &request).unwrap();
     let exit = answer.exit_code();
     let shown = crate::protocol::into_value(answer).map_err(|error| {

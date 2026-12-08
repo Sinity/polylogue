@@ -258,12 +258,12 @@ fn formatted(request: &command_surface::RunnableRequest) -> command_surface::Run
 fn declared_line_format_round_trips_options_literals_references_and_deadline_units() {
     use command_surface::{Deadline, Format, TokenBudget};
     for selection in ["status", "read", "mine", "-", "--", "a quoted ' word"] {
-        let mut request = crate::client::request(
+        let mut request = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({
                 "selection":selection,"steps":[{"verb":"edit","text":"--"},{"verb":"read","cursor":"step cursor","budget":137}],"all":true,
             }),
-            "quoted ' request".into(),
+            "quoted ' request",
         );
         request.deadline = Deadline::Milliseconds(500);
         request.budget_tokens = TokenBudget::Tokens(73);
@@ -272,12 +272,12 @@ fn declared_line_format_round_trips_options_literals_references_and_deadline_uni
         request.format = Format::Json;
         formatted(&request);
     }
-    let mut explicit = crate::client::request(
+    let mut explicit = command_surface::RunnableRequest::new(
         "rows",
         serde_json::json!({
             "references":["session:codex:first","message:codex:second"], "steps":[{"verb":"note","text":"-"}],
         }),
-        "explicit-references".into(),
+        "explicit-references",
     );
     explicit.deadline = Deadline::None;
     explicit.budget_tokens = TokenBudget::Unlimited;
@@ -304,10 +304,10 @@ fn read_budget_null_zero_and_absence_round_trip_the_real_line_boundary() {
         if let Some(budget) = &budget {
             step["budget"] = budget.clone();
         }
-        let mut request = crate::client::request(
+        let mut request = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection":"session:test:one", "steps":[step], "all":true}),
-            "read-budget-round-trip".into(),
+            "read-budget-round-trip",
         );
         request.deadline = command_surface::Deadline::Milliseconds(500);
         request.budget_tokens = command_surface::TokenBudget::Tokens(333);
@@ -333,12 +333,12 @@ fn read_budget_null_zero_and_absence_round_trip_the_real_line_boundary() {
 
 #[test]
 fn line_formatter_diagnoses_unrepresentable_step_fields() {
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "rows",
         serde_json::json!({
             "selection":"sessions", "steps":[{"verb":"read","delivery":"stream"}],
         }),
-        "unsupported-line-option".into(),
+        "unsupported-line-option",
     );
     let error = crate::commands::declarations()
         .cli_command(&request)

@@ -206,10 +206,10 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
         "messages where origin:claude-code similar:\"parser\"",
         "messages where origin:claude-code parser similar:\"parser\"",
     ] {
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection": text, "page_size": 50, "why": true}),
-            "socket-query".into(),
+            "socket-query",
         );
         let socket = crate::client::call(&r.web.daemon.address().socket, &request).unwrap();
         let response = http

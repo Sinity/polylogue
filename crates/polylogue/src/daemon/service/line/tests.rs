@@ -602,7 +602,7 @@ fn listing_wait_answers_before_request_deadline() {
 }
 
 fn socket_events(d: &TestDaemon, id: &str, arguments: Value) -> Vec<(String, Value)> {
-    let request = crate::client::request("rows", arguments, id.into());
+    let request = command_surface::RunnableRequest::new("rows", arguments, id);
     let mut events = Vec::new();
     let answer = crate::client::call_streaming(
         &d.daemon.address(),

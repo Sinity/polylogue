@@ -427,10 +427,10 @@ fn schema_infer_and_unread_use_the_real_daemon_socket() {
     crate::test_answers::ok(imported);
     daemon.wait_for(|status| status["store"]["messages"] == 2);
     std::fs::remove_file(provider).unwrap();
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "dev schema infer",
         serde_json::json!({"origin": "claude-code", "input": [imported_input]}),
-        "schema-infer".into(),
+        "schema-infer",
     );
     let socket = daemon.daemon.address().socket;
     let response = crate::client::call(&socket, &request).unwrap();
@@ -449,10 +449,10 @@ fn schema_infer_and_unread_use_the_real_daemon_socket() {
             .unwrap()
             .contains("private scalar")
     );
-    let unread = crate::client::request(
+    let unread = command_surface::RunnableRequest::new(
         "dev schema unread",
         serde_json::json!({"origin": "claude-code"}),
-        "schema-unread".into(),
+        "schema-unread",
     );
     let response = crate::client::call(&socket, &unread).unwrap();
     let Some(data) = response.value().cloned() else {

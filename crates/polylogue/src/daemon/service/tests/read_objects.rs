@@ -76,7 +76,8 @@ fn frames(bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
 /// begin, its one record and its completion (docs/interfaces.md, finite
 /// transfers), then the line's step report and answer.
 fn streamed(d: &test_daemon::TestDaemon, id: &str) -> (ReadHeader, ReadRecord, ReadFooter) {
-    let request = crate::client::request("rows", read(id).arguments, format!("stream-{id}"));
+    let request =
+        command_surface::RunnableRequest::new("rows", read(id).arguments, format!("stream-{id}"));
     let mut frames = Vec::new();
     let answer = crate::client::call_streaming(
         &d.daemon.address(),

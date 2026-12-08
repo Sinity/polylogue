@@ -2,7 +2,7 @@ use super::*;
 use polylogue_store::Archive;
 
 fn status() -> command_surface::RunnableRequest {
-    crate::client::request("status", serde_json::json!({}), "status".into())
+    command_surface::RunnableRequest::new("status", serde_json::json!({}), "status")
 }
 
 #[test]
@@ -75,23 +75,23 @@ fn a_starting_daemon_is_waited_for() {
 fn clients_wait_with_deadlines_only_for_reads_and_explicit_stream_limits() {
     use std::time::Duration;
     let stream = || {
-        crate::client::request(
+        command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection":"sessions", "steps":[{"verb":"read","delivery":"stream","format":"json"}]}),
-            "stream".into(),
+            "stream",
         )
     };
     let mut limited = stream();
     limited.deadline = command_surface::Deadline::Milliseconds(120_000);
     let mut build =
-        crate::client::request("embed", serde_json::json!({"yes":true}), "build".into());
+        command_surface::RunnableRequest::new("embed", serde_json::json!({"yes":true}), "build");
     build.deadline = command_surface::Deadline::Milliseconds(120_000);
     // A waiting listing is bounded by its own wait, so the client waits for
     // its answer.
-    let waiting = crate::client::request(
+    let waiting = command_surface::RunnableRequest::new(
         "rows",
         serde_json::json!({"selection":"sessions where tag:later", "wait":"5m"}),
-        "waiting".into(),
+        "waiting",
     );
     for (request, expected) in [
         (status(), Some(Duration::from_millis(80 + 50))),
@@ -113,10 +113,10 @@ fn clients_wait_with_deadlines_only_for_reads_and_explicit_stream_limits() {
 fn only_read_only_requests_end_the_client_wait_at_their_read_deadline() {
     // The writer can finish after the read deadline, so a writing line keeps
     // waiting for its committed outcome.
-    let writing = crate::client::request(
+    let writing = command_surface::RunnableRequest::new(
         "rows",
         serde_json::json!({"selection":"messages","steps":[{"verb":"note","text":"a lesson","as":"lesson"}]}),
-        "write-1".into(),
+        "write-1",
     );
     assert_eq!(crate::client::connection_deadline(&writing, None), None);
 }
@@ -204,10 +204,10 @@ fn captured_output_policy_reaches_query_and_error_renderers_per_sink() {
     let daemon = crate::test_daemon::start("match stored \x1b[31m λ");
     let answer = crate::client::call(
         &daemon.daemon.address().socket,
-        &crate::client::request(
+        &command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection": "messages where match", "fields": ["role"]}),
-            "colour-query".into(),
+            "colour-query",
         ),
     )
     .unwrap();

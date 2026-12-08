@@ -999,7 +999,7 @@ impl picker::Source for Source {
         matched.finish()
     }
     async fn preview(&self, request: picker::PreviewRequest) -> picker::Result<String> {
-        let mut call = crate::client::request(
+        let mut call = command_surface::RunnableRequest::new(
             "rows",
             json!({"selection": request.reference, "steps": [{"verb":"read", "view":"overview", "budget":u64::from(request.width) * 4}]}),
             polylogue_store::user_writes::new_request_id(),
@@ -1032,7 +1032,7 @@ impl picker::Source for Source {
         if let Some(what) = not_built {
             return Err(crate::protocol::not_built(what, "terminal.md#the-picker").into());
         }
-        let call = crate::client::request(
+        let call = command_surface::RunnableRequest::new(
             "rows",
             json!({"references":references,"steps":[{"verb":"read"}]}),
             polylogue_store::user_writes::new_request_id(),

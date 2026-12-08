@@ -421,7 +421,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
     let total = 1 + (SESSIONS * TURNS * 2) as u64;
     let socket = daemon.daemon.address().socket;
     let status = || {
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             "status",
             serde_json::json!({}),
             polylogue_store::user_writes::new_request_id(),
@@ -536,7 +536,7 @@ fn status_answers_while_every_reader_is_held() {
         held.recv_timeout(std::time::Duration::from_secs(10))
             .expect("every reader is held");
     }
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "status",
         serde_json::json!({}),
         polylogue_store::user_writes::new_request_id(),

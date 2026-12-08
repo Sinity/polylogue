@@ -115,10 +115,10 @@ fn http_feeds_run_generated_calls_and_keep_their_position() {
             );
         }
         let position = completed.as_ref().unwrap();
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             "dev feed",
             json!({"after":position}),
-            "HTTP feed continuation".into(),
+            "HTTP feed continuation",
         );
         let url = polylogue_render::ready::http_url(declarations, &request).unwrap();
         let (status, bytes) = get(&daemon, &url, &[]).await;
@@ -130,10 +130,10 @@ fn http_feeds_run_generated_calls_and_keep_their_position() {
         assert_eq!(received[1]["position"], *position);
         assert_eq!(received[1]["count"], 0);
     });
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "dev feed",
         json!({"after":completed.unwrap()}),
-        "socket feed continuation".into(),
+        "socket feed continuation",
     );
     let mut received = Vec::new();
     let answer = crate::client::call_streaming(

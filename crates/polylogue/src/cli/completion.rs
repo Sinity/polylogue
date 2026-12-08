@@ -119,7 +119,7 @@ pub(crate) fn ask(
     arguments: crate::protocol::complete::Arguments,
     wait: Option<Duration>,
 ) -> Option<Vec<Completion>> {
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "internal complete",
         serde_json::to_value(&arguments).ok()?,
         polylogue_store::user_writes::new_request_id(),

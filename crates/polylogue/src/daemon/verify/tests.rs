@@ -9,10 +9,10 @@ fn failure(answer: &command_surface::Answer<serde_json::Value>) -> &command_surf
 fn verify_through_the_daemon_checks_the_archive_and_writes_a_new_manifest() {
     let daemon = crate::test_daemon::start("words to verify");
     let manifest = daemon.dir.path().join("manifest.tsv");
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "status",
         serde_json::json!({"verify": true, "manifest": manifest}),
-        "verify-manifest".into(),
+        "verify-manifest",
     );
     // A verification reads at idle priority, without the default deadline.
     let policy = crate::daemon::handler::policy(
