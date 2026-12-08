@@ -942,3 +942,43 @@ fn a_tested_field_never_takes_an_attached_lists_name() {
             .contains("has the name of the attached messages list")
     );
 }
+
+/// `fields` written with `+` on every name add to the unit's own columns,
+/// each where the unit has the field: one request shows a session search
+/// with message count and cost and still reads over another unit.
+#[test]
+fn added_fields_sit_beside_the_units_own_columns_where_it_has_them() {
+    let names = |query: &str, fields: &[&str]| -> Vec<String> {
+        let mut options = opts(&[]);
+        options.fields = fields.iter().map(|field| (*field).to_owned()).collect();
+        compile(query, &options)
+            .unwrap_or_else(|error| panic!("{query} {fields:?}: {error}"))
+            .columns
+            .into_iter()
+            .map(|column| column.name)
+            .collect()
+    };
+    let own = names("sessions", &[]);
+    let mut with_figures = own.clone();
+    with_figures.extend(["messages".to_owned(), "cost".to_owned()]);
+    assert_eq!(names("sessions", &["+messages", "+cost"]), with_figures);
+    // A column the unit already shows is not shown twice.
+    assert_eq!(names("sessions", &["+title"]), own);
+    // Messages have a cost and no field `messages`: that one is left out.
+    let messages = names("messages", &[]);
+    let mut with_cost = messages.clone();
+    with_cost.push("cost".to_owned());
+    assert_eq!(names("messages", &["+messages", "+cost"]), with_cost);
+    // An attached list keeps its name; the added column gives way to it.
+    let mut attached = own.clone();
+    attached.push("cost".to_owned());
+    assert_eq!(
+        names("sessions with messages(id)", &["+messages", "+cost"]),
+        attached
+    );
+    // A list that both names and adds does not say which it means.
+    let mut options = opts(&[]);
+    options.fields = vec!["id".into(), "+cost".into()];
+    let mixed = compile("sessions", &options).unwrap_err();
+    assert!(mixed.to_string().contains("not both"), "{mixed}");
+}

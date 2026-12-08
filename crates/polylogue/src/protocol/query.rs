@@ -98,6 +98,9 @@ pub struct Rows {
     /// Native row identities in the same order, independent of displayed columns
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<polylogue_model::Reference>>,
+    /// Each row's reference as a person reads and types it, in the same order: a session's origin and the shortest start of its native ID that names only it (at least eight characters); any other row's full reference
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_references: Option<Vec<String>>,
     pub count: Option<u64>,
     /// How many rows of the listing came before this page's first row, counted as the pages were read
     #[serde(default)]

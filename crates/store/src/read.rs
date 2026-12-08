@@ -261,23 +261,6 @@ row! {
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
         );
-        const OWN_ORDER = concat!(
-            order::record_ranks!(),
-            message_columns!(),
-            "record_ranks.record_order
-            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
-            JOIN record_ranks ON record_ranks.pk=m.pk
-            WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
-        );
-        const OWN_ORDER_FROM = concat!(
-            order::record_ranks!(),
-            message_columns!(),
-            "record_ranks.record_order
-            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
-            JOIN record_ranks ON record_ranks.pk=m.pk
-            WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
-            ORDER BY m.session_order, m.id"
-        );
     }
 }
 
@@ -1578,30 +1561,44 @@ impl Reader<'_> {
         if from.is_some() && start.is_none() {
             return Err(polylogue_model::Reason::ReadStartOutsideSession {}.into());
         }
+        // A message's place in its session's own order is counted as the
+        // rows are read: the first row's place is the number of messages
+        // before it, and each row after is one more. Ranking the whole
+        // session to number a page's rows read every message of it before
+        // the first was returned.
+        let mut own_order = match (content.order, &start) {
+            (RecordOrder::OwnSession, None) => Some(0),
+            (RecordOrder::OwnSession, Some(start)) => Some(self.conn()?.scalar::<i64>(
+                "SELECT count(*) FROM message WHERE session_pk=?1 AND duplicate_of IS NULL
+                 AND (session_order, id) < (?2, ?3)",
+                params![session_pk, start.session_order, start.id],
+            )?),
+            (RecordOrder::Skip | RecordOrder::Known(_), _) => None,
+        };
         let ordinal = match content.order {
-            RecordOrder::Skip => Some(Value::Null),
-            RecordOrder::Known(value) => Some(Value::Integer(value)),
-            RecordOrder::OwnSession => None,
+            RecordOrder::Known(value) => Value::Integer(value),
+            RecordOrder::Skip | RecordOrder::OwnSession => Value::Null,
         };
         let mut parameters = vec![Value::Integer(session_pk.0)];
-        if let Some(start) = &start {
-            parameters.push(Value::Blob(start.session_order.clone()));
-            parameters.push(Value::Text(start.id.clone()));
-        }
-        let statement = match (&start, ordinal) {
-            (None, None) => &MessageRow::OWN_ORDER,
-            (Some(_), None) => &MessageRow::OWN_ORDER_FROM,
-            (None, Some(ordinal)) => {
-                parameters.push(ordinal);
-                &MessageRow::GIVEN_ORDER
-            }
-            (Some(_), Some(ordinal)) => {
-                parameters.push(ordinal);
+        let statement = match &start {
+            Some(start) => {
+                parameters.push(Value::Blob(start.session_order.clone()));
+                parameters.push(Value::Text(start.id.clone()));
                 &MessageRow::GIVEN_ORDER_FROM
             }
+            None => &MessageRow::GIVEN_ORDER,
         };
+        parameters.push(ordinal);
         self.conn()?.each(statement, rusqlite::params_from_iter(parameters), |row| {
             let pk = row.pk;
+            let record_order = match &mut own_order {
+                Some(next) => {
+                    let at = *next;
+                    *next += 1;
+                    Some(at)
+                }
+                None => row.record_order,
+            };
             if !keep(pk) {
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
@@ -1703,7 +1700,7 @@ impl Reader<'_> {
                 })
                 .transpose()?;
             let commit = MessageArrival {
-                order: row.record_order,
+                order: record_order,
                 version,
                 on_active_path: row.on_active_path,
             };

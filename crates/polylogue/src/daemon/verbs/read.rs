@@ -235,8 +235,7 @@ pub(crate) fn page(
     let missing = page.snapshot.incomplete.clone();
     let empty = page.document.footer.shown == 0
         && page.document.footer.coverage.is_empty()
-        && matches!(&page.document.header.kind,
-            HeaderKind::Record { record_type } if record_type == "query");
+        && matches!(&page.document.header.kind, HeaderKind::Query { .. });
     let mut answer = crate::protocol::read(page, &pending);
     if !missing.is_empty() {
         answer.outcome = match answer.outcome {

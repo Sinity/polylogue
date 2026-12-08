@@ -543,6 +543,7 @@ pub(crate) fn accepted_population(
         count: Some(rows.len() as u64),
         rows,
         references: selected.resolved.clone(),
+        short_references: None,
         offset: 0,
         previous: None,
         next: None,
@@ -1199,6 +1200,10 @@ fn answer(
     } else {
         None
     };
+    let short_references = references
+        .as_deref()
+        .map(|references| short_references(reader, references))
+        .transpose()?;
     let logical_sessions =
         if program.unit == polylogue_query::ast::Unit::Sessions && program.shape == Shape::Rows {
             rows.iter()
@@ -1251,6 +1256,7 @@ fn answer(
             columns: program.columns.clone(),
             rows,
             references,
+            short_references,
             count: None,
             offset,
             previous,
@@ -1290,6 +1296,32 @@ struct PageRows {
     offset: u64,
     previous: Option<String>,
     next: Option<String>,
+}
+
+/// Each row's reference as a person reads and types it: a session's short
+/// reference, read for the page's sessions together, and any other row's
+/// reference whole.
+fn short_references(
+    reader: &Reader<'_>,
+    references: &[polylogue_model::Reference],
+) -> Result<Vec<String>, Failure> {
+    let sessions: Vec<polylogue_model::SessionId> = references
+        .iter()
+        .filter_map(|reference| match reference {
+            polylogue_model::Reference::Session(session) => Some(session.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut short = reader.short_session_references(&sessions)?.into_iter();
+    Ok(references
+        .iter()
+        .map(|reference| match reference {
+            polylogue_model::Reference::Session(_) => short
+                .next()
+                .expect("one short reference for each session asked"),
+            other => other.to_string(),
+        })
+        .collect())
 }
 
 /// Row selection for queries and paged measures uses the same SQL and cursor.

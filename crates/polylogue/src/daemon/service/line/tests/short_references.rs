@@ -80,6 +80,35 @@ fn an_origin_and_id_prefix_names_its_session() {
         crate::test_answers::read(mcp).document.header.target,
         format!("session:{FIRST}")
     );
+    // A listing gives each row's short reference, which reads the row's
+    // session when typed back.
+    let listing = crate::test_answers::ok(
+        Call::new(
+            "rows",
+            json!({"selection":"sessions | sort by id","fields":["id"]}),
+        )
+        .answer(&d.daemon),
+    );
+    assert_eq!(
+        listing["reply"]["short_references"],
+        json!([
+            "claude-code:7ea43111",
+            "claude-code:7ea43222",
+            "claude-code:s1"
+        ])
+    );
+    for (short, id) in [
+        ("claude-code:7ea43111", FIRST),
+        ("claude-code:7ea43222", SECOND),
+    ] {
+        assert_eq!(
+            crate::test_answers::read(read(&d, short))
+                .document
+                .header
+                .target,
+            format!("session:{id}")
+        );
+    }
     // A prefix two sessions share names neither, and says which they are.
     let shared = refusal(read(&d, "claude-code:7ea43"));
     assert_eq!(shared.code.as_deref(), Some("ambiguous"), "{shared:?}");

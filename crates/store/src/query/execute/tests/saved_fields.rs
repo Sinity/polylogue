@@ -1910,3 +1910,57 @@ fn tree_cost_follows_spawn_links_only() {
     f.write_session(session_of("test:grandchild"), vec![]);
     assert_eq!(costs(&f, "grandchild"), (usd(4), serde_json::Value::Null));
 }
+
+/// A page's short references: each session's origin and the shortest start
+/// of its native ID that names only it, at least eight characters. They
+/// are read from the index on session IDs, so twenty of them cost the same
+/// in an archive eight times the size.
+#[test]
+fn short_references_name_their_sessions_and_cost_the_same_at_any_size() {
+    let mut work = Vec::new();
+    for sessions in [48, 384] {
+        let mut f = WriterArchive::new();
+        for n in 0..sessions {
+            let id = format!("test:{n:08x}-0000-4000-8000-000000000000");
+            f.write_session(
+                session_of(&id),
+                vec![said(&id, &format!("{id}-m"), Role::User, 1_000, "recorded")],
+            );
+        }
+        // Two sessions alike past the eighth character of their native IDs,
+        // and one whose native ID is shorter than eight.
+        for id in ["test:ffffffff-aaaa-1", "test:ffffffff-aaaa-2", "test:zz"] {
+            f.write_session(
+                session_of(id),
+                vec![said(id, &format!("{id}-m"), Role::User, 1_000, "recorded")],
+            );
+        }
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let asked: Vec<SessionId> = (0..17)
+            .map(|n| format!("test:{n:08x}-0000-4000-8000-000000000000"))
+            .chain(["test:ffffffff-aaaa-1", "test:ffffffff-aaaa-2", "test:zz"].map(String::from))
+            .map(|id| SessionId::parse(&id).unwrap())
+            .collect();
+        let (short, steps) = super::search::counted(&reader, || {
+            reader
+                .short_session_references(&asked)
+                .unwrap()
+                .into_iter()
+                .map(Value::String)
+                .collect()
+        });
+        let mut expected: Vec<String> = (0..17).map(|n| format!("test:{n:08x}")).collect();
+        expected
+            .extend(["test:ffffffff-aaaa-1", "test:ffffffff-aaaa-2", "test:zz"].map(String::from));
+        assert_eq!(
+            short,
+            expected.into_iter().map(Value::String).collect::<Vec<_>>()
+        );
+        work.push(steps);
+    }
+    assert!(
+        work[1] * 2 < work[0] * 3,
+        "20 short references, 48 to 384 sessions: {work:?} SQLite steps"
+    );
+}

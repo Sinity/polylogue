@@ -236,23 +236,92 @@ impl Reader<'_> {
     }
 }
 
-fn session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-    let id: String = row.get(0)?;
-    let before: Option<String> = row.get(6)?;
-    let after: Option<String> = row.get(7)?;
-    let longest = [before, after]
-        .iter()
+/// The shortest start of `id` that neither neighbour in ID order starts
+/// with, never shorter than the origin, its colon and `least` characters of
+/// the native ID: one character past the longest start it shares with a
+/// neighbour. The whole ID when it is no longer than that.
+fn unique_prefix<'a>(
+    id: &'a str,
+    before: Option<&str>,
+    after: Option<&str>,
+    least: usize,
+) -> &'a str {
+    let shared = [before, after]
+        .into_iter()
         .flatten()
-        .map(|neighbor| common_prefix(&id, neighbor))
+        .map(|neighbor| common_prefix(id, neighbor))
         .max()
         .unwrap_or(0);
-    let at = longest.max(id.find(':').map_or(0, |at| at + 1));
+    let native = id.find(':').map_or(0, |at| at + 1);
+    let least = id[native..]
+        .char_indices()
+        .nth(least.saturating_sub(1))
+        .map_or(id.len(), |(index, _)| native + index);
+    let at = shared.max(least);
     let end = id
         .char_indices()
         .find(|(index, _)| *index >= at)
         .map_or(id.len(), |(index, c)| index + c.len_utf8());
+    &id[..end]
+}
+
+/// How many characters of a native ID a short reference shows at least:
+/// the length a bare ID prefix needs to be read as one (docs/references.md).
+const SHORT_REFERENCE_CHARACTERS: usize = 8;
+
+impl Reader<'_> {
+    /// The short reference of each of these sessions, in their order: its
+    /// origin and the shortest start of its native ID that no other
+    /// session's ID starts with, at least eight characters of it. Typed
+    /// back, it names the session again. Each is two seeks of the index on
+    /// session IDs, in one statement for them all; an ID the index does not
+    /// hold is given back whole.
+    pub fn short_session_references(
+        &self,
+        sessions: &[polylogue_model::SessionId],
+    ) -> Result<Vec<String>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = sessions.iter().map(ToString::to_string).collect();
+        let neighbors: std::collections::HashMap<String, (Option<String>, Option<String>)> = self
+            .conn()?
+            .prepare_cached(
+                "SELECT s.id,
+                    (SELECT max(p.id) FROM session p WHERE p.id < s.id),
+                    (SELECT min(n.id) FROM session n WHERE n.id > s.id)
+                 FROM json_each(?1) wanted JOIN session s ON s.id = wanted.value",
+            )?
+            .query_map([serde_json::to_string(&ids)?], |row| {
+                Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        self.check()?;
+        Ok(ids
+            .into_iter()
+            .map(|id| match neighbors.get(&id) {
+                Some((before, after)) => unique_prefix(
+                    &id,
+                    before.as_deref(),
+                    after.as_deref(),
+                    SHORT_REFERENCE_CHARACTERS,
+                )
+                .to_owned(),
+                None => id,
+            })
+            .collect())
+    }
+}
+
+fn session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    let id: String = row.get(0)?;
+    let before: Option<String> = row.get(6)?;
+    let after: Option<String> = row.get(7)?;
+    // Completion offers the least a person can type; a reply's short
+    // reference shows more of the ID ([`Reader::short_session_references`]).
+    let prefix = unique_prefix(&id, before.as_deref(), after.as_deref(), 1).to_owned();
     Ok(Session {
-        prefix: id[..end].to_owned(),
+        prefix,
         id,
         native_id: row.get(1)?,
         title: row.get(2)?,

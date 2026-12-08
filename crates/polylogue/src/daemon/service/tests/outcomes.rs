@@ -23,6 +23,7 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             columns: vec![],
             rows: vec![],
             references: None,
+            short_references: None,
             count: Some(0),
             offset: 0,
             previous: None,

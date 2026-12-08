@@ -115,6 +115,32 @@ pub enum FieldSelection {
     Default,
     /// Exactly these fields (`--fields`), `prefix.field` paths included.
     Fields(Vec<String>),
+    /// The unit's own columns and these fields beside them where the unit
+    /// has them (`--fields +messages,+cost`): what a caller asks for when
+    /// it does not know which unit the selection will be.
+    Added(Vec<String>),
+}
+
+impl FieldSelection {
+    /// The selection `fields` asks for: every name written with `+` adds
+    /// to the unit's own columns; none written so replaces them. A list
+    /// that mixes the two is refused, since it would not say which.
+    fn of(fields: &[String]) -> Result<Self, QueryError> {
+        let added: Vec<String> = fields
+            .iter()
+            .filter_map(|field| field.strip_prefix('+').map(str::to_owned))
+            .collect();
+        Ok(match (fields.len(), added.len()) {
+            (0, _) => Self::Default,
+            (_, 0) => Self::Fields(fields.to_vec()),
+            (all, some) if all == some => Self::Added(added),
+            _ => {
+                return Err(QueryError::invalid(
+                    "fields either name every column (id,title) or add to the unit's own with + on each (+messages,+cost), not both",
+                ));
+            }
+        })
+    }
 }
 
 impl Selection {
@@ -251,11 +277,7 @@ impl Selection {
                     rows: attached_rows(attachment, binder),
                 })
                 .collect(),
-            field_selection: if fields.is_empty() {
-                FieldSelection::Default
-            } else {
-                FieldSelection::Fields(fields.to_vec())
-            },
+            field_selection: FieldSelection::of(fields)?,
         }))
     }
 

@@ -390,6 +390,8 @@ impl Walk<'_, '_, '_, '_> {
         let footer = &mut self.footer;
         let emit = &mut self.emit;
         let mut pending = start;
+        // The row's session, read once whichever of its items asks first.
+        let session_messages = std::cell::OnceCell::new();
         let mut render = |record: records::SelectedRecord, mut facts: LayoutFacts, position| {
             if let Some(expected) = pending.take()
                 && expected != position
@@ -440,6 +442,7 @@ impl Walk<'_, '_, '_, '_> {
                     Some(&target),
                     options,
                     rendering.near,
+                    &session_messages,
                     source,
                 )
             };

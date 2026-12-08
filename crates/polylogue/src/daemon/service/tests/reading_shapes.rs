@@ -1170,3 +1170,195 @@ fn context_removals_are_one_line_per_unit_and_the_budget_bounds_the_page() {
     let bytes = serde_json::to_vec(&page.document.items).unwrap().len();
     assert!(bytes < 8_000, "a 300-token page holds {bytes} bytes");
 }
+
+/// A session `id` of one prompt and `calls` tool calls, each with its result.
+fn session_with_calls(dir: &std::path::Path, id: &str, calls: usize) {
+    let mut lines = user(&format!("{id}-u"), id, "2026-03-01T10:00:00Z", "run them");
+    for n in 0..calls {
+        lines.push_str(&line(json!({
+            "type": "assistant", "uuid": format!("{id}-a{n}"), "sessionId": id,
+            "timestamp": "2026-03-01T10:00:01Z",
+            "message": {"id": format!("msg_{id}_{n}"), "role": "assistant", "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": format!("{id}-call-{n}"), "name": "Bash",
+                             "input": {"command": format!("step {n}")}}]}
+        })));
+        lines.push_str(&line(json!({
+            "type": "user", "uuid": format!("{id}-r{n}"), "sessionId": id,
+            "timestamp": "2026-03-01T10:00:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": format!("{id}-call-{n}"), "content": "done"}]}
+        })));
+    }
+    std::fs::write(dir.join(format!("{id}.jsonl")), lines).unwrap();
+}
+
+/// A session read through a query (here a bare ID prefix) reads the
+/// messages its page shows: it numbers them as it reads them instead of
+/// ranking the whole session first, and asks whether a call's message is in
+/// the selection by its key, not by its place. The first page of a session
+/// of 8,001 messages costs about what the first page of one of 81 costs.
+#[test]
+fn a_page_of_a_queried_session_costs_the_same_at_any_depth() {
+    const SHORT: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+    const LONG: &str = "0e5f6a7b-0000-4000-8000-000000000008";
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let dir = home.join(".claude/projects/-p");
+            session_with_calls(&dir, SHORT, 40);
+            session_with_calls(&dir, LONG, 4_000);
+        },
+        8_082,
+        2,
+    );
+    let steps = |prefix: &str| {
+        let limit = polylogue_store::read::limit::ReadLimit::new(
+            std::time::Duration::from_secs(60),
+            Default::default(),
+        );
+        let page = crate::test_answers::read(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"selection":prefix,"steps":[{"verb":"read","budget":2000}]}),
+            )
+            .within(&limit)
+            .answer(&d.daemon),
+        );
+        let calls = page
+            .document
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::Call { .. }))
+            .count();
+        (limit.sqlite_steps(), calls)
+    };
+    let (short, short_calls) = steps(&SHORT[..8]);
+    let (long, long_calls) = steps(&LONG[..8]);
+    // The same window of each: as many calls asked about.
+    assert!(short_calls >= 2, "{short_calls} calls");
+    assert_eq!(short_calls, long_calls);
+    assert!(
+        long < short * 2,
+        "the first page of 8,001 messages took {long} SQLite steps, of 81 took {short}"
+    );
+}
+
+/// A query's reading heads itself with the question: the query's text in
+/// the header, and how many rows it has once a listing has counted them.
+/// Opened by the query's reference alone, the header still holds the text.
+#[test]
+fn a_query_reading_names_its_question_and_its_counted_rows() {
+    let d = test_daemon::start("the parser prompt");
+    let question = "messages where parser";
+    let read = |selection: &str| {
+        crate::test_answers::read(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"selection":selection,"steps":[{"verb":"read","budget":2000}]}),
+            )
+            .answer(&d.daemon),
+        )
+    };
+    let rows = |page: &ReadPage| {
+        page.document
+            .header
+            .figures
+            .iter()
+            .find(|figure| figure.name == "rows")
+            .map(|figure| figure.value.clone())
+    };
+    let page = read(question);
+    assert_eq!(
+        page.document.header.kind,
+        HeaderKind::Query {
+            query: question.into()
+        }
+    );
+    assert_eq!(
+        rows(&page),
+        Some(polylogue_model::read::ValueState::Unknown {
+            reason: Some("not counted".into())
+        })
+    );
+    // The listing counts the rows; the reading then states that count.
+    let listing = crate::test_answers::ok(
+        crate::test_daemon::Call::new("rows", json!({"selection":question})).answer(&d.daemon),
+    );
+    assert_eq!(listing["reply"]["count"], 1);
+    assert_eq!(
+        rows(&read(question)),
+        Some(polylogue_model::read::ValueState::known(json!(1)))
+    );
+    // By the query's own reference, with nothing else to say what it asks.
+    let reference = listing["reply"]["resolved"]["query"].as_str().unwrap();
+    assert!(reference.starts_with("query:"), "{reference}");
+    let HeaderKind::Query { query } = read(reference).document.header.kind else {
+        panic!("a query header");
+    };
+    assert!(query.contains("parser"), "{query}");
+    assert!(query.contains("messages"), "{query}");
+    // The terminal's reading says the question under its reference.
+    let mut text = Vec::new();
+    polylogue_render::encode_document(
+        &page.document,
+        polylogue_render::Format::Terminal,
+        polylogue_render::EncodeOptions {
+            commands: Some(crate::commands::declarations().as_ref()),
+            ..Default::default()
+        },
+        &mut text,
+    )
+    .unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(
+        text.contains("\nquery: messages where parser\nrows: unknown (not counted)\n"),
+        "{text}"
+    );
+}
+
+/// A single word is a sessions search whose unit the caller does not name.
+/// Asked with `fields` that add to the unit's own, the socket and an MCP
+/// tool call return the same columns: the sessions' own, then the message
+/// count and cost, then the search's rank.
+#[test]
+fn a_word_search_takes_added_columns_on_every_surface() {
+    let d = test_daemon::start("the parser prompt");
+    let arguments = json!({"selection":"parser","fields":["+messages","+cost"]});
+    let socket = crate::test_answers::ok(
+        crate::test_daemon::Call::new("rows", arguments.clone()).answer(&d.daemon),
+    );
+    let columns = |reply: &serde_json::Value| -> Vec<String> {
+        reply["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let expected = [
+        "id",
+        "origin",
+        "kind",
+        "title",
+        "started",
+        "last_active",
+        "cwd",
+        "repo",
+        "messages",
+        "cost",
+        // A ranked search's own last column.
+        "rank",
+    ];
+    assert_eq!(columns(&socket["reply"]), expected);
+    assert_eq!(socket["reply"]["rows"][0]["messages"], 1);
+    // One prompt and no model response: nothing is priced, so no cost.
+    assert!(socket["reply"]["rows"][0]["cost"].is_null(), "{socket}");
+    let archive = polylogue_store::Archive::at(&d.daemon.archive.root);
+    let mcp = crate::mcp::tests::structured_call_as(
+        &archive,
+        "rows",
+        arguments.as_object().unwrap().clone(),
+        "added-columns",
+    );
+    assert_eq!(columns(&mcp.value().unwrap()["reply"]), expected);
+}

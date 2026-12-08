@@ -215,6 +215,16 @@ pub(super) fn figures(
         value: ValueState::known(serde_json::json!(tags)),
         unit: None,
     });
+    let short = reader
+        .short_session_references(std::slice::from_ref(session))?
+        .pop();
+    figures.push(Figure {
+        name: "short_reference".into(),
+        value: short.map_or(ValueState::Unknown { reason: None }, |short| {
+            ValueState::known(short.into())
+        }),
+        unit: None,
+    });
     figures.push(Figure {
         name: "url".into(),
         value: Reader::conversation_url(session).map_or(ValueState::NotApplicable, |url| {
