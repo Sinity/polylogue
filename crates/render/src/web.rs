@@ -181,7 +181,7 @@ fn caught_up(missing: &[Missing]) -> Markup {
 }
 /// Product destinations shared by every frame, independent of archived data.
 pub fn navigation_entries() -> &'static [web_shell::Navigation<'static>] {
-    const ENTRIES: [web_shell::Navigation<'static>; 3] = [
+    const ENTRIES: [web_shell::Navigation<'static>; 4] = [
         web_shell::Navigation {
             label: "Home",
             href: "/",
@@ -192,6 +192,12 @@ pub fn navigation_entries() -> &'static [web_shell::Navigation<'static>] {
             label: "Search",
             href: "/search",
             key: 's',
+            current: false,
+        },
+        web_shell::Navigation {
+            label: "Today",
+            href: "/day",
+            key: 'd',
             current: false,
         },
         web_shell::Navigation {

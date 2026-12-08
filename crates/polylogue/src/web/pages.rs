@@ -7,9 +7,9 @@ mod cost;
 mod day;
 mod overview;
 mod search;
-pub use cost::{cost, cost_form, cost_query};
+pub use cost::{DEFAULT_SCOPE, EXPENSIVE, cost, cost_queries};
 pub use day::{day, day_queries};
-pub use overview::{RECENT_SESSIONS, home};
+pub use overview::{HOME_NOTES, HOME_SESSIONS, home};
 pub use search::{Paging, search};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -79,10 +79,10 @@ fn rows_or_none(data: &Value) -> String {
 }
 
 /// The continuation of a section's rows, read on in the search page with
-/// the page size the section was listed with.
-fn next_results(query: &str, page_size: Option<u64>, data: &Value) -> String {
+/// the page size and fields the section was listed with.
+fn next_results(query: &str, page_size: Option<u64>, fields: &[&str], data: &Value) -> String {
     let shown = data["rows"].as_array().map_or(0, Vec::len) as u64;
-    Paging::section(page_size)
+    Paging::section(page_size, fields)
         .next(query, data, shown)
         .map(|href| {
             format!(
@@ -120,11 +120,19 @@ pub fn auth() -> String {
 
 /// The operation's completeness, failure and next calls, shared by every view.
 pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)]) -> String {
+    maud::html! {
+        section class="answer-details" aria-label="Answer details" {
+            @for (answer, cli) in answers { (answer_details(answer, cli, false)) }
+        }
+    }
+    .into_string()
+}
+/// One answer's completeness, failure, notes and next calls. In a panel the
+/// failure is the section's own, under the section's heading.
+fn answer_details<T>(answer: &command_surface::Answer<T>, cli: &str, panel: bool) -> maud::Markup {
     use command_surface::Outcome;
     let table = crate::commands::declarations();
     maud::html! {
-        section class="answer-details" aria-label="Answer details" {
-            @for (answer, cli) in answers {
                 @match &answer.outcome {
                     Outcome::Degraded { missing, .. } => {
                         div class="view-state" role="status" {
@@ -134,7 +142,7 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                     },
                     Outcome::Error(failure) => {
                         div class="error" role="alert" {
-                            h1 { "Read failed" }
+                            @if panel { p { strong { "This section could not be read" } } } @else { h1 { "Read failed" } }
                             @if let Some(code) = &failure.code { p { code { (code) } } }
                             p { (&failure.message) }
                             @if let Some(hint) = &failure.hint { p { (hint) } }
@@ -152,10 +160,89 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                 }
                 @for note in &answer.envelope.notes { p class="note" { (note) } }
                 @for next in &answer.envelope.next { p { (follow(table, &next.request, &next.label)) } }
-            }
+    }
+}
+/// A listing a view's section asks for: its query, page size and fields.
+pub struct Listing {
+    pub query: String,
+    pub page_size: u64,
+    pub fields: &'static [&'static str],
+}
+impl Listing {
+    /// The command line that lists the same rows.
+    pub fn command(&self) -> String {
+        format!(
+            "polylogue --page-size {} --fields {} -- {}",
+            self.page_size,
+            self.fields.join(","),
+            shell_quote(&self.query)
+        )
+    }
+    /// The section's table and the link that reads on from it.
+    fn rows(&self, data: &Value) -> String {
+        format!(
+            "{}{}<p class=\"meta\"><code>{}</code></p>",
+            rows_or_none(data),
+            next_results(&self.query, Some(self.page_size), self.fields, data),
+            esc(&self.command())
+        )
+    }
+}
+/// A figure a view leads with: its name, the figure and a line under it.
+fn card(name: &str, figure: &str, under: &str) -> String {
+    format!(
+        "<div class=\"card\"><div class=\"card-name\">{}</div><div class=\"card-figure\">{}</div><div class=\"card-under\">{}</div></div>",
+        esc(name),
+        esc(figure),
+        under
+    )
+}
+/// One section of a view, asked with its own line. It shows what its line
+/// answered, or says why it could not, and the sections beside it are shown
+/// either way.
+pub struct Panel<'a> {
+    /// The answer's completeness, failure, notes and next calls.
+    details: String,
+    /// What the line answered; `None` when it failed.
+    value: Option<&'a Value>,
+}
+impl<'a> Panel<'a> {
+    /// The panel of `answer` to the line `cli`, showing `part` of its value.
+    pub fn of(
+        answer: &'a command_surface::Answer<Value>,
+        cli: &str,
+        part: impl FnOnce(&'a Value) -> &'a Value,
+    ) -> Self {
+        let details = answer_details(answer, cli, true).into_string();
+        Self {
+            details: if details.is_empty() {
+                details
+            } else {
+                format!(
+                    "<section class=\"answer-details\" aria-label=\"Answer details\">{details}</section>"
+                )
+            },
+            value: answer.value().map(part),
         }
     }
-    .into_string()
+    /// A panel that answered `value`.
+    #[cfg(test)]
+    pub fn answered(value: &'a Value) -> Self {
+        Self {
+            details: String::new(),
+            value: Some(value),
+        }
+    }
+    /// The section: its heading, the answer's details, then its content.
+    fn section(&self, heading: &str, content: impl FnOnce(&Value) -> String) -> String {
+        format!(
+            "<section class=\"panel\" id=\"{}\"><h2>{}</h2>{}{}</section>",
+            esc(&heading.to_lowercase().replace([' ', ','], "-")),
+            esc(heading),
+            self.details,
+            self.value.map(content).unwrap_or_default()
+        )
+    }
 }
 
 /// A request the answer offers, as something to do in the browser: a link

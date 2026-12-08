@@ -349,3 +349,84 @@ fn only_the_page_asked_for_is_where_sign_in_returns_to() {
         assert_eq!(headers.get(header::SET_COOKIE), None);
     });
 }
+
+#[test]
+fn today_and_the_date_picker_open_a_day_and_the_navigation_names_today() {
+    let r = reader();
+    rt().block_on(async {
+        // The picker sends a date; the route opens that day.
+        let (status, headers, _) = send(
+            &r,
+            authed(get("/day?date=2026-03-01"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/day/2026-03-01");
+        // With no date it is the logical day now, which the day's own page
+        // then marks as today.
+        let (status, headers, _) = send(&r, authed(get("/day")).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let today = headers[header::LOCATION].to_str().unwrap().to_owned();
+        let date = today.strip_prefix("/day/").expect("a day");
+        assert!(date.parse::<jiff::civil::Date>().is_ok(), "{today}");
+        let body = page(&r, &today).await;
+        assert!(
+            body.contains("<span aria-current=\"date\">Today</span>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<a href=\"/day\" data-go=\"d\">Today</a>"),
+            "{body}"
+        );
+        let (status, _, body) = send(
+            &r,
+            authed(get("/day?date=soon")).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    });
+}
+
+#[test]
+fn a_page_whose_every_panel_ran_out_of_time_keeps_its_frame_and_offers_each_again() {
+    let r = reader();
+    rt().block_on(async {
+        for (path, panels) in [("/", 2), ("/day/2026-03-01", 4), ("/cost", 2)] {
+            let (status, _, body) = send(
+                &r,
+                authed(get(path))
+                    .header("x-polylogue-deadline-ms", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {body}");
+            // Each section fails in its own place, under its own heading.
+            assert_eq!(
+                body.matches("<section class=\"panel\">").count() + usize::from(path == "/"),
+                panels,
+                "{path}: {body}"
+            );
+            assert_eq!(
+                body.matches("This section could not be read").count(),
+                panels,
+                "{path}: {body}"
+            );
+            assert!(!body.contains("<h1>Read failed</h1>"), "{path}: {body}");
+        }
+        // Cost keeps its period links and scope editor on the way.
+        let (_, _, body) = send(
+            &r,
+            authed(get("/cost?q=sessions"))
+                .header("x-polylogue-deadline-ms", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(body.contains("aria-label=\"Period\""), "{body}");
+        assert!(body.contains("name=\"q\" value=\"sessions\""), "{body}");
+        assert!(body.contains(">complete without a deadline</a>"), "{body}");
+    });
+}

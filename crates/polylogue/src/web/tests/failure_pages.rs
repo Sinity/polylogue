@@ -9,7 +9,7 @@ fn unknown_paths_have_a_reader_page() {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
         assert!(body.contains(
-            "<p>/nosuch is not a page. Use Home, Search or Cost and usage in the navigation.</p>"
+            "<p>/nosuch is not a page. Use Home, Search, Today or Cost and usage in the navigation.</p>"
         ));
         assert!(body.contains("href=\"/cost\""));
         assert!(body.contains("href=\"/search\""));

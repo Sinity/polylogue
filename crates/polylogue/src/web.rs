@@ -293,6 +293,7 @@ pub fn router(web: Arc<Web>) -> Router {
         .fallback(unknown_page)
         .route("/search", get(search))
         .route("/cost", get(cost))
+        .route("/day", get(day_index))
         .route("/day/{date}", get(day))
         .route("/rows", get(reader::rows))
         .route("/s/{id}", get(reader::session))
@@ -593,16 +594,15 @@ fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 /// All answer details appear together before the view's content.
 fn answer_page<T>(answers: &[(&Answer<T>, &str)], render: impl FnOnce() -> String) -> HttpResponse {
-    answer_page_keeping(answers, "", "", render)
+    answer_page_keeping(answers, "", render)
 }
 
 /// [`answer_page`] for a view the user asked with a query: a failure page
-/// keeps that query in the search field and the view's own controls
-/// (`recovery`), so the user can narrow the request and try again.
+/// keeps that query in the search field, so the user can narrow it and try
+/// again.
 fn answer_page_keeping<T>(
     answers: &[(&Answer<T>, &str)],
     query: &str,
-    recovery: &str,
     render: impl FnOnce() -> String,
 ) -> HttpResponse {
     let failure = answers
@@ -621,7 +621,7 @@ fn answer_page_keeping<T>(
         });
     let content = pages::answer_content(answers);
     let html = if let Some((_, cli)) = failure {
-        pages::layout("Read failed", query, cli, &format!("{content}{recovery}"))
+        pages::layout("Read failed", query, cli, &content)
     } else {
         // Both product templates and typed read pages use the shared frame.
         render().replacen(
@@ -638,7 +638,7 @@ async fn unknown_page(request: HttpRequest) -> HttpResponse {
         StatusCode::NOT_FOUND,
         "Page not found",
         &format!(
-            "{} is not a page. Use Home, Search or Cost and usage in the navigation.",
+            "{} is not a page. Use Home, Search, Today or Cost and usage in the navigation.",
             request.uri().path()
         ),
     )
@@ -664,27 +664,48 @@ fn line(selection: String, page_size: Option<u64>, why: bool) -> crate::protocol
 
 type Line = crate::daemon::service::line::Line;
 
+/// A page of panels, each asked with its own line. It answers 200 when any
+/// panel does; when every one failed, with the first failure's status.
+fn panels_page(answers: &[&Answer<Value>], html: String) -> HttpResponse {
+    let failures: Vec<&command_surface::Failure> = answers
+        .iter()
+        .filter_map(|answer| match &answer.outcome {
+            command_surface::Outcome::Error(failure) => Some(failure),
+            _ => None,
+        })
+        .collect();
+    let status = if failures.len() < answers.len() {
+        StatusCode::OK
+    } else {
+        failures
+            .first()
+            .and_then(|failure| failure.kind.http_status())
+            .and_then(|status| StatusCode::from_u16(status).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    (status, Html(html)).into_response()
+}
+
 async fn home(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
 ) -> HttpResponse {
-    let status =
-        view::<crate::daemon::service::handlers::Status>(&web, &lifetime, Default::default(), None)
-            .await;
-    let sessions = view::<Line>(
-        &web,
-        &lifetime,
-        line("sessions".into(), Some(pages::RECENT_SESSIONS), false),
-        None,
-    )
-    .await;
-    answer_page(
-        &[
-            (&status, "polylogue status"),
-            (&sessions, "polylogue --page-size 30 -- sessions"),
-        ],
-        || pages::home(status.value().unwrap(), &sessions.value().unwrap()["reply"]),
-    )
+    let (status, sessions) = tokio::join!(
+        view::<crate::daemon::service::handlers::Status>(&web, &lifetime, Default::default(), None),
+        view::<Line>(
+            &web,
+            &lifetime,
+            line("sessions".into(), Some(pages::RECENT_SESSIONS), false),
+            None,
+        ),
+    );
+    let html = pages::home(
+        &pages::Panel::of(&status, "polylogue status", |value| value),
+        &pages::Panel::of(&sessions, "polylogue --page-size 30 -- sessions", |value| {
+            &value["reply"]
+        }),
+    );
+    panels_page(&[&status, &sessions], html)
 }
 
 /// The cost measure is not paged, so the form sends only the selection.
@@ -715,7 +736,7 @@ async fn search(
     )
     .await;
     let cli = pages::query_command(query, paging.why, paging.cursor.as_deref());
-    answer_page_keeping(&[(&answer, &cli)], query, "", || {
+    answer_page_keeping(&[(&answer, &cli)], query, || {
         let report = crate::commands::declarations()
             .render_text("rows", &answer, command_surface::TextStyle::Plain)
             .unwrap_or_default();
@@ -723,27 +744,105 @@ async fn search(
     })
 }
 
-/// Cost uses the cost measure and its session selection, as the CLI does.
+/// Cost uses the cost measures and their session selection, as the CLI
+/// does: usage, and cost by logical day, asked together.
 async fn cost(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
     Query(p): Query<CostQuery>,
 ) -> HttpResponse {
     let scope = if p.q.trim().is_empty() {
-        "sessions"
+        pages::DEFAULT_SCOPE
     } else {
         p.q.trim()
     };
-    let text = pages::cost_query(scope);
-    let cli = pages::query_command(&text, false, None);
-    let answer = view::<Line>(&web, &lifetime, line(text, None, false), None).await;
-    answer_page_keeping(&[(&answer, &cli)], "", &pages::cost_form(scope), || {
-        pages::cost(scope, &answer.value().unwrap()["reply"]["data"])
-    })
+    let [usage_query, daily_query] = pages::cost_queries(scope);
+    let (usage, daily) = tokio::join!(
+        view::<Line>(
+            &web,
+            &lifetime,
+            line(usage_query.clone(), None, false),
+            None
+        ),
+        view::<Line>(
+            &web,
+            &lifetime,
+            line(daily_query.clone(), None, false),
+            None
+        ),
+    );
+    let html = pages::cost(
+        scope,
+        &pages::Panel::of(
+            &usage,
+            &pages::query_command(&usage_query, false, None),
+            |value| &value["reply"]["data"],
+        ),
+        &pages::Panel::of(
+            &daily,
+            &pages::query_command(&daily_query, false, None),
+            |value| &value["reply"]["data"],
+        ),
+    );
+    panels_page(&[&usage, &daily], html)
 }
 
-/// One logical day as queries: its sessions, their usage during the day,
-/// its month by day and the same day in other years.
+#[derive(Deserialize)]
+struct DayQuery {
+    date: Option<String>,
+}
+
+/// The logical day it is now, from the daemon's clock and day setting.
+fn today(web: &Web, lifetime: &Lifetime) -> Option<jiff::civil::Date> {
+    let caller = lifetime.caller(
+        &Default::default(),
+        lifetime.authorship(&web.daemon.callers, false),
+    );
+    let context = web
+        .daemon
+        .resolve_operation_context(web.daemon.invocation(&caller.authorship))
+        .ok()?;
+    context.clock.day.logical_day(context.clock.now).ok()
+}
+
+/// `/day`: today, or the day the date picker sent.
+async fn day_index(
+    State(web): State<Arc<Web>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Query(p): Query<DayQuery>,
+) -> HttpResponse {
+    let date = match p
+        .date
+        .as_deref()
+        .map(str::trim)
+        .filter(|date| !date.is_empty())
+    {
+        Some(date) => match date.parse::<jiff::civil::Date>() {
+            Ok(date) => date,
+            Err(_) => {
+                return failed(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "a day is written YYYY-MM-DD",
+                );
+            }
+        },
+        None => match today(&web, &lifetime) {
+            Some(today) => today,
+            None => {
+                return failed(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "not_yet_available",
+                    "the logical day is not known yet; open a day as /day/YYYY-MM-DD",
+                );
+            }
+        },
+    };
+    Redirect::to(&format!("/day/{date}")).into_response()
+}
+
+/// One logical day as queries, asked together: its sessions, their usage
+/// during the day, its month by day and the same day in other years.
 async fn day(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
@@ -756,20 +855,34 @@ async fn day(
             "a day is written YYYY-MM-DD",
         );
     };
-    let mut answers = Vec::new();
-    for query in pages::day_queries(date) {
-        let cli = pages::query_command(&query, false, None);
-        let answer = view::<Line>(&web, &lifetime, line(query, None, false), None).await;
-        answers.push((answer, cli));
-    }
-    let details = answers
-        .iter()
-        .map(|(answer, cli)| (answer, cli.as_str()))
-        .collect::<Vec<_>>();
-    answer_page(&details, || {
-        let replies = std::array::from_fn(|i| answers[i].0.value().unwrap()["reply"].clone());
-        pages::day(date, &replies)
-    })
+    let queries = pages::day_queries(date);
+    let ask =
+        |query: &String| view::<Line>(&web, &lifetime, line(query.clone(), None, false), None);
+    let (sessions, usage, calendar, other_years) = tokio::join!(
+        ask(&queries[0]),
+        ask(&queries[1]),
+        ask(&queries[2]),
+        ask(&queries[3]),
+    );
+    let answers = [&sessions, &usage, &calendar, &other_years];
+    let lines = queries
+        .each_ref()
+        .map(|query| pages::query_command(query, false, None));
+    let panel = |n: usize| {
+        pages::Panel::of(answers[n], &lines[n], move |value| {
+            if n == 1 {
+                &value["reply"]["data"]
+            } else {
+                &value["reply"]
+            }
+        })
+    };
+    let html = pages::day(
+        date,
+        today(&web, &lifetime),
+        &[panel(0), panel(1), panel(2), panel(3)],
+    );
+    panels_page(&answers, html)
 }
 
 async fn auth_page() -> HttpResponse {

@@ -823,8 +823,22 @@ fn session_html_and_json_read_routes_preserve_stored_titles_and_message_content(
 /// `/day/DATE` lists the sessions the day's query and its `month_day`
 /// query return, each section with the line that reproduces it.
 #[test]
-fn day_page_equals_month_day_query() {
+fn a_day_page_lists_its_day_and_only_other_years_under_other_years() {
     let r = reader();
+    // The same month and day a year earlier.
+    let mut earlier: serde_json::Value = serde_json::from_str(&polylogue_testkit::claude_user(
+        "u-earlier",
+        "earlier",
+        "a synthetic prompt from the year before",
+    ))
+    .unwrap();
+    earlier["timestamp"] = serde_json::json!("2025-03-01T10:00:00Z");
+    std::fs::write(
+        r.w.home.join(".claude/projects/-p/earlier.jsonl"),
+        format!("{earlier}\n"),
+    )
+    .unwrap();
+    r.w.wait_for(|data| data["store"]["messages"] == 2);
     rt().block_on(async {
         let rows = |selection: String| {
             let answer = crate::test_daemon::Call::new(
@@ -834,9 +848,16 @@ fn day_page_equals_month_day_query() {
             .answer(&r.web.daemon);
             crate::protocol::into_value(answer).unwrap()["reply"].clone()
         };
-        let sessions = rows("sessions".into());
-        let id = sessions["rows"][0]["id"].as_str().unwrap().to_owned();
-        let date = sessions["rows"][0]["last_active"].as_str().unwrap()[..10].to_owned();
+        let ids = |listed: &serde_json::Value| -> Vec<String> {
+            listed["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let id = "claude-code:s1";
+        let date = "2026-03-01";
         let (status, headers, html) = send(
             &r,
             authed(get(&format!("/day/{date}")))
@@ -846,18 +867,13 @@ fn day_page_equals_month_day_query() {
         .await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        let link = format!("/s/{}", polylogue_render::html::encode_path_segment(&id));
+        let link = format!("/s/{}", polylogue_render::html::encode_path_segment(id));
         let queries = crate::web::pages::day_queries(date.parse().unwrap());
+        // The day lists its own session; other years list the year before
+        // and never the selected day again.
+        assert_eq!(ids(&rows(queries[0].clone())), [id]);
+        assert_eq!(ids(&rows(queries[3].clone())), ["claude-code:earlier"]);
         for query in [&queries[0], &queries[3]] {
-            let listed = rows(query.clone());
-            assert!(
-                listed["rows"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["id"] == id.as_str()),
-                "{query}: {listed}"
-            );
             assert!(
                 html.contains(&polylogue_render::html::escape(&format!(
                     "polylogue -- {}",
@@ -866,7 +882,16 @@ fn day_page_equals_month_day_query() {
                 "{html}"
             );
         }
-        assert!(html.matches(&link).count() >= 2, "{html}");
+        assert_eq!(html.matches(&link).count(), 1, "{html}");
+        let other_years = html
+            .split_once("<h2>This day in other years</h2>")
+            .unwrap()
+            .1;
+        assert!(
+            other_years.contains("href=\"/s/claude-code%3Aearlier\""),
+            "{other_years}"
+        );
+        assert!(!other_years.contains(&link), "{other_years}");
         let usage = rows(queries[1].clone());
         assert!(
             html.contains(&polylogue_render::html::escape(
@@ -890,8 +915,10 @@ fn cost_uses_public_accounting_and_session_scope() {
     rt().block_on(async {
         let (status, _, _) = send(&r, get("/cost").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
+        // With no scope the page measures the recent period, not the archive.
         for (path, scope) in [
-            ("/cost", "sessions"),
+            ("/cost", "sessions where since:30d"),
+            ("/cost?q=sessions", "sessions"),
             ("/cost?q=id%3Aclaude-code%3As1", "id:claude-code:s1"),
         ] {
             let (status, headers, html) =

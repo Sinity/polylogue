@@ -9,6 +9,8 @@ pub struct Paging {
     /// one listing asks with the same ones.
     pub why: bool,
     pub page_size: Option<u64>,
+    /// The fields the listing shows, when it names them.
+    pub fields: Vec<String>,
     /// The cursor this page was read from; `None` on the first page.
     pub cursor: Option<String>,
     /// The pages between the first and this one, each `OFFSET.CURSOR`.
@@ -25,6 +27,7 @@ impl Default for Paging {
         Self {
             why: true,
             page_size: None,
+            fields: Vec::new(),
             cursor: None,
             back: Vec::new(),
             cut: false,
@@ -48,6 +51,9 @@ impl Paging {
         Self {
             why: one("why") != Some("false"),
             page_size: one("page_size").and_then(|value| value.parse().ok()),
+            fields: one("fields")
+                .map(|fields| fields.split(',').map(str::to_owned).collect())
+                .unwrap_or_default(),
             cursor: one("cursor").map(str::to_owned),
             back: pairs
                 .iter()
@@ -63,10 +69,11 @@ impl Paging {
 
     /// The first page of a view's section, listed with these options and
     /// read on in the search page.
-    pub(super) fn section(page_size: Option<u64>) -> Self {
+    pub(super) fn section(page_size: Option<u64>, fields: &[&str]) -> Self {
         Self {
             why: false,
             page_size,
+            fields: fields.iter().map(|field| (*field).to_owned()).collect(),
             ..Self::default()
         }
     }
@@ -78,6 +85,9 @@ impl Paging {
         }
         if let Some(size) = self.page_size {
             let _ = write!(url, "&page_size={size}");
+        }
+        if !self.fields.is_empty() {
+            let _ = write!(url, "&fields={}", encode_id(&self.fields.join(",")));
         }
         if let Some(cursor) = &self.cursor {
             let _ = write!(url, "&cursor={}", encode_id(cursor));
@@ -138,6 +148,7 @@ impl Paging {
         Self {
             why: self.why,
             page_size: self.page_size,
+            fields: self.fields.clone(),
             ..Self::default()
         }
     }
