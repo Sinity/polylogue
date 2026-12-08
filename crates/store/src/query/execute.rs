@@ -156,6 +156,42 @@ impl Reader<'_> {
             Ok(QueryPage { rows, more })
         })
     }
+    /// The page that ends just before the row whose order values are
+    /// `before`: the rows a listing showed ahead of that row, in the
+    /// listing's order. `more` says rows remain before the page.
+    pub fn query_page_before(
+        &self,
+        program: &Program,
+        before: &[Value],
+    ) -> Result<QueryPage, SelectionError> {
+        self.validate_selection(program)?;
+        if program.page_size == 0 {
+            return Err(SelectionError::invalid(
+                polylogue_model::Code::BadRequest,
+                "page size must be positive",
+            ));
+        }
+        self.with_clock(&program.clock, || {
+            crate::read::limit::ReadLimit::set_stage("page");
+            let mut rows = Vec::new();
+            self.visit_page(
+                program,
+                Some(before),
+                true,
+                i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
+                |row| {
+                    rows.push(row);
+                    Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
+                },
+            )?;
+            let more = rows.len() as u64 > program.page_size;
+            rows.truncate(usize::try_from(program.page_size).unwrap_or(usize::MAX));
+            // Read nearest first; a page lists its rows in the listing's order.
+            rows.reverse();
+            Ok(QueryPage { rows, more })
+        })
+    }
+
     /// Reuse the exact count for the same query and source revisions.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {

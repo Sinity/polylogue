@@ -99,6 +99,12 @@ pub struct Rows {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<polylogue_model::Reference>>,
     pub count: Option<u64>,
+    /// How many rows of the listing came before this page's first row, counted as the pages were read
+    #[serde(default)]
+    pub offset: u64,
+    /// The cursor of the page before this one: the same request with it reads that page
+    #[serde(default)]
+    pub previous: Option<String>,
     pub next: Option<String>,
     pub ranked: bool,
     pub notes: Vec<String>,
