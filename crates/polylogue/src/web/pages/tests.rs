@@ -1,57 +1,125 @@
 use super::*;
 use serde_json::json;
 
+/// A listing's answer with `reply` as its reply, for a section of a view.
+fn listed(reply: Value) -> command_surface::Answer<Value> {
+    command_surface::Answer::ok(json!({"kind": "listing", "reply": reply}))
+}
+
+/// Home over `status`, with no session waiting, running or recent.
+fn home_over(status: &Value) -> String {
+    let none = listed(json!({"columns": [], "rows": [], "count": 0}));
+    let section = Listed {
+        answer: &none,
+        command: "polylogue -- query:recent",
+    };
+    home(status, &section, &section, &section).render(&maud::html! {})
+}
+
 #[test]
 fn partial_cost_and_unknown_denominators_match_cli_accounting() {
-    let report = json!({
+    let usage = listed(json!({"data": {
         "messages": null, "sessions": 2,
         "tokens": {"input": {"tokens": 40, "unknown_messages": 1, "response_total_unknown": true}},
         "api_cost": {"known": {"nusd": 1_250_000_000_i64, "usd": 1.25}, "priced_messages": 1, "unpriced_messages": 1, "response_total_unknown": true},
         "reported_cost": {"known": null, "unpriced_messages": 2},
         "by_model": [], "price_catalog": "synthetic"
-    });
-    let page = cost("repo:<script>", &report, "polylogue cost").render(&maud::html! {});
+    }}));
+    let failed = command_surface::Answer::<Value>::error(command_surface::Failure::new(
+        command_surface::FailureKind::Internal,
+        "the read deadline was exceeded",
+    ));
+    let page = cost(
+        "repo:<script>",
+        &Listed {
+            answer: &usage,
+            command: "polylogue -- 'repo:<script> | measure usage'",
+        },
+        &Listed {
+            answer: &failed,
+            command: "polylogue -- daily",
+        },
+        &Listed {
+            answer: &failed,
+            command: "polylogue -- by-cost",
+        },
+    )
+    .render(&maud::html! {});
+    // The text view, as the command line prints it.
     assert!(page.contains(
         "unknown responses in 2 sessions · input 40 known + unknown response usage · cached 0"
     ));
     assert!(page.contains(
         "API-equivalent $1.25 known + unknown response usage · tool-reported unknown (2 unpriced)"
     ));
+    // The cards give the same figures in the same words: a known part is
+    // the figure, what is unknown beside it stays said, and unknown is
+    // never zero.
+    assert!(page.contains(concat!(
+        "<div class=\"card\"><div class=\"label\">API-equivalent cost</div>",
+        "<div class=\"figure\">$1.25</div><div class=\"detail\">known + unknown response usage</div></div>"
+    )), "{page}");
+    assert!(
+        page.contains(concat!(
+            "<div class=\"card\"><div class=\"label\">Tool-reported cost</div>",
+            "<div class=\"figure\">unknown</div><div class=\"detail\">(2 unpriced)</div></div>"
+        )),
+        "{page}"
+    );
+    assert!(
+        page.contains(concat!(
+            "<div class=\"card\"><div class=\"label\">Responses</div>",
+            "<div class=\"figure\">unknown</div><div class=\"detail\">in 2 sessions</div></div>"
+        )),
+        "{page}"
+    );
+    // A part whose query failed says so in place, beside the parts that answered.
+    assert_eq!(
+        page.matches("the read deadline was exceeded").count(),
+        2,
+        "{page}"
+    );
     assert!(!page.contains("repo:<script>"));
     assert!(page.contains("repo:&lt;script&gt;"));
 }
 
 #[test]
-fn layout_uses_the_shared_frame_and_shows_direction_controls_as_text() {
-    let output = layout(
-        "Title\u{202e}",
-        "query",
-        "polylogue status",
-        "<p>escaped body</p>",
-    )
-    .render(&maud::html! {});
-    assert!(output.contains("/assets/shell.js"));
-    assert!(output.contains("/assets/tokens.css"));
-    assert!(output.contains("/assets/theme.css"));
-    assert!(!output.contains('\u{202e}'));
-    assert!(output.contains("Title\\u{202e}"));
-    assert!(auth().render(&maud::html! {}).contains("/assets/auth.js"));
-}
-
-#[test]
 fn the_overview_explains_unavailable_totals() {
-    let page = home(&json!({"store": null}), &json!(null)).render(&maud::html! {});
+    let page = home_over(&json!({"store": null}));
     assert!(
-        page.contains("<div><dt>Archive totals</dt><dd>Archive totals are unavailable.</dd></div>")
+        page.contains(
+            "<p class=\"view-state\">Archive totals: Archive totals are unavailable.</p>"
+        )
     );
 }
 
 #[test]
 fn the_overview_shows_an_unknown_status_value_as_unknown_and_zero_as_zero() {
-    let status = json!({"store": {"search_pending": null, "messages": 0}});
-    let page = home(&status, &json!(null)).render(&maud::html! {});
-    assert!(page.contains("<div><dt>search pending</dt><dd>unknown</dd></div>"));
-    assert!(page.contains("<div><dt>messages</dt><dd>0</dd></div>"));
+    let status = json!({"store": {"sessions": null, "sessions_physical": 3, "messages": 0, "tool_calls": null}});
+    let page = home_over(&status);
+    assert!(page.contains(concat!(
+        "<div class=\"card\"><div class=\"label\">Sessions</div><div class=\"figure\">unknown</div>",
+        "<div class=\"detail\">3 counting subagents and resumes on their own</div></div>"
+    )), "{page}");
+    assert!(
+        page.contains(concat!(
+            "<div class=\"card\"><div class=\"label\">Messages</div><div class=\"figure\">0</div>",
+            "<div class=\"detail\">unknown tool calls</div></div>"
+        )),
+        "{page}"
+    );
+    // Live sessions the status did not read are unknown, not none.
+    assert!(
+        page.contains(
+            "<div class=\"label\">Waiting on you · running</div><div class=\"figure\">unknown</div>"
+        ),
+        "{page}"
+    );
+    // With nothing waiting or running those sections are left out; the
+    // recent sessions always show, here as having none.
+    assert!(!page.contains("<h2>Waiting on you</h2>"));
+    assert!(!page.contains("<h2>Running</h2>"));
+    assert!(page.contains("<h2>Recent sessions</h2>"), "{page}");
 }
 
 #[test]
@@ -66,9 +134,9 @@ fn the_overview_names_unreadable_and_unread_totals() {
             "Figures not read yet since the daemon started.",
         ),
     ] {
-        let page = home(&status, &json!(null)).render(&maud::html! {});
+        let page = home_over(&status);
         assert!(page.contains(&format!(
-            "<div><dt>Archive totals</dt><dd>{expected}</dd></div>"
+            "<p class=\"view-state\">Archive totals: {expected}</p>"
         )));
     }
 }

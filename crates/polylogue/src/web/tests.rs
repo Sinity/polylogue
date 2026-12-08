@@ -906,7 +906,9 @@ fn cost_uses_public_accounting_and_session_scope() {
         let (status, _, _) = send(&r, get("/cost").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         for (path, scope) in [
-            ("/cost", "sessions"),
+            // With no scope the view measures the last thirty days.
+            ("/cost", "sessions where since:30d"),
+            ("/cost?q=sessions", "sessions"),
             ("/cost?q=id%3Aclaude-code%3As1", "id:claude-code:s1"),
         ] {
             let (status, headers, html) =

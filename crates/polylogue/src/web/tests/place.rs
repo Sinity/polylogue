@@ -125,7 +125,7 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
         assert_eq!(rows(&home).len(), 30, "{home}");
         let next = link(&home, "Next").expect("Home continues");
         assert!(
-            next.starts_with("/search?q=sessions&page_size=30&cursor="),
+            next.starts_with("/search?q=query%3Arecent&page_size=30&cursor="),
             "{next}"
         );
         let more = page(&r, &next).await;

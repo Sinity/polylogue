@@ -711,6 +711,16 @@ pub(crate) async fn ask(
     }
 }
 
+impl Asked {
+    /// The answer as a section of a view lists it.
+    fn listed(&self) -> pages::Listed<'_> {
+        pages::Listed {
+            answer: &self.answer,
+            command: &self.command,
+        }
+    }
+}
+
 /// The row of the line: a selection and its steps.
 pub(crate) fn line_row() -> &'static crate::commands::Command {
     crate::daemon::handler::row_of::<crate::daemon::service::line::Line>()
@@ -821,25 +831,30 @@ fn failed(strip: &maud::Markup, status: StatusCode, kind: &str, message: &str) -
     (status, Html(pages::error_page(kind, message).render(strip))).into_response()
 }
 
+/// Home asks the status and its three built-in queries together; a query
+/// that fails says so in its own section.
 async fn home(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
 ) -> HttpResponse {
-    let sessions = listing("sessions", Some(pages::RECENT_SESSIONS));
-    let (status, sessions) = tokio::join!(
+    let page = Some(pages::RECENT_SESSIONS);
+    let queries = [pages::WAITING, pages::RUNNING, pages::RECENT].map(|query| listing(query, page));
+    let one = |values| ask(&web, &lifetime, line_row(), values);
+    let (status, waiting, running, recent) = tokio::join!(
         status(&web, &lifetime),
-        ask(&web, &lifetime, line_row(), &sessions)
+        one(&queries[0]),
+        one(&queries[1]),
+        one(&queries[2])
     );
     answer_page(
         &pages::status_strip(&status.answer),
-        &[
-            (&status.answer, &status.command),
-            (&sessions.answer, &sessions.command),
-        ],
+        &[(&status.answer, &status.command)],
         || {
             pages::home(
                 status.answer.value().unwrap(),
-                &sessions.answer.value().unwrap()["reply"],
+                &waiting.listed(),
+                &running.listed(),
+                &recent.listed(),
             )
         },
     )
@@ -879,21 +894,33 @@ async fn search(
     reader::render(&web, &lifetime, &values, Some(trail)).await
 }
 
-/// Cost uses the cost measure and its session selection, as the CLI does.
+/// Cost asks its three queries over one session scope together: usage,
+/// known cost by day and the sessions by cost. A query that fails says so
+/// in its own part.
 async fn cost(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
     Query(p): Query<CostQuery>,
 ) -> HttpResponse {
     let scope = if p.q.trim().is_empty() {
-        "sessions"
+        pages::DEFAULT_SCOPE
     } else {
         p.q.trim()
     };
-    let measure = listing(&pages::cost_query(scope), None);
-    let (strip, usage) = tokio::join!(
+    let [usage, daily, expensive] = pages::cost_queries(scope);
+    let mut by_cost = listing(&expensive, Some(pages::MOST_EXPENSIVE));
+    by_cost.extend(
+        pages::EXPENSIVE_FIELDS
+            .iter()
+            .map(|field| ("fields".to_owned(), (*field).to_owned())),
+    );
+    let queries = [listing(&usage, None), listing(&daily, None), by_cost];
+    let one = |values| ask(&web, &lifetime, line_row(), values);
+    let (strip, usage, daily, expensive) = tokio::join!(
         status_strip(&web, &lifetime),
-        ask(&web, &lifetime, line_row(), &measure)
+        one(&queries[0]),
+        one(&queries[1]),
+        one(&queries[2])
     );
     answer_page_keeping(
         &strip,
@@ -901,12 +928,8 @@ async fn cost(
         "",
         &pages::cost_form(scope),
         || {
-            pages::cost(
-                scope,
-                &usage.answer.value().unwrap()["reply"]["data"],
-                &usage.command,
-            )
-            .with_tool_call(usage.tool_call.clone())
+            pages::cost(scope, &usage.listed(), &daily.listed(), &expensive.listed())
+                .with_tool_call(usage.tool_call.clone())
         },
     )
 }

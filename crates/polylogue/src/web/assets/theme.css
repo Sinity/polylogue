@@ -25,10 +25,12 @@ h1.summary+.meta{font-size:var(--text-md);margin-bottom:var(--space-4)}
 .passage{margin:var(--space-1) 0 0;font-size:var(--text-md);max-width:none}
 .passage>a{color:inherit;text-decoration:none}
 .passage>a:hover{text-decoration:underline}
-td.time{white-space:nowrap}
+td.time,td time{white-space:nowrap}
 .results a{text-decoration:none}
 .results a:hover{text-decoration:underline}
 .results td{font-size:var(--text-md)}
+/* A cell breaks between words and at an identifier's hyphens, never inside a word. */
+.results th,.results td{overflow-wrap:normal}
 .results tr.hit:focus-within{box-shadow:inset 3px 0 var(--accent)}
 .results td details table{margin-block:var(--space-2)}
 .hit-session{color:var(--muted-ink);white-space:nowrap}
@@ -128,3 +130,18 @@ details.tool-call>:not(summary){margin:var(--space-2) 0 0 var(--space-3);padding
   .message-controls{opacity:1}
   .read-jumps input[type=search]{min-width:0}
 }
+
+/* Home and Cost: sections of rows, each with the line that gives them. */
+.home-section{margin:0 0 var(--space-6)}
+.home-section>h2{margin-top:0}
+.home-section>.meta{margin-top:var(--space-2)}
+.periods{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-4);margin:var(--space-2) 0;font-size:var(--text-md)}
+.periods a{text-decoration:none}
+.periods a[aria-current=page]{color:var(--ink);font-weight:600}
+form.scope{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin:0 0 var(--space-4);font-size:var(--text-md)}
+form.scope input{flex:1 1 16rem;min-width:0;font-family:var(--font-data)}
+.as-text{margin:var(--space-3) 0;font-size:var(--text-md);color:var(--muted-ink)}
+.as-text pre{margin-top:var(--space-2);padding:var(--space-3);border:1px solid var(--line);background:var(--surface);color:var(--ink)}
+table.days td.bar{width:60%;vertical-align:middle}
+table.days svg{display:block;width:100%;height:.5rem;background:var(--surface-sunk)}
+table.days rect{fill:var(--accent)}

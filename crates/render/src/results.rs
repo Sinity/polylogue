@@ -280,6 +280,13 @@ fn html(
                 .and_then(|reference| cell_url(reference, value))
             {
                 Some(href) => write!(out, "<a href=\"{}\">{}</a>", escape(&href), escape(v))?,
+                // A time reads to the minute; its title keeps the value.
+                None if column["kind"] == "time" && !value.is_null() => write!(
+                    out,
+                    "<time title=\"{}\">{}</time>",
+                    escape(v),
+                    escape(&minute(v).replace('T', " "))
+                )?,
                 None => match value.as_array().filter(|items| !items.is_empty()) {
                     Some(items) => write!(out, "{}", nested_rows(v, items))?,
                     None => write!(out, "{}", escape(v))?,
