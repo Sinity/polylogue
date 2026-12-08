@@ -372,7 +372,19 @@ fn prepared<T>(
             Some(ReadTarget::Session(id)) => {
                 session::figures(reader, id, &reading.options, operation)?
             }
-            _ => Vec::new(),
+            Some(_) => Vec::new(),
+            // A query's reading says how many rows the query has when a
+            // listing has counted them at this position; it never counts.
+            None => vec![Figure {
+                name: "rows".into(),
+                value: reader.counted_query(selection.program())?.map_or(
+                    ValueState::Unknown {
+                        reason: Some("not counted".into()),
+                    },
+                    |count| ValueState::known(count.into()),
+                ),
+                unit: None,
+            }],
         };
         let (title, mut kind) = match selection.direct_target() {
             Some(ReadTarget::Session(id)) => session::title_and_kind(reader, id)?,
@@ -386,10 +398,17 @@ fn prepared<T>(
                         .into(),
                 },
             ),
+            // The question in words: as written, or for a reading opened by
+            // a query's reference alone, the text that reference stands for.
             None => (
                 ValueState::NotApplicable,
-                HeaderKind::Record {
-                    record_type: "query".into(),
+                HeaderKind::Query {
+                    query: match polylogue_model::Reference::parse(reading.target.trim()) {
+                        Ok(polylogue_model::Reference::Query { .. }) => {
+                            selection.plan().expanded_text().to_owned()
+                        }
+                        _ => reading.target.clone(),
+                    },
                 },
             ),
         };

@@ -131,6 +131,9 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if let Some(line) = saved_query_header_line(&header.kind) {
                     encoder.line(&line)?;
                 }
+                if let HeaderKind::Query { query } = &header.kind {
+                    encoder.line(&terminal::escape(&format!("query: {query}")))?;
+                }
                 match session_figure_lines(header) {
                     Some(lines) => {
                         for line in lines {

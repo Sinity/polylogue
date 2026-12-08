@@ -1242,3 +1242,76 @@ fn a_page_of_a_queried_session_costs_the_same_at_any_depth() {
         "the first page of 8,001 messages took {long} SQLite steps, of 81 took {short}"
     );
 }
+
+/// A query's reading heads itself with the question: the query's text in
+/// the header, and how many rows it has once a listing has counted them.
+/// Opened by the query's reference alone, the header still holds the text.
+#[test]
+fn a_query_reading_names_its_question_and_its_counted_rows() {
+    let d = test_daemon::start("the parser prompt");
+    let question = "messages where parser";
+    let read = |selection: &str| {
+        crate::test_answers::read(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"selection":selection,"steps":[{"verb":"read","budget":2000}]}),
+            )
+            .answer(&d.daemon),
+        )
+    };
+    let rows = |page: &ReadPage| {
+        page.document
+            .header
+            .figures
+            .iter()
+            .find(|figure| figure.name == "rows")
+            .map(|figure| figure.value.clone())
+    };
+    let page = read(question);
+    assert_eq!(
+        page.document.header.kind,
+        HeaderKind::Query {
+            query: question.into()
+        }
+    );
+    assert_eq!(
+        rows(&page),
+        Some(polylogue_model::read::ValueState::Unknown {
+            reason: Some("not counted".into())
+        })
+    );
+    // The listing counts the rows; the reading then states that count.
+    let listing = crate::test_answers::ok(
+        crate::test_daemon::Call::new("rows", json!({"selection":question})).answer(&d.daemon),
+    );
+    assert_eq!(listing["reply"]["count"], 1);
+    assert_eq!(
+        rows(&read(question)),
+        Some(polylogue_model::read::ValueState::known(json!(1)))
+    );
+    // By the query's own reference, with nothing else to say what it asks.
+    let reference = listing["reply"]["resolved"]["query"].as_str().unwrap();
+    assert!(reference.starts_with("query:"), "{reference}");
+    let HeaderKind::Query { query } = read(reference).document.header.kind else {
+        panic!("a query header");
+    };
+    assert!(query.contains("parser"), "{query}");
+    assert!(query.contains("messages"), "{query}");
+    // The terminal's reading says the question under its reference.
+    let mut text = Vec::new();
+    polylogue_render::encode_document(
+        &page.document,
+        polylogue_render::Format::Terminal,
+        polylogue_render::EncodeOptions {
+            commands: Some(crate::commands::declarations().as_ref()),
+            ..Default::default()
+        },
+        &mut text,
+    )
+    .unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(
+        text.contains("\nquery: messages where parser\nrows: unknown (not counted)\n"),
+        "{text}"
+    );
+}

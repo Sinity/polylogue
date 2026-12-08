@@ -26,7 +26,7 @@ A reference keeps its whole ID, whitespace, pipes and quotes included. To run qu
 **The reading document** is the one typed structure every encoder, the pager and the web fragment consume, so pairing, indicators and value states are written once:
 
 ```text
-ReadDocument = Header(SessionHeader | LogicalHeader | DocumentHeader | EventHeader | RecordHeader | PageHeader), Item*, Footer
+ReadDocument = Header(SessionHeader | LogicalHeader | DocumentHeader | EventHeader | RecordHeader | QueryHeader{query} | PageHeader), Item*, Footer
 Item = MessageHeader{time, author, model?, annotations[], alternate?, id, inherited?, branch?}
      | Text{source text}
      | Thinking{words, encrypted | redacted | text}

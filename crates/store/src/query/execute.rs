@@ -180,7 +180,25 @@ impl Reader<'_> {
         }
     }
 
-    fn count_at_position(&self, program: &Program) -> Result<(u64, u64), SelectionError> {
+    /// The exact count of the query's rows when this position's count is
+    /// already known, from a listing that counted it; `None` when counting
+    /// would mean running the count. A reader that only states the count
+    /// asks here and says unknown otherwise.
+    pub fn counted_query(&self, program: &Program) -> Result<Option<u64>, SelectionError> {
+        let (key, _) = self.count_key(program)?;
+        Ok(self
+            .count_cache()
+            .lock()
+            .or_internal("count cache lock poisoned")?
+            .entries
+            .iter()
+            .find(|(entry, _)| *entry == key)
+            .map(|(_, (count, _))| *count))
+    }
+
+    /// What identifies a count: the statement, its values, and everything
+    /// it reads. The statement is returned with it.
+    fn count_key(&self, program: &Program) -> Result<(blake3::Hash, String), SelectionError> {
         let mut position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
         // The compiler qualifies every reference to the query archive.
@@ -203,6 +221,11 @@ impl Reader<'_> {
             ))
             .map_err(crate::StoreError::from)?,
         );
+        Ok((key, sql))
+    }
+
+    fn count_at_position(&self, program: &Program) -> Result<(u64, u64), SelectionError> {
+        let (key, sql) = self.count_key(program)?;
         if let Some((_, count)) = self
             .count_cache()
             .lock()
