@@ -341,7 +341,23 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
                 continue;
             }
         };
-        let mut caller = Caller::from_peer(&d.callers, &evidence, via, cancellation.child());
+        let root_of = |session: &polylogue_model::SessionId| {
+            let now = d.clock.now_ms();
+            d.reads
+                .reader()
+                .ok()?
+                .live_state(&session.to_string(), now)
+                .ok()??
+                .facts
+                .root
+        };
+        let checks = crate::wake::Checks {
+            registry: &d.acts.claude_sessions(),
+            host: &d.acts.inbox_host(),
+            root_of: &root_of,
+        };
+        let mut caller =
+            Caller::from_peer(&d.callers, &checks, &evidence, via, cancellation.child());
         caller.cwd = cwd;
         caller.outer_deadline = parent_deadline_ms
             .and_then(|deadline| Instant::now().checked_add(super::execution::remaining(deadline)));

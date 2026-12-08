@@ -22,7 +22,7 @@ use command_surface::{Answer, TextStyle};
 use polylogue_model::live::channel::{Channel, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserOutcome, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, SessionId};
-use polylogue_reading::operation::Invocation;
+use polylogue_reading::operation::{Invocation, Wake};
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -522,10 +522,18 @@ pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(
     let Some(reach) = session_state(d, session, now(d))? else {
         return Ok(());
     };
-    if reach.state.running() {
+    // The harness's own live record says it runs, whatever the archive's
+    // lagging state reads.
+    let live =
+        crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host()).is_some();
+    if reach.state.running() || live {
         return Err(Failure::refused(format!(
             "session_running: the session is {}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`",
-            reach.state.as_str()
+            if live {
+                "running by its harness's own record"
+            } else {
+                reach.state.as_str()
+            }
         )));
     }
     if !polylogue_model::live::channel::resumable(reach.state, reach.settled) {
@@ -598,6 +606,116 @@ fn protocol_send(
         note,
         started: None,
     })
+}
+
+/// How every outcome a session's inbox gives a delivery begins.
+const INBOX: &str = "inbox: ";
+
+/// Whether the caller may wake or start a session: deliver to an idle one
+/// through its inbox, resume an ended one, start a hosted one (a start, a
+/// role's new instance, a continuation in another harness). The transport
+/// established who may from the calling process ([`crate::wake`]); the
+/// refusal names why this caller may not.
+pub(crate) fn may_wake(invocation: &Invocation) -> Result<(), String> {
+    match invocation.wake() {
+        Wake::Operator | Wake::Agent(_) => Ok(()),
+        Wake::Refused(why) => Err(format!(
+            "waking or starting a session is for the operator's command line and agent sessions on this machine: {why}"
+        )),
+    }
+}
+
+/// [`may_wake`] as a refusal of the whole act.
+fn refuse_wake(invocation: &Invocation) -> Result<(), Failure> {
+    may_wake(invocation).map_err(|why| Failure::refused(format!("unsupported: {why}")))
+}
+
+/// Writes an accepted message to a Claude Code session's own inbox. The
+/// inbox answers nothing, so a write it took is `unknown` (handed toward
+/// the session), and the hand-over is noted beside the session's flag; the
+/// session's hook, or the daemon's live worker for a session without one,
+/// records `in_conversation` once the session's transcript shows the
+/// message ([`settle_handed_over`]). An inbox no longer found, a socket
+/// that took nothing, or a session with a hook that is no longer idle
+/// right before the write (the inbox was chosen for its being idle) is
+/// `not_sent`.
+fn inbox_send(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    delivery: &str,
+    pack: &str,
+) -> Result<DeliveredSession, Failure> {
+    let row = |outcome, reason, note: Option<String>| DeliveredSession {
+        session: session.clone(),
+        delivery: Some(delivery.to_owned()),
+        channel: Some(Channel::Inbox),
+        outcome,
+        reason,
+        note,
+        started: None,
+    };
+    let not_sent = |message: String| -> Result<DeliveredSession, Failure> {
+        let reason = NotSentReason::Failed { message };
+        record_outcome(
+            d,
+            invocation,
+            delivery,
+            DeliveryOutcome::NotSent,
+            format!("{INBOX}{reason}"),
+        )?;
+        Ok(row(ActOutcome::NotSent, Some(reason), None))
+    };
+    let Some(inbox) = crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
+    else {
+        return not_sent("the session's inbox is gone".into());
+    };
+    let offset = inbox
+        .transcript
+        .as_deref()
+        .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()));
+    let needs_idle = crate::hook::ran_in(&d.acts.spool, &inbox.process);
+    let detail = match crate::inbox::send(
+        &inbox,
+        &d.acts.claude_sessions(),
+        session,
+        &d.acts.inbox_host(),
+        needs_idle,
+        pack,
+    ) {
+        Err(crate::inbox::SendError::NotSent(message)) => return not_sent(message),
+        Err(crate::inbox::SendError::Unknown(message)) => message,
+        Ok(()) => "written to the session's inbox socket, which acknowledges nothing".into(),
+    };
+    record_outcome(
+        d,
+        invocation,
+        delivery,
+        DeliveryOutcome::Unknown,
+        format!("{INBOX}{detail}"),
+    )?;
+    if let (Some(transcript), Some(offset)) = (inbox.transcript, offset) {
+        let noted =
+            crate::mailbox::update_handed_over(d.acts.mail(), session, true, |mut entries| {
+                entries.push(crate::mailbox::HandedOver {
+                    transcript,
+                    offset,
+                    deliveries: vec![delivery.to_owned()],
+                });
+                (entries, ())
+            });
+        if let Err(error) = noted {
+            d.acts
+                .mailbox_failed(&format!("note the inbox message for {session}"), error);
+        }
+    }
+    Ok(row(
+        ActOutcome::Unknown,
+        None,
+        Some(format!(
+            "{detail}; it starts a turn in an idle session whose inbound setting accepts it, and is recorded in_conversation once the session's transcript shows it"
+        )),
+    ))
 }
 
 /// Settles what the hosted sessions connected again at start can tell:
@@ -749,7 +867,18 @@ fn previous_send(
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with(RESUMED))
         });
-    let (channel, waiting) = if prepared.sender == DeliverySender::Act {
+    // A direct act went to a hosted connection or to the session's inbox,
+    // whose events say so; one with no event yet went to the inbox unless
+    // the session is hosted.
+    let inbox = events.iter().any(|event| {
+        event
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(INBOX))
+    }) || (events.is_empty() && !d.acts.is_hosted(session));
+    let (channel, waiting) = if prepared.sender == DeliverySender::Act && inbox {
+        (Channel::Inbox, Waiting::Nowhere)
+    } else if prepared.sender == DeliverySender::Act {
         let queued = d.acts.host_queued(session, delivery);
         (
             Channel::Protocol,
@@ -769,7 +898,8 @@ fn previous_send(
         session: session.clone(),
         delivery: Some(delivery.into()),
         // A refusal took no channel.
-        channel: (outcome != ActOutcome::NotSent || resumed).then_some(channel),
+        channel: (outcome != ActOutcome::NotSent || resumed || channel == Channel::Inbox)
+            .then_some(channel),
         outcome,
         reason,
         note: repeat_note(at, note),
@@ -959,9 +1089,10 @@ pub(crate) fn send(
                 &reach.probe(&d.acts, session),
             )
         });
-        let hosted = matches!(chosen, Some(Ok(Channel::Protocol)));
-        // The archive keeps hosted messages out of the mailbox. For the
-        // others, hold the claim until the channel takes the delivery.
+        // A direct act (a hosted connection, the session's inbox) is kept
+        // out of the mailbox by its sender. For the others, hold the claim
+        // until the channel takes the delivery.
+        let hosted = matches!(chosen, Some(Ok(Channel::Protocol | Channel::Inbox)));
         if !hosted {
             let _claims = d.acts.claim_lock();
             d.acts.take(vec![(delivery.clone(), ())]);
@@ -1019,6 +1150,13 @@ pub(crate) fn send(
             continue;
         };
         let row = match chosen {
+            // Waking an idle session or resuming an ended one is the wake
+            // rule's; the delivery is recorded refused with its reason, and,
+            // like any refusal, took no channel.
+            Ok(Channel::Inbox | Channel::Resume) if may_wake(invocation).is_err() => {
+                let message = may_wake(invocation).err().unwrap_or_default();
+                not_sent(None, NotSentReason::Unsupported { message })?
+            }
             Ok(Channel::Hook) => {
                 d.acts
                     .hand_to_hook(&delivery, session)
@@ -1079,6 +1217,7 @@ pub(crate) fn send(
                 not_sent(Some(Channel::Resume), reason)?
             }
             Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
+            Ok(Channel::Inbox) => inbox_send(d, invocation, session, &delivery, &pack)?,
             Err(refusal) => not_sent(
                 None,
                 if refusal.reason == "session_unsettled" {
@@ -1293,6 +1432,56 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
         if let Err(error) = crate::mailbox::lower(d.acts.mail(), &session) {
             d.acts
                 .mailbox_failed(&format!("lower the flag for {session}"), error);
+        }
+    }
+    settle_handed_over(d, &invocation, now, index_current);
+}
+
+/// Records `in_conversation` for each handed-over delivery its addressee's
+/// transcript now shows, for every session with a handed-over record
+/// ([`crate::hook::handed_over::settle`]): a session without a hook (whose
+/// messages only its inbox took) has no hook to do it. A session that no
+/// longer runs, by its harness's own record and its settled live state with
+/// the index caught up, can show nothing more, and its record goes once its
+/// transcript was read, so records last no longer than their sessions.
+fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64, index_current: bool) {
+    let sessions = match crate::mailbox::with_handed_over(d.acts.mail()) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            d.acts.mailbox_failed("read handed-over records", error);
+            return;
+        }
+    };
+    for session in sessions {
+        let ended = index_current
+            && crate::inbox::find(&d.acts.claude_sessions(), &session, &d.acts.inbox_host())
+                .is_none()
+            && d.reads
+                .reader()
+                .ok()
+                .and_then(|reader| reader.live_state(&session.to_string(), now).ok())
+                .is_some_and(|state| state.is_none_or(|s| s.resumable()));
+        let settled =
+            crate::mailbox::update_handed_over(d.acts.mail(), &session, false, |entries| {
+                let kept = crate::hook::handed_over::settle(
+                    entries,
+                    crate::hook::handed_over::transcript_after,
+                    |id| {
+                        outcome_event(
+                            d,
+                            invocation,
+                            id,
+                            DeliveryOutcome::InConversation,
+                            "in the recipient's transcript".into(),
+                        )
+                        .is_ok()
+                    },
+                );
+                (if ended { Vec::new() } else { kept }, ())
+            });
+        if let Err(error) = settled {
+            d.acts
+                .mailbox_failed(&format!("settle handed-over messages of {session}"), error);
         }
     }
 }
@@ -1761,6 +1950,20 @@ pub(crate) fn run_reports(
                 let _ = queue_lines.append(&daemon.acts.spool, &boot, &[line]);
             }
             Report::Sent { delivery, sent } => record_sent(&daemon, &delivery, sent),
+            Report::Failed { delivery, detail } => {
+                let invocation = daemon.invocation(
+                    &polylogue_reading::operation::Context::worker_authorship("hosted"),
+                );
+                if let Err(error) = outcome_event(
+                    &daemon,
+                    &invocation,
+                    &delivery,
+                    DeliveryOutcome::Failed,
+                    format!("failed(the agent answered the prompt with an error: {detail})"),
+                ) {
+                    daemon.acts.delivery_write_failed(&delivery, &error.message);
+                }
+            }
             Report::Resume(run, started) => resume_session(&daemon, run, started),
             Report::DeliveryWrite { id, written } => match written.recv() {
                 Ok(Ok(_)) => {}
@@ -2305,7 +2508,11 @@ fn recorded_outcome(
         ),
         Some(DeliveryOutcome::NotSent) => (
             ActOutcome::NotSent,
-            Some(NotSentReason::from_detail(&detail.unwrap_or_default())),
+            Some(NotSentReason::from_detail(
+                detail
+                    .as_deref()
+                    .map_or("", |detail| detail.strip_prefix(INBOX).unwrap_or(detail)),
+            )),
             None,
         ),
         Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, None, detail),
@@ -2367,6 +2574,7 @@ fn start(
         }
         return Ok(started_reply(first_turn_of(act, true)?, request_id));
     }
+    refuse_wake(invocation)?;
     let role = role_name
         .map(|name| role(d, invocation, name))
         .transpose()?;
@@ -2454,6 +2662,7 @@ fn message_new_instance(
     text: &str,
     about: Option<&str>,
 ) -> Result<Answer<SendReply>, Failure> {
+    refuse_wake(invocation)?;
     let Some(cwd) = role_cwd(d, &role.name)? else {
         return Ok(error(
             polylogue_model::Code::Refused,
@@ -2632,6 +2841,7 @@ pub(crate) fn resume_in(
             (first_turn_of(act, true)?, at, true)
         }
         None => {
+            refuse_wake(invocation)?;
             let briefing = briefing(d, invocation, c)?;
             let Some(cwd) = briefing.cwd else {
                 return Ok(error(

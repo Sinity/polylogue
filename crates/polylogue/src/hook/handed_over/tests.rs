@@ -11,22 +11,28 @@ fn hook_context(text: &str) -> String {
 }
 
 /// Only an item the harness inserted into the session's own conversation
-/// shows a delivery: its hook context or a user turn. The same reference in
-/// a tool result, a queued prompt, a hook's printed output or a side
+/// shows a delivery: its hook context or the user turn it made of a message
+/// its inbox took (origin `peer`). The same reference in a tool result, a
+/// queued prompt, a hook's printed output, a typed prompt or a side
 /// conversation shows nothing.
 #[test]
 fn only_harness_inserted_items_show_a_delivery() {
     let ids = vec!["d1".to_owned()];
     let message = "Message from operator (delivery:d1, annotation:a1):\nrebase";
     assert_eq!(shown(&hook_context(message), &ids), ["d1"]);
-    let user_turn = line(json!({"type": "user", "message": {"role": "user", "content": message}}));
+    let peer = json!({"kind": "peer", "from": "unknown", "verifiedPeerPid": 4242});
+    let user_turn = line(json!({"type": "user", "isMeta": true, "origin": peer,
+        "message": {"role": "user", "content": format!("Another Claude session sent a message:\n{message}")}}));
     assert_eq!(shown(&user_turn, &ids), ["d1"]);
-    let user_blocks = line(json!({"type": "user", "message": {"role": "user",
-        "content": [{"type": "text", "text": message}]}}));
+    let user_blocks = line(
+        json!({"type": "user", "origin": peer, "message": {"role": "user",
+        "content": [{"type": "text", "text": message}]}}),
+    );
     assert_eq!(shown(&user_blocks, &ids), ["d1"]);
     let not_shown = [
         line(json!({"type": "user", "message": {"role": "user",
             "content": [{"type": "tool_result", "tool_use_id": "t1", "content": message}]}})),
+        line(json!({"type": "user", "message": {"role": "user", "content": message}})),
         line(json!({"type": "queue-operation", "operation": "enqueue", "content": message})),
         line(
             json!({"type": "attachment", "attachment": {"type": "hook_success", "stdout": message}}),
@@ -120,34 +126,31 @@ fn a_subagent_transcript_is_found_where_it_appears() {
     assert_eq!(located(&recorded), run.join("agent-a1.jsonl"));
 }
 
-/// Not yet: a user item the harness wrote for the transcript only (a
-/// compaction summary, a transcript-only record) is shown as a user turn.
+/// A user item the harness wrote for the transcript only (a compaction
+/// summary, a transcript-only record) shows nothing, even from a peer.
 #[test]
-#[ignore = "transcript-only and compaction-summary user records still count; fixed with the native routes"]
 fn transcript_only_user_records_show_nothing() {
     let ids = vec!["d1".to_owned()];
     for flag in ["isCompactSummary", "isVisibleInTranscriptOnly"] {
-        let mut item = serde_json::json!({"type": "user",
+        let mut item = serde_json::json!({"type": "user", "origin": {"kind": "peer"},
             "message": {"role": "user", "content": "notes naming delivery:d1"}});
         item[flag] = serde_json::json!(true);
         assert!(shown(&line(item), &ids).is_empty(), "{flag}");
     }
 }
 
-/// Not yet: a person's own prompt that quotes a reference is taken for the
-/// harness inserting the delivery.
+/// A person's own prompt that quotes a reference is no insertion by the
+/// harness: it has no peer origin.
 #[test]
-#[ignore = "a human prompt quoting the reference still counts; the inserted item must be told from typed text, fixed with the native routes"]
 fn a_typed_prompt_quoting_a_reference_shows_nothing() {
     let typed = line(serde_json::json!({"type": "user", "userType": "external",
         "message": {"role": "user", "content": "what happened to delivery:d1?"}}));
     assert!(shown(&typed, &["d1".to_owned()]).is_empty());
 }
 
-/// Not yet: an ID followed by `.` or `:` and more of a longer ID matches
-/// the shorter one.
+/// An ID followed by `.` or `:` and more of a longer ID does not name the
+/// shorter one.
 #[test]
-#[ignore = "IDs may contain dots and colons, so the token boundary must be the ID set's own; fixed with the native routes"]
 fn a_longer_dotted_or_colon_id_does_not_name_a_shorter_one() {
     assert!(!names_delivery("see delivery:r.1 now", "r"));
     assert!(!names_delivery("see delivery:r:1 now", "r"));

@@ -1,17 +1,24 @@
-//! Evidence that a delivery a hook handed over entered its addressee's
-//! conversation: the delivery's reference, as a whole token, in an item the
-//! harness itself inserted into the addressee's own transcript after the
-//! hand-over (the hook context it attached, or a user turn). A reference in a
-//! tool result, a queued but not dequeued prompt, a hook's printed output, a
-//! side conversation, or before the hand-over is no such evidence.
+//! Evidence that a delivery handed over to a session (by its hook, or
+//! through its inbox) entered its addressee's conversation: the delivery's
+//! reference, as a whole token, in an item the harness itself inserted into
+//! the addressee's own transcript after the hand-over (the hook context it
+//! attached, or the user turn it made of a message its inbox took). A
+//! reference in a tool result, a queued but not dequeued prompt, a hook's
+//! printed output, a side conversation, a prompt a person typed, a record
+//! kept for the transcript only, or before the hand-over is no such
+//! evidence.
 use crate::mailbox::HandedOver;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// The texts a Claude Code transcript line carries into the model's
 /// conversation as the harness's own insertion: a hook's additional
-/// context, or a user turn's text (a tool result is the tool's output, not
-/// an insertion). A side conversation's lines carry none for the session.
+/// context, or the text of a user turn the harness made of a message from
+/// another process (`origin.kind` `peer`, which its inbox writes). A typed
+/// prompt has no such origin, a tool result is the tool's output, and a
+/// compaction summary or a record kept for the transcript only is no turn
+/// put before the model as sent. A side conversation's lines carry none
+/// for the session.
 fn inserted_texts(line: &Value) -> Vec<&str> {
     fn strings(value: &Value) -> Vec<&str> {
         match value {
@@ -29,28 +36,38 @@ fn inserted_texts(line: &Value) -> Vec<&str> {
             _ => Vec::new(),
         }
     }
-    if line["isSidechain"] == true {
+    if line["isSidechain"] == true
+        || line["isCompactSummary"] == true
+        || line["isVisibleInTranscriptOnly"] == true
+    {
         return Vec::new();
     }
     match line["type"].as_str() {
         Some("attachment") if line["attachment"]["type"] == "hook_additional_context" => {
             strings(&line["attachment"]["content"])
         }
-        Some("user") => strings(&line["message"]["content"]),
+        Some("user") if line["origin"]["kind"] == "peer" => strings(&line["message"]["content"]),
         _ => Vec::new(),
     }
 }
 
 /// Whether `text` names `delivery:<id>` as a whole reference: the ID is not
-/// the start of a longer ID (`…-1` inside `…-10`), and `delivery` is not the
-/// end of a longer word.
+/// the start of a longer ID (`…-1` inside `…-10`, `r` inside `r.1` or
+/// `r:1`, since IDs may hold dots and colons; a dot or colon that ends a
+/// sentence or clause ends the ID), and `delivery` is not the end of a
+/// longer word.
 pub(crate) fn names_delivery(text: &str, id: &str) -> bool {
     let reference = format!("delivery:{id}");
     let id_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     text.match_indices(&reference).any(|(at, _)| {
         let before = text[..at].chars().next_back();
-        let after = text[at + reference.len()..].chars().next();
-        !before.is_some_and(id_char) && !after.is_some_and(id_char)
+        let mut after = text[at + reference.len()..].chars();
+        let longer = match after.next() {
+            Some(c) if id_char(c) => true,
+            Some('.' | ':') => after.next().is_some_and(id_char),
+            _ => false,
+        };
+        !before.is_some_and(id_char) && !longer
     })
 }
 

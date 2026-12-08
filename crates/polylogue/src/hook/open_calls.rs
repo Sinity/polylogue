@@ -78,6 +78,15 @@ struct Payload {
     agent_id: Option<String>,
 }
 
+/// Who a call is by ([`OpenCalls::author`]).
+pub struct CallAuthor {
+    pub authorship: Authorship,
+    /// The session `self` names for the call.
+    pub session: Option<AgentSession>,
+    /// The hook identity of the harness's open tool call that decided it.
+    pub hook: Option<HookIdentity>,
+}
+
 impl OpenCalls {
     pub fn new(directory: PathBuf) -> Self {
         Self {
@@ -91,14 +100,18 @@ impl OpenCalls {
     /// it. A subagent's call is the subagent's; a call whose session no rule
     /// decides is the agent of its harness with no session, never the
     /// session its process started under (nor, for want of a harness, the
-    /// operator).
-    pub fn author(&self, caller: &CallerEvidence, via: Via) -> (Authorship, Option<AgentSession>) {
+    /// operator). The hook identity that decided it, if one did, comes with
+    /// it.
+    pub fn author(&self, caller: &CallerEvidence, via: Via) -> CallAuthor {
         let open = caller
             .harness_pid
             .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller));
+        let mut hook = None;
         let authorship = match open {
             Some(OpenCall::Session(identity)) => {
-                command_surface::author_of(caller, via, Some(&identity))
+                let authorship = command_surface::author_of(caller, via, Some(&identity));
+                hook = Some(identity);
+                authorship
             }
             Some(OpenCall::Undecided(harness)) => {
                 let undecided = CallerEvidence {
@@ -108,7 +121,11 @@ impl OpenCalls {
                     ambiguous_harness: false,
                     ..caller.clone()
                 };
-                return (command_surface::author_of(&undecided, via, None), None);
+                return CallAuthor {
+                    authorship: command_surface::author_of(&undecided, via, None),
+                    session: None,
+                    hook: None,
+                };
             }
             None => command_surface::author_of(caller, via, None),
         };
@@ -116,7 +133,11 @@ impl OpenCalls {
             Author::Agent(session) => Some(session.clone()),
             _ => caller.session.clone(),
         };
-        (authorship, session)
+        CallAuthor {
+            authorship,
+            session,
+            hook,
+        }
     }
 
     #[cfg(test)]

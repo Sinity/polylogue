@@ -9,11 +9,13 @@ fn s1() -> SessionId {
     SessionId::parse("claude-code:s1").unwrap()
 }
 
+/// A caller the wake rule allows: the tests act for the operator.
 fn invocation(d: &test_daemon::TestDaemon) -> Invocation {
     d.daemon
         .invocation(&polylogue_reading::operation::Context::worker_authorship(
             "acts-test",
         ))
+        .with_wake(polylogue_reading::operation::Wake::Operator)
 }
 
 /// A prepared message to `s1`, as a message to a running session leaves it.
@@ -442,7 +444,8 @@ fn role_addresses_and_role_starts() {
         refused["error"]["message"],
         "no_live_instance: the role reviewer has no running session and none ran before to take a directory from; start one with `polylogue start --role reviewer --cwd DIR TEXT`"
     );
-    let started = crate::test_answers::ok(crate::test_daemon::Call::new("start", serde_json::json!({"role": Some("reviewer"), "cwd": work.path(), "text": "look at the store"})).authorship(invocation(&d).authorship).answer(&d.daemon));
+    let started = crate::test_answers::ok(crate::test_daemon::Call::new("start", serde_json::json!({"role": Some("reviewer"), "cwd": work.path(), "text": "look at the store"})).authorship(invocation(&d).authorship)
+        .wake(polylogue_reading::operation::Wake::Operator).answer(&d.daemon));
     assert_eq!(started["session"], "codex:t1");
     assert_eq!(started["role"], "reviewer");
     let first = &turns(fixture.path())[0];
@@ -491,7 +494,8 @@ fn role_addresses_and_role_starts() {
     assert_eq!(restarted["deliveries"][0]["session"], "codex:t2");
     assert!(turns(fixture.path())[2].contains("one more"));
     // A role's harness and an explicit other harness conflict.
-    let conflict = serde_json::to_value(crate::test_daemon::Call::new("start", serde_json::json!({"in": Some("hermes"), "role": Some("reviewer"), "cwd": work.path(), "text": "x"})).authorship(invocation(&d).authorship).answer(&d.daemon))
+    let conflict = serde_json::to_value(crate::test_daemon::Call::new("start", serde_json::json!({"in": Some("hermes"), "role": Some("reviewer"), "cwd": work.path(), "text": "x"})).authorship(invocation(&d).authorship)
+        .wake(polylogue_reading::operation::Wake::Operator).answer(&d.daemon))
     .unwrap();
     assert_eq!(conflict["error"]["kind"], "bad_value");
 }
@@ -527,6 +531,7 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
             serde_json::json!({"role": Some("reviewer"), "cwd": work.path(), "text": "warm up"}),
         )
         .authorship(invocation(&d).authorship)
+        .wake(polylogue_reading::operation::Wake::Operator)
         .answer(&d.daemon),
     );
     d.daemon
@@ -992,6 +997,7 @@ fn a_start_request_id_names_one_start_and_unaccepted_sessions_end() {
         )
         .id("one-start")
         .authorship(invocation(&d).authorship)
+        .wake(polylogue_reading::operation::Wake::Operator)
         .answer(&d.daemon)
     };
     let first = crate::test_answers::ok(start("look at the store"));
@@ -1064,6 +1070,7 @@ fn a_role_start_repeats_after_the_role_is_edited() {
             )
             .id("role-start")
             .authorship(invocation(&d).authorship)
+            .wake(polylogue_reading::operation::Wake::Operator)
             .answer(&d.daemon),
         )
     };
@@ -1659,6 +1666,7 @@ fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
             serde_json::json!({"role": Some("reviewer"), "cwd": work.path(), "text": "warm up"}),
         )
         .authorship(invocation(&d).authorship)
+        .wake(polylogue_reading::operation::Wake::Operator)
         .answer(&d.daemon),
     );
     let t1 = SessionId::parse("codex:t1").unwrap();
@@ -1713,4 +1721,322 @@ fn a_session_without_live_events_is_unsettled_while_the_index_catches_up() {
         "{}",
         refused.error.message
     );
+}
+
+/// A registry record of this test process running `claude-code:s1`, idle,
+/// with its messaging socket listening; returns the received lines.
+fn inbox_fixture(
+    d: &test_daemon::TestDaemon,
+) -> (tempfile::TempDir, std::sync::mpsc::Receiver<String>) {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, sockets) = (dir.path().join("sessions"), dir.path().join("cc-socks"));
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::create_dir_all(&sockets).unwrap();
+    let me = crate::live_events::identity(std::process::id()).unwrap();
+    let socket = sockets.join(format!("{}.sock", me.pid));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (lines, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut text = String::new();
+            let _ = stream.unwrap().read_to_string(&mut text);
+            if lines.send(text).is_err() {
+                return;
+            }
+        }
+    });
+    std::fs::write(
+        registry.join(format!("{}.json", me.pid)),
+        json!({"pid": me.pid, "sessionId": "s1", "procStart": me.start.to_string(),
+            "updatedAt": jiff::Timestamp::now().as_millisecond(), "status": "idle",
+            "messagingSocketPath": socket})
+        .to_string(),
+    )
+    .unwrap();
+    d.daemon.acts.set_inbox(registry, vec![sockets]);
+    (dir, received)
+}
+
+/// A message to an idle session without a hook goes to its inbox when the
+/// transport established that the caller may wake a session (the operator
+/// at a local terminal, an identified local agent session): `unknown`,
+/// since the socket acknowledges nothing. A caller that may not is refused
+/// with the reason, and nothing is written.
+#[test]
+fn only_callers_allowed_to_wake_reach_a_session_through_its_inbox() {
+    use polylogue_reading::operation::Wake;
+    let d = test_daemon::start_with_clock("inbox", at("2026-03-01T10:05:00Z"));
+    let (_fixture, received) = inbox_fixture(&d);
+    let send = |wake: Wake| {
+        crate::test_answers::json(
+            super::send(
+                &d.daemon,
+                &invocation(&d).with_wake(wake),
+                &polylogue_store::user_writes::new_request_id(),
+                "claude-code:s1",
+                "pick up the release notes",
+                false,
+                None,
+            )
+            .unwrap(),
+        )["deliveries"][0]
+            .clone()
+    };
+    let operator = send(Wake::Operator);
+    assert_eq!(operator["channel"], "inbox", "{operator}");
+    assert_eq!(operator["outcome"], "unknown", "{operator}");
+    let written = received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let line: Value = serde_json::from_str(written.trim()).unwrap();
+    assert_eq!(line["type"], "user");
+    assert!(
+        line["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "delivery:{}",
+                operator["delivery"].as_str().unwrap()
+            )),
+        "{line}"
+    );
+    let agent = send(Wake::Agent("codex:peer".into()));
+    assert_eq!(agent["outcome"], "unknown", "{agent}");
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let refused = send(Wake::Refused("a request by web may not".into()));
+    assert_eq!(refused["outcome"], "not_sent", "{refused}");
+    assert_eq!(refused["channel"], Value::Null, "{refused}");
+    assert_eq!(refused["reason"]["kind"], "unsupported");
+    assert!(
+        refused["reason"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(": a request by web may not"),
+        "{refused}"
+    );
+    assert!(
+        received
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "a refused caller wrote nothing"
+    );
+}
+
+/// A caller that may not wake a session resumes no ended session, starts
+/// no hosted session, starts no role instance and continues no session in
+/// another harness; each is refused with the reason before anything runs.
+#[test]
+fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
+    use polylogue_model::annotation::{AnnotationKind, NewAnnotation};
+    use polylogue_reading::operation::Wake;
+    let d = test_daemon::start_with_clock("no wake", at("2026-03-01T10:20:00Z"));
+    let fixture = hosted_codex(&d);
+    let work = tempfile::tempdir().unwrap();
+    let refused = invocation(&d).with_wake(Wake::Refused("the caller is a script".into()));
+    // `s1` ended long ago: a send would resume it headlessly.
+    let resumed = crate::test_answers::json(
+        super::send(
+            &d.daemon,
+            &refused,
+            &polylogue_store::user_writes::new_request_id(),
+            "claude-code:s1",
+            "rebase",
+            false,
+            None,
+        )
+        .unwrap(),
+    )["deliveries"][0]
+        .clone();
+    assert_eq!(resumed["channel"], Value::Null, "{resumed}");
+    assert_eq!(resumed["outcome"], "not_sent", "{resumed}");
+    assert_eq!(resumed["reason"]["kind"], "unsupported", "{resumed}");
+    let unsupported = |answer: Result<Value, Failure>| {
+        let answer = answer
+            .unwrap_or_else(|failure| serde_json::to_value(failure.answer::<Value>()).unwrap());
+        let message = answer["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            message.starts_with("unsupported: ") && message.ends_with("the caller is a script"),
+            "{answer}"
+        );
+    };
+    unsupported(
+        super::start(
+            &d.daemon,
+            &refused,
+            &polylogue_store::user_writes::new_request_id(),
+            Some("codex"),
+            None,
+            work.path(),
+            "look at the store",
+        )
+        .map(|answer| serde_json::to_value(answer).unwrap()),
+    );
+    author(
+        &d.daemon,
+        &invocation(&d),
+        polylogue_store::user_writes::new_request_id(),
+        UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::Role,
+                key: Some("reviewer".into()),
+                value: Some(json!({"instructions": "Review diffs.", "harness": "codex"})),
+                valid_until: None,
+                links: vec![],
+            }],
+        },
+    )
+    .unwrap();
+    unsupported(
+        super::send(
+            &d.daemon,
+            &refused,
+            &polylogue_store::user_writes::new_request_id(),
+            "@[role:reviewer]",
+            "review my diff",
+            false,
+            None,
+        )
+        .map(|answer| serde_json::to_value(answer).unwrap()),
+    );
+    let request_id = polylogue_store::user_writes::new_request_id();
+    let source = s1();
+    unsupported(
+        super::resume_in(
+            &d.daemon,
+            &refused,
+            &Continuation {
+                request_id: &request_id,
+                source: &source,
+                harness: "codex",
+                cwd: Some(work.path()),
+                at: None,
+                stop_source: false,
+            },
+        )
+        .map(|answer| serde_json::to_value(answer).unwrap()),
+    );
+    assert!(turns(fixture.path()).is_empty(), "no session was started");
+}
+
+/// The inbox is chosen on the harness's own live word, never the archive's
+/// lagging state: a session the archive reads as ended whose live record
+/// says idle takes its inbox and is not resumed; one whose record says it
+/// is in a turn and whose process has run Polylogue's hook (the hook spool)
+/// takes its hook, even before the archive shows any hook event.
+#[test]
+fn the_harnesss_live_record_chooses_the_inbox() {
+    let d = test_daemon::start_with_clock("live word", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let reach = super::session_state(&d.daemon, &s1(), now)
+        .unwrap()
+        .unwrap();
+    assert!(!reach.state.running(), "{:?}", reach.state);
+    let (fixture, received) = inbox_fixture(&d);
+    let send = |request: &str| {
+        crate::test_answers::json(
+            super::send(
+                &d.daemon,
+                &invocation(&d),
+                request,
+                "claude-code:s1",
+                "pick up the release notes",
+                false,
+                None,
+            )
+            .unwrap(),
+        )["deliveries"][0]
+            .clone()
+    };
+    let idle = send("to-idle");
+    assert_eq!(
+        (idle["channel"].clone(), idle["outcome"].clone()),
+        (json!("inbox"), json!("unknown")),
+        "{idle}"
+    );
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let me = crate::live_events::live_identity(std::process::id()).unwrap();
+    let record = fixture.path().join(format!("sessions/{}.json", me.pid));
+    let mut busy: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    busy["status"] = json!("busy");
+    std::fs::write(&record, busy.to_string()).unwrap();
+    std::fs::create_dir_all(&d.daemon.acts.spool).unwrap();
+    std::fs::write(
+        d.daemon
+            .acts
+            .spool
+            .join(format!("{}-{}-{}.ndjson", me.boot, me.pid, me.start)),
+        "{}\n",
+    )
+    .unwrap();
+    let in_turn = send("to-busy");
+    assert_eq!(
+        (in_turn["channel"].clone(), in_turn["outcome"].clone()),
+        (json!("hook"), json!("prepared")),
+        "{in_turn}"
+    );
+}
+
+/// A message the inbox of a session without a hook took is recorded
+/// `in_conversation` by the daemon once the session's transcript shows the
+/// user turn the harness made of it; the handed-over record goes then, and
+/// a record of a session that no longer runs goes at the next sweep, so
+/// none outlives its session (agent-context.md, delivery outcomes).
+#[test]
+fn the_daemon_settles_what_an_inbox_took() {
+    let d = test_daemon::start_with_clock("settle", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let (fixture, received) = inbox_fixture(&d);
+    let transcript = fixture.path().join("projects/-p/s1.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "").unwrap();
+    let send = |request: &str| {
+        let row = crate::test_answers::json(
+            super::send(
+                &d.daemon,
+                &invocation(&d),
+                request,
+                "claude-code:s1",
+                "pick up the release notes",
+                false,
+                None,
+            )
+            .unwrap(),
+        )["deliveries"][0]
+            .clone();
+        received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        row["delivery"].as_str().unwrap().to_owned()
+    };
+    let record = crate::mailbox::flag(d.daemon.acts.mail(), &s1()).with_extension("handed-over");
+    let shown = send("shown");
+    assert!(record.exists());
+    let line = json!({"type": "user", "isMeta": true,
+        "origin": {"kind": "peer", "from": "unknown"},
+        "message": {"role": "user",
+            "content": format!("Another Claude session sent a message:\nMessage from operator (delivery:{shown})")}});
+    std::fs::write(&transcript, format!("{line}\n")).unwrap();
+    super::finish_ended(&d.daemon, now, false);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, &shown), ["unknown", "in_conversation"]);
+    assert!(!record.exists());
+
+    let held = send("held");
+    assert!(record.exists());
+    // The session's process ends: its registry record goes with it.
+    for entry in std::fs::read_dir(fixture.path().join("sessions")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    super::finish_ended(&d.daemon, now, false);
+    assert!(!record.exists(), "no record outlives its session");
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, &held), ["unknown"]);
 }

@@ -918,3 +918,58 @@ fn records_list_every_hosted_session() {
     assert_eq!(agent_command("claude-code", None), None);
     assert_eq!(agent_command("hermes", None).unwrap(), ["hermes", "acp"]);
 }
+
+/// A delivered ACP prompt the agent answers with an error is reported as
+/// failed, with the agent's error, under its delivery: also when the error
+/// arrived right behind the host's hello, before the failure callback was
+/// given (a reattachment, or a first turn that failed at once).
+#[test]
+fn a_delivered_prompt_answered_with_an_error_is_reported_failed() {
+    use std::io::Write as _;
+    let (daemon_side, mut host_side) = UnixStream::pair().unwrap();
+    writeln!(
+        host_side,
+        "{}",
+        json!({"polylogue_host": {"turns": ["delivery:d1", "delivery:d2"], "requests": [], "submitted": 2}})
+    )
+    .unwrap();
+    // The error, then a permission request that shows it was read.
+    writeln!(
+        host_side,
+        "{}\n{}",
+        json!({"jsonrpc": "2.0", "id": "delivery:d1", "error": {"code": -32603, "message": "model overloaded"}}),
+        json!({"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": {}})
+    )
+    .unwrap();
+    let (hosted, hello) =
+        HostedStdio::connected(daemon_side, HostProtocol::Acp, "s1".into()).unwrap();
+    assert_eq!(hello.active, ["d1", "d2"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while hosted.request().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lines were never read"
+        );
+        std::thread::yield_now();
+    }
+    let (failed, reported) = std::sync::mpsc::channel();
+    hosted.on_failed(Arc::new(move |delivery: &str, detail| {
+        let _ = failed.send((delivery.to_owned(), detail));
+    }));
+    let (delivery, detail) = reported
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(delivery, "d1");
+    assert!(detail.contains("model overloaded"), "{detail}");
+    writeln!(
+        host_side,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": "delivery:d2", "error": {"code": -32603, "message": "context too long"}})
+    )
+    .unwrap();
+    let (delivery, detail) = reported
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(delivery, "d2");
+    assert!(detail.contains("context too long"), "{detail}");
+}

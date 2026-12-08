@@ -42,7 +42,9 @@ impl Verb for Send {
                     match acts::role_instance(d, name, now)? {
                         Some(session) => session,
                         None => {
-                            let delivery = if acts::role_cwd(d, name)?.is_some() {
+                            let delivery = if let Err(why) = acts::may_wake(call.invocation) {
+                                format!("refused: unsupported: {why}")
+                            } else if acts::role_cwd(d, name)?.is_some() {
                                 "hosted".to_owned()
                             } else {
                                 format!(
@@ -66,7 +68,12 @@ impl Verb for Send {
                 }
                 let delivery =
                     would_reach(call, &session, SessionAct::Send { live: several }, several, |_, way| {
-                        channel_words(way).to_owned()
+                        match (way, acts::may_wake(call.invocation)) {
+                            (Channel::Inbox | Channel::Resume, Err(why)) => {
+                                format!("refused: unsupported: {why}")
+                            }
+                            _ => channel_words(way).to_owned(),
+                        }
                     })?;
                 Ok(format!(
                     "would send {:?} to {target}: {delivery}",
@@ -84,6 +91,9 @@ fn channel_words(way: Channel) -> &'static str {
         Channel::Protocol => "hosted",
         Channel::Hook => "mailbox",
         Channel::Resume => "resumed headlessly",
+        Channel::Inbox => {
+            "the session's inbox socket, which wakes an idle session and acknowledges nothing"
+        }
     }
 }
 

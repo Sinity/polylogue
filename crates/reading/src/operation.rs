@@ -18,12 +18,34 @@ pub fn new_run_id() -> polylogue_model::RunId {
 
 pub use polylogue_store::writer::ParentLifetime;
 
+/// Whether the caller may wake or start a session on its own behalf, as the
+/// transport that accepted the request established it from the calling
+/// process; nothing the request says counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The operator at a command line on this machine.
+    Operator,
+    /// An agent session on this machine: its harness process is an ancestor
+    /// of the calling process, and the harness's own record of that process
+    /// names the session.
+    Agent(String),
+    /// Nothing established it; why.
+    Refused(String),
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        Self::Refused("no calling process was identified".into())
+    }
+}
+
 /// Clock-free writes capture this once without requiring Sinex's logical day.
 #[derive(Clone)]
 pub struct Invocation {
     pub at: Timestamp,
     pub machine: String,
     pub authorship: Authorship,
+    wake: Wake,
     calling_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
     accepted_request: Option<Arc<command_surface::RunnableRequest>>,
@@ -45,11 +67,19 @@ impl Invocation {
             at,
             machine,
             authorship,
+            wake: Wake::default(),
             calling_session: None,
             working_directory: None,
             accepted_request: None,
             parent: None,
         }
+    }
+    pub fn with_wake(mut self, wake: Wake) -> Self {
+        self.wake = wake;
+        self
+    }
+    pub fn wake(&self) -> &Wake {
+        &self.wake
     }
     /// The session whose request is being evaluated, independent of its author.
     pub fn with_calling_session(mut self, session: Option<String>) -> Self {
@@ -111,6 +141,7 @@ pub struct Context {
     pub clock: Clock,
     pub machine: String,
     pub authorship: Authorship,
+    wake: Wake,
     calling_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
     accepted_request: Option<Arc<command_surface::RunnableRequest>>,
@@ -131,6 +162,7 @@ impl Context {
             clock: Clock::new(invocation.at.into(), day),
             machine: invocation.machine,
             authorship: invocation.authorship,
+            wake: invocation.wake,
             calling_session: invocation.calling_session,
             working_directory: invocation.working_directory,
             accepted_request: invocation.accepted_request,
@@ -142,6 +174,7 @@ impl Context {
             at: self.ran_at,
             machine: self.machine.clone(),
             authorship: self.authorship.clone(),
+            wake: self.wake.clone(),
             calling_session: self.calling_session.clone(),
             working_directory: self.working_directory.clone(),
             accepted_request: self.accepted_request.clone(),

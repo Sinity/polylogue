@@ -82,6 +82,17 @@ pub fn lower(dir: &Path, session: &SessionId) -> std::io::Result<()> {
 /// The sessions whose flag is up. A mailbox that was never created has none;
 /// any other read failure is an error.
 pub fn flagged(dir: &Path) -> std::io::Result<Vec<SessionId>> {
+    sessions_named(dir, |name| Some(name))
+}
+
+/// Every session with a handed-over record ([`HandedOver`]).
+pub fn with_handed_over(dir: &Path) -> std::io::Result<Vec<SessionId>> {
+    sessions_named(dir, |name| name.strip_suffix(".handed-over"))
+}
+
+/// The sessions whose file under `dir`, with `stem` taking the encoded
+/// native ID from its name, `file_name` would have written.
+fn sessions_named(dir: &Path, stem: fn(&str) -> Option<&str>) -> std::io::Result<Vec<SessionId>> {
     let origins = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
@@ -95,7 +106,11 @@ pub fn flagged(dir: &Path) -> std::io::Result<Vec<SessionId>> {
         };
         for session in sessions {
             let session = session?;
-            if let Some(native) = session.file_name().to_str().and_then(native_of)
+            if let Some(native) = session
+                .file_name()
+                .to_str()
+                .and_then(stem)
+                .and_then(native_of)
                 && let Ok(id) = SessionId::parse(&format!(
                     "{}:{native}",
                     origin.file_name().to_string_lossy()

@@ -18,6 +18,7 @@ mod embeddings;
 mod explain;
 mod hook;
 mod hosting;
+mod inbox;
 mod installation;
 mod live_acts;
 mod live_events;
@@ -35,6 +36,7 @@ mod socket;
 mod test_answers;
 #[cfg(test)]
 mod test_daemon;
+mod wake;
 mod web;
 
 use cli::invocation::Shape;
