@@ -137,7 +137,11 @@ pub fn daily(
     let mut incomplete = response_unknown;
     let mut unknown_spend_time = false;
     let mut unplaced_observations = 0;
-    let known_rows = if measured { usage::RESPONSE_ROWS } else { "1" };
+    let known_rows = if measured {
+        usage::response_rows()
+    } else {
+        "1".to_owned()
+    };
     let missing = match metric {
         "tokens" => {
             "m.input_tokens IS NULL OR m.output_tokens IS NULL OR m.cache_read_tokens IS NULL OR m.cache_write_tokens IS NULL OR m.reasoning_tokens IS NULL"

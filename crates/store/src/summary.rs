@@ -226,13 +226,17 @@ pub(crate) fn current_versions() -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
+/// Whether the session summary `name` of the session `pk` is current, by
+/// the rule every reader uses ([`crate::session_sql::current`]).
 pub(crate) fn is_current(conn: &Connection, name: &str, pk: i64) -> Result<bool> {
-    conn.scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?2)
-            AND EXISTS(SELECT 1 FROM summary_state d WHERE d.name = ?1 AND d.session_pk = ?2
-                       AND pl_summary_current(d.name, d.version))",
-        params![name, pk],
-    )
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {} FROM session s WHERE s.pk = ?1",
+            crate::session_sql::current("s", name)
+        ))?
+        .query_row([pk], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Marks `session_pk` pending from `from`, the earliest row key a change

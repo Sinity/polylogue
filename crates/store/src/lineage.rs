@@ -315,12 +315,23 @@ fn observed_lineage_sql(session: &str) -> String {
     )
 }
 
+/// Whether the stored lineage row `v` is current: computed under the
+/// lineage summary's current version, and its session not marked by a
+/// lineage cause. It differs from the rule of every other summary
+/// ([`crate::session_sql::current`]) on purpose: lineage follows links,
+/// which mark the sessions they reach with a lineage cause, so a mark with
+/// none (rows composed) leaves it valid.
+macro_rules! lineage_current {
+    () => {
+        "EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version))
+      AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)"
+    };
+}
+
 /// Cached products are used only while their structural causes are unchanged.
 /// A query during ingestion uses the very same walk, without exposing stale roots.
 pub(crate) fn lineage_column_sql(session: &str, column: &str) -> String {
-    let valid = format!("v.session_pk={session} AND EXISTS(
-      SELECT 1 FROM summary_state ds WHERE ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version))
-      AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)");
+    let valid = format!("v.session_pk={session} AND {}", lineage_current!());
     format!(
         "(CASE WHEN EXISTS(SELECT 1 FROM session_lineage v WHERE {valid})
       THEN (SELECT v.{column} FROM session_lineage v WHERE v.session_pk={session})
@@ -351,9 +362,10 @@ row! {
         issue: Option<Json<LineageIssue>>,
     }
     statements {
-        const CURRENT = "SELECT v.root, v.depth, v.root_pending, v.issue FROM session_lineage v
-            JOIN summary_state ds ON ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version)
-            WHERE v.session_pk=?1 AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)";
+        const CURRENT = concat!(
+            "SELECT v.root, v.depth, v.root_pending, v.issue FROM session_lineage v WHERE v.session_pk=?1 AND ",
+            lineage_current!()
+        );
     }
 }
 

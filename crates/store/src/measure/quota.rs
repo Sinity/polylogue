@@ -366,7 +366,7 @@ fn response_times(reader: &Reader<'_>, tool: &str, since: i64, until: i64) -> Re
         "SELECT m.at FROM message m JOIN session s ON s.pk = m.session_pk
          WHERE s.origin = ?1 AND {} AND m.at >= ?2 AND m.at < ?3
          ORDER BY m.at",
-        usage::RESPONSE_ROWS
+        usage::response_rows()
     ))?;
     let rows = stmt.query_map(rusqlite::params![tool, since, until], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
