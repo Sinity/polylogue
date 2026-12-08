@@ -296,3 +296,116 @@ fn cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon() {
         .expect("the stopped daemon released its archive");
     assert_eq!(tree(&marker), before);
 }
+
+/// The next line of the daemon's log that reports its web reader.
+fn web_reader_line(stderr: &mut impl BufRead) -> String {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            stderr.read_line(&mut line).unwrap(),
+            0,
+            "the daemon stopped"
+        );
+        if line.contains("polylogue: web reader") {
+            return line.trim_end().to_owned();
+        }
+    }
+}
+
+/// The problems a `status` answer names.
+fn status_problems(env: &crate::Fixture) -> Vec<String> {
+    let out = crate::cli::cli(env, &["--json", "status"]);
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).unwrap();
+    match answer.outcome {
+        command_surface::Outcome::Degraded { missing, .. } => missing,
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_free() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = crate::Fixture::new(
+        &root.path().join("archive"),
+        &home,
+        &root.path().join("config"),
+    );
+    let address = env.sandbox().listen();
+    let holder = std::net::TcpListener::bind(address).unwrap();
+    let mut command = env.command();
+    command.arg("daemon").stderr(Stdio::piped());
+    let mut daemon = crate::cli::Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+    let reason =
+        format!("waiting for {address} to come free (Address already in use (os error 98))");
+    assert_eq!(
+        web_reader_line(&mut stderr),
+        format!("<4>polylogue: web reader {reason}")
+    );
+    assert!(
+        status_problems(&env).contains(&format!("web reader: {reason}")),
+        "{:?}",
+        status_problems(&env)
+    );
+
+    drop(holder);
+    assert_eq!(
+        web_reader_line(&mut stderr),
+        format!("<6>polylogue: web reader on http://{address}/")
+    );
+    std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+    let mut http = std::net::TcpStream::connect(address).unwrap();
+    http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    http.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
+    let out = crate::cli::cli(&env, &["--json", "status"]);
+    let status: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        status.value().unwrap()["web"]["origin"],
+        format!("http://{address}")
+    );
+    assert!(
+        !status_problems(&env)
+            .iter()
+            .any(|problem| problem.starts_with("web reader")),
+        "{:?}",
+        status_problems(&env)
+    );
+}
+
+#[test]
+fn a_daemon_with_its_web_reader_off_serves_its_socket_without_it() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = crate::Fixture::new(
+        &root.path().join("archive"),
+        &home,
+        &root.path().join("config"),
+    );
+    let mut command = env.command();
+    // The environment is the setting that wins over the sandbox's own.
+    command
+        .env("POLYLOGUE_LISTEN", "off")
+        .arg("daemon")
+        .stderr(Stdio::piped());
+    let mut daemon = crate::cli::Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+    assert_eq!(web_reader_line(&mut stderr), "<6>polylogue: web reader off");
+    std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+    let out = crate::cli::cli(&env, &["--json", "status"]);
+    let status: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        status.value().unwrap()["archive"],
+        root.path().join("archive").to_str().unwrap()
+    );
+    assert_eq!(status.value().unwrap()["web"], serde_json::Value::Null);
+}

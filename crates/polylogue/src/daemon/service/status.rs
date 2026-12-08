@@ -518,6 +518,9 @@ fn compose(
     {
         problems.push(format!("web reader: {problem}"));
     }
+    if let Some(reason) = d.web_waiting.locked().clone() {
+        problems.push(format!("web reader: {reason}"));
+    }
     let mut status = crate::protocol::status::Answer {
         archive: Some(d.archive.root.clone()),
         socket: Some(d.address().socket),

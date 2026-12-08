@@ -337,6 +337,7 @@ pub(crate) fn start_with_prepared_index(
         state_dir: settings.state_dir(),
         notice_rules: Mutex::new(serde_json::Value::Null),
         web: crate::web::Listening::default(),
+        web_waiting: Mutex::default(),
         idle_gate: crate::daemon::idle::IdleGate::default(),
     });
     let worker_events = tokio::sync::watch::channel(None).0;
