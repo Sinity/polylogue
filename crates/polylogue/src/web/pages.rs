@@ -46,10 +46,12 @@ pub(crate) fn query_command(query: &str, why: bool, cursor: Option<&str>) -> Str
     command
 }
 
-/// Navigation follows compiler-owned column reference metadata.
-fn results_table(data: &Value) -> String {
+/// A reply's rows as a table, or `None` for a reply that is not rows (a
+/// measure's report). Navigation follows compiler-owned column reference
+/// metadata.
+fn results_table(data: &Value) -> Option<String> {
     if !data["rows"].is_array() || !data["columns"].is_array() {
-        return "<p>This result has no table view. Use copy as CLI to read the report.</p>".into();
+        return None;
     }
     let mut table_data = data.clone();
     if let Some(table) = table_data.as_object_mut() {
@@ -67,7 +69,11 @@ fn results_table(data: &Value) -> String {
         };
         Some(format!("/{route}/{}", encode_id(id)))
     });
-    String::from_utf8_lossy(&table).into_owned()
+    Some(String::from_utf8_lossy(&table).into_owned())
+}
+/// A section's rows, or that its query gave none to show.
+fn rows_or_none(data: &Value) -> String {
+    results_table(data).unwrap_or_else(|| "<p>No rows.</p>".into())
 }
 
 fn next_results(query: &str, data: &Value) -> String {

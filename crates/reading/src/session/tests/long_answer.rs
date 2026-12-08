@@ -287,6 +287,7 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
                 position,
                 until,
                 total,
+                ..
             } => Some((position.character, *until, *total, text.as_str())),
             ItemKind::Text { .. } => panic!("the answer is never whole on one page"),
             _ => None,
@@ -329,6 +330,146 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
     assert!(pages.last().unwrap().document.footer.ended_by.is_none());
 }
 
+/// A long answer in Markdown: prose, a code fence longer than a page, prose,
+/// a table longer than a page, prose.
+fn markdown_answer() -> String {
+    let mut text = String::from("Opening paragraph.\n\n```rust\n");
+    for n in 0..2_000 {
+        text.push_str(&format!("let value_{n} = {n};\n"));
+    }
+    text.push_str("```\n\nBetween the two.\n\n| n | square |\n|---|---|\n");
+    for n in 0..2_000 {
+        text.push_str(&format!("| {n} | {} |\n", n * n));
+    }
+    text.push_str("\nClosing paragraph.\n");
+    text
+}
+
+/// A page cuts a Markdown text before a line, and a piece that starts
+/// inside the fence or the table carries the lines that opened it, so each
+/// page's piece reads as code or as table rows by itself.
+#[test]
+fn a_long_markdown_answer_is_cut_before_lines_and_each_piece_names_what_it_is_inside() {
+    const MARKDOWN: &str = "synthetic-markdown-answer";
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home
+        .home
+        .join(".local/state/polylogue/browser-capture/chatgpt/capture.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let answer = markdown_answer();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&capture(MARKDOWN, &answer)).unwrap(),
+    )
+    .unwrap();
+    {
+        let (mut engine, _lock) = home.engine(64 << 20);
+        engine.run_until_idle().unwrap();
+    }
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let services = Services {
+        requests: polylogue_model::user::RequestMetadata::new(
+            "test-machine".into(),
+            polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
+        ),
+    };
+    let mut pages = vec![read(
+        &reader,
+        &services,
+        MARKDOWN,
+        ReadBudget::Unlimited,
+        None,
+    )];
+    while let Some(next) = pages.last().unwrap().document.footer.next.clone() {
+        assert!(pages.len() < 20, "the reading ends");
+        pages.push(read(
+            &reader,
+            &services,
+            MARKDOWN,
+            ReadBudget::Unlimited,
+            next.request.cursor,
+        ));
+    }
+    let pieces: Vec<(usize, &str, Option<&str>)> = pages
+        .iter()
+        .flat_map(|page| &page.document.items)
+        .filter_map(|item| match &item.kind {
+            ItemKind::TextPiece {
+                text,
+                position,
+                opens_inside,
+                ..
+            } => Some((
+                position.character as usize,
+                text.as_str(),
+                opens_inside.as_deref(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(pieces.len() >= 4, "{} pieces", pieces.len());
+    let joined: String = pieces.iter().map(|(_, text, _)| *text).collect();
+    assert_eq!(joined, answer);
+    let fence = answer.find("```rust\n").unwrap()..answer.find("```\n\nBetween").unwrap() + 4;
+    let rows = answer.find("| 0 | 0 |").unwrap()..answer.find("\nClosing").unwrap();
+    let (mut in_fence, mut in_table) = (0, 0);
+    for (start, text, opens_inside) in &pieces {
+        // The text is ASCII, so characters are bytes.
+        if *start > 0 {
+            assert_eq!(&answer[start - 1..*start], "\n", "a piece starts a line");
+        }
+        let expected = if *start > fence.start && *start < fence.end {
+            in_fence += 1;
+            Some("```rust\n")
+        } else if rows.contains(start) {
+            in_table += 1;
+            Some("| n | square |\n|---|---|\n")
+        } else {
+            None
+        };
+        assert_eq!(*opens_inside, expected, "the piece at {start}: {text:.40}");
+    }
+    assert!(in_fence >= 1 && in_table >= 1, "{in_fence} {in_table}");
+    // Read backward from the last page, pieces start lines too and say the same.
+    let mut cursor = pages.last().unwrap().document.footer.previous.clone();
+    let mut seen = 0;
+    while let Some(previous) = cursor {
+        assert!(seen < 20, "the backward reading ends");
+        seen += 1;
+        let page = read(
+            &reader,
+            &services,
+            MARKDOWN,
+            ReadBudget::Unlimited,
+            previous.request.cursor,
+        );
+        for item in &page.document.items {
+            if let ItemKind::TextPiece {
+                position,
+                opens_inside,
+                ..
+            } = &item.kind
+            {
+                let start = position.character as usize;
+                if start > 0 {
+                    assert_eq!(&answer[start - 1..start], "\n", "a piece starts a line");
+                }
+                let expected = if start > fence.start && start < fence.end {
+                    Some("```rust\n")
+                } else if rows.contains(&start) {
+                    Some("| n | square |\n|---|---|\n")
+                } else {
+                    None
+                };
+                assert_eq!(opens_inside.as_deref(), expected, "the piece at {start}");
+            }
+        }
+        cursor = page.document.footer.previous.clone();
+    }
+    assert!(seen >= 3);
+}
+
 /// A text of `characters` characters mixing one-, two- and four-byte
 /// characters, so cuts fall beside multi-byte characters.
 fn mixed(characters: usize) -> String {
@@ -355,6 +496,7 @@ impl Joined {
                 position,
                 until,
                 total,
+                ..
             } => {
                 let (place, source, joined) = self
                     .open

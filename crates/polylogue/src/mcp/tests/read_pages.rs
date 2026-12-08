@@ -56,6 +56,7 @@ impl Items {
                 position,
                 until,
                 total,
+                ..
             } = &item.kind
             {
                 let key = (position.selection, position.item, position.item_hash);
@@ -326,6 +327,7 @@ impl AllItems {
                 position,
                 until,
                 total,
+                ..
             } = &item.kind
             {
                 let (source, _) = self

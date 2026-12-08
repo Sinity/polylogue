@@ -106,7 +106,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
         ),
     );
     let response = answer_page(&[(&answer, "polylogue sessions")], || {
-        crate::web::pages::search("sessions", &answer.value().unwrap()["reply"], None)
+        crate::web::pages::search("sessions", &answer.value().unwrap()["reply"], None, "")
     });
     rt().block_on(async {
         assert_eq!(response.status(), StatusCode::OK);

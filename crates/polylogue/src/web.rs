@@ -700,7 +700,15 @@ async fn search(
     .await;
     let cli = pages::query_command(&p.q, true, p.cursor.as_deref());
     answer_page_keeping(&[(&answer, &cli)], &p.q, "", || {
-        pages::search(&p.q, &answer.value().unwrap()["reply"], p.cursor.as_deref())
+        let report = crate::commands::declarations()
+            .render_text("rows", &answer, command_surface::TextStyle::Plain)
+            .unwrap_or_default();
+        pages::search(
+            &p.q,
+            &answer.value().unwrap()["reply"],
+            p.cursor.as_deref(),
+            &report,
+        )
     })
 }
 
