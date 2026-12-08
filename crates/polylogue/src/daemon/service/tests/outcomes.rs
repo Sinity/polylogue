@@ -24,6 +24,8 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             rows: vec![],
             references: None,
             count: Some(0),
+            offset: 0,
+            previous: None,
             next: None,
             ranked: false,
             notes: vec![],
