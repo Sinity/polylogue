@@ -41,6 +41,9 @@ pub struct Daemon {
     pub(crate) notice_rules: Mutex<serde_json::Value>,
     /// The web reader's listener while it serves, for `status`.
     pub(crate) web: crate::web::Listening,
+    /// Why the web reader is not serving yet while it waits for its
+    /// address, for `status`.
+    pub(crate) web_waiting: Mutex<Option<String>>,
     pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
 }
 

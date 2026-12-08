@@ -178,10 +178,51 @@ fn configuration_precedence_is_file_then_flags_then_meaningful_environment() {
     assert_eq!(startup.config.archive, root.path().join("archive"));
     assert_eq!(
         startup.config.http.listen,
-        "127.0.0.1:8103".parse().unwrap()
+        Some("127.0.0.1:8103".parse().unwrap())
     );
     assert_eq!(startup.engine.machine, "synthetic-machine");
     assert_eq!(startup.config.requests.now(), process.clock.now().into());
+}
+#[test]
+fn listen_off_turns_the_web_reader_off_from_the_file_the_flag_or_the_environment() {
+    let root = tempfile::tempdir().unwrap();
+    deployment(root.path(), "[http]\nlisten='off'\n");
+    let mut process = process(root.path());
+    assert_eq!(
+        loaded(&process, Overrides::default())
+            .unwrap()
+            .config
+            .http
+            .listen,
+        None
+    );
+    deployment(root.path(), "[http]\nlisten='127.0.0.1:8101'\n");
+    let flag = || Overrides {
+        listen: Some("off".parse().unwrap()),
+        ..Overrides::default()
+    };
+    assert_eq!(loaded(&process, flag()).unwrap().config.http.listen, None);
+    // The environment overrides the flag both ways.
+    process
+        .environment
+        .values
+        .insert("POLYLOGUE_LISTEN".into(), "127.0.0.1:8103".into());
+    assert_eq!(
+        loaded(&process, flag()).unwrap().config.http.listen,
+        Some("127.0.0.1:8103".parse().unwrap())
+    );
+    process
+        .environment
+        .values
+        .insert("POLYLOGUE_LISTEN".into(), "off".into());
+    assert_eq!(
+        loaded(&process, Overrides::default())
+            .unwrap()
+            .config
+            .http
+            .listen,
+        None
+    );
 }
 /// A certificate and key for `localhost`, written under `root`.
 fn tls_pair(root: &Path) -> TlsFiles {
@@ -256,7 +297,7 @@ fn tls_files_come_as_a_pair_and_must_load() {
     let startup = loaded(&process, flags.clone()).unwrap();
     assert_eq!(startup.config.http.tls, Some(pair.clone()));
     // Loopback with TLS is accepted too.
-    assert!(startup.config.http.listen.ip().is_loopback());
+    assert!(startup.config.http.listen.unwrap().ip().is_loopback());
 
     let half = |overrides: Overrides, file: &str| {
         let root = tempfile::tempdir().unwrap();

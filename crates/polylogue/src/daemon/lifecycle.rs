@@ -391,7 +391,7 @@ impl Signals {
 // Field order preserves transport-before-runtime cleanup on a startup error or panic.
 struct StartedServers {
     socket: Server,
-    web: Option<crate::web::Server>,
+    web: Option<crate::web::Reader>,
     runtime: Runtime,
 }
 
@@ -464,7 +464,7 @@ impl Supervisor {
         mut self,
         runtime: Runtime,
         socket: Server,
-        web: Option<crate::web::Server>,
+        web: Option<crate::web::Reader>,
     ) -> io::Result<()> {
         let started = StartedServers {
             socket,
