@@ -15,6 +15,7 @@
 use super::*;
 use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
+use crate::writer::marks;
 use polylogue_model::IdKind;
 
 /// What a message's row shows besides the statement it carries.
@@ -270,17 +271,25 @@ pub(crate) struct Stated {
 impl Stated {
     /// The statement `chain` of `input_pk` makes. While a changed
     /// statement waits beside the row that still carries the one it
-    /// replaces, it is the one beside.
-    pub(crate) fn of(&self, input_pk: i64, chain: i64) -> Option<&MessageStatement> {
+    /// replaces, it is the one beside; one on a row whose ID is in
+    /// `withdrawn` (the chain's withdrawals waiting for composition,
+    /// [`marks::withdrawn_of_chain`]) is the chain's no longer.
+    pub(crate) fn of(
+        &self,
+        input_pk: i64,
+        chain: i64,
+        withdrawn: &HashSet<String>,
+    ) -> Option<&MessageStatement> {
         let mut own = self
             .statements
             .iter()
             .filter(|held| held.of(input_pk, chain));
         let first = own.next()?;
-        Some(match own.next() {
-            Some(second) if first.row().is_some() => second,
-            _ => first,
-        })
+        match own.next() {
+            Some(second) if first.row().is_some() => Some(second),
+            _ if first.row().is_some() && withdrawn.contains(&first.id) => None,
+            _ => Some(first),
+        }
     }
 }
 
@@ -473,7 +482,9 @@ pub(crate) fn one(
     chain: i64,
     id: &str,
 ) -> Result<Option<MessageStatement>> {
-    Ok(stated(conn, id)?.of(input_pk, chain).cloned())
+    Ok(stated(conn, id)?
+        .of(input_pk, chain, &HashSet::new())
+        .cloned())
 }
 
 /// Puts a statement beside the row `message_pk` of the message it states.
@@ -568,10 +579,6 @@ fn set_order_time(tx: &Connection, held: &MessageStatement, order_time: Option<i
 pub(crate) struct ChangedMessage {
     /// A stored piece to visit in content order when the change wrote one.
     pub place: Option<(i64, i64)>,
-    /// Chains whose statement of it is withdrawn while it still sits on the
-    /// message's row: composition hands the row to another statement or
-    /// removes it.
-    pub withdrawn: Vec<(i64, i64)>,
 }
 
 /// A chain whose parse is being replaced: what the parse before it named
@@ -621,6 +628,19 @@ pub(super) fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
     touched.sessions.insert(held.session.clone());
 }
 
+/// Releases the content group a statement named when the statement leaves
+/// or changes: one beside a row may still hold pieces of the row's blocks.
+fn release_group(held: &MessageStatement, touched: &mut ChangedNames) {
+    match held.kept {
+        Kept::Beside(Some(row)) => {
+            touched.released_beside.insert((held.stored.group, row));
+        }
+        _ => {
+            touched.released_groups.insert(held.stored.group);
+        }
+    }
+}
+
 /// Withdraws a statement: one beside its message's row is removed, one on
 /// the row is left for composition to replace.
 pub(super) fn withdraw(
@@ -628,7 +648,7 @@ pub(super) fn withdraw(
     held: &MessageStatement,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    touched.released_groups.insert(held.stored.group);
+    release_group(held, touched);
     if let Some(keys) = &held.text_keys {
         touched
             .released_texts
@@ -637,12 +657,14 @@ pub(super) fn withdraw(
     touch(held, touched);
     touched.compose_whole(tx, &held.session)?;
     match &held.kept {
-        Kept::OnRow(_) => touched
-            .messages
-            .entry(held.id.clone())
-            .or_default()
-            .withdrawn
-            .push((held.input_pk, held.chain)),
+        // Composition hands the row to another statement or removes it.
+        Kept::OnRow(_) => marks::withdraw(
+            tx,
+            marks::Kind::Message,
+            (held.input_pk, held.chain),
+            &held.id,
+            Some(&held.session),
+        )?,
         _ => take_from_beside(tx, held)?,
     }
     tx.prepare_cached(
@@ -983,13 +1005,16 @@ pub(in crate::writer) fn read(
     let replacing = touched
         .replaced
         .contains_key(&(chain.input_pk, chain.chain));
+    // The chain's statements on rows that it withdrew: they wait for
+    // composition and are the chain's no longer.
+    let gone = marks::withdrawn_of_chain(tx, marks::Kind::Message, chain.input_pk, chain.chain)?;
 
     // Which statements the chain keeps: where it first states a message,
     // or where it last does when it restates whole conversations.
     let own_of = |stored: &HashMap<String, Stated>, i: usize| {
         stored
             .get(&ids[i])
-            .and_then(|found| found.of(chain.input_pk, chain.chain))
+            .and_then(|found| found.of(chain.input_pk, chain.chain, &gone))
             .cloned()
     };
     let mut keeps = vec![false; ids.len()];
@@ -1057,16 +1082,12 @@ pub(in crate::writer) fn read(
         // Among the chain's stored statements of the session: all of them
         // in place order, with this step's in the places it gives them.
         if chain_statements.is_none() {
-            // A statement this transaction changed waits beside the row
-            // that still carries the one it replaces; the one on the row is
-            // the chain's no longer.
+            // A changed statement waits beside the row that still carries
+            // the one it replaces; the one on the row is the chain's no
+            // longer.
             let mut standing = of_chain(tx, chain.input_pk, chain.chain)?;
-            standing.retain(|held| {
-                !(matches!(held.kept, Kept::OnRow(_))
-                    && touched.messages.get(&held.id).is_some_and(|change| {
-                        change.withdrawn.contains(&(chain.input_pk, chain.chain))
-                    }))
-            });
+            standing
+                .retain(|held| !(matches!(held.kept, Kept::OnRow(_)) && gone.contains(&held.id)));
             chain_statements = Some(standing);
         }
         let stepped: HashMap<&str, usize> = indexes.iter().map(|&i| (ids[i].as_str(), i)).collect();
@@ -1143,7 +1164,7 @@ pub(in crate::writer) fn read(
             continue;
         }
         if let Some(found) = stored.get(&ids[i]) {
-            let own = found.of(chain.input_pk, chain.chain);
+            let own = found.of(chain.input_pk, chain.chain, &gone);
             if let Some(own) = own
                 && same_bytes(tx, &mut reader, step, i, own, true, &mut decoded)?
             {
@@ -1243,6 +1264,9 @@ pub(in crate::writer) fn write(
     let mut sessions = BTreeMap::<String, i64>::new();
     let mut new_messages = Vec::new();
     let mut met = std::collections::HashSet::new();
+    let mut gone =
+        marks::withdrawn_of_chain(tx, marks::Kind::Message, chain.input_pk, chain.chain)?;
+    let mut marked = marks::Marks::default();
     for &i in &taken {
         let row = &step.output.messages[i];
         let prepared = &step.prepared.messages[i];
@@ -1252,7 +1276,14 @@ pub(in crate::writer) fn write(
         } else {
             stated(tx, id)?
         };
-        let own = found.of(chain.input_pk, chain.chain);
+        let own = found.of(chain.input_pk, chain.chain, &gone);
+        // A marked session's rows are its last composition: whatever is
+        // stated of it, an append too, waits beside them for its
+        // composition from marks. Such an append does not name the
+        // session again, so it does not hold its composition back.
+        let session = row.message.session.to_string();
+        let frozen = marked.of(tx, &session, &touched.whole)?
+            || marked.of(tx, &plain.ids.session(&session)?, &touched.whole)?;
         // The message is more than this chain's appended statement of it:
         // another chain states it, a row under its ID carries another
         // message's statement, or its session's names are a copy's.
@@ -1409,7 +1440,7 @@ pub(in crate::writer) fn write(
             Some(own) if own.says_the_same(&held) => continue,
             Some(own) => {
                 if own.stored.group != held.stored.group {
-                    touched.released_groups.insert(own.stored.group);
+                    release_group(own, touched);
                 }
                 if let Some(keys) = &own.text_keys
                     && own.text_keys != held.text_keys
@@ -1422,12 +1453,14 @@ pub(in crate::writer) fn write(
                 // the one it replaces: composition shows the message from
                 // the statements that stand.
                 if own.row().is_some() {
-                    touched
-                        .messages
-                        .entry(id.clone())
-                        .or_default()
-                        .withdrawn
-                        .push((chain.input_pk, chain.chain));
+                    marks::withdraw(
+                        tx,
+                        marks::Kind::Message,
+                        (chain.input_pk, chain.chain),
+                        id,
+                        Some(&own.session),
+                    )?;
+                    gone.insert(id.clone());
                 }
                 put_beside(
                     tx,
@@ -1446,6 +1479,7 @@ pub(in crate::writer) fn write(
             }
             None => {
                 let alone = !more_than_an_append
+                    && !frozen
                     && held.layout.is_complete()
                     && message_rows.messages[i].is_some()
                     && !(held.content_named
@@ -1542,7 +1576,7 @@ pub(in crate::writer) fn write(
         },
     )?;
     for event in events {
-        touched.events.entry(event).or_default();
+        touched.events.insert(event);
     }
     Ok(())
 }
@@ -1602,17 +1636,13 @@ impl<'c> CompositionWork<'_, 'c> {
     /// names it, and writes its row where it differs: the chosen statement
     /// goes onto the row and the others stand beside it. Returns the
     /// sessions it is shown in.
-    pub(super) fn compose_message(
-        &mut self,
-        shown: &str,
-        withdrawn: &mut BTreeSet<(String, i64, i64)>,
-    ) -> Result<Vec<String>> {
+    pub(super) fn compose_message(&mut self, shown: &str) -> Result<Vec<String>> {
         let tx = self.context.tx;
         // The statements that stand, and the rows that carry one of the
         // message's statements or its ID.
         let mut rows = BTreeMap::<i64, ShownMessage>::new();
         let mut carrying = BTreeSet::<i64>::new();
-        let mut standing = Vec::new();
+        let mut naming = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
             let found = stated(tx, &stated_id)?;
             if stated_id == shown
@@ -1623,22 +1653,56 @@ impl<'c> CompositionWork<'_, 'c> {
             for held in found.statements {
                 // A stated ID names this message from the sessions that
                 // show it under this ID, and another from the rest.
-                if self.shown_message(&held)? != shown {
-                    continue;
+                if self.shown_message(&held)? == shown {
+                    naming.push(held);
                 }
-                match held.row() {
-                    Some(row) => {
-                        rows.insert(row.pk, row.clone());
-                        carrying.insert(row.pk);
-                        // A withdrawn statement is seen on its row once:
-                        // what the row carries after this composition is
-                        // a statement that stands.
-                        if !withdrawn.remove(&held.key()) {
-                            standing.push(held);
+            }
+        }
+        // A message of a marked session waits for that session's
+        // composition from marks: its rows stay as last composed.
+        let mut sessions = BTreeSet::new();
+        let mut waits = false;
+        for held in &naming {
+            let shown_in = self.ids.session(&held.session)?;
+            waits |= self.marked(&held.session)? || self.marked(&shown_in)?;
+            sessions.insert(held.session.clone());
+            sessions.insert(shown_in);
+        }
+        let mut row_sessions: BTreeSet<i64> = rows.values().map(|row| row.session_pk).collect();
+        row_sessions.extend(
+            naming
+                .iter()
+                .filter_map(|held| held.row().map(|row| row.session_pk)),
+        );
+        for &pk in &row_sessions {
+            waits |= self.marks.of_row(tx, pk)?;
+        }
+        if waits {
+            self.wait_with(sessions, row_sessions)?;
+            return Ok(Vec::new());
+        }
+        let mut standing = Vec::new();
+        for held in naming {
+            match held.row() {
+                Some(row) => {
+                    rows.insert(row.pk, row.clone());
+                    carrying.insert(row.pk);
+                    // A withdrawn statement is seen on its row once: what
+                    // the row carries after this composition is a statement
+                    // that stands, and what the withdrawn one named may
+                    // leave.
+                    if marks::take(tx, marks::Kind::Message, &held.key())? {
+                        self.released_groups.insert(held.stored.group);
+                        if let Some(keys) = &held.text_keys {
+                            self.released_texts.extend(
+                                serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values(),
+                            );
                         }
+                    } else {
+                        standing.push(held);
                     }
-                    None => standing.push(held),
                 }
+                None => standing.push(held),
             }
         }
         // A row under one of these IDs that carries a statement of another
@@ -1650,8 +1714,11 @@ impl<'c> CompositionWork<'_, 'c> {
             // later stands.
             if !carrying.contains(&row.pk)
                 && let Some(other) = on_row_of(tx, &row.id)?
-                && !withdrawn.remove(&other.key())
             {
+                if marks::take(tx, marks::Kind::Message, &other.key())? {
+                    self.released_groups.insert(other.stored.group);
+                    continue;
+                }
                 put_beside(tx, &other, &other.texts(tx)?, None)?;
                 let message = self.shown_message(&other)?;
                 self.displaced.push(message);
@@ -2064,7 +2131,11 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     /// Points a message's blocks at the pieces given, where they differ.
-    fn move_blocks(&self, message_pk: i64, pieces: &[crate::content::ContentPiece]) -> Result<()> {
+    fn move_blocks(
+        &mut self,
+        message_pk: i64,
+        pieces: &[crate::content::ContentPiece],
+    ) -> Result<()> {
         let stored = self
             .tx()
             .prepare_cached(
@@ -2081,6 +2152,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 .and_then(|idx| pieces.get(idx))
                 .ok_or_else(|| StoreError::Invalid("a shown block has no piece".into()))?;
             if *piece != before {
+                // The group the block's piece leaves may leave too.
+                self.released_groups.insert(before.group);
                 self.tx()
                     .prepare_cached(
                         "UPDATE block SET content_group=?3,content_start=?4,content_length=?5,data_length=?6

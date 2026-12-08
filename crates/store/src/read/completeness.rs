@@ -818,7 +818,17 @@ impl Reader<'_> {
         if files.from_previous_run {
             missing.push(Missing::new(MissingKind::CountFromPreviousRun));
         }
-        // Bounded counts: this runs for every reply.
+        // Bounded counts: this runs for every reply. A marked session
+        // shows its last composition, or nothing before its first
+        // (writer/marks.rs), so a reply over it is behind.
+        let (marked, more) = bounded(conn, "SELECT 1 FROM main.session_composition_due")?;
+        if marked > 0 {
+            missing.push(Missing::counted(
+                MissingKind::SessionsToCompose,
+                marked,
+                more,
+            ));
+        }
         let (sessions, more) = bounded(conn, "SELECT 1 FROM main.summary_pending")?;
         if sessions > 0 {
             missing.push(Missing::counted(

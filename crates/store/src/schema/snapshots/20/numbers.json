@@ -1,0 +1,38 @@
+{
+  "formats": {
+    "authored": 2,
+    "inputs": 3,
+    "queries": 1,
+    "vectors": 1
+  },
+  "rules": [
+    [
+      "base",
+      1
+    ],
+    [
+      "parse",
+      4
+    ],
+    [
+      "summary",
+      1
+    ],
+    [
+      "active_path",
+      1
+    ],
+    [
+      "live",
+      1
+    ],
+    [
+      "capture_facts",
+      1
+    ],
+    [
+      "search",
+      1
+    ]
+  ]
+}

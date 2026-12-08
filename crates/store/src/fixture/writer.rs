@@ -618,7 +618,7 @@ impl WriterArchive {
         let report = if derive {
             self.writer.flush()
         } else {
-            self.writer.flush_rows()
+            self.quiet_rows()
         }
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
@@ -681,10 +681,18 @@ impl WriterArchive {
         let report = if derive {
             self.writer.flush()
         } else {
-            self.writer.flush_rows()
+            self.quiet_rows()
         }
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
+    }
+
+    /// Commits what was sent with nothing else coming, as the writer sees
+    /// it when the parse pool is idle: the sessions it marked are composed
+    /// ([`crate::writer::marks`]), and summaries are left to the caller.
+    fn quiet_rows(&self) -> crate::Result<crate::WriteReport> {
+        self.writer.nothing_coming();
+        self.writer.flush_rows()
     }
 
     pub fn corrupt_document_block(&self, ordinal: u64) {

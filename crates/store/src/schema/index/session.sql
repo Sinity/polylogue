@@ -531,3 +531,25 @@ FROM shared_prefix p
 WHERE NOT EXISTS (
   SELECT 1 FROM session_link l
   WHERE l.parent_id = p.parent_id AND l.child_id = p.child_id AND l.kind <> 'reference');
+
+-- A session whose statements changed by more than an append since it was
+-- last composed: its rows are its last composition until composition from
+-- marks composes it whole and removes the mark in the same transaction
+-- (writer/marks.rs). One row per session name, stated or shown.
+CREATE TABLE session_composition_due (
+  session_id        TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+-- A statement a row still carries that its chain no longer makes, until the
+-- composition of its message hands the row to another statement or removes
+-- it (writer/marks.rs).
+CREATE TABLE statement_withdrawn (
+  kind              TEXT NOT NULL CHECK (kind IN ('message', 'event')),
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  id                TEXT NOT NULL,           -- the stated message or event ID
+  session_id        TEXT,                    -- the session it is stated in; none for an event about its input
+  PRIMARY KEY (kind, input_pk, chain, id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX statement_withdrawn_id ON statement_withdrawn(kind, id);
+CREATE INDEX statement_withdrawn_session ON statement_withdrawn(session_id) WHERE session_id IS NOT NULL;

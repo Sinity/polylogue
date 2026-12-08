@@ -50,6 +50,7 @@ pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
 mod log_copy;
+pub(crate) mod marks;
 pub(crate) use parses::read_message;
 mod message_rows;
 pub(crate) mod parses;
@@ -188,6 +189,10 @@ struct WriterQueue {
     settles_open: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(any(test, feature = "fixture"))]
     dispatch: crate::archive::writer::DispatchPauses,
+    /// While set, the writer composes no marks by itself
+    /// ([`WriterSender::hold_composition`]).
+    #[cfg(any(test, feature = "fixture"))]
+    composition_held: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -519,6 +524,8 @@ impl IndexWriter {
             settles_open: Arc::default(),
             #[cfg(any(test, feature = "fixture"))]
             dispatch: Default::default(),
+            #[cfg(any(test, feature = "fixture"))]
+            composition_held: Arc::default(),
         };
         let follow = {
             let wake = queue.wake.clone();
@@ -539,6 +546,10 @@ impl IndexWriter {
             let _ = wake.try_send(IndexWriterMessage::Wake);
         }
         let mut inner = IndexWriterThread {
+            pool_idle: true,
+            marks_left: true,
+            #[cfg(any(test, feature = "fixture"))]
+            composition_held: Arc::clone(&queue.composition_held),
             foreground_summaries: HashSet::new(),
             batch: None,
             settles_open: Arc::clone(&queue.settles_open),
@@ -942,6 +953,13 @@ struct IndexWriterThread {
     copying: Option<std::time::Instant>,
     /// Batches lost without a commit, and why the last one was.
     lost: (u64, Option<polylogue_model::Failure>),
+    /// The parse pool said nothing more is coming and no group arrived
+    /// since: marked sessions are composed whenever no message waits.
+    pool_idle: bool,
+    /// Marked sessions may be left to compose ([`marks`]).
+    marks_left: bool,
+    #[cfg(any(test, feature = "fixture"))]
+    composition_held: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What becomes true for others once the index commits, done at once after
@@ -979,11 +997,11 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// transaction that takes parsed groups, summary writes and search settles,
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
-    /// Sessions its units named for whole composition, composed once
-    /// before it commits ([`rows::compose_whole`]), and the commit number
-    /// of the last unit that named one.
-    whole: std::collections::BTreeSet<String>,
-    whole_at: i64,
+    /// Sessions a marking change of its units named ([`marks`]): every
+    /// other marked session is composed before it commits.
+    named: std::collections::BTreeSet<String>,
+    /// The commit number of its last unit.
+    counter: i64,
     /// Only the first parse in the group that opened this transaction can undo it whole.
     first_parse: bool,
     /// Inputs whose parse positions become visible at the outer commit.
@@ -1034,8 +1052,8 @@ impl IndexWriterThread {
         if self.batch.is_none() {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
-                whole: std::collections::BTreeSet::new(),
-                whole_at: 0,
+                named: std::collections::BTreeSet::new(),
+                counter: 0,
                 first_parse: true,
                 parsed: Vec::new(),
                 foreground_before: self.foreground_summaries.clone(),
@@ -1060,14 +1078,22 @@ impl IndexWriterThread {
             return;
         };
         let started = std::time::Instant::now();
-        let whole = std::mem::take(&mut batch.whole);
-        let whole_at = batch.whole_at;
+        let named = std::mem::take(&mut batch.named);
+        let counter = batch.counter;
+        // A marked session is composed at the end of the first batch in
+        // which no marking change named it; when nothing more is coming,
+        // every marked session is.
+        let everything = ended == record::Ended::NothingComing;
+        let compose =
+            self.may_compose() && !self.stop.is_cancelled() && batch.rows > 0 && counter > 0;
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
-            if !whole.is_empty() {
-                record::composed_whole(whole.len());
-                let unit = crate::unit::Unit::begin(&self.index)?;
-                rows::compose_whole(&unit, whole, whole_at)?;
-                unit.commit()?;
+            if compose {
+                let except = if everything {
+                    std::collections::BTreeSet::new()
+                } else {
+                    named
+                };
+                marks::compose_groups(&self.index, &except, |_| Ok(counter))?;
             }
             crate::fault::check("write.batch_commit", "")?;
             crate::timing::time(crate::timing::TimedStage::Commit, || {
@@ -1140,6 +1166,73 @@ impl IndexWriterThread {
             && let Some(batch) = self.batch.take()
         {
             self.lose_batch(batch, error);
+        }
+    }
+
+    /// Whether the writer composes marks by itself now: always, outside a
+    /// test that holds composition back.
+    fn may_compose(&self) -> bool {
+        #[cfg(any(test, feature = "fixture"))]
+        if self
+            .composition_held
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Whether the writer composes a marked session before it waits for its
+    /// next message: the pool has nothing coming, no batch is open and
+    /// marks may be left.
+    fn composes_when_idle(&self) -> bool {
+        self.pool_idle && self.marks_left && self.batch.is_none() && self.may_compose()
+    }
+
+    /// Composes every marked session whole, a group of linked sessions per
+    /// transaction ([`marks::compose_groups`]). False when none was marked.
+    fn compose_marked_now(&mut self) -> bool {
+        let _doing = crate::activity::doing("composing a marked session");
+        let composed = (|| -> Result<bool> {
+            if !marks::any(&self.index)? {
+                return Ok(false);
+            }
+            marks::compose_groups(&self.index, &Default::default(), |tx| bump_counter(tx))?;
+            Ok(true)
+        })();
+        // Whatever it composed, nothing is left until more work arrives.
+        self.marks_left = false;
+        match composed {
+            Ok(true) => {
+                self.after_commit(AfterCommit {
+                    content: true,
+                    derived_from: true,
+                    units: 1,
+                    ..AfterCommit::default()
+                });
+                true
+            }
+            Ok(false) => {
+                self.marks_left = false;
+                false
+            }
+            Err(error) => {
+                self.marks_left = false;
+                self.report.errors.push(polylogue_model::Failure::new(
+                    "composing a marked session",
+                    &error,
+                ));
+                false
+            }
+        }
+    }
+
+    /// Composes every marked session: what a full flush and a derive
+    /// answer after.
+    fn compose_all_marked(&mut self) {
+        if self.batch.is_none() && self.may_compose() {
+            self.marks_left = true;
+            self.compose_marked_now();
         }
     }
 
@@ -1281,6 +1374,17 @@ impl IndexWriterThread {
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if self.composes_when_idle() {
+                // Nothing is coming from the parse pool: the marked
+                // sessions are composed when no message waits.
+                match rx.try_recv() {
+                    Ok(first) => first,
+                    Err(TryRecvError::Empty) => {
+                        self.compose_marked_now();
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => break,
                 }
             } else if idle_truncated {
                 match rx.recv() {
@@ -1476,6 +1580,14 @@ impl IndexWriterThread {
                 self.copying = None;
                 record::checkpointed(frames, time);
             }
+            // Work arrived: marks may be left once it is written.
+            self.marks_left = true;
+            if !group.is_empty() {
+                self.pool_idle = false;
+            }
+            if nothing_coming {
+                self.pool_idle = true;
+            }
             if !group.is_empty() {
                 crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));
             }
@@ -1641,6 +1753,10 @@ impl IndexWriterThread {
             for reply in search_fences.drain(..) {
                 self.finish_search(reply);
             }
+            if !derives.is_empty() {
+                // Summaries are derived from composed sessions.
+                self.compose_all_marked();
+            }
             for (reply, search) in derives.drain(..) {
                 if let Some(search) = search {
                     self.finish_search(search);
@@ -1672,6 +1788,13 @@ impl IndexWriterThread {
                         &error,
                     ));
                 }
+            }
+            if self.pool_idle && !flushes.is_empty()
+                || flushes.iter().any(|(_, search, _)| search.is_some())
+            {
+                // A flush with nothing coming from the parse pool, and a
+                // full flush, answer over composed sessions.
+                self.compose_all_marked();
             }
             for (reply, search, archive_report) in flushes.drain(..) {
                 let mut report = std::mem::take(&mut self.report);
@@ -2300,16 +2423,11 @@ impl IndexWriterThread {
         };
         write(&tx, archive, &changes, &mut touched)?;
         meter.parse_rows_written();
-        let (stated, messages) = rows::finish(
-            &tx,
-            touched,
-            &changes,
-            counter,
-            self.batch.as_mut().map(|batch| {
-                batch.whole_at = counter;
-                &mut batch.whole
-            }),
-        )?;
+        let (stated, messages, named) = rows::finish(&tx, touched, &changes, counter)?;
+        if let Some(batch) = &mut self.batch {
+            batch.counter = counter;
+            batch.named.extend(named);
+        }
         let foreground = crate::summary::settle(
             &tx,
             &settling.settled,

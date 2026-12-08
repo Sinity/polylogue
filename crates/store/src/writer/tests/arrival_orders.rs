@@ -193,6 +193,21 @@ struct Schedule {
     flush: Vec<bool>,
     derive: Vec<bool>,
     recompute: Option<(usize, &'static str)>,
+    composition: Composition,
+}
+
+/// When the writer composes the sessions the arrivals mark
+/// ([`crate::writer::marks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Composition {
+    /// As it does by itself: at batch ends and flushes.
+    AsItGoes,
+    /// Not until every arrival is in: then a flush composes them all.
+    Held,
+    /// Not until every arrival is in, and then the writer stops and starts
+    /// again with the marks in the index, as after a crash, and composes
+    /// them at its start.
+    HeldThenRestarted,
 }
 
 impl Schedule {
@@ -202,6 +217,7 @@ impl Schedule {
             flush: vec![true],
             derive: vec![false],
             recompute: None,
+            composition: Composition::AsItGoes,
         }
     }
 }
@@ -862,6 +878,9 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
         parsed: BTreeMap::new(),
         contents: BTreeMap::new(),
     };
+    if schedule.composition != Composition::AsItGoes {
+        build.w.writer.hold_composition();
+    }
     for (n, op) in ops.iter().enumerate() {
         if let Some((at, group)) = schedule.recompute
             && at % ops.len() == n
@@ -877,8 +896,21 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
             }
         }
     }
+    match schedule.composition {
+        Composition::AsItGoes => {}
+        Composition::Held => build.w.writer.release_composition(),
+        Composition::HeldThenRestarted => build.w = build.w.restarted(),
+    }
     super::recompute::settled(&build.w);
     assert_custody(&build.w, &format!("after {ops:?}"));
+    assert!(
+        query(
+            &build.w,
+            "SELECT 1 FROM session_composition_due UNION ALL SELECT 1 FROM statement_withdrawn"
+        )
+        .is_empty(),
+        "nothing waits for composition once the writer is quiet"
+    );
     build.w
 }
 
@@ -913,6 +945,7 @@ fn assert_orders_agree(world: &World, orders: &[Vec<Op>]) -> TestArchive {
                     flush: vec![flush],
                     derive: vec![flush],
                     recompute: None,
+                    composition: Composition::AsItGoes,
                 },
             );
             let found = differences(&reference, &other);
@@ -1781,6 +1814,7 @@ fn same_rows_in_any_order(
                 flush,
                 derive,
                 recompute,
+                composition: Composition::AsItGoes,
             },
         ),
         // The same order with the summaries derived after every arrival:
@@ -1791,6 +1825,7 @@ fn same_rows_in_any_order(
                 flush: vec![true],
                 derive: vec![true],
                 recompute: None,
+                composition: Composition::AsItGoes,
             },
         ),
         (
@@ -1799,6 +1834,27 @@ fn same_rows_in_any_order(
                 flush: vec![false],
                 derive: vec![false],
                 recompute: None,
+                composition: Composition::AsItGoes,
+            },
+        ),
+        // The generated order with every composition held back until the
+        // last arrival, and held back across a restart.
+        (
+            world.ops_by(&priorities),
+            Schedule {
+                flush: vec![true],
+                derive: vec![false],
+                recompute: None,
+                composition: Composition::Held,
+            },
+        ),
+        (
+            world.ops_by(&priorities),
+            Schedule {
+                flush: vec![false],
+                derive: vec![false],
+                recompute: None,
+                composition: Composition::HeldThenRestarted,
             },
         ),
     ] {

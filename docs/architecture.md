@@ -422,17 +422,19 @@ store's module documentation, not of this page.
   where each message is placed.
 - **Session rows are computed, never adjusted.** When a parse is added,
   extended, replaced or removed, the rows of the sessions it states are
-  computed again from the parses then present, in the same transaction.
-  Nothing is corrected by the difference a step made, so there is no case in
-  which the rows depend on the order of the steps.
-- **An append is composed by itself; every other change composes its
-  sessions whole.** A step that appends to the end of a chain composes the
+  computed again from the parses then present: in the same transaction for
+  an append, by composition from marks for any other change. Nothing is
+  corrected by the difference a step made, so there is no case in which the
+  rows depend on the order of the steps.
+- **An append is composed by itself; every other change marks its
+  sessions for whole composition.** A step that appends to the end of a chain composes the
   messages and events it states, each with what is computed from it (the
   events that follow a message, the pairing of its calls), and its sessions
   are summarized again from the earliest place the step reached. Every
-  other change composes every message, event and link of the sessions it
-  names from the statements present, and starts their summaries again from
-  the first row: a parse replaced by one that states anything else, also by
+  other change writes its statements beside the rows and marks the sessions
+  it names, in its own transaction; composing such a session composes every
+  message, event and link of it from the statements present, and starts its
+  summaries again from the first row: a parse replaced by one that states anything else, also by
   one that fails; a file rewritten or saved back to earlier contents; a
   second chain stating a message or an event another chain states; a
   statement withdrawn; a copy's name gaining or losing the session that
@@ -445,12 +447,24 @@ store's module documentation, not of this page.
   statement of it says, wherever its content is stored (a chain that restates
   whole conversations states a message many times on its way there), and the
   rows the replacement removes and writes again by a digest of what they held.
-- **A session is composed whole once for a batch.** The units of one writer
-  batch (each a group of parsed chains) only name the sessions to compose
-  whole; a unit composes what its own statements changed, and the named
-  sessions are composed once before the batch commits and their summaries
-  folded once after it, however many of a session's chains the batch
-  replaced.
+- **A marked session is composed whole once it goes quiet.** A marked
+  session's rows are its last composition, or none before its first: every
+  later statement of it, an append too, waits beside them, and a statement
+  a row carries that its chain withdrew is recorded until composition takes
+  the row from it. Composition from marks is the only thing that composes a
+  session whole, and it removes the session's mark in the transaction that
+  composes it. Marked sessions that share a message or an event are
+  composed together, a group per transaction. The writer composes a group
+  at the end of the first batch in which no change named one of its
+  sessions whole (appends that waited because a session was marked do not
+  count), whenever the parse pool has nothing coming, and before it
+  answers a full flush or a summary pass. So a session that
+  several chains restate is composed once after the last of them, not once
+  per batch or per replaced chain. A crash leaves marks, which the next
+  start composes. Readers of a marked session are served its last
+  composition; every reply counts the marked sessions among its missing
+  work, which status and the decisions that wait for catch-up read as
+  behind.
 - **What a chain can state is declared once**
   (`crates/store/src/writer/statements.rs`): each table of chain rows with
   what its rows are and the columns that name its input, its chain and the

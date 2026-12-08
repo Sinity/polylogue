@@ -14,6 +14,7 @@
 use super::*;
 use crate::content::ContentPiece;
 use crate::row_keys::Keyed;
+use crate::writer::marks;
 
 /// The shown event IDs one page of a composition reads the statements of,
 /// at least: the IDs a row and its statements name are never split.
@@ -665,6 +666,21 @@ impl EventRows<'_, '_> {
         Ok(())
     }
 
+    /// Whether the session `statement` states its event in is marked, or
+    /// named whole by this unit: what is stated of it waits beside its rows.
+    fn frozen(
+        &mut self,
+        marked: &mut marks::Marks,
+        statement: &EventStatement,
+        touched: &ChangedNames,
+    ) -> Result<bool> {
+        let Some(session) = &statement.session else {
+            return Ok(false);
+        };
+        Ok(marked.of(self.tx, session, &touched.whole)?
+            || marked.of(self.tx, &self.ids.session(session)?, &touched.whole)?)
+    }
+
     /// Removes the row of an event no statement states any more.
     fn remove(&mut self, pk: i64) -> Result<()> {
         self.changes.event(self.tx, pk)?;
@@ -673,16 +689,6 @@ impl EventRows<'_, '_> {
             .execute([pk])?;
         Ok(())
     }
-}
-
-/// What a transaction did to the statements made under one stated event
-/// ID, besides changing them.
-#[derive(Debug, Default)]
-pub(crate) struct ChangedEvent {
-    /// Chains whose statement of it is withdrawn while it still sits on
-    /// the event's row: composition hands the row to another statement or
-    /// removes it.
-    pub withdrawn: Vec<(i64, i64)>,
 }
 
 /// The whole stored piece: an event's fields, then its data.
@@ -704,7 +710,7 @@ fn touch(
     others: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    touched.events.entry(statement.id.clone()).or_default();
+    touched.events.insert(statement.id.clone());
     if let Some(session) = &statement.session {
         let shown = ids.session(session)?;
         let renamed = shown != *session
@@ -719,6 +725,28 @@ fn touch(
         touched.sessions.insert(session.clone());
     }
     Ok(())
+}
+
+/// The statement `chain` of `input_pk` makes among `found`: the one beside
+/// the row while a changed statement waits there, and one on a row whose ID
+/// is in `withdrawn` ([`marks::withdrawn_of_chain`]) no longer.
+fn own_statement<'a>(
+    found: &'a Stated,
+    input_pk: i64,
+    chain: i64,
+    withdrawn: &HashSet<String>,
+) -> Option<&'a EventStatement> {
+    let mut own = found
+        .statements
+        .iter()
+        .filter(|held| held.of(input_pk, chain));
+    let first = own.next()?;
+    let second = own.next();
+    match (first.row.is_some(), second) {
+        (true, Some(second)) => Some(second),
+        (true, None) if withdrawn.contains(&first.id) => None,
+        _ => Some(first),
+    }
 }
 
 /// Writes the events a parse step states.
@@ -745,6 +773,8 @@ pub(in crate::writer) fn write(
     let mut decoded = None;
     let mut ids = Identities::new(tx);
     let mut sessions = BTreeMap::new();
+    let mut gone = marks::withdrawn_of_chain(tx, marks::Kind::Event, chain.input_pk, chain.chain)?;
+    let mut marked = marks::Marks::default();
     let mut rows = EventRows {
         tx,
         changes: chain.changes,
@@ -789,10 +819,7 @@ pub(in crate::writer) fn write(
         } else {
             stated(tx, id, true)?
         };
-        let own = found
-            .statements
-            .iter()
-            .find(|held| held.of(chain.input_pk, chain.chain));
+        let own = own_statement(&found, chain.input_pk, chain.chain, &gone);
         if replaces {
             touched
                 .replaced
@@ -889,19 +916,43 @@ pub(in crate::writer) fn write(
         match own {
             Some(own) if own.says_the_same(&statement) => {}
             Some(own) => {
-                if own.piece.group != piece.group {
-                    touched.released_groups.insert(own.piece.group);
-                }
-                match &own.row {
-                    Some(row) => rows.show(Some(row.pk), &row.id, &statement, &time)?,
-                    None => put_beside(tx, &statement)?,
-                }
                 let others = found
                     .statements
                     .iter()
                     .any(|other| !other.of(chain.input_pk, chain.chain));
                 touch(rows.ids, own, others, touched)?;
                 touch(rows.ids, &statement, others, touched)?;
+                // A chain's own restatement of an event no other chain
+                // states, in a session that is not marked, is shown at
+                // once; any other waits beside the row, which keeps the
+                // statement it carries until composition takes it.
+                let marking = rows.frozen(&mut marked, own, touched)?
+                    || rows.frozen(&mut marked, &statement, touched)?;
+                match &own.row {
+                    Some(row) if !marking => {
+                        if own.piece.group != piece.group {
+                            touched.released_groups.insert(own.piece.group);
+                        }
+                        rows.show(Some(row.pk), &row.id, &statement, &time)?;
+                    }
+                    Some(_) => {
+                        put_beside(tx, &statement)?;
+                        marks::withdraw(
+                            tx,
+                            marks::Kind::Event,
+                            (chain.input_pk, chain.chain),
+                            id,
+                            own.session.as_deref(),
+                        )?;
+                        gone.insert(id.clone());
+                    }
+                    None => {
+                        if own.piece.group != piece.group {
+                            touched.released_groups.insert(own.piece.group);
+                        }
+                        put_beside(tx, &statement)?;
+                    }
+                }
             }
             None => {
                 let shown = rows.shown_id(&statement, with_data)?;
@@ -910,7 +961,13 @@ pub(in crate::writer) fn write(
                 } else {
                     crate::row_keys::written_rows(tx, Keyed::Event, &shown)? != "[]"
                 };
-                if taken || !found.statements.is_empty() {
+                let frozen = rows.frozen(&mut marked, &statement, touched)?;
+                if frozen && !taken && found.statements.is_empty() {
+                    // An append to a marked session waits beside, without
+                    // naming the session again.
+                    put_beside(tx, &statement)?;
+                    touch(rows.ids, &statement, false, touched)?;
+                } else if taken || !found.statements.is_empty() {
                     put_beside(tx, &statement)?;
                     touch(rows.ids, &statement, true, touched)?;
                 } else {
@@ -947,12 +1004,13 @@ pub(in crate::writer) fn withdraw_unrestated(
         touched.released_groups.insert(statement.piece.group);
         touch(&mut ids, &statement, true, touched)?;
         if statement.row.is_some() {
-            touched
-                .events
-                .entry(statement.id.clone())
-                .or_default()
-                .withdrawn
-                .push((input_pk, chain));
+            marks::withdraw(
+                tx,
+                marks::Kind::Event,
+                (input_pk, chain),
+                &statement.id,
+                statement.session.as_deref(),
+            )?;
         } else {
             take_from_beside(tx, &statement)?;
         }
@@ -981,13 +1039,24 @@ impl<'c> CompositionWork<'_, 'c> {
     /// composed whole holds its event IDs, never all its statements.
     pub(super) fn compose_events(
         &mut self,
-        changed: BTreeMap<String, ChangedEvent>,
+        changed: BTreeSet<String>,
         whole: &[String],
     ) -> Result<()> {
         let tx = self.context.tx;
-        let mut withdrawn = BTreeSet::<(String, i64, i64)>::new();
+        // An event of a marked session waits for that session's
+        // composition from marks.
+        let mut kept = Vec::new();
+        'changed: for id in changed {
+            let statements = stated(tx, &id, true)?.statements;
+            for statement in &statements {
+                if self.event_marked(statement)? {
+                    continue 'changed;
+                }
+            }
+            kept.push((id, statements));
+        }
         let mut groups = IdGroups::default();
-        for id in changed.keys() {
+        for (id, _) in &kept {
             groups.join(&[id]);
         }
         let mut note = |work: &mut Self, statement: EventStatement| -> Result<()> {
@@ -998,11 +1067,8 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             Ok(())
         };
-        for (id, change) in changed {
-            for (input_pk, chain) in change.withdrawn {
-                withdrawn.insert((id.clone(), input_pk, chain));
-            }
-            for statement in stated(tx, &id, true)?.statements {
+        for (_, statements) in kept {
+            for statement in statements {
                 note(self, statement)?;
             }
         }
@@ -1024,11 +1090,33 @@ impl<'c> CompositionWork<'_, 'c> {
         while !pages.is_empty() {
             let mut again = BTreeSet::new();
             for page in &pages {
-                self.compose_event_page(page, &withdrawn, &mut again)?;
+                self.compose_event_page(page, &mut again)?;
             }
             pages = again.into_iter().map(|id| vec![id]).collect();
         }
         Ok(())
+    }
+
+    /// Whether the session an event statement states it in, or the session
+    /// of the row that carries it, is marked; when it is, the other of the
+    /// two waits with it ([`Self::wait_with`]).
+    fn event_marked(&mut self, statement: &EventStatement) -> Result<bool> {
+        let mut sessions = Vec::new();
+        let mut waits = false;
+        if let Some(session) = &statement.session {
+            let shown = self.ids.session(session)?;
+            waits |= self.marked(session)? || self.marked(&shown)?;
+            sessions.push(session.clone());
+            sessions.push(shown);
+        }
+        let row = statement.row.as_ref().and_then(|row| row.session_pk);
+        if let Some(pk) = row {
+            waits |= self.marks.of_row(self.context.tx, pk)?;
+        }
+        if waits {
+            self.wait_with(sessions, row)?;
+        }
+        Ok(waits)
     }
 
     /// The ID the event a statement states is shown under.
@@ -1052,12 +1140,7 @@ impl<'c> CompositionWork<'_, 'c> {
     /// the page that names an event outside it comes off that row; the
     /// event it names is composed again (`again`), since it may have been
     /// composed before the statement moved.
-    fn compose_event_page(
-        &mut self,
-        page: &[String],
-        withdrawn: &BTreeSet<(String, i64, i64)>,
-        again: &mut BTreeSet<String>,
-    ) -> Result<()> {
+    fn compose_event_page(&mut self, page: &[String], again: &mut BTreeSet<String>) -> Result<()> {
         let tx = self.context.tx;
         let in_page: BTreeSet<&str> = page.iter().map(String::as_str).collect();
         let mut candidates: Vec<EventStatement> = stated_each(tx, page, true)?
@@ -1075,6 +1158,15 @@ impl<'c> CompositionWork<'_, 'c> {
                 &mut candidates,
             )?;
         }
+        // Events of a marked session wait for its composition from marks:
+        // nothing of them is touched here.
+        let mut waiting = BTreeSet::<String>::new();
+        for statement in &candidates {
+            if self.event_marked(statement)? {
+                waiting.insert(self.shown_event_id(statement)?);
+                waiting.extend(statement.row.as_ref().map(|row| row.id.clone()));
+            }
+        }
         // Each statement once, under the ID its event is shown with. A row
         // is composed under its own ID too: a statement that names another
         // event now comes off it, and the row goes to another statement or
@@ -1086,7 +1178,10 @@ impl<'c> CompositionWork<'_, 'c> {
         loop {
             for mut statement in std::mem::take(&mut candidates) {
                 let key = (statement.id.clone(), statement.input_pk, statement.chain);
-                if seen.contains(&key) {
+                // A changed statement can wait beside the row that carries
+                // the chain's withdrawn one: both are seen.
+                let on_row = statement.row.is_some();
+                if seen.contains(&(key.clone(), on_row)) {
                     continue;
                 }
                 let id = self.shown_event_id(&statement)?;
@@ -1098,8 +1193,29 @@ impl<'c> CompositionWork<'_, 'c> {
                     // Another page's event, stated under an ID of this one.
                     continue;
                 }
-                seen.insert(key.clone());
-                let stands = !withdrawn.contains(&key);
+                let row_id = statement.row.as_ref().map(|row| row.id.clone());
+                if waiting.contains(&id) || row_id.as_ref().is_some_and(|row| waiting.contains(row))
+                {
+                    continue;
+                }
+                if self.event_marked(&statement)? {
+                    waiting.insert(id);
+                    waiting.extend(row_id);
+                    continue;
+                }
+                seen.insert((key.clone(), on_row));
+                // A withdrawn statement leaves its row with this
+                // composition, and what it named may leave; its record goes
+                // with the composition of the page that holds its row.
+                let stands = !(on_row
+                    && if row_in_page {
+                        marks::take(tx, marks::Kind::Event, &key)?
+                    } else {
+                        marks::is_withdrawn(tx, marks::Kind::Event, &key)?
+                    });
+                if !stands {
+                    self.released_groups.insert(statement.piece.group);
+                }
                 if let Some(row) = &statement.row {
                     if row_in_page {
                         rows.entry(row.id.clone()).or_insert_with(|| row.clone());
@@ -1141,6 +1257,9 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         for (id, statements) in shown {
+            if waiting.contains(&id) {
+                continue;
+            }
             let row = rows.remove(&id);
             self.compose_event(&id, statements, row)?;
         }

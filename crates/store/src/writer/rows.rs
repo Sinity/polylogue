@@ -217,23 +217,17 @@ pub(crate) fn write_append(
     Ok(next)
 }
 
-/// Ends a unit that wrote parses: computes the session rows of what they
-/// state and marks the sessions it touched pending their summaries.
-/// Returns the messages stated and the message rows written.
-///
-/// The sessions the unit names for whole composition are composed here
-/// when it is a transaction of its own. Inside the writer's open batch
-/// they are added to `batch_whole` instead and composed once when the
-/// batch ends ([`compose_whole`]), however many units of the batch named
-/// them; the unit composes what its own statements changed, and leaves
-/// those sessions' own rows to the batch's end.
+/// Ends a unit that wrote parses: marks the sessions its changes named
+/// whole ([`super::marks`]), computes the session rows of what it stated in
+/// sessions that are not marked, and marks the sessions it touched pending
+/// their summaries. Returns the messages stated and the message rows
+/// written, and the sessions it marked.
 pub(crate) fn finish(
     tx: &Connection,
     mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
-    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, std::collections::BTreeSet<String>)> {
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
     for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
@@ -265,14 +259,10 @@ pub(crate) fn finish(
     }
     let inserted = touched.inserted;
     super::record::inserted(inserted);
-    let none = std::collections::BTreeSet::new();
-    let waiting = match batch_whole {
-        Some(waiting) => {
-            waiting.append(&mut touched.whole);
-            &*waiting
-        }
-        None => &none,
-    };
+    // The sessions named whole are marked, not composed: what the unit
+    // stated of them waits beside their rows for composition from marks.
+    let named = std::mem::take(&mut touched.whole);
+    super::marks::mark(tx, &named)?;
     let (composed, written) = super::session_rows::compose(
         &super::session_rows::Context {
             tx,
@@ -280,34 +270,28 @@ pub(crate) fn finish(
             changes,
         },
         touched,
-        waiting,
     )?;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
-    Ok((inserted + composed, written))
+    Ok((inserted + composed, written, named))
 }
 
-/// Composes whole the sessions the units of a batch named
-/// ([`ChangedNames::compose_whole`]), once, before the batch commits.
-/// Returns the messages composed.
-pub(crate) fn compose_whole(
+/// Composes the group of marked sessions `group` whole, removing their
+/// marks ([`super::marks`]); returns the messages composed and the marked
+/// sessions outside the group it reached (none when it is complete).
+pub(crate) fn compose_group(
     tx: &Connection,
-    whole: std::collections::BTreeSet<String>,
+    group: std::collections::BTreeSet<String>,
     counter: i64,
-) -> Result<u64> {
+) -> Result<(u64, std::collections::BTreeSet<String>)> {
     let changes = ChangeSummary::start(tx)?;
-    let (composed, _) = super::session_rows::compose(
+    let composed = super::session_rows::compose_group(
         &super::session_rows::Context {
             tx,
             counter,
             changes: &changes,
         },
-        ChangedNames {
-            counter,
-            whole,
-            ..Default::default()
-        },
-        &std::collections::BTreeSet::new(),
+        group,
     )?;
     finish_summaries(tx, &changes, counter)?;
     Ok(composed)

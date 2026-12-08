@@ -38,7 +38,16 @@ fn a_failed_middle_batch_blocks_its_suffix_until_a_committed_progress_retry() {
         Ok(()) | Err(StoreError::Invalid(_)) => {}
         Err(error) => panic!("unexpected suffix refusal: {error}"),
     }
-    w.store_reading(make("unrelated", 0, "other", "other"), Some(&SOURCE_RECORD))
+    // Stored as capture stores it, so the refusals above are still in the
+    // report of the flush that follows.
+    let mut unrelated = make("unrelated", 0, "other", "other");
+    let (blob, files) = w.archive.prepare_blob(&SOURCE_RECORD).unwrap();
+    unrelated.new_blob = Some(blob);
+    w.writer
+        .store_group(vec![crate::staging::PreparedBatch {
+            batch: unrelated,
+            files: files.into_iter().collect(),
+        }])
         .unwrap();
     let report = w.writer.flush().unwrap();
     assert!(refused_before_queue || !report.errors.is_empty());

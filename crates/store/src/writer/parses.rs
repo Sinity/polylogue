@@ -29,7 +29,7 @@ pub(crate) struct ChangedNames {
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Events whose statements changed, by stated event ID.
-    pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
+    pub events: BTreeSet<String>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
@@ -49,6 +49,11 @@ pub(crate) struct ChangedNames {
     /// nothing names any more leave before the commit, once the session
     /// rows name the statements present.
     pub released_groups: BTreeSet<i64>,
+    /// Content groups of statements that stood beside a message's row,
+    /// with that row: the row's blocks can hold pieces of them until the
+    /// message is composed, so they leave once neither a statement nor a
+    /// block of the row names them.
+    pub released_beside: BTreeSet<(i64, i64)>,
     /// Messages inserted as their own statements show them; they are not
     /// among `messages`.
     pub inserted: u64,

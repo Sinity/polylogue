@@ -432,6 +432,7 @@ fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
             flush: vec![true],
             derive: vec![false],
             recompute: Some((2, "parse")),
+            composition: Composition::AsItGoes,
         },
     );
     assert_eq!(differences(&reference, &parsed_whole), "");
@@ -1528,12 +1529,13 @@ fn fifty_chains(w: &TestArchive) -> Vec<String> {
 }
 
 /// Fifty chains state one session, and each is parsed again to other
-/// statements as a unit of its own inside one batch: every unit names the
-/// session for whole composition and composes only its own four messages,
-/// and the session is composed once when the batch ends. Its two hundred
-/// messages are composed a small number of times, not once for each chain.
+/// statements as a unit of its own: every unit marks the session and
+/// composes none of its messages, which keep their rows, and composition
+/// from marks composes the session once (docs/architecture.md,
+/// composition). Its two hundred messages are composed once, not once for
+/// each chain.
 #[test]
-fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
+fn a_session_marked_by_fifty_replacements_is_composed_whole_once() {
     let w = test_archive();
     let names = fifty_chains(&w);
     let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
@@ -1546,31 +1548,44 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
     let tx = index
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let mut whole = BTreeSet::new();
     let mut in_units = 0;
     for (n, input) in names.iter().enumerate() {
-        let mut again = four_messages(input, "as parsed again");
+        let mut again = four_messages(input, "as parsed again today");
         again.change = Change::Reparse { chain: 1 };
-        in_units += super::super::write_test_rows_as_a_unit(
+        let (composed, named) = super::super::write_test_rows_as_a_unit(
             &tx,
             &again,
             &again.parse[0],
             1,
             1_000 + n as i64,
-            Some(&mut whole),
         )
         .unwrap();
-        assert!(!whole.is_empty(), "the unit named its session");
+        in_units += composed;
+        assert!(!named.is_empty(), "the unit marked its session");
     }
-    assert!(whole.len() <= 2, "one session under its names: {whole:?}");
-    let at_the_end = crate::writer::rows::compose_whole(&tx, whole, 1_050).unwrap();
+    let marked = crate::writer::marks::marked(&tx).unwrap();
+    assert!(marked.len() <= 2, "one session under its names: {marked:?}");
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM message WHERE words = 4", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0,
+        "while it is marked the session shows its last composition"
+    );
+    let (at_the_end, waited) = crate::writer::rows::compose_group(&tx, marked, 1_050).unwrap();
+    assert!(waited.is_empty());
     assert_eq!(
         (in_units, at_the_end),
-        (200, 200),
-        "each unit composes its four messages, and the batch's end the session once"
+        (0, 200),
+        "the units compose nothing, composition from marks the session once"
+    );
+    assert!(
+        crate::writer::marks::marked(&tx).unwrap().is_empty(),
+        "composition removes the marks"
     );
     assert_eq!(
-        tx.query_row("SELECT count(*) FROM message WHERE words = 3", [], |row| {
+        tx.query_row("SELECT count(*) FROM message WHERE words = 4", [], |row| {
             row.get::<_, i64>(0)
         })
         .unwrap(),

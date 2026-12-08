@@ -19,10 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `schema.rs`: a change starts the index empty.
 pub const BASE_VERSION: u32 = 1;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
-/// the layout of parse rows and content groups, and how session rows are
-/// composed from them. A parser change for one origin moves that origin's
+/// `writer/marks.rs`: the layout of parse rows and content groups, how
+/// session rows are composed from them, and the marks and withdrawals that
+/// wait for composition. A parser change for one origin moves that origin's
 /// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 3;
+pub const PARSE_ROWS_VERSION: u32 = 4;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/active_path.rs`: what a session's active path read outside its rows.

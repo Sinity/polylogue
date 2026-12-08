@@ -207,6 +207,26 @@ impl WriterSender {
         self.enqueue(group, false, waits)
     }
 
+    /// Holds back the writer's own composition of marked sessions (at batch
+    /// ends, when idle, before a full flush or a derive) until
+    /// [`Self::release_composition`]: a test defers composition as long as
+    /// its arrivals allow.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn hold_composition(&self) {
+        self.index
+            .composition_held
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Lets the writer compose marked sessions again; the next full flush
+    /// composes every one.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn release_composition(&self) {
+        self.index
+            .composition_held
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Tells the index writer that its senders have nothing more on the
     /// way: an open batch commits now instead of waiting for more.
     pub fn nothing_coming(&self) {

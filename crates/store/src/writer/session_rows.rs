@@ -19,15 +19,15 @@ use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
 use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod events;
 mod insert;
 mod links;
 mod messages;
+pub(crate) use events::event_parses;
 #[cfg(test)]
 pub(crate) use events::set_events_per_page;
-pub(crate) use events::{ChangedEvent, event_parses};
 pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,
 };
@@ -114,19 +114,32 @@ pub(crate) fn text_words(message: &Message) -> i64 {
 
 /// Writes the session rows of everything `touched` names; returns the number
 /// of messages composed and the number of message rows written, changed or
-/// removed.
-///
-/// `waiting` names sessions whose whole composition waits for the end of
-/// the writer's batch: what `touched` names of them is composed now, and
-/// the sessions themselves are settled then.
-pub(crate) fn compose(
-    context: &Context<'_>,
-    touched: ChangedNames,
-    waiting: &BTreeSet<String>,
-) -> Result<(u64, u64)> {
+/// removed. What it names in a marked session waits for that session's
+/// composition from marks ([`super::marks`]); the sessions it names whole
+/// are composed from the statements present and their marks removed.
+pub(crate) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<(u64, u64)> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
-    work.run(touched, waiting)?;
+    work.run(touched)?;
     Ok((work.composed, work.written))
+}
+
+/// Composes the group of marked sessions `group` whole from the statements
+/// present, removing their marks: composition from marks
+/// ([`super::marks`]). Returns the messages composed and the marked
+/// sessions outside the group an item of it reaches: when there are any,
+/// the composition is incomplete and the caller undoes it.
+pub(crate) fn compose_group(
+    context: &Context<'_>,
+    group: BTreeSet<String>,
+) -> Result<(u64, BTreeSet<String>)> {
+    let mut work = CompositionWork::new(context, Identities::new(context.tx));
+    work.waited = Some(BTreeSet::new());
+    work.run(ChangedNames {
+        counter: context.counter,
+        whole: group,
+        ..Default::default()
+    })?;
+    Ok((work.composed, work.waited.unwrap_or_default()))
 }
 
 /// The row of a shown session, when it has one.
@@ -282,6 +295,15 @@ struct CompositionWork<'a, 'c> {
     events: BTreeSet<String>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
+    /// Content groups of statements composition took a row from; those
+    /// nothing names any more leave.
+    released_groups: BTreeSet<i64>,
+    /// Which sessions are marked: what they state waits for their
+    /// composition from marks.
+    marks: super::marks::Marks,
+    /// In composition from marks, the marked sessions outside the group an
+    /// item of the group reaches ([`Self::wait_with`]).
+    waited: Option<BTreeSet<String>>,
     /// Messages to compose because a statement of theirs came off the row
     /// of another message, by shown ID.
     displaced: Vec<String>,
@@ -392,6 +414,9 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
             released_texts: BTreeSet::new(),
+            released_groups: BTreeSet::new(),
+            marks: super::marks::Marks::default(),
+            waited: None,
             displaced: Vec::new(),
             composed: 0,
             written: 0,
@@ -405,7 +430,7 @@ impl<'c> CompositionWork<'_, 'c> {
         self.context.tx
     }
 
-    fn run(&mut self, touched: ChangedNames, waiting: &BTreeSet<String>) -> Result<()> {
+    fn run(&mut self, touched: ChangedNames) -> Result<()> {
         let ChangedNames {
             sessions,
             whole,
@@ -418,34 +443,38 @@ impl<'c> CompositionWork<'_, 'c> {
             unpaired,
             released_texts,
             released_groups,
+            released_beside,
             replaced: _,
             inserted,
             counter: _,
             capture_counts_changed: _,
         } = touched;
+        let tx = self.tx();
         // The messages inserted as their own statements show them are
         // written already; what follows composes the other names from
         // every statement present.
         self.written += inserted;
         self.calls.extend(unpaired);
         self.released_texts.extend(released_texts);
+        self.released_groups.extend(released_groups);
         // Sessions composed whole, by the names given when each was named
         // and by the sessions those names are shown as now: every message,
         // event and link stated under their names, and every row they show
         // now, is composed from the statements present, each composed
         // message's calls are paired again, and every summary of the
-        // session starts again from its first row.
+        // session starts again from its first row. Their marks go in this
+        // transaction.
         let mut whole_sessions = BTreeSet::new();
         for stated in &whole {
             whole_sessions.insert(stated.clone());
             whole_sessions.insert(self.ids.session(stated)?);
         }
+        super::marks::unmark(tx, &whole_sessions)?;
+        for session in &whole_sessions {
+            self.marks.cleared(session);
+        }
         let mut message_ids = BTreeMap::<String, WithContentPlace<()>>::new();
-        let mut withdrawn = BTreeSet::<(String, i64, i64)>::new();
         for (message, change) in messages {
-            for (input_pk, chain) in change.withdrawn {
-                withdrawn.insert((message.clone(), input_pk, chain));
-            }
             // A stated ID is shown as itself or, for a copy's statement of
             // it, under the ID it has in the session that records the copy.
             for shown in [self.ids.message(&message)?, message] {
@@ -458,7 +487,7 @@ impl<'c> CompositionWork<'_, 'c> {
         // A session composed whole is read statement by statement, and only
         // the IDs of its messages are kept: each message is composed from
         // its own statements, read when it is composed.
-        let tx = self.tx();
+        let mut background = BTreeSet::new();
         for session in &whole_sessions {
             for stated in self.ids.stated(session)? {
                 messages::each_of_session(tx, &stated, |held| {
@@ -468,6 +497,15 @@ impl<'c> CompositionWork<'_, 'c> {
                         .record((held.stored.group, held.stored.start));
                     Ok(())
                 })?;
+                // Outcomes of its calls stated while it was marked.
+                for call in tx
+                    .prepare_cached(
+                        "SELECT DISTINCT call_id FROM background_outcome WHERE session_id=?1",
+                    )?
+                    .query_map([&stated], |row| row.get::<_, String>(0))?
+                {
+                    background.insert((stated.clone(), call?));
+                }
             }
             if let Some(pk) = self.session_pk(session)? {
                 messages::each_shown_in(tx, pk, |held| {
@@ -492,7 +530,7 @@ impl<'c> CompositionWork<'_, 'c> {
         while !pending.is_empty() {
             for message in std::mem::take(&mut pending) {
                 if composed.insert(message.clone()) {
-                    session_work.extend(self.compose_message(&message, &mut withdrawn)?);
+                    session_work.extend(self.compose_message(&message)?);
                 }
             }
             // Messages whose statements came off another message's row, or
@@ -504,20 +542,33 @@ impl<'c> CompositionWork<'_, 'c> {
                 pending.push(message);
             }
         }
-        self.pair_calls(calls)?;
-        let mut event_work = events;
-        for event in std::mem::take(&mut self.events) {
-            event_work.entry(event).or_default();
+        if self.group_incomplete() {
+            return Ok(());
         }
+        let mut stated_calls = BTreeSet::new();
+        for (session, call) in calls.into_iter().chain(background) {
+            let shown = self.ids.session(&session)?;
+            if !self.marked(&shown)? && !self.marked(&session)? {
+                stated_calls.insert((session, call));
+            }
+        }
+        self.pair_calls(stated_calls)?;
+        let mut event_work = events;
+        event_work.extend(std::mem::take(&mut self.events));
         self.compose_events(event_work, &whole_sessions)?;
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
         }
+        // A group that reaches marked sessions outside it is composed again
+        // with them; this attempt is undone, and settles nothing.
+        if self.group_incomplete() {
+            return Ok(());
+        }
         for session in session_work {
-            // A session waiting to be composed whole may show rows under
-            // names it no longer has: it is settled when it is composed.
-            if !waiting.contains(&session) {
+            // A marked session may show rows under names it no longer has:
+            // it is settled when it is composed.
+            if !self.marked(&session)? {
                 self.settle_session(&session)?;
             }
         }
@@ -535,7 +586,64 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         parses::remove_released_texts(self.tx(), &self.released_texts)?;
-        parses::remove_released_groups(self.tx(), &released_groups)?;
+        for (group, row) in released_beside {
+            if !self.tx().exists(
+                "SELECT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND content_group=?2)",
+                [row, group],
+            )? {
+                self.released_groups.insert(group);
+            }
+        }
+        parses::remove_released_groups(self.tx(), &self.released_groups)?;
+        Ok(())
+    }
+
+    /// Whether composition from marks reached marked sessions outside its
+    /// group ([`Self::wait_with`]).
+    fn group_incomplete(&self) -> bool {
+        self.waited
+            .as_ref()
+            .is_some_and(|waited| !waited.is_empty())
+    }
+
+    /// Whether the shown or stated session `session` is marked: what is
+    /// stated of it waits for its composition from marks.
+    fn marked(&mut self, session: &str) -> Result<bool> {
+        self.marks.of(self.context.tx, session, &BTreeSet::new())
+    }
+
+    /// An item reaches a marked session, so it is left to that session's
+    /// composition. Inside composition from marks the marked sessions it
+    /// reaches are noted in `waited`: they belong to the group being
+    /// composed, which is composed again with them ([`super::marks`]).
+    /// Otherwise the sessions it reaches (those of its statements and of
+    /// its rows) are marked: their rows wait with it, so none of them is
+    /// settled with rows of the item still in it.
+    fn wait_with(
+        &mut self,
+        sessions: impl IntoIterator<Item = String>,
+        rows: impl IntoIterator<Item = i64>,
+    ) -> Result<()> {
+        let tx = self.context.tx;
+        let mut names: BTreeSet<String> = sessions.into_iter().collect();
+        for pk in rows {
+            if let Some(id) =
+                tx.scalar_optional::<String>("SELECT id FROM session WHERE pk=?1", [pk])?
+            {
+                names.insert(id);
+            }
+        }
+        for name in names {
+            let marked = self.marked(&name)?;
+            if let Some(waited) = &mut self.waited {
+                if marked {
+                    waited.insert(name);
+                }
+            } else if !marked {
+                super::marks::mark(tx, std::iter::once(&name))?;
+                self.marks.now_marked(&name);
+            }
+        }
         Ok(())
     }
 
@@ -720,6 +828,14 @@ impl<'c> CompositionWork<'_, 'c> {
             )?
             .query_map([message_pk], |r| <(i64, String)>::try_from(r))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // A group may leave with the blocks that held pieces of it.
+        for group in self
+            .tx()
+            .prepare_cached("SELECT DISTINCT content_group FROM block WHERE message_pk=?1")?
+            .query_map([message_pk], |r| r.get::<_, i64>(0))?
+        {
+            self.released_groups.insert(group?);
+        }
         // A text is held by the block rows that name it.
         for text in self
             .tx()

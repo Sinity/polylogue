@@ -315,6 +315,15 @@ pub(crate) const TABLES: &[ChainTable] = &[
         None,
     ),
     statements(
+        "statement_withdrawn",
+        // A statement on a row its chain withdrew, until composition takes
+        // the row from it.
+        Computed,
+        &[],
+        None,
+        false,
+    ),
+    statements(
         "parse_state",
         // How far the chain is parsed.
         Computed,
@@ -512,7 +521,7 @@ impl Named {
             touch_copy(tx, copy, touched)?;
         }
         for event in self.input_events {
-            touched.events.entry(event).or_default();
+            touched.events.insert(event);
         }
         touched.links.extend(self.links);
         touched.documents.extend(self.documents);

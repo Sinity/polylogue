@@ -32,9 +32,16 @@ pub struct WriterRecord {
     /// thread: those something else also states, or whose own statement
     /// changed.
     pub composed_messages: u64,
-    /// Sessions composed whole as a batch ended, once for each batch that
-    /// named them.
+    /// Session names composed whole by composition from marks.
     pub sessions_composed_whole: u64,
+    /// Groups of marked sessions composed, each in a unit of its own, and
+    /// the most session names one held.
+    pub composition_groups: u64,
+    pub largest_group: u64,
+    /// Group compositions undone because they reached a marked session the
+    /// group was found without, and the time spent finding groups.
+    pub group_retries: u64,
+    pub finding_groups: Duration,
     /// Rows inserted, updated or deleted.
     pub rows: u64,
     /// SQL statements the writer thread finished, and their virtual machine
@@ -86,6 +93,10 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     messages: 0,
     composed_messages: 0,
     sessions_composed_whole: 0,
+    composition_groups: 0,
+    largest_group: 0,
+    group_retries: 0,
+    finding_groups: Duration::ZERO,
     rows: 0,
     statements: 0,
     vm_steps: 0,
@@ -121,7 +132,7 @@ impl WriterRecord {
             "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as stated, {} composed on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
-             {} pages written ({:.2} per message), {} sessions composed whole; parse rows {:.3} s, compose {:.3} s, \
+             {} pages written ({:.2} per message), {} sessions composed whole in {} groups (largest {}, {} composed again, {:.3} s finding them); parse rows {:.3} s, compose {:.3} s, \
              commit {:.3} s; content groups decoded on the writer {} ({:.2} per message), \
              for summaries {}; {} folds read {} session rows; \
              {} borrowed folds read {} rows; \
@@ -146,6 +157,10 @@ impl WriterRecord {
             self.pages_written,
             per(self.pages_written),
             self.sessions_composed_whole,
+            self.composition_groups,
+            self.largest_group,
+            self.group_retries,
+            self.finding_groups.as_secs_f64(),
             self.parse_rows.as_secs_f64(),
             self.compose.as_secs_f64(),
             self.commit.as_secs_f64(),
@@ -293,9 +308,33 @@ pub(super) enum Ended {
     Idle = 6,
 }
 
-/// A batch's end composed `sessions` whole.
-pub(super) fn composed_whole(sessions: usize) {
-    RECORD.locked().sessions_composed_whole += sessions as u64;
+/// The groups composed from marks in this process: (groups, largest,
+/// composed again).
+#[cfg(test)]
+pub(super) fn groups() -> (u64, u64, u64) {
+    let record = RECORD.locked();
+    (
+        record.composition_groups,
+        record.largest_group,
+        record.group_retries,
+    )
+}
+
+/// A group composition reached a marked session outside the group found
+/// for it, after `finding` spent finding the group.
+pub(super) fn group_found(finding: Duration, retried: bool) {
+    let mut record = RECORD.locked();
+    record.finding_groups += finding;
+    record.group_retries += u64::from(retried);
+}
+
+/// Composition from marks composed a group of `sessions` session names
+/// whole.
+pub(super) fn composed_group(sessions: usize) {
+    let mut record = RECORD.locked();
+    record.sessions_composed_whole += sessions as u64;
+    record.composition_groups += 1;
+    record.largest_group = record.largest_group.max(sessions as u64);
 }
 
 pub(super) fn batch_ended(by: Ended) {

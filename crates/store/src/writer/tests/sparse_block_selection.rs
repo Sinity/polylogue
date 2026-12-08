@@ -58,6 +58,8 @@ fn write(w: &TestArchive, mut batch: Batch) {
     }
     batch.observation = None;
     w.writer.send(batch).unwrap();
+    // Nothing else is coming: the sessions it marked are composed.
+    w.writer.nothing_coming();
     let report = w.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     // Statements that each hold some of a message's blocks are kept apart

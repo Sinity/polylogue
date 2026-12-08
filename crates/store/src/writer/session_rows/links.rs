@@ -28,12 +28,13 @@ impl CompositionWork<'_, '_> {
                 Option<String>,
                 Option<String>,
             ) = serde_json::from_slice(&statement)?;
-            relations.insert((
-                self.ids.session(&parent)?,
-                self.ids.session(&child)?,
-                kind,
-                reason,
-            ));
+            let (parent, child) = (self.ids.session(&parent)?, self.ids.session(&child)?);
+            // A relation of a marked session waits for its composition
+            // from marks.
+            if self.marked(&parent)? || self.marked(&child)? {
+                continue;
+            }
+            relations.insert((parent, child, kind, reason));
         }
         for session in whole {
             for stated in self.ids.stated(session)? {

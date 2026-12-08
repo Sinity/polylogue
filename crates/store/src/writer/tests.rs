@@ -8,7 +8,8 @@ use polylogue_model::{
 
 impl WriterSender {
     /// Replaces one chain's parsed rows in one index transaction and waits
-    /// for its commit, as a replacement's `end` does.
+    /// for its commit, as a replacement's `end` does, and for the
+    /// composition of the sessions it marked.
     pub(crate) fn replace_chain(
         &self,
         input: InputKey,
@@ -18,7 +19,12 @@ impl WriterSender {
     ) -> Result<u64> {
         let (reply, wait) = sync_channel(1);
         self.send_chain(input, chain, length, parse, reply)?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        let composed = wait.recv().map_err(|_| StoreError::WriterGone)??;
+        // Nothing else is coming: the sessions it marked are composed
+        // before the next read.
+        self.nothing_coming();
+        self.flush_rows()?;
+        Ok(composed)
     }
 }
 
@@ -28,6 +34,7 @@ mod arrival_orders;
 mod batches;
 mod build_upkeep;
 mod capture_commits;
+mod composition_marks;
 mod empty_source;
 mod event_statements;
 mod extent_checkpoint;
@@ -57,6 +64,9 @@ mod usage_range;
 mod whole_session_memory;
 mod written_text;
 
+/// Writes a step's rows as a unit of its own and composes the sessions it
+/// marked, as the writer does when nothing else is coming. Returns the
+/// messages composed.
 fn write_test_rows(
     tx: &Connection,
     batch: &Batch,
@@ -64,19 +74,27 @@ fn write_test_rows(
     chain: i64,
     counter: i64,
 ) -> Result<u64> {
-    write_test_rows_as_a_unit(tx, batch, step, chain, counter, None)
+    let (written, _) = write_test_rows_as_a_unit(tx, batch, step, chain, counter)?;
+    let marked = marks::marked(tx)?;
+    Ok(written
+        + if marked.is_empty() {
+            0
+        } else {
+            let (composed, waited) = rows::compose_group(tx, marked, counter)?;
+            assert!(waited.is_empty(), "every marked session is in the group");
+            composed
+        })
 }
 
-/// Writes a step's rows as one unit: by itself, or inside a batch whose
-/// units name sessions for whole composition in `batch_whole`.
+/// Writes a step's rows as one unit; returns the messages composed and the
+/// sessions it marked.
 fn write_test_rows_as_a_unit(
     tx: &Connection,
     batch: &Batch,
     step: &ParsePart,
     chain: i64,
     counter: i64,
-    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
-) -> Result<u64> {
+) -> Result<(u64, std::collections::BTreeSet<String>)> {
     let mut batch = batch.clone();
     batch.parse = vec![step.clone()];
     batch.parse[0].prepare();
@@ -96,8 +114,8 @@ fn write_test_rows_as_a_unit(
         },
         &mut touched,
     )?;
-    let (written, _) = rows::finish(tx, touched, &changes, counter, batch_whole)?;
-    Ok(written)
+    let (written, _, named) = rows::finish(tx, touched, &changes, counter)?;
+    Ok((written, named))
 }
 
 /// Attachment references in a test step name only bytes the index's
@@ -129,6 +147,30 @@ struct TestArchive {
 }
 
 impl TestArchive {
+    /// The writer stopped and started again on the same archive and index,
+    /// as after a crash between commits.
+    fn restarted(self) -> Self {
+        let Self {
+            mut writer,
+            _lock,
+            archive,
+            _dir,
+        } = self;
+        writer.stop();
+        drop(writer);
+        let root = archive.root.clone();
+        drop(archive);
+        drop(_lock);
+        let (archive, lock) = Archive::open_or_create(&root).unwrap();
+        let writer = Writer::start(&archive).unwrap();
+        Self {
+            writer,
+            _lock: lock,
+            archive,
+            _dir,
+        }
+    }
+
     /// The archive opened again without its index file, so it starts with
     /// an empty index that the ordinary writer fills.
     fn reopened_without_index(self) -> Self {
@@ -173,12 +215,18 @@ impl TestArchive {
         } else {
             Vec::new()
         };
-        self.writer
+        let stored = self
+            .writer
             .store_group(vec![crate::staging::PreparedBatch { batch, files }])?
             .into_iter()
             .next()
             .expect("one source parse")
-            .map(|committed| committed.stored)
+            .map(|committed| committed.stored);
+        // Nothing else is coming, as when a capture's parse ends: the
+        // sessions it marked are composed before the next read.
+        self.writer.nothing_coming();
+        self.writer.flush_rows()?;
+        stored
     }
 
     /// Separate storing the bytes from queued parsing when a test observes asynchronous work.
