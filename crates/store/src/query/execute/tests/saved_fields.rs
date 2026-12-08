@@ -358,6 +358,63 @@ fn judged_unknown_includes_an_unjudged_revision() {
     );
 }
 
+/// A native ID, a prefix of one and an `origin:prefix` each name their
+/// session through the index on session IDs: resolving one costs the same
+/// however many sessions there are.
+#[test]
+fn an_id_prefix_names_its_session_without_reading_the_others() {
+    let mut work = Vec::new();
+    for sessions in [48, 384] {
+        let mut f = WriterArchive::new();
+        for n in 0..sessions {
+            let id = format!("test:{n:08x}-0000-4000-8000-000000000000");
+            f.write_session(
+                session_of(&id),
+                vec![said(&id, &format!("{id}-m"), Role::User, 1_000, "recorded")],
+            );
+        }
+        let mut opts = all_columns_options();
+        opts.fields = vec!["id".into()];
+        opts.page_size = Some(100);
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut steps = Vec::new();
+        for query in [
+            "sessions where 0000002a",
+            "sessions where 0000002a-0000-4000-8000-000000000000",
+            "sessions where test:0000002a",
+        ] {
+            let program = crate::query::compile(query, &opts).unwrap();
+            let (rows, took) =
+                super::search::counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["test:0000002a-0000-4000-8000-000000000000"],
+                "{query}"
+            );
+            steps.push(took);
+        }
+        // A prefix two sessions share names neither.
+        let shared = crate::query::compile("sessions where 0000002", &opts);
+        assert!(
+            shared.is_err() || {
+                let program = shared.unwrap();
+                reader.query_page(&program, None).is_err()
+                    || reader.query_page(&program, None).unwrap().rows.len() != 1
+            }
+        );
+        work.push(steps);
+    }
+    for query in 0..3 {
+        assert!(
+            work[1][query] * 2 < work[0][query] * 3,
+            "48 to 384 sessions: {work:?}"
+        );
+    }
+}
+
 /// Whether a session ends open reads that session's calls: not its other
 /// messages, and not the open calls of other sessions. The index holds no
 /// planner statistics here, as a served index holds none.
