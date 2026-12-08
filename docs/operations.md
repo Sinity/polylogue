@@ -22,7 +22,7 @@ Format checks leave every archive file intact; the only changes an open makes to
 
 **Readiness.** With `Type=notify` the daemon signals readiness once the socket responds to a liveness request, before catching up. The connection's thread responds without a reader or any cache, so a vector load or a full reader pool never delays readiness or the watchdog. Catching up is shown as work in `status`, never as unavailability.
 
-**Stages.** Opening and stopping each run as named stages. Each stage's end is logged with its duration (`opening: starting the writer took 0.412 s`), and the service manager's status line names the stage in progress (`Opening: starting the writer`, `Stopping: engine drain`); while serving it reads `Serving`, followed by the headline of `status` while work runs. A stage still running after 10 s is logged every 10 s with what each busy thread is doing and the statements it has run for more than a second, which names what the stage waits on. While opening, the daemon extends the service manager's start timeout by 60 s every 10 s, so a long open never times out while the process reports, and one that stops reporting does. Every logged duration is in seconds with three decimals.
+**Stages.** Opening and stopping each run as named stages. Each stage's end is logged with its duration (`opening: starting the writer took 0.412 s`), and the service manager's status line names the stage in progress (`Opening: starting the writer`, `Stopping: engine drain`); while serving it reads `Serving`, followed by the headline of `status` while work runs or something needs attention. A stage still running after 10 s is logged every 10 s with what each busy thread is doing and the statements it has run for more than a second, which names what the stage waits on. While opening, the daemon extends the service manager's start timeout by 60 s every 10 s, so a long open never times out while the process reports, and one that stops reporting does. Every logged duration is in seconds with three decimals.
 
 The daemon and hosted-session sockets appear at their public paths only after they listen. Clients waiting for archive opening observe socket publication and closure of the archive's writer lock, bounded by the caller's deadline. A failed open releases that wait even without a deadline. Hosted-session startup observes socket publication or child exit; its deadline stops the pending host's process group, and the same reaper owns the child through startup and the running session. These waits use filesystem and process notifications rather than timed connection retries.
 
@@ -177,7 +177,7 @@ A request needing vectors extends the newest held set to its snapshot revision i
 
 ### What it shows
 
-The view prints a headline and then sections, each left out when it has nothing to say:
+The view prints a headline and then sections, each left out when it has nothing to say. The daemon composes the headline once and the reply carries it as `headline`, so the terminal's start screen, `status --line`, the web's Home, an agent reading `status` over MCP and the service manager's status line say the same thing and none works it out from the sections: `state` (`up_to_date`, `working`, `problem` or `not_read_yet`), `words` (the first problem, the work running with its time left, why there are no figures yet, or `up to date`), `problems` (what needs attention: the reply's degraded reasons and notes less the unfinished work, which `missing` and `work` report with their progress) and `line` (the one-line form below). A view adds only what depends on its reader: the terminal appends when the folders were last checked in its zone and `(+N more under PROBLEMS)`. The sections' facts are the reply's own fields (`work`, `time_left`, `missing`, `running`, `quota`, `notices`, `store`, `files`, `origins`).
 
 | Section | What it answers |
 |---|---|
@@ -224,7 +224,7 @@ The overall estimate takes the longest of the overlapping stages, soonest agains
 
 `--line` cannot be combined with `--vectors` or `--verify`. `--manifest` and `--index` require `--verify` and exclude each other. MCP and HTTP accept ordinary status and explicit vector counts, but refuse verification before reading stored bytes or creating a manifest.
 
-**`--line`** prints one line for status bars, within its 30 ms budget and with no read at answer time: the headline's words, the running and waiting counts with the longest wait, and each measured subscription window grouped by tool (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`). A window not measured is left out of the line; `--json` carries it with its reason.
+**`--line`** prints one line for status bars, within its 30 ms budget and with no read at answer time: the headline's words (with `(+N more)` after the first of several problems), the running and waiting counts with the longest wait, and each measured subscription window grouped by tool (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`). It is the reply's `headline.line`, which every surface's status reply carries. A window not measured is left out of the line; `--json` carries it with its reason.
 
 **`--wait D`** returns once the reply's `missing` list is empty or the time passes; `--after-changes N` first waits for N committed changes.
 

@@ -5,6 +5,7 @@ use crate::protocol::status::{
     CacheSummary, FiguresFrom, NotReadSince, PendingWrites, Prices, Version,
 };
 use polylogue_model::Timestamp;
+use polylogue_model::missing::{Missing, MissingKind};
 use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Record;
 use polylogue_store::read::{FileCount, FileCounts, FileState, SideFiles};
@@ -34,6 +35,13 @@ fn record(ms: i64, priority: Priority, text: &str) -> Record {
 /// A daemon that has caught up, with no figures read yet.
 fn answer() -> Answer {
     Answer {
+        // Each test's view composes the headline of the reply it draws.
+        headline: crate::protocol::status::Headline {
+            state: crate::protocol::status::HeadlineState::UpToDate,
+            words: "up to date".into(),
+            problems: Vec::new(),
+            line: "up to date".into(),
+        },
         archive: Some("/home/op/archive".into()),
         socket: None,
         web: None,
@@ -184,6 +192,20 @@ fn view(style: TextStyle) -> View<'static> {
         whole_log: false,
         details: false,
     }
+}
+
+/// The view of the reply the daemon finishes with these degraded reasons:
+/// it composes the headline from them, and the view draws it.
+fn render(status: &Answer, reasons: &[String], view: &View<'_>) -> String {
+    let mut status: Answer = serde_json::from_value(serde_json::to_value(status).unwrap()).unwrap();
+    status.headline =
+        crate::daemon::service::headline_of(&status, reasons.iter().cloned(), view.now_ms);
+    super::render(&status, view)
+}
+
+/// `status --line` of the reply the daemon finishes with these reasons.
+fn line(status: &Answer, reasons: &[String], now_ms: i64) -> String {
+    crate::daemon::service::headline_of(status, reasons.iter().cloned(), now_ms).line
 }
 
 /// The view, with the reply's degraded reasons as the daemon gives them:

@@ -60,8 +60,57 @@ pub struct WebListener {
     pub certificate_problem: Option<String>,
 }
 
+polylogue_model::stored_names! {
+    /// What the headline reports.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HeadlineState {
+        /// Everything found so far is read.
+        UpToDate => "up_to_date",
+        /// Work that ends by itself is running.
+        Working => "working",
+        /// Something needs attention; `problems` lists it.
+        Problem => "problem",
+        /// The archive's figures are not read yet.
+        NotReadYet => "not_read_yet",
+    }
+}
+
+/// Where things stand, said once for every client: the start screen's first
+/// line, `status --line`, the web's Home and the service manager's status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Headline {
+    pub state: HeadlineState,
+    /// The first problem, the work running with its time left, why there
+    /// are no figures yet, or `up to date`.
+    pub words: String,
+    /// What needs attention, the first being `words` when the state is a
+    /// problem: the reply's degraded reasons and notes less the unfinished
+    /// work, which `missing` and `work` report with their progress.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+    /// `status --line`: the headline's words, the running and waiting
+    /// counts, and each measured subscription window by tool
+    /// (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`).
+    pub line: String,
+}
+
+impl Headline {
+    /// The words as a one-line form says them: with how many problems
+    /// follow the first.
+    pub fn in_a_line(&self) -> String {
+        match (self.state, self.problems.len()) {
+            (HeadlineState::Problem, more @ 2..) => {
+                format!("{} (+{} more)", self.words, more - 1)
+            }
+            _ => self.words.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Answer {
+    /// Where things stand in one line; the sections below hold the facts.
+    pub headline: Headline,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<PathBuf>,
     /// The daemon's socket in its runtime directory, where a client sends
