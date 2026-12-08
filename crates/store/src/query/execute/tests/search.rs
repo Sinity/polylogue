@@ -1035,6 +1035,68 @@ fn several_output_terms_read_one_hit_list_however_common_a_word_is() {
     );
 }
 
+/// A scope of a few hundred blocks drives the search whatever lies outside
+/// it: the planning probe counts occurrences up to a multiple of the scope
+/// and reads no block or message row to do it, and the plan it picks reads
+/// the scope. Neither follows the number of hits elsewhere.
+#[test]
+fn a_mid_sized_scope_costs_the_same_however_many_hits_lie_outside_it() {
+    let query = "messages where needle repo:project";
+    let program = crate::query::compile(query, &options_for_search()).unwrap();
+    let mut work = Vec::new();
+    for outside in [3000, 12_000] {
+        let mut fixture = WriterArchive::new();
+        let mut session = session_of("test:project", SessionKind::Main);
+        session.repo = Some("/work/project".into());
+        let messages = (0..300)
+            .map(|n| {
+                said(
+                    "test:project",
+                    &format!("test:plain-{n:03}"),
+                    Role::Assistant,
+                    Some(1000),
+                    "unrelated history",
+                )
+            })
+            .chain([said(
+                "test:project",
+                "test:inside",
+                Role::Assistant,
+                Some(3000),
+                "needle",
+            )])
+            .collect();
+        fixture.write_session(session, messages);
+        fixture.write_session(
+            session_of("test:outside", SessionKind::Main),
+            (0..outside)
+                .map(|n| {
+                    said(
+                        "test:outside",
+                        &format!("test:outside-{n:05}"),
+                        Role::Assistant,
+                        Some(1000),
+                        &format!("needle token{n:05}"),
+                    )
+                })
+                .collect(),
+        );
+        analyze(&fixture);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let (page, steps) = counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+        assert_eq!(
+            page.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+            ["test:inside"]
+        );
+        work.push(steps);
+    }
+    assert!(
+        work[1] * 2 < work[0] * 3,
+        "3,000 to 12,000 hits outside the scope: {work:?}"
+    );
+}
+
 #[test]
 fn ranked_pages_do_not_repeat_many_hit_sessions() {
     for output in [false, true] {

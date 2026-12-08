@@ -5,7 +5,16 @@ use crate::query::fields::STRUCTURAL_KINDS;
 use rusqlite::params;
 
 const SMALL_SCOPE: u64 = 256;
-const SCOPE_ADVANTAGE: u64 = 64;
+/// The scope drives while the word's block occurrences outnumber its text
+/// blocks by more than this: reading a scope block (its row and a probe of
+/// each full-text file) costs several times one hit's lookups.
+const SCOPE_ADVANTAGE: u64 = 8;
+/// A scope of more text blocks than this never drives: its plan reads every
+/// one of them, so past this size the index, which stops at a full page,
+/// is the bounded choice. It also bounds the planning probe, which reads at
+/// most this many scope blocks and `SCOPE_ADVANTAGE` times as many
+/// occurrences.
+const SCOPE_BOUND: u64 = 4096;
 
 impl Reader<'_> {
     pub(super) fn snippet_hits(
@@ -85,10 +94,12 @@ impl Reader<'_> {
         recent: bool,
     ) -> Result<SearchDriver> {
         let conn = self.conn()?;
-        let (kinds, writer) = parts(index);
+        // Every block holding a matching text, read from the index on
+        // block texts alone: counting them must stay cheaper than the plan
+        // it chooses, so no block or message row is read to drop the few
+        // occurrences the search itself will not use.
         let mut indexed = conn.prepare_cached(&format!(
-            "SELECT b.pk FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id \
-             CROSS JOIN message m ON m.pk=b.message_pk WHERE b.kind IN ({kinds}){writer}",
+            "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id",
             matching_texts(index, "?1")
         ))?;
         let mut index_rows = indexed.query([fts])?;
@@ -129,6 +140,9 @@ impl Reader<'_> {
                 return Ok(SearchDriver::Scope);
             }
             blocks += 1;
+            if blocks > SCOPE_BOUND {
+                return Ok(SearchDriver::Index);
+            }
         }
     }
 }

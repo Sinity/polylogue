@@ -30,15 +30,15 @@ Command, verb and unit names and saved query names are not searched as plain wor
 
 ## The search leg
 
-The compiler emits the non-text conditions as a filter plan plus a **search leg** (index, match expression, whether rank and order are needed). A word matching at most 256 eligible block occurrences uses the index directly. For larger index legs, the store chooses among three plans:
+The compiler emits the non-text conditions as a filter plan plus a **search leg** (index, match expression, whether rank and order are needed). A word matching at most 256 block occurrences uses the index directly. For larger index legs, the store chooses among three plans:
 
-- **scope drives** when the non-text scope has at most 256 text blocks, or 64 times its block count is below the word's document frequency;
+- **scope drives** when the non-text scope has at most 256 text blocks, or at most 4,096 and 8 times its block count is below the word's block occurrences. A larger scope never drives: its plan reads every one of its blocks, while the index stops at a full page;
 - **the index drives** otherwise: rank inside the index, filter by scope in rank order, and fetch rank batches of doubling size until the page is full, reading ties through;
 - **recency drives** for a recency order with a frequent word: walk the newest sessions' blocks newest first, checking each text.
 
 All three return the same rows in the same order. Rows are joined to blocks, messages and sessions only for the page and what fills it. The index prefix is combined into each parent row's best score before the cursor applies, so weaker later hits cannot reintroduce an earlier row. Prefix aggregation uses bounded temporary storage; cursors carry only order values.
 
-For this cost decision, the word's frequency counts eligible block occurrences before the non-text scope, including every block that shares an indexed text. The full-text vocabulary counts distinct stored texts; it can make a body repeated across thousands of messages look rare and underestimate expansion work. The store first checks for a rare index leg, so deciding a cheap search does not require walking a large scope with few eligible blocks. Otherwise it probes scope blocks and matching block occurrences together, stopping as soon as the 256-block or 64-to-one comparison is decided. The probe stores no prefix and changes only the physical plan.
+For this cost decision, the word's frequency counts block occurrences before the non-text scope, including every block that shares an indexed text. The full-text vocabulary counts distinct stored texts; it can make a body repeated across thousands of messages look rare and underestimate expansion work. Occurrences are counted in the index on block texts alone, without reading a block or message row, so the count includes the few blocks the search will not use and the probe stays cheaper than either plan. The store first checks for a rare index leg, so deciding a cheap search does not require walking a large scope with few eligible blocks. Otherwise it probes scope blocks and matching block occurrences together, stopping as soon as the 256-block, 8-to-one or 4,096-block comparison is decided: the probe reads at most 4,096 scope blocks and eight times as many occurrences, whatever the archive holds. The probe stores no prefix and changes only the physical plan.
 
 When scope drives a batch of snippets, eligible block identities are computed and stored once for the text probes and source selection. The planning probe streams those identities so deciding the plan does not first read the whole scope.
 
