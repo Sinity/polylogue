@@ -240,9 +240,50 @@ fn a_captured_parent_deadline_is_not_renewed_during_dispatch_wait() {
     assert_eq!(error.code.as_deref(), Some("deadline_exceeded"));
 }
 
+/// Only a caller's `x-polylogue-deadline-ms` header gives a request an outer
+/// bound; a request without one has none, whatever default it is run under.
 #[test]
-fn no_outer_header_does_not_supply_a_default_parent_for_a_null_request() {
-    assert!(caller(Default::default(), None).outer_deadline.is_none());
+fn a_request_has_an_outer_deadline_only_when_its_header_names_one() {
+    use tower::ServiceExt;
+    let daemon = crate::test_daemon::start("synthetic outer deadline");
+    let web = web(&daemon);
+    let probe = axum::Router::new()
+        .route(
+            "/api/v1/probe",
+            axum::routing::get(
+                |axum::Extension(lifetime): axum::Extension<Lifetime>| async move {
+                    lifetime.outer_deadline.is_some().to_string()
+                },
+            ),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&web),
+            super::super::guard,
+        ));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let outer_deadline_seen = |deadline: Option<i64>| {
+        let mut request = axum::http::Request::get("/api/v1/probe")
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::AUTHORIZATION, "Bearer synthetic");
+        if let Some(deadline) = deadline {
+            request = request.header("x-polylogue-deadline-ms", deadline.to_string());
+        }
+        let response = runtime
+            .block_on(
+                probe
+                    .clone()
+                    .oneshot(request.body(axum::body::Body::empty()).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = runtime
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    assert_eq!(outer_deadline_seen(None), "false");
+    let in_a_minute = jiff::Timestamp::now().as_millisecond() + 60_000;
+    assert_eq!(outer_deadline_seen(Some(in_a_minute)), "true");
 }
 
 #[test]
