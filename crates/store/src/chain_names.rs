@@ -18,6 +18,10 @@ pub struct ChainRows {
     conn: Connection,
     input_pk: i64,
     chain: i64,
+    /// Where the parse stood when these were opened. The run reading on
+    /// from there commits its own rows meanwhile, and keeps them itself:
+    /// counts here are of the rows before it.
+    cursor: i64,
     has_aliases: Option<bool>,
     _files: Arc<IndexFiles>,
 }
@@ -50,6 +54,7 @@ impl ChainRows {
             conn,
             input_pk,
             chain,
+            cursor,
             has_aliases: None,
             _files: files,
         }))
@@ -175,9 +180,10 @@ impl ChainRows {
                 "SELECT count(*) FROM message_parse
                  WHERE input_pk=?1 AND chain=?2 AND content_name=?3 AND source_start<?4",
             )?
-            .query_row(params![self.input_pk, self.chain, name, before], |row| {
-                row.get(0)
-            })?;
+            .query_row(
+                params![self.input_pk, self.chain, name, before.min(self.cursor)],
+                |row| row.get(0),
+            )?;
         Ok(count as u64)
     }
 }

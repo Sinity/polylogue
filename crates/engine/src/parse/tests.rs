@@ -794,3 +794,47 @@ fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
         (Kind::Export, true, true, 1_000)
     );
 }
+
+/// docs/archive.md, Parses: an append read in several parts numbers its
+/// equal content-named messages after the committed ones without gaps,
+/// although its own earlier parts commit while it reads on.
+#[test]
+fn an_append_in_several_parts_numbers_equal_content_named_messages_without_gaps() {
+    let home = ClaudeHome::new();
+    let unnamed = |text: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"user","sessionId":"unnamed","timestamp":"2026-03-01T10:00:00Z",
+                "message":{"role":"user","content":text}})
+        )
+    };
+    home.append("unnamed.jsonl", &unnamed("same words"));
+    {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+    }
+    let mut appended = String::new();
+    for n in 0..8 {
+        appended += &unnamed(&format!("other words {n} {}", "x".repeat(400)));
+        appended += &unnamed("same words");
+    }
+    home.append("unnamed.jsonl", &appended);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 512);
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    let reader = engine.reads.reader().unwrap();
+    let ids: Vec<String> = reader
+        .messages(
+            &polylogue_model::SessionId::parse("claude-code:unnamed").unwrap(),
+            false,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.text() == "same words")
+        .map(|m| m.id.native().as_str().to_owned())
+        .collect();
+    let (name, _) = ids[0].rsplit_once('-').unwrap();
+    let expected: Vec<String> = (0..9).map(|n| format!("{name}-{n}")).collect();
+    assert_eq!(ids, expected);
+}
