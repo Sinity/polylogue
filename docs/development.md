@@ -64,7 +64,7 @@ cargo xtask run --root "$dev_root" --watch
 
 Put a representative source file in the printed home. Use the printed CLI
 path from a second terminal to read the conversation, or open the printed web
-address. Reuse `"$dev_root"` to keep the archive and inputs across restarts.
+address. Reuse `"$dev_root"` to keep the archive and inputs across restarts. The printed `archive:` line is the archive the started daemon reports serving. The root's `config/polylogue/polylogue.toml` is written only when missing; if one already there sends the daemon to another archive, a `note:` line under it says which file, why, and the `archive = ` line that serves the root's own.
 Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
 through `PATH`, sets home, XDG, source and temporary directories under the
 root, and chooses a free web port.
