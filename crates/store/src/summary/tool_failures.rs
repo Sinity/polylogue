@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 pub(super) const SUMMARY: Summary = Summary {
     name: "tool_failures",
     version: Version::Rules(1),
-    kind: Kind::AfterMarks(compute),
+    kind: Kind::AfterUnordered(compute),
 };
 
 /// Reads only the post-mark call population, in the same snapshot as the

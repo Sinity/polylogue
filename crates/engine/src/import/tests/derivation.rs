@@ -60,14 +60,14 @@ fn unrelated_reading(engine: &Engine, home: &ClaudeHome) {
     assert_eq!(home.count("SELECT COUNT(*) AS n FROM summary_pending"), 1);
 }
 
-/// Observe whether the caller returned while the derive wave was held. Always
+/// Observe whether the caller returned while the derive step was held. Always
 /// release it, so the old blocking behaviour fails an annotation instead of
 /// leaving the test's engine waiting forever.
 fn held_derivation(engine: &Engine) -> (Sender<()>, std::thread::JoinHandle<bool>) {
-    let pause = engine.writer.pause_derive_for_test();
+    let pause = engine.writer.pause_summary_for_test();
     let (returned, receive) = channel();
     let held = std::thread::spawn(move || {
-        pause.wait().expect("derivation reached its computed wave");
+        pause.wait().expect("derivation reached its computed step");
         let returned_while_held = receive.recv_timeout(Duration::from_secs(1)).is_ok();
         pause.release();
         returned_while_held
@@ -99,7 +99,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     let blobs = home.count("SELECT COUNT(*) AS n FROM inputs.blob");
 
     let repeat = import(&mut engine, &path);
-    // The wave remains held while the caller sees the durable pending state.
+    // The step remains held while the caller sees the durable pending state.
     let pending = details_pending(&home);
     let _ = returned.send(());
     assert!(
@@ -109,11 +109,11 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     assert!(repeat.work.errors.is_empty(), "{repeat:?}");
     assert_eq!(repeat.already_stored, [path]);
     assert!(repeat.imported.is_empty(), "{repeat:?}");
-    assert!(repeat.work.derivation_pending, "{repeat:?}");
+    assert!(repeat.work.summaries_pending, "{repeat:?}");
     assert_eq!(repeat.work.inputs_seen, 0, "{repeat:?}");
     assert_eq!(repeat.work.bytes_read, 0, "{repeat:?}");
     assert_eq!(repeat.work.bytes_stored, 0, "{repeat:?}");
-    assert_eq!(repeat.work.sessions_derived, 0, "{repeat:?}");
+    assert_eq!(repeat.work.sessions_summarized, 0, "{repeat:?}");
     assert!(pending);
     assert_eq!(
         home.count("SELECT COUNT(*) AS n FROM inputs.revision"),
@@ -132,14 +132,14 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     }
     assert_eq!(home.count("SELECT COUNT(*) AS n FROM summary_pending"), 0);
     let current = import(&mut engine, &repeat.already_stored[0]);
-    assert!(!current.work.derivation_pending, "{current:?}");
+    assert!(!current.work.summaries_pending, "{current:?}");
 }
 
-/// The summary worker runs after every commit, so an unrelated wave can be in
+/// The summary worker runs after every commit, so an unrelated step can be in
 /// progress when an import asks for its own sessions' summaries. A reader's
 /// request is answered before the next session of the pass in progress
-/// (`store/src/writer/derive_thread.rs`): the import waits for at most that
-/// wave, then gets its summaries, and does not wait for the rest of the
+/// (`store/src/writer/summary_thread.rs`): the import waits for at most that
+/// step, then gets its summaries, and does not wait for the rest of the
 /// unrelated work.
 #[test]
 fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
@@ -150,11 +150,11 @@ fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
     assert!(initial.work.errors.is_empty(), "{initial:?}");
-    // The unrelated wave is held while it is computed, then released after
-    // a while, as a slow wave would be.
-    let pause = engine.writer.pause_derive_for_test();
+    // The unrelated step is held while it is computed, then released after
+    // a while, as a slow step would be.
+    let pause = engine.writer.pause_summary_for_test();
     let slow_wave = std::thread::spawn(move || {
-        pause.wait().expect("derivation reached its computed wave");
+        pause.wait().expect("derivation reached its computed step");
         std::thread::sleep(Duration::from_millis(200));
         pause.release();
     });

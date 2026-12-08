@@ -363,7 +363,9 @@ impl WriterArchive {
             let input = input_key(&session);
             self.write_from_underived(&input, session, messages);
         }
-        self.writer.derive().expect("derive the generated sessions");
+        self.writer
+            .summarize()
+            .expect("derive the generated sessions");
     }
 
     /// Observe message revisions from a source that repeats snapshots. Plain
@@ -401,7 +403,7 @@ impl WriterArchive {
         snapshot_from: Option<u64>,
     ) {
         self.write_rows(input, s, messages, snapshot_from, true);
-        self.writer.derive().expect("derive");
+        self.writer.summarize().expect("summarize");
     }
 
     /// As [`WriterArchive::write`], leaving the session behind: the derive

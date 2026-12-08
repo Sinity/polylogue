@@ -28,7 +28,7 @@ fn stage_seconds_keeps_its_names_and_order() {
             "writer",
             "commit",
             "sync",
-            "derive",
+            "summarize",
         ]
     );
 }

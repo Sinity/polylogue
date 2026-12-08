@@ -1834,7 +1834,7 @@ fn since_seen_returns_a_session_whose_live_or_derived_counter_passed_the_mark() 
         ))
         .unwrap();
     assert!(ids(&archive).is_empty());
-    // A live-state change or a derive pass after the mark makes the session
+    // A live-state change or a summary pass after the mark makes the session
     // changed again (docs/live-sessions.md: live-state changes are session
     // changes on the change feed).
     let index = crate::archive::open_write(&archive.archive.index_db(), 16).unwrap();

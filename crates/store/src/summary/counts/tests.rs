@@ -320,7 +320,7 @@ fn append_update_equals_full_recompute() {
         2,
     );
     assert!(w.offset() > offset);
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     check(&w, "compaction and new marker");
     // A rewrite: a snapshot replaces the answer's text.
     w.write_snapshot("s", vec![answer(1, 2_000, "a longer replacement answer")]);

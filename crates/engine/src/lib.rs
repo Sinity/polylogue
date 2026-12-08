@@ -420,10 +420,10 @@ pub struct Report {
     pub archive_write: polylogue_store::ArchiveWriteWork,
     pub messages_written: u64,
     /// Sessions whose summaries were computed while a caller waited.
-    pub sessions_derived: u64,
+    pub sessions_summarized: u64,
     /// An import left previously queued derived values to the background worker.
     #[serde(default)]
-    pub derivation_pending: bool,
+    pub summaries_pending: bool,
     pub seconds: f64,
     /// Each stage's name and total seconds, in order of first use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -456,8 +456,8 @@ impl Report {
         self.blobs_deduplicated += next.blobs_deduplicated;
         self.archive_write.add(next.archive_write);
         self.messages_written += next.messages_written;
-        self.sessions_derived += next.sessions_derived;
-        self.derivation_pending = next.derivation_pending;
+        self.sessions_summarized += next.sessions_summarized;
+        self.summaries_pending = next.summaries_pending;
         self.seconds += next.seconds;
         for root in next.unreadable_roots {
             if !self.unreadable_roots.contains(&root) {

@@ -47,7 +47,7 @@ fn duration_outside_sql_integer_range_stays_exact() {
                     Some(&SOURCE_RECORD),
                 )
                 .unwrap();
-            archive.writer.derive().unwrap();
+            archive.writer.summarize().unwrap();
             let pool = ReadPool::open(&archive.archive).unwrap();
             let reader = pool.reader().unwrap();
             let rows = reader.query("SELECT reported_duration_ms AS duration,result_message_id IS NOT NULL AS paired FROM tool_call WHERE call_id='t1'",&[]).unwrap();
@@ -106,7 +106,7 @@ fn oversized_background_duration_keeps_the_stored_result() {
             output_file: None,
         });
     archive.store_reading(update, Some(&SOURCE_RECORD)).unwrap();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let pool = ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     assert!(

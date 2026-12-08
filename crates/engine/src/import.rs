@@ -197,7 +197,7 @@ impl Engine {
             self.read_import_outcome(&stored_packages, &mut report)?;
             // The writer's summary worker computes the imported sessions'
             // summaries beside their parses, newest first.
-            report.work.derivation_pending = self.writer.summaries_pending()? > 0;
+            report.work.summaries_pending = self.writer.summaries_pending()? > 0;
         }
         report.work.seconds = started.elapsed().as_secs_f64();
         Ok(report)
@@ -215,7 +215,7 @@ impl Engine {
             .filter(|member| member.origin.support == Support::Parsed)
             .map(|member| member.stored.input.clone())
             .collect::<Vec<_>>();
-        report.work.sessions_derived = reader.derive_import_summaries(&inputs)?;
+        report.work.sessions_summarized = reader.summarize_import(&inputs)?;
 
         // Summary writes end the earlier read. All evidence for the report
         // comes from one subsequent snapshot of the installed index.

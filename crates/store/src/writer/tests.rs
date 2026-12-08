@@ -488,7 +488,7 @@ fn a_tool_result_pairs_with_its_call_in_either_order() {
             Some(&SOURCE_RECORD),
         )
         .unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         let r = pool.reader().unwrap();
         let rows = r
@@ -530,7 +530,7 @@ fn prose_and_tool_output_are_searchable_once_a_build_ends() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     let n = |sql: &str| r.query(sql, &[]).unwrap()[0]["n"].clone();
@@ -580,7 +580,7 @@ fn the_search_thread_indexes_live_writes_without_a_flush() {
             .unwrap(),
         )
         .unwrap();
-    w.writer.derive().unwrap(); // ends the first build
+    w.writer.summarize().unwrap(); // ends the first build
     let commits = w.writer.completion_commits();
     w.writer
         .send(
@@ -669,7 +669,7 @@ fn session_facts_merge_and_a_pending_link_finds_its_child() {
         evidence: "agentId".into(),
     }];
     w.store_reading(b2, Some(&SOURCE_RECORD)).unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     let parent = r.session(&sid("parent")).unwrap().unwrap();
@@ -982,7 +982,7 @@ fn lookup_batch(input: &str, path: &str, remote: Option<&str>, root: &str) -> Ba
 
 fn repo_of(w: &TestArchive, session: &str) -> (Option<String>, Option<String>) {
     // Repository attribution is derived.
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let rows = pool
         .reader()
@@ -1090,7 +1090,7 @@ fn a_tool_the_source_does_not_name_is_stored_as_unknown() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     assert_eq!(
@@ -1142,7 +1142,7 @@ fn titles_and_tool_results_are_stored_whole_or_not_at_all() {
         source: polylogue_model::TitleSource::Generated,
     });
     w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     let title = |id: &str| r.session(&sid(id)).unwrap().unwrap().title;
@@ -1189,7 +1189,7 @@ fn titles_and_tool_results_are_stored_whole_or_not_at_all() {
 
 fn reasons(w: &TestArchive) -> Vec<(String, String)> {
     // Outcome reasons of calls left behind are derived.
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     pool.reader()
         .unwrap()
@@ -1343,7 +1343,7 @@ fn dropping_the_writer_drains_accepted_work_with_sender_clones_alive() {
         .expect("writer drop waited for stored senders");
     thread.join().unwrap();
     assert!(received.recv().unwrap().is_ok());
-    assert!(matches!(sender.derive(), Err(StoreError::WriterGone)));
+    assert!(matches!(sender.summarize(), Err(StoreError::WriterGone)));
     let reads = ReadPool::open(&archive).unwrap();
     let reader = reads.reader().unwrap();
     assert_eq!(
@@ -1391,7 +1391,7 @@ fn source_arrival_order_does_not_change_message_order_or_derived_title() {
             .unwrap();
             w.writer.flush().unwrap();
         }
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let reads = ReadPool::open(&w.archive).unwrap();
         let r = reads.reader().unwrap();
         let messages = r

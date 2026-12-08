@@ -423,7 +423,7 @@ fn shared_query_diagnostics_keep_correction_and_byte_position_at_the_operation_b
 #[test]
 fn a_query_document_carries_its_kind_in_its_fields() {
     let w = morrow();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let empty = document(&w, "id:absent");
     let typed: crate::protocol::query::Answer = serde_json::from_value(empty).unwrap();
     assert_eq!(typed.rows().unwrap().len(), 0);

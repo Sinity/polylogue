@@ -76,7 +76,7 @@ impl Reader<'_> {
 
     /// Asks the ordinary summary worker for the sessions this import read.
     /// The reader's next access starts a fresh read after those answers.
-    pub fn derive_import_summaries(&self, inputs: &[String]) -> Result<u64> {
+    pub fn summarize_import(&self, inputs: &[String]) -> Result<u64> {
         let sessions = self
             .pending_import_summaries(inputs)?
             .into_iter()

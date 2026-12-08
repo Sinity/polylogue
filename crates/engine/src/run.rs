@@ -375,7 +375,7 @@ impl Engine {
             self.drive(&mut report, None, Self::quiet)?;
             self.commit(&mut report);
             self.phases.enter("finishing summaries and search");
-            report.sessions_derived += self.writer.derive()?;
+            report.sessions_summarized += self.writer.summarize()?;
             Ok(())
         });
         if watching {
@@ -408,14 +408,14 @@ impl Engine {
                 || outcome != "completed")
         {
             polylogue_store::log::write_performance(format_args!(
-                "loop: outcome={outcome} elapsed_s={:.3} inputs_seen={} inputs_changed={} bytes_read={} bytes_stored={} messages_written={} sessions_derived={} more_work={} errors={} phases_s={:?} archive_write={work:?}",
+                "loop: outcome={outcome} elapsed_s={:.3} inputs_seen={} inputs_changed={} bytes_read={} bytes_stored={} messages_written={} sessions_summarized={} more_work={} errors={} phases_s={:?} archive_write={work:?}",
                 report.seconds,
                 report.inputs_seen,
                 report.inputs_changed,
                 report.bytes_read,
                 report.bytes_stored,
                 report.messages_written,
-                report.sessions_derived,
+                report.sessions_summarized,
                 report.more_work,
                 report.errors.len(),
                 report.stages,
@@ -591,10 +591,10 @@ impl Engine {
                     // reached the watcher: the loop looks once more.
                     let _doing = activity::doing("finishing summaries and search");
                     let began = Instant::now();
-                    let derived = self.writer.derive();
+                    let derived = self.writer.summarize();
                     summary.work.seconds += began.elapsed().as_secs_f64();
                     match derived {
-                        Ok(sessions) => summary.work.sessions_derived += sessions,
+                        Ok(sessions) => summary.work.sessions_summarized += sessions,
                         Err(error) => {
                             if !self.archive.stop().is_cancelled() {
                                 summary

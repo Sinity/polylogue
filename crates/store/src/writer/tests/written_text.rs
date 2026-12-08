@@ -60,7 +60,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
     for build in [true, false] {
         let w = test_archive();
         if !build {
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
         }
         let message = |text| {
             let mut m = text_message("a", "s", Role::Assistant, "ordinary prose", None);
@@ -79,7 +79,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
                 Some(&SOURCE_RECORD),
             )
             .unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         {
             let pool = ReadPool::open(&w.archive).unwrap();
             let r = pool.reader().unwrap();
@@ -167,7 +167,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
         replacement.observation = None;
         replacement.parse[0].parse_version = "synthetic=2".into();
         w.store_reading(replacement, None).unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         let r = pool.reader().unwrap();
         assert_eq!(

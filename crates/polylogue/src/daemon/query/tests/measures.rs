@@ -103,7 +103,7 @@ fn shell_stages_count_occurrences_calls_and_sessions_in_the_query_population() {
 #[test]
 fn catalog_measures_use_selected_sessions_and_typed_fields() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let all = q(&archive, "sessions | measure facets:deep");
     let selected = q(
         &archive,
@@ -174,7 +174,7 @@ fn outlook_setting_method_and_integer_money_reach_the_public_query() {
 #[test]
 fn time_comparison_and_facets_page_with_the_query_cursor() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     for (text, field) in [
         ("sessions | sort by id | measure time", "sessions"),
         ("sessions | sort by id | measure compare", "sessions"),
@@ -232,7 +232,7 @@ fn time_comparison_and_facets_page_with_the_query_cursor() {
 #[test]
 fn facets_use_the_selection_units_default_population() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let ordinary = q(&archive, "sessions");
     let facets = q(&archive, "sessions | measure facets");
     assert_eq!(
@@ -266,7 +266,7 @@ fn facets_use_the_selection_units_default_population() {
 #[test]
 fn facet_counts_count_logical_sessions() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let count = |query: &str, family: &str, value: &str| {
         let facets = q(&archive, query);
         let row = facets["data"]["values"]
@@ -317,7 +317,7 @@ fn facet_counts_count_logical_sessions() {
 #[test]
 fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let mut request = ask("sessions | sort by id desc");
     request.page_size = Some(2);
     let ordinary = run_q(&archive, request).unwrap();
@@ -347,7 +347,7 @@ fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
 #[test]
 fn comparisons_keep_whole_selection_differences_on_every_page() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let text = "sessions | sort by id | measure \"compare:origin,words,wall_span\"";
     let mut request = ask(text);
     request.page_size = Some(1);
@@ -369,7 +369,7 @@ fn comparisons_keep_whole_selection_differences_on_every_page() {
 #[test]
 fn measures_over_near_ranked_sessions_keep_page_counts() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let vectors = vectors_for(&archive, |_| true);
     let near = |_: &str| Ok(std::sync::Arc::clone(&vectors));
     for (name, field) in [
@@ -431,7 +431,7 @@ fn stored_time_matches_morrow_after_the_real_loop() {
 #[test]
 fn clustered_fields_print_the_parameter_in_query_output() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let result = q(&archive, "sessions | agg p50(clustered_time)");
     assert!(
         result["notes"]
@@ -595,7 +595,7 @@ fn usage_equals_sum_across_surfaces() {
 #[test]
 fn measured_population_same_with_and_without_conditions() {
     let archive = morrow();
-    archive.writer.derive().unwrap();
+    archive.writer.summarize().unwrap();
     let conditioned = "sessions where origin:claude-code | measure usage";
     let before = q(&archive, conditioned);
     archive.note(
@@ -637,7 +637,7 @@ fn usage_includes_continuation_once() {
 #[test]
 fn failing_measure_keeps_array_data_and_prints_in_the_resolved_day_zone() {
     let w = morrow();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut request = ask("sessions | measure failing");

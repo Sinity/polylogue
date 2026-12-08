@@ -257,12 +257,12 @@ fn status_counts_rows_and_sums_the_session_count_summaries() {
     assert_eq!(counted(&w), (2, 5, 5));
     // A message appended to `one`, read while the summary worker is held:
     // the row is stored, the session's count not yet.
-    let pause = w.writer.sender().pause_derive_for_test();
+    let pause = w.writer.sender().pause_summary_for_test();
     w.write_underived("one", prose("one", 3, 2_000, "text"));
     pause.wait().unwrap();
     assert_eq!(counted(&w), (2, 5, 6), "messages follow the summaries");
     pause.release();
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     assert_eq!(counted(&w), (2, 6, 6));
 }
 

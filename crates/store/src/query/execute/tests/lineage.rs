@@ -27,13 +27,13 @@ fn root_and_depth_queries_use_current_explicit_lineage_before_and_after_derivati
         .push(link(LinkKind::Resume, "test:fork", "test:resume"));
     f.links.push(mention("test:root", "test:reference"));
     // The sessions are written with their derive step held back: the first
-    // reads see explicit lineage that no derive pass has folded yet.
+    // reads see explicit lineage that no summary pass has folded yet.
     for id in ["test:root", "test:fork", "test:resume", "test:reference"] {
         write(&mut f, id, SessionKind::Main, false);
     }
     for derived in [false, true] {
         if derived {
-            f.writer.derive().unwrap();
+            f.writer.summarize().unwrap();
         }
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();

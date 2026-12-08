@@ -1,7 +1,7 @@
 //! The session lineage row (root, depth, pending root and issue), computed by
 //! [`crate::lineage`] and written to `session_lineage`.
 
-use super::{Kind, Summary, SummaryTrigger, Version};
+use super::{Cause, Kind, Summary, Version};
 use crate::Result;
 use polylogue_model::read::SessionLineage;
 use rusqlite::{Connection, params};
@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 pub(super) const SUMMARY: Summary = Summary {
     name: "lineage",
     version: Version::Rules(1),
-    kind: Kind::Marks {
+    kind: Kind::Unordered {
         compute: |conn, pk, out| {
             out.lineage = Some(
                 crate::lineage::compute_lineage(conn, crate::row::SessionPk(pk))?
@@ -17,7 +17,7 @@ pub(super) const SUMMARY: Summary = Summary {
             );
             Ok(())
         },
-        when: SummaryTrigger::Lineage,
+        cause: Cause::Lineage,
     },
 };
 

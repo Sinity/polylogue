@@ -15,7 +15,7 @@
 //! Hermes' snapshot has no shared ID for a plain text message. Only unique,
 //! identical message content in the same order pairs with the state database.
 
-use super::{Kind, Summary, SummaryTrigger, Version};
+use super::{Cause, Kind, Summary, Version};
 use crate::Result;
 use polylogue_model::Block;
 use rusqlite::{Connection, params};
@@ -24,12 +24,12 @@ use std::collections::HashMap;
 pub(super) const SUMMARY: Summary = Summary {
     name: "duplicates",
     version: Version::Rules(1),
-    kind: Kind::Marks {
+    kind: Kind::Unordered {
         compute: |conn, pk, out| {
             out.duplicates = compute(conn, pk)?;
             Ok(())
         },
-        when: SummaryTrigger::WholeSession,
+        cause: Cause::WholeSession,
     },
 };
 

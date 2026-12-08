@@ -73,7 +73,7 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
         w.writer
             .replace_chain(batch.input.clone(), chain, batch.length, replacement)
             .unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
     };
     hooks.parse[0].output.events = vec![marker.clone(), event("hook_run", None, 2)];
     replace(&hooks, stored_hooks.chain);
@@ -200,7 +200,7 @@ fn repeated_active_leaf_uses_record_order_in_both_replay_orders() {
                 received.insert(b.parse[0].start, b);
             } else {
                 w.writer.send(b).unwrap();
-                w.writer.derive().unwrap();
+                w.writer.summarize().unwrap();
                 let expected = ["claude-code:a", "claude-code:b", "claude-code:a"][index];
                 assert_eq!(
                     active(&w),
@@ -211,7 +211,7 @@ fn repeated_active_leaf_uses_record_order_in_both_replay_orders() {
         }
         if reverse {
             replace_observations(&w, &received);
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
         }
         assert_eq!(
             active(&w),
@@ -250,7 +250,7 @@ fn active_leaf_across_inputs_uses_known_time_and_stable_content_ties() {
                 });
                 w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
             }
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
             let selected = active(&w);
             assert_eq!(selected.len(), 1);
             if timed {
@@ -307,12 +307,12 @@ fn empty_and_nonempty_path_markers_replace_each_other_in_both_replay_orders() {
                     received.insert(b.parse[0].start, b);
                 } else {
                     w.writer.send(b).unwrap();
-                    w.writer.derive().unwrap();
+                    w.writer.summarize().unwrap();
                 }
             }
             if reverse {
                 replace_observations(&w, &received);
-                w.writer.derive().unwrap();
+                w.writer.summarize().unwrap();
             }
             let pool = ReadPool::open(&w.archive).unwrap();
             let reader = pool.reader().unwrap();
@@ -355,7 +355,7 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
             });
         }
         w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
         let activity = || {
             pool.reader()
@@ -378,12 +378,12 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
             data: Json::Null,
         });
         w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         assert_eq!(activity(), 0);
         let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
         // As after a rule change: the last pass derived at the earlier version.
         conn.execute_batch("UPDATE message SET on_active_path=NULL; UPDATE summary_state SET version='6' WHERE name='active_path'; UPDATE meta SET value=json_set(value,'$.active_path','6') WHERE key='summary_versions';").unwrap();
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
         assert_eq!(activity(), 0);
         assert_eq!(
             pool.reader()
@@ -432,7 +432,7 @@ fn empty_path_uses_the_same_cross_input_marker_order_as_an_active_leaf() {
                 });
                 w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
             }
-            w.writer.derive().unwrap();
+            w.writer.summarize().unwrap();
             let pool = ReadPool::open(&w.archive).unwrap();
             let value = pool
                 .reader()

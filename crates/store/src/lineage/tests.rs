@@ -109,7 +109,7 @@ fn arrival_order_permutation_oracle() {
         for id in ["test:reference", "test:copy"] {
             assert_eq!(read(&f, id), rooted(id, 0));
         }
-        f.writer.derive().unwrap();
+        f.writer.summarize().unwrap();
         assert_eq!(read(&f, "test:resume"), rooted("test:root", 4));
     }
 }
@@ -138,7 +138,7 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
     );
     // Current reads resolve before the background derive step catches up.
     assert_eq!(read(&f, "test:leaf"), rooted("test:parent", 2));
-    f.writer.derive().unwrap();
+    f.writer.summarize().unwrap();
     // The parent's input parsed again states only an event of it: the
     // parent turns to a stub, which ends the walk at the child, exactly as
     // a missing one does.
@@ -164,7 +164,7 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
         vec![said("test:child", 0)],
     );
     assert_eq!(read(&f, "test:leaf"), rooted("test:child", 1));
-    f.writer.derive().unwrap();
+    f.writer.summarize().unwrap();
     assert_eq!(read(&f, "test:leaf"), rooted("test:child", 1));
 }
 
@@ -192,7 +192,7 @@ fn depth_cycle_reported() {
             session: SessionId::parse("test:b").unwrap()
         })
     );
-    f.writer.derive().unwrap();
+    f.writer.summarize().unwrap();
     assert_eq!(read(&f, "test:tail"), value);
 }
 

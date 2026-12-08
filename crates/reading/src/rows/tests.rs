@@ -137,7 +137,7 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
         },
         4,
     );
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     let pool = ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     let reference = ReadTarget::Session(SessionId::parse("test:target").unwrap());
@@ -422,7 +422,7 @@ fn a_backward_walk_reads_the_forward_records_reversed_in_linear_work() {
     let mut fixture = WriterArchive::new();
     let small = session_with_events(&mut fixture, "small", 200);
     let large = session_with_events(&mut fixture, "large", 1_600);
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     let pool = polylogue_store::ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     for target in [&small, &large] {

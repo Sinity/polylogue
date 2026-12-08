@@ -294,8 +294,8 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
     drop(reader);
     drop(pool);
     // The summary worker runs after every commit; it is held at its first
-    // wave so the session stays behind while it is read.
-    let pause = f.writer.sender().pause_derive_for_test();
+    // step so the session stays behind while it is read.
+    let pause = f.writer.sender().pause_summary_for_test();
     f.write_underived("clock", prose("clock", 2, 15 * MINUTE, "Thanks"));
     pause.wait().unwrap();
     let pool = crate::ReadPool::open(&f.archive).unwrap();
@@ -308,7 +308,7 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
     drop(reader);
     drop(pool);
     pause.release();
-    f.writer.derive().unwrap();
+    f.writer.summarize().unwrap();
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let stored = times(&reader, &Selection::default())
@@ -630,7 +630,7 @@ fn span_after_append_equals_full_recompute() {
         1,
     );
     assert!(w.offset() > offset);
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     check(&w, "an outcome reported outside the call's messages");
     // A rewrite: a snapshot states the first answer again, later.
     w.write_snapshot("s", vec![answer(1, 2_200)]);
@@ -679,7 +679,7 @@ fn span_after_append_equals_full_recompute() {
         },
         2,
     );
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     check(&w, "compaction and new marker");
     seen.dedup();
     assert_eq!(seen.len(), 22, "every stage changes the span");

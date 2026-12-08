@@ -424,7 +424,7 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
     assert_eq!(position.state.parsed_to(), 2);
     drop(reader);
     let writer = crate::Writer::start(&archive).unwrap();
-    writer.derive().unwrap();
+    writer.summarize().unwrap();
     drop(writer);
     let index = open_read(&archive.index_db()).unwrap();
     assert_eq!(

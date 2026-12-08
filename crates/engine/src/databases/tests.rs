@@ -222,7 +222,7 @@ fn capture_continues_the_input_at_the_observed_path() {
                 },
             )
             .unwrap();
-        writer.derive().unwrap();
+        writer.summarize().unwrap();
         stored.chain
     };
     let mut config = crate::test_config();

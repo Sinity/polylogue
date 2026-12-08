@@ -526,13 +526,13 @@ fn pending_summaries(root: &std::path::Path) -> i64 {
         .unwrap()
 }
 
-/// A stop while the derive thread holds a computed wave drops that wave:
+/// A stop while the summary thread holds a computed step drops that step:
 /// the session stays pending, and the next start derives it.
 #[test]
 fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before derivation", 1);
     let root = daemon.dir.path().join("archive");
-    let pause = daemon.daemon.writer().pause_derive_for_test();
+    let pause = daemon.daemon.writer().pause_summary_for_test();
     std::fs::write(
         daemon.home.join(".claude/projects/-p/derive.jsonl"),
         polylogue_testkit::claude_user("d1", "derive", "a session to derive"),
@@ -549,7 +549,7 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     assert_eq!(
         pending_summaries(&root),
         1,
-        "the dropped wave stays pending"
+        "the dropped step stays pending"
     );
 
     let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
