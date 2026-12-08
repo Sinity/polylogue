@@ -6,7 +6,51 @@ pub(crate) struct Fixture {
     /// `XDG_RUNTIME_DIR` for every process, in place of the sandbox's.
     runtime: Option<std::path::PathBuf>,
 }
+/// The programs a fixture's processes may run by name: what the daemon runs
+/// for itself, and what the tests' own shell lines and stand-in harness
+/// scripts use. No harness is among them, so a test starts only a harness
+/// its fixture stands in for; the host's `claude` or `codex` cannot be
+/// reached by name.
+#[rustfmt::skip]
+const TOOLS: &[&str] = &[
+    // The daemon reads a repository's identity and commits through Git.
+    "git",
+    // Shells the tests drive: their own lines, and each shell's completion.
+    "sh", "bash", "zsh", "fish",
+    // What those lines and the stand-in harness scripts run.
+    "env", "setsid", "stty", "python3", "cat", "sed", "rmdir",
+];
+
 impl Fixture {
+    /// The directory every process of the fixture has as its whole `PATH`:
+    /// links to [`TOOLS`] as the host's `PATH` resolves them. A tool the
+    /// host lacks is left out.
+    pub(crate) fn tools(&self) -> std::path::PathBuf {
+        let directory = self.sandbox.root().join("tools");
+        if !directory.is_dir() {
+            std::fs::create_dir_all(&directory).unwrap();
+            let host: Vec<_> =
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+            for tool in TOOLS {
+                if let Some(program) = host
+                    .iter()
+                    .map(|path| path.join(tool))
+                    .find(|p| p.is_file())
+                {
+                    // Another process of the same fixture may have linked it.
+                    let _ = std::os::unix::fs::symlink(program, directory.join(tool));
+                }
+            }
+        }
+        directory
+    }
+
+    /// `first`, then the fixture's tools: the `PATH` of a process that also
+    /// finds a test's stand-in programs.
+    pub(crate) fn path_with(&self, first: &std::path::Path) -> std::ffi::OsString {
+        std::env::join_paths([first.to_path_buf(), self.tools()]).unwrap()
+    }
+
     /// The sandbox's root is `config`'s parent.
     pub(crate) fn new(
         archive: &std::path::Path,
@@ -56,6 +100,8 @@ impl Fixture {
         self.sandbox
             .apply(command)
             .current_dir(self.sandbox.root())
+            // Never the host's PATH: see [`TOOLS`].
+            .env("PATH", self.tools())
             // A terminal read pages through $PAGER; no one reads these pages.
             .env("PAGER", "cat")
             .env("XDG_RUNTIME_DIR", self.runtime());
