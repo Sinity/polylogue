@@ -147,3 +147,72 @@ fn attachments_keep_direct_and_tool_result_source_order() {
         assert_eq!(block.attachments(), &[]);
     }
 }
+
+/// Which attachments a block holds is answered by `Block::attachments` alone.
+/// Every block kind is listed here without a wildcard, so a new kind does
+/// not compile until it says whether it carries attachments.
+#[test]
+fn every_block_kind_reports_its_attachments() {
+    let attachment = Attachment {
+        name: Some("a.png".into()),
+        media_type: Some("image/png".into()),
+        size: Some(1),
+        blob: None,
+        failure: None,
+        url: None,
+        source_id: None,
+        direction: AttachmentDirection::Input,
+    };
+    for kind in BlockKind::ALL {
+        let (block, carried) = match kind {
+            BlockKind::Text => (Block::Text { text: "t".into() }, 0),
+            BlockKind::Thinking => (
+                Block::Thinking {
+                    text: Some("t".into()),
+                    signature: None,
+                    redacted: false,
+                },
+                0,
+            ),
+            BlockKind::ToolCall => (
+                Block::ToolCall {
+                    call_id: Some("c".into()),
+                    tool: Some("x".into()),
+                    action: ToolAction::Other,
+                    input: Json::Null,
+                    written_text: None,
+                    command: None,
+                    path: None,
+                    run_by_script: false,
+                },
+                0,
+            ),
+            BlockKind::ToolResult => (
+                Block::ToolResult {
+                    reported_duration_ms: None,
+                    call_id: Some("c".into()),
+                    outcome: ToolOutcome::Ok,
+                    output: None,
+                    data: None,
+                    attachments: vec![attachment.clone(), attachment.clone()],
+                },
+                2,
+            ),
+            BlockKind::Image => (Block::Image(attachment.clone()), 1),
+            BlockKind::File => (Block::File(attachment.clone()), 1),
+            BlockKind::Other => (
+                Block::Other {
+                    type_name: "x".into(),
+                    data: Json::Null,
+                },
+                0,
+            ),
+        };
+        assert_eq!(block.kind(), *kind);
+        assert_eq!(block.attachments().len(), carried, "{kind:?}");
+        assert!(
+            block.attachments().iter().all(|a| *a == attachment),
+            "{kind:?}"
+        );
+    }
+}
