@@ -616,6 +616,8 @@ pub(crate) struct CodexConnection {
     /// Why the reader ended the connection, when it was for a reason of its
     /// own (a message over the size limit).
     ended: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Writers waiting for the connection, whom the reader lets in first.
+    writers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// A frame did not go out whole, so the connection was dropped.
     abandoned: bool,
     next_id: u64,
@@ -680,11 +682,13 @@ impl CodexConnection {
         let socket_handle = Arc::new(Mutex::new(websocket));
         let open = Arc::new(AtomicBool::new(true));
         let ended = Arc::new(Mutex::new(None));
+        let writers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sender, lines) = crossbeam_channel::unbounded();
         {
             let socket_handle = Arc::clone(&socket_handle);
             let open = Arc::clone(&open);
             let ended = Arc::clone(&ended);
+            let writers = Arc::clone(&writers);
             polylogue_model::spawn_named("polylogue-codex", move || {
                 // The connection is closed however the reader ends, a panic
                 // included.
@@ -696,6 +700,13 @@ impl CodexConnection {
                 }
                 let _closes = Closes(Arc::clone(&open));
                 while open.load(Ordering::Acquire) {
+                    // A writer waiting for the connection goes first: the
+                    // lock is not fair, and a reader taking it back after
+                    // each slice could keep a writer out for seconds.
+                    if writers.load(Ordering::Acquire) > 0 {
+                        std::thread::sleep(CODEX_READ_SLICE / 4);
+                        continue;
+                    }
                     let read = polylogue_model::unpoisoned(socket_handle.lock()).read();
                     match read {
                         Ok(tungstenite::Message::Text(text)) => {
@@ -735,6 +746,7 @@ impl CodexConnection {
             lines,
             open,
             ended,
+            writers,
             abandoned: false,
             next_id: 0,
             pending: Vec::new(),
@@ -760,7 +772,9 @@ impl CodexConnection {
     fn send(&mut self, message: &Value) -> std::io::Result<()> {
         use std::sync::atomic::Ordering;
         let text = serde_json::to_string(message)?;
+        self.writers.fetch_add(1, Ordering::AcqRel);
         let mut socket = polylogue_model::unpoisoned(self.socket.lock());
+        self.writers.fetch_sub(1, Ordering::AcqRel);
         if !self.open.load(Ordering::Acquire) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,

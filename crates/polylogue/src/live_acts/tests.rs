@@ -196,7 +196,7 @@ fn one_session_adapter_block_does_not_delay_another() {
             .record_codex(&hosted, &polylogue_model::Author::Operator, "start")
             .unwrap();
         hosted.send(text).unwrap();
-        acts.hold(&session, HostedSession::Codex(hosted));
+        acts.hold(&session, HostedSession::Codex(Box::new(hosted)));
         session
     };
     let (blocked, free) = (start("first turn"), start("first turn"));
@@ -282,7 +282,10 @@ fn a_failed_codex_answer_keeps_the_request_pending() {
     // The first request is a kind Polylogue does not answer: nothing is
     // sent and both requests remain, oldest first.
     assert_eq!(
-        hosted.answer("7", true, None).unwrap_err().to_string(),
+        hosted
+            .answer(&shown_for(&hosted, 0), true, None)
+            .unwrap_err()
+            .to_string(),
         "unsupported: Polylogue does not answer item/permissions/requestApproval requests"
     );
     assert_eq!(hosted.requests.len(), 2);
@@ -298,7 +301,7 @@ fn a_failed_codex_answer_keeps_the_request_pending() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(hosted.answer("8", true, None).is_err());
+    assert!(hosted.answer(&shown_for(&hosted, 0), true, None).is_err());
     assert_eq!(hosted.requests.len(), 1);
     assert!(!hosted.connection.is_running());
 }
@@ -338,8 +341,8 @@ fn an_answer_after_a_reconnect_goes_only_to_the_request_it_names() {
     let mut hosted = HostedCodex::create(&socket, "/home/op").unwrap();
     let shown = loop {
         hosted.absorb();
-        if let Some((id, _, _)) = hosted.requests.front() {
-            break id.to_string();
+        if !hosted.requests.is_empty() {
+            break shown_for(&hosted, 0);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -360,4 +363,78 @@ fn an_answer_after_a_reconnect_goes_only_to_the_request_it_names() {
         .filter(|message| message.get("method").is_none())
         .collect();
     assert_eq!(answers, Vec::<Value>::new());
+}
+
+/// The request an answer was shown is the one it answers, even when another
+/// act reconnects between the showing and the writing: the new connection
+/// numbers its requests afresh, and a different request under the shown
+/// ID is not answered; nothing is written.
+#[test]
+fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
+    use crate::live_events::fake_codex::{Script, ScriptedServer};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("codex.sock");
+    let request = |item: &str| {
+        json!({"jsonrpc": "2.0", "id": 0, "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "t1", "turnId": "u1", "itemId": item}})
+    };
+    let server = ScriptedServer::start(
+        &socket,
+        vec![
+            Script {
+                notifications: vec![request("shown")],
+                stall_after: Some("thread/start"),
+                ..Default::default()
+            },
+            Script {
+                notifications: vec![request("other")],
+                ..Default::default()
+            },
+        ],
+        |message| match message["method"].as_str() {
+            Some("thread/start") => json!({"thread": {"id": "t1"}}),
+            Some("thread/resume") => json!({"thread": {"id": "t1", "turns": []}}),
+            _ => json!({}),
+        },
+    );
+    let mut hosted =
+        HostedSession::Codex(Box::new(HostedCodex::create(&socket, "/home/op").unwrap()));
+    let shown = loop {
+        if let Some(shown) = hosted.request() {
+            break shown;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    // Another act: its message does not go out whole, and the act after it
+    // connects again, where a different request is pending under ID 0.
+    assert!(matches!(
+        hosted.send(&"x".repeat(8 << 20), None),
+        Err(SendFailure::Unknown(_))
+    ));
+    let _ = hosted.interrupt();
+    let answered = hosted.answer(&shown, true, None);
+    assert!(
+        matches!(answered, Err(SendFailure::NotSent(_))),
+        "{answered:?}"
+    );
+    drop(hosted);
+    let answers: Vec<Value> = server
+        .read_by(1)
+        .into_iter()
+        .filter(|message| message.get("method").is_none())
+        .collect();
+    assert_eq!(answers, Vec::<Value>::new());
+}
+
+/// The request at `at` in a hosted thread's queue, shown as an answer names it.
+fn shown_for(hosted: &HostedCodex, at: usize) -> ShownRequest {
+    let (id, method, params) = &hosted.requests[at];
+    ShownRequest {
+        id: shown_id(id),
+        seen: Some(SeenRequest {
+            connection: hosted.connection_number,
+            method: method.clone(),
+            params: params.clone(),
+        }),
+    }
 }

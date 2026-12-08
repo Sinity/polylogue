@@ -1322,10 +1322,10 @@ pub(crate) fn answer(
             ));
         };
         (
-            format!("request:{session}#{request}"),
+            format!("request:{session}#{}", request.id),
             Value::Null,
             Value::Null,
-            request,
+            Some(request),
         )
     } else {
         let Some(pending) = reach.facts.pending_request else {
@@ -1338,7 +1338,7 @@ pub(crate) fn answer(
             request_reference(session, pending.at),
             Value::String(pending.tool),
             pending.input,
-            String::new(),
+            None,
         )
     };
     let starter = (chosen == Channel::Protocol)
@@ -1404,9 +1404,12 @@ pub(crate) fn answer(
     }
     match chosen {
         Channel::Protocol => {
-            let result = d
-                .acts
-                .host_answer(session, &shown, approve, text.as_deref());
+            let result = match &shown {
+                Some(shown) => d.acts.host_answer(session, shown, approve, text.as_deref()),
+                None => Err(SendFailure::NotSent(
+                    "the hosted session showed no request".into(),
+                )),
+            };
             let (outcome, what, detail, cancellation, note) = match result {
                 Ok(None) => (
                     ActOutcome::Delivered,
@@ -1978,9 +1981,10 @@ fn start_session(
                     hosted.abandon();
                     d.acts.release_host(&session);
                 }
-                _ => d
-                    .acts
-                    .hold(&session, crate::live_acts::HostedSession::Codex(hosted)),
+                _ => d.acts.hold(
+                    &session,
+                    crate::live_acts::HostedSession::Codex(Box::new(hosted)),
+                ),
             }
             sent
         }
