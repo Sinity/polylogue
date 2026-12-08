@@ -228,42 +228,49 @@ pub(super) fn wait_status(
     env: &crate::Fixture,
     mut ready: impl FnMut(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
-    let wait = format!("{}s", READY_DEADLINE.as_secs());
-    let mut after: Option<String> = None;
+    let mut after: Option<u64> = None;
     loop {
-        // The wait sets its own bound, so a loaded host delays the answer
-        // instead of turning it into a timeout.
-        let mut args = vec!["--deadline", "none", "--json", "status", "--wait", &wait];
-        if let Some(after) = &after {
-            args.extend(["--after-changes", after]);
-        }
-        let out = cli(env, &args);
-        let answer: command_surface::Answer<serde_json::Value> =
-            serde_json::from_slice(&out.stdout)
-                .unwrap_or_else(|error| panic!("invalid status: {error}: {out:?}"));
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(answer.exit_code())),
-            "{out:?}"
-        );
-        let status = answer
-            .value()
-            .unwrap_or_else(|| panic!("status failed: {out:?}"))
-            .clone();
-        assert_eq!(
-            status["caught_up"], true,
-            "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
-        );
+        let status = caught_up_status(env, after);
         if status["store"].is_object() && ready(&status) {
             return status;
         }
-        let changes = status["changes"].as_u64().unwrap();
-        assert!(
-            after.is_none_or(|after| changes > after.parse().unwrap()),
-            "the awaited status did not come within {READY_DEADLINE:?}: {status}"
-        );
-        after = Some(changes.to_string());
+        after = status["changes"].as_u64();
     }
+}
+
+/// One `status --wait`: the status once the daemon has caught up, after
+/// the change numbered `after` when one is given.
+fn caught_up_status(env: &crate::Fixture, after: Option<u64>) -> serde_json::Value {
+    let wait = format!("{}s", READY_DEADLINE.as_secs());
+    let after = after.map(|after| after.to_string());
+    // The wait sets its own bound, so a loaded host delays the answer
+    // instead of turning it into a timeout.
+    let mut args = vec!["--deadline", "none", "--json", "status", "--wait", &wait];
+    if let Some(after) = &after {
+        args.extend(["--after-changes", after]);
+    }
+    let out = cli(env, &args);
+    let answer: command_surface::Answer<serde_json::Value> = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("invalid status: {error}: {out:?}"));
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(answer.exit_code())),
+        "{out:?}"
+    );
+    let status = answer
+        .value()
+        .unwrap_or_else(|| panic!("status failed: {out:?}"))
+        .clone();
+    assert_eq!(
+        status["caught_up"], true,
+        "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
+    );
+    let changes = status["changes"].as_u64().unwrap();
+    assert!(
+        after.is_none_or(|after| changes > after.parse().unwrap()),
+        "the awaited status did not come within {READY_DEADLINE:?}: {status}"
+    );
+    status
 }
 
 /// Waits until the daemon has caught up with what it was given; see
@@ -280,34 +287,56 @@ pub(super) fn caught_up_rows(
     expected: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     wait_caught_up(env);
-    let out = cli(env, &["--json", query]);
-    let rows = query_rows(&out);
+    let rows = query_rows(env, &["--json", query]);
     assert!(expected(&rows), "{rows}");
     rows
 }
 
-pub(super) fn query_rows(out: &Output) -> serde_json::Value {
-    let answer: command_surface::Answer<serde_json::Value> =
-        serde_json::from_slice(&out.stdout).unwrap();
-    match answer {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Ok(value),
-            ..
-        } => {
-            assert!(out.status.success(), "{out:?}");
-            listing(value)
+/// The listing the query line `args` answers over complete data: rows, or
+/// a typed empty answer. A status snapshot can say the daemon caught up
+/// just before an input it then stores (a hook event a receipt appends)
+/// makes a query over it `degraded`; the query is then asked again once the
+/// daemon has caught up after a later change, each wait following
+/// something the daemon did. An answer still degraded after
+/// `READY_DEADLINE` fails with what it said.
+pub(super) fn query_rows(env: &crate::Fixture, args: &[&str]) -> serde_json::Value {
+    let until = Instant::now() + READY_DEADLINE;
+    let mut after = None;
+    loop {
+        let out = cli(env, args);
+        let answer: command_surface::Answer<serde_json::Value> =
+            serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|error| panic!("invalid listing: {error}: {out:?}"));
+        let code = i32::from(answer.exit_code());
+        match answer {
+            command_surface::Answer {
+                outcome: command_surface::Outcome::Ok(value),
+                ..
+            } => {
+                assert!(out.status.success(), "{out:?}");
+                return listing(value);
+            }
+            command_surface::Answer {
+                outcome: command_surface::Outcome::Empty(value),
+                ..
+            } => {
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                let value = listing(value);
+                assert_eq!(value["count"], 0, "{value}");
+                assert_eq!(value["rows"], serde_json::json!([]), "{value}");
+                return value;
+            }
+            command_surface::Answer {
+                outcome: command_surface::Outcome::Degraded { .. },
+                ..
+            } if Instant::now() < until => {
+                assert_eq!(out.status.code(), Some(code), "{out:?}");
+                after = caught_up_status(env, after)["changes"].as_u64();
+            }
+            answer => panic!(
+                "expected rows or a typed empty answer within {READY_DEADLINE:?}: {answer:?}; {out:?}"
+            ),
         }
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Empty(value),
-            ..
-        } => {
-            assert_eq!(out.status.code(), Some(1), "{out:?}");
-            let value = listing(value);
-            assert_eq!(value["count"], 0, "{value}");
-            assert_eq!(value["rows"], serde_json::json!([]), "{value}");
-            value
-        }
-        answer => panic!("expected rows or typed empty query: {answer:?}; {out:?}"),
     }
 }
 
@@ -568,8 +597,7 @@ fn status_list_read_and_import_through_the_daemon_then_daemon_required() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    let out = cli(&env, &["--json", "sessions"]);
-    let ids: Vec<String> = listing(json(&out))["rows"]
+    let ids: Vec<String> = query_rows(&env, &["--json", "sessions"])["rows"]
         .as_array()
         .unwrap()
         .iter()

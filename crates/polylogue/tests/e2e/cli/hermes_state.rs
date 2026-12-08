@@ -247,25 +247,19 @@ fn empty_active_path_differs_from_missing_flags() {
         // messages are all inactive exports none.
         assert_eq!(messages(&env, sid).len(), active, "{title}: default export");
         let query = format!("messages where session.title:\"{title}\"");
-        let visible = cli(&env, &["--json", &query]);
         assert_eq!(
-            query_rows(&visible)["count"],
+            query_rows(&env, &["--json", &query])["count"],
             active,
             "{title}: default active-path query"
         );
-        let all = format!("messages where session:{sid} active:*");
-        let all = cli(&env, &["--json", &all]);
-        assert!(all.status.success(), "{all:?}");
-        assert_eq!(listing(json(&all))["count"], stored);
-        let markers = cli(
+        let all = query_rows(
             &env,
-            &[
-                "--json",
-                &format!("events where session:{sid} kind:active_path_empty"),
-            ],
+            &["--json", &format!("messages where session:{sid} active:*")],
         );
+        assert_eq!(all["count"], stored);
+        let markers = format!("events where session:{sid} kind:active_path_empty");
         assert_eq!(
-            query_rows(&markers)["count"],
+            query_rows(&env, &["--json", &markers])["count"],
             u64::from(title == "All inactive")
         );
         let export = records(&env, sid);
@@ -302,7 +296,7 @@ fn empty_active_path_differs_from_missing_flags() {
                 .unwrap();
             assert!(marker.after.is_none());
         }
-        states.push((sid.to_owned(), listing(json(&all)), active));
+        states.push((sid.to_owned(), all, active));
     }
     let unknown = states
         .iter()
@@ -333,14 +327,12 @@ fn empty_active_path_differs_from_missing_flags() {
             .unwrap();
         drop(db);
         let (daemon, _) = capture_state(&env);
-        let out = cli(
-            &env,
-            &[
-                "--json",
-                &format!("messages where session:{empty} {condition}"),
-            ],
+        let query = format!("messages where session:{empty} {condition}");
+        assert_eq!(
+            query_rows(&env, &["--json", &query])["count"],
+            expected,
+            "{condition}"
         );
-        assert_eq!(query_rows(&out)["count"], expected, "{condition}");
         assert_eq!(stored_messages(&env, &empty), 2);
         drop(daemon);
     }
@@ -365,14 +357,12 @@ fn empty_active_path_differs_from_missing_flags() {
             (active, 0)
         };
         for (condition, expected) in [("active:true", on_path), ("active:unknown", unknown_path)] {
-            let visible = cli(
-                &env,
-                &[
-                    "--json",
-                    &format!("messages where session:{sid} {condition}"),
-                ],
+            let query = format!("messages where session:{sid} {condition}");
+            assert_eq!(
+                query_rows(&env, &["--json", &query])["count"],
+                expected,
+                "{sid} {condition}"
             );
-            assert_eq!(query_rows(&visible)["count"], expected, "{sid} {condition}");
         }
     }
 }
