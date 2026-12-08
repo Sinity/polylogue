@@ -135,6 +135,21 @@ unsafe fn fail(ctx: *mut ffi::sqlite3_context, message: &CStr) {
     unsafe { ffi::sqlite3_result_error(ctx, message.as_ptr(), -1) };
 }
 
+/// Fails the call for a full-text call that returned `code`. A read stopped
+/// at its deadline or cancelled interrupts whatever statement is running,
+/// the index's own included: that stays an interrupt, so the caller sees a
+/// stopped read and not unreadable stored data.
+unsafe fn fail_from(ctx: *mut ffi::sqlite3_context, code: c_int, message: &CStr) {
+    // SAFETY: `ctx` is the context of the running call.
+    unsafe {
+        if code == ffi::SQLITE_INTERRUPT {
+            ffi::sqlite3_result_error_code(ctx, code);
+        } else {
+            fail(ctx, message);
+        }
+    }
+}
+
 unsafe fn value_bytes<'a>(value: *mut ffi::sqlite3_value) -> &'a [u8] {
     // SAFETY: `value` is an argument of the running call; its bytes stay
     // valid until the call returns.
@@ -204,21 +219,24 @@ unsafe extern "C" fn bm25(
         let prepared = &mut *prepared;
         prepared.frequency.iter_mut().for_each(|f| *f = 0.0);
         let mut instances = 0;
-        if inst_count(fts, &mut instances) != ffi::SQLITE_OK {
-            return fail(ctx, c"pl_bm25 could not read the row's matches");
+        let code = inst_count(fts, &mut instances);
+        if code != ffi::SQLITE_OK {
+            return fail_from(ctx, code, c"pl_bm25 could not read the row's matches");
         }
         for i in 0..instances {
             let (mut phrase, mut column, mut offset) = (0, 0, 0);
-            if inst(fts, i, &mut phrase, &mut column, &mut offset) != ffi::SQLITE_OK {
-                return fail(ctx, c"pl_bm25 could not read the row's matches");
+            let code = inst(fts, i, &mut phrase, &mut column, &mut offset);
+            if code != ffi::SQLITE_OK {
+                return fail_from(ctx, code, c"pl_bm25 could not read the row's matches");
             }
             if let Some(frequency) = prepared.frequency.get_mut(phrase as usize) {
                 *frequency += 1.0;
             }
         }
         let mut length = 0;
-        if column_size(fts, -1, &mut length) != ffi::SQLITE_OK {
-            return fail(ctx, c"pl_bm25 could not read the row's length");
+        let code = column_size(fts, -1, &mut length);
+        if code != ffi::SQLITE_OK {
+            return fail_from(ctx, code, c"pl_bm25 could not read the row's length");
         }
         let d = f64::from(length);
         let mut score = 0.0;
@@ -282,27 +300,37 @@ unsafe extern "C" fn stats(
         out.push(ffi::sqlite3_value_int64(*values.add(1)));
         for phrase in 0..phrase_count {
             let mut hits = 0i64;
-            if query_phrase(
+            let code = query_phrase(
                 fts,
                 phrase as c_int,
                 (&mut hits as *mut i64).cast(),
                 Some(count_row),
-            ) != ffi::SQLITE_OK
-            {
-                return fail(ctx, c"pl_search_stats could not count a phrase");
+            );
+            if code != ffi::SQLITE_OK {
+                return fail_from(ctx, code, c"pl_search_stats could not count a phrase");
             }
             out.push(hits);
         }
         // A phrase the statistics row itself holds counted that row.
         let mut instances = 0;
-        if inst_count(fts, &mut instances) != ffi::SQLITE_OK {
-            return fail(ctx, c"pl_search_stats could not read the row's matches");
+        let code = inst_count(fts, &mut instances);
+        if code != ffi::SQLITE_OK {
+            return fail_from(
+                ctx,
+                code,
+                c"pl_search_stats could not read the row's matches",
+            );
         }
         let mut counted = vec![false; phrase_count];
         for i in 0..instances {
             let (mut phrase, mut column, mut offset) = (0, 0, 0);
-            if inst(fts, i, &mut phrase, &mut column, &mut offset) != ffi::SQLITE_OK {
-                return fail(ctx, c"pl_search_stats could not read the row's matches");
+            let code = inst(fts, i, &mut phrase, &mut column, &mut offset);
+            if code != ffi::SQLITE_OK {
+                return fail_from(
+                    ctx,
+                    code,
+                    c"pl_search_stats could not read the row's matches",
+                );
             }
             if let Some(seen) = counted.get_mut(phrase as usize)
                 && !*seen
