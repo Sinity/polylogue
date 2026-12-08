@@ -2,7 +2,9 @@
 //! spool capture writes: which session (and subagent) a calling tool call
 //! belongs to.
 use super::spool::{self, ProcessKey};
-use command_surface::{AgentSession, CallerEvidence, Harness, HookIdentity};
+use command_surface::{
+    AgentSession, Author, Authorship, CallerEvidence, Harness, HookIdentity, Via,
+};
 use polylogue_model::LockExt as _;
 use serde::Deserialize;
 use std::{
@@ -22,7 +24,26 @@ pub struct OpenCalls {
 struct Process {
     opened: bool,
     files: BTreeMap<PathBuf, Cursor>,
-    calls: BTreeMap<String, HookIdentity>,
+    calls: BTreeMap<String, OpenCall>,
+}
+
+/// Whose an open tool call is.
+#[derive(Clone)]
+enum OpenCall {
+    /// The session its hook event belongs to for authorship.
+    Session(HookIdentity),
+    /// A call of `harness` whose session no rule decides: a subagent of a
+    /// harness with no subagent rule, or one whose ID names no session.
+    Undecided(Harness),
+}
+
+impl OpenCall {
+    fn harness(&self) -> &Harness {
+        match self {
+            Self::Session(identity) => &identity.session.harness,
+            Self::Undecided(harness) => harness,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -65,17 +86,57 @@ impl OpenCalls {
         }
     }
 
-    pub fn identity(&self, caller: &CallerEvidence) -> Option<HookIdentity> {
-        let pid = caller.harness_pid?;
-        let key = ProcessKey::for_pid(pid);
-        self.identity_for_key(&key, caller)
+    /// The author of a call from `caller` arriving `via`, with the open
+    /// tool call of its harness applied, and the session `self` names for
+    /// it. A subagent's call is the subagent's; a call whose session no rule
+    /// decides is the agent of its harness with no session, never the
+    /// session its process started under (nor, for want of a harness, the
+    /// operator).
+    pub fn author(&self, caller: &CallerEvidence, via: Via) -> (Authorship, Option<AgentSession>) {
+        let open = caller
+            .harness_pid
+            .and_then(|pid| self.open_call(&ProcessKey::for_pid(pid), caller));
+        let authorship = match open {
+            Some(OpenCall::Session(identity)) => {
+                command_surface::author_of(caller, via, Some(&identity))
+            }
+            Some(OpenCall::Undecided(harness)) => {
+                let undecided = CallerEvidence {
+                    harness: Some(harness),
+                    session: None,
+                    call_session: None,
+                    ambiguous_harness: false,
+                    ..caller.clone()
+                };
+                return (command_surface::author_of(&undecided, via, None), None);
+            }
+            None => command_surface::author_of(caller, via, None),
+        };
+        let session = match &authorship.author {
+            Author::Agent(session) => Some(session.clone()),
+            _ => caller.session.clone(),
+        };
+        (authorship, session)
     }
 
+    #[cfg(test)]
+    pub(super) fn identity(&self, caller: &CallerEvidence) -> Option<HookIdentity> {
+        self.identity_for_key(&ProcessKey::for_pid(caller.harness_pid?), caller)
+    }
+
+    #[cfg(test)]
     pub(super) fn identity_for_key(
         &self,
         key: &ProcessKey,
         caller: &CallerEvidence,
     ) -> Option<HookIdentity> {
+        match self.open_call(key, caller)? {
+            OpenCall::Session(identity) => Some(identity),
+            OpenCall::Undecided(_) => None,
+        }
+    }
+
+    fn open_call(&self, key: &ProcessKey, caller: &CallerEvidence) -> Option<OpenCall> {
         let tool = caller.tool_call_id.as_ref()?;
         let mut processes = self.processes.locked();
         let process = processes.entry(key.clone()).or_default();
@@ -88,11 +149,11 @@ impl OpenCalls {
             }
         }
         let selected = process.calls.get(tool).cloned();
-        selected.filter(|identity| {
+        selected.filter(|call| {
             caller
                 .harness
                 .as_ref()
-                .is_none_or(|harness| identity.session.harness == *harness)
+                .is_none_or(|harness| call.harness() == harness)
         })
     }
 }
@@ -162,13 +223,13 @@ impl Process {
         let tool = event.tool_use_id.or(event.payload.tool_use_id);
         let agent = event.agent_id.or(event.payload.agent_id);
         // The author of a tool call is the session the event belongs to for
-        // authorship, decided once for every harness; a provider with no
-        // rule there names no one.
-        let session = event
-            .session_id
-            .or(event.payload.session_id)
-            .and_then(|native| {
-                let harness = super::Harness::parse(&event.provider)?;
+        // authorship, decided once for every harness. A call of a known
+        // harness whose session that rule does not decide stays open as
+        // undecided, so its author is not taken from the calling process.
+        let harness = super::Harness::parse(&event.provider);
+        let decided = harness
+            .zip(event.session_id.or(event.payload.session_id))
+            .and_then(|(harness, native)| {
                 let root =
                     polylogue_model::SessionId::parse(&format!("{}:{native}", harness.origin()))
                         .ok()?;
@@ -183,12 +244,17 @@ impl Process {
                     session.native().to_string(),
                 )
             });
-        let identity = session.map(|session| HookIdentity {
-            harness_pid: event.harness_pid,
-            tool_call_id: tool.clone(),
-            session,
-            agent_id: None,
-        });
+        let identity = match decided {
+            Some(session) => Some(OpenCall::Session(HookIdentity {
+                harness_pid: event.harness_pid,
+                tool_call_id: tool.clone(),
+                session,
+                agent_id: None,
+            })),
+            None => harness
+                .and_then(|harness| Harness::new(harness.origin().to_owned()))
+                .map(OpenCall::Undecided),
+        };
         match event.event.as_str() {
             "SessionStart" | "SessionEnd" => {
                 self.calls.clear();

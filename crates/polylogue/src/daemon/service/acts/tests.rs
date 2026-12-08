@@ -1074,3 +1074,522 @@ fn a_role_start_repeats_after_the_role_is_edited() {
     assert_eq!(repeated["role"], "reviewer");
     assert_eq!(turns(fixture.path()).len(), 1);
 }
+
+/// Replaces the stopped daemon's index with one of another format, so the
+/// next start begins from an empty index and catches up from the archive.
+fn restart_over_an_empty_index(d: &mut test_daemon::TestDaemon) {
+    let index = d.daemon.archive.paths.index_db();
+    d.restart_after_stop(|| {
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1; CREATE TABLE synthetic_older(value)")
+            .unwrap();
+    });
+}
+
+/// A session the index does not know yet has not ended: a message pending
+/// to a running session across a restart that rebuilds the index stays
+/// pending with its flag raised, and one to a session whose hook events
+/// say it ended is recorded `not_sent` once the index has caught up
+/// (session-control.md, the mailbox).
+#[test]
+fn a_start_over_an_empty_index_ends_no_message_to_a_running_session() {
+    let mut running = test_daemon::start_with_clock("running", at("2026-03-01T10:05:00Z"));
+    prepared(&running, "message-a", "first");
+    crate::mailbox::raise(running.daemon.acts.mail(), &s1()).unwrap();
+    restart_over_an_empty_index(&mut running);
+    running.wait_for(|status| status["store"]["messages"] == 1);
+    let reader = running.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-a").unwrap().unwrap();
+    assert_eq!(row.events, Vec::<String>::new());
+    drop(reader);
+    assert!(crate::mailbox::raised(running.daemon.acts.mail(), &s1()));
+    assert_eq!(claim_ids(&running), ["message-a"]);
+
+    let mut ended = test_daemon::start_with_clock("ended", at("2026-03-02T10:00:00Z"));
+    hook_events(
+        &ended.config,
+        &[("claude-code", "s1", "SessionEnd", "2026-03-01T10:01:00Z")],
+    );
+    prepared(&ended, "message-b", "second");
+    crate::mailbox::raise(ended.daemon.acts.mail(), &s1()).unwrap();
+    restart_over_an_empty_index(&mut ended);
+    ended.wait_for(|status| {
+        status["store"]["messages"] == 1
+            && ended
+                .daemon
+                .reads
+                .reader()
+                .unwrap()
+                .delivery("message-b")
+                .unwrap()
+                .is_some_and(|(row, _)| !row.events.is_empty())
+    });
+    let reader = ended.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-b").unwrap().unwrap();
+    assert_eq!(row.events, ["not_sent"]);
+    drop(reader);
+    assert!(!crate::mailbox::raised(ended.daemon.acts.mail(), &s1()));
+}
+
+/// Appends hook events to the home's hook spool, as installed hooks write
+/// them: each `(provider, native session, event, time)`.
+fn hook_events(config: &polylogue_engine::Config, events: &[(&str, &str, &str, &str)]) {
+    use std::io::Write as _;
+    let spool = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    std::fs::create_dir_all(&spool).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spool.join("session-events.ndjson"))
+        .unwrap();
+    for (provider, session, event, at) in events {
+        let at_ns = at.parse::<jiff::Timestamp>().unwrap().as_nanosecond();
+        let line = json!({"at_ns": at_ns.to_string(), "event": event, "provider": provider,
+            "session_id": session, "payload": {"session_id": session}});
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+/// Live state that is absent or being recomputed says nothing about a
+/// session's end: while a recompute of the live tables has emptied the
+/// live facts and their summaries are not yet computed again, a session
+/// running by its hook events, whose transcript last grew long ago, keeps
+/// its pending message and raised flag, and its hosted connection
+/// (session-control.md, the mailbox).
+#[test]
+fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:30:00Z"));
+    let now = d.daemon.config.requests.now().unix_ms();
+    // Transcripts last grew at 10:00, past the live window; hook events at
+    // 10:25 say both sessions run.
+    let rollouts = d.home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    std::fs::write(
+        rollouts.join("rollout-2026-03-01T10-00-00-t1.jsonl"),
+        [
+            json!({"timestamp": "2026-03-01T10:00:00Z", "type": "session_meta",
+                "payload": {"id": "t1", "cwd": "/home/op/project"}}),
+            json!({"timestamp": "2026-03-01T10:00:00Z", "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "hosted work"}]}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>(),
+    )
+    .unwrap();
+    hook_events(
+        &d.config,
+        &[
+            (
+                "claude-code",
+                "s1",
+                "UserPromptSubmit",
+                "2026-03-01T10:25:00Z",
+            ),
+            ("codex", "t1", "UserPromptSubmit", "2026-03-01T10:25:00Z"),
+        ],
+    );
+    let state = |session: &str| {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state(session, now)
+            .unwrap()
+    };
+    let hosted = SessionId::parse("codex:t1").unwrap();
+    d.wait_for(|_| {
+        [s1(), hosted.clone()].iter().all(|session| {
+            state(&session.to_string()).is_some_and(|s| s.view.state == LiveState::Working)
+        })
+    });
+    // Hosting `codex:t1`: the fixture app-server's first thread is `t1`.
+    let fixture = hosted_codex(&d);
+    let request_id = polylogue_store::user_writes::new_request_id();
+    let work = tempfile::tempdir().unwrap();
+    let source = s1();
+    let started = crate::test_answers::json(
+        super::resume_in(
+            &d.daemon,
+            &invocation(&d),
+            &Continuation {
+                request_id: &request_id,
+                source: &source,
+                harness: "codex",
+                cwd: Some(work.path()),
+                at: None,
+                stop_source: false,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(started["session"], "codex:t1");
+    assert_eq!(turns(fixture.path()).len(), 1);
+    prepared(&d, "message-a", "first");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    finish_ended(&d.daemon, now, false);
+    assert_eq!(
+        d.daemon.acts.hosted_sessions(),
+        std::slice::from_ref(&hosted)
+    );
+    assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+
+    let pause = recompute_live(&d);
+    let wiped = state("claude-code:s1").unwrap();
+    assert_eq!(
+        (wiped.facts.last_at, wiped.view.state),
+        (None, LiveState::Ended),
+        "the recompute leaves only the transcript's growth"
+    );
+    assert!(!d.daemon.status_snapshot.catching_up());
+    finish_ended(&d.daemon, now, false);
+    assert_eq!(
+        (
+            crate::mailbox::raised(d.daemon.acts.mail(), &s1()),
+            d.daemon.acts.hosted_sessions(),
+        ),
+        (true, vec![hosted]),
+        "the flag stays raised and the host is kept"
+    );
+    // Once the summaries run again, no outcome was recorded meanwhile.
+    pause.release();
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    let reader = d.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-a").unwrap().unwrap();
+    assert_eq!(row.events, Vec::<String>::new());
+}
+
+/// A message to `s1` claimed for a headless resume, as `send` leaves one.
+fn claimed_for_resume(d: &test_daemon::TestDaemon, id: &str) {
+    {
+        let _claims = d.daemon.acts.claim_lock();
+        d.daemon.acts.take(vec![(id.to_owned(), ())]);
+    }
+    prepared(d, id, id);
+}
+
+/// Starts a resumed run of `s1` that runs until `go` appears in `dir`, and
+/// queues behind it a run that leaves `resumed-b` in `dir` when it starts.
+fn queue_behind_a_run(d: &test_daemon::TestDaemon, dir: &std::path::Path) {
+    claimed_for_resume(d, "message-a");
+    claimed_for_resume(d, "message-b");
+    let run = |delivery: &str, script: &str| ResumeRun {
+        session: s1(),
+        delivery: delivery.into(),
+        argv: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: dir.into(),
+    };
+    let started = d
+        .daemon
+        .acts
+        .resume(run(
+            "message-a",
+            "while [ ! -e go ]; do sleep 0.01; done; touch ended-a",
+        ))
+        .unwrap()
+        .expect("the first run starts");
+    assert_eq!(started.recv().unwrap(), Ok(()));
+    assert!(
+        d.daemon
+            .acts
+            .resume(run("message-b", "touch resumed-b"))
+            .unwrap()
+            .is_none(),
+        "the second run queues"
+    );
+}
+
+/// Waits, looking again at each status change and often, until `done`.
+fn until(d: &test_daemon::TestDaemon, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never happened");
+        let seen = d.daemon.status.changes();
+        d.daemon.status.wait_past(
+            seen,
+            std::time::Instant::now() + std::time::Duration::from_millis(20),
+            None,
+        );
+    }
+}
+
+fn outcomes(d: &test_daemon::TestDaemon, delivery: &str) -> Vec<String> {
+    let reader = d.daemon.reads.reader().unwrap();
+    reader.delivery(delivery).unwrap().unwrap().0.events
+}
+
+/// A message queued behind a resumed run is decided only on settled live
+/// state: while a recompute of the live tables has emptied the facts of a
+/// session running by its hook events and its summary is pending, the
+/// message stays queued, no harness starts and nothing is recorded; once
+/// the summary shows the session resumed by hand after the run, its next
+/// hook takes the message (session-control.md, send, concurrency).
+#[test]
+fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:20:00Z"));
+    let ended_at = d.daemon.clock.now_ms();
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", ended_at)
+            .unwrap()
+    };
+    // The transcript last grew at 10:00, past the live window; a hook
+    // event at 10:15 says the session runs.
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:15:00Z",
+        )],
+    );
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Working));
+    let work = tempfile::tempdir().unwrap();
+    queue_behind_a_run(&d, work.path());
+
+    let pause = recompute_live(&d);
+    let wiped = state().unwrap();
+    assert_eq!(
+        (wiped.view.state, wiped.summary_pending),
+        (LiveState::Ended, true),
+        "the recompute leaves only the transcript's growth"
+    );
+    assert_eq!(super::queued_run(Some(&wiped), ended_at), QueuedRun::Wait);
+    // The first run ends at the clock's 10:20; the session is resumed by
+    // hand a minute later.
+    std::fs::write(work.path().join("go"), "").unwrap();
+    until(&d, || work.path().join("ended-a").exists());
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:21:00Z",
+        )],
+    );
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    pause.release();
+    let resumed_by_hand = "2026-03-01T10:21:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    d.wait_for(|_| state().is_some_and(|s| s.facts.last_at == Some(resumed_by_hand)));
+    assert_eq!(
+        super::queued_run(state().as_ref(), ended_at),
+        QueuedRun::Hook
+    );
+    until(&d, || {
+        crate::mailbox::raised(d.daemon.acts.mail(), &s1()) || !outcomes(&d, "message-b").is_empty()
+    });
+    assert_eq!(
+        (
+            outcomes(&d, "message-b"),
+            d.daemon.acts.handed_out("message-b"),
+            work.path().join("resumed-b").exists(),
+        ),
+        (Vec::<String>::new(), false, false),
+        "the hook takes the message and no harness started"
+    );
+    assert_eq!(claim_ids(&d), ["message-b"]);
+}
+
+/// Right after a resumed run exits, its own recent growth still shows the
+/// session running: the queued message is not handed to a hook that will
+/// never come, and once the run's end is in the index it is resumed
+/// (session-control.md, send, concurrency).
+#[test]
+fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("just resumed", at("2026-03-01T10:05:00Z"));
+    let ended_at = d.daemon.clock.now_ms();
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", ended_at)
+            .unwrap()
+    };
+    let work = tempfile::tempdir().unwrap();
+    queue_behind_a_run(&d, work.path());
+    std::fs::write(work.path().join("go"), "").unwrap();
+    until(&d, || work.path().join("ended-a").exists());
+    // The transcript grew at 10:00, within the live window, and no live
+    // event has said the run ended.
+    let growing = state().unwrap();
+    assert_eq!(
+        (growing.view.state, growing.facts_recorded),
+        (LiveState::Unknown, false)
+    );
+    assert_eq!(super::queued_run(Some(&growing), ended_at), QueuedRun::Wait);
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    // The run's own end arrives.
+    hook_events(
+        &d.config,
+        &[("claude-code", "s1", "SessionEnd", "2026-03-01T10:04:00Z")],
+    );
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Ended));
+    assert_eq!(
+        super::queued_run(state().as_ref(), ended_at),
+        QueuedRun::Resume
+    );
+    until(&d, || {
+        crate::mailbox::raised(d.daemon.acts.mail(), &s1()) || !outcomes(&d, "message-b").is_empty()
+    });
+    assert_eq!(outcomes(&d, "message-b"), ["delivered"]);
+    until(&d, || work.path().join("resumed-b").exists());
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+}
+
+/// Holds the summaries, so nothing fills the live facts again, and
+/// recomputes the live tables as `dev recompute live` does; the summaries
+/// run again once the returned pause is released.
+fn recompute_live(d: &test_daemon::TestDaemon) -> polylogue_store::writer::DispatchPause {
+    let pause = d.daemon.writer().pause_derive_for_test();
+    let writer = d.daemon.writer();
+    writer
+        .again(polylogue_store::writer::Again::Group("live".into()))
+        .unwrap();
+    let mut seen = false;
+    loop {
+        match writer.recompute_step(1_000).unwrap() {
+            Some(step) if step.group == "live" => seen = true,
+            Some(_) if !seen => {}
+            _ => break,
+        }
+    }
+    pause
+}
+
+/// One `send` to `s1` named alone: its channel and why it was not sent.
+fn send_to_s1(
+    d: &test_daemon::TestDaemon,
+    request: &str,
+) -> (Option<Channel>, Option<NotSentReason>) {
+    let answer = crate::test_answers::ok(
+        super::send(
+            &d.daemon,
+            &invocation(d),
+            request,
+            "claude-code:s1",
+            "rebase",
+            false,
+            None,
+        )
+        .unwrap(),
+    );
+    let row = &answer.deliveries[0];
+    (row.channel, row.reason.clone())
+}
+
+/// A send during a recompute of the live tables to a session running by
+/// its hook events, idle in its transcript past the live window, resumes
+/// nothing: its emptied facts say neither that it stopped nor that it has a
+/// hook, so it is `not_sent:session_unsettled`, and `resume` refuses it the
+/// same way (session-control.md, send and resume).
+#[test]
+fn a_send_during_a_live_recompute_resumes_no_running_session() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", now)
+            .unwrap()
+    };
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:15:00Z",
+        )],
+    );
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Working));
+    let pause = recompute_live(&d);
+    assert_eq!(state().unwrap().view.state, LiveState::Ended);
+    assert_eq!(
+        send_to_s1(&d, "send-during-recompute"),
+        (None, Some(NotSentReason::SessionUnsettled))
+    );
+    let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
+    assert!(
+        refused.error.message.starts_with("session_unsettled: "),
+        "{}",
+        refused.error.message
+    );
+    pause.release();
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    let reader = d.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("send-during-recompute-0").unwrap().unwrap();
+    assert_eq!(row.events, ["not_sent"]);
+}
+
+/// A session of a harness that records no live events is stopped by its
+/// transcript's growth once its summary is computed: a send resumes it once
+/// the growth is older than the live window. While its summary waits to be
+/// computed again (here after its transcript grew, still past the window),
+/// the same session is not resumed (session-control.md, send).
+#[test]
+fn a_session_without_live_events_is_resumed_only_on_settled_state() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("no hooks", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let settled = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .live_state("claude-code:s1", now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            settled.view.state,
+            settled.facts_recorded,
+            settled.summary_pending
+        ),
+        (LiveState::Ended, false, false)
+    );
+    // Resumed: the recorded session names no directory to resume in.
+    assert_eq!(
+        send_to_s1(&d, "send-settled"),
+        (Some(Channel::Resume), Some(NotSentReason::DirectoryUnknown))
+    );
+    let pause = d.daemon.writer().pause_derive_for_test();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.home.join(".claude/projects/-p/s1.jsonl"))
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(polylogue_testkit::claude_assistant("a1", "s1", "noted").as_bytes())
+        })
+        .unwrap();
+    until(&d, || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", now)
+            .unwrap()
+            .is_some_and(|s| s.summary_pending)
+    });
+    assert_eq!(
+        send_to_s1(&d, "send-pending"),
+        (None, Some(NotSentReason::SessionUnsettled))
+    );
+    pause.release();
+}

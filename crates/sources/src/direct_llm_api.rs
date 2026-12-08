@@ -36,7 +36,7 @@ use std::path::Path;
 pub const ORIGIN: &str = "direct-llm-api";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 2);
 
 /// The client's capture directory: its own variable, which the client
 /// writes to and a deployment sets for both.
@@ -338,6 +338,14 @@ static DECISIONS_RESPONSE: Fields = Fields::new(
         (
             "usage.input_tokens_details.cache_write_tokens",
             Rule::Read(T::Number),
+        ),
+        (
+            "usage.input_tokens_details.cache_write_tokens_details.ttl_12h_tokens",
+            Rule::Read(T::Number),
+        ),
+        (
+            "usage.input_tokens_details.cache_write_tokens_details.ttl_30m_tokens",
+            Rule::Kept("the cache writes that are not 12-hour writes"),
         ),
         ("usage.output_tokens", Rule::Read(T::Number)),
         (
@@ -913,6 +921,9 @@ fn openai_usage(u: &Json, service_tier: Option<&str>) -> Usage {
     let detail = |path: &str| u.pointer(path).and_then(Json::as_u64);
     let cached = detail("/input_tokens_details/cached_tokens");
     let written = detail("/input_tokens_details/cache_write_tokens");
+    // Writes kept for 12 hours are the longer-lived part of `written`, which
+    // `Usage` keeps in the same place as Anthropic's one-hour writes.
+    let written_long = detail("/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens");
     let reasoning = detail("/output_tokens_details/reasoning_tokens");
     let input = u.u64("input_tokens").and_then(|total| {
         total
@@ -928,7 +939,7 @@ fn openai_usage(u: &Json, service_tier: Option<&str>) -> Usage {
         cache_write: written,
         output,
         reasoning,
-        cache_write_1h: None,
+        cache_write_1h: written_long,
         service_tier: service_tier
             .filter(|tier| !tier.is_empty())
             .map(str::to_owned),

@@ -1138,7 +1138,6 @@ pub(crate) fn skipped_text(lines: u64, characters: u64) -> String {
     format!("… {lines} lines / {characters} characters skipped")
 }
 
-/// Where a fragment of a large item lies in that item's JSON encoding.
 /// The line above a fragment in a person's format: which part of the
 /// item's encoding it holds, and where the exact form is.
 pub(crate) fn fragment_heading(position: &ItemPlace, until: u64, total: u64) -> String {

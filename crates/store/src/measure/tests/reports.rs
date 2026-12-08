@@ -390,6 +390,11 @@ fn recorded_usage_names_the_models_it_could_not_price() {
     assert_eq!(recorded.unpriced_observations, 1);
     assert_eq!(
         recorded.unpriced_models,
-        vec![("gpt-9-imaginary".to_owned(), 1)]
+        vec![crate::measure::UnpricedModel {
+            model: "gpt-9-imaginary".into(),
+            reason: polylogue_model::price::Unpriced::UnknownModel,
+            count: 1,
+            newest_at: Some(T0 + 1),
+        }]
     );
 }

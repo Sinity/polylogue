@@ -442,6 +442,9 @@ pub(crate) struct Reach {
     pub cwd: Option<String>,
     /// A subagent: no channel addresses it on its own.
     pub subagent: bool,
+    /// Its live state is settled: its summary does not wait to be computed
+    /// again (`LiveSession::resumable`).
+    pub settled: bool,
 }
 
 impl Reach {
@@ -450,7 +453,7 @@ impl Reach {
         acts: &crate::live_acts::LiveActs,
         session: &SessionId,
     ) -> polylogue_model::live::channel::Probe {
-        probe(acts, session, &self.facts, self.subagent)
+        probe(acts, session, &self.facts, self.subagent, self.settled)
     }
 }
 
@@ -484,10 +487,12 @@ pub(crate) fn session_state(
         facts: polylogue_model::live::LiveFacts::default(),
         cwd: None,
         subagent,
+        settled: false,
     };
     match reader.live_state(&session.to_string(), now)? {
         Some(s) => Ok(Some(Reach {
             state: s.view.state,
+            settled: !s.summary_pending,
             facts: s.facts,
             cwd: s.cwd,
             subagent,
@@ -498,15 +503,23 @@ pub(crate) fn session_state(
 }
 
 /// `resume` of a running session is refused `session_running`, offering the
-/// lines that reach the running session instead.
+/// lines that reach the running session instead; one whose live state is
+/// not settled may be running, and is refused `session_unsettled`
+/// (`polylogue_model::live::channel::resumable`).
 pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(), Failure> {
-    if let Some(reach) = session_state(d, session, now(d))?
-        && reach.state.running()
-    {
+    let Some(reach) = session_state(d, session, now(d))? else {
+        return Ok(());
+    };
+    if reach.state.running() {
         return Err(Failure::refused(format!(
             "session_running: the session is {}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`",
             reach.state.as_str()
         )));
+    }
+    if !polylogue_model::live::channel::resumable(reach.state, reach.settled) {
+        return Err(Failure::refused(
+            "session_unsettled: its live state is being computed again and it may be running; resume it once it is computed",
+        ));
     }
     Ok(())
 }
@@ -1056,7 +1069,9 @@ pub(crate) fn send(
             Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
             Err(refusal) => not_sent(
                 None,
-                if live && !reach.state.running() {
+                if refusal.reason == "session_unsettled" {
+                    NotSentReason::SessionUnsettled
+                } else if live && !reach.state.running() {
                     NotSentReason::SessionNotLive { state: reach.state }
                 } else {
                     NotSentReason::Unsupported {
@@ -1131,9 +1146,10 @@ fn claim(
 /// Messages and notices still pending for sessions that stopped running
 /// reach no hook: each is recorded `not_sent:session_<state>` (`ended`,
 /// `stale`, or `missing` when the session has no live state) and the flag
-/// lowered. Run by the live worker after each change, and at start for
-/// every session with pending items (a resumed run queued when the daemon
-/// stopped is among them).
+/// lowered, once the index has caught up with the archive; until then their
+/// flags are raised. Run by the live worker after each change, and at start
+/// for every session with pending items (a resumed run queued when the
+/// daemon stopped is among them).
 /// `everyone` reads every session with pending items (at start); otherwise
 /// only sessions whose flag is up are looked at. Items already handed out
 /// are left to their hook or run.
@@ -1148,20 +1164,32 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             return;
         }
     };
+    // While the index has not caught up with the archive (every start, and
+    // all through a rebuild), a session it does not know yet, or knows only
+    // from older inputs, may still be running: nothing is taken to have
+    // ended. Pending sessions keep their flags raised, so the sweep after
+    // the catch-up decides them.
+    let index_current = !d.status_snapshot.catching_up();
+    // Even then a session has stopped only by its recorded live facts
+    // (`LiveSession::stopped`). Mail is pending only through the hook
+    // channel, which needs hook facts when it is sent, so absent facts mean
+    // emptied by a recompute or not computed yet, never an end.
     // A hosted session that ended needs no connection or record.
-    for session in d.acts.hosted_sessions() {
-        let ended = match reader.live_state(&session.to_string(), now) {
-            Ok(state) => {
-                state.is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Ended)
+    if index_current {
+        for session in d.acts.hosted_sessions() {
+            let ended = match reader.live_state(&session.to_string(), now) {
+                Ok(state) => state.is_some_and(|s| {
+                    s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
+                }),
+                Err(error) => {
+                    d.acts
+                        .mailbox_failed(&format!("read live state for {session}"), error);
+                    continue;
+                }
+            };
+            if ended {
+                d.acts.release_host(&session);
             }
-            Err(error) => {
-                d.acts
-                    .mailbox_failed(&format!("read live state for {session}"), error);
-                continue;
-            }
-        };
-        if ended {
-            d.acts.release_host(&session);
         }
     }
     let sessions: Vec<String> = if everyone {
@@ -1193,7 +1221,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             }
         };
         let state = match reader.live_state(&session, now) {
-            Ok(state) => state.map(|s| s.view.state),
+            Ok(state) => state,
             Err(error) => {
                 d.acts
                     .mailbox_failed(&format!("read live state for {session}"), error);
@@ -1213,8 +1241,16 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             .filter(|item| !d.acts.handed_out(item.id()))
             .map(|item| (item.id().to_owned(), ()))
             .collect();
-        match state {
-            Some(state) if state.running() => {
+        // A session the caught-up index does not know is missing; one it
+        // knows ends only by `stopped`.
+        let ended = match &state {
+            None => Some(None),
+            Some(state) if state.stopped() => Some(Some(state.view.state)),
+            Some(_) => None,
+        };
+        match ended.filter(|_| index_current) {
+            Some(state) => stopped.push((id, state, pending)),
+            None => {
                 if !pending.is_empty()
                     && let Err(error) = crate::mailbox::raise(d.acts.mail(), &id)
                 {
@@ -1222,7 +1258,6 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
                         .mailbox_failed(&format!("raise the flag for {id}"), error);
                 }
             }
-            _ => stopped.push((id, state, pending)),
         }
     }
     drop(reader);
@@ -1735,36 +1770,30 @@ fn resume_session(
     let daemon_for_runs = std::sync::Arc::clone(daemon);
     let spawned = polylogue_model::spawn_named("polylogue-resume", move || {
         let daemon = daemon_for_runs;
+        let session = run.session.clone();
         let mut next = Some(run);
         let mut started = Some(started);
         while let Some(run) = next.take() {
             resume_once(&daemon, &run, started.take());
-            next = daemon.acts.resume_finished(&run.session);
-            while let Some(candidate) = next.take() {
-                // A queued message waits for its session to stop running:
-                // if it runs again (resumed by hand), the message goes to
-                // its next hook instead of a second resume.
-                let running = daemon
-                    .reads
-                    .reader()
-                    .ok()
-                    .and_then(|r| {
-                        r.live_state(&candidate.session.to_string(), daemon.clock.now_ms())
-                            .ok()
-                            .flatten()
-                    })
-                    .is_some_and(|s| s.view.state.running());
-                if !running {
-                    next = Some(candidate);
+            let ended_at = daemon.clock.now_ms();
+            // A queued message stays queued until its session's live state
+            // has settled after the run that just ended: it is resumed if
+            // the session stopped, or handed to the session's next hook if
+            // it runs again (resumed by hand).
+            while let Some(queued) = daemon.acts.queued_resume(&session) {
+                let Some(next_step) = settled(&daemon, &session, ended_at) else {
+                    // The daemon stops: the message stays pending, and the
+                    // next start raises its session's flag.
+                    return;
+                };
+                daemon.acts.resume_finished(&session);
+                if next_step == QueuedRun::Resume {
+                    next = Some(queued);
                     break;
                 }
-                if let Err(error) = daemon
-                    .acts
-                    .hand_to_hook(&candidate.delivery, &candidate.session)
-                {
+                if let Err(error) = daemon.acts.hand_to_hook(&queued.delivery, &session) {
                     polylogue_store::log!(warning, "session mailbox update failed: {error}");
                 }
-                next = daemon.acts.resume_finished(&candidate.session);
             }
         }
     });
@@ -1785,6 +1814,80 @@ fn resume_session(
                     .delivery_write_failed(&queued.delivery, &write_error.message);
             }
         }
+    }
+}
+
+/// What a resumed run queued behind a finished one does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedRun {
+    /// Its session stopped running: resume it.
+    Resume,
+    /// Its session runs again, resumed by hand: its next hook takes the
+    /// message.
+    Hook,
+    /// Its live state has not settled yet.
+    Wait,
+}
+
+/// How often a waiting queued run looks again with nothing committed: a
+/// view by transcript growth ends when its window passes, with no commit.
+const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Decides a queued run from its session's live state, read after the run
+/// before it ended at `ended_at` (Unix ms). Live state that is absent or
+/// whose summary waits to be computed again (a recompute of the live tables
+/// empties the facts) says nothing either way. A session running with no
+/// activity after `ended_at` runs only by the finished run's own recent
+/// growth or events, whose end the index has not taken in yet. Recorded live
+/// facts are not required: a harness without hooks has only its
+/// transcript's growth, and its view turns `ended` once the growth window
+/// passes, so requiring facts would keep its message waiting for good.
+fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> QueuedRun {
+    let Some(state) = state.filter(|state| !state.summary_pending) else {
+        return QueuedRun::Wait;
+    };
+    if state.resumable() {
+        return QueuedRun::Resume;
+    }
+    let active_since = state
+        .facts
+        .last_at
+        .into_iter()
+        .chain(state.last_active_at)
+        .any(|at| at > ended_at);
+    if active_since {
+        QueuedRun::Hook
+    } else {
+        QueuedRun::Wait
+    }
+}
+
+/// Waits until a queued run of `session` is decided ([`queued_run`]),
+/// looking again at each change the daemon reports and every
+/// [`SETTLE_LOOK`]; `None` once the daemon stops, which starts no run and
+/// hands nothing to a hook. The wait has no other
+/// bound: expiring would have to pick resume or hook without the evidence.
+fn settled(daemon: &Daemon, session: &SessionId, ended_at: i64) -> Option<QueuedRun> {
+    let stop = daemon.archive.stop();
+    let session = session.to_string();
+    loop {
+        if stop.is_cancelled() {
+            return None;
+        }
+        let seen = daemon.status.changes();
+        let state = daemon.reads.reader().ok().and_then(|reader| {
+            reader
+                .live_state(&session, daemon.clock.now_ms())
+                .ok()
+                .flatten()
+        });
+        match queued_run(state.as_ref(), ended_at) {
+            QueuedRun::Wait => {}
+            decided => return Some(decided),
+        }
+        daemon
+            .status
+            .wait_past(seen, std::time::Instant::now() + SETTLE_LOOK, Some(stop));
     }
 }
 

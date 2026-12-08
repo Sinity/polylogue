@@ -1,6 +1,6 @@
 {
- "about": "API list prices in USD per million tokens. Older models come from the LiteLLM model price map the Python Polylogue vendored (effective 2026-06-27). Claude models of the 5.x line: platform.claude.com/docs/en/about-claude/pricing, read 2026-12-07; cache writes are 1.25x input for the default five-minute lifetime and 2x for the one-hour lifetime; fast mode is 2x on Opus 5, Opus 5.5, Fable 5.2 and Mythos 5.2. OpenAI gpt-6 models: developers.openai.com/api/docs/pricing, read 2026-12-07 (long-context rates above 272K prompt tokens; Flex and Batch 0.5x, Fast (formerly Priority) 2x; Ultrafast 6x on gpt-6-astra and gpt-6.1-sol, and on gpt-6.2-sol and gpt-6.2-astra 3x until 2027-02-28 Pacific time and 6x after, the later row starting at UTC midnight on 2027-03-01). Gemini 3.1 Pro long-context rates (above 200K), gemini-3.8-flash (doubling on 2027-01-01) and gemini-4-neon: aistudio.google.com/docs/pricing, read 2026-12-07. Unpriced on purpose, seen in the archive since 2026-10-19: chat-app model names (gpt-6-pro, gpt-6-thinking, gpt-6-2-thinking, gemini-4-neon-medium and the like), which carry no token counts and have no API price; Codex's internal codex-auto-review, which OpenAI does not list; DeepSeek models, priced by time of day, which this catalog cannot express, and sold through resellers at their own rates. A model missing here is unpriced, and so is a tier a model has no multiplier for: its cost is unknown, never zero. Tool aliases such as `opus` or `sonnet` name no version and stay unpriced. `version` is a label shown beside the catalog's content hash; stored message costs are recomputed when the hash differs from the archive's.",
- "version": "list-2026-12-07",
+ "about": "API list prices in USD per million tokens. Older models come from the LiteLLM model price map the Python Polylogue vendored (effective 2026-06-27). Claude models of the 5.x line: platform.claude.com/docs/en/about-claude/pricing, read 2026-12-07; cache writes are 1.25x input for the default five-minute lifetime and 2x for the one-hour lifetime; fast mode is 2x on Opus 5, Opus 5.5, Fable 5.2 and Mythos 5.2. OpenAI gpt-6 models: developers.openai.com/api/docs/pricing, read 2026-12-07, cache writes from the same page and the gpt-6-luna model page, read 2026-12-08 (cache writes kept 30 minutes at 1.25x input in `cache_write`, writes kept 12 hours at 2.5x input in `cache_write_1h`, the column of the longer lifetime; long-context rates above 272K prompt tokens, cache writes included; Flex and Batch 0.5x, Fast (formerly Priority) 2x; Ultrafast 6x on gpt-6-astra and gpt-6.1-sol, and on gpt-6.2-sol and gpt-6.2-astra 3x until 2027-02-28 Pacific time and 6x after, the later row starting at UTC midnight on 2027-03-01). Gemini 3.1 Pro long-context rates (above 200K), gemini-3.8-flash (doubling on 2027-01-01) and gemini-4-neon: aistudio.google.com/docs/pricing, read 2026-12-07. Unpriced on purpose, seen in the archive since 2026-10-19: chat-app model names (gpt-6-pro, gpt-6-thinking, gpt-6-2-thinking, gemini-4-neon-medium and the like), which carry no token counts and have no API price; Codex's internal codex-auto-review, which OpenAI does not list; DeepSeek models, priced by time of day, which this catalog cannot express, and sold through resellers at their own rates. A model missing here is unpriced, and so is a tier a model has no multiplier for: its cost is unknown, never zero. Tool aliases such as `opus` or `sonnet` name no version and stay unpriced. `version` is a label shown beside the catalog's content hash; stored message costs are recomputed when the hash differs from the archive's.",
+ "version": "list-2026-12-08",
  "models": {
   "claude-3-7-sonnet-20250219": {
    "input": 3.0,
@@ -675,11 +675,15 @@
   "gpt-6-astra": {
    "input": 10.0,
    "cached_input": 1.0,
+   "cache_write": 12.5,
+   "cache_write_1h": 25.0,
    "output": 50.0,
    "long": {
     "above": 272000,
     "input": 20.0,
     "cached_input": 2.0,
+    "cache_write": 25.0,
+    "cache_write_1h": 50.0,
     "output": 75.0
    },
    "tiers": {
@@ -693,11 +697,15 @@
   "gpt-6-luna": {
    "input": 0.1,
    "cached_input": 0.01,
+   "cache_write": 0.125,
+   "cache_write_1h": 0.25,
    "output": 0.5,
    "long": {
     "above": 272000,
     "input": 0.2,
     "cached_input": 0.02,
+    "cache_write": 0.25,
+    "cache_write_1h": 0.5,
     "output": 0.75
    },
    "tiers": {
@@ -710,11 +718,15 @@
   "gpt-6-sol": {
    "input": 2.0,
    "cached_input": 0.2,
+   "cache_write": 2.5,
+   "cache_write_1h": 5.0,
    "output": 10.0,
    "long": {
     "above": 272000,
     "input": 4.0,
     "cached_input": 0.4,
+    "cache_write": 5.0,
+    "cache_write_1h": 10.0,
     "output": 15.0
    },
    "tiers": {
@@ -727,11 +739,15 @@
   "gpt-6.1-sol": {
    "input": 2.0,
    "cached_input": 0.1,
+   "cache_write": 2.5,
+   "cache_write_1h": 5.0,
    "output": 10.0,
    "long": {
     "above": 272000,
     "input": 4.0,
     "cached_input": 0.2,
+    "cache_write": 5.0,
+    "cache_write_1h": 10.0,
     "output": 15.0
    },
    "tiers": {
@@ -745,11 +761,15 @@
   "gpt-6.1-terra": {
    "input": 1.0,
    "cached_input": 0.05,
+   "cache_write": 1.25,
+   "cache_write_1h": 2.5,
    "output": 5.0,
    "long": {
     "above": 272000,
     "input": 2.0,
     "cached_input": 0.1,
+    "cache_write": 2.5,
+    "cache_write_1h": 5.0,
     "output": 7.5
    },
    "tiers": {
@@ -763,11 +783,15 @@
    {
     "input": 8.0,
     "cached_input": 0.4,
+    "cache_write": 10.0,
+    "cache_write_1h": 20.0,
     "output": 40.0,
     "long": {
      "above": 272000,
      "input": 16.0,
      "cached_input": 0.8,
+     "cache_write": 20.0,
+     "cache_write_1h": 40.0,
      "output": 60.0
     },
     "tiers": {
@@ -781,11 +805,15 @@
     "effective": "2027-03-01",
     "input": 8.0,
     "cached_input": 0.4,
+    "cache_write": 10.0,
+    "cache_write_1h": 20.0,
     "output": 40.0,
     "long": {
      "above": 272000,
      "input": 16.0,
      "cached_input": 0.8,
+     "cache_write": 20.0,
+     "cache_write_1h": 40.0,
      "output": 60.0
     },
     "tiers": {
@@ -800,11 +828,15 @@
    {
     "input": 2.0,
     "cached_input": 0.1,
+    "cache_write": 2.5,
+    "cache_write_1h": 5.0,
     "output": 10.0,
     "long": {
      "above": 272000,
      "input": 4.0,
      "cached_input": 0.2,
+     "cache_write": 5.0,
+     "cache_write_1h": 10.0,
      "output": 15.0
     },
     "tiers": {
@@ -818,11 +850,15 @@
     "effective": "2027-03-01",
     "input": 2.0,
     "cached_input": 0.1,
+    "cache_write": 2.5,
+    "cache_write_1h": 5.0,
     "output": 10.0,
     "long": {
      "above": 272000,
      "input": 4.0,
      "cached_input": 0.2,
+     "cache_write": 5.0,
+     "cache_write_1h": 10.0,
      "output": 15.0
     },
     "tiers": {

@@ -301,3 +301,47 @@ fn a_codex_subagent_call_is_the_subagent_threads() {
         "agent:codex:child-thread"
     );
 }
+
+/// A tool call whose session no rule decides (a subagent of a harness with
+/// no subagent rule) names the agent of its harness, session unknown: never
+/// the parent session its process started under, never the operator, and
+/// `self` names no session (annotations.md, authorship).
+#[test]
+fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("17.ndjson");
+    let registry = OpenCalls::new(directory.path().into());
+    for (provider, parent) in [
+        ("hermes", "hermes:default:p1"),
+        ("gemini-cli", "gemini-cli:p1"),
+    ] {
+        append(
+            &path,
+            json!({"harness_pid":17,"provider":provider,"event":"PreToolUse","session_id":"p1",
+                "payload":{"tool_use_id":"t9","agent_id":"sub1"}}),
+        );
+        for (via, terminal) in [(Via::Mcp, false), (Via::Cli, true), (Via::Web, false)] {
+            let caller = CallerEvidence {
+                harness: Harness::new(provider),
+                session: AgentSession::parse(parent),
+                harness_pid: Some(17),
+                tool_call_id: Some("t9".into()),
+                controlling_terminal: terminal,
+                process_identified: true,
+                ..Default::default()
+            };
+            let call = crate::operation::Caller::from_peer(
+                &registry,
+                &caller,
+                via,
+                polylogue_store::cancellation::Cancellation::default(),
+            );
+            assert_eq!(
+                call.authorship.author.to_string(),
+                format!("agent:{provider}"),
+                "{provider} over {via:?}"
+            );
+            assert_eq!(call.calling_session, None, "{provider} over {via:?}");
+        }
+    }
+}

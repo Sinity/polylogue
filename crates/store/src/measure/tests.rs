@@ -1,5 +1,6 @@
 use super::{Selection, quota, survival, tool_calls, usage};
 use crate::fixture::writer::{WriterArchive, link, message_in, result_block, shell_block};
+use polylogue_model::price::{TokenKind, Unpriced};
 use polylogue_model::{
     Block, ErrorReason, LinkKind, Message, QuotaLimit, QuotaSample, QuotaWindow, Role, Session,
     SessionId, SessionKind, ToolOutcome, Usage, money::Amount,
@@ -209,7 +210,15 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
     let u = usage(&r, &only(&w, "codex:unpriced")).unwrap();
     assert_eq!(u.api_cost.known, None, "unpriced must be unknown, not 0");
     assert_eq!(u.api_cost.unpriced_messages, 1);
-    assert_eq!(u.unpriced_models, vec![("gpt-9-imaginary".to_owned(), 1)]);
+    assert_eq!(
+        u.unpriced_models,
+        vec![super::UnpricedModel {
+            model: "gpt-9-imaginary".into(),
+            reason: Unpriced::UnknownModel,
+            count: 1,
+            newest_at: Some(T0),
+        }]
+    );
 
     let m = usage(&r, &only(&w, "claude-code:mixed")).unwrap();
     assert!(m.api_cost.partial());
@@ -220,14 +229,15 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
     assert_eq!(all.api_cost.known, Some(Amount(30_000_000_000)));
     assert_eq!(all.api_cost.unpriced_messages, 2);
 
-    // Status names the unpriced models of a recent window, with how many
-    // responses name each and the newest of them.
+    // Status names the unpriced models of a recent window and why, with how
+    // many responses name each and the newest of them.
     assert_eq!(
         super::unpriced_models_since(&r, T0).unwrap(),
         vec![super::UnpricedModel {
             model: "gpt-9-imaginary".into(),
-            responses: 2,
-            newest_at: T0,
+            reason: Unpriced::UnknownModel,
+            count: 2,
+            newest_at: Some(T0),
         }]
     );
     assert_eq!(super::unpriced_models_since(&r, T0 + 1).unwrap(), vec![]);
@@ -241,6 +251,70 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
     assert_eq!(window.usage.as_ref().unwrap().api_cost.known, None);
 }
 
+/// A response of a model the catalog prices is still unpriced when it
+/// carries a kind of token the model's row has no rate for; status and
+/// usage list it under its model with that reason (docs/measures.md,
+/// Unpriced responses). A response with no token counts is unmeasured and
+/// is not listed under a known model.
+#[test]
+fn a_token_kind_without_a_rate_is_listed_with_its_reason() {
+    let mut w = WriterArchive::new();
+    let mut fast = tokens(1_000, 0, None, 10);
+    fast.service_tier = Some("ultrafast".into());
+    w.write_session(
+        session("direct-llm-api:run"),
+        vec![
+            // gpt-6-luna has no Ultrafast multiplier.
+            model_message(
+                "direct-llm-api:run",
+                "direct-llm-api:t1",
+                "gpt-6-luna",
+                T0,
+                &fast,
+            ),
+            // A response of a priced model with no token counts is
+            // unmeasured and stays unlisted.
+            model_message(
+                "direct-llm-api:run",
+                "direct-llm-api:t2",
+                "claude-3-haiku-20240307",
+                T0 + 1,
+                &Usage::default(),
+            ),
+            model_message(
+                "direct-llm-api:run",
+                "direct-llm-api:t3",
+                "gpt-5-mini",
+                T0 + 2,
+                &tokens(1_000, 0, Some(500), 10),
+            ),
+        ],
+    );
+    let pool = w.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let expected = vec![
+        super::UnpricedModel {
+            model: "gpt-5-mini".into(),
+            reason: Unpriced::NoRate {
+                tokens: TokenKind::CacheWrite,
+            },
+            count: 1,
+            newest_at: Some(T0 + 2),
+        },
+        super::UnpricedModel {
+            model: "gpt-6-luna".into(),
+            reason: Unpriced::Tier {
+                tier: "ultrafast".into(),
+            },
+            count: 1,
+            newest_at: Some(T0),
+        },
+    ];
+    assert_eq!(super::unpriced_models_since(&r, T0).unwrap(), expected);
+    let u = usage(&r, &Selection::default()).unwrap();
+    assert_eq!(u.api_cost.unpriced_messages, 3);
+    assert_eq!(u.unpriced_models, expected);
+}
 /// Hiding a session never changes a usage figure; the figures say
 /// a hidden session is included.
 #[test]

@@ -8,6 +8,7 @@ fn probe(hosted: bool, hooks: bool, permission_hook: bool, headless_resume: bool
         permission_hook,
         headless_resume,
         subagent: false,
+        settled: true,
     }
 }
 
@@ -147,6 +148,7 @@ fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
         permission_hook: harness.permission_hook.is_some(),
         headless_resume: harness.headless_resume.is_some(),
         subagent: false,
+        settled: true,
     }
 }
 
@@ -216,4 +218,47 @@ fn the_docs_channel_table_equals_the_declarations() {
         assert!(channel_table().contains(&format!("| {} | observed |", harness.name)));
     }
     assert!(channel_table().contains("| codex | hosted (codex_app_server) | protocol |"));
+}
+
+/// A session whose live state is not settled may be running whatever its
+/// state reads: a message takes the running session's channel where one is
+/// known, is refused `session_unsettled` where none is, and nothing resumes
+/// it; settled, the same session is resumed.
+#[test]
+fn an_unsettled_session_is_never_resumed() {
+    use LiveState::*;
+    let unsettled = |p: Probe| Probe {
+        settled: false,
+        ..p
+    };
+    let observed = unsettled(probe(false, true, true, true));
+    let hosted = unsettled(probe(true, false, false, true));
+    let no_hooks = unsettled(probe(false, false, false, true));
+    for state in [Ended, Stale] {
+        for live in [false, true] {
+            let send = SessionAct::Send { live };
+            assert_eq!(channel(send, state, &observed), Ok(Channel::Hook));
+            assert_eq!(channel(send, state, &hosted), Ok(Channel::Protocol));
+            assert_eq!(
+                channel(send, state, &no_hooks).unwrap_err().reason,
+                "session_unsettled"
+            );
+        }
+        assert_eq!(
+            channel(SessionAct::Resume, state, &observed)
+                .unwrap_err()
+                .reason,
+            "session_unsettled"
+        );
+        assert!(!resumable(state, false));
+        assert!(resumable(state, true));
+        let settled = Probe {
+            settled: true,
+            ..no_hooks.clone()
+        };
+        assert_eq!(
+            channel(SessionAct::Send { live: false }, state, &settled),
+            Ok(Channel::Resume)
+        );
+    }
 }

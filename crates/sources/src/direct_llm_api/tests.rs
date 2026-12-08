@@ -384,6 +384,49 @@ fn an_openai_decisions_call_keeps_each_answer() {
     assert_eq!(cost(answer), Some(125_000));
 }
 
+/// OpenAI reports cache writes with their lifetimes; the 12-hour writes
+/// are the longer-lived part, priced at their own rate.
+#[test]
+fn openai_cache_writes_keep_their_12_hour_part() {
+    let request_body = json!({
+        "model": "gpt-6-luna",
+        "input": "Neutral question.",
+        "questions": [{"type": "predicate", "name": "yes", "instructions": "Yes?"}],
+    });
+    let answer_body = json!({
+        "id": "dec_writes",
+        "model": "gpt-6-luna",
+        "answers": [{"type": "predicate", "name": "yes", "probability": 0.5}],
+        "usage": {
+            "input_tokens": 4000,
+            "input_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 3000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 2000, "ttl_12h_tokens": 1000}
+            },
+            "output_tokens": 100
+        }
+    });
+    let (messages, _) = parse(&[
+        request("w1", DECISIONS, request_body, json!({})),
+        at(result("w1", 1, DECISIONS, 200, answer_body, json!({})), 1.0),
+    ]);
+    let answer = &messages[1];
+    assert_eq!(
+        answer.usage,
+        Usage {
+            input: Some(1000),
+            cached_input: Some(0),
+            cache_write: Some(3000),
+            cache_write_1h: Some(1000),
+            output: Some(100),
+            ..Usage::default()
+        }
+    );
+    // 1000 × $0.1 + 2000 × $0.125 + 1000 × $0.25 + 100 × $0.5 per million.
+    assert_eq!(cost(answer), Some(650_000));
+}
+
 #[test]
 fn http_and_transport_errors_are_turns_with_the_error_and_no_answer() {
     let body =

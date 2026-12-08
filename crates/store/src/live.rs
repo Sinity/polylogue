@@ -19,6 +19,29 @@ pub struct LiveSession {
     pub cwd: Option<String>,
     /// When its transcript last grew, Unix ms.
     pub last_active_at: Option<i64>,
+    /// Its view comes from recorded live events, not only from its
+    /// transcript's growth.
+    pub facts_recorded: bool,
+    /// Its summary, live facts included, waits to be computed again.
+    pub summary_pending: bool,
+}
+
+impl LiveSession {
+    /// It stopped running by its recorded live events, computed from all
+    /// its rows. Live facts that are absent (emptied by a recompute, or
+    /// not computed yet) or wait to be computed again say nothing about an
+    /// end, whatever the transcript's growth alone suggests.
+    pub fn stopped(&self) -> bool {
+        self.resumable() && self.facts_recorded
+    }
+
+    /// It stopped running by settled live state, so a headless resume may
+    /// start ([`live::channel::resumable`]): by its recorded live events,
+    /// or, for a session of a harness that records none, by its
+    /// transcript's growth.
+    pub fn resumable(&self) -> bool {
+        live::channel::resumable(self.view.state, !self.summary_pending)
+    }
 }
 
 /// One session's live state in full, for `read --view live`.
@@ -233,25 +256,32 @@ impl crate::Reader<'_> {
         Ok(RunningCandidates(sessions))
     }
 
-    /// One session's live facts, its view at `now` and its last working
-    /// directory; `None` for a session not in the archive.
+    /// One session's live facts, its view at `now`, its last working
+    /// directory and whether its summary is pending; `None` for a session
+    /// not in the archive.
     pub fn live_state(&self, session: &str, now: i64) -> Result<Option<LiveSession>> {
         let conn = self.conn()?;
         let found = conn
-            .prepare_cached("SELECT live_facts, last_active_at, cwd FROM session WHERE id = ?1")?
+            .prepare_cached(
+                "SELECT live_facts, last_active_at, cwd,
+                        EXISTS(SELECT 1 FROM summary_pending p WHERE p.session_pk = s.pk)
+                 FROM session s WHERE id = ?1",
+            )?
             .query_row([session], |r| {
-                <(Option<String>, Option<i64>, Option<String>)>::try_from(r)
+                <(Option<String>, Option<i64>, Option<String>, bool)>::try_from(r)
             })
             .optional()?;
-        let Some((facts, grew_at, cwd)) = found else {
+        let Some((facts, grew_at, cwd, summary_pending)) = found else {
             return Ok(None);
         };
         let facts: Option<LiveFacts> = facts.map(|f| serde_json::from_str(&f)).transpose()?;
         Ok(Some(LiveSession {
             view: live::view(facts.as_ref(), grew_at, now),
+            facts_recorded: facts.as_ref().is_some_and(|f| f.last_at.is_some()),
             facts: facts.unwrap_or_default(),
             cwd,
             last_active_at: grew_at,
+            summary_pending,
         }))
     }
 

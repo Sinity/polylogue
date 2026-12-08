@@ -172,7 +172,7 @@ A message prepared for the mailbox has sender `send`. A direct hosted message ha
 |---|---|
 | `prepared` | recorded and waiting to be handed over: a message or notice in the mailbox, a message waiting for a hosted session's running prompt. A brief or advisory is never `prepared` |
 | `unknown` | handed toward the recipient with no acknowledgement: claimed by its hook with no receipt yet, or written to a hosted connection that failed before confirming. It may have arrived, so it is never sent again |
-| `not_sent:<reason>` | known never to have reached the recipient: `empty`, `failed` with the cause, `unsupported`, `session_missing`, `session_ended`, `session_stale`, `session_not_live`, `directory_unknown`, `directory_missing(DIR)`, `already_answered` |
+| `not_sent:<reason>` | known never to have reached the recipient: `empty`, `failed` with the cause, `unsupported`, `session_missing`, `session_ended`, `session_stale`, `session_not_live`, `session_unsettled`, `directory_unknown`, `directory_missing(DIR)`, `already_answered` |
 | `delivered` | handed over and acknowledged: the hook wrote the text, the hosted connection accepted it, or the headless harness process started with it |
 | `in_conversation` | its reference appeared in the recipient's own conversation record after the hand-over: for a Claude Code session the mailbox reached, the session's transcript (a subagent's own file for a subagent, never its parent's) holds the delivery reference past where it ended when the hook wrote the text, so the harness put it before the model |
 | `failed` | a handed-over run that then failed, recorded after `delivered` with the exit status and the end of standard error when the process exited unsuccessfully |

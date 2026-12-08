@@ -106,6 +106,10 @@ pub enum NotSentReason {
     SessionNotLive {
         state: polylogue_model::live::LiveState,
     },
+    /// Its live state is being computed again, so it may be running: it
+    /// is neither resumed nor reached through a channel it may lack.
+    #[error("session_unsettled")]
+    SessionUnsettled,
     #[error("unsupported: {message}")]
     Unsupported { message: String },
     #[error("directory_unknown")]
@@ -131,6 +135,8 @@ impl NotSentReason {
         };
         if detail == "session_missing" {
             Self::SessionMissing
+        } else if detail == "session_unsettled" {
+            Self::SessionUnsettled
         } else if detail == "directory_unknown" {
             Self::DirectoryUnknown
         } else if let Some(path) = wrapped("directory_missing(") {

@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod active_path;
 pub(crate) mod ask;
-mod cost;
+pub(crate) mod cost;
 pub(crate) mod counts;
 mod duplicates;
 mod lineage;
