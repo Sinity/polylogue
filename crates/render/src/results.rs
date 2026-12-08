@@ -302,7 +302,7 @@ fn figure(column: &Value) -> &'static str {
 
 /// A time cell without its seconds and offset, which the cell's title
 /// keeps: the reply gives times in the zone of the logical day.
-fn minute(time: &str) -> &str {
+pub(crate) fn minute(time: &str) -> &str {
     let stamp = time.as_bytes();
     let dated = stamp.len() >= 16
         && stamp[4] == b'-'

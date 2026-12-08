@@ -588,7 +588,7 @@ fn footer_is_outside_prose_content_but_present_in_json() {
         doc
     );
     assert_eq!(
-        html::document(&doc, Some(read_commands()), None)
+        html::document(&doc, Some(read_commands()), None, maud::html! {})
             .unwrap()
             .into_string(),
         concat!(

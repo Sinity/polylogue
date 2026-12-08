@@ -113,26 +113,40 @@ pub fn read(
     .filter(|asked| polylogue_model::Reference::parse(asked).is_err());
     let title = query.unwrap_or(title);
     let command = table.cli_command(request)?;
+    let views = views_for(&page.document.header);
+    let position = html! { details class="panel read-position" { summary { "Recorded read position" } dl {
+        dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
+        dt { "Index" } dd { (page.snapshot.read_position.index) }
+        dt { "Inputs" } dd { (page.snapshot.read_position.inputs) }
+        dt { "Authored" } dd { (page.snapshot.read_position.authored) }
+        dt { "Queries" } dd { (page.snapshot.read_position.queries) }
+        dt { "Ran at" } dd { (page.snapshot.ran_at) }
+        dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
+    } } };
+    // A target with several views has a rail: its views, and where the page
+    // was read. One with a single view (a query's rows, a note) reads at
+    // the full width, with the read position under its content.
+    let railed = views.len() > 1;
     let body = html! {
         (missing_notice(&page.snapshot.missing, &command))
-        @let views = views_for(&page.document.header);
-        @if views.len() > 1 { nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
-        (jumps(&page.document.header))
+        (crate::html::document(&page.document, Some(table), query, html! {
+            (jumps(&page.document.header))
+            (paging(page, table)?)
+        })?)
         (paging(page, table)?)
-        (crate::html::document(&page.document, Some(table), query)?)
-        (paging(page, table)?)
-        details class="read-position" { summary { "Recorded read position" } dl {
-            dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
-            dt { "Index" } dd { (page.snapshot.read_position.index) }
-            dt { "Inputs" } dd { (page.snapshot.read_position.inputs) }
-            dt { "Authored" } dd { (page.snapshot.read_position.authored) }
-            dt { "Queries" } dd { (page.snapshot.read_position.queries) }
-            dt { "Ran at" } dd { (page.snapshot.ran_at) }
-            dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
-        } }
+        @if !railed { (position) }
+    };
+    let inspector = if railed {
+        Some(html! {
+            section class="panel" { h2 { "Views" } nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
+            (position)
+        })
+    } else {
+        None
     };
     let mut page = Page::new(title, &field_text(selection), &command, body);
     page.tool_call = tool_call(table, request);
+    page.inspector = inspector;
     if query.is_some() {
         page.handle = Some(target.to_owned());
         page.section = Some(Section::Search);
