@@ -20,8 +20,7 @@
 //! It lives in the store beside the log, for the same reason: the store is
 //! the lowest crate whose threads run in the daemon.
 use polylogue_model::LockExt as _;
-use rusqlite::StatementStatus;
-use rusqlite::trace::{StmtRef, TraceEvent, TraceEventCodes};
+use rusqlite::ffi;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt;
@@ -173,9 +172,6 @@ struct State {
     next_entry: u64,
     last_progress: Instant,
     statements: Vec<RunningStatement>,
-    /// Text buffers of ended statements, reused so a statement's start
-    /// copies its SQL without allocating.
-    spare: Vec<String>,
 }
 
 struct ActivityEntry {
@@ -186,11 +182,11 @@ struct ActivityEntry {
 }
 
 struct RunningStatement {
-    /// The address of the statement's SQL text, which SQLite keeps for the
-    /// statement's life: it tells two statements with the same text apart.
+    /// The statement's handle: it tells two statements with the same text
+    /// apart.
     key: usize,
     connection: &'static str,
-    sql: String,
+    sql: Arc<str>,
     since: Instant,
     counters_at_start: StatementCounters,
 }
@@ -204,13 +200,16 @@ struct StatementCounters {
 }
 
 impl StatementCounters {
-    fn read(statement: &StmtRef<'_>) -> Self {
+    #[allow(unsafe_code)]
+    fn read(stmt: *mut ffi::sqlite3_stmt) -> Self {
+        // SAFETY: called from the statement hook with a live handle.
+        let status = |op| unsafe { ffi::sqlite3_stmt_status(stmt, op, 0) } as u32;
         // SQLite keeps unsigned counters, even though its API returns int.
         Self {
-            full_scan_steps: statement.get_status(StatementStatus::FullscanStep) as u32,
-            sorts: statement.get_status(StatementStatus::Sort) as u32,
-            automatic_index_rows: statement.get_status(StatementStatus::AutoIndex) as u32,
-            vm_steps: statement.get_status(StatementStatus::VmStep) as u32,
+            full_scan_steps: status(ffi::SQLITE_STMTSTATUS_FULLSCAN_STEP),
+            sorts: status(ffi::SQLITE_STMTSTATUS_SORT),
+            automatic_index_rows: status(ffi::SQLITE_STMTSTATUS_AUTOINDEX),
+            vm_steps: status(ffi::SQLITE_STMTSTATUS_VM_STEP),
         }
     }
 
@@ -256,7 +255,6 @@ fn register() -> Arc<Record> {
             next_entry: 0,
             last_progress: Instant::now(),
             statements: Vec::new(),
-            spare: Vec::new(),
         }),
     });
     let mut threads = THREADS.locked();
@@ -352,7 +350,7 @@ pub fn threads(statements_over: Duration) -> Vec<Thread> {
                         running.since,
                         Statement {
                             connection: running.connection.to_owned(),
-                            sql: running.sql.clone(),
+                            sql: running.sql.to_string(),
                             seconds: seconds(running.since),
                         },
                     )
@@ -441,99 +439,215 @@ pub(crate) fn writer_statements() -> WriterStatements {
 }
 
 /// Traces the statements `conn` runs into the running thread's record.
+///
+/// The hook is SQLite's own, not rusqlite's wrapper, which converts each
+/// statement's SQL text to UTF-8 on every execution: the writer runs
+/// hundreds of thousands of statements a second, some with kilobytes of
+/// text. The text is read once per prepared statement, kept by the
+/// connection's [`ConnectionTrace`], and shared by every execution.
+#[allow(unsafe_code)]
 pub(crate) fn trace_statements(conn: &rusqlite::Connection, connection: Connection) {
-    let hook: fn(TraceEvent<'_>) = match connection {
-        Connection::Writer => traced::<0>,
-        Connection::ArchiveWriter => traced::<1>,
-        Connection::Reader => traced::<2>,
+    // SAFETY: the handle is open for the call; the trace state is the
+    // connection's client data, which SQLite frees when it closes the
+    // connection, after the last callback, so the pointer passed to the
+    // hook lives as long as the hook can be called.
+    unsafe {
+        let db = conn.handle();
+        let mut state =
+            ffi::sqlite3_get_clientdata(db, TRACE_STATE.as_ptr()).cast::<ConnectionTrace>();
+        if state.is_null() {
+            state = Box::into_raw(Box::new(ConnectionTrace {
+                connection,
+                texts: std::collections::HashMap::new(),
+                texts_read: 0,
+            }));
+            ffi::sqlite3_set_clientdata(
+                db,
+                TRACE_STATE.as_ptr(),
+                state.cast(),
+                Some(drop_trace_state),
+            );
+        } else {
+            // Another hook may have run statements in between (a request's
+            // cost trace replaces this one), so a kept text could name a
+            // statement since finalized.
+            (*state).connection = connection;
+            (*state).texts.clear();
+        }
+        ffi::sqlite3_trace_v2(
+            db,
+            (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as std::ffi::c_uint,
+            Some(traced),
+            state.cast(),
+        );
+    }
+}
+
+/// The client-data name of a connection's [`ConnectionTrace`].
+const TRACE_STATE: &std::ffi::CStr = c"polylogue.activity.trace";
+
+/// Prepared statements' texts kept per connection before the map starts over.
+const KEPT_TEXTS: usize = 4096;
+
+/// What the statement hook keeps for one connection.
+struct ConnectionTrace {
+    connection: Connection,
+    /// The SQL text of each prepared statement seen, by its handle.
+    texts: std::collections::HashMap<usize, Arc<str>>,
+    /// How many times a statement's text was read from SQLite.
+    texts_read: u64,
+}
+
+impl ConnectionTrace {
+    /// The text of `stmt`, read from SQLite only for a statement not seen
+    /// before. A handle is reused once its statement is finalized, and a
+    /// statement's first execution reports its start before SQLite counts
+    /// the run, so a run count of zero marks a statement new at that handle.
+    #[allow(unsafe_code)]
+    fn text_of(&mut self, stmt: *mut ffi::sqlite3_stmt) -> Option<Arc<str>> {
+        let key = stmt as usize;
+        // SAFETY: the hook is called with a live statement handle.
+        let runs = unsafe { ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_RUN, 0) };
+        if runs != 0
+            && let Some(text) = self.texts.get(&key)
+        {
+            return Some(Arc::clone(text));
+        }
+        let text = statement_text(stmt)?;
+        self.texts_read += 1;
+        if self.texts.len() >= KEPT_TEXTS {
+            self.texts.clear();
+        }
+        self.texts.insert(key, Arc::clone(&text));
+        Some(text)
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn drop_trace_state(state: *mut std::ffi::c_void) {
+    // SAFETY: SQLite passes back the pointer `trace_statements` boxed.
+    drop(unsafe { Box::from_raw(state.cast::<ConnectionTrace>()) });
+}
+
+/// The SQL text SQLite keeps for `stmt`; none for a statement without text.
+#[allow(unsafe_code)]
+fn statement_text(stmt: *mut ffi::sqlite3_stmt) -> Option<Arc<str>> {
+    // SAFETY: the handle is live; SQLite keeps the text for its life.
+    let text = unsafe {
+        let sql = ffi::sqlite3_sql(stmt);
+        if sql.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(sql)
     };
-    conn.trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(hook),
-    );
+    let text: Arc<str> = text.to_string_lossy().into();
+    (!text.is_empty()).then_some(text)
 }
 
-fn traced<const CONNECTION: usize>(event: TraceEvent<'_>) {
-    trace_statement::<CONNECTION>(event, report_slow_statement);
+#[allow(unsafe_code)]
+unsafe extern "C" fn traced(
+    event: std::ffi::c_uint,
+    state: *mut std::ffi::c_void,
+    stmt: *mut std::ffi::c_void,
+    detail: *mut std::ffi::c_void,
+) -> std::ffi::c_int {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `state` is the connection's trace state and its
+        // callbacks run on the one thread using the connection.
+        let state = unsafe { &mut *state.cast::<ConnectionTrace>() };
+        let stmt = stmt.cast::<ffi::sqlite3_stmt>();
+        match event {
+            ffi::SQLITE_TRACE_STMT => statement_started(state, stmt),
+            ffi::SQLITE_TRACE_PROFILE => {
+                // SAFETY: PROFILE's detail points at the run's nanoseconds.
+                let nanos = unsafe { *detail.cast::<i64>() };
+                let measured = Duration::from_nanos(u64::try_from(nanos).unwrap_or_default());
+                statement_ended(state, stmt, measured, report_slow_statement);
+            }
+            _ => {}
+        }
+    }));
+    0
 }
 
-fn trace_statement<const CONNECTION: usize>(
-    event: TraceEvent<'_>,
+/// A statement began: it joins the running thread's record. SQLite also
+/// reports the start of a trigger's subprogram, and of a statement run
+/// inside another one, under the statement's own handle.
+fn statement_started(state: &mut ConnectionTrace, stmt: *mut ffi::sqlite3_stmt) {
+    let Some(sql) = state.text_of(stmt) else {
+        return;
+    };
+    let key = stmt as usize;
+    let connection = Connection::NAMES[state.connection as usize];
+    let _ = RECORD.try_with(|record| {
+        let mut state = record.state.locked();
+        // A trigger's subprogram reports its statement again.
+        if state.statements.iter().any(|running| running.key == key) {
+            return;
+        }
+        state.statements.push(RunningStatement {
+            key,
+            connection,
+            sql,
+            since: Instant::now(),
+            // SQLite calls STMT from OP_Init before adding this run's
+            // VM steps. Cached handles keep the preceding runs' totals.
+            counters_at_start: StatementCounters::read(stmt),
+        });
+    });
+}
+
+/// A statement ended after `measured`: it leaves the record, and a slow one
+/// is reported with its counters for this run.
+fn statement_ended(
+    state: &mut ConnectionTrace,
+    stmt: *mut ffi::sqlite3_stmt,
+    measured: Duration,
     report: impl FnOnce(&str, &str, Duration, Option<StatementCounters>),
 ) {
-    match event {
-        // The event's text is a copy for a nested statement and a marker
-        // for a trigger's subprogram; the statement's own text, which
-        // SQLite keeps for its life, names it. Rust's SQL is UTF-8, so the
-        // text is borrowed, not converted.
-        TraceEvent::Stmt(statement, _) => {
-            let sql = statement.sql();
-            if matches!(sql, Cow::Owned(_)) || sql.is_empty() {
-                return;
+    let key = stmt as usize;
+    let writer = matches!(state.connection, Connection::Writer);
+    let running = RECORD
+        .try_with(|record| {
+            let mut state = record.state.locked();
+            let at = state
+                .statements
+                .iter()
+                .position(|running| running.key == key)?;
+            let running = state.statements.swap_remove(at);
+            if writer {
+                // PROFILE sees the run's final VM steps.
+                let steps = StatementCounters::read(stmt)
+                    .since(running.counters_at_start)
+                    .vm_steps;
+                state.writer_statements.statements += 1;
+                state.writer_statements.vm_steps += u64::from(steps);
             }
-            let key = sql.as_ptr() as usize;
-            let _ = RECORD.try_with(|record| {
-                let mut state = record.state.locked();
-                // A trigger's subprogram reports its statement again.
-                if state.statements.iter().any(|running| running.key == key) {
-                    return;
-                }
-                let mut text = state.spare.pop().unwrap_or_default();
-                text.clear();
-                text.push_str(&sql);
-                state.statements.push(RunningStatement {
-                    key,
-                    connection: Connection::NAMES[CONNECTION],
-                    sql: text,
-                    since: Instant::now(),
-                    // SQLite calls STMT from OP_Init before adding this run's
-                    // VM steps. Cached handles keep the preceding runs' totals.
-                    counters_at_start: StatementCounters::read(&statement),
-                });
-            });
-        }
-        TraceEvent::Profile(statement, measured) => {
-            let sql = statement.sql();
-            let start = match &sql {
-                Cow::Borrowed(sql) if !sql.is_empty() => RECORD
-                    .try_with(|record| {
-                        let mut state = record.state.locked();
-                        let key = sql.as_ptr() as usize;
-                        let at = state
-                            .statements
-                            .iter()
-                            .position(|running| running.key == key)?;
-                        let running = state.statements.swap_remove(at);
-                        state.spare.push(running.sql);
-                        if CONNECTION == 0 {
-                            // PROFILE sees the run's final VM steps.
-                            let steps = StatementCounters::read(&statement)
-                                .since(running.counters_at_start)
-                                .vm_steps;
-                            state.writer_statements.statements += 1;
-                            state.writer_statements.vm_steps += u64::from(steps);
-                        }
-                        Some(running.counters_at_start)
-                    })
-                    .ok()
-                    .flatten(),
-                _ => None,
-            };
-            // SQLite's own measure, to the millisecond, saves reading the
-            // clock again.
-            if measured >= SLOW_STATEMENT {
-                // PROFILE sees the VM steps that SQLite added at the end of
-                // sqlite3VdbeExec. Read final counters only for slow runs.
-                let counters = start.map(|start| StatementCounters::read(&statement).since(start));
-                report(
-                    Connection::NAMES[CONNECTION],
-                    &single_spaced(&sql),
-                    measured,
-                    counters,
-                );
-            }
-        }
-        _ => {}
+            Some((running.sql, running.counters_at_start))
+        })
+        .ok()
+        .flatten();
+    // SQLite's own measure, to the millisecond, saves reading the clock
+    // again.
+    if measured >= SLOW_STATEMENT {
+        // A statement SQLite profiles without reporting its start (EXPLAIN)
+        // has its text read here, as rarely as slow statements end.
+        let (sql, start) = match running {
+            Some((sql, start)) => (Some(sql), Some(start)),
+            None => (statement_text(stmt), None),
+        };
+        let Some(sql) = sql else {
+            return;
+        };
+        // PROFILE sees the VM steps that SQLite added at the end of
+        // sqlite3VdbeExec. Read final counters only for slow runs.
+        let counters = start.map(|start| StatementCounters::read(stmt).since(start));
+        report(
+            Connection::NAMES[state.connection as usize],
+            &single_spaced(&sql),
+            measured,
+            counters,
+        );
     }
 }
 
