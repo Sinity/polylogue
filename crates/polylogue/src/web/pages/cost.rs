@@ -15,7 +15,7 @@ pub fn cost_form(scope: &str) -> String {
 }
 
 /// Usage text is shared with the CLI, including unknown and partial totals.
-pub fn cost(scope: &str, data: &Value) -> String {
+pub fn cost(scope: &str, data: &Value) -> Page {
     let report = polylogue_render::measures::usage(data);
     let count = |key: &str| {
         data[key]
@@ -38,4 +38,5 @@ pub fn cost(scope: &str, data: &Value) -> String {
         &query_command(&cost_query(scope), false, None),
         &body,
     )
+    .in_section(Section::Cost)
 }

@@ -10,7 +10,7 @@ fn partial_cost_and_unknown_denominators_match_cli_accounting() {
         "reported_cost": {"known": null, "unpriced_messages": 2},
         "by_model": [], "price_catalog": "synthetic"
     });
-    let page = cost("repo:<script>", &report);
+    let page = cost("repo:<script>", &report).render(&maud::html! {});
     assert!(page.contains(
         "unknown responses in 2 sessions · input 40 known + unknown response usage · cached 0"
     ));
@@ -52,18 +52,19 @@ fn layout_uses_the_shared_frame_and_shows_direction_controls_as_text() {
         "query",
         "polylogue status",
         "<p>escaped body</p>",
-    );
+    )
+    .render(&maud::html! {});
     assert!(output.contains("/assets/shell.js"));
     assert!(output.contains("/assets/tokens.css"));
     assert!(output.contains("/assets/theme.css"));
     assert!(!output.contains('\u{202e}'));
     assert!(output.contains("Title\\u{202e}"));
-    assert!(auth().contains("/assets/auth.js"));
+    assert!(auth().render(&maud::html! {}).contains("/assets/auth.js"));
 }
 
 #[test]
 fn the_overview_explains_unavailable_totals() {
-    let page = home(&json!({"store": null}), &json!(null));
+    let page = home(&json!({"store": null}), &json!(null)).render(&maud::html! {});
     assert!(
         page.contains("<div><dt>Archive totals</dt><dd>Archive totals are unavailable.</dd></div>")
     );
@@ -72,7 +73,7 @@ fn the_overview_explains_unavailable_totals() {
 #[test]
 fn the_overview_shows_an_unknown_status_value_as_unknown_and_zero_as_zero() {
     let status = json!({"store": {"search_pending": null, "messages": 0}});
-    let page = home(&status, &json!(null));
+    let page = home(&status, &json!(null)).render(&maud::html! {});
     assert!(page.contains("<div><dt>search pending</dt><dd>unknown</dd></div>"));
     assert!(page.contains("<div><dt>messages</dt><dd>0</dd></div>"));
 }
@@ -89,7 +90,7 @@ fn the_overview_names_unreadable_and_unread_totals() {
             "Figures not read yet since the daemon started.",
         ),
     ] {
-        let page = home(&status, &json!(null));
+        let page = home(&status, &json!(null)).render(&maud::html! {});
         assert!(page.contains(&format!(
             "<div><dt>Archive totals</dt><dd>{expected}</dd></div>"
         )));
@@ -115,7 +116,7 @@ fn result_paging_carries_the_way_back_and_bounds_it() {
         before: 4,
         ..Paging::default()
     };
-    let page = search("messages", &data("c4"), &third, "");
+    let page = search("messages", &data("c4"), &third, "").render(&maud::html! {});
     assert!(
         page.contains("<span class=\"range\">Rows 5–6</span>"),
         "{page}"
@@ -165,7 +166,7 @@ fn result_paging_carries_the_way_back_and_bounds_it() {
         before: 8,
         ..Paging::default()
     };
-    let page = search("messages", &data("c5"), &stranded, "");
+    let page = search("messages", &data("c5"), &stranded, "").render(&maud::html! {});
     assert!(
         page.contains(">First</a>") && !page.contains(">Previous</a>"),
         "{page}"
@@ -175,7 +176,11 @@ fn result_paging_carries_the_way_back_and_bounds_it() {
         before: 0,
         ..stranded.clone()
     };
-    assert!(!search("messages", &data("c5"), &unplaced, "").contains("class=\"range\""));
+    assert!(
+        !search("messages", &data("c5"), &unplaced, "")
+            .render(&maud::html! {})
+            .contains("class=\"range\"")
+    );
     // A section's continuation keeps the options its cursor was issued with.
     assert_eq!(
         next_results("sessions", Some(30), &data("c2")),

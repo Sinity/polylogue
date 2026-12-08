@@ -591,19 +591,33 @@ fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
     serde_json::from_value(value).expect("scrubbed answer deserializes")
 }
 
+/// The status strip of every view: the words of `status --line`, as a
+/// status bar on the command line shows them.
+pub(crate) async fn status_strip(web: &Arc<Web>, lifetime: &Lifetime) -> maud::Markup {
+    let status =
+        view::<crate::daemon::service::handlers::Status>(web, lifetime, Default::default(), None)
+            .await;
+    pages::status_strip(&status, web.daemon.clock.now_ms())
+}
+
 /// All answer details appear together before the view's content.
-fn answer_page<T>(answers: &[(&Answer<T>, &str)], render: impl FnOnce() -> String) -> HttpResponse {
-    answer_page_keeping(answers, "", "", render)
+fn answer_page<T>(
+    strip: &maud::Markup,
+    answers: &[(&Answer<T>, &str)],
+    render: impl FnOnce() -> pages::Page,
+) -> HttpResponse {
+    answer_page_keeping(strip, answers, "", "", render)
 }
 
 /// [`answer_page`] for a view the user asked with a query: a failure page
 /// keeps that query in the search field and the view's own controls
 /// (`recovery`), so the user can narrow the request and try again.
 fn answer_page_keeping<T>(
+    strip: &maud::Markup,
     answers: &[(&Answer<T>, &str)],
     query: &str,
     recovery: &str,
-    render: impl FnOnce() -> String,
+    render: impl FnOnce() -> pages::Page,
 ) -> HttpResponse {
     let failure = answers
         .iter()
@@ -620,36 +634,34 @@ fn answer_page_keeping<T>(
             StatusCode::OK
         });
     let content = pages::answer_content(answers);
-    let html = if let Some((_, cli)) = failure {
+    let page = if let Some((_, cli)) = failure {
         pages::layout("Read failed", query, cli, &format!("{content}{recovery}"))
     } else {
-        // Both product templates and typed read pages use the shared frame.
-        render().replacen(
-            "<main id=\"main\" tabindex=\"-1\">",
-            &format!("<main id=\"main\" tabindex=\"-1\">{content}"),
-            1,
-        )
+        let mut page = render();
+        page.body = maud::html! { (maud::PreEscaped(content)) (page.body) };
+        page
     };
-    (status, Html(html)).into_response()
+    (status, Html(page.render(strip))).into_response()
 }
 
-async fn unknown_page(request: HttpRequest) -> HttpResponse {
+async fn unknown_page(
+    State(web): State<Arc<Web>>,
+    Extension(lifetime): Extension<Lifetime>,
+    request: HttpRequest,
+) -> HttpResponse {
     failed(
+        &status_strip(&web, &lifetime).await,
         StatusCode::NOT_FOUND,
         "Page not found",
         &format!(
-            "{} is not a page. Use Home, Search or Cost and usage in the navigation.",
+            "{} is not a page. Use Home, Search or Cost in the navigation.",
             request.uri().path()
         ),
     )
 }
 
-fn page(html: String) -> HttpResponse {
-    Html(html).into_response()
-}
-
-fn failed(status: StatusCode, kind: &str, message: &str) -> HttpResponse {
-    (status, Html(pages::error_page(kind, message))).into_response()
+fn failed(strip: &maud::Markup, status: StatusCode, kind: &str, message: &str) -> HttpResponse {
+    (status, Html(pages::error_page(kind, message).render(strip))).into_response()
 }
 
 /// The line of a view: a selection, with the reasons for its rows when asked.
@@ -679,6 +691,7 @@ async fn home(
     )
     .await;
     answer_page(
+        &pages::status_strip(&status, web.daemon.clock.now_ms()),
         &[
             (&status, "polylogue status"),
             (&sessions, "polylogue --page-size 30 -- sessions"),
@@ -707,15 +720,17 @@ async fn search(
         return Redirect::to("/").into_response();
     }
     let paging = pages::Paging::from_pairs(&pairs);
-    let answer = view::<Line>(
-        &web,
-        &lifetime,
-        line(query.to_owned(), paging.page_size, paging.why),
-        paging.cursor.clone(),
-    )
-    .await;
+    let (strip, answer) = tokio::join!(
+        status_strip(&web, &lifetime),
+        view::<Line>(
+            &web,
+            &lifetime,
+            line(query.to_owned(), paging.page_size, paging.why),
+            paging.cursor.clone(),
+        )
+    );
     let cli = pages::query_command(query, paging.why, paging.cursor.as_deref());
-    answer_page_keeping(&[(&answer, &cli)], query, "", || {
+    answer_page_keeping(&strip, &[(&answer, &cli)], query, "", || {
         let report = crate::commands::declarations()
             .render_text("rows", &answer, command_surface::TextStyle::Plain)
             .unwrap_or_default();
@@ -736,10 +751,17 @@ async fn cost(
     };
     let text = pages::cost_query(scope);
     let cli = pages::query_command(&text, false, None);
-    let answer = view::<Line>(&web, &lifetime, line(text, None, false), None).await;
-    answer_page_keeping(&[(&answer, &cli)], "", &pages::cost_form(scope), || {
-        pages::cost(scope, &answer.value().unwrap()["reply"]["data"])
-    })
+    let (strip, answer) = tokio::join!(
+        status_strip(&web, &lifetime),
+        view::<Line>(&web, &lifetime, line(text, None, false), None)
+    );
+    answer_page_keeping(
+        &strip,
+        &[(&answer, &cli)],
+        "",
+        &pages::cost_form(scope),
+        || pages::cost(scope, &answer.value().unwrap()["reply"]["data"]),
+    )
 }
 
 /// One logical day as queries: its sessions, their usage during the day,
@@ -749,8 +771,10 @@ async fn day(
     Extension(lifetime): Extension<Lifetime>,
     UrlPath(date): UrlPath<String>,
 ) -> HttpResponse {
+    let strip = status_strip(&web, &lifetime).await;
     let Ok(date) = date.parse::<jiff::civil::Date>() else {
         return failed(
+            &strip,
             StatusCode::BAD_REQUEST,
             "bad_request",
             "a day is written YYYY-MM-DD",
@@ -766,14 +790,16 @@ async fn day(
         .iter()
         .map(|(answer, cli)| (answer, cli.as_str()))
         .collect::<Vec<_>>();
-    answer_page(&details, || {
+    answer_page(&strip, &details, || {
         let replies = std::array::from_fn(|i| answers[i].0.value().unwrap()["reply"].clone());
         pages::day(date, &replies)
     })
 }
 
+/// Sign-in is answered before any credential: its frame says nothing of
+/// the daemon.
 async fn auth_page() -> HttpResponse {
-    page(pages::auth())
+    Html(pages::auth().render(&maud::html! {})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -873,9 +899,14 @@ async fn live_js() -> HttpResponse {
 
 /// An HTML failure page with the failure's shared HTTP status. The message
 /// was already scrubbed of archive paths by `view`.
-fn failed_with(failure: &command_surface::Failure) -> HttpResponse {
+fn failed_with(strip: &maud::Markup, failure: &command_surface::Failure) -> HttpResponse {
     let answer = Answer::<Value>::error(failure.clone());
-    answer_page(&[(&answer, "")], String::new)
+    answer_page(strip, &[(&answer, "")], no_view)
+}
+
+/// The view of an answer that failed: its page is the failure alone.
+fn no_view() -> pages::Page {
+    unreachable!("a failed answer renders no view")
 }
 
 /// The data as the socket gives it, or a typed error with its HTTP status.

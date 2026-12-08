@@ -705,7 +705,7 @@ fn status_answer(answer: &Answer<Value>) -> serde_json::Result<crate::protocol::
 }
 
 /// The reasons a status answer is degraded, then its notes.
-fn problems(answer: &Answer<Value>) -> Vec<String> {
+pub(crate) fn problems(answer: &Answer<Value>) -> Vec<String> {
     let mut problems = match &answer.outcome {
         command_surface::Outcome::Degraded { missing, .. } => missing.clone(),
         _ => Vec::new(),
