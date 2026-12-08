@@ -130,9 +130,9 @@ fn jumps(header: &polylogue_model::read::ReadHeader) -> Markup {
         return html! {};
     }
     let session = session.to_string();
-    let page = format!("/s/{}", crate::html::encode_path_segment(&session));
+    let page = format!("/s/{}", web_shell::encode_url_component(&session));
     let view = header.view.name();
-    let search = |query: String| format!("/search?q={}", crate::html::encode_path_segment(&query));
+    let search = |query: String| format!("/search?q={}", web_shell::encode_url_component(&query));
     html! { nav class="read-jumps" aria-label="Places in this session" {
         a href=(format!("{page}?view={view}")) { "Start" }
         a href=(format!("{page}?view={view}&last={LATEST_MESSAGES}")) { "Latest" }

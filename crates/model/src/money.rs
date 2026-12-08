@@ -2,7 +2,7 @@
 //! Dollars appear only at the edges: parsed exactly from decimal text, and
 //! written as an exact decimal (JSON) or rounded once for a person (text).
 
-use query_language::number::Decimal;
+use query_language::number::{Decimal, decimal_text};
 
 /// Nano-USD in one USD.
 pub const NUSD_PER_USD: i64 = 1_000_000_000;
@@ -17,16 +17,7 @@ pub fn nusd_from_usd(text: &str) -> Option<i64> {
 /// The exact decimal dollars of an amount: `1234500000` → `1.2345`,
 /// `-5` → `-0.000000005`, `0` → `0`.
 pub fn usd_text(nusd: i64) -> String {
-    let magnitude = nusd.unsigned_abs();
-    let per_usd = NUSD_PER_USD.unsigned_abs();
-    let whole = magnitude / per_usd;
-    let fraction = format!("{:09}", magnitude % per_usd);
-    let fraction = fraction.trim_end_matches('0');
-    format!(
-        "{}{whole}{}{fraction}",
-        if nusd < 0 { "-" } else { "" },
-        if fraction.is_empty() { "" } else { "." },
-    )
+    decimal_text(i128::from(nusd), 9)
 }
 
 /// The exact decimal dollars of an amount as a JSON number.

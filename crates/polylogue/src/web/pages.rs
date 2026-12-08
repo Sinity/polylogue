@@ -1,8 +1,9 @@
 //! Product pages share the common frame, assets and keyboard behavior.
 //! Read pages consume typed ReadDocument markup from the same renderer.
 
-use polylogue_render::html::{encode_path_segment as encode_id, escape as esc};
+use polylogue_render::html::escape as esc;
 use polylogue_render::{results, shell_quote};
+use web_shell::encode_url_component as encode_id;
 mod cost;
 mod day;
 mod overview;

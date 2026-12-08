@@ -4,7 +4,7 @@
 //! derived from these prices.
 
 use crate::Usage;
-use query_language::number::Decimal;
+use query_language::number::{Decimal, decimal_text};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -47,16 +47,9 @@ impl TryFrom<serde_json::Number> for Rate {
 impl From<Rate> for serde_json::Number {
     fn from(rate: Rate) -> Self {
         // Pico-USD per token is micro-USD per million tokens.
-        let micro = rate.pico_usd_per_token;
-        let fraction = format!("{:06}", micro % 1_000_000);
-        let fraction = fraction.trim_end_matches('0');
-        format!(
-            "{}{}{fraction}",
-            micro / 1_000_000,
-            if fraction.is_empty() { "" } else { "." }
-        )
-        .parse()
-        .expect("decimal rate text is a JSON number")
+        decimal_text(rate.pico_usd_per_token, 6)
+            .parse()
+            .expect("decimal rate text is a JSON number")
     }
 }
 

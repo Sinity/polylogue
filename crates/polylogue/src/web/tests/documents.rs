@@ -38,7 +38,7 @@ fn documents_search_and_read_in_one_http_operation() {
     r.w.wait_for(|s| s["store"]["documents"].as_u64().is_some_and(|n| n > 0));
     let id = "claude-ai:project:project-a:doc:doc-a";
     let target = format!("document:{id}");
-    let encoded = polylogue_render::html::encode_path_segment(id);
+    let encoded = web_shell::encode_url_component(id);
     rt().block_on(async {
         let (status, _, search) = send(
             &r,
@@ -152,10 +152,7 @@ fn links_follow_references_in_unit_and_grouped_rows() {
             ("sessions | agg min(id)", true),
             ("result:web-kept-group-1", true),
         ] {
-            let path = format!(
-                "/search?q={}",
-                polylogue_render::html::encode_path_segment(query)
-            );
+            let path = format!("/search?q={}", web_shell::encode_url_component(query));
             let (status, _, page) = send(&r, authed(get(&path)).body(Body::empty()).unwrap()).await;
             assert_eq!(status, StatusCode::OK, "{page}");
             assert_eq!(page.matches("role=\"alert\"").count(), 0, "{query}: {page}");

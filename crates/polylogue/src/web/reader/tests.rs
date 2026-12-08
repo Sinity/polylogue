@@ -155,7 +155,7 @@ fn html_and_json_report_the_failed_step_and_keep_a_completed_read() {
     });
     let tail = format!(
         "/rows?arguments={}",
-        polylogue_render::html::encode_path_segment(&arguments.to_string())
+        web_shell::encode_url_component(&arguments.to_string())
     );
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         for path in [tail.clone(), format!("/api/v1{tail}")] {

@@ -373,7 +373,7 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
             // to: a request the browser makes beside it (the favicon, an
             // image) must not replace it.
             if opens_a_page(headers) {
-                let next = polylogue_render::html::encode_path_segment(
+                let next = web_shell::encode_url_component(
                     req.uri().path_and_query().map_or("/", |uri| uri.as_str()),
                 );
                 let cookie = format!(
