@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
-static PEAK: AtomicIsize = AtomicIsize::new(0);
+/// The least held since the last reset, and the most held above it.
+static LOW: AtomicIsize = AtomicIsize::new(0);
+static RISE: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     /// Whether this thread is the index writer's: unknown (0), yes (1), no (2).
@@ -45,7 +47,8 @@ fn add(bytes: isize) {
         return;
     }
     let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK.fetch_max(now, Ordering::Relaxed);
+    let low = LOW.fetch_min(now, Ordering::Relaxed).min(now);
+    RISE.fetch_max(now - low, Ordering::Relaxed);
 }
 
 // SAFETY: every call is forwarded to `System`; the counters only observe.
@@ -74,13 +77,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Peak bytes the writer's thread held while `work` ran, above what it
-/// held when it started.
+/// The most the writer's thread held while `work` ran above the least it
+/// had held before that point. Memory the thread allocated earlier and
+/// frees during the window (a lookup table merged between batches, a
+/// buffer of earlier work) then lowers the floor instead of hiding the
+/// window's own growth.
 fn peak_growth(work: impl FnOnce()) -> isize {
     let start = LIVE.load(Ordering::Relaxed);
-    PEAK.store(start, Ordering::Relaxed);
+    LOW.store(start, Ordering::Relaxed);
+    RISE.store(0, Ordering::Relaxed);
     work();
-    PEAK.load(Ordering::Relaxed) - start
+    RISE.load(Ordering::Relaxed)
 }
 
 /// Events in the session: several pages of a composition.
@@ -177,6 +184,7 @@ fn a_reparse_that_changes_one_event_composes_the_session_a_page_at_a_time() {
     let composition = (changed - same) / EVENTS as isize;
     assert!(
         composition < 200,
-        "composing the session whole held {composition} bytes an event"
+        "composing the session whole held {composition} bytes an event \
+         (replacement stating the same: {same} bytes, changing one event: {changed})"
     );
 }
