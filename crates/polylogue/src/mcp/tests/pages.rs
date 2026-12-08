@@ -661,3 +661,268 @@ fn wanted_pages_sections_and_refusals() {
         4
     );
 }
+
+/// Two requests make one new page at once: the second was prepared when no
+/// page had the name, so it carries a page record with the defaults and a
+/// slot on the page it believes it makes. Written after the first, it
+/// places on the page that exists and leaves that page's record alone.
+#[test]
+fn two_requests_making_one_page_place_on_the_page_that_exists() {
+    use polylogue_model::annotation::values::{Brief, Layout, Page, Slot, SlotMode};
+    use polylogue_model::page::{OrderKey, page_statement, slot_statement, write_id};
+    let pages = Pages::start();
+    pages.write(
+        "first",
+        "page:foo",
+        json!({"verb": "note", "text": "Set by the first writer", "as": "page", "layout": "board", "brief": "full"}),
+    );
+    // What the placing verb submits when its reader finds no page `foo`.
+    let made = write_id("second", 1, 2);
+    let request = polylogue_model::user::UserWrite::Assert {
+        annotations: vec![
+            page_statement(
+                "foo",
+                &Page {
+                    title: "foo".into(),
+                    layout: Layout::Linear,
+                    template: None,
+                    params: None,
+                    brief: Brief::Contents,
+                },
+            ),
+            slot_statement(
+                &made,
+                &Slot {
+                    parent: None,
+                    position: OrderKey::parse("V").unwrap(),
+                    mode: SlotMode::Current,
+                    form: None,
+                    heading: None,
+                    query: None,
+                    caption: None,
+                    x: None,
+                    y: None,
+                    w: None,
+                    h: None,
+                },
+                Some(polylogue_model::Reference::parse(MESSAGE).unwrap()),
+            ),
+        ],
+    };
+    let daemon = &pages.daemon.daemon;
+    let invocation = daemon.invocation(&polylogue_model::authorship::Authorship {
+        author: polylogue_model::Author::Operator,
+        via: polylogue_model::authorship::Channel::Cli,
+    });
+    crate::test_answers::ok(crate::daemon::service::write(
+        daemon,
+        &invocation,
+        "second".into(),
+        request,
+    ));
+
+    // One page has the name, and it says what its writer said.
+    let listed = pages.rows("pages", "pages | fields name,title,layout,brief,slots,root");
+    assert_eq!(
+        listed,
+        [
+            json!({"name": "foo", "title": "Set by the first writer", "layout": "board", "brief": "full", "slots": 1, "root": "first-1"})
+        ]
+    );
+    assert_eq!(
+        pages.rows(
+            "records",
+            "annotations where kind:page withdrawn:* current:* | fields id"
+        ),
+        [json!({"id": "first-1"})]
+    );
+    // The slot is on that page, and no slot is linked to anything else.
+    let (_, document) = pages.read("read", "page:foo");
+    assert_eq!(shown(&document), [format!("excerpt {MESSAGE}")]);
+    assert_eq!(
+        document["items"][0]["kind"]["slot"]["slot"],
+        "annotation:second.2"
+    );
+    assert_eq!(
+        pages.rows(
+            "placed",
+            "links where role:slot_of | fields record,target,page"
+        ),
+        [json!({"record": "annotation:second.2@second.2", "target": "page:foo", "page": "foo"})]
+    );
+    assert_eq!(
+        pages.rows("stored", "annotations where kind:slot | fields about"),
+        [json!({"about": MESSAGE})]
+    );
+}
+
+/// docs/pages.md, Lifecycle: only a current page holds its name, and a
+/// withdrawal never gives one name two current pages.
+#[test]
+fn a_withdrawn_pages_name_is_free_and_its_restore_waits_for_the_name() {
+    let pages = Pages::start();
+    pages.write(
+        "old",
+        "page:plan",
+        json!({"verb": "note", "text": "The first plan", "as": "page"}),
+    );
+    let withdrawal = pages.write("withdraw", "page:plan", json!({"verb": "withdraw"}));
+    assert_eq!(withdrawal, ["withdraw-1"]);
+    // Withdrawn, the page still reads by its name and takes no writes.
+    let (_, document) = pages.read("read-withdrawn", "page:plan");
+    assert_eq!(figures(&document)[5], ("state".into(), json!("withdrawn")));
+    assert_eq!(pages.rows("listed", "pages").len(), 0);
+    let refusal = pages.refused(
+        "place",
+        "page:plan",
+        json!({"verb": "note", "text": "Risks", "as": "heading"}),
+    );
+    assert_eq!(refusal.code.as_deref(), Some("refused"));
+    assert_eq!(
+        refusal.message,
+        "page:old-1 is withdrawn and takes no writes; withdraw its withdrawal to restore it, or make a new page of that name with note TITLE --as page"
+    );
+    // Its name is free: a page record on it makes another page.
+    assert_eq!(
+        pages.write(
+            "new",
+            "page:plan",
+            json!({"verb": "note", "text": "The second plan", "as": "page"})
+        ),
+        ["new-1"]
+    );
+    let (_, document) = pages.read("read-new", "page:plan");
+    assert_eq!(document["header"]["title"]["value"], "The second plan");
+    // Restoring the first would give the name two pages.
+    let refusal = pages.refused(
+        "restore",
+        "annotation:withdraw-1",
+        json!({"verb": "withdraw"}),
+    );
+    assert_eq!(refusal.code.as_deref(), Some("conflict"), "{refusal:?}");
+    assert_eq!(
+        refusal.message,
+        "page:plan is page:new-1 now; this would give the name a second page: rename that page first"
+    );
+    assert_eq!(
+        pages.rows("still-one", "pages | fields name,root"),
+        [json!({"name": "plan", "root": "new-1"})]
+    );
+    // With the name given up, the restore goes through.
+    pages.write(
+        "rename",
+        "page:plan",
+        json!({"verb": "edit", "key": "second-plan"}),
+    );
+    pages.write(
+        "restore-again",
+        "annotation:withdraw-1",
+        json!({"verb": "withdraw"}),
+    );
+    let mut listed = pages.rows("both", "pages | fields name,root");
+    listed.sort_by_key(|row| row["name"].as_str().unwrap().to_owned());
+    assert_eq!(
+        listed,
+        [
+            json!({"name": "plan", "root": "old-1"}),
+            json!({"name": "second-plan", "root": "new-1"}),
+        ]
+    );
+    // Withdrawing the rename would bring the earlier name back onto a
+    // name a current page holds.
+    let refusal = pages.refused(
+        "undo-rename",
+        "annotation:new-1@rename-1",
+        json!({"verb": "withdraw"}),
+    );
+    assert_eq!(
+        refusal.message,
+        "page:plan is page:old-1 now; this would give the name a second page: rename that page first"
+    );
+    assert_eq!(pages.rows("both-still", "pages").len(), 2);
+}
+
+/// A page record or a slot stored in a shape this build does not read (no
+/// writer of this build stores one; an earlier build's could remain) is
+/// shown with the reason, and the rest of the page reads.
+#[test]
+fn a_page_with_rows_in_an_unread_shape_still_reads() {
+    let pages = Pages::start();
+    pages.build();
+    // Rows as an earlier shape had them, written beside the daemon: a slot
+    // with a section name and a numeric position, and a revision of the
+    // page record with a layout that no longer exists.
+    let conn = rusqlite::Connection::open(pages.daemon.daemon.archive.paths.authored_db()).unwrap();
+    conn.execute_batch(
+        r#"BEGIN;
+        INSERT INTO annotation(id,root,kind,value,author,via,machine,commit_number)
+          VALUES('old-slot','old-slot','slot','{"section":"Evidence","position":0.5,"mode":"follow"}','operator','cli','synthetic',1);
+        INSERT INTO annotation_link(annotation,role,ref) VALUES('old-slot','slot_of','page:page-1');
+        INSERT INTO annotation_current(id,root,state) VALUES('old-slot','old-slot','current');
+        INSERT INTO annotation(id,root,kind,key,value,author,via,machine,commit_number)
+          VALUES('old-page','page-1','page','flaky-ci','{"title":"An earlier shape","layout":"wiki"}','operator','cli','synthetic',1);
+        INSERT INTO annotation_link(annotation,role,ref) VALUES('old-page','revises','annotation:page-1@page-1');
+        UPDATE annotation_current SET state='superseded' WHERE id='page-1';
+        INSERT INTO annotation_current(id,root,state) VALUES('old-page','page-1','current');
+        COMMIT;"#,
+    )
+    .unwrap();
+    drop(conn);
+    let (text, document) = pages.read("read", "page:flaky-ci");
+    assert_eq!(document["header"]["title"]["value"], "An earlier shape");
+    assert_eq!(
+        figures(&document),
+        [
+            ("name".into(), json!("flaky-ci")),
+            ("record".into(), json!("page:page-1@old-page")),
+            ("layout".into(), json!("wiki")),
+            ("brief".into(), json!("unknown")),
+            ("slots".into(), json!(8)),
+            (
+                "unreadable".into(),
+                json!(
+                    "the stored page record cannot be read: invalid/page: unknown variant `wiki`, expected one of `linear`, `board`, `table`"
+                )
+            ),
+        ]
+    );
+    // The seven slots that can be read read as before; the eighth follows
+    // them with its reason.
+    let items = document["items"].as_array().unwrap();
+    assert_eq!(items.len(), 8);
+    assert_eq!(
+        shown(&document)[..7],
+        [
+            "heading Evidence".to_owned(),
+            format!("excerpt {MESSAGE}"),
+            format!("card {SESSION}"),
+            "heading Findings".into(),
+            "text annotation:finding-1.2".into(),
+            "heading Recent work".into(),
+            "query sessions where origin:codex | fields id,origin".into(),
+        ]
+    );
+    assert_eq!(items[7]["kind"]["slot"]["slot"], "annotation:old-slot");
+    let reason = "the stored slot cannot be read: invalid/slot: unknown field `section`, expected one of `parent`, `position`, `mode`, `form`, `heading`, `query`, `caption`, `x`, `y`, `w`, `h`";
+    assert_eq!(
+        items[7]["kind"]["slot"]["shows"],
+        json!({"kind": "absent", "state": "missing", "reason": reason})
+    );
+    assert!(
+        text.ends_with(&format!(
+            "annotation:old-slot · ✗ not shown: {reason}\nslot annotation:old-slot · placed by operator\n\n"
+        )),
+        "{text}"
+    );
+    // Placing still works on that page, and the unreadable slot can be
+    // withdrawn like any other.
+    pages.write(
+        "more",
+        "page:flaky-ci",
+        json!({"verb": "note", "text": "Risks", "as": "heading"}),
+    );
+    pages.write("drop", "annotation:old-slot", json!({"verb": "withdraw"}));
+    let (_, document) = pages.read("read-again", "page:flaky-ci");
+    assert_eq!(document["items"].as_array().unwrap().len(), 8);
+    assert_eq!(shown(&document)[7], "heading Risks");
+}

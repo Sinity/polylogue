@@ -53,22 +53,35 @@ fn printed(page: &RevisionReference) -> String {
 /// The page a write names: the page itself, not one revision of its record,
 /// and not withdrawn.
 fn stored(reader: &Reader<'_>, page: &RevisionReference) -> Result<Option<StoredPage>, Failure> {
+    let found = named_page(reader, page)?;
+    if let Some(found) = &found
+        && found.current.is_none()
+    {
+        return Err(withdrawn_page(found));
+    }
+    Ok(found)
+}
+
+/// The page a write names, which is the page and never one revision of its
+/// record.
+fn named_page(
+    reader: &Reader<'_>,
+    page: &RevisionReference,
+) -> Result<Option<StoredPage>, Failure> {
     if page.revision.is_some() {
         return Err(Failure::bad_request(format!(
             "{} names one revision of a page record, which is read; a write names the page",
             printed(page)
         )));
     }
-    let found = reader.page(page)?;
-    if let Some(found) = &found
-        && found.current.is_none()
-    {
-        return Err(Failure::refused(format!(
-            "{} is withdrawn; withdraw its withdrawal to restore it",
-            page_reference(&found.root)
-        )));
-    }
-    Ok(found)
+    Ok(reader.page(page)?)
+}
+
+fn withdrawn_page(found: &StoredPage) -> Failure {
+    Failure::refused(format!(
+        "{} is withdrawn and takes no writes; withdraw its withdrawal to restore it, or make a new page of that name with note TITLE --as page",
+        page_reference(&found.root)
+    ))
 }
 
 /// The rows an annotation is about, each page among them by its root: the
@@ -200,35 +213,39 @@ fn record_statement(
         .as_deref()
         .map(|value| named::<Brief>("brief", value))
         .transpose()?;
-    // A name a page carried before a rename is free again: writing a page
-    // record on it makes a second page, never a rename back.
-    let current = stored(reader, page)?
-        .filter(|found| found.earlier_name.is_none())
-        .and_then(|found| found.current);
+    // Only a current page holds its name. The name a page carried before a
+    // rename, and the name of a withdrawn page, are free: a page record on
+    // one makes another page, never a rename back or a restore. A withdrawn
+    // page named by its root is that page, which takes no writes.
+    let current = match named_page(reader, page)? {
+        Some(found) if found.current.is_none() && found.root == page.root => {
+            return Err(withdrawn_page(&found));
+        }
+        Some(found) if found.earlier_name.is_none() => found.current,
+        _ => None,
+    };
+    let fresh = || Page {
+        title: text.clone(),
+        layout: layout.unwrap_or(Layout::Linear),
+        template: None,
+        params: None,
+        brief: brief.unwrap_or(Brief::Contents),
+    };
     let (name, value) = match current {
         Some(current) => {
-            let values::Value::Page(mut value) = current
-                .fact
-                .validate()
-                .map_err(|error| Failure::internal(error.to_string()))?
-            else {
-                return Err(Failure::internal("a page record holds another value"));
+            // A record this build cannot read is replaced whole.
+            let value = match current.fact.validate() {
+                Ok(values::Value::Page(mut value)) => {
+                    value.title.clone_from(text);
+                    value.layout = layout.unwrap_or(value.layout);
+                    value.brief = brief.unwrap_or(value.brief);
+                    *value
+                }
+                _ => fresh(),
             };
-            value.title.clone_from(text);
-            value.layout = layout.unwrap_or(value.layout);
-            value.brief = brief.unwrap_or(value.brief);
-            (current.fact.key.unwrap_or_default(), *value)
+            (current.fact.key.unwrap_or_default(), value)
         }
-        None => (
-            new_name(page)?.to_owned(),
-            Page {
-                title: text.clone(),
-                layout: layout.unwrap_or(Layout::Linear),
-                template: None,
-                params: None,
-                brief: brief.unwrap_or(Brief::Contents),
-            },
-        ),
+        None => (new_name(page)?.to_owned(), fresh()),
     };
     let mut statement = page_statement(&name, &value);
     for text in scope {
@@ -269,12 +286,13 @@ impl Place {
     ) -> Result<Self, Failure> {
         let found = stored(reader, page)?;
         let slots = match &found {
+            // A slot this build cannot read is no heading and holds no
+            // position a new slot must follow.
             Some(found) => reader
                 .page_slots(&found.root)?
                 .into_iter()
-                .map(PlacedSlot::new)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| Failure::internal(error.to_string()))?,
+                .filter_map(|slot| PlacedSlot::new(slot).ok())
+                .collect(),
             None => Vec::new(),
         };
         let heading = match section {

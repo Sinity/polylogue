@@ -9,7 +9,7 @@ use crate::daemon::verbs::StepDone;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::not_built;
 use crate::protocol::steps::ReadStep;
-use polylogue_model::annotation::values::{self, SlotForm};
+use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
 use polylogue_model::annotation::{Annotation, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, reading_order};
 use polylogue_model::read::{
@@ -78,30 +78,39 @@ pub(crate) fn read(
             printed(reference)
         ))
     })?;
-    let values::Value::Page(record) = page
-        .record
-        .fact
-        .validate()
-        .map_err(|error| Failure::internal(error.to_string()))?
-    else {
-        return Err(Failure::internal("a page record holds another value"));
-    };
+    // A record or a slot stored in a shape this build does not read is
+    // shown with the reason, as far as it can be read; the rest of the page
+    // reads as it is.
+    let record = page.record.fact.value.clone().unwrap_or_default();
+    let field = |name: &str| record[name].as_str().unwrap_or("unknown").to_owned();
+    let mut unreadable = Vec::new();
     let slots = reading_order(
         reader
             .page_slots(&page.root)?
             .into_iter()
-            .map(PlacedSlot::new)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Failure::internal(error.to_string()))?,
+            .filter_map(|slot| match PlacedSlot::new(slot.clone()) {
+                Ok(placed) => Some(placed),
+                Err(error) => {
+                    unreadable.push((slot, error.to_string()));
+                    None
+                }
+            })
+            .collect(),
     );
     let shown = RevisionReference::exact(page.root.clone(), page.record.fact.id.clone());
     let mut figures = vec![
         figure("name", page.record.fact.key.clone().unwrap_or_default()),
         figure("record", printed(&shown)),
-        figure("layout", record.layout.as_str()),
-        figure("brief", record.brief.as_str()),
-        figure("slots", slots.len()),
+        figure("layout", field("layout")),
+        figure("brief", field("brief")),
+        figure("slots", slots.len() + unreadable.len()),
     ];
+    if let Err(error) = page.record.fact.validate() {
+        figures.push(figure(
+            "unreadable",
+            format!("the stored page record cannot be read: {error}"),
+        ));
+    }
     let mut notes = Vec::new();
     match &page.current {
         None => figures.push(figure("state", "withdrawn")),
@@ -124,10 +133,43 @@ pub(crate) fn read(
         figures.push(figure("renamed", renamed.clone()));
         notes.push(renamed);
     }
-    let items = slots
+    let mut items = slots
         .iter()
         .map(|slot| item(&reader, &context, slot))
         .collect::<Result<Vec<_>, Failure>>()?;
+    // Where an unreadable slot sits is part of what cannot be read: it
+    // follows the slots that can.
+    items.extend(unreadable.into_iter().map(|(slot, error)| {
+        let own = polylogue_model::page::slot_reference(&slot.fact.root).to_string();
+        ReadItem {
+            source: Source::record(own.clone()),
+            kind: ItemKind::Slot {
+                slot: Box::new(SlotItem {
+                    slot: own,
+                    parent: None,
+                    position: slot
+                        .fact
+                        .value
+                        .as_ref()
+                        .and_then(|value| value["position"].as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    mode: SlotMode::Current,
+                    form: None,
+                    caption: None,
+                    x: None,
+                    y: None,
+                    w: None,
+                    h: None,
+                    author: slot.fact.author,
+                    shows: SlotContent::Absent {
+                        state: TargetState::Missing,
+                        reason: Some(format!("the stored slot cannot be read: {error}")),
+                    },
+                }),
+            },
+        }
+    }));
     let target = if reference.revision.is_some() {
         printed(&shown)
     } else {
@@ -137,7 +179,12 @@ pub(crate) fn read(
         header: ReadHeader {
             target: target.clone(),
             view: step.options.view,
-            title: ValueState::known(record.title.clone()),
+            title: match record["title"].as_str() {
+                Some(title) => ValueState::known(title.to_owned()),
+                None => ValueState::Unavailable {
+                    reason: "the stored page record has no title".into(),
+                },
+            },
             kind: HeaderKind::Record {
                 record_type: "page".into(),
             },
