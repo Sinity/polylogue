@@ -192,7 +192,7 @@ fn daemon_under_a_marker_parent() {
     assert_eq!(status["store"]["inputs"], 1, "{status}");
     assert_eq!(status["store"]["sessions"], 1, "{status}");
     assert_eq!(status["store"]["messages"], 1, "{status}");
-    let rows = crate::cli::query_rows(&crate::cli::cli(&env, &["--json", "sessions"]));
+    let rows = crate::cli::query_rows(&env, &["--json", "sessions"]);
     let ids: Vec<_> = rows["rows"]
         .as_array()
         .unwrap()
