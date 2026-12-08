@@ -62,8 +62,8 @@ timeout_seconds = 3600
 scratch = "tmpfs"
 
 [operations.land_queue]
-description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (dev/land --queue)"
-exec = ["dev/land", "--queue"]
+description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (cargo xtask land --queue)"
+exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "land", "--queue"]
 # Long-lived and light (gh and git calls only): the pool for long-running
 # development dependencies, no time limit.
 pool = "service"

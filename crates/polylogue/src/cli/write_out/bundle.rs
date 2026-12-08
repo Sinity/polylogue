@@ -735,14 +735,7 @@ fn group(item: &ReadRecord) -> String {
     })
 }
 fn session_path(id: &SessionId) -> String {
-    let mut name = String::new();
-    for byte in id.native().as_str().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-            name.push(char::from(byte));
-        } else {
-            name.push_str(&format!("%{byte:02X}"));
-        }
-    }
+    let mut name = crate::file_names::encode(id.native().as_str());
     if name.len() > 180 {
         name = format!(
             "~{}",

@@ -876,7 +876,6 @@ pub(crate) fn specification<A: command_surface::JsonSchema>(
         },
         arguments,
         listed: !command.cli.hidden(),
-        default_budget_tokens: None,
     }
 }
 
