@@ -80,7 +80,8 @@ fn valued_globals_come_from_the_declarations() {
             "listen",
             "auth-token-file",
             "tls-cert",
-            "tls-key"
+            "tls-key",
+            "state-home"
         ]
     );
     for name in valued {

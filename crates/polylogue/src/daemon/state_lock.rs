@@ -20,7 +20,7 @@ pub(crate) struct StateLock {
 /// Another archive's daemon reads its sources from this state directory.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{}: the daemon of {} reads its sources from this state directory; start this daemon with XDG_STATE_HOME set to a directory of its own, or with --no-sources",
+    "{}: the daemon of {} reads its sources from this state directory; start this daemon with --state-home set to a directory of its own, or with --no-sources",
     state.display(),
     holder.as_ref().map_or_else(|| "another archive".to_owned(), |archive| archive.display().to_string())
 )]
@@ -54,7 +54,12 @@ pub(crate) fn take(state: &Path, archive: &Path) -> std::io::Result<StateLock> {
                 .next()
                 .filter(|line| !line.is_empty())
                 .map(|line| PathBuf::from(std::ffi::OsString::from_vec(line.to_vec())));
-            if holder.as_deref() == Some(archive) {
+            // The same archive under another spelling (a link, `..`).
+            let resolved = polylogue_store::Archive::resolved_root;
+            if holder
+                .as_deref()
+                .is_some_and(|holder| resolved(holder) == resolved(archive))
+            {
                 return Err(std::io::Error::other(polylogue_store::StoreError::Locked {
                     path: archive.to_path_buf(),
                     holder: pid,

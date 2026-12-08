@@ -52,6 +52,10 @@ const SAMPLE_QUIET: Duration = Duration::from_secs(15);
 pub(crate) struct Paths {
     /// The hook spool directory; lines go to its `process/` and `registry/`.
     pub spool: PathBuf,
+    /// Whether the writers record into the spool. A daemon that reads no
+    /// sources writes nothing there: the spool may be another daemon's,
+    /// which would read the lines in. The live clock runs either way.
+    pub record: bool,
     /// Claude Code's per-process registry directory.
     pub claude_sessions: PathBuf,
     /// Codex's app-server control socket.
@@ -1429,7 +1433,10 @@ pub(crate) fn run(
     // Dropping the sender stops the Codex status reader at once, wherever
     // it is waiting.
     let (codex_stop, codex_stopped) = crossbeam_channel::bounded::<()>(0);
-    let codex = {
+    let record = paths.record;
+    let codex = if !record {
+        None
+    } else {
         let reader = CodexStatus::new(paths.codex_socket.clone(), paths.codex_reach.clone());
         let (spool, boot, clock, stop) = (
             paths.spool.clone(),
@@ -1440,7 +1447,8 @@ pub(crate) fn run(
         let status = std::sync::Arc::clone(&daemon.live_spool);
         polylogue_model::spawn_named("polylogue-codex-status", move || {
             run_codex(reader, spool, boot, clock, stop, status)
-        })?
+        })
+        .map(Some)?
     };
     let mut watcher = Watcher::new(
         PathBuf::from("/proc"),
@@ -1491,15 +1499,17 @@ pub(crate) fn run(
         if !due.is_empty() {
             let _ = daemon.writer().live_clock(due);
         }
-        let mut process_lines = watcher.update_roots(&roots, now);
-        process_lines.extend(watcher.sample(now, Instant::now()));
-        let _ = watcher.append_process(&paths.spool, &process_lines);
-        let _ = registry_lines.append(&paths.spool, &boot, &registry.read(now, identity));
-        let _ = git_lines.append(
-            &paths.spool,
-            &boot,
-            &commit_watcher.read(&edited_files, now),
-        );
+        if record {
+            let mut process_lines = watcher.update_roots(&roots, now);
+            process_lines.extend(watcher.sample(now, Instant::now()));
+            let _ = watcher.append_process(&paths.spool, &process_lines);
+            let _ = registry_lines.append(&paths.spool, &boot, &registry.read(now, identity));
+            let _ = git_lines.append(
+                &paths.spool,
+                &boot,
+                &commit_watcher.read(&edited_files, now),
+            );
+        }
         // Wake for the next sample, a root's exit, the next clock
         // transition, new roots (at most a second later) or the stop signal.
         let wake = watcher
@@ -1513,11 +1523,16 @@ pub(crate) fn run(
             BTreeSet::new()
         };
         let gone = watcher.exited(&ready, clock.now());
-        let _ = watcher.append_process(&paths.spool, &gone);
+        if record {
+            let _ = watcher.append_process(&paths.spool, &gone);
+        }
         match stop.recv_timeout(if polled { Duration::ZERO } else { wake }) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
                 drop(codex_stop);
+                let Some(codex) = codex else {
+                    return Ok(());
+                };
                 let mut failure = codex
                     .join()
                     .unwrap_or_else(|_| Err(std::io::Error::other("Codex status worker panicked")))

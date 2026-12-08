@@ -825,6 +825,7 @@ fn the_hook_spools_in_the_captured_xdg_state_directory() {
     assert_eq!(record["event"], "Stop");
 }
 
+mod state_lock;
 mod structured_json;
 
 mod read_current;
