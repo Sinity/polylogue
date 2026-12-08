@@ -302,3 +302,44 @@ fn the_budget_bounds_what_is_held_when_more_sessions_qualify_than_fit() {
         );
     }
 }
+
+/// `status` reads the set's summary while a fill gives sessions back and
+/// takes them in, each under the write lock. The summary holds the read
+/// lock once: holding it and asking again, it would wait behind a fill
+/// waiting to write, and both would wait for ever. Run against fills that
+/// write as fast as they can, every summary comes back.
+#[test]
+fn a_summary_read_while_fills_write_always_returns() {
+    let set = Arc::new(ResidentSet::default());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fills: Vec<_> = (0..2)
+        .map(|_| {
+            let (set, stop) = (Arc::clone(&set), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    set.sessions
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                }
+            })
+        })
+        .collect();
+    let (done, finished) = std::sync::mpsc::channel();
+    let reading = Arc::clone(&set);
+    std::thread::spawn(move || {
+        for _ in 0..200_000 {
+            reading.summary();
+        }
+        let _ = done.send(());
+    });
+    let returned = finished.recv_timeout(Duration::from_secs(30));
+    stop.store(true, Relaxed);
+    assert!(
+        returned.is_ok(),
+        "a summary did not return while fills were writing"
+    );
+    for fill in fills {
+        fill.join().unwrap();
+    }
+}

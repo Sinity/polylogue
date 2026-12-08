@@ -58,7 +58,19 @@ impl Server {
                 .join()
                 .map_err(|_| std::io::Error::other("HTTP worker panicked"))?
         });
-        *self.listening.locked() = None;
+        // The record is what `status` shows; a stop does not wait for it. A
+        // request that ignored cancellation while holding it is left to the
+        // process's end, and the stop goes on.
+        match self.listening.try_lock() {
+            Ok(mut listening) => *listening = None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner() = None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                polylogue_store::log!(
+                    warning,
+                    "HTTP drain left the listener's record with a request that holds it"
+                );
+            }
+        }
         if std::fs::read_to_string(self.directory.join("token"))
             .ok()
             .as_deref()
