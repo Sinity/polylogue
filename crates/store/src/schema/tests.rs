@@ -83,16 +83,16 @@ fn every_table_is_strict_and_no_check_lists_enum_values() {
 #[test]
 fn an_archive_file_is_created_reopened_and_refused_when_newer() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = attached(dir.path(), ArchiveSchema::Vectors);
-    assert_eq!(archive_file::open(&conn, &VECTORS, None, &id()).unwrap(), 1);
+    let conn = attached(dir.path(), ArchiveSchema::Queries);
+    assert_eq!(archive_file::open(&conn, &QUERIES, None, &id()).unwrap(), 1);
     assert_eq!(
-        archive_file::open(&conn, &VECTORS, Some(1), &id()).unwrap(),
+        archive_file::open(&conn, &QUERIES, Some(1), &id()).unwrap(),
         1
     );
-    conn.pragma_update(Some("vectors"), "user_version", 2)
+    conn.pragma_update(Some("queries"), "user_version", 2)
         .unwrap();
     assert!(matches!(
-        archive_file::open(&conn, &VECTORS, None, &id()),
+        archive_file::open(&conn, &QUERIES, None, &id()),
         Err(StoreError::NewerSchema {
             found: 2,
             current: 1,

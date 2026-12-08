@@ -167,7 +167,7 @@ holds three directories and the lock:
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files | the archive |
+| `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files; `vectors/`, the compact search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
@@ -187,7 +187,7 @@ The archive files, each written by exactly one writer
 | `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the segment writer (blob rows) and the capture writer |
 | `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices, chat actions and import jobs | the authored writer |
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
-| `vectors.db` | paid embedding vectors and the texts a provider refused | the vector writer |
+| `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
 
 Each archive file has its own commit counter (meta `commit_number`), raised
 once by each committed transaction; every row records the number of the

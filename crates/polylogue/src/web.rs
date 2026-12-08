@@ -93,17 +93,122 @@ impl Drop for Server {
     }
 }
 
-/// Binds the port and returns the holder of the HTTP worker. Socket serving
-/// can continue independently if HTTP startup fails.
-pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Server> {
-    let port = daemon.config.http.listen.port();
-    start_on(daemon, port)
+/// The longest wait between two attempts to bind an address that is taken.
+const BIND_RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The web reader: serving, or waiting for its address to come free.
+/// Dropping it stops the wait or the server.
+pub struct Reader {
+    serving: Arc<std::sync::Mutex<Option<Server>>>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    waiting: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Reader {
+    pub fn shutdown(&mut self) -> std::io::Result<()> {
+        drop(self.stop.take());
+        if let Some(thread) = self.waiting.take() {
+            thread
+                .join()
+                .map_err(|_| std::io::Error::other("web reader bind thread panicked"))?;
+        }
+        let server = self.serving.locked().take();
+        server.map_or(Ok(()), |mut server| server.shutdown())
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            polylogue_store::log!(error, "HTTP shutdown: {error}");
+        }
+    }
+}
+
+/// Starts the web reader on the configured address, and says so in the log.
+/// While another program holds the address, or it is not yet on this host,
+/// the reader waits for it, retrying with a backoff up to
+/// [`BIND_RETRY_LIMIT`], and `status` says why. Returns `None` when the
+/// reader is turned off or cannot start; the socket serves either way.
+pub fn start(daemon: Arc<Daemon>) -> Option<Reader> {
+    let Some(address) = daemon.config.http.listen else {
+        polylogue_store::log!(info, "web reader off");
+        return None;
+    };
+    let error = match start_on(Arc::clone(&daemon), address.port()) {
+        Ok(server) => {
+            polylogue_store::log!(info, "web reader on {}/", server.origin);
+            return Some(Reader {
+                serving: Arc::new(std::sync::Mutex::new(Some(server))),
+                stop: None,
+                waiting: None,
+            });
+        }
+        Err(error) if address_unavailable(&error) => error,
+        Err(error) => {
+            polylogue_store::log!(warning, "web reader not started: {error}");
+            return None;
+        }
+    };
+    let reason = format!("waiting for {address} to come free ({error})");
+    polylogue_store::log!(warning, "web reader {reason}");
+    *daemon.web_waiting.locked() = Some(reason);
+    let serving = Arc::new(std::sync::Mutex::new(None));
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let slot = Arc::clone(&serving);
+    let waiting = polylogue_model::spawn_named("polylogue-http-bind", move || {
+        let mut delay = std::time::Duration::from_millis(250);
+        // A send or a dropped sender is the request to stop.
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(delay) {
+            match start_on(Arc::clone(&daemon), address.port()) {
+                Ok(server) => {
+                    polylogue_store::log!(info, "web reader on {}/", server.origin);
+                    *daemon.web_waiting.locked() = None;
+                    *slot.locked() = Some(server);
+                    return;
+                }
+                Err(error) if address_unavailable(&error) => {
+                    delay = (delay * 2).min(BIND_RETRY_LIMIT);
+                }
+                Err(error) => {
+                    polylogue_store::log!(warning, "web reader not started: {error}");
+                    *daemon.web_waiting.locked() = None;
+                    return;
+                }
+            }
+        }
+    });
+    match waiting {
+        Ok(waiting) => Some(Reader {
+            serving,
+            stop: Some(stop),
+            waiting: Some(waiting),
+        }),
+        Err(error) => {
+            polylogue_store::log!(warning, "web reader not started: {error}");
+            None
+        }
+    }
+}
+
+/// A bind that can succeed later: another program holds the address, or
+/// the interface that carries it is not up yet.
+fn address_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+    )
 }
 
 fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     use std::future::IntoFuture;
     let key = crate::runtime_dir::archive_path_hash(&daemon.archive.root);
-    let bind = daemon.config.http.listen.ip();
+    let bind = daemon
+        .config
+        .http
+        .listen
+        .ok_or_else(|| std::io::Error::other("the web reader is turned off"))?
+        .ip();
     let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(bind, port))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -367,7 +472,12 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     let path = req.uri().path().to_owned();
     let api = path.starts_with("/api/");
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    let listen = std::net::SocketAddr::new(web.daemon.config.http.listen.ip(), web.port);
+    // The reader serves only on a configured address.
+    let bind = web.daemon.config.http.listen.map_or(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        |listen| listen.ip(),
+    );
+    let listen = std::net::SocketAddr::new(bind, web.port);
     if !access::host_allowed(host, listen) {
         return http_refusal(
             &web,

@@ -162,6 +162,7 @@ const WANTED: &str = "wanted AS MATERIALIZED (SELECT json_extract(value,'$[0]') 
 fn scope_ctes(index: SnippetIndex, materialize: bool) -> String {
     let (kinds, writer) = parts(index);
     let storage = if materialize { "" } else { "NOT " };
+    let shown = crate::session_sql::own_messages("m", None);
     format!(
         "{WANTED}, \
       tree(ordinal,pk) AS (SELECT ordinal,pk FROM wanted WHERE is_session=1 \
@@ -174,7 +175,7 @@ fn scope_ctes(index: SnippetIndex, materialize: bool) -> String {
         UNION ALL \
         SELECT t.ordinal,b.pk,b.text_id,m.session_pk,s.id,m.id,m.at \
         FROM tree t CROSS JOIN message m ON m.session_pk=t.pk CROSS JOIN block b ON b.message_pk=m.pk \
-        CROSS JOIN session s ON s.pk=m.session_pk WHERE m.duplicate_of IS NULL AND coalesce(m.on_active_path,1)=1 \
+        CROSS JOIN session s ON s.pk=m.session_pk WHERE {shown} \
           AND b.text_id IS NOT NULL AND b.kind IN ({kinds}){writer})"
     )
 }
@@ -191,15 +192,16 @@ fn index_sql(index: SnippetIndex) -> String {
     format!(
         "WITH RECURSIVE {WANTED}, \
       texts AS MATERIALIZED ({}), \
-      matched AS MATERIALIZED (SELECT b.pk AS block,m.pk AS message_pk,m.session_pk,s.id AS session,m.id AS message,m.at,h.rank,m.duplicate_of,coalesce(m.on_active_path,1) AS active \
+      matched AS MATERIALIZED (SELECT b.pk AS block,m.pk AS message_pk,m.session_pk,s.id AS session,m.id AS message,m.at,h.rank,{} AS shown \
         FROM texts h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id \
         CROSS JOIN message m ON m.pk=b.message_pk CROSS JOIN session s ON s.pk=m.session_pk WHERE b.kind IN ({kinds}){writer}), \
-      ancestors(block,session_pk) AS (SELECT block,session_pk FROM matched WHERE duplicate_of IS NULL AND active=1 \
+      ancestors(block,session_pk) AS (SELECT block,session_pk FROM matched WHERE shown \
         AND EXISTS(SELECT 1 FROM wanted WHERE is_session=1) \
         UNION SELECT c.block,p.pk FROM ancestors c CROSS JOIN session cs ON cs.pk=c.session_pk CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) CROSS JOIN session p ON p.id=l.parent_id), \
       candidates AS (SELECT w.ordinal,m.block,m.session_pk,m.session,m.message,m.at,m.rank FROM wanted w JOIN matched m ON m.message_pk=w.pk WHERE w.is_session=0 \
         UNION ALL SELECT w.ordinal,m.block,m.session_pk,m.session,m.message,m.at,m.rank FROM wanted w JOIN ancestors a ON a.session_pk=w.pk JOIN matched m ON m.block=a.block WHERE w.is_session=1), {}",
         ranked_texts(index, "?1", None, None),
+        crate::session_sql::own_messages("m", None),
         winner()
     )
 }

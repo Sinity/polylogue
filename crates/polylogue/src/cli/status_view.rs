@@ -513,6 +513,62 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
     if let Some(error) = &status.vectors_error {
         lines.push(view.error(&format!("vector counts unavailable: {error}")));
     }
+    if let Some(embedding) = &status.embedding {
+        let mut line = format!(
+            "embedding with {} {}: {}",
+            clean(&embedding.provider),
+            clean(&embedding.model),
+            clean(&embedding.state),
+        );
+        if embedding.vectors_stored > 0 {
+            line.push_str(&format!(
+                " · {} vectors stored since the start",
+                count_words(embedding.vectors_stored)
+            ));
+        }
+        lines.push(line);
+        if let Some(reason) = &embedding.reason {
+            lines.push(format!(
+                "embedding {}: {}",
+                clean(&embedding.state),
+                clean(reason)
+            ));
+        }
+        if let Some(spending) = &embedding.spending {
+            lines.push(format!(
+                "embedding spending in {}: {} of the {} limit, beyond the free tokens",
+                clean(&spending.month),
+                polylogue_model::money::usd_display(spending.spent.nusd()),
+                polylogue_model::money::usd_display(spending.limit.nusd()),
+            ));
+            // The allowance is account state the daemon cannot see: each
+            // line says whether it is stated or only assumed.
+            for model in &spending.models {
+                lines.push(format!(
+                    "embedding free tokens, {}: {} left of {} {} ({} sent)",
+                    clean(&model.model),
+                    count_words(model.free_tokens_left),
+                    count_words(model.free_tokens),
+                    if model.free_tokens_stated {
+                        "stated"
+                    } else {
+                        "assumed, not stated"
+                    },
+                    count_words(model.tokens_sent),
+                ));
+            }
+            if spending
+                .models
+                .iter()
+                .any(|model| !model.free_tokens_stated)
+            {
+                lines.push(
+                    "state an account's free tokens: `polylogue set embed.free_tokens.MODEL N`"
+                        .into(),
+                );
+            }
+        }
+    }
     lines
 }
 

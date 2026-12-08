@@ -26,7 +26,7 @@ pub mod time;
 pub mod tool_calls;
 mod usage;
 use crate::query::fields::STRUCTURAL_KINDS;
-pub(crate) use usage::{RESPONSE_ROWS, cost_of, own_responses_sum, responses_query, unpriced_in};
+pub(crate) use usage::{cost_of, own_responses_sum, response_rows, responses_query, unpriced_in};
 
 pub use usage::{
     ModelUsage, Money, RecordedUsage, SessionUsage, TokenCount, TokensByKind, Totals,

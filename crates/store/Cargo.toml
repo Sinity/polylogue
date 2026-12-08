@@ -43,6 +43,10 @@ proptest.workspace = true
 shared-signals.workspace = true
 polylogue-testkit.workspace = true
 
+[[example]]
+name = "vector_search"
+required-features = ["fixture"]
+
 [lints]
 workspace = true
 

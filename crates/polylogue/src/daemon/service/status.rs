@@ -512,6 +512,14 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
+    if let Some(embedding) = d.warm.embedding()
+        && embedding.state == "stopped"
+    {
+        problems.push(format!(
+            "embedding stopped: {}",
+            embedding.reason.unwrap_or_default()
+        ));
+    }
     let certificate_problem = d
         .web
         .locked()
@@ -519,6 +527,9 @@ fn compose(
         .and_then(|web| web.certificate_problem.clone());
     if let Some(problem) = certificate_problem {
         problems.push(format!("web reader: {problem}"));
+    }
+    if let Some(reason) = d.web_waiting.locked().clone() {
+        problems.push(format!("web reader: {reason}"));
     }
     // Each of the daemon's locks is held for its own read only: a guard
     // taken inside the reply's literal would be held while every later
@@ -558,6 +569,7 @@ fn compose(
         quota_error: None,
         vectors,
         vectors_error,
+        embedding: d.warm.embedding(),
         verification: None,
         pending_writes,
         session_starts_without_context: None,

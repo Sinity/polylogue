@@ -227,7 +227,7 @@ pub fn outlook(
         sum(m.input_tokens),count(m.input_tokens),sum(m.cache_read_tokens),count(m.cache_read_tokens),sum(m.cache_write_tokens),count(m.cache_write_tokens),sum(m.output_tokens),count(m.output_tokens),sum(m.reasoning_tokens),count(m.reasoning_tokens)
         FROM message m JOIN session s ON s.pk=m.session_pk LEFT JOIN spans w ON w.origin=s.origin AND m.at>=w.starts AND m.at<w.ends
         WHERE {condition} AND m.duplicate_of IS NULL AND m.role='assistant' AND m.written_by='model' AND (m.at IS NULL OR m.at<?{now_param}) AND (w.id IS NOT NULL OR (m.at IS NULL AND s.origin IN (SELECT origin FROM spans)))
-        GROUP BY w.id,2,known",response=usage::RESPONSE_ROWS))?;
+        GROUP BY w.id,2,known",response=usage::response_rows()))?;
     let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
     while let Some(row) = rows.next()? {
         let n = row.get::<_, i64>(3)? as u64;

@@ -477,16 +477,7 @@ pub fn serve(
         }
     );
     steps.next("starting the web reader");
-    let web = match crate::web::start(Arc::clone(&runtime.daemon)) {
-        Ok(web) => {
-            polylogue_store::log!(info, "web reader on {}/", web.origin);
-            Some(web)
-        }
-        Err(error) => {
-            polylogue_store::log!(warning, "web reader not started: {error}");
-            None
-        }
-    };
+    let web = crate::web::start(Arc::clone(&runtime.daemon));
     drop(steps);
     supervisor
         .run(runtime, server, web)

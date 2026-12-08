@@ -29,17 +29,7 @@ fn provider(replies: Vec<(u16, String)>) -> (Provider, std::thread::JoinHandle<V
             })
             .collect()
     });
-    (
-        Provider {
-            kind: ProviderKind::Local,
-            endpoint,
-            model: "batch-test".into(),
-            price_per_mtok: Some(polylogue_model::Rate::ZERO),
-            calls: true,
-            credentials: Credentials::new(None),
-        },
-        server,
-    )
+    (Provider::local(endpoint, "batch-test"), server)
 }
 
 fn answer(data: Value) -> String {
@@ -176,6 +166,7 @@ fn a_malformed_success_response_never_stores_its_valid_prefix() {
         &polylogue_model::WallClock::new(jiff::Timestamp::now),
         &reader,
         &provider,
+        &Spending::default(),
         None,
     );
     let requests = server.join().unwrap();
@@ -201,6 +192,7 @@ fn a_partial_purchase_resumes_only_the_missing_final_chunk() {
             &polylogue_model::WallClock::new(jiff::Timestamp::now),
             &reader,
             &provider,
+            &Spending::default(),
             None
         ),
         Err(EmbedError::Transport(_))
@@ -212,7 +204,7 @@ fn a_partial_purchase_resumes_only_the_missing_final_chunk() {
     assert_eq!(vectors.load(&key).unwrap().vectors(), 32);
     let revision = vectors.revision(&key).unwrap();
     drop(vectors);
-    let remaining = preview(&reader, &provider, None).unwrap();
+    let remaining = preview(&now(), &reader, &provider, None).unwrap();
     assert_eq!(
         (
             remaining.texts,
@@ -227,6 +219,7 @@ fn a_partial_purchase_resumes_only_the_missing_final_chunk() {
         &polylogue_model::WallClock::new(jiff::Timestamp::now),
         &reader,
         &provider,
+        &Spending::default(),
         None,
     )
     .unwrap();
@@ -243,7 +236,9 @@ fn a_partial_purchase_resumes_only_the_missing_final_chunk() {
     assert_eq!(vectors.revision(&key).unwrap(), revision + 1);
     drop(vectors);
     assert_eq!(
-        preview(&reader, &provider, None).unwrap().already_embedded,
+        preview(&now(), &reader, &provider, None)
+            .unwrap()
+            .already_embedded,
         1
     );
 }
@@ -264,13 +259,13 @@ fn refused_credentials_reject_no_text_and_a_corrected_build_embeds_both() {
     let clock = polylogue_model::WallClock::new(jiff::Timestamp::now);
     let reader = daemon.daemon.reads.reader().unwrap();
     assert!(matches!(
-        build(&clock, &reader, &provider, None),
+        build(&clock, &reader, &provider, &Spending::default(), None),
         Err(EmbedError::Config(_))
     ));
     // Nothing was recorded against the texts: both chunks are still pending.
-    let due = preview(&reader, &provider, None).unwrap();
+    let due = preview(&now(), &reader, &provider, None).unwrap();
     assert_eq!((due.texts, due.chunks), (1, 2));
-    let built = build(&clock, &reader, &provider, None).unwrap();
+    let built = build(&clock, &reader, &provider, &Spending::default(), None).unwrap();
     assert_eq!((built.vectors, built.failed), (2, 0));
     drop(reader);
     let requests = server.join().unwrap();
@@ -280,7 +275,7 @@ fn refused_credentials_reject_no_text_and_a_corrected_build_embeds_both() {
 }
 
 #[test]
-fn singleton_fallback_dimensions_are_checked_before_any_put() {
+fn a_fallback_answer_of_another_dimension_is_refused_and_the_earlier_one_is_kept() {
     let daemon = crate::test_daemon::start(&"x".repeat(CHUNK_CHARS + 4));
     let (provider, server) = provider(vec![
         (400, "{}".into()),
@@ -292,6 +287,7 @@ fn singleton_fallback_dimensions_are_checked_before_any_put() {
         &polylogue_model::WallClock::new(jiff::Timestamp::now),
         &reader,
         &provider,
+        &Spending::default(),
         None,
     );
     let requests = server.join().unwrap();
@@ -303,9 +299,17 @@ fn singleton_fallback_dimensions_are_checked_before_any_put() {
         [2, 1, 1]
     );
     assert!(
-        matches!(result, Err(EmbedError::Transport(error)) if error.contains("dimensions across requests"))
+        matches!(result, Err(EmbedError::Transport(error)) if error.contains("selected embedding key"))
     );
-    assert!(reader.vectors().unwrap().status().unwrap().keys.is_empty());
+    // Each answer is stored when it is bought: the first chunk's vector
+    // stays, and the answer of another dimension stores nothing.
+    let keys = reader.vectors().unwrap().status().unwrap().keys;
+    assert_eq!(
+        keys.iter()
+            .map(|key| (key.dims, key.vectors))
+            .collect::<Vec<_>>(),
+        [(Some(2), 1)]
+    );
 }
 
 #[test]
@@ -317,11 +321,12 @@ fn resumed_provider_dimensions_cannot_relabel_purchased_chunks() {
         answer(json!([{"index":0,"embedding":[1,0,0]}])),
     )]);
     let reader = daemon.daemon.reads.reader().unwrap();
-    let input = reader
-        .prose_texts(0, PAGE, None)
-        .unwrap()
+    let (texts, _) = reader
+        .prose_after(&Default::default(), PAGE_MESSAGES, None)
+        .unwrap();
+    let input = texts
         .into_iter()
-        .find(|input| input.text == text)
+        .find(|input| reader.prose_text(input.id).unwrap() == text)
         .unwrap();
     let key = provider.key(2);
     let mut vectors = reader.vectors_writer().unwrap();
@@ -342,6 +347,7 @@ fn resumed_provider_dimensions_cannot_relabel_purchased_chunks() {
         &polylogue_model::WallClock::new(jiff::Timestamp::now),
         &reader,
         &provider,
+        &Spending::default(),
         None,
     );
     let requests = server.join().unwrap();

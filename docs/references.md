@@ -58,7 +58,7 @@ span:       = reference "#" unit "=" a "-" b
 
 Sinex local forms (`ev:`, `record:`, `key:`, `at:`, `window:`) are refused in Polylogue with the corresponding global form as the correction. A Sinex reference here names a whole object; Sinex resolves revisions and places inside it.
 
-Surfaces also accept shorter forms that resolve to one of the above before anything is stored or sent: the reserved words below, a bare native ID or a unique prefix of at least eight hexadecimal characters and dashes, and a pasted provider URL. Replies print the shortest unique prefix on a terminal and over MCP, and full references in `--json` and bundles; writes always store full references.
+Surfaces also accept shorter forms that resolve to one of the above before anything is stored or sent: the reserved words below, a bare native ID or a unique prefix of at least eight hexadecimal characters and dashes, and a pasted provider URL. Replies print the shortest unique prefix on a terminal and over MCP, and full references in `--json` and bundles; writes always store full references. The daemon resolves a short session reference when it reads a line's selection or its references, so `codex:019d0f2a` names the same session on the command line, over MCP and in a web route: a reference whose ID no stored session has is the one session whose ID starts with it, several such sessions are refused as `ambiguous` with up to five of them as candidates, and none leaves the reference as written.
 
 Where text cites, a source may be given as a container and a quotation instead of a span (`[^1]: "returns the same day" <codex:01a20000-0005>`); the write finds the quotation and stores the exact span ([page-text.md](page-text.md#cite-by-quote)).
 
