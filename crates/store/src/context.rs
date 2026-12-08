@@ -156,6 +156,29 @@ pub struct Prompt {
     pub text: String,
 }
 
+/// A message as a recall entry quotes it: who wrote it, when, and its prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passage {
+    pub message: String,
+    pub session: String,
+    pub role: String,
+    pub written_by: String,
+    pub at: Option<Timestamp>,
+    /// The message's text blocks, joined; empty for a message without any.
+    pub text: String,
+}
+
+/// Which message of a session to read from another one's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Neighbour {
+    /// The nearest earlier turn of prose: a prompt or a model's text.
+    Before,
+    /// The nearest later turn of prose.
+    After,
+    /// The nearest earlier prompt a person submitted.
+    PromptBefore,
+}
+
 /// How many changed files a brief names; the rest are counted.
 const RECENT_FILES: usize = 4;
 
@@ -585,6 +608,89 @@ impl Reader<'_> {
         Ok(polylogue_model::settings::Snapshot::new(
             self.settings_catalog(machine)?,
         ))
+    }
+
+    /// The message with its prose; `None` for an unknown message.
+    pub fn passage(&self, message: &str) -> Result<Option<Passage>> {
+        self.passage_where("m.id = ?1", "", message)
+    }
+
+    /// The turn next to `message` in its session, in session order: tool
+    /// results, harness notices and commands between them are passed over.
+    /// The walk follows the session's message order index and reads only
+    /// the text of the message it stops at.
+    pub fn neighbouring_passage(&self, message: &str, which: Neighbour) -> Result<Option<Passage>> {
+        let (side, order, written) = match which {
+            Neighbour::Before => (
+                "<",
+                "DESC",
+                "m.written_by IN ('human','model','unknown') AND COALESCE(m.prompt_kind,'prose') IN ('prose','model')",
+            ),
+            Neighbour::After => (
+                ">",
+                "ASC",
+                "m.written_by IN ('human','model','unknown') AND COALESCE(m.prompt_kind,'prose') IN ('prose','model')",
+            ),
+            Neighbour::PromptBefore => (
+                "<",
+                "DESC",
+                "m.written_by = 'human' AND COALESCE(m.prompt_kind,'prose') = 'prose'",
+            ),
+        };
+        self.passage_where(
+            &format!(
+                "m.session_pk = (SELECT session_pk FROM message WHERE id = ?1) \
+                 AND (m.session_order, m.id) {side} (SELECT session_order, id FROM message WHERE id = ?1) \
+                 AND m.duplicate_of IS NULL AND {written} \
+                 AND EXISTS (SELECT 1 FROM block b WHERE b.message_pk = m.pk AND b.kind = 'text')"
+            ),
+            &format!("ORDER BY m.session_order {order}, m.id {order} LIMIT 1"),
+            message,
+        )
+    }
+
+    fn passage_where(
+        &self,
+        condition: &str,
+        order: &str,
+        message: &str,
+    ) -> Result<Option<Passage>> {
+        let conn = self.conn()?;
+        let row = conn
+            .prepare_cached(&format!(
+                "SELECT m.pk, m.id, s.id, m.role, m.written_by, m.at \
+                   FROM message m INDEXED BY {} JOIN session s ON s.pk = m.session_pk \
+                  WHERE {condition} {order}",
+                if order.is_empty() {
+                    "message_id"
+                } else {
+                    "message_session"
+                }
+            ))?
+            .query_row([message], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.optional_time_ms(5)?,
+                ))
+            })
+            .optional()?;
+        self.check()?;
+        let Some((pk, message, session, role, written_by, at)) = row else {
+            return Ok(None);
+        };
+        let text = message_text_parts(conn, pk, || self.check())?.join("\n");
+        Ok(Some(Passage {
+            message,
+            session,
+            role,
+            written_by,
+            at,
+            text,
+        }))
     }
 
     /// The text of a message's text blocks, joined.
