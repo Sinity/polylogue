@@ -859,12 +859,18 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
     let outcome = || delivery_outcome(&env, &delivery)[0]["outcome"].clone();
     assert_eq!(outcome(), "delivered");
 
-    // The reference in a subagent's transcript, then an event of the
+    let context = serde_json::from_str::<Value>(printed.trim()).unwrap()["hookSpecificOutput"]
+        ["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The context in a subagent's transcript, then an event of the
     // subagent and one of s1 itself: neither is evidence for s1.
     append(
         &child,
-        &json!({"type": "attachment", "content": format!("Message (delivery:{delivery})")})
-            .to_string(),
+        &json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
+            "content": [&context]}})
+        .to_string(),
     );
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, Some("a1"));
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
@@ -874,7 +880,7 @@ fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
     append(
         &main,
         &json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
-            "content": [format!("Message from operator (delivery:{delivery})")]}})
+            "content": [&context]}})
         .to_string(),
     );
     hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
