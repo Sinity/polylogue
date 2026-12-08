@@ -83,9 +83,11 @@ fn a_checkout_root_joins_the_scope() {
 
 #[test]
 fn start_sources_parse_from_harness_names() {
+    assert_eq!(StartSource::parse("startup"), StartSource::Startup);
+    assert_eq!(StartSource::parse("resume"), StartSource::Resume);
+    assert_eq!(StartSource::parse("clear"), StartSource::Clear);
     assert_eq!(StartSource::parse("compact"), StartSource::Compact);
     assert_eq!(StartSource::parse("anything"), StartSource::Startup);
-    assert_eq!(StartSource::parse("resume"), StartSource::Resume);
 }
 
 #[test]
