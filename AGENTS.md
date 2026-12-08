@@ -210,7 +210,8 @@ the `check` status on the pull request's head; branches need not be up to
 date with master, so rebase only to resolve a conflict, taking master's names
 and structure and reapplying your change. The owner's part is to finish the
 pull request: not a draft, hosted review findings answered with a fix or a
-refutation and their threads resolved. The landing queue (`dev/land --queue`)
+refutation and their threads resolved. The landing queue (`cargo xtask land --queue`, devkit's landing script shared
+with Sinex)
 then tests it in a batch with other ready pull requests on master's tip and
 merges the batch when that test is green; with the queue running an owner
 does not land by hand. A pull request the queue sends back fails only
