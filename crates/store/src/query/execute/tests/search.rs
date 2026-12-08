@@ -941,6 +941,56 @@ fn project_search_with_a_time_bound_skips_older_messages() {
     );
 }
 
+/// Several `output:` terms mean one tool output holding them all, in every
+/// spelling of the conjunction: written together, grouped, or as a stage.
+#[test]
+fn output_terms_select_the_same_rows_however_the_conjunction_is_written() {
+    let mut fixture = WriterArchive::new();
+    for (session, repo, outputs) in [
+        // Both words in one output.
+        ("test:together", "/work/project", &["left beside right"][..]),
+        // One word in each of two outputs.
+        (
+            "test:apart",
+            "/work/project",
+            &["left alone", "right alone"][..],
+        ),
+        ("test:elsewhere", "/work/other", &["left beside right"][..]),
+    ] {
+        let mut row = session_of(session, SessionKind::Main);
+        row.repo = Some(repo.into());
+        let messages = outputs
+            .iter()
+            .enumerate()
+            .map(|(n, text)| {
+                search_message(session, &format!("{session}-{n}"), Some(1000), text, true)
+            })
+            .collect();
+        fixture.write_session(row, messages);
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for query in [
+        "sessions where output:left output:right repo:project",
+        "sessions where output:right repo:project output:left",
+        "sessions where (output:left repo:project) output:right",
+        "sessions where output:left repo:project | where output:right",
+    ] {
+        let program = crate::query::compile(query, &options_for_search()).unwrap();
+        let rows = reader.query_rows(&program).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+            ["test:together"],
+            "{query}"
+        );
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((1, 0)),
+            "{query}"
+        );
+    }
+}
+
 #[test]
 fn several_output_terms_read_one_hit_list_however_common_a_word_is() {
     let mut fixture = WriterArchive::new();

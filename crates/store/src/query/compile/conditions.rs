@@ -115,23 +115,22 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let mut conjuncts = vec![];
-        if time_bounds.is_some() {
-            fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
-                query_language::depth::deeper(|| {
-                    for filter in all {
-                        if let Filter::All(inner) = filter {
-                            flatten(inner, output);
-                        } else {
-                            output.push(filter);
-                        }
+        // AND is associative: a parenthesised group of conditions is the
+        // same conjunction, so its search terms and time bounds meet the
+        // ones written beside it.
+        fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
+            query_language::depth::deeper(|| {
+                for filter in all {
+                    if let Filter::All(inner) = filter {
+                        flatten(inner, output);
+                    } else {
+                        output.push(filter);
                     }
-                })
-            }
-            flatten(all, &mut conjuncts);
-        } else {
-            conjuncts.extend(all);
+                }
+            })
         }
+        let mut conjuncts = vec![];
+        flatten(all, &mut conjuncts);
         // `latest` beside other session conditions is the newest session that
         // also meets them.
         if scope.unit == Unit::Sessions
@@ -210,12 +209,14 @@ impl<'a> Compiler<'a> {
                 cx.requires_match(),
             ));
         }
-        for (terms, index) in [
+        for (mut terms, index) in [
             (words, Index::Prose),
             (output, Index::Output),
             (thinking, Index::Thinking),
         ] {
             if !terms.is_empty() {
+                // One search whatever order the terms were written in.
+                terms.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
                 parts.push(self.text(&terms, scope, index, cx)?);
             }
         }
