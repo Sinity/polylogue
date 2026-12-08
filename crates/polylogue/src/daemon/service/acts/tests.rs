@@ -1215,21 +1215,7 @@ fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
     );
     assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
 
-    // Hold the summaries, so nothing fills the live facts again, and
-    // recompute the live tables as `dev recompute live` does.
-    let pause = d.daemon.writer().pause_derive_for_test();
-    let writer = d.daemon.writer();
-    writer
-        .again(polylogue_store::writer::Again::Group("live".into()))
-        .unwrap();
-    let mut seen = false;
-    loop {
-        match writer.recompute_step(1_000).unwrap() {
-            Some(step) if step.group == "live" => seen = true,
-            Some(_) if !seen => {}
-            _ => break,
-        }
-    }
+    let pause = recompute_live(&d);
     let wiped = state("claude-code:s1").unwrap();
     assert_eq!(
         (wiped.facts.last_at, wiped.view.state),
@@ -1347,19 +1333,7 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
     let work = tempfile::tempdir().unwrap();
     queue_behind_a_run(&d, work.path());
 
-    let pause = d.daemon.writer().pause_derive_for_test();
-    let writer = d.daemon.writer();
-    writer
-        .again(polylogue_store::writer::Again::Group("live".into()))
-        .unwrap();
-    let mut seen = false;
-    loop {
-        match writer.recompute_step(1_000).unwrap() {
-            Some(step) if step.group == "live" => seen = true,
-            Some(_) if !seen => {}
-            _ => break,
-        }
-    }
+    let pause = recompute_live(&d);
     let wiped = state().unwrap();
     assert_eq!(
         (wiped.view.state, wiped.summary_pending),
@@ -1452,4 +1426,148 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
     assert_eq!(outcomes(&d, "message-b"), ["delivered"]);
     until(&d, || work.path().join("resumed-b").exists());
     assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+}
+
+/// Holds the summaries, so nothing fills the live facts again, and
+/// recomputes the live tables as `dev recompute live` does; the summaries
+/// run again once the returned pause is released.
+fn recompute_live(d: &test_daemon::TestDaemon) -> polylogue_store::writer::DispatchPause {
+    let pause = d.daemon.writer().pause_derive_for_test();
+    let writer = d.daemon.writer();
+    writer
+        .again(polylogue_store::writer::Again::Group("live".into()))
+        .unwrap();
+    let mut seen = false;
+    loop {
+        match writer.recompute_step(1_000).unwrap() {
+            Some(step) if step.group == "live" => seen = true,
+            Some(_) if !seen => {}
+            _ => break,
+        }
+    }
+    pause
+}
+
+/// One `send` to `s1` named alone: its channel and why it was not sent.
+fn send_to_s1(
+    d: &test_daemon::TestDaemon,
+    request: &str,
+) -> (Option<Channel>, Option<NotSentReason>) {
+    let answer = crate::test_answers::ok(
+        super::send(
+            &d.daemon,
+            &invocation(d),
+            request,
+            "claude-code:s1",
+            "rebase",
+            false,
+            None,
+        )
+        .unwrap(),
+    );
+    let row = &answer.deliveries[0];
+    (row.channel, row.reason.clone())
+}
+
+/// A send during a recompute of the live tables to a session running by
+/// its hook events, idle in its transcript past the live window, resumes
+/// nothing: its emptied facts say neither that it stopped nor that it has a
+/// hook, so it is `not_sent:session_unsettled`, and `resume` refuses it the
+/// same way (session-control.md, send and resume).
+#[test]
+fn a_send_during_a_live_recompute_resumes_no_running_session() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", now)
+            .unwrap()
+    };
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:15:00Z",
+        )],
+    );
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Working));
+    let pause = recompute_live(&d);
+    assert_eq!(state().unwrap().view.state, LiveState::Ended);
+    assert_eq!(
+        send_to_s1(&d, "send-during-recompute"),
+        (None, Some(NotSentReason::SessionUnsettled))
+    );
+    let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
+    assert!(
+        refused.error.message.starts_with("session_unsettled: "),
+        "{}",
+        refused.error.message
+    );
+    pause.release();
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    let reader = d.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("send-during-recompute-0").unwrap().unwrap();
+    assert_eq!(row.events, ["not_sent"]);
+}
+
+/// A session of a harness that records no live events is stopped by its
+/// transcript's growth once its summary is computed: a send resumes it once
+/// the growth is older than the live window. While its summary waits to be
+/// computed again (here after its transcript grew, still past the window),
+/// the same session is not resumed (session-control.md, send).
+#[test]
+fn a_session_without_live_events_is_resumed_only_on_settled_state() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("no hooks", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let settled = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .live_state("claude-code:s1", now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            settled.view.state,
+            settled.facts_recorded,
+            settled.summary_pending
+        ),
+        (LiveState::Ended, false, false)
+    );
+    // Resumed: the recorded session names no directory to resume in.
+    assert_eq!(
+        send_to_s1(&d, "send-settled"),
+        (Some(Channel::Resume), Some(NotSentReason::DirectoryUnknown))
+    );
+    let pause = d.daemon.writer().pause_derive_for_test();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.home.join(".claude/projects/-p/s1.jsonl"))
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(polylogue_testkit::claude_assistant("a1", "s1", "noted").as_bytes())
+        })
+        .unwrap();
+    until(&d, || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", now)
+            .unwrap()
+            .is_some_and(|s| s.summary_pending)
+    });
+    assert_eq!(
+        send_to_s1(&d, "send-pending"),
+        (None, Some(NotSentReason::SessionUnsettled))
+    );
+    pause.release();
 }

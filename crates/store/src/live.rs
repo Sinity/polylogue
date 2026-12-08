@@ -32,7 +32,15 @@ impl LiveSession {
     /// not computed yet) or wait to be computed again say nothing about an
     /// end, whatever the transcript's growth alone suggests.
     pub fn stopped(&self) -> bool {
-        !self.view.state.running() && self.facts_recorded && !self.summary_pending
+        self.resumable() && self.facts_recorded
+    }
+
+    /// It stopped running by settled live state, so a headless resume may
+    /// start ([`live::channel::resumable`]): by its recorded live events,
+    /// or, for a session of a harness that records none, by its
+    /// transcript's growth.
+    pub fn resumable(&self) -> bool {
+        live::channel::resumable(self.view.state, !self.summary_pending)
     }
 }
 

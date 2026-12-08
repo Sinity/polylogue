@@ -845,17 +845,19 @@ impl LiveActs {
 
 /// What the act channels know about a session's harness: whether
 /// Polylogue hosts it, whether its live events show the hook installed,
-/// whether the installed harness asks the permission hook, and whether it
-/// has a headless resume.
+/// whether the installed harness asks the permission hook, whether it
+/// has a headless resume, and whether its live state is settled.
 pub(crate) fn probe(
     acts: &LiveActs,
     session: &SessionId,
     facts: &LiveFacts,
     subagent: bool,
+    settled: bool,
 ) -> Probe {
     let harness = session.origin().as_str().to_owned();
     Probe {
         subagent,
+        settled,
         hosted: acts.is_hosted(session),
         hooks: facts.root.is_some() || facts.hook_activity.is_some(),
         permission_hook: polylogue_model::live::channel::harness(&harness)

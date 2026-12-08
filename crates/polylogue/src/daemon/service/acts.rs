@@ -442,6 +442,9 @@ pub(crate) struct Reach {
     pub cwd: Option<String>,
     /// A subagent: no channel addresses it on its own.
     pub subagent: bool,
+    /// Its live state is settled: its summary does not wait to be computed
+    /// again (`LiveSession::resumable`).
+    pub settled: bool,
 }
 
 impl Reach {
@@ -450,7 +453,7 @@ impl Reach {
         acts: &crate::live_acts::LiveActs,
         session: &SessionId,
     ) -> polylogue_model::live::channel::Probe {
-        probe(acts, session, &self.facts, self.subagent)
+        probe(acts, session, &self.facts, self.subagent, self.settled)
     }
 }
 
@@ -484,10 +487,12 @@ pub(crate) fn session_state(
         facts: polylogue_model::live::LiveFacts::default(),
         cwd: None,
         subagent,
+        settled: false,
     };
     match reader.live_state(&session.to_string(), now)? {
         Some(s) => Ok(Some(Reach {
             state: s.view.state,
+            settled: !s.summary_pending,
             facts: s.facts,
             cwd: s.cwd,
             subagent,
@@ -498,15 +503,23 @@ pub(crate) fn session_state(
 }
 
 /// `resume` of a running session is refused `session_running`, offering the
-/// lines that reach the running session instead.
+/// lines that reach the running session instead; one whose live state is
+/// not settled may be running, and is refused `session_unsettled`
+/// (`polylogue_model::live::channel::resumable`).
 pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(), Failure> {
-    if let Some(reach) = session_state(d, session, now(d))?
-        && reach.state.running()
-    {
+    let Some(reach) = session_state(d, session, now(d))? else {
+        return Ok(());
+    };
+    if reach.state.running() {
         return Err(Failure::refused(format!(
             "session_running: the session is {}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`",
             reach.state.as_str()
         )));
+    }
+    if !polylogue_model::live::channel::resumable(reach.state, reach.settled) {
+        return Err(Failure::refused(
+            "session_unsettled: its live state is being computed again and it may be running; resume it once it is computed",
+        ));
     }
     Ok(())
 }
@@ -1056,7 +1069,9 @@ pub(crate) fn send(
             Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
             Err(refusal) => not_sent(
                 None,
-                if live && !reach.state.running() {
+                if refusal.reason == "session_unsettled" {
+                    NotSentReason::SessionUnsettled
+                } else if live && !reach.state.running() {
                     NotSentReason::SessionNotLive { state: reach.state }
                 } else {
                     NotSentReason::Unsupported {
@@ -1812,7 +1827,7 @@ fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> Qu
     let Some(state) = state.filter(|state| !state.summary_pending) else {
         return QueuedRun::Wait;
     };
-    if !state.view.state.running() {
+    if state.resumable() {
         return QueuedRun::Resume;
     }
     let active_since = state
