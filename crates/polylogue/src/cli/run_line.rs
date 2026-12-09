@@ -239,15 +239,9 @@ fn call(
 ) -> Result<Answer<Value>, command_surface::Failure> {
     crate::client::call_ready(daemon, request).map_err(client_failure)
 }
+/// A failed exchange; an unreachable daemon is an answer with its reason.
 fn client_failure(error: io::Error) -> command_surface::Failure {
-    crate::protocol::failure(
-        if crate::client::is_down(&error) {
-            Code::DaemonRequired
-        } else {
-            Code::Io
-        },
-        error.to_string(),
-    )
+    crate::protocol::failure(Code::Io, error.to_string())
 }
 async fn picker_call(
     daemon: &crate::client::Address,
@@ -625,18 +619,23 @@ fn deliver(
         ));
     }
     let answer = match call(&daemon, request) {
-        Ok(answer) => answer,
         // The grammar part of `--explain` was printed without the daemon.
-        Err(error)
+        Ok(answer)
             if parsed.line.explain
                 && !json
-                && error.code.as_deref() == Some(Code::DaemonRequired.as_str()) =>
+                && answer.failure().is_some_and(|failure| {
+                    failure.code.as_deref() == Some(Code::NotRunning.as_str())
+                }) =>
         {
+            let why = answer
+                .failure()
+                .map_or("", |failure| failure.message.as_str());
             eprintln!(
-                "note: no daemon is running, so the selection is not read back and the steps' effects are not shown"
+                "note: the daemon does not answer ({why}), so the selection is not read back and the steps' effects are not shown"
             );
             return ExitCode::SUCCESS;
         }
+        Ok(answer) => answer,
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
     if json {

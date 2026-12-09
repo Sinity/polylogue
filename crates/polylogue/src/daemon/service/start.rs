@@ -264,9 +264,6 @@ pub(crate) fn start_with_prepared_index(
     let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
     let root = deployment.archive.as_path();
-    if let Some(stopped) = crate::daemon::storage_stop::this_boot(&deployment.paths, root) {
-        return Err(std::io::Error::other(stopped));
-    }
     let to_io = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
     let budget = config.memory_budget;
     let config = config.with_memory_budget(budget);

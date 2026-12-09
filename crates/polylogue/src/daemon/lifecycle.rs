@@ -202,13 +202,37 @@ struct StageInProgress {
 /// work sets it ([`StageTracker`]); the supervisor reports it to the service
 /// manager and, while a step runs long, to the journal.
 #[derive(Clone)]
-pub(crate) struct Progress(Arc<watch::Sender<Option<StageInProgress>>>);
+pub(crate) struct Progress(
+    Arc<watch::Sender<Option<StageInProgress>>>,
+    /// Where each step is also published as the daemon's phase
+    /// ([`super::phase`]), once the daemon knows its socket.
+    Arc<std::sync::OnceLock<std::path::PathBuf>>,
+);
 impl Default for Progress {
     fn default() -> Self {
-        Self(Arc::new(watch::channel(None).0))
+        Self(Arc::new(watch::channel(None).0), Arc::default())
     }
 }
 impl Progress {
+    /// Publishes each later step, and [`Self::publish`]ed phases, at `path`.
+    pub(crate) fn publish_at(&self, path: std::path::PathBuf) {
+        let _ = self.1.set(path);
+    }
+
+    /// Publishes `phase`; a phase that cannot be published is logged, and
+    /// clients then report the daemon as they find it.
+    pub(crate) fn publish(&self, phase: super::phase::Phase, step: Option<&str>) {
+        if let Some(path) = self.1.get()
+            && let Err(error) = super::phase::publish(path, phase, step, None)
+        {
+            polylogue_store::log!(
+                warning,
+                "publish the daemon's phase at {}: {error}",
+                path.display()
+            );
+        }
+    }
+
     pub(crate) fn steps(&self, phase: LifecycleStage) -> StageTracker {
         StageTracker {
             progress: self.clone(),
@@ -245,6 +269,13 @@ impl StageTracker {
             since: Instant::now(),
         };
         self.progress.0.send_replace(Some(step));
+        self.progress.publish(
+            match self.phase {
+                LifecycleStage::Opening => super::phase::Phase::Opening,
+                LifecycleStage::Stopping => super::phase::Phase::Stopping,
+            },
+            Some(what),
+        );
         self.current = Some((
             self.stage.child(what),
             polylogue_store::activity::doing(what),

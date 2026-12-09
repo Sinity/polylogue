@@ -536,17 +536,6 @@ fn request(
         // `call_ready` answers a passed deadline as a deadline failure.
         match crate::client::call_ready(&crate::client::Address::of(&client.paths, &root), call) {
             Ok(r) => r,
-            Err(e) if crate::client::is_down(&e) => {
-                return fail(
-                    policy,
-                    json,
-                    polylogue_model::Code::DaemonRequired,
-                    &format!(
-                        "no daemon is serving {}; start it with `polylogue daemon`",
-                        root.display()
-                    ),
-                );
-            }
             Err(e) => return fail(policy, json, polylogue_model::Code::Io, &e.to_string()),
         }
     };
@@ -767,7 +756,7 @@ fn watch_status(
                 return fail(
                     client.output,
                     json,
-                    polylogue_model::Code::DaemonRequired,
+                    polylogue_model::Code::Io,
                     &error.to_string(),
                 );
             }

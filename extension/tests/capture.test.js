@@ -720,7 +720,7 @@ it.each(["missing", "unknown"])("captures cached content when the daemon reports
   expect((await before.captureTab(1, "changed")).outcome).toBe("stored");
   host.stored.length = 0;
   host.operations["internal conversations"] = () => state === "unknown"
-    ? { status: 503, json: { error: "daemon_required", reason: { name: "daemon_did_not_answer", fields: {} } } }
+    ? { status: 503, json: { error: "not_running", reason: { name: "daemon_not_running", fields: { socket: "/home/op/run/daemon.sock" } } } }
     : { json: { provider: "chatgpt", conversations: [{ id: "c1", messages: null, downloading: null }] } };
   await chrome.storage.session.clear();
   const after = start(chrome, { indexedDB: new IDBFactory() });

@@ -42,9 +42,26 @@ fn follow(
     assert_eq!(call.request.operation, "rows");
     let mut socket = UnixStream::connect(env.socket()).unwrap();
     socket.set_read_timeout(Some(READY_DEADLINE)).unwrap();
-    serde_json::to_writer(&mut socket, &call.request).unwrap();
-    socket.write_all(b"\n").unwrap();
+    writeln!(socket, "{}", request_line(env, &call.request)).unwrap();
     socket_answer(socket)
+}
+
+/// The socket protocol this build speaks, as the running daemon of `env`
+/// reports it; the same for every fixture, since every one runs this build.
+pub(super) fn protocol(env: &crate::Fixture) -> &'static str {
+    static PROTOCOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROTOCOL.get_or_init(|| {
+        let status = json(&cli(env, &["--json", "status"]));
+        status["version"]["protocol"].as_str().unwrap().to_owned()
+    })
+}
+
+/// `request` as a line of this build's socket protocol, without its
+/// newline; `env`'s daemon runs.
+pub(super) fn request_line(env: &crate::Fixture, request: &impl serde::Serialize) -> String {
+    let mut line = serde_json::to_value(request).unwrap();
+    line["protocol"] = protocol(env).into();
+    line.to_string()
 }
 
 /// The final answer of one reply on the socket: its server-sent-event
@@ -560,7 +577,7 @@ fn line(uuid: &str, session: &str, text: &str) -> String {
 }
 
 #[test]
-fn status_list_read_and_import_through_the_daemon_then_daemon_required() {
+fn status_list_read_and_import_through_the_daemon_then_not_running() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
@@ -621,14 +638,18 @@ fn status_list_read_and_import_through_the_daemon_then_daemon_required() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("from a live file"));
 
     drop(daemon);
+    let not_running =
+        serde_json::json!({"name":"daemon_not_running","fields":{"socket":env.socket()}});
     let out = cli(&env, &["--json", "status"]);
     assert_eq!(out.status.code(), Some(6));
-    assert_eq!(json(&out)["error"]["code"], "daemon_required");
+    assert_eq!(json(&out)["error"]["code"], "not_running");
+    assert_eq!(json(&out)["error"]["reason"], not_running);
     // The web reader is the running daemon's: without one there is no
     // reader to open.
     let out = cli(&env, &["--json", "web"]);
     assert_eq!(out.status.code(), Some(6));
-    assert_eq!(json(&out)["error"]["code"], "daemon_required");
+    assert_eq!(json(&out)["error"]["code"], "not_running");
+    assert_eq!(json(&out)["error"]["reason"], not_running);
 }
 
 #[test]
@@ -861,6 +882,8 @@ mod read_bench;
 mod python;
 
 mod query_surfaces;
+
+mod daemon_states;
 
 mod surface_table;
 

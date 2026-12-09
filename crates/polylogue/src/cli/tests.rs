@@ -6,20 +6,30 @@ fn status() -> command_surface::RunnableRequest {
 }
 
 #[test]
-fn a_missing_daemon_is_down_to_the_client() {
+fn a_missing_daemon_is_answered_as_not_running() {
     let dir = tempfile::tempdir().unwrap();
-    let err = crate::client::call(&dir.path().join("daemon.sock"), &status()).unwrap_err();
-    assert!(crate::client::is_down(&err));
+    let socket = dir.path().join("daemon.sock");
+    let expected = serde_json::json!({
+        "name": "daemon_not_running",
+        "fields": {"socket": socket},
+    });
+    let reason = |answer: command_surface::Answer<serde_json::Value>| {
+        let failure = answer.failure().unwrap().clone();
+        assert_eq!(failure.code.as_deref(), Some("not_running"));
+        serde_json::to_value(&failure).unwrap()["reason"].clone()
+    };
+    let answer = crate::client::call(&socket, &status()).unwrap();
+    assert_eq!(reason(answer), expected);
     assert!(!Archive::at(dir.path()).lock_held());
-    let err = crate::client::call_ready(
+    let answer = crate::client::call_ready(
         &crate::client::Address {
             archive: Archive::at(dir.path()),
-            socket: dir.path().join("daemon.sock"),
+            socket: socket.clone(),
         },
         &status(),
     )
-    .unwrap_err();
-    assert!(crate::client::is_down(&err));
+    .unwrap();
+    assert_eq!(reason(answer), expected);
 }
 
 #[test]

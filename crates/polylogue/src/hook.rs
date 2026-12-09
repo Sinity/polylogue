@@ -253,8 +253,9 @@ fn request_id(at: jiff::Timestamp) -> std::io::Result<String> {
 /// differently, so a hook that cannot reach the daemon says why.
 #[derive(Debug)]
 pub(crate) enum HookNoAnswer {
-    /// Nothing listens on the socket: the daemon is not running.
-    NotRunning(std::io::Error),
+    /// Nothing listens on the socket; the failure says why (not running,
+    /// opening, stopping, stopped for a storage failure).
+    NotRunning(command_surface::Failure),
     ArchiveUnavailable(PathBuf),
     /// The daemon did not answer within the hook's budget.
     TimedOut(Duration),
@@ -269,7 +270,7 @@ pub(crate) enum HookNoAnswer {
 impl std::fmt::Display for HookNoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotRunning(error) => write!(f, "the daemon is not running ({error})"),
+            Self::NotRunning(failure) => write!(f, "{}", failure.message),
             Self::ArchiveUnavailable(path) => write!(
                 f,
                 "no archive at {}; check the archive path",
@@ -296,7 +297,6 @@ impl HookNoAnswer {
     fn of(error: std::io::Error, budget: Duration) -> Self {
         use std::io::ErrorKind;
         match error.kind() {
-            ErrorKind::ConnectionRefused | ErrorKind::NotFound => Self::NotRunning(error),
             ErrorKind::TimedOut => Self::TimedOut(budget),
             ErrorKind::InvalidData | ErrorKind::UnexpectedEof => {
                 Self::Undecodable(error.to_string())
@@ -326,7 +326,13 @@ pub(crate) fn exchange(
 ) -> Result<Value, HookNoAnswer> {
     let answer = crate::client::call_with_budget(socket, request, budget)
         .map_err(|error| HookNoAnswer::of(error, budget))?;
-    crate::protocol::into_value(answer).map_err(HookNoAnswer::Failed)
+    crate::protocol::into_value(answer).map_err(|failure| {
+        if failure.code.as_deref() == Some(polylogue_model::Code::NotRunning.as_str()) {
+            HookNoAnswer::NotRunning(failure)
+        } else {
+            HookNoAnswer::Failed(failure)
+        }
+    })
 }
 
 /// Sends one request with a time budget for the whole exchange.

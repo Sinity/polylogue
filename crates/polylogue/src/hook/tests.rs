@@ -1267,9 +1267,12 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
     let missing = dir.path().join("missing.sock");
     let cause = exchange(&missing, &request, budget).unwrap_err();
     assert!(matches!(cause, HookNoAnswer::NotRunning(_)), "{cause:?}");
-    assert!(
-        cause.to_string().starts_with("the daemon is not running ("),
-        "{cause}"
+    assert_eq!(
+        cause.to_string(),
+        format!(
+            "no daemon answers on {}; start it with `polylogue daemon`, or start its service",
+            missing.display()
+        )
     );
     // Timeout: a daemon that accepts and never answers.
     let silent = dir.path().join("silent.sock");
@@ -1362,11 +1365,12 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     assert_eq!(data["outcome"], "not_given");
     assert_eq!(data["cause"], "daemon_unreachable");
     assert_eq!(data["cwd"], "/home/op/morrow");
-    assert!(
-        data["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("the daemon is not running (")
+    assert_eq!(
+        data["detail"],
+        format!(
+            "no daemon answers on {}; start it with `polylogue daemon`, or start its service",
+            startup.config.paths.socket(&archive.root).display()
+        )
     );
     for (reference, expected) in [
         (

@@ -14,6 +14,14 @@ use std::time::Duration;
 /// Loop and request workers of a test daemon unless a test asks for others.
 const DEFAULT_WORKERS: usize = 2;
 
+/// `request`, a shared request or one with its caller details, as a line
+/// of this build's socket protocol, without its newline.
+pub(crate) fn request_line(request: &impl serde::Serialize) -> String {
+    let mut line = serde_json::to_value(request).unwrap();
+    line["protocol"] = crate::protocol::wire::identity().into();
+    line.to_string()
+}
+
 pub(crate) fn engine_config(home: PathBuf) -> Config {
     Config::new(
         home,

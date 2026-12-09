@@ -50,6 +50,7 @@ fn answer() -> Answer {
         version: Version {
             polylogue: "0.41.0".into(),
             revision: None,
+            protocol: "0123456789abcdef".into(),
             parsers: [("claude-code", "claude_code=12"), ("codex", "codex=7")]
                 .into_iter()
                 .map(|(origin, version)| (origin.to_owned(), version.to_owned()))

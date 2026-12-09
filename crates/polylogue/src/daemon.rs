@@ -16,6 +16,7 @@ mod idle;
 pub(crate) mod lifecycle;
 pub(crate) mod measure;
 pub(crate) mod output;
+pub(crate) mod phase;
 pub(crate) mod query;
 mod resident;
 pub(crate) mod rest;

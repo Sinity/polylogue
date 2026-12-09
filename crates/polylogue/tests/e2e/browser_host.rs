@@ -70,7 +70,10 @@ fn install_chrome_writes_and_removes_the_host_manifest() {
     assert!(!out.status.success());
 }
 
-fn native(environment: &crate::Fixture, message: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn native(
+    environment: &crate::Fixture,
+    message: &serde_json::Value,
+) -> serde_json::Value {
     use base64::Engine as _;
     use serde_json::json;
     let mut child = environment
@@ -151,10 +154,10 @@ fn capture_with_daemon_down_is_spooled() {
         &json!({"version":2,"type":"call","operation":"internal conversations",
         "arguments":{"provider":"chatgpt","ids":["offline"]},"request_id":"offline-check"}),
     );
-    assert_eq!(answer["error"]["code"], "daemon_required");
+    assert_eq!(answer["error"]["code"], "not_running");
     assert_eq!(
         answer["error"]["reason"],
-        json!({"name":"daemon_did_not_answer","fields":{}})
+        json!({"name":"daemon_not_running","fields":{"socket":environment.socket()}})
     );
 }
 

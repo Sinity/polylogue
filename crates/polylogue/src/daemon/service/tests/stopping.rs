@@ -598,7 +598,7 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
         format: Default::default(),
     };
     use std::io::Write;
-    writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    writeln!(client, "{}", crate::test_daemon::request_line(&request)).unwrap();
     assert!(
         fault::wait_held_within(std::time::Duration::from_secs(30)),
         "no thread reached the held point"

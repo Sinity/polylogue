@@ -140,9 +140,10 @@ fn answer(host: &BrowserHost, mut message: Value) -> Result<Answer<Value>, crate
         Message::Status => Ok(Answer::ok(json!({
             "revision": option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable"),
         }))),
-        Message::Call { request } => Ok(crate::socket::connect(&host.socket)
-            .and_then(|socket| crate::client::Exchange::new(&request).on(socket, |_| Ok(false)))
-            .map(|answer| answer.expect("events are consumed until the answer"))
+        // A daemon that does not listen is answered with its reason, as on
+        // every surface ([`crate::client::Exchange::call`]).
+        Message::Call { request } => Ok(crate::client::Exchange::new(&request)
+            .call(&host.socket)
             .unwrap_or_else(|error| {
                 if error.kind() == io::ErrorKind::TimedOut {
                     Answer::error(crate::protocol::failure(

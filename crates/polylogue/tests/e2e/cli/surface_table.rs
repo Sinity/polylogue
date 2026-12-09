@@ -98,7 +98,7 @@ fn socket_answer_of(env: &crate::Fixture, line: &str) -> command_surface::Answer
         json!({"selection": line}),
         uuid::Uuid::now_v7().to_string(),
     );
-    writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    writeln!(stream, "{}", super::request_line(env, &request)).unwrap();
     super::socket_answer(stream)
 }
 

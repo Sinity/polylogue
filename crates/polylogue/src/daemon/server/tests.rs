@@ -79,7 +79,7 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
         fresh: false,
         format: Default::default(),
     };
-    writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    writeln!(stream, "{}", crate::test_daemon::request_line(&request)).unwrap();
     let answer = next_answer(&mut BufReader::new(stream));
     assert!(answer.value().is_some(), "{answer:?}");
     server.shutdown().unwrap();
@@ -137,6 +137,8 @@ fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held(
                 "status"
             ),
             caller: Default::default(),
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
             parent_deadline_ms: None,
         })
         .unwrap()
@@ -175,6 +177,8 @@ fn listener_stop_is_visible_before_clients_join() {
                 "status"
             ),
             caller: Default::default(),
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
             parent_deadline_ms: None,
         })
         .unwrap()
@@ -216,7 +220,7 @@ fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
         fresh: false,
         format: Default::default(),
     };
-    writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    writeln!(stream, "{}", crate::test_daemon::request_line(&request)).unwrap();
     eventually("the read took its reader", || {
         runtime.daemon.reads.checked_out() == 1
     });
@@ -259,7 +263,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             fresh: false,
             format: Default::default(),
         };
-        writeln!(connection, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        writeln!(connection, "{}", crate::test_daemon::request_line(&request)).unwrap();
         eventually("the read took its reader", || {
             runtime.daemon.reads.checked_out() == 1
         });
@@ -284,6 +288,8 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         let outgoing = crate::protocol::wire::OutgoingRequest {
             request: &request,
             caller: Default::default(),
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
             parent_deadline_ms: Some(
                 polylogue_model::WallClock::new(jiff::Timestamp::now).now_ms() + 60_000,
             ),
@@ -342,8 +348,7 @@ fn socket_honours_the_client_deadline_without_closing_the_connection() {
         fresh: false,
         format: Default::default(),
     };
-    serde_json::to_writer(&mut stream, &request).unwrap();
-    stream.write_all(b"\n").unwrap();
+    writeln!(stream, "{}", crate::test_daemon::request_line(&request)).unwrap();
     let mut input = BufReader::new(stream);
     let response = next_answer(&mut input);
     assert!(
@@ -360,7 +365,12 @@ fn socket_honours_the_client_deadline_without_closing_the_connection() {
         fresh: false,
         format: Default::default(),
     };
-    writeln!(input.get_mut(), "{}", serde_json::to_string(&next).unwrap()).unwrap();
+    writeln!(
+        input.get_mut(),
+        "{}",
+        crate::test_daemon::request_line(&next)
+    )
+    .unwrap();
     let next = next_answer(&mut input);
     assert!(next.value().is_some(), "{next:?}");
 }
@@ -372,7 +382,13 @@ fn a_client_can_close_its_write_half_and_still_receive_the_answer() {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    stream.write_all(b"{\"caller\":{\"controlling_terminal\":false},\"operation\":\"dev sql\",\"request_id\":\"half-close\",\"arguments\":{\"statement\":\"WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000) SELECT count(*) AS n FROM n\"}}\n").unwrap();
+    let line = crate::test_daemon::request_line(&serde_json::json!({
+        "caller": {"controlling_terminal": false},
+        "operation": "dev sql",
+        "request_id": "half-close",
+        "arguments": {"statement": "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000) SELECT count(*) AS n FROM n"},
+    }));
+    writeln!(stream, "{line}").unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     crate::test_answers::ok(next_answer(&mut BufReader::new(stream)));
 }
@@ -427,7 +443,7 @@ fn a_request_sent_during_the_stop_answers_shutting_down_before_the_socket_drains
     writeln!(
         stream,
         "{}",
-        serde_json::to_string(&request("accepted-peer")).unwrap()
+        crate::test_daemon::request_line(&request("accepted-peer"))
     )
     .unwrap();
     assert!(next_answer(&mut responses).value().is_some());
@@ -435,7 +451,7 @@ fn a_request_sent_during_the_stop_answers_shutting_down_before_the_socket_drains
     writeln!(
         stream,
         "{}",
-        serde_json::to_string(&request("queued-at-stop")).unwrap()
+        crate::test_daemon::request_line(&request("queued-at-stop"))
     )
     .unwrap();
     server.shutdown().unwrap();
@@ -544,7 +560,7 @@ fn request_line_with(
         fresh: false,
         format: Default::default(),
     };
-    format!("{}\n", serde_json::to_string(&request).unwrap())
+    format!("{}\n", crate::test_daemon::request_line(&request))
 }
 
 /// A client that asks for the whole session as a stream and then reads

@@ -256,6 +256,8 @@ pub struct Version {
     /// The source revision it was built from, when the build recorded one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// The socket protocol it speaks ([`crate::protocol::wire::identity`]).
+    pub protocol: String,
     /// Each origin with a reader and its parser version; with `--details`
     /// only, as the view's READERS section.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -266,9 +268,8 @@ impl Version {
     pub fn of_this_binary() -> Self {
         Self {
             polylogue: env!("CARGO_PKG_VERSION").to_owned(),
-            revision: option_env!("POLYLOGUE_REVISION")
-                .filter(|revision| *revision != "unavailable")
-                .map(str::to_owned),
+            revision: crate::protocol::wire::revision().map(str::to_owned),
+            protocol: crate::protocol::wire::identity().to_owned(),
             parsers: polylogue_engine::parser_contracts()
                 .into_iter()
                 .filter_map(|contract| match contract {

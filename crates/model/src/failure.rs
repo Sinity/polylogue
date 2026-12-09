@@ -438,6 +438,39 @@ reasons! {
         "the note may or may not be saved; retry it with the same ID";
     ReaderNotRunning "reader_not_running" => ReaderUnavailable {}
         "the reader is not running; start it with `polylogue web`";
+    /// Nothing answers on the archive's socket and no daemon of it runs.
+    DaemonNotRunning "daemon_not_running" => NotRunning { socket: String }
+        "no daemon answers on {socket}; start it with `polylogue daemon`, or start its service";
+    /// The archive's daemon runs and is still opening the archive.
+    DaemonOpening "daemon_opening" => NotRunning { step: String }
+        "the daemon is still opening the archive ({step}); try again once it serves";
+    /// The archive's daemon runs and is stopping.
+    DaemonStopping "daemon_stopping" => NotRunning { step: String }
+        "the daemon is stopping ({step}); try again once it, or the daemon after it, serves";
+    /// The archive's daemon stopped for a storage failure this boot.
+    DaemonStoppedForStorage "daemon_stopped_for_storage" => NotRunning { failure: String }
+        "the daemon stopped for a storage failure and does not start again until the machine reboots: {failure}";
+    /// The daemon's published phase cannot be read.
+    DaemonPhaseUnreadable "daemon_phase_unreadable" => NotRunning { problem: String }
+        "no daemon answers, and its published phase cannot be read: {problem}";
+    /// The request names no socket protocol: the client is a build from
+    /// before protocol identities, such as an MCP server an agent session
+    /// started before an activation.
+    ClientOlderThanDaemon "client_older_than_daemon" => DaemonProtocolMismatch {}
+        "this client is an older build than the daemon; start the client again: reconnect the MCP server (in Claude Code, /mcp), or run the command again";
+    /// The client and the daemon speak different socket protocols; which is
+    /// older is not known.
+    OtherBuild "other_build" => DaemonProtocolMismatch { client: String, daemon: String }
+        "this client (revision {client}) and the daemon (revision {daemon}) are different builds whose requests and replies differ; run the installed client again (an MCP server: reconnect it, in Claude Code with /mcp), and if this is the installed client, the daemon is replaced at the operator's next activation";
+    /// The daemon predates protocol identities and refused the field that
+    /// names one.
+    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch {}
+        "the daemon is an older build than this client; it is replaced at the operator's next activation";
+    /// An MCP server that relaunched as the installed program still speaks
+    /// another protocol than the daemon: the daemon is not the installed
+    /// build.
+    DaemonNotInstalled "daemon_not_installed" => DaemonProtocolMismatch { daemon: String }
+        "the daemon (revision {daemon}) is not the installed build; it is replaced at the operator's next activation";
     NativeVersionMismatch "native_version_mismatch" => Refused { version: Option<u64> }
         "the browser host needs version 2; reload the extension";
     NativeMessageInvalid "native_message_invalid" => BadRequest { problem: String }

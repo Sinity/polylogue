@@ -121,8 +121,10 @@ pub(crate) fn wait_for_socket(
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
-                                "the daemon did not start before the deadline \
-                                 (last connection error: {last_error})"
+                                "the daemon did not serve before the deadline: {} \
+                                 (last connection error: {last_error})",
+                                crate::protocol::refusal(&crate::daemon::phase::not_running(path))
+                                    .message
                             ),
                         ));
                     }
@@ -297,19 +299,21 @@ impl<'a> Exchange<'a> {
         socket: UnixStream,
         event: impl FnMut(SseEvent) -> io::Result<bool>,
     ) -> io::Result<Option<Answer<Value>>> {
+        // The line first: its protocol identity is computed once per process,
+        // and that is not the daemon's time to answer.
+        let outgoing = crate::protocol::wire::OutgoingRequest::new(
+            self.request,
+            self.caller.clone(),
+            self.parent_deadline_ms,
+        );
+        let mut line = serde_json::to_vec(&outgoing).map_err(io::Error::other)?;
+        line.push(b'\n');
         let until = self
             .budget
             .and_then(|budget| Instant::now().checked_add(budget));
         if let Some(hang_up) = self.hang_up {
             hang_up.watch(&socket)?;
         }
-        let outgoing = crate::protocol::wire::OutgoingRequest {
-            request: self.request,
-            caller: self.caller.clone(),
-            parent_deadline_ms: self.parent_deadline_ms,
-        };
-        let mut line = serde_json::to_vec(&outgoing).map_err(io::Error::other)?;
-        line.push(b'\n');
         let mut socket = socket;
         socket.set_write_timeout(self.budget)?;
         socket.write_all(&line)?;
@@ -334,6 +338,9 @@ impl<'a> Exchange<'a> {
                     "the daemon did not answer before the deadline",
                 ))
             }
+            Ok(Some(answer)) if refuses_protocol_identities(&answer) => Ok(Some(Answer::error(
+                crate::protocol::refusal(&polylogue_model::Reason::DaemonOlderThanClient {}),
+            ))),
             reply => reply,
         }
     }
@@ -341,9 +348,11 @@ impl<'a> Exchange<'a> {
     /// Connects to `socket` at once, without waiting for a daemon that is
     /// still starting, and takes the one answer.
     pub(crate) fn call(&self, socket: &Path) -> io::Result<Answer<Value>> {
-        let connection = crate::socket::connect(socket)?;
-        self.on(connection, refuse_events)
-            .map(|answer| answer.expect("a call without events runs to its answer"))
+        let answer = crate::socket::connect(socket).and_then(|connection| {
+            self.on(connection, refuse_events)
+                .map(|answer| answer.expect("a call without events runs to its answer"))
+        });
+        answer_down(socket, answer)
     }
 
     /// Connects once the archive's daemon listens, waiting for one still
@@ -364,8 +373,35 @@ impl<'a> Exchange<'a> {
         });
         match answer {
             Err(_) if self.hang_up.is_some_and(HangUp::hung_up) => Ok(cancelled()),
-            answer => answer_with_deadline(answer),
+            answer => answer_with_deadline(answer_down(&daemon.socket, answer)),
         }
+    }
+}
+
+/// Whether `answer` is a daemon built before socket protocol identities
+/// refusing the fields that name one: its request decoding rejects fields
+/// it does not know.
+///
+/// Transition: only daemons built before protocol identities answer so.
+/// Delete this once the first activation that carries protocol identities
+/// has replaced the daemon.
+fn refuses_protocol_identities(answer: &Answer<Value>) -> bool {
+    answer.failure().is_some_and(|failure| {
+        failure.code.as_deref() == Some("bad_request")
+            && (failure.message.starts_with("unknown field `protocol`")
+                || failure.message.starts_with("unknown field `revision`"))
+    })
+}
+
+/// A socket nothing listens on, answered with the reason the daemon's
+/// published phase gives ([`crate::daemon::phase::not_running`]): the one
+/// account of an unreachable daemon every client gives.
+fn answer_down(socket: &Path, answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
+    match answer {
+        Err(error) if is_down(&error) => Ok(Answer::error(crate::protocol::refusal(
+            &crate::daemon::phase::not_running(socket),
+        ))),
+        answer => answer,
     }
 }
 
@@ -537,8 +573,10 @@ pub(crate) fn call_streaming(
         budget,
         ..Exchange::new(request)
     };
-    let connection = exchange.connect(daemon)?;
-    exchange.on(connection, event)
+    match exchange.connect(daemon) {
+        Ok(connection) => exchange.on(connection, event),
+        Err(error) => answer_down(&daemon.socket, Err(error)).map(Some),
+    }
 }
 
 #[cfg(test)]

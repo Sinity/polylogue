@@ -528,6 +528,23 @@ fn delivery_facts_written_as_text_become_typed_once() {
                 "failed(the resume worker stopped: gone)",
             )],
         ),
+        // Builds of late November stored every message as `send`, so a
+        // failed `send` message names no channel.
+        (
+            message(
+                "send-failed",
+                DeliverySender::Send,
+                &[(NotSent, "failed(the connection closed)")],
+            ),
+            None,
+            vec![not_sent(
+                Some(NotSentReason::Failed {
+                    message: "the connection closed".into(),
+                }),
+                None,
+                "failed(the connection closed)",
+            )],
+        ),
         (
             message(
                 "no-directory",
@@ -555,7 +572,9 @@ fn delivery_facts_written_as_text_become_typed_once() {
                     (Delivered, "written to the harness hook output"),
                 ],
             ),
-            Some(Channel::Hook),
+            // A claim proves the message waited in the mailbox, where a
+            // resume no longer queued waits too: not the channel it chose.
+            None,
             vec![
                 DeliveryFacts::new(
                     Unknown,
@@ -570,10 +589,10 @@ fn delivery_facts_written_as_text_become_typed_once() {
             ],
         ),
         // Only the sweep of a stopped session's mailbox wrote the short
-        // form, so the message waited for the session's hook.
+        // form; the mailbox does not name the channel chosen.
         (
             message("swept", DeliverySender::Send, &[(NotSent, "session_ended")]),
-            Some(Channel::Hook),
+            None,
             vec![not_sent(
                 Some(NotSentReason::SessionNotLive {
                     state: LiveState::Ended,
@@ -767,6 +786,7 @@ fn answers_and_interrupts_written_as_json_become_typed_acts() {
     use polylogue_model::live::channel::Channel;
     let hosted = r#"{"request":"request:claude-code:s1#5","decision":"approve","text":null,"standing":false,"tool":null,"input":null,"channel":"protocol"}"#;
     let standing = r#"{"request":"request:claude-code:s1#1700","decision":"deny","text":"use the other file","standing":true,"tool":"Bash","input":{"command":"ls"}}"#;
+    let unanswered = r#"{"request":"request:claude-code:s1#9","decision":"approve","text":null,"standing":false,"tool":null,"input":null}"#;
     let interrupt = r#"{"interrupt":true}"#;
     let control = |id, text, events| OldDelivery {
         id,
@@ -794,6 +814,7 @@ fn answers_and_interrupts_written_as_json_become_typed_acts() {
                 )],
             ),
             control("unclaimed", standing, &[]),
+            control("unanswered", unanswered, &[]),
             control(
                 "interrupt",
                 interrupt,
@@ -833,8 +854,22 @@ fn answers_and_interrupts_written_as_json_become_typed_acts() {
             Some(Channel::Hook),
             standing_answer.clone(),
         ),
-        // A body from before the channel was kept, with no event naming one.
+        // An answer with no event and no stored channel names none, a
+        // standing one included: no row records where it waited.
         ("unclaimed", standing, None, standing_answer),
+        (
+            "unanswered",
+            unanswered,
+            None,
+            Control::Answer {
+                request: "request:claude-code:s1#9".into(),
+                approve: true,
+                text: None,
+                standing: false,
+                tool: None,
+                input: serde_json::Value::Null,
+            },
+        ),
         (
             "interrupt",
             interrupt,
@@ -871,7 +906,7 @@ fn a_control_body_that_cannot_be_read_is_refused_by_its_delivery() {
     );
     let refused = archive_file::open(&conn, &AUTHORED, Some(2), &id()).unwrap_err();
     assert!(
-        refused.to_string().contains("delivery odd-control"),
+        matches!(&refused, StoreError::ConversionRefused { database: "authored", row, .. } if row == "delivery odd-control"),
         "{refused}"
     );
     let version: i64 = conn
@@ -886,4 +921,91 @@ fn a_control_body_that_cannot_be_read_is_refused_by_its_delivery() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert!(!columns.iter().any(|c| c == "control"), "{columns:?}");
+}
+
+/// Inserts a request that wrote nothing of its own but whose stored effect
+/// is `effect`, as a notice commit carries the deliveries it reports on.
+fn effect_only_request(conn: &Connection, id: &str, effect: &impl serde::Serialize) {
+    let request = crate::fixture::authored::operator_request(
+        id.into(),
+        polylogue_model::user::UserWrite::Assert {
+            annotations: Vec::new(),
+        },
+    );
+    conn.execute(
+        "INSERT INTO authored.request(id,content_hash,created_at,request,outcome,effect,commit_number)
+         VALUES(?1,?2,1,?3,?4,?5,999)",
+        rusqlite::params![
+            id,
+            &crate::authored_records::request_hash(&request).unwrap()[..],
+            crate::authored_records::pack(&request).unwrap(),
+            crate::authored_records::pack(&serde_json::json!({"id": id, "repeat": false})).unwrap(),
+            crate::authored_records::pack(effect).unwrap(),
+        ],
+    )
+    .unwrap();
+}
+
+/// A stored effect this build cannot read is refused naming its request,
+/// and the file stays at its format.
+#[test]
+fn an_effect_that_cannot_be_read_is_refused_by_its_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = authored_before_typed_facts(dir.path(), &[]);
+    effect_only_request(
+        &conn,
+        "odd-effect",
+        &serde_json::json!({"deliveries": [{"unknown": 1}]}),
+    );
+    let refused = archive_file::open(&conn, &AUTHORED, Some(2), &id()).unwrap_err();
+    assert!(
+        matches!(&refused, StoreError::ConversionRefused { row, .. } if row == "request odd-effect"),
+        "{refused}"
+    );
+    let version: i64 = conn
+        .query_row("PRAGMA authored.user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+/// A request whose effect carries a delivery record it did not write (a
+/// notice commit that wrote only notice events) gets the typed facts in
+/// that copy too. The request here is a stand-in that carries the effect,
+/// not a valid notice commit, so only its effect is compared.
+#[test]
+fn an_effect_that_only_carries_a_delivery_gets_its_typed_facts() {
+    use crate::fixture::old_deliveries::OldDelivery;
+    use polylogue_model::DeliveryOutcome::Unknown;
+    use polylogue_model::live::channel::Channel;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = authored_before_typed_facts(
+        dir.path(),
+        &[OldDelivery {
+            id: "claimed",
+            sender: polylogue_model::DeliverySender::Signal,
+            event: polylogue_model::DeliveryEvent::Notice,
+            text: "notice",
+            hook_written: false,
+            events: &[(
+                Unknown,
+                "claimed by the session's hook; its receipt has not arrived",
+            )],
+        }],
+    );
+    let carried = crate::authored_records::stored_request(&conn, "claimed-event-0")
+        .unwrap()
+        .unwrap()
+        .effect;
+    effect_only_request(&conn, "reporter", &carried);
+    archive_file::open(&conn, &AUTHORED, Some(2), &id()).unwrap();
+    let effect = crate::authored_records::stored_request(&conn, "reporter")
+        .unwrap()
+        .unwrap()
+        .effect;
+    let channels: Vec<_> = effect.deliveries[0]
+        .added_events
+        .iter()
+        .map(|event| event.facts.channel)
+        .collect();
+    assert_eq!(channels, [Some(Channel::Hook)]);
 }

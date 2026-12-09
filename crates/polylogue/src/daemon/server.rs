@@ -307,13 +307,13 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         if line.trim().is_empty() {
             continue;
         }
+        // A client of another protocol is refused by its protocol identity
+        // before its request is decoded.
         let incoming = match crate::protocol::wire::incoming(line) {
             Ok(incoming) => incoming,
-            Err(error) => {
-                let answer = command_surface::Answer::error(crate::protocol::failure(
-                    polylogue_model::Code::BadRequest,
-                    error.to_string(),
-                ));
+            Err(rejected) => {
+                let answer =
+                    command_surface::Answer::<serde_json::Value>::error(rejected.failure());
                 if !write_answer(&mut out, &answer) {
                     return;
                 }
@@ -442,9 +442,17 @@ pub fn serve(
         return Err(ServeFailure::Start(std::io::Error::other(refused.clone())));
     }
     raise_open_file_limit();
+    let root = &startup.config.archive;
+    // Checked before anything is published: the failure is the daemon's
+    // published phase, which an opening step would replace.
+    if let Some(stopped) = super::storage_stop::this_boot(&startup.config.paths, root) {
+        return Err(ServeFailure::Start(std::io::Error::other(stopped)));
+    }
     let supervisor =
         super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
-    let root = &startup.config.archive;
+    supervisor
+        .progress()
+        .publish_at(super::phase::path(&startup.config.paths.socket(root)));
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
     // Held until the daemon has stopped: the spools belong to one archive.
@@ -485,6 +493,9 @@ pub fn serve(
     steps.next("starting the web reader");
     let web = crate::web::start(Arc::clone(&runtime.daemon));
     drop(steps);
+    supervisor
+        .progress()
+        .publish(super::phase::Phase::Serving, None);
     supervisor
         .run(runtime, server, web)
         .map_err(ServeFailure::Run)?;
