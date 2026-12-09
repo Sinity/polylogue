@@ -307,6 +307,25 @@ fn compressed_containers_and_decoded_revisions_use_their_stored_framing() {
     assert!(!serde_json::to_string(&report).unwrap().contains("private"));
 }
 
+/// A file an origin keeps beside its database (a Hermes trajectory) is read
+/// in its own framing; only the database's input is a row dump.
+#[test]
+fn a_file_beside_a_row_dump_database_is_read_in_its_own_framing() {
+    let stored = Stored::new();
+    stored.put(
+        "trajectory",
+        "hermes",
+        false,
+        "/absent/.hermes/observability/nemo-relay/atif/run.json",
+        1,
+        b"{\"steps\":[{\"role\":\"user\"}]}",
+    );
+    let report = stored.read(selection(Some("hermes"), &[], None));
+    let hermes = &report.origins["hermes"];
+    assert_eq!((hermes.records, hermes.unreadable_inputs), (1, 0));
+    assert!(hermes.fields.contains_key("/steps"));
+}
+
 #[test]
 fn idle_inference_yields_at_stream_reads_and_cancellation_releases_its_lease() {
     let gate = IdleGate::default();

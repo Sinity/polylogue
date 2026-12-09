@@ -430,7 +430,7 @@ fn pasted_session_ids(prompt: &str) -> Vec<SessionId> {
             && !native.is_empty()
         {
             push(id);
-        } else if is_uuid(word) {
+        } else if polylogue_model::is_uuid(word) {
             for origin in ORIGINS.iter().filter(|o| o.bare_uuid_ids) {
                 if let Ok(id) = SessionId::parse(&format!("{}:{word}", origin.name)) {
                     push(id);
@@ -448,15 +448,6 @@ fn session_link(word: &str) -> Option<SessionId> {
     url.starts_with("https://")
         .then(|| polylogue_sources::origin::conversation_session(url))
         .flatten()
-}
-
-fn is_uuid(w: &str) -> bool {
-    let b = w.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
 }
 
 /// A session-start result uses the same durable input as the hook event.

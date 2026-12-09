@@ -81,7 +81,9 @@ pub use event::{
     CompactionBoundary, Event, KeptRange, LINK_KIND_NAMES, LINK_REASON_NAMES, Link, LinkKind,
     MicrocompactionBoundary, PrefixCopy, PrefixMember, PrefixSource, ReferenceReason,
 };
-pub use id::{BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId};
+pub use id::{
+    BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId, is_uuid,
+};
 pub use read_position::ReadPosition;
 pub mod reports;
 pub use authorship::Author;

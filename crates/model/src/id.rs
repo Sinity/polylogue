@@ -82,17 +82,24 @@ impl fmt::Display for NativeId {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RunId(String);
 
+/// Whether `text` has a UUID's shape: hexadecimal digits in groups of 8, 4,
+/// 4, 4 and 12, joined by hyphens, in either case. Provider IDs of this
+/// shape are written in whatever case the provider chose.
+pub fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
 impl RunId {
+    /// A run ID Polylogue made: a UUID in its canonical lowercase spelling.
     pub fn parse(id: &str) -> Result<Self, IdError> {
-        if id.len() == 36
-            && id.bytes().enumerate().all(|(i, byte)| {
-                if matches!(i, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-                }
-            })
-        {
+        if is_uuid(id) && !id.bytes().any(|byte| byte.is_ascii_uppercase()) {
             Ok(Self(id.to_owned()))
         } else {
             Err(IdError::BadRun(id.to_owned()))

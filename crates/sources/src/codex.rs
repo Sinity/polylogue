@@ -219,7 +219,7 @@ impl File {
                 // A later page of a paginated thread is
                 // `rollout-<time>-<thread>_<page>`: the thread precedes the page.
                 let stem = match stem.rsplit_once('_') {
-                    Some((thread, page)) if page.len() == 36 => thread,
+                    Some((thread, page)) if polylogue_model::is_uuid(page) => thread,
                     _ => stem,
                 };
                 // `rollout-<time>-<uuid>`: the ASCII UUID occupies the last 36 bytes.
@@ -227,7 +227,7 @@ impl File {
                     .len()
                     .checked_sub(36)
                     .and_then(|at| stem.get(at..))
-                    .filter(|t| t.chars().filter(|&c| c == '-').count() == 4)
+                    .filter(|thread| polylogue_model::is_uuid(thread))
                     .map(str::to_owned);
                 Some(Self::Rollout { thread })
             }
