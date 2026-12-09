@@ -732,6 +732,10 @@ pub(crate) fn value_text<T: Display>(value: &ValueState<T>) -> String {
         ValueState::Partial { value, unknown } => format!("≥ {value} ({unknown} unknown)"),
         ValueState::Inferred { value } => format!("≈ {value}"),
         ValueState::Pending => "pending".into(),
+        ValueState::Deferred { command } => command.as_ref().map_or_else(
+            || "deferred".into(),
+            |command| format!("deferred ({command})"),
+        ),
         ValueState::Error { reason } => format!("error ({reason})"),
         ValueState::Stale { value, reason } => format!(
             "stale{} ({reason})",
@@ -1407,13 +1411,12 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             .find(|figure| figure.name == name)
             .and_then(|figure| figure.value.value())
     };
-    let deferred: Vec<&str> = header
+    let deferred: Vec<&polylogue_model::read::Figure> = header
         .figures
         .iter()
         .filter(|figure| figure.is_deferred())
-        .map(|figure| figure.name.as_str())
         .collect();
-    let is_deferred = |name: &str| deferred.contains(&name);
+    let is_deferred = |name: &str| deferred.iter().any(|figure| figure.name == name);
     let zone = header_zone(header);
     let time = |name: &str| {
         known(name)
@@ -1515,10 +1518,23 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
     // As a listing's `count deferred`: what was left out, and the command
     // that computes it.
     if !deferred.is_empty() {
-        lines.push(format!(
-            "deferred: {}",
-            polylogue_model::read::deferred_figures_command(&session.id, &deferred)
-        ));
+        let command = match deferred.as_slice() {
+            [only] => only
+                .value
+                .deferred_command()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    polylogue_model::read::deferred_figures_command(
+                        &session.id,
+                        &[only.name.as_str()],
+                    )
+                }),
+            many => {
+                let names: Vec<&str> = many.iter().map(|figure| figure.name.as_str()).collect();
+                polylogue_model::read::deferred_figures_command(&session.id, &names)
+            }
+        };
+        lines.push(format!("deferred: {command}"));
     }
     if let Some(tags) = known("tags").and_then(serde_json::Value::as_array)
         && !tags.is_empty()

@@ -1344,11 +1344,9 @@ fn a_session_page_header_costs_the_same_at_any_length() {
     assert_eq!(figure(&long, "messages").value.value(), Some(&json!(8001)));
     assert_eq!(
         figure(&long, "cost").value,
-        polylogue_model::read::ValueState::Unknown {
-            reason: Some(format!(
-                "deferred; compute it without a deadline: polylogue session:claude-code:{LONG} --fields cost --deadline none"
-            )),
-        }
+        polylogue_model::read::ValueState::deferred(format!(
+            "polylogue session:claude-code:{LONG} --fields cost --deadline none"
+        ))
     );
     // The terminal says what was deferred, as a listing says `count
     // deferred`, and gives the command that computes it.

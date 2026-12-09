@@ -1,64 +1,7 @@
 use super::{BranchState, ItemPlace, ReadOptions, View};
 use crate::{Author, Block, MessageId, Session, SessionId, TimeAccuracy, Timestamp};
+pub use command_surface::ValueState;
 use serde::{Deserialize, Serialize};
-
-/// Missing states carry no value; zero is an ordinary measured value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-#[serde(bound(deserialize = "T: Deserialize<'de>"))]
-pub enum ValueState<T> {
-    Value {
-        value: T,
-    },
-    Unknown {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-    NotRecorded,
-    Unavailable {
-        reason: String,
-    },
-    NotApplicable,
-    Partial {
-        value: T,
-        unknown: u64,
-    },
-    Inferred {
-        value: T,
-    },
-    Pending,
-    Error {
-        reason: String,
-    },
-    Stale {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        value: Option<T>,
-        reason: String,
-    },
-    Inherited {
-        value: T,
-    },
-}
-impl<T> Default for ValueState<T> {
-    fn default() -> Self {
-        Self::Unknown { reason: None }
-    }
-}
-impl<T> ValueState<T> {
-    pub fn known(value: T) -> Self {
-        Self::Value { value }
-    }
-    pub fn value(&self) -> Option<&T> {
-        match self {
-            Self::Value { value }
-            | Self::Partial { value, .. }
-            | Self::Inferred { value }
-            | Self::Inherited { value } => Some(value),
-            Self::Stale { value, .. } => value.as_ref(),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -69,28 +12,20 @@ pub struct Figure {
     pub unit: Option<String>,
 }
 
-/// How a deferred figure's reason begins, as a listing says `count deferred`.
-const DEFERRED: &str = "deferred";
-
 impl Figure {
     /// A figure of `session` left out because computing it reads more than
-    /// one page of a reading holds: unknown, with the command that computes
+    /// one page of a reading holds: deferred, with the command that computes
     /// it without a deadline.
     pub fn deferred(name: &str, session: &SessionId) -> Self {
         Self {
             name: name.to_owned(),
-            value: ValueState::Unknown {
-                reason: Some(format!(
-                    "{DEFERRED}; compute it without a deadline: {}",
-                    deferred_figures_command(session, &[name])
-                )),
-            },
+            value: ValueState::deferred(deferred_figures_command(session, &[name])),
             unit: None,
         }
     }
 
     pub fn is_deferred(&self) -> bool {
-        matches!(&self.value, ValueState::Unknown { reason: Some(reason) } if reason.starts_with(DEFERRED))
+        self.value.is_deferred()
     }
 }
 
