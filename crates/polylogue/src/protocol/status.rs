@@ -124,6 +124,10 @@ pub struct Answer {
     pub uptime_seconds: u64,
     /// This binary's version and the parser version of every origin.
     pub version: Version,
+    /// How the daemon's previous run ended, as it recorded it beside the
+    /// socket; absent when nothing was recorded since the machine started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_run: Option<RunEnd>,
     /// The price catalog this daemon's costs are computed with.
     pub prices: Prices,
     /// What the archive's figures in this reply come from.
@@ -244,6 +248,31 @@ impl Prices {
             label: catalog.version.clone(),
             error,
             unpriced_models: Vec::new(),
+        }
+    }
+}
+
+/// How a daemon run ended (docs/operations.md, how each run ended).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "end", rename_all = "snake_case")]
+pub enum RunEnd {
+    /// It stopped when asked, or ended its run until idle.
+    Clean,
+    /// Its start was refused (exit 78), for `reason`.
+    Refused { reason: String },
+    /// It failed: `kind` is the failure kind, `message` what failed.
+    Failed { kind: String, message: String },
+    /// It recorded no end: it was killed or crashed.
+    Unknown,
+}
+
+impl std::fmt::Display for RunEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Clean => write!(f, "clean"),
+            Self::Refused { reason } => write!(f, "refused: {reason}"),
+            Self::Failed { kind, message } => write!(f, "failed ({kind}): {message}"),
+            Self::Unknown => write!(f, "unknown (killed or crashed)"),
         }
     }
 }

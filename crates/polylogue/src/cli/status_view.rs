@@ -204,11 +204,14 @@ fn header(status: &Answer, view: &View<'_>) -> Vec<String> {
             )
         ),
         version,
-        format!(
-            "prices {}",
-            &status.prices.hash[..12.min(status.prices.hash.len())]
-        ),
     ];
+    if let Some(previous) = &status.previous_run {
+        parts.push(format!("previous run {}", clean(&previous.to_string())));
+    }
+    parts.push(format!(
+        "prices {}",
+        &status.prices.hash[..12.min(status.prices.hash.len())]
+    ));
     if let Some(web) = &status.web {
         parts.push(format!("web {}", clean(&web.origin)));
     }

@@ -6,7 +6,10 @@
 //! process no longer runs says nothing, so a daemon that died leaves no
 //! claim that it is opening or stopping. A storage failure is kept with the
 //! boot it happened in and holds for the rest of that boot (docs/operations.md,
-//! storage failure).
+//! storage failure). A run that ends records how (`ended`), and the next
+//! start reads that, or the claim of a process that never recorded its end,
+//! as how the previous run ended.
+use crate::protocol::status::RunEnd;
 use polylogue_model::live::ProcessIdentity;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +21,7 @@ polylogue_model::stored_names! {
         Serving => "serving",
         Stopping => "stopping",
         StoppedForStorage => "stopped_for_storage",
+        Ended => "ended",
     }
 }
 
@@ -33,6 +37,9 @@ pub(crate) struct Record {
     /// For a storage failure, what failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// For an ended run, how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<RunEnd>,
 }
 
 /// Where the phase of the daemon answering on `socket` is published: beside
@@ -66,6 +73,7 @@ pub(crate) fn publish(
     phase: Phase,
     step: Option<&str>,
     failure: Option<String>,
+    end: Option<RunEnd>,
 ) -> std::io::Result<()> {
     let Some(process) = crate::live_events::identity(std::process::id()) else {
         return Ok(());
@@ -78,6 +86,7 @@ pub(crate) fn publish(
         step: step.map(str::to_owned),
         process,
         failure,
+        end,
     };
     polylogue_engine::atomic_write::write_atomic(
         path,
@@ -96,7 +105,7 @@ pub(crate) fn current(path: &Path) -> std::io::Result<Option<Record>> {
         Phase::StoppedForStorage => {
             crate::live_events::boot_id().as_deref() == Some(record.process.boot.as_str())
         }
-        Phase::Opening | Phase::Serving | Phase::Stopping => {
+        Phase::Opening | Phase::Serving | Phase::Stopping | Phase::Ended => {
             crate::live_events::live_identity(record.process.pid).as_ref() == Some(&record.process)
         }
     };
@@ -116,7 +125,7 @@ pub(crate) fn not_running(socket: &Path) -> polylogue_model::Reason {
                 step: step(&record),
             },
             // A daemon that still runs and no longer listens is closing.
-            Phase::Stopping | Phase::Serving => Reason::DaemonStopping {
+            Phase::Stopping | Phase::Serving | Phase::Ended => Reason::DaemonStopping {
                 step: step(&record),
             },
         },
@@ -127,6 +136,35 @@ pub(crate) fn not_running(socket: &Path) -> polylogue_model::Reason {
             problem: error.to_string(),
         },
     }
+}
+
+/// How the run that last published at `path` ended: what it recorded, or
+/// `unknown` when it claimed a phase and never recorded an end; `None` when
+/// nothing was published since the machine started (the runtime directory
+/// is emptied at a restart), or the record cannot be read.
+pub(crate) fn ended(path: &Path) -> Option<RunEnd> {
+    let record = read(path).ok()??;
+    Some(match record.phase {
+        Phase::Ended => record.end.unwrap_or(RunEnd::Unknown),
+        Phase::StoppedForStorage => RunEnd::Failed {
+            kind: "io".into(),
+            message: record.failure.unwrap_or_default(),
+        },
+        Phase::Opening | Phase::Serving | Phase::Stopping => RunEnd::Unknown,
+    })
+}
+
+/// How this process's previous daemon run ended, read once by
+/// [`remember_previous_run`] before this run publishes anything; one daemon
+/// runs per process.
+static PREVIOUS_RUN: std::sync::OnceLock<Option<RunEnd>> = std::sync::OnceLock::new();
+
+pub(crate) fn remember_previous_run(path: &Path) {
+    let _ = PREVIOUS_RUN.set(ended(path));
+}
+
+pub(crate) fn previous_run() -> Option<RunEnd> {
+    PREVIOUS_RUN.get().cloned().flatten()
 }
 
 #[cfg(test)]

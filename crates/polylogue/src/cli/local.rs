@@ -31,6 +31,22 @@ pub fn daemon(
     };
     let served = crate::daemon::server::serve(startup, run);
     let end = DaemonEnd::of(&served, polylogue_store::storage_failure::recorded());
+    if let Some(ended) = end.recorded(&served) {
+        let socket = startup.config.paths.socket(&startup.config.archive);
+        let path = crate::daemon::phase::path(&socket);
+        if let Err(error) = crate::daemon::phase::publish(
+            &path,
+            crate::daemon::phase::Phase::Ended,
+            None,
+            None,
+            Some(ended),
+        ) {
+            eprintln!(
+                "polylogue: record how the run ended at {}: {error}",
+                path.display()
+            );
+        }
+    }
     match &served {
         Ok(None) => {}
         Ok(Some(summary)) => {
@@ -152,6 +168,45 @@ impl DaemonEnd {
                 None => crate::protocol::failure(polylogue_model::Code::Io, error.to_string()).kind,
             }),
         }
+    }
+
+    /// How the run ended, as the next start reports it; `None` where this
+    /// process must not replace what is published: another daemon runs
+    /// (`Locked`), or a storage failure is kept for the boot.
+    fn recorded(
+        &self,
+        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::ServeFailure>,
+    ) -> Option<crate::protocol::status::RunEnd> {
+        use crate::protocol::status::RunEnd;
+        let message = || {
+            served
+                .as_ref()
+                .err()
+                .map(|failed| failed.to_string())
+                .unwrap_or_default()
+        };
+        Some(match self {
+            Self::Stopped | Self::Idle { .. } => RunEnd::Clean,
+            Self::ArchiveRefused => RunEnd::Refused { reason: message() },
+            Self::StartFailed(kind) => RunEnd::Failed {
+                kind: kind.name().into(),
+                message: message(),
+            },
+            Self::Failed => RunEnd::Failed {
+                kind: served
+                    .as_ref()
+                    .err()
+                    .and_then(|failed| failed.error().get_ref())
+                    .and_then(|inner| inner.downcast_ref::<polylogue_store::StoreError>())
+                    .map_or(command_surface::FailureKind::Io, |store| {
+                        crate::protocol::store_failure(store).kind
+                    })
+                    .name()
+                    .into(),
+                message: message(),
+            },
+            Self::Locked | Self::StorageFailed(_) | Self::StorageFailedEarlier => return None,
+        })
     }
 
     fn exit_code(&self) -> u8 {
