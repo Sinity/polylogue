@@ -296,6 +296,18 @@ const BATCH_ROWS: usize = 200_000;
 const BATCH_BYTES: u64 = 512 << 20;
 const BATCH_AGE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long the writer holds its work back for an index log past
+/// [`crate::archive::LOG_LIMIT_BYTES`] before it goes on writing: a reader
+/// that outlasts this (a query run with no deadline) leaves the log growing.
+const LOG_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the writer waits for readers still on a wholly copied index log
+/// before it truncates it. A reader that outlasts this leaves the log in
+/// place, and SQLite then starts it over in place at the next commit once
+/// that reader has gone, the rewrite the truncation is there to avoid; the
+/// readers it waits for began before the copy ended and are mostly short.
+const TRUNCATE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The log a batch is expected to write before it commits, from its rows
 /// and the pages per row the batch before it wrote. A commit writes every
 /// page the batch changed that is still in the writer's cache, so without
@@ -559,6 +571,7 @@ impl IndexWriter {
             page_bytes,
             copying: None,
             log_per_row: 0.0,
+            log_held: None,
             lost: (0, None),
             follow,
             archive_behind: false,
@@ -963,6 +976,9 @@ struct IndexWriterThread {
     /// The bytes of log per row the last batch with rows wrote
     /// ([`BATCH_LOG_BYTES`]).
     log_per_row: f64,
+    /// Since when the writer has held its work back for a log past
+    /// [`crate::archive::LOG_LIMIT_BYTES`] ([`Self::after_log_copy`]).
+    log_held: Option<std::time::Instant>,
     /// Batches lost without a commit, and why the last one was.
     lost: (u64, Option<polylogue_model::Failure>),
 }
@@ -1112,6 +1128,7 @@ impl IndexWriterThread {
                         batch.after.wrote
                     },
                 );
+                record::log_left(crate::archive::log_bytes(self.page_bytes));
                 if batch.rows > 0 {
                     self.log_per_row = (pages * self.page_bytes) as f64 / batch.rows as f64;
                     record::batch_ended(ended);
@@ -1226,6 +1243,50 @@ impl IndexWriterThread {
                 crate::log!(warning, "writer: merging hash keys: {error}");
                 false
             }
+        }
+    }
+
+    /// After a copy of the index log: truncates a wholly copied log before
+    /// the next write would start it over in place, unless a reader is
+    /// still on it; with nothing committed since the copy, only the
+    /// truncation is left to do ([`log_copy`]). While the log stays past
+    /// [`crate::archive::LOG_LIMIT_BYTES`] (a reader on an earlier state of
+    /// it stopped the copy short, or kept it from being truncated), the
+    /// writer goes on holding back the work nobody waits for and copies
+    /// again, each copy waiting up to
+    /// [`crate::archive::LOG_RESTART_WAIT`] for such readers, so the log
+    /// stays under that limit plus one batch and what somebody waits for.
+    /// The readers it waits for are the summary folds and search batches,
+    /// which hold their snapshot for seconds at most and never wait for
+    /// the writer while they hold it, and readers' queries. After
+    /// [`LOG_HOLD_LIMIT`] the writer goes on and says why.
+    fn after_log_copy(&mut self, done: log_copy::Copied) {
+        let mut truncated = false;
+        if done.whole() && self.index.is_autocommit() && crate::archive::log_bytes(1) == done.log {
+            match log_copy::truncate_copied(&self.index, TRUNCATE_WAIT) {
+                Ok(true) => truncated = true,
+                Ok(false) => record::truncation_refused(),
+                Err(error) => crate::log!(warning, "writer: truncating the index log: {error}"),
+            }
+        }
+        let log = crate::archive::log_bytes(self.page_bytes);
+        if !truncated && log >= crate::archive::LOG_LIMIT_BYTES && !self.stop.is_cancelled() {
+            let since = *self.log_held.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() < LOG_HOLD_LIMIT {
+                if self.log_copier.copy(true) {
+                    self.copying = Some(std::time::Instant::now());
+                }
+                return;
+            }
+            crate::log!(
+                warning,
+                "writer: the index log holds {log} bytes and a reader kept it from being copied \
+                 and truncated for {:.0} s; writing goes on",
+                since.elapsed().as_secs_f64()
+            );
+        }
+        if let Some(since) = self.log_held.take() {
+            record::log_held(since.elapsed());
         }
     }
 
@@ -1526,18 +1587,8 @@ impl IndexWriterThread {
             }
             if let Some((done, time)) = copied {
                 self.copying = None;
-                record::checkpointed(done.frames, time);
-                // Before the next write starts the wholly copied log over in
-                // place, it is truncated, unless a reader is still on it;
-                // with nothing committed since the copy, only the truncation
-                // is left to do ([`log_copy`]).
-                if done.whole()
-                    && self.index.is_autocommit()
-                    && crate::archive::log_bytes(1) == done.log
-                    && let Err(error) = log_copy::truncate_copied(&self.index)
-                {
-                    crate::log!(warning, "writer: truncating the index log: {error}");
-                }
+                record::checkpointed(done.frames, time, done.busy);
+                self.after_log_copy(done);
             }
             if !group.is_empty() {
                 crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));

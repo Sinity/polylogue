@@ -157,13 +157,14 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
 }
 
 /// Truncates the wholly copied log of `conn`'s main database to nothing,
-/// unless a reader is on it; whether it did. Nothing is left to copy, so
-/// this neither copies pages nor waits: SQLite truncates only once no
-/// reader reads frames of the log, and readers that come meanwhile read the
-/// database file, which holds everything the log held. Called on the
-/// database's writing connection, which keeps its page cache across it.
-pub(super) fn truncate_copied(conn: &Connection) -> Result<bool> {
-    conn.busy_timeout(Duration::ZERO)?;
+/// waiting at most `wait` for readers still on it; whether it did. Nothing
+/// is left to copy. SQLite truncates once no reader reads frames of the
+/// log, and readers that begin meanwhile read the database file, which
+/// holds everything the log held, so only readers already reading when the
+/// copy ended are waited for. Called on the database's writing connection,
+/// which keeps its page cache across it.
+pub(super) fn truncate_copied(conn: &Connection, wait: Duration) -> Result<bool> {
+    conn.busy_timeout(wait)?;
     let busy = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
         row.get::<_, i64>(0)
     });
