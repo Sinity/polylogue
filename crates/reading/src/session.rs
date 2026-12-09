@@ -203,7 +203,7 @@ pub const FIGURE_STEPS: u64 = 25_000;
 /// The summary fields are read in one statement and each field that reads
 /// the session's rows ([`ROW_FIELDS`]) in its own, each within
 /// [`FIGURE_STEPS`]. A field that needs more, and every row field after
-/// it, is unknown, `deferred` with
+/// it, is `deferred` with
 /// the command that computes it without a deadline; a read whose deadline
 /// was lifted computes every field.
 pub(super) fn figures(

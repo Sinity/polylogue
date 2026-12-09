@@ -173,6 +173,34 @@ fn value_states_never_serialize_unknown_as_zero() {
     );
 }
 #[test]
+fn deferred_figure_is_typed_not_unknown_prose() {
+    let session = crate::SessionId::parse("claude-code:s-1").unwrap();
+    let deferred = Figure::deferred("cost", &session);
+    assert!(deferred.is_deferred());
+    assert_eq!(deferred.value.value(), None);
+    assert_eq!(
+        deferred.value.deferred_command(),
+        Some("polylogue session:claude-code:s-1 --fields cost --deadline none")
+    );
+    let wire = serde_json::to_value(&deferred).unwrap();
+    assert_eq!(wire["value"]["state"], "deferred");
+    assert_eq!(
+        wire["value"]["command"],
+        "polylogue session:claude-code:s-1 --fields cost --deadline none"
+    );
+    assert!(wire["value"].get("value").is_none());
+    assert_eq!(serde_json::from_value::<Figure>(wire).unwrap(), deferred);
+
+    let unknown_prose = Figure {
+        name: "cost".into(),
+        value: ValueState::Unknown {
+            reason: Some("deferred by user".into()),
+        },
+        unit: None,
+    };
+    assert!(!unknown_prose.is_deferred());
+}
+#[test]
 fn estimator_uses_utf8_and_long_runs_consistently() {
     assert_eq!(estimate_tokens(""), 0);
     assert_eq!(estimate_tokens("a b c"), 4);

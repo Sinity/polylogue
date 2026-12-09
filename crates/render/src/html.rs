@@ -38,6 +38,7 @@ pub(crate) fn value<T: Display>(state: &ValueState<T>) -> Markup {
         ValueState::Partial { .. } => "partial",
         ValueState::Inferred { .. } => "inferred",
         ValueState::Pending => "pending",
+        ValueState::Deferred { .. } => "deferred",
         ValueState::Error { .. } => "error",
         ValueState::Unavailable { .. } => "unavailable",
         ValueState::Stale { .. } => "stale",

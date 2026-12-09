@@ -447,6 +447,16 @@ fn value_states_keep_zero_empty_missing_unavailable_and_partial() {
         ),
         (ValueState::Pending, "pending", "pending"),
         (
+            ValueState::Deferred { command: None },
+            "deferred",
+            "deferred",
+        ),
+        (
+            ValueState::deferred("polylogue session:s --fields cost --deadline none"),
+            "deferred",
+            "deferred (polylogue session:s --fields cost --deadline none)",
+        ),
+        (
             ValueState::Error {
                 reason: "provider".into(),
             },
