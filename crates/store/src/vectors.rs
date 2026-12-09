@@ -42,11 +42,6 @@ pub(crate) use search::TextIds;
 pub use search::{BestTexts, LoadedVectors, RESCORED, SEARCH_DIMS, SPARSE, Similarity};
 pub use search_file::SearchFile;
 
-/// Commits that stored vectors in this process. Only the daemon
-/// writes `vectors.db` (its embedding fill), so a copy
-/// loaded at the same count holds what the file holds.
-static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Characters per chunk: a text longer than this is embedded in chunks of
 /// this many characters of its NFC form, and its best chunk ranks it. Every
 /// vector row records it (`vector.chunk_chars`), so a later change leaves
@@ -76,14 +71,6 @@ pub enum VectorRestoreOutcome {
     Present,
     /// Not written, for the reason given.
     Refused(String),
-}
-
-pub fn writes() -> u64 {
-    WRITES.load(std::sync::atomic::Ordering::Acquire)
-}
-
-pub(crate) fn wrote() {
-    WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// One vector to store.
@@ -192,7 +179,7 @@ row! {
         vector: Vec<u8>,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash, vector FROM vectors.vector WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND text_hash IN (?2)";
+        const OF_TEXTS = "SELECT text_hash, vector FROM vectors.vector WHERE id <= ?1 AND embedding_key IN (SELECT value FROM json_each(?2)) AND text_hash IN (?3)";
     }
 }
 
@@ -460,18 +447,27 @@ impl Vectors {
         self.conn.all(&ModelSent::SINCE, [month_start])
     }
 
-    /// The stored f32 vectors of `hashes` under `keys`, every chunk of each.
-    fn stored(&self, keys: &[String], hashes: &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<Vec<f32>>>> {
+    /// The stored f32 vectors of `hashes` under `keys`, every chunk of each
+    /// stored up to the row `through`: what a ranking pinned there reads.
+    fn stored(
+        &self,
+        keys: &[String],
+        hashes: &[&[u8]],
+        through: i64,
+    ) -> Result<HashMap<Vec<u8>, Vec<Vec<f32>>>> {
         let mut out: HashMap<Vec<u8>, Vec<Vec<f32>>> = HashMap::new();
         if hashes.is_empty() {
             return Ok(out);
         }
         let _read = self.read_transaction()?;
         let placeholders = (0..hashes.len())
-            .map(|index| format!("?{}", index + 2))
+            .map(|index| format!("?{}", index + 3))
             .collect::<Vec<_>>()
             .join(",");
-        let mut arguments = vec![rusqlite::types::Value::Text(serde_json::to_string(keys)?)];
+        let mut arguments = vec![
+            rusqlite::types::Value::Integer(through),
+            rusqlite::types::Value::Text(serde_json::to_string(keys)?),
+        ];
         arguments.extend(
             hashes
                 .iter()
@@ -479,7 +475,7 @@ impl Vectors {
         );
         let select = TextVector::OF_TEXTS;
         let statement = Statement::<TextVector>::built(select.sql().replacen(
-            "IN (?2)",
+            "IN (?3)",
             &format!("IN ({placeholders})"),
             1,
         ));
@@ -659,9 +655,6 @@ impl Vectors {
         }
         crate::fault::check("vectors.put", key)?;
         tx.commit()?;
-        if stored > 0 {
-            wrote();
-        }
         Ok(())
     }
 
@@ -738,9 +731,6 @@ impl Vectors {
             raise_revision(&tx, key, *rows)?;
         }
         tx.commit()?;
-        if !changed.is_empty() {
-            wrote();
-        }
         Ok(out)
     }
 

@@ -144,7 +144,7 @@ impl Reader<'_> {
         self.validate_selection(program).map_err(E::from)?;
         let scope = self.scope_token();
         self.with_query_context(program, near, || {
-            self.visit_page(program, None, false, -1, |mut row| {
+            self.visit_page(program, None, None, false, -1, |mut row| {
                 scope.check().map_err(SelectionError::from)?;
                 present(program, &mut row)?;
                 visit(row)
@@ -157,6 +157,18 @@ impl Reader<'_> {
         &self,
         program: &Program,
         after: Option<&[Value]>,
+    ) -> Result<QueryPage, SelectionError> {
+        self.query_page_at(program, after, None)
+    }
+
+    /// The page after the row whose order values are `after`, `served`
+    /// being the rows the answer gave before it when that is known: a cut
+    /// answer (`| first N`) then reads on from its ranked plans too.
+    pub fn query_page_at(
+        &self,
+        program: &Program,
+        after: Option<&[Value]>,
+        served: Option<u64>,
     ) -> Result<QueryPage, SelectionError> {
         self.validate_selection(program)?;
         if program.page_size == 0 {
@@ -171,6 +183,7 @@ impl Reader<'_> {
             self.visit_page(
                 program,
                 after,
+                served,
                 false,
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
@@ -204,6 +217,7 @@ impl Reader<'_> {
             self.visit_page(
                 program,
                 Some(before),
+                None,
                 true,
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
@@ -327,6 +341,7 @@ impl Reader<'_> {
         &self,
         program: &Program,
         after: Option<&[Value]>,
+        served: Option<u64>,
         reverse: bool,
         limit: i64,
         mut visit: impl FnMut(Value) -> Result<std::ops::ControlFlow<()>, E>,
@@ -345,8 +360,24 @@ impl Reader<'_> {
         }
         // A cut answer never yields more than its window holds. Its keys
         // select only the window's rows; the search plans read the uncut
-        // selection, so they serve a window only from the selection's start.
-        let count = program.window.and_then(|window| window.count);
+        // selection, so they serve a window from the selection's start, or
+        // after a row when the rows the window gave before it (`served`)
+        // say how many it has left.
+        let left = match (after, served) {
+            (None, _) => Some(0),
+            (Some(_), served) => served,
+        }
+        .map(|served| {
+            let served = i64::try_from(served).unwrap_or(i64::MAX);
+            program
+                .window
+                .and_then(|window| window.count)
+                .map(|count| count.saturating_sub(served))
+        });
+        let count = match left {
+            Some(left) => left,
+            None => program.window.and_then(|window| window.count),
+        };
         // A visit that asked for no limit may stop at any row.
         let open_ended = limit < 0;
         let limit = match count {
@@ -355,7 +386,7 @@ impl Reader<'_> {
         };
         let plans = program
             .window
-            .is_none_or(|window| window.offset == 0 && after.is_none() && !reverse);
+            .is_none_or(|window| window.offset == 0 && left.is_some() && !reverse);
         let mut params = values(&program.params);
         if let Some(after) = after {
             params.extend(after.iter().map(sql_value));
@@ -422,6 +453,9 @@ impl Reader<'_> {
                                 .as_ref()
                                 .is_none_or(|scope| scope.recent.is_none()))
                 });
+                // A large selection ranked by similarity alone reads a
+                // page forward from its best texts, a cut too while the rows
+                // it has left are known.
                 let similar = match &program.statements {
                     super::compile::Statements::Keyed(rows)
                         if plans && !reverse && limit > 0 && search.is_none() =>
@@ -660,9 +694,10 @@ impl Reader<'_> {
     /// A page ranked by similarity alone, read from the best texts: the
     /// selected rows holding the best `n` texts, `n` doubling until the
     /// page is full and its last row ranks above every text left out, so
-    /// no row it did not reach can come before it. `None` when the page
-    /// was not prepared for it or every text was taken and the page is
-    /// not full: rows without a similarity follow, which the keys read.
+    /// no row it did not reach can come before it. Rows without a vector
+    /// follow the last ranked row and are read by whether a text has one.
+    /// `None` when the page was not prepared for it or the selection holds
+    /// few of the best texts: the keys read it.
     fn similar_keys(
         &self,
         program: &Program,
@@ -670,17 +705,17 @@ impl Reader<'_> {
         after: Option<&[Value]>,
         limit: i64,
     ) -> Result<Option<Vec<Value>>, SelectionError> {
-        // Past the last ranked row only rows without a similarity remain,
-        // which no text reaches.
-        if after.is_some_and(|after| super::compile::in_second_part(&program.order, after)) {
-            return Ok(None);
-        }
         let Some(similarity) = crate::sql_functions::current_similarity() else {
             return Ok(None);
         };
         let Some(mut n) = similarity.driven_from() else {
             return Ok(None);
         };
+        // Past the last ranked row only rows without a vector remain, which
+        // no text reaches.
+        if after.is_some_and(|after| super::compile::in_second_part(&program.order, after)) {
+            return self.unranked_keys(program, plan, after, limit).map(Some);
+        }
         let page = page_of(
             &plan.by_texts,
             &program.order,
@@ -716,10 +751,18 @@ impl Reader<'_> {
                 params.extend(after.iter().map(sql_value));
             }
             params.push(SqlValue::Int(limit));
-            let rows = self.query(&page, &params)?;
+            let mut rows = self.query(&page, &params)?;
             let full = rows.len() as u64 >= limit as u64;
             let Some(next_rank) = next_rank else {
-                return Ok(full.then_some(rows));
+                // Every text is taken: these are the last ranked rows, and
+                // the rows without a vector follow them.
+                if !full {
+                    // From the first of them: the cursor, if any, is a
+                    // ranked row, and every unranked row follows it.
+                    let rest = limit - rows.len() as i64;
+                    rows.extend(self.unranked_keys(program, plan, None, rest)?);
+                }
+                return Ok(Some(rows));
             };
             if full
                 && rows
@@ -729,14 +772,53 @@ impl Reader<'_> {
             {
                 return Ok(Some(rows));
             }
-            // Rows the best texts reach have become rare (the ranked rows
-            // are running out, or the selection holds few of these texts):
-            // the keys read the rest.
+            // Rows the best texts reach have become rare (the selection
+            // holds few of these texts): the keys read the rest.
             if !full && rows.len().saturating_mul(crate::vectors::SPARSE) < n - before {
                 return Ok(None);
             }
             n = before + (n - before).saturating_mul(2);
         }
+    }
+
+    /// The keys of the selected rows without a vector after `after`, in
+    /// the answer's order, read without scoring a text.
+    fn unranked_keys(
+        &self,
+        program: &Program,
+        plan: &super::compile::SimilarSearch,
+        after: Option<&[Value]>,
+        limit: i64,
+    ) -> Result<Vec<Value>, SelectionError> {
+        // Their rank is unknown, so they are ordered by the terms after it,
+        // which lead with the time: the time index pages them.
+        let skip = program
+            .order
+            .iter()
+            .position(|key| key.column == "_rank")
+            .map_or(0, |at| at + 1);
+        // A ranked default order is the rank's part, then the unit's time
+        // order: whether the time is known, the time, identity.
+        let mut order = program.order[skip..].to_vec();
+        if let Some(first) = order.first_mut() {
+            first.partition = true;
+        }
+        let order = order.as_slice();
+        let after = after.map(|after| &after[skip.min(after.len())..]);
+        let page = page_of(
+            &plan.unranked,
+            order,
+            program.params.len(),
+            after.map(|after| super::compile::in_second_part(order, after)),
+            false,
+            PageColumns::All,
+        );
+        let mut params = values(&program.params);
+        if let Some(after) = after {
+            params.extend(after.iter().map(sql_value));
+        }
+        params.push(SqlValue::Int(limit));
+        Ok(self.query(&page, &params)?)
     }
 
     /// The rows of `keys`, in their order, each with its key's order
@@ -796,7 +878,7 @@ impl Reader<'_> {
         self.validate_selection(program)?;
         let mut rows = Vec::new();
         self.with_clock(&program.clock, || {
-            self.visit_page(program, None, false, -1, |row| {
+            self.visit_page(program, None, None, false, -1, |row| {
                 rows.push(row);
                 Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
             })

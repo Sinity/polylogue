@@ -56,6 +56,7 @@ fn page_steps(text: &str, sessions: usize, embeddings: bool) -> (u64, u64, u64) 
         .visit_page(
             &program,
             None,
+            None,
             false,
             i64::try_from(program.page_size + 1).unwrap(),
             |_| {

@@ -4,7 +4,7 @@ use crate::{Result, StoreError};
 use polylogue_model::LockExt;
 use rusqlite::Connection;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,10 @@ impl ReadStages {
     }
 }
 
+/// [`ReadLimit::runs_program`] states, in increasing order.
+const UNRANKED: u8 = 1;
+const RANKS: u8 = 2;
+
 #[derive(Clone, Debug)]
 pub struct ReadLimit {
     deadline: Option<Instant>,
@@ -133,6 +137,9 @@ pub struct ReadLimit {
     stages: Arc<Mutex<ReadStages>>,
     statements: Arc<Mutex<Vec<StatementCost>>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
+    /// The programs the request ran: none yet, none that ranks its rows,
+    /// or one that does.
+    programs: Arc<AtomicU8>,
     pub cancellation: Cancellation,
 }
 
@@ -162,6 +169,7 @@ impl ReadLimit {
             stages: Default::default(),
             statements: Default::default(),
             scopes: Default::default(),
+            programs: Default::default(),
         }
     }
 
@@ -192,6 +200,28 @@ impl ReadLimit {
     pub fn stop_by(&self, at: Instant) {
         let mut earlier = self.earlier.locked();
         *earlier = Some(earlier.map_or(at, |earlier| earlier.min(at)));
+    }
+
+    /// Records a program this thread's request runs, and whether it ranks
+    /// its rows (by text relevance or `similar:`).
+    pub fn runs_program(ranks: bool) {
+        if let Some(limit) = Self::current() {
+            limit
+                .programs
+                .fetch_max(if ranks { RANKS } else { UNRANKED }, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether every program the request ran keeps its rows unranked;
+    /// `None` before it ran one. Without its deadline a ranking can score
+    /// or read its whole selection, so a request that ran one is not offered
+    /// again without a deadline.
+    pub fn unranked(&self) -> Option<bool> {
+        match self.programs.load(Ordering::Relaxed) {
+            UNRANKED => Some(true),
+            RANKS => Some(false),
+            _ => None,
+        }
     }
 
     pub fn stage(&self) -> Option<&'static str> {

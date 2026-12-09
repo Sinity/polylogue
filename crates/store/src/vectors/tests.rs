@@ -1085,21 +1085,21 @@ fn a_ranked_page_of_a_large_selection_reads_its_best_texts() {
 /// the lower their number.
 fn equivalence_archive(sessions: usize) -> WriterArchive {
     equivalence_archive_with(sessions, |n, sessions| {
-        if n % 10 == 0 {
+        Some(if n % 10 == 0 {
             0.7
         } else if n % 7 == 0 {
             0.5
         } else {
             0.2 + 0.6 * n as f32 / sessions as f32
-        }
+        })
     })
 }
 
 /// As [`equivalence_archive`], each answer's vector at `along(n, sessions)`
-/// along the query.
+/// along the query, or none.
 fn equivalence_archive_with(
     sessions: usize,
-    along_query: fn(usize, usize) -> f32,
+    along_query: fn(usize, usize) -> Option<f32>,
 ) -> WriterArchive {
     use crate::fixture::writer::{message, sid};
     use polylogue_model::{Block, Role, Session, SessionKind};
@@ -1145,19 +1145,19 @@ fn equivalence_archive_with(
     let along = |x: f32| vec![x, (1.0 - x * x).sqrt()];
     let vectors: Vec<Vector> = texts
         .iter()
-        .map(|row| {
+        .filter_map(|row| {
             let hash = row["hash"].as_str().unwrap();
             let n: usize = row["native"].as_str().unwrap()["many-".len()..]
                 .parse()
                 .unwrap();
-            Vector {
+            Some(Vector {
                 text_hash: (0..hash.len())
                     .step_by(2)
                     .map(|at| u8::from_str_radix(&hash[at..at + 2], 16).unwrap())
                     .collect(),
                 chunk: 0,
-                values: along(along_query(n, sessions)),
-            }
+                values: along(along_query(n, sessions)?),
+            })
         })
         .collect();
     reader
@@ -1187,32 +1187,62 @@ fn pages(
     best_texts_from: usize,
     limit: usize,
 ) -> (Vec<String>, bool) {
+    let (rows, driven, _) = paged(f, text, best_texts_from, limit, &|_| {});
+    (rows, driven)
+}
+
+/// The row a test names: a message by its ID, a block by its message and
+/// place.
+fn row_name(row: &serde_json::Value) -> String {
+    match row["id"].as_str() {
+        Some(id) => id.to_owned(),
+        None => format!("{}#{}", row["message"].as_str().unwrap(), row["idx"]),
+    }
+}
+
+/// The first `limit` pages of `text`, each its own request: page 1 ranks by
+/// the vectors stored then, and later pages by the same vectors (the pin
+/// a cursor carries), whatever `between(page)` stores before each. Also
+/// the order values of the last row.
+fn paged(
+    f: &WriterArchive,
+    text: &str,
+    best_texts_from: usize,
+    limit: usize,
+    between: &dyn Fn(usize),
+) -> (Vec<String>, bool, Option<Vec<serde_json::Value>>) {
     crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(best_texts_from));
-    let pool = crate::ReadPool::open(&f.archive).unwrap();
-    let reader = pool.reader().unwrap();
     let mut options = ranked_options();
     options.page_size = Some(7);
     let program = crate::query::compile(text, &options).unwrap();
     let mut rows = Vec::new();
     let mut after: Option<Vec<serde_json::Value>> = None;
     let mut driven = None;
-    for _ in 0..limit {
-        let similarity = loaded_similarity(f, &[1.0, 0.0]);
+    let mut pin: Option<String> = None;
+    for page_number in 0..limit {
+        between(page_number);
+        // Each page is its own request, reading the archive as it is then.
+        let pool = crate::ReadPool::open(&f.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let loaded = loaded_similarity(f, &[1.0, 0.0]);
+        let similarity = match &pin {
+            Some(pin) => Arc::new(loaded.pinned(pin).unwrap()),
+            None => {
+                pin = Some(loaded.pin());
+                loaded
+            }
+        };
         let near = |_: &str| Ok(Arc::clone(&similarity));
         let page = reader
             .with_query_context(&program, Some(&near), || {
-                reader.query_page(&program, after.as_deref())
+                reader.query_page_at(&program, after.as_deref(), Some(rows.len() as u64))
             })
             .unwrap();
         driven.get_or_insert(similarity.driven_from().is_some());
-        rows.extend(page.rows.iter().map(|row| match row["id"].as_str() {
-            Some(id) => id.to_owned(),
-            None => format!("{}#{}", row["message"].as_str().unwrap(), row["idx"]),
-        }));
-        if !page.more {
+        rows.extend(page.rows.iter().map(row_name));
+        let Some(last) = page.rows.last() else {
             break;
-        }
-        let last = page.rows.last().unwrap();
+        };
         after = Some(
             program
                 .order
@@ -1220,9 +1250,56 @@ fn pages(
                 .map(|key| last[key.column.as_str()].clone())
                 .collect(),
         );
+        if !page.more {
+            break;
+        }
     }
     crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
-    (rows, driven.unwrap_or(false))
+    (rows, driven.unwrap_or(false), after)
+}
+
+/// Every row of `text` before the row whose order values are `end`, read
+/// backwards page by page, each page its own request, in the answer's
+/// order.
+fn backwards(
+    f: &WriterArchive,
+    text: &str,
+    best_texts_from: usize,
+    end: Vec<serde_json::Value>,
+) -> Vec<String> {
+    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(best_texts_from));
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = ranked_options();
+    options.page_size = Some(7);
+    let program = crate::query::compile(text, &options).unwrap();
+    let mut rows: Vec<String> = Vec::new();
+    let mut before = end;
+    loop {
+        let similarity = loaded_similarity(f, &[1.0, 0.0]);
+        let near = |_: &str| Ok(Arc::clone(&similarity));
+        let page = reader
+            .with_query_context(&program, Some(&near), || {
+                reader.query_page_before(&program, &before)
+            })
+            .unwrap();
+        let mut names: Vec<String> = page.rows.iter().map(row_name).collect();
+        names.append(&mut rows);
+        rows = names;
+        let Some(first) = page.rows.first() else {
+            break;
+        };
+        before = program
+            .order
+            .iter()
+            .map(|key| first[key.column.as_str()].clone())
+            .collect();
+        if !page.more {
+            break;
+        }
+    }
+    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+    rows
 }
 
 /// Reading a page from the best texts and scoring the whole selection
@@ -1233,23 +1310,56 @@ fn pages(
 #[test]
 fn both_plans_of_a_ranked_selection_give_the_same_pages() {
     let f = equivalence_archive(60);
-    for (text, selected, driven) in [
-        ("messages where similar:\"near\"", 180, true),
-        ("messages where similar:\"near\" role:assistant", 120, true),
-        ("blocks where similar:\"near\"", 120, true),
+    // Each query, the rows it answers, the rows its selection holds.
+    for (text, answered, selected, driven) in [
+        ("messages where similar:\"near\"", 180, 180, true),
+        (
+            "messages where similar:\"near\" role:assistant",
+            120,
+            120,
+            true,
+        ),
+        ("blocks where similar:\"near\"", 120, 120, true),
+        // A cut answer reads on from where its last page ended.
+        (
+            "messages where similar:\"near\" | first 100",
+            100,
+            180,
+            true,
+        ),
+        ("messages where similar:\"near\" | offset 5", 175, 180, true),
+        (
+            "messages where similar:\"near\" | offset 5 | limit 30",
+            30,
+            180,
+            true,
+        ),
         // No prompt has a vector: every row follows the ranked ones, which
         // the keys read once the best texts are all taken.
-        ("messages where similar:\"near\" role:user", 60, true),
+        ("messages where similar:\"near\" role:user", 60, 60, true),
     ] {
         let (whole, scored) = every_page(&f, text, 1 << 40);
         assert!(!scored, "{text}");
-        assert_eq!(whole.len(), selected, "{text}");
+        assert_eq!(whole.len(), answered, "{text}");
         let unique: std::collections::BTreeSet<_> = whole.iter().collect();
-        assert_eq!(unique.len(), selected, "{text}: {whole:?}");
+        assert_eq!(unique.len(), answered, "{text}: {whole:?}");
         for from in [0, selected - 1] {
             let (best, by_texts) = every_page(&f, text, from);
             assert_eq!(by_texts, driven, "{text} from {from}");
             assert_eq!(best, whole, "{text} from {from}");
+        }
+        // Read backwards from the last row, each plan gives the rows
+        // before it in the same order.
+        if !text.contains('|') {
+            let (_, _, end) = paged(&f, text, 1 << 40, usize::MAX, &|_| {});
+            let end = end.unwrap();
+            for from in [0, 1 << 40] {
+                assert_eq!(
+                    backwards(&f, text, from, end.clone()),
+                    whole[..whole.len() - 1],
+                    "{text} backwards from {from}"
+                );
+            }
         }
         // At exactly its size the selection scores its own texts.
         let (at_size, by_texts) = every_page(&f, text, selected);
@@ -1266,11 +1376,222 @@ fn a_page_read_from_the_best_texts_proves_its_boundary() {
     // 900 answers have one vector, more than the first texts taken. Its
     // compact copy scores 0.6115 against the query, above the 0.61 that
     // the f32 re-score gives the best 200: the texts left out rank first.
-    let f = equivalence_archive_with(1_000, |n, _| if n < 900 { 0.61 } else { 0.2 });
+    let f = equivalence_archive_with(1_000, |n, _| Some(if n < 900 { 0.61 } else { 0.2 }));
     let text = "messages where similar:\"near\" role:assistant";
     let (whole, scored) = pages(&f, text, 1 << 40, 3);
     assert!(!scored);
     let (best, by_texts) = pages(&f, text, 0, 3);
     assert!(by_texts);
     assert_eq!(best, whole);
+}
+
+/// The count of a ranked selection, and of its rows without a vector,
+/// scores no text: `similar:` orders and never filters.
+#[test]
+fn counting_a_ranked_selection_scores_nothing() {
+    let f = equivalence_archive(30);
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let program =
+        crate::query::compile("messages where similar:\"near\"", &ranked_options()).unwrap();
+    let similarity = loaded_similarity(&f, &[1.0, 0.0]);
+    let counted = crate::sql_functions::with_similarity(Arc::clone(&similarity), || {
+        reader
+            .query_counts(
+                &program.statements.count(program.counts_near),
+                &crate::selection::values(&program.params),
+            )
+            .unwrap()
+    });
+    // 90 messages; the answers have vectors (one text shared by three).
+    assert_eq!(counted, (90, 60));
+    assert_eq!(similarity.vectors_scored(), 0);
+}
+
+/// Vectors stored between pages change no later page, on either plan: a
+/// later chunk of a text the first page re-scored, nearer the query, is not
+/// read by the pages after it.
+#[test]
+fn a_chunk_stored_between_pages_moves_no_row() {
+    for from in [0, 1 << 40] {
+        let f = equivalence_archive(60);
+        let text = "messages where similar:\"near\" role:assistant";
+        let (whole, _, _) = paged(&f, text, from, usize::MAX, &|_| {});
+        // Answer 33's text lies well down the order; its second chunk
+        // points along the query.
+        let hash = {
+            let pool = crate::ReadPool::open(&f.archive).unwrap();
+            let reader = pool.reader().unwrap();
+            let hex = reader
+                .query(
+                    "SELECT hex(t.hash) AS hash FROM text t JOIN block b ON b.text_id = t.id
+                     JOIN session s ON s.pk = b.session_pk
+                     WHERE s.native_id = 'many-33' AND b.message_pk IN
+                       (SELECT pk FROM message WHERE role = 'assistant')",
+                    &[],
+                )
+                .unwrap()[0]["hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect::<Vec<u8>>()
+        };
+        let store = |page: usize| {
+            if page != 1 {
+                return;
+            }
+            let pool = crate::ReadPool::open(&f.archive).unwrap();
+            let reader = pool.reader().unwrap();
+            reader
+                .vectors_writer()
+                .unwrap()
+                .put(
+                    "local/test/2/document/unit",
+                    &[Vector {
+                        text_hash: hash.clone(),
+                        chunk: 1,
+                        values: vec![1.0, 0.0],
+                    }],
+                    &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+                )
+                .unwrap();
+        };
+        let (pinned, _, _) = paged(&f, text, from, usize::MAX, &store);
+        assert_eq!(pinned, whole, "from {from}");
+    }
+}
+
+/// Pages past the last ranked row read the rows without a vector by
+/// whether a text has one: the steps of the first page and of a page among
+/// those rows stay flat as the selection grows.
+#[test]
+fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut steps = vec![];
+    for sessions in [300, 900] {
+        // The same hundred answers have vectors whatever the selection.
+        let f = equivalence_archive_with(sessions, |n, _| (n < 100).then_some(0.5));
+        let text = "messages where similar:\"near\"";
+        // A row well past the ranked ones, found by reading every row.
+        let mut options = ranked_options();
+        options.page_size = Some(7);
+        let program = crate::query::compile(text, &options).unwrap();
+        let listed = every_row(&f, text, 0, false, None);
+        let unranked = &listed[listed.len() - 20];
+        assert!(unranked["_rank"].is_null(), "{unranked}");
+        let after: Vec<_> = program
+            .order
+            .iter()
+            .map(|key| unranked[key.column.as_str()].clone())
+            .collect();
+        crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(0));
+        let pool = crate::ReadPool::open(&f.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let similarity = loaded_similarity(&f, &[1.0, 0.0]);
+        let near = |_: &str| Ok(Arc::clone(&similarity));
+        let counted = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&counted);
+        reader
+            .conn()
+            .unwrap()
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        reader
+            .with_query_context(&program, Some(&near), || {
+                reader.query_page(&program, None)?;
+                let page = reader.query_page_at(&program, Some(&after), None)?;
+                assert_eq!(page.rows.len(), 7);
+                Ok::<_, crate::selection::SelectionError>(())
+            })
+            .unwrap();
+        reader
+            .conn()
+            .unwrap()
+            .progress_handler(0, None::<fn() -> bool>)
+            .unwrap();
+        crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+        assert!(similarity.driven_from().is_some());
+        steps.push(counted.load(Ordering::Relaxed));
+    }
+    assert!(
+        steps[1] <= steps[0] + steps[0] / 2,
+        "{} steps over 300 sessions, {} over 900",
+        steps[0],
+        steps[1]
+    );
+}
+
+/// Every row of `text` read in one visit with no row limit, forwards from
+/// the start or backwards from the row whose order values are `before`, as
+/// the `read` verb reads: in the answer's order.
+fn every_row(
+    f: &WriterArchive,
+    text: &str,
+    best_texts_from: usize,
+    reverse: bool,
+    before: Option<&[serde_json::Value]>,
+) -> Vec<serde_json::Value> {
+    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(best_texts_from));
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let program = crate::query::compile(text, &ranked_options()).unwrap();
+    let similarity = loaded_similarity(f, &[1.0, 0.0]);
+    let near = |_: &str| Ok(Arc::clone(&similarity));
+    let mut rows = Vec::new();
+    reader
+        .with_query_context(&program, Some(&near), || {
+            reader.visit_page(&program, before, None, reverse, -1, |row| {
+                rows.push(row);
+                Ok::<_, crate::selection::SelectionError>(std::ops::ControlFlow::Continue(()))
+            })
+        })
+        .unwrap();
+    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+    if reverse {
+        rows.reverse();
+    }
+    rows
+}
+
+/// A read with no row limit gives the whole listing forwards, and every
+/// row before a ranked or an unranked row backwards, on both plans.
+#[test]
+fn reads_without_a_row_limit_give_the_whole_listing_on_both_plans() {
+    let f = equivalence_archive(60);
+    for text in [
+        "messages where similar:\"near\"",
+        "messages where similar:\"near\" role:assistant",
+        "blocks where similar:\"near\"",
+    ] {
+        let (whole, _) = every_page(&f, text, 1 << 40);
+        let program = crate::query::compile(text, &ranked_options()).unwrap();
+        for from in [0, 1 << 40] {
+            let forwards = every_row(&f, text, from, false, None);
+            let names: Vec<String> = forwards.iter().map(row_name).collect();
+            assert_eq!(names, whole, "{text} forwards from {from}");
+            // Before the last row (unranked) and before the first ranked
+            // row's successor.
+            for at in [whole.len() - 1, 1] {
+                let before: Vec<_> = program
+                    .order
+                    .iter()
+                    .map(|key| forwards[at][key.column.as_str()].clone())
+                    .collect();
+                let backwards: Vec<String> = every_row(&f, text, from, true, Some(&before))
+                    .iter()
+                    .map(row_name)
+                    .collect();
+                assert_eq!(backwards, whole[..at], "{text} before row {at} from {from}");
+            }
+        }
+    }
 }

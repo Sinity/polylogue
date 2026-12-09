@@ -148,6 +148,19 @@ impl Compiler<'_> {
                  WHERE xb.message_pk {messages})"
             )
         };
+        let holds_vector = |messages: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM block xb JOIN text xt ON xt.id = xb.text_id \
+                 WHERE xb.message_pk {messages} AND pl_has_vector(xt.hash))"
+            )
+        };
+        let has_vector = match scope.unit {
+            Unit::Sessions => holds_vector(&format!(
+                "IN (SELECT xm.pk FROM message xm WHERE xm.session_pk IN ({}))",
+                fields::descendants(&a.s)
+            )),
+            _ => holds_vector(&format!("= {}.pk", a.m)),
+        };
         let (expression, join, prefix) = match scope.unit {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
@@ -216,6 +229,7 @@ impl Compiler<'_> {
         ranking::Similarity {
             expression,
             join,
+            has_vector,
             prefix,
         }
     }

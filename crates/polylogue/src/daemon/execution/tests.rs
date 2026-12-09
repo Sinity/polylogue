@@ -411,3 +411,49 @@ fn context_deadline_hint_names_the_context_form() {
         );
     }
 }
+
+/// A request that ran a query ranking its rows is not offered again
+/// without a deadline; one that ran only unranked queries, or none, is.
+#[test]
+fn only_a_request_that_ranked_nothing_may_lift_its_deadline() {
+    let daemon = test_daemon::start("ranked deadline");
+    let lifts = |selections: &[&str]| {
+        let limit = ReadLimit::without_deadline(Default::default());
+        limit.scope(|| {
+            let reader = daemon.daemon.reads.reader().unwrap();
+            let options = polylogue_store::query::Options {
+                clock: query_language::time::Clock::new(
+                    jiff::Timestamp::from_millisecond(1_791_367_200_000).unwrap(),
+                    query_language::time::DaySetting::new(
+                        jiff::tz::TimeZone::UTC,
+                        jiff::civil::Time::constant(4, 0, 0, 0),
+                    )
+                    .unwrap(),
+                ),
+                origins: vec!["claude-code".into()],
+                page_size: Some(5),
+                random_seed: None,
+                embeddings: false,
+                self_session: None,
+                here: None,
+                seen_marks_of: None,
+                saved: Default::default(),
+                fields: vec![],
+                saved_results: Default::default(),
+                provider_catalog: None,
+            };
+            for selection in selections {
+                let program = polylogue_store::query::compile(selection, &options).unwrap();
+                reader.query_page(&program, None).unwrap();
+            }
+        });
+        crate::daemon::handler::may_lift_deadline(&limit)
+    };
+    assert!(lifts(&[]));
+    assert!(lifts(&["sessions | sort by started"]));
+    assert!(!lifts(&["messages where synthetic"]));
+    assert!(!lifts(&[
+        "sessions | sort by started",
+        "messages where synthetic"
+    ]));
+}

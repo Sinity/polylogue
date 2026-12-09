@@ -1049,10 +1049,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         .transpose()
         .map_err(Failure::internal)?;
     let execute = || {
-        let similarity = program.ranking(reader, ask.near)?;
         let mut context = context;
-        page::ranking_state(&mut context, program.near.is_some(), similarity.is_some())
-            .map_err(|failure| cursor_failure(failure, ask.text))?;
+        let similarity = page::ranking_state(
+            &mut context,
+            program.near.is_some(),
+            program.ranking(reader, ask.near)?,
+        )
+        .map_err(|failure| cursor_failure(failure, ask.text))?;
         let paging = page::Paging {
             seal: &seal,
             context,
@@ -1351,7 +1354,7 @@ fn read_page(
             )
         }
         (position, _) => (
-            reader.query_page(program, position.as_deref())?,
+            reader.query_page_at(program, position.as_deref(), Some(place.offset))?,
             place.offset,
             position.is_some(),
         ),

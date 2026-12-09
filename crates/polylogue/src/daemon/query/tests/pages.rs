@@ -684,3 +684,41 @@ fn continuation_refuses_changed_captured_ranking_inputs() {
     changed.ranking_identity = Some("synthetic-provider:vectors-b".into());
     assert_eq!(run_q(&w, changed).unwrap_err().code(), "stale_cursor");
 }
+
+/// Vectors stored between pages, as the embedding fill stores them, change
+/// neither a ranked listing's later pages nor their acceptance: a cursor
+/// ranks the vectors its first page ranked.
+#[test]
+fn ranked_pages_continue_over_the_vectors_the_first_page_ranked() {
+    let w = morrow();
+    let first_vectors = vectors_for(&w, |session| session.contains("0002-4000"));
+    let text = "messages where similar:\"synthetic ranking\"";
+    let near = |_: &str| Ok(std::sync::Arc::clone(&first_vectors));
+    let mut whole = ask(text);
+    whole.page_size = Some(1000);
+    whole.embeddings = true;
+    whole.near = Some(&near);
+    let expected = run_q(&w, whole).unwrap();
+    let mut first = ask(text);
+    first.page_size = Some(2);
+    first.embeddings = true;
+    first.near = Some(&near);
+    let first = run_q(&w, first).unwrap();
+    let mut rows = first["rows"].as_array().unwrap().clone();
+    let mut cursor = first["next"].as_str().map(str::to_owned);
+    // Every other text gains a vector, loaded fresh for each later page.
+    let newer = vectors_for(&w, |_| true);
+    assert!(newer.pin().parse::<i64>().unwrap() > first_vectors.pin().parse::<i64>().unwrap());
+    let near = |_: &str| Ok(std::sync::Arc::clone(&newer));
+    while let Some(next) = cursor {
+        let mut request = ask(text);
+        request.page_size = Some(2);
+        request.embeddings = true;
+        request.near = Some(&near);
+        request.cursor = Some(&next);
+        let page = run_q(&w, request).unwrap_or_else(|f| panic!("{} {}", f.code(), f.message));
+        rows.extend(page["rows"].as_array().unwrap().iter().cloned());
+        cursor = page["next"].as_str().map(str::to_owned);
+    }
+    assert_eq!(&rows, expected["rows"].as_array().unwrap());
+}

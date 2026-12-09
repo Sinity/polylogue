@@ -455,17 +455,26 @@ impl<'a> Compiler<'a> {
             });
         }
         let similarity = ranking.and_then(Ranking::similarity);
-        let without = similarity.map_or_else(
-            || "0".to_owned(),
-            |near| format!("count(*) FILTER (WHERE ({near}) IS NULL)"),
-        );
         let (count_from, count_where) = count_relation
             .as_ref()
             .map(|(from, wh)| (from.as_str(), wh.as_str()))
             .unwrap_or((&from, &wh));
-        let count = Some(format!(
-            "{ctes}SELECT count(*), {without} FROM {count_from} WHERE {count_where}"
-        ));
+        // `similar:` orders and never filters: the count reads the selected
+        // rows without their similarity, and the rows without a vector by
+        // whether any of their texts has one, so it scores nothing.
+        let count = Some(match ranking.and_then(Ranking::has_vector) {
+            Some(has_vector) if count_relation.is_some() => format!(
+                "{ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {} WHERE {count_where}",
+                self.from(scope, None)
+            ),
+            _ => format!(
+                "{ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
+                similarity.map_or_else(
+                    || "0".to_owned(),
+                    |near| format!("count(*) FILTER (WHERE ({near}) IS NULL)"),
+                )
+            ),
+        });
         let members = Some(format!(
             "{ctes}SELECT {pk} AS _pk,{} AS _near FROM {count_from} WHERE {count_where}",
             similarity.unwrap_or("1")
@@ -523,15 +532,37 @@ impl<'a> Compiler<'a> {
                     if let Some((at, cte)) = &prefix.cte {
                         listed[*at] = cte.replace("{texts}", &texts);
                     }
-                    let wh = format!("{wh} AND {}", prefix.holds.replace("{texts}", &texts));
-                    let mut hidden = hidden.clone();
-                    hidden.push(format!("{next} AS _next_rank"));
+                    let held = format!("{wh} AND {}", prefix.holds.replace("{texts}", &texts));
+                    let mut ranked = hidden.clone();
+                    ranked.push(format!("{next} AS _next_rank"));
+                    // The rows without a vector, which follow every ranked
+                    // row: read by whether a text has a vector, never by
+                    // scoring the selection. Their rank is a constant, so
+                    // the time index orders them.
+                    let rank = similarity.expression.as_str();
+                    let mut unscored: Vec<String> =
+                        vec!["NULL AS _rank".into(), "NULL AS _near".into()];
+                    unscored.extend(hidden.iter().map(|term| term.replace(rank, "NULL")));
+                    let without = format!("{wh} AND NOT {}", similarity.has_vector);
+                    let plain_from = self.from(scope, None);
+                    // Without the similarity's CTE, which it does not read: a
+                    // statement with no CTE list is read as part of its page,
+                    // which then walks the time index and stops at the page.
+                    let mut ctes = self.ctes.clone();
+                    if let Some((at, _)) = &prefix.cte {
+                        ctes.remove(*at);
+                    }
                     Box::new(SimilarSearch {
+                        unranked: format!(
+                            "{}SELECT {pk} AS _pk, {} FROM {plain_from} WHERE {without}",
+                            super::search::with(&ctes),
+                            unscored.join(", ")
+                        ),
                         by_texts: self.keys_statement(
                             &super::search::with(&listed),
-                            (&from, &wh),
+                            (&from, &held),
                             &pk,
-                            &hidden,
+                            &ranked,
                             ranking,
                         ),
                         selected_texts: format!(

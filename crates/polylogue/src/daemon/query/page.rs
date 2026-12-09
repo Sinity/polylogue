@@ -1,6 +1,7 @@
 //! The shared authenticated continuation binds one query to its read context.
 use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
+use polylogue_store::vectors::Similarity;
 use query_language::cursor::{
     Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
 };
@@ -10,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const COMPILER_VERSION: &str = "shared-query-v5";
+const COMPILER_VERSION: &str = "shared-query-v6";
 
 /// The versions of what a query reads besides its text and definitions:
 /// the operation's settings, the query catalog and the ranking provider.
@@ -54,20 +55,42 @@ pub(super) fn same_operation(
 pub(super) fn ranking_state(
     context: &mut CursorContext,
     ranks: bool,
-    ranked: bool,
-) -> Result<(), Failure> {
+    similarity: Option<std::sync::Arc<Similarity>>,
+) -> Result<Option<std::sync::Arc<Similarity>>, Failure> {
     if !ranks {
-        return Ok(());
+        return Ok(similarity);
     }
-    let now = if ranked { "ranked" } else { "unranked" };
+    let now = if similarity.is_some() {
+        "ranked"
+    } else {
+        "unranked"
+    };
     match context.versions.get("ranking_state") {
-        Some(sealed) if sealed != now => Err(Failure::stale_cursor(
-            "the semantic ranking became available or unavailable since the first page",
-        )),
-        Some(_) => Ok(()),
+        Some(sealed) if sealed != now => {
+            return Err(Failure::stale_cursor(
+                "the semantic ranking became available or unavailable since the first page",
+            ));
+        }
+        Some(_) => {}
         None => {
             context.versions.insert("ranking_state".into(), now.into());
-            Ok(())
+        }
+    }
+    let Some(similarity) = similarity else {
+        return Ok(None);
+    };
+    // Later pages rank the vectors the first page ranked, however many
+    // the fill has stored since.
+    match context.versions.get("vectors_through") {
+        Some(pin) => similarity
+            .pinned(pin)
+            .map(|pinned| Some(std::sync::Arc::new(pinned)))
+            .ok_or_else(|| Failure::stale_cursor("the cursor names no vectors of this ranking")),
+        None => {
+            context
+                .versions
+                .insert("vectors_through".into(), similarity.pin());
+            Ok(Some(similarity))
         }
     }
 }
@@ -152,9 +175,6 @@ pub(super) fn open(
         |context| {
             context.clock.day == options.clock.day
                 && read_positions_unchanged(context, position, index_file)
-                && context.versions.get("ranking").is_none_or(|previous| {
-                    previous == &polylogue_store::vectors::writes().to_string()
-                })
         },
     )
     .map_err(Failure::from)
@@ -198,17 +218,11 @@ pub(super) fn context(
     seed: u64,
     why: bool,
 ) -> Result<CursorContext, Failure> {
-    let mut versions = BTreeMap::from([
+    let versions = BTreeMap::from([
         ("compiler".into(), COMPILER_VERSION.into()),
         ("binding".into(), binding(options, why)?),
         ("definitions".into(), definitions(program)?),
     ]);
-    if program.near.is_some() {
-        versions.insert(
-            "ranking".into(),
-            polylogue_store::vectors::writes().to_string(),
-        );
-    }
     let mut context = CursorContext {
         query: query_id,
         clock: options.clock.clone(),
