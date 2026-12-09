@@ -333,6 +333,19 @@ fn import_provider_is_act_access() {
         );
         assert!(failed, "{provider}: {text}");
         assert_eq!(path.failure().unwrap().code.as_deref(), Some("not_running"));
+
+        let named = json!({"operation":"import","arguments":{"provider":provider}});
+        let (text, refused, failed) = invoke(&archive, Tool::Write, named.clone());
+        assert!(failed, "{provider}: {text}");
+        assert_eq!(
+            refused.failure().unwrap().message,
+            "import with these arguments needs polylogue_act",
+            "{provider}"
+        );
+        assert_eq!(
+            refused.envelope.next[0].request.arguments,
+            named["arguments"]
+        );
     }
 }
 

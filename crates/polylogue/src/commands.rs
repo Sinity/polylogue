@@ -369,17 +369,17 @@ pub type AnswerHere = fn(&Value, Option<&str>) -> Result<Value, crate::daemon::F
 
 impl Command {
     /// The access the row needs without its larger arguments: a row of the
-    /// read tool reads, a writing row writes unless the arguments that write
-    /// are declared apart, and any other row reads.
+    /// read or act tool needs that tool's access, a writing row writes unless
+    /// the arguments that write are declared apart, and any other row reads.
     pub fn access(&self) -> ToolAccess {
         let writing_arguments = self
             .argument_access
             .iter()
             .any(|(_, access, _)| *access == ToolAccess::Write);
-        if self.tool == Some(Tool::Read) || !self.writes || writing_arguments {
-            ToolAccess::Read
-        } else {
-            ToolAccess::Write
+        match self.tool {
+            Some(tool @ (Tool::Read | Tool::Act)) => tool.access(),
+            _ if !self.writes || writing_arguments => ToolAccess::Read,
+            _ => ToolAccess::Write,
         }
     }
 
