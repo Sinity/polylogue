@@ -491,6 +491,35 @@ fn text_sequence(tx: &Connection, held: &MessageStatement) -> Result<Vec<i64>> {
     Ok(ordered.into_iter().map(|(_, text)| text).collect())
 }
 
+/// The parents the statements of the stated ID `id` in the shown session
+/// `session` state, each once: what composition walks to tell which of two
+/// stated parents is nearer. They are read from the statements, not from
+/// composed rows, so the answer does not depend on which message was
+/// composed first.
+fn stated_parents(
+    tx: &Connection,
+    reader: &mut crate::content::Reader,
+    ids: &mut Identities<'_>,
+    session: &str,
+    id: &str,
+) -> Result<Vec<String>> {
+    let mut parents = Vec::new();
+    let mut read = BTreeSet::new();
+    for held in stated(tx, id)?.statements {
+        // Statements of one version state the same parent.
+        if !read.insert(held.hash.clone()) || ids.session(&held.session)? != session {
+            continue;
+        }
+        let (message, _) = crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)?;
+        if let Some(parent) = message.parent.map(|parent| parent.to_string())
+            && !parents.contains(&parent)
+        {
+            parents.push(parent);
+        }
+    }
+    Ok(parents)
+}
+
 /// For a statement of an export, the newest message time its export
 /// states (`parse_state.stated_activity_at`): two exports of one
 /// conversation are two readings of it, and the later one holds what the
@@ -1855,7 +1884,9 @@ impl<'c> CompositionWork<'_, 'c> {
                         }
                     })
                     .collect();
-                let ids = &mut self.ids;
+                let ids = std::cell::RefCell::new(&mut self.ids);
+                let reader = &mut self.reader;
+                let known = &mut self.stated_parents;
                 compose::message(
                     &inputs,
                     |n| Ok(kinds[n].is_some_and(|kind| kind != SessionKind::Compaction)),
@@ -1864,7 +1895,7 @@ impl<'c> CompositionWork<'_, 'c> {
                             return Ok(false);
                         };
                         for held in &stated(tx, &parent.to_string())?.statements {
-                            if ids.session(&held.session)? == sessions[n] {
+                            if ids.borrow_mut().session(&held.session)? == sessions[n] {
                                 return Ok(true);
                             }
                         }
@@ -1875,6 +1906,16 @@ impl<'c> CompositionWork<'_, 'c> {
                         let texts = text_sequence(tx, &standing[members[n]])?;
                         Ok(!texts.is_empty()
                             && texts == text_sequence(tx, &standing[members[main]])?)
+                    },
+                    |session, id| {
+                        let key = (session.to_owned(), id.to_owned());
+                        if let Some(parents) = known.get(&key) {
+                            return Ok(parents.clone());
+                        }
+                        let parents =
+                            stated_parents(tx, reader, &mut ids.borrow_mut(), session, id)?;
+                        known.insert(key, parents.clone());
+                        Ok(parents)
                     },
                 )?
                 .expect("statements are not empty")
