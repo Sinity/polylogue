@@ -27,7 +27,7 @@ use polylogue_model::{
 use std::path::Path;
 
 pub const ORIGIN: &str = "gemini-cli";
-pub const LOCATIONS: &[&str] = &[".gemini/tmp/*/chats/*.json"];
+pub(crate) const LOCATIONS: &[&str] = &[".gemini/tmp/*/chats/*.json"];
 
 fn in_chats_dir(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "json")

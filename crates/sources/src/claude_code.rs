@@ -45,7 +45,7 @@ pub const ROOT: Root = Root {
     default: ".claude",
 };
 
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     "projects/*/*.jsonl",
     "projects/*/*/*.jsonl",
     "projects/*/*/subagents/agent-*.jsonl",

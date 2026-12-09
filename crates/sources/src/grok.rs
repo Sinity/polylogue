@@ -51,7 +51,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 /// The account export's one file.
-pub const EXPORT: &str = "prod-grok-backend.json";
+pub(crate) const EXPORT: &str = "prod-grok-backend.json";
 
 pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Export::default())))

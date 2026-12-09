@@ -131,7 +131,7 @@ pub fn prompt_kind(item: &Json) -> PromptKind {
 
 /// The reasoning summary or raw reasoning text; `None` when only the
 /// encrypted content was written.
-pub fn reasoning_block(item: &Json) -> Block {
+pub(crate) fn reasoning_block(item: &Json) -> Block {
     let mut parts: Vec<&str> = Vec::new();
     for key in ["summary", "content"] {
         if let Some(items) = item.array(key) {
@@ -165,7 +165,7 @@ pub fn tool_name(item: &Json) -> Option<String> {
 
 /// A call's arguments: `arguments` holds JSON in a string; custom tools
 /// send free text in `input`.
-pub fn call_input(item: &Json) -> Json {
+pub(crate) fn call_input(item: &Json) -> Json {
     if let Some(args) = item.get("arguments") {
         return match args {
             Json::String(s) => serde_json::from_str(s).unwrap_or_else(|_| args.clone()),
@@ -212,7 +212,7 @@ pub fn action(tool: &str) -> ToolAction {
 }
 
 /// The shell command a call runs, for search over commands.
-pub fn call_command(tool: &str, input: &Json) -> Option<String> {
+pub(crate) fn call_command(tool: &str, input: &Json) -> Option<String> {
     let field = |k: &str| input.get(k);
     let joined = |v: &Json| match v {
         Json::String(s) => Some(s.clone()),
@@ -241,7 +241,7 @@ fn shell_line(words: &[&str]) -> String {
 }
 
 /// The file a call edits, for patch tools.
-pub fn call_path(tool: &str, input: &Json) -> Option<String> {
+pub(crate) fn call_path(tool: &str, input: &Json) -> Option<String> {
     if !is_patch_tool(tool) {
         return input.str("path").map(str::to_owned);
     }
@@ -257,7 +257,7 @@ pub fn call_path(tool: &str, input: &Json) -> Option<String> {
 /// A command still running when its output was written; a later
 /// `write_stdin` or `wait` reports how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunningCommand {
+pub(crate) enum RunningCommand {
     /// A unified-exec process, continued by `write_stdin { session_id }`.
     Process(String),
     /// A code-mode script cell, continued by `wait { cell_id }`.
@@ -346,7 +346,7 @@ fn number_after<'a>(header: &[&'a str], marker: &str) -> Option<&'a str> {
 }
 
 /// The outcome a tool output reports, and the command it left running.
-pub fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<RunningCommand>) {
+pub(crate) fn output_outcome(tool: &str, output: &str) -> (ToolOutcome, Option<RunningCommand>) {
     let head: Vec<&str> = harness_header(output).collect();
     if let Some(code) = number_after(&head, "Process exited with code")
         .or_else(|| number_after(&head, "Exit code:"))
@@ -441,7 +441,10 @@ fn is_failure_line(first: &str) -> bool {
 
 /// The text of a tool output, which is a string, a list of content items
 /// (text and images) or a JSON value.
-pub fn output_parts(output: &Json, blobs: &mut Vec<ExtractedBlob>) -> (String, Vec<Attachment>) {
+pub(crate) fn output_parts(
+    output: &Json,
+    blobs: &mut Vec<ExtractedBlob>,
+) -> (String, Vec<Attachment>) {
     match output {
         Json::String(s) => (s.clone(), Vec::new()),
         Json::Array(items) => {
@@ -473,7 +476,7 @@ pub fn output_parts(output: &Json, blobs: &mut Vec<ExtractedBlob>) -> (String, V
 /// How a command or tool item recorded by the thread ended, from its
 /// `item_completed` record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ItemCompletion {
+pub(crate) struct ItemCompletion {
     pub outcome: ToolOutcome,
     pub duration_ms: Option<u64>,
 }
@@ -517,7 +520,7 @@ fn duration_ms(v: &Json) -> Option<u64> {
 /// The tool call and result a thread item records, for a command the
 /// harness ran with no call item of its own (code-mode scripts run
 /// commands this way).
-pub fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Option<Vec<Block>> {
+pub(crate) fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Option<Vec<Block>> {
     let id = item.str("id").filter(|s| !s.is_empty())?.to_owned();
     let (tool, input, command, path, output) = match ty(item) {
         "CommandExecution" => {

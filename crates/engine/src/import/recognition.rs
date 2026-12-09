@@ -88,9 +88,9 @@ pub(super) fn declared(
                 && o.locations.iter().any(|p| {
                     if rooted {
                         !o.root.default.is_empty()
-                            && collect::ends_in(path, &format!("{}/{p}", o.root.default))
+                            && polylogue_sources::locations::ends_in(path, o.root.default, p)
                     } else {
-                        collect::ends_in(path, p)
+                        polylogue_sources::locations::ends_in(path, "", p)
                     }
                 })
                 && (o.recognize)(path, &head)

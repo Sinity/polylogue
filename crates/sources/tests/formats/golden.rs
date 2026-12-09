@@ -235,7 +235,8 @@ fn every_declaration_checks_its_parse_version() {
         if let Some(previous) = saved.get(origin.name) {
             assert!(
                 previous.1 == tuple.1 || previous.0 != tuple.0,
-                "{} output changed without a parser part version raise",
+                "{} output changed without a parser part version raise: raise the part \
+                 whose code changed, and list that part on the origin if it does not",
                 origin.name
             );
         }

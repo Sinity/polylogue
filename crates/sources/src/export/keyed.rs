@@ -4,7 +4,7 @@ use super::*;
 use polylogue_model::Json;
 use serde::de::{Error as _, MapAccess};
 
-pub fn scan_map(
+pub(crate) fn scan_map(
     reader: impl Read,
     field: &str,
     mut item: impl FnMut(Range<u64>, &str, &RawValue) -> Result<(), String>,

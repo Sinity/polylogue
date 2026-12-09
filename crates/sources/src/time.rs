@@ -1,8 +1,7 @@
 //! Decode each source's declared timestamp encoding together with its accuracy.
 //! Units and precision come from the representation the source wrote, never the clock.
-
-/// This module is versioned with [`crate::parse::PART`].
-pub const PART: crate::origin::ParserPart = crate::parse::PART;
+//!
+//! Its output is versioned by [`crate::parse::PART`].
 
 use polylogue_model::{Json, Precision, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -45,7 +44,7 @@ impl SourceTime {
         self.accuracy
     }
     /// A source-declared interval end, never a guessed rounding boundary.
-    pub fn with_until(mut self, until: Timestamp) -> Option<Self> {
+    pub(crate) fn with_until(mut self, until: Timestamp) -> Option<Self> {
         self.accuracy.precision = Some(Precision::Bounded);
         self.accuracy.until = Some(until);
         Self::new(self.at, self.accuracy).ok()
@@ -86,7 +85,7 @@ fn intrinsic(at: Timestamp, precision: Precision) -> SourceTime {
 }
 
 /// RFC 3339/ISO time with an explicit offset, preserving its stated resolution.
-pub fn rfc3339(value: &Json) -> Option<SourceTime> {
+pub(crate) fn rfc3339(value: &Json) -> Option<SourceTime> {
     let text = value.as_str()?;
     let at = Timestamp::parse_rfc3339(text)?;
     let clock = text.split_once(['T', 't', ' '])?.1;
@@ -114,7 +113,7 @@ pub fn rfc3339(value: &Json) -> Option<SourceTime> {
 
 /// Integer epoch seconds state whole-second precision; a fractional encoding
 /// states a subsecond instant. Decimal arithmetic keeps the nanoseconds as written.
-pub fn epoch_seconds(value: &Json) -> Option<SourceTime> {
+pub(crate) fn epoch_seconds(value: &Json) -> Option<SourceTime> {
     let number = value.as_number()?;
     let text = number.to_string();
     let nanos = query_language::number::Decimal::parse(&text)?.exact_scaled_i128(9)?;
@@ -127,7 +126,7 @@ pub fn epoch_seconds(value: &Json) -> Option<SourceTime> {
 }
 
 /// Integer epoch milliseconds are subsecond instants, including exact seconds.
-pub fn epoch_millis(value: &Json) -> Option<SourceTime> {
+pub(crate) fn epoch_millis(value: &Json) -> Option<SourceTime> {
     Some(intrinsic(
         Timestamp::from_unix_ms(value.as_number()?.as_i64()?)?,
         Precision::Instant,
@@ -135,7 +134,7 @@ pub fn epoch_millis(value: &Json) -> Option<SourceTime> {
 }
 
 /// Integer nanoseconds as written, including OTLP's decimal string representation.
-pub fn epoch_nanos(value: &Json) -> Option<SourceTime> {
+pub(crate) fn epoch_nanos(value: &Json) -> Option<SourceTime> {
     let text = match value {
         Json::Number(number) => number.to_string(),
         Json::String(text) => text.clone(),

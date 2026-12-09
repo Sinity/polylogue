@@ -16,20 +16,20 @@ pub mod atomic_write;
 pub mod browser_capture;
 pub mod chain_names;
 pub mod chatgpt;
-pub mod claude_ai;
+pub(crate) mod claude_ai;
 pub mod claude_code;
 pub mod codex;
-pub mod codex_cloud;
+pub(crate) mod codex_cloud;
 pub mod content_ids;
-pub mod datasette_llm;
+pub(crate) mod datasette_llm;
 pub mod direct_llm_api;
 pub mod document;
 pub mod export;
 pub mod fields;
-pub mod gemini_app;
+pub(crate) mod gemini_app;
 pub mod gemini_cli;
 pub mod grok;
-pub mod grok_cli;
+pub(crate) mod grok_cli;
 pub mod hermes;
 pub mod hook_spool;
 mod inline_bytes;
@@ -38,7 +38,7 @@ pub mod locations;
 pub mod openai_chat;
 pub mod openrouter;
 pub mod origin;
-pub mod otel_genai;
+pub(crate) mod otel_genai;
 pub mod parse;
 pub mod polylogue_bundle;
 mod records;
@@ -50,8 +50,8 @@ pub mod time;
 pub use lines::Record;
 pub use origin::{Arrival, Capture, InputIdentity, ORIGINS, OriginSpec, Root, Support};
 pub use parse::{
-    BackgroundUpdate, DocumentParser, ExtractedBlob, IncrementalParser, MessageRow, Output, Parse,
-    ParseError, ParseStep, Parser, run, run_document,
+    BackgroundUpdate, DocumentParser, ExtractedBlob, MessageRow, Output, Parse, ParseError,
+    ParseStep, Parser, run,
 };
 pub use polylogue_model::{RecordCounts, RecordOutcome};
 pub use records::Records;

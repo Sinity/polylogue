@@ -19,6 +19,7 @@ base64.workspace = true
 percent-encoding.workspace = true
 ureq.workspace = true
 blake3.workspace = true
+globset.workspace = true
 tempfile.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 

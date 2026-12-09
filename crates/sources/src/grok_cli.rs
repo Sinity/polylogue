@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const ORIGIN: &str = "grok-cli";
-pub const LOCATIONS: &[&str] = &[".grok/sessions/*/*/chat_history.jsonl"];
+pub(crate) const LOCATIONS: &[&str] = &[".grok/sessions/*/*/chat_history.jsonl"];
 
 /// The session and working directory a history file belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]

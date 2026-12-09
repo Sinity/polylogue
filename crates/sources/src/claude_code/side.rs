@@ -20,7 +20,7 @@ use polylogue_model::{Event, Json, Link, LinkKind, Session, SessionKind, TitleSo
 use std::path::Path;
 
 /// Every side file layout, relative to the tool's directory.
-pub const SIDE_LOCATIONS: &[&str] = &[
+pub(crate) const SIDE_LOCATIONS: &[&str] = &[
     "todos/*.json",
     "tasks/*/*.json",
     "projects/*/*/subagents/agent-*.meta.json",
@@ -33,7 +33,7 @@ pub const SIDE_LOCATIONS: &[&str] = &[
     "projects/*/memory/*",
 ];
 
-pub const HISTORY_LOCATIONS: &[&str] = &["history.jsonl"];
+pub(crate) const HISTORY_LOCATIONS: &[&str] = &["history.jsonl"];
 
 /// Which side file a path is, from its place in the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,11 +125,11 @@ impl SideFileKind {
     }
 }
 
-pub fn recognize_side(path: &Path, _head: &crate::document::Head<'_>) -> bool {
+pub(crate) fn recognize_side(path: &Path, _head: &crate::document::Head<'_>) -> bool {
     SideFileKind::from_path(path).is_some()
 }
 
-pub fn open_side(path: &Path) -> Option<Parse> {
+pub(crate) fn open_side(path: &Path) -> Option<Parse> {
     SideFileKind::from_path(path).map(|side| Parse::Document(Box::new(SideFile { side })))
 }
 
@@ -137,12 +137,12 @@ fn is_history_file(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == "history.jsonl")
 }
 
-pub fn recognize_history(path: &Path, head: &crate::document::Head<'_>) -> bool {
+pub(crate) fn recognize_history(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
     is_history_file(path) && crate::document::starts_object_lines(head)
 }
 
-pub fn open_history(path: &Path) -> Option<Parse> {
+pub(crate) fn open_history(path: &Path) -> Option<Parse> {
     is_history_file(path).then(|| Parse::Lines(Box::new(History)))
 }
 

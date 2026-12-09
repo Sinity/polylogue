@@ -34,7 +34,7 @@ use std::path::Path;
 
 pub const ORIGIN: &str = "browser-capture";
 
-pub const LOCATIONS: &[&str] = &["polylogue/browser-capture/*/*.json"];
+pub(crate) const LOCATIONS: &[&str] = &["polylogue/browser-capture/*/*.json"];
 
 const KIND_KEY: &str = "polylogue_capture_kind";
 

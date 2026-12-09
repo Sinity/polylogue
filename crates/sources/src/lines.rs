@@ -1,9 +1,8 @@
 //! Splitting a line input into records. A record is one complete line. A trailing line without
 //! its newline is not a record yet and is left for the next append, unless the input is
 //! finished (an import, an export member): then the end of the bytes ends the last record.
-
-/// This module is versioned with [`crate::parse::PART`].
-pub const PART: crate::origin::ParserPart = crate::parse::PART;
+//!
+//! Its output is versioned by [`crate::parse::PART`].
 
 use crate::document::after_byte_order_mark;
 

@@ -211,7 +211,7 @@ fn tool_result(
 /// The agents a record's tool results started, each with the call whose
 /// result metadata names it. An agent the record names but no single result
 /// claims keeps no call.
-pub fn started_agents(record: &Json, content: &Json) -> Vec<(String, Option<String>)> {
+pub(crate) fn started_agents(record: &Json, content: &Json) -> Vec<(String, Option<String>)> {
     let results: Vec<&Json> = match content {
         Json::Array(items) => items.iter().filter(|i| ty(i) == "tool_result").collect(),
         _ => Vec::new(),
@@ -372,7 +372,7 @@ pub fn exit_code(text: &str) -> Option<i64> {
 
 /// Whether the harness recorded this turn as a person's: its writer, or
 /// where no writer is recorded a prompt typed or queued at the terminal.
-pub fn persons_turn(record: &Json) -> bool {
+pub(crate) fn persons_turn(record: &Json) -> bool {
     match record.get("origin").and_then(|o| o.str("kind")) {
         Some(kind) => kind == "human",
         None => matches!(record.str("promptSource"), Some("typed" | "queued")),

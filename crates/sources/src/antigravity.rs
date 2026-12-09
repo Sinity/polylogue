@@ -25,9 +25,9 @@ pub const ORIGIN: &str = "antigravity";
 /// The IDE's data folders under `~/.gemini`, each read by the language
 /// server started with that `--app_data_dir`: the earlier app's
 /// (`antigravity`) and the renamed IDE's (`antigravity-ide`).
-pub const DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
+pub(crate) const DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
 
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     ".gemini/antigravity/conversations/**/*.pb",
     ".gemini/antigravity-ide/conversations/**/*.pb",
     ".gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl",

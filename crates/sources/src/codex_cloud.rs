@@ -30,7 +30,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 /// The file a ChatGPT export keeps Codex Cloud tasks in.
-pub const EXPORT: &str = "codex.json";
+pub(crate) const EXPORT: &str = "codex.json";
 pub fn open(_: &Path) -> Option<Parse> {
     Some(Parse::Export(Box::new(Cloud)))
 }

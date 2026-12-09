@@ -10,7 +10,7 @@ const PASSTHROUGH: (&str, crate::fields::Rule) = (
     Excluded("opaque metadata the harness hands back to the API"),
 );
 
-pub fn for_item(ty: &str) -> &'static Fields {
+pub(crate) fn for_item(ty: &str) -> &'static Fields {
     match ty {
         "message" => &MESSAGE,
         "reasoning" => &REASONING,
@@ -257,7 +257,7 @@ static TYPE_ONLY: Fields = Fields::new("unlisted_item", &[("type", Read(T::Strin
     }],
 );
 
-pub static ITEM_COMPLETED: Fields = Fields::new(
+pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
     "item_completed",
     &[
         ("type", Read(T::String)),
@@ -312,7 +312,7 @@ pub static ITEM_COMPLETED: Fields = Fields::new(
     }],
 );
 
-pub static USER_MESSAGE: Fields = Fields::new(
+pub(crate) static USER_MESSAGE: Fields = Fields::new(
     "user_message",
     &[
         ("type", Read(T::String)),
@@ -324,7 +324,7 @@ pub static USER_MESSAGE: Fields = Fields::new(
 );
 
 /// The compaction boundary keeps the replacement history as Codex wrote it, beside normalized message identities.
-pub static COMPACTED: Fields = Fields::new(
+pub(crate) static COMPACTED: Fields = Fields::new(
     "compacted",
     &[
         ("message", Read(T::String)),

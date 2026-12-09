@@ -26,9 +26,8 @@
 //! What a step needs from earlier steps of its chain it reads through
 //! [`EarlierRows`]: the store's rows of the chain, or [`ChainNames`], the rows
 //! settled earlier in the same run.
-
-/// This module is versioned with [`crate::content_ids::PART`].
-pub const PART: crate::origin::ParserPart = crate::content_ids::PART;
+//!
+//! Its output is versioned by [`crate::content_ids::PART`].
 
 use crate::content_ids;
 use polylogue_model::{Alias, IdKind, Json, MessageId, MessageRow, Output, SessionId};

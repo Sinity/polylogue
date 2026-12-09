@@ -35,7 +35,7 @@ pub const ORIGIN: &str = "ai-studio";
 
 /// Where the Drive collector writes prompts it fetched, one file per
 /// prompt named by its Drive file ID.
-pub const LOCATIONS: &[&str] = &["polylogue/drive/ai-studio/*.json"];
+pub(crate) const LOCATIONS: &[&str] = &["polylogue/drive/ai-studio/*.json"];
 
 /// The Drive collector's listing of the prompts folder, `files.json`:
 /// `{"files": [{"id", "name", "createdTime", …}]}`, each entry the file's

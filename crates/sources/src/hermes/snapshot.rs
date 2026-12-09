@@ -15,7 +15,7 @@ use std::path::Path;
 
 pub const ORIGIN: &str = "hermes-snapshot";
 
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     "sessions/session_*.json",
     "sessions/saved/*.json",
     "profiles/*/sessions/session_*.json",
