@@ -18,6 +18,7 @@
 //! bytes become index rows, for a file that grew, a first start, a new
 //! parser version and an index being rebuilt alike.
 
+pub mod atomic_write;
 mod capture;
 mod catch_up;
 pub mod collect;
@@ -45,7 +46,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod chain_names;
-mod collectors;
+pub mod collectors;
 mod databases;
 mod file_capture;
 mod import;

@@ -223,7 +223,7 @@ fn a_deleted_prompt_stays_in_the_listing_marked_removed() {
     let c = collector(&drive, dir.path());
     std::fs::create_dir_all(&c.spool).unwrap();
     std::fs::write(
-        c.spool.join(super::super::LISTING),
+        c.spool.join(polylogue_sources::ai_studio::LISTING),
         br#"{"files":[{"id":"1AbC","name":"Electrons"}]}"#,
     )
     .unwrap();
@@ -551,7 +551,7 @@ fn a_token_beside_the_archive_does_not_authorize_the_collector_or_advance_pendin
     .keep_revision("1AbC", Some(revision("r1")), b"retained pending body")
     .unwrap()
     .body;
-    let paths = crate::origin::CollectorPaths {
+    let paths = crate::collectors::CollectorPaths {
         home: dir.path(),
         state: &state,
         spool: &spool,
@@ -579,7 +579,7 @@ fn invalid_present_credentials_are_reported_instead_of_treated_as_unauthorized()
     std::fs::create_dir_all(&spool).unwrap();
     std::fs::write(token_path(&state), b"not a credential record").unwrap();
     assert!(!needs_authorization(&state));
-    let paths = crate::origin::CollectorPaths {
+    let paths = crate::collectors::CollectorPaths {
         home: dir.path(),
         state: &state,
         spool: &spool,
@@ -637,8 +637,8 @@ fn attachments_fetch_only_the_prompt_head_and_keep_exact_bytes() {
     drive.advance(&|_, _, _| Ok(true)).unwrap();
     drive.sync(&stop).unwrap();
 
-    let receipt = assets::AssetBody {
-        prompt: assets::PromptBody {
+    let receipt = polylogue_sources::ai_studio::drive_attachments::AssetBody {
+        prompt: polylogue_sources::ai_studio::drive_attachments::PromptBody {
             id: "prompt".into(),
             revision: "head".into(),
             hash: polylogue_model::BlobHash::of(&head),
@@ -657,7 +657,9 @@ fn attachments_fetch_only_the_prompt_head_and_keep_exact_bytes() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"\0sample\xff");
     assert_eq!(
-        assets::AssetBody::from_path(&path).unwrap().version,
+        polylogue_sources::ai_studio::drive_attachments::AssetBody::from_path(&path)
+            .unwrap()
+            .version,
         "asset-revision"
     );
 

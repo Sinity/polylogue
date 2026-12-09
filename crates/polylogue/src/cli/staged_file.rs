@@ -5,10 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct StagedFile {
-    temporary: tempfile::NamedTempFile,
-    target: PathBuf,
+    temporary: polylogue_engine::atomic_write::AtomicFile,
     requested: PathBuf,
-    permissions: fs::Permissions,
 }
 
 impl StagedFile {
@@ -43,25 +41,17 @@ impl StagedFile {
                     .permissions()
             }
         };
-        let temporary = tempfile::NamedTempFile::new_in(parent)?;
         Ok(Self {
-            temporary,
-            target,
+            temporary: polylogue_engine::atomic_write::AtomicFile::create(
+                &target,
+                Some(permissions),
+            )?,
             requested: path.to_path_buf(),
-            permissions,
         })
     }
 
     pub(crate) fn commit(self) -> io::Result<PathBuf> {
-        self.temporary.as_file().set_permissions(self.permissions)?;
-        self.temporary.as_file().sync_all()?;
-        self.temporary
-            .persist(&self.target)
-            .map_err(|error| error.error)?;
-        // The rename is durable only once its directory entry is synced.
-        if let Some(parent) = self.target.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
+        self.temporary.commit()?;
         Ok(self.requested)
     }
 }

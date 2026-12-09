@@ -652,7 +652,7 @@ impl Capture {
         }
         self.collected_at = Some(Instant::now());
         for origin in ORIGINS {
-            let Some(collector) = &origin.collector else {
+            let Some(collector) = crate::collectors::of(origin.name) else {
                 continue;
             };
             let _doing = activity::doing_on("running a collector", origin.name);
@@ -662,7 +662,7 @@ impl Capture {
                     .expect("an origin with a collector has a spool"),
             );
             let state = self.config.state_dir();
-            let paths = polylogue_sources::origin::CollectorPaths {
+            let paths = crate::collectors::CollectorPaths {
                 home: &self.config.home,
                 state: &state,
                 spool: &spool,

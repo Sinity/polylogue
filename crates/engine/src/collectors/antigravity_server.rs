@@ -228,7 +228,7 @@ fn answering(candidates: Vec<(u64, String, Vec<u16>)>) -> Vec<Server> {
         .collect()
 }
 
-pub(crate) const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
+pub(crate) const COLLECTOR: super::Collector = super::Collector {
     advance: None,
     sync: |paths, stop| sync(paths.home, paths.spool, stop),
 };
@@ -238,7 +238,7 @@ pub(crate) const COLLECTOR: crate::origin::Collector = crate::origin::Collector 
 fn sync(home: &Path, spool: &Path, stop: &AtomicBool) -> Vec<String> {
     let processes = Path::new("/proc");
     let mut errors = Vec::new();
-    for data_dir in super::DATA_DIRS {
+    for data_dir in polylogue_sources::antigravity::DATA_DIRS {
         let root = home.join(".gemini").join(data_dir);
         let mut paths = Vec::new();
         if let Err(e) = conversation_files(&root.join("conversations"), &mut paths) {

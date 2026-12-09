@@ -962,7 +962,7 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
 #[test]
 fn watched_drive_assets_follow_the_shown_prompt_bytes_after_spool_removal() {
     use polylogue_model::{BlobHash, Block, SessionId};
-    use polylogue_sources::ai_studio::drive::assets::{AssetBody, PromptBody};
+    use polylogue_sources::ai_studio::drive_attachments::{AssetBody, PromptBody};
     use polylogue_store::assets::AttachmentState;
 
     let w = ClaudeHome::new();

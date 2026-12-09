@@ -1,4 +1,13 @@
 use super::*;
+
+/// What the `antigravity-exports` origin reads from a spooled file.
+fn read_export(bytes: &[u8]) -> polylogue_sources::ParseStep {
+    polylogue_sources::antigravity::open(Path::new("polylogue/antigravity/one.json"))
+        .expect("an Antigravity export")
+        .step(None, bytes, 0)
+        .unwrap()
+        .0
+}
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -98,7 +107,7 @@ fn converts_vendor_markdown_and_keeps_it_for_offline_rebuild() {
     assert!(collect(std::slice::from_ref(&path), &spool, &[client]).is_empty());
     task.join().unwrap();
     let bytes = fs::read(destination(&path, &spool)).unwrap();
-    let parsed = crate::parse::run_document(&super::super::Antigravity, &bytes).unwrap();
+    let parsed = read_export(&bytes);
     assert_eq!(parsed.output.messages.len(), 2);
     assert_eq!(
         parsed.output.sessions[0]
@@ -181,7 +190,7 @@ fn unavailable_server_is_a_session_event_written_once_and_conversion_replaces_it
     let status_path = destination(&path, &spool).with_extension("conversion-state.json");
     let before = fs::metadata(&status_path).unwrap().modified().unwrap();
     let bytes = fs::read(&status_path).unwrap();
-    let parsed = crate::parse::run_document(&super::super::Antigravity, &bytes).unwrap();
+    let parsed = read_export(&bytes);
     assert_eq!(parsed.output.events[0].kind, "antigravity_conversion");
     assert_eq!(parsed.output.events[0].data["status"], "server_unavailable");
     assert_eq!(

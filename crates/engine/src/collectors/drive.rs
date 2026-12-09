@@ -17,6 +17,7 @@
 //! prompt in place.
 
 use polylogue_model::{JsonExt, Timestamp};
+use polylogue_sources::ai_studio::drive_attachments::decode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -25,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub mod assets;
+mod attachments;
 
 /// One credential location shared by authorization and collection, in
 /// Polylogue's state directory `state` (`$XDG_STATE_HOME/polylogue`), beside
@@ -493,7 +494,10 @@ impl Drive {
         let files: Vec<&Json> = listing.values().collect();
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({ "files": files }))
             .expect("JSON value serializes");
-        write_if_changed(&self.spool.join(super::LISTING), &bytes)?;
+        write_if_changed(
+            &self.spool.join(polylogue_sources::ai_studio::LISTING),
+            &bytes,
+        )?;
 
         let mut report = SyncReport {
             prompts: listing
@@ -614,7 +618,7 @@ impl Drive {
 
     /// The listing the last sync wrote; empty before the first.
     fn load_listing(&self) -> Result<Listing, DriveError> {
-        let bytes = match std::fs::read(self.spool.join(super::LISTING)) {
+        let bytes = match std::fs::read(self.spool.join(polylogue_sources::ai_studio::LISTING)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Listing::new());
@@ -796,10 +800,7 @@ impl Drive {
 
     /// Advances only after the archive accepts the pending bytes. The
     /// watched path remains present when private pending resources are removed.
-    pub fn advance(
-        &self,
-        accepted: &crate::origin::CollectorAcceptance<'_>,
-    ) -> Result<(), DriveError> {
+    pub fn advance(&self, accepted: &super::CollectorAcceptance<'_>) -> Result<(), DriveError> {
         let mut state = self.load_state()?;
         let mut changed = false;
         let mut retired = Vec::new();
@@ -981,26 +982,6 @@ struct PendingRevision {
     body: PathBuf,
 }
 
-fn decode(value: &str) -> Option<String> {
-    if !value.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            // `from_str_radix` also accepts a leading `+`.
-            if !pair.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    String::from_utf8(bytes).ok()
-}
-
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
@@ -1010,7 +991,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
 
 /// The origin's collector: Google's Drive, the token the operator
 /// explicitly authorized, and the origin's spool.
-pub(crate) const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
+pub(crate) const COLLECTOR: super::Collector = super::Collector {
     advance: Some(|paths, accepted| {
         let state = paths.state;
         if !token_path(state).is_file() {

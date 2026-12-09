@@ -1,5 +1,48 @@
-//! Collector workers belong to the engine and finish before it closes.
-use polylogue_sources::origin::{Collector, CollectorPaths};
+//! Collectors fetch a spool origin's files from outside the machine's
+//! files (a provider's API, a running vendor program) into its spool, where
+//! capture finds them. Their workers belong to the engine and finish before
+//! it closes. What they fetch is parsed by the origin's parser in the
+//! sources crate.
+use std::path::Path;
+
+pub mod antigravity_server;
+pub mod drive;
+
+/// The collector that fills `origin`'s spool, for the origins that have one.
+pub(crate) fn of(origin: &str) -> Option<&'static Collector> {
+    match origin {
+        "antigravity-exports" => Some(&antigravity_server::COLLECTOR),
+        polylogue_sources::ai_studio::ORIGIN => Some(&drive::COLLECTOR),
+        _ => None,
+    }
+}
+
+/// Fetches an origin's files into its spool on an engine worker.
+pub struct Collector {
+    /// Advances past inputs the archive has accepted before fetching more.
+    /// The callback verifies bytes, not parser completion or provider presence.
+    pub advance: Option<AdvanceCollector>,
+    /// Writes new inputs into the spool and returns the errors for the pass.
+    /// Collectors check the stop flag between files.
+    pub sync: fn(&CollectorPaths<'_>, &std::sync::atomic::AtomicBool) -> Vec<String>,
+}
+
+/// Whether the complete input bytes have reached the archive. In primary
+/// mode this means Sinex confirmed them, not only that the producer prepared them.
+pub(crate) type CollectorAcceptance<'a> =
+    dyn Fn(&Path, polylogue_model::BlobHash, u64) -> Result<bool, String> + 'a;
+
+pub(crate) type AdvanceCollector =
+    fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) -> Result<(), String>;
+
+/// Configured directories a collector reads from and writes to.
+pub struct CollectorPaths<'a> {
+    pub home: &'a Path,
+    /// Polylogue's state directory (`$XDG_STATE_HOME/polylogue`).
+    pub state: &'a Path,
+    pub spool: &'a Path,
+}
+
 use std::collections::HashMap;
 use std::sync::{
     Arc,

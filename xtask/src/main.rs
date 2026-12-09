@@ -14,7 +14,7 @@ use std::process::ExitCode;
 /// Every workspace package's test features: the whole workspace's test build
 /// enables all of them, and a build of selected packages the ones Cargo
 /// reaches from them (`selection`), which compiles the same units.
-const FEATURES: &str = "polylogue-model/fixture,polylogue-query/fixture,polylogue-sources/fixture,polylogue-engine/faults,polylogue-store/faults,polylogue-store/fixture";
+const FEATURES: &str = "polylogue-model/fixture,polylogue-query/fixture,polylogue-engine/faults,polylogue-engine/fixture,polylogue-store/faults,polylogue-store/fixture";
 
 /// Clippy over every target with every test feature.
 const CLIPPY: &[&str] = &[

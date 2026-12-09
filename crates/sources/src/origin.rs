@@ -477,8 +477,6 @@ pub struct OriginSpec {
     /// How files beside this origin's export name the assets its messages
     /// attach.
     pub assets: Option<ExportAssets>,
-    /// What fetches this origin's files into its spool.
-    pub collector: Option<Collector>,
     /// How `polylogue import` recognizes this origin's files.
     pub import: Import,
     /// The local files this origin's records refer to, captured beside them.
@@ -498,32 +496,6 @@ pub struct OriginSpec {
 
 /// The side file at a path, or `None` when the file there is not one.
 pub(crate) type SideFileOf = fn(&Path) -> Option<crate::locations::SideFile>;
-
-/// Fetches an origin's files into its spool on an engine worker.
-pub struct Collector {
-    /// Advances past inputs the archive has accepted before fetching more.
-    /// The callback verifies bytes, not parser completion or provider presence.
-    pub advance: Option<AdvanceCollector>,
-    /// Writes new inputs into the spool and returns the errors for the pass.
-    /// Collectors check the stop flag between files.
-    pub sync: fn(&CollectorPaths<'_>, &std::sync::atomic::AtomicBool) -> Vec<String>,
-}
-
-/// Whether the complete input bytes have reached the archive. In primary
-/// mode this means Sinex confirmed them, not only that the producer prepared them.
-pub(crate) type CollectorAcceptance<'a> =
-    dyn Fn(&Path, polylogue_model::BlobHash, u64) -> Result<bool, String> + 'a;
-
-pub(crate) type AdvanceCollector =
-    fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) -> Result<(), String>;
-
-/// Configured directories a collector reads from and writes to.
-pub struct CollectorPaths<'a> {
-    pub home: &'a Path,
-    /// Polylogue's state directory (`$XDG_STATE_HOME/polylogue`).
-    pub state: &'a Path,
-    pub spool: &'a Path,
-}
 
 /// An export's asset files: the member files that hold attachment bytes,
 /// named by the provider's asset ID, and the sidecars that describe them.
@@ -712,7 +684,6 @@ const LIVE: OriginSpec = OriginSpec {
     quota: None,
     web: None,
     assets: None,
-    collector: None,
     import: Import::LAYOUT,
     local_references: None,
     compressed_form_of: None,
@@ -856,7 +827,6 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: &["polylogue/antigravity/*.json"],
         recognize: crate::antigravity::recognize,
         open: crate::antigravity::open,
-        collector: Some(crate::antigravity::server::COLLECTOR),
         ..LIVE
     },
     OriginSpec {
@@ -1174,18 +1144,17 @@ pub static ORIGINS: &[OriginSpec] = &[
             import_job: false,
         }),
         assets: Some(crate::ai_studio::assets::RULES),
-        collector: Some(crate::ai_studio::drive::COLLECTOR),
         ..LIVE
     },
     OriginSpec {
-        name: crate::ai_studio::drive::assets::ORIGIN,
+        name: crate::ai_studio::drive_attachments::ORIGIN,
         arrival: Arrival::Spool,
         support: Support::Kept,
         route: Route::Capture,
         root: Root::STATE,
-        locations: crate::ai_studio::drive::assets::LOCATIONS,
-        recognize: crate::ai_studio::drive::assets::recognize,
-        side_file: Some(crate::ai_studio::drive::assets::side_file),
+        locations: crate::ai_studio::drive_attachments::LOCATIONS,
+        recognize: crate::ai_studio::drive_attachments::recognize,
+        side_file: Some(crate::ai_studio::drive_attachments::side_file),
         ..LIVE
     },
     OriginSpec {

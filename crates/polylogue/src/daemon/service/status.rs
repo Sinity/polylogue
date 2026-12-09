@@ -121,11 +121,11 @@ impl Snapshot {
             failed,
             side_files,
             origins,
-            drive_unauthorized: polylogue_sources::ai_studio::drive::needs_authorization(
+            drive_unauthorized: polylogue_engine::collectors::drive::needs_authorization(
                 &d.state_dir,
             ),
             drive_undownloadable_revisions:
-                polylogue_sources::ai_studio::drive::undownloadable_revision_count(&d.state_dir),
+                polylogue_engine::collectors::drive::undownloadable_revision_count(&d.state_dir),
             missing,
         }
     }

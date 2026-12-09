@@ -98,7 +98,7 @@ fn prompt(texts: &[&str]) -> Vec<u8> {
 
 #[test]
 fn a_prompt_deleted_in_drive_is_gone_and_keeps_its_revisions() {
-    use polylogue_sources::ai_studio::drive::{Drive, fake::FakeDrive};
+    use polylogue_engine::collectors::drive::{Drive, fake::FakeDrive};
     let drive = FakeDrive::start();
     drive.create("1AbC", "Electrons", "2026-05-17T12:00:00Z");
     drive.save("1AbC", "r1", "2026-05-17T12:10:00Z", &prompt(&["first"]));

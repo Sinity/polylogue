@@ -23,6 +23,7 @@ thiserror.workspace = true
 zip.workspace = true
 zstd.workspace = true
 tempfile.workspace = true
+ureq.workspace = true
 flate2 = "1"
 tar = "0.4"
 rustix.workspace = true
@@ -33,6 +34,8 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 [features]
 # Test support: arm the store's fault points.
 faults = ["polylogue-store/faults"]
+# Test support: a fake Drive API for the AI Studio collector.
+fixture = []
 
 [dev-dependencies]
 uuid.workspace = true

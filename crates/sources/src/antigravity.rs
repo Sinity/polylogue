@@ -15,7 +15,6 @@ use std::path::Path;
 
 pub mod cli;
 pub mod database;
-pub mod server;
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
@@ -25,7 +24,7 @@ pub const ORIGIN: &str = "antigravity";
 /// The IDE's data folders under `~/.gemini`, each read by the language
 /// server started with that `--app_data_dir`: the earlier app's
 /// (`antigravity`) and the renamed IDE's (`antigravity-ide`).
-pub(crate) const DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
+pub const DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
 
 pub(crate) const LOCATIONS: &[&str] = &[
     ".gemini/antigravity/conversations/**/*.pb",

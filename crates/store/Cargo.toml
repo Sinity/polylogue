@@ -42,6 +42,7 @@ authored-generator.workspace = true
 proptest.workspace = true
 shared-signals.workspace = true
 polylogue-testkit.workspace = true
+polylogue-engine.workspace = true
 
 [[example]]
 name = "vector_search"

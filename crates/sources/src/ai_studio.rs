@@ -43,7 +43,7 @@ pub(crate) const LOCATIONS: &[&str] = &["polylogue/drive/ai-studio/*.json"];
 /// entry offers its name as the title of the session `ai-studio:<id>`. An
 /// entry marked `"removed": true` is a prompt no longer in the folder, whose
 /// session is gone.
-pub(crate) const LISTING: &str = "files.json";
+pub const LISTING: &str = "files.json";
 
 fn is_listing(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == LISTING)
@@ -1037,7 +1037,7 @@ impl ExportParser for Listing {
 }
 
 pub mod assets;
-pub mod drive;
+pub mod drive_attachments;
 
 #[cfg(test)]
 mod tests;
