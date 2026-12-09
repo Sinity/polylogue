@@ -161,12 +161,14 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
         json!([{
             "path": source,
             "used": 6,
-            "skipped": 1,
-            "unreadable": 2,
-            "skipped_reasons": {"response: unrecognized Grok sender; authorship was not assigned": 1},
+            "skipped": 0,
+            // docs/capture.md, a bad record is not a bad file: a message
+            // whose role its reader does not know is unreadable.
+            "unreadable": 3,
             "unreadable_reasons": {
                 "response: Grok message is not a supplied string": 1,
                 "response: Grok response is not an object": 1,
+                "response: unknown role unrecognized": 1,
             },
         }])
     );
