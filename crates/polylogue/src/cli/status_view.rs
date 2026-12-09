@@ -500,6 +500,31 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         } else {
             lines.push("search has caught up with text available so far".into());
         }
+        let log = &store.index_log;
+        if log.largest_log_bytes > 0 {
+            lines.push(format!(
+                "index log: largest {} after a commit",
+                bytes(log.largest_log_bytes)
+            ));
+        }
+        if log.copies_stopped_short > 0 {
+            lines.push(format!(
+                "index log: {} copies stopped short by a reader",
+                count_words(log.copies_stopped_short)
+            ));
+        }
+        if log.truncations_refused > 0 {
+            lines.push(format!(
+                "index log: {} truncations refused by a reader",
+                count_words(log.truncations_refused)
+            ));
+        }
+        if log.held_seconds > 0.0 {
+            lines.push(format!(
+                "index log: writing held {:.0} s until the log was truncated",
+                log.held_seconds
+            ));
+        }
     } else if let Some(error) = &status.totals_error {
         lines.push(view.error(&format!("totals unavailable: {error}")));
     }

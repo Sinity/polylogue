@@ -74,6 +74,14 @@ pub struct WriterRecord {
     pub checkpoints: u64,
     pub checkpoint_pages: u64,
     pub checkpoint_time: Duration,
+    /// Copies a reader on an earlier state of the log stopped short of its
+    /// end, wholly copied logs a reader kept from being truncated, the
+    /// largest log a batch left, and how long the writer held its work
+    /// back for a log past [`crate::archive::LOG_LIMIT_BYTES`].
+    pub copies_stopped_short: u64,
+    pub truncations_refused: u64,
+    pub largest_log_bytes: u64,
+    pub log_held: Duration,
 }
 
 static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
@@ -105,6 +113,10 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     checkpoints: 0,
     checkpoint_pages: 0,
     checkpoint_time: Duration::ZERO,
+    copies_stopped_short: 0,
+    truncations_refused: 0,
+    largest_log_bytes: 0,
+    log_held: Duration::ZERO,
 });
 
 /// The writer's work since the process started.
@@ -125,7 +137,8 @@ impl WriterRecord {
              commit {:.3} s; content groups decoded on the writer {} ({:.2} per message), \
              for summaries {}; {} folds read {} session rows; \
              {} borrowed folds read {} rows; \
-             {} checkpoints copied {} pages in {:.3} s; \
+             {} checkpoints copied {} pages in {:.3} s, {} stopped short by a reader, \
+             {} truncations refused by a reader, largest log {} bytes, work held {:.3} s for the log; \
              pages by transaction: {} in {} batches, {} in {} of summaries alone, \
              {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
              batches ended by: {} a reader, {} a request, {} a sender, {} nothing coming, \
@@ -159,6 +172,10 @@ impl WriterRecord {
             self.checkpoints,
             self.checkpoint_pages,
             self.checkpoint_time.as_secs_f64(),
+            self.copies_stopped_short,
+            self.truncations_refused,
+            self.largest_log_bytes,
+            self.log_held.as_secs_f64(),
             self.pages_by[0],
             self.commits_by[0],
             self.pages_by[1],
@@ -357,11 +374,29 @@ pub(crate) fn folded(rows: u64) {
 }
 
 /// Records one checkpoint of the index's log.
-pub(super) fn checkpointed(pages: u64, time: Duration) {
+pub(super) fn checkpointed(pages: u64, time: Duration, stopped_short: bool) {
     let mut record = RECORD.locked();
     record.checkpoints += 1;
     record.checkpoint_pages += pages;
     record.checkpoint_time += time;
+    record.copies_stopped_short += u64::from(stopped_short);
+}
+
+/// A reader kept a wholly copied log from being truncated.
+pub(super) fn truncation_refused() {
+    RECORD.locked().truncations_refused += 1;
+}
+
+/// A batch committed leaving a log of `bytes`.
+pub(super) fn log_left(bytes: u64) {
+    let mut record = RECORD.locked();
+    record.largest_log_bytes = record.largest_log_bytes.max(bytes);
+}
+
+/// The writer held its work back for `time` until a log past the limit
+/// was truncated.
+pub(super) fn log_held(time: Duration) {
+    RECORD.locked().log_held += time;
 }
 
 /// The pages `conn` has written to its database files since the counter was

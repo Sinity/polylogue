@@ -134,6 +134,7 @@ impl MemoryBudget {
 #[derive(Debug, Clone)]
 pub struct Archive {
     memory: MemoryBudget,
+    index_log: std::sync::Arc<IndexLogLimit>,
     pub root: PathBuf,
     /// Every path under the archive home ([`crate::paths`]).
     pub paths: crate::paths::HomePaths,
@@ -171,6 +172,13 @@ impl Archive {
     }
     pub fn with_memory_budget(mut self, budget: MemoryBudget) -> Self {
         self.memory = budget;
+        self
+    }
+    pub fn index_log_limit(&self) -> IndexLogLimit {
+        *self.index_log
+    }
+    pub fn with_index_log_limit(mut self, limit: IndexLogLimit) -> Self {
+        self.index_log = std::sync::Arc::new(limit);
         self
     }
 
@@ -230,6 +238,7 @@ impl Archive {
     pub fn at(root: &Path) -> Self {
         Self {
             memory: MemoryBudget::default(),
+            index_log: std::sync::Arc::default(),
             root: root.to_path_buf(),
             paths: crate::paths::HomePaths::of(root),
             read_scope: crate::read::scope::state(root),
@@ -568,19 +577,38 @@ pub(crate) fn copy_and_truncate_log(
 /// readers.
 pub(crate) const LOG_RESTART_BYTES: u64 = 64 << 20;
 pub(crate) const LOG_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// The log size past which the index writer's copy waits for readers still
-/// on an earlier state of the log ([`LOG_RESTART_WAIT`] each). Below it a
-/// copy takes what no reader holds and returns at once: the writer holds its
-/// work back for the copy, so a copy that waited for readers would stop
-/// every worker for as long as another thread's read lasts. Past it each
-/// copy waits at most [`LOG_RESTART_WAIT`] and the writer then goes on, so
-/// its batches are spaced by up to that wait; a reader that outlasts it (a
-/// query run with no deadline) leaves the log growing by every commit until
-/// it ends. The log is then copied and started over after the next commit,
-/// and cut back to [`WAL_FILE_LIMIT`] when the writer is idle. A large log
-/// costs its disk space, its shared-memory index (32 KiB per 4,096 pages),
-/// and, after a crash, a read of the whole log when the index next opens.
+/// The index log size past which the index writer's copies wait for readers
+/// still on an earlier state of the log ([`LOG_RESTART_WAIT`] each) and the
+/// writer holds its work back until the log is truncated ([`IndexLogLimit`]).
+/// Below it a copy takes what no reader holds and returns at once: the writer
+/// holds its work back for the copy, so a copy that waited for readers would
+/// stop every worker for as long as another thread's read lasts.
 pub(crate) const LOG_LIMIT_BYTES: u64 = 1 << 30;
+
+/// When the index writer copies its write-ahead log into the index (once a
+/// commit leaves `copy_after` bytes of it) and when it holds its work back
+/// for it: while the log stays past `bytes` after a copy (a reader on an earlier state of
+/// it kept the copy from its end or from truncating it), for at most
+/// `hold`, after which it goes on writing (docs/architecture.md, index
+/// commits). A large log costs its disk space, its shared-memory index
+/// (32 KiB per 4,096 pages), a longer copy and, after a crash, a read of the
+/// whole log when the index next opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexLogLimit {
+    pub copy_after: u64,
+    pub bytes: u64,
+    pub hold: std::time::Duration,
+}
+
+impl Default for IndexLogLimit {
+    fn default() -> Self {
+        Self {
+            copy_after: LOG_RESTART_BYTES,
+            bytes: LOG_LIMIT_BYTES,
+            hold: std::time::Duration::from_secs(60),
+        }
+    }
+}
 
 /// How long an archive writer waits with nothing to do before it truncates
 /// its write-ahead log (docs/operations.md, idle and steady-state work).

@@ -522,6 +522,36 @@ pub struct Store {
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<polylogue_store::index::file::IndexStart>,
+    /// How the index writer's write-ahead log fared since the daemon started.
+    #[serde(default)]
+    pub index_log: IndexLog,
+}
+
+/// The index writer's write-ahead log since the daemon started
+/// (docs/architecture.md, index commits): what readers kept from being
+/// copied into the index and truncated, and what that cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IndexLog {
+    /// Copies of the log a reader on an earlier state of it stopped short.
+    pub copies_stopped_short: u64,
+    /// Wholly copied logs a reader kept from being truncated.
+    pub truncations_refused: u64,
+    /// The largest log a committed batch left, in bytes.
+    pub largest_log_bytes: u64,
+    /// Seconds the writer held its work back until the log, past its limit,
+    /// was truncated.
+    pub held_seconds: f64,
+}
+
+impl IndexLog {
+    fn of(record: &polylogue_store::writer::WriterRecord) -> Self {
+        Self {
+            copies_stopped_short: record.copies_stopped_short,
+            truncations_refused: record.truncations_refused,
+            largest_log_bytes: record.largest_log_bytes,
+            held_seconds: record.log_held.as_secs_f64(),
+        }
+    }
 }
 
 /// The last scan on one machine.
@@ -575,6 +605,7 @@ impl Store {
             search_pending: store.search_pending,
             search_pending_is_minimum: store.search_pending_is_minimum,
             summaries_pending: store.summaries_pending,
+            index_log: IndexLog::of(&polylogue_store::writer::record()),
             file_walks: store
                 .file_walks
                 .into_iter()

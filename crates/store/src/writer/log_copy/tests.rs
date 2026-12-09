@@ -49,7 +49,7 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     assert!(!whole.busy);
     assert!(whole.log > 0);
     assert!(whole.whole());
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&writer, Duration::ZERO).unwrap());
     assert_eq!(log_size(&dir), 0);
 
     // The next commit appends to the empty log.
@@ -82,7 +82,7 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     let after = copy(&copier, Duration::ZERO).unwrap();
     assert!(!after.busy);
     assert_eq!((after.log, after.frames), (grown.log, grown.log));
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&writer, Duration::ZERO).unwrap());
     assert_eq!(log_size(&dir), 0);
 }
 
@@ -103,14 +103,14 @@ fn a_wholly_copied_log_a_reader_is_on_is_truncated_once_it_has_gone() {
     let size = log_size(&dir);
     assert!(size > 0);
     // While the reader stays, the writer's attempt leaves the log.
-    assert!(!super::truncate_copied(&writer).unwrap());
+    assert!(!super::truncate_copied(&writer, Duration::ZERO).unwrap());
     assert_eq!(log_size(&dir), size);
     let count: i64 = reader
         .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 50);
     reader.execute_batch("COMMIT").unwrap();
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&writer, Duration::ZERO).unwrap());
     assert_eq!(log_size(&dir), 0);
     let count: i64 = reader
         .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
@@ -152,7 +152,7 @@ fn the_writer_keeps_its_page_cache_across_the_truncation() {
     scan(&writer);
     cache_misses(&writer);
     assert!(copy(&copier, Duration::ZERO).unwrap().whole());
-    assert!(super::truncate_copied(&writer).unwrap());
+    assert!(super::truncate_copied(&writer, Duration::ZERO).unwrap());
     scan(&writer);
     assert_eq!(cache_misses(&writer), 0);
 
@@ -162,7 +162,7 @@ fn the_writer_keeps_its_page_cache_across_the_truncation() {
     scan(&writer);
     cache_misses(&writer);
     assert!(copy(&copier, Duration::ZERO).unwrap().whole());
-    assert!(super::truncate_copied(&copier).unwrap());
+    assert!(super::truncate_copied(&copier, Duration::ZERO).unwrap());
     scan(&writer);
     assert!(cache_misses(&writer) > 100);
 }

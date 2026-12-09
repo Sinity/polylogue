@@ -683,26 +683,34 @@ log at 64 MiB or more (of a batch, or of the replacements of chains parsed
 again, which come with no batch between them), a thread copies the whole log
 into the index file while the writer holds back the work nobody waits for,
 those replacements among it; nothing is written to the log during the copy,
-so each page in it is copied once, and the wholly copied log is truncated,
-so the next batch or replacement appends to an empty file. Writing a large
-log again from its start in place would read it back from the drive once it
-has left memory: a frame (a page and its header) never covers whole pages of
-the file, so each write fills part of a page the file system must read
-first. A reader still on the copied log keeps it from being truncated; the
-writer tries again before it next writes, and while such a reader stays the
-next batch appends to the log. Work
-somebody waits for is written during a copy all the same, and the log then
-starts over after a later batch. A reader still on an earlier state of the
-log keeps the copy from reaching its end: the copy takes what no reader
-holds and returns without waiting, since the writer and every worker behind
-it wait for the copy, and the log starts over after a later copy. Once the
-log holds 1 GiB each copy waits up to two seconds for those readers, which
-spaces the writer's batches by up to that wait; a reader that lasts longer
-(a query run with no deadline) leaves the log growing by every commit until
-it ends, and the log is copied and started over after the next commit once
-it has. Polylogue does not end such a reader. Each full-text file's thread
-copies its own log on its own thread and truncates it (a TRUNCATE copy)
-with the same two-second wait, which holds back only its own work.
+so each page in it is copied once, and the writer then truncates the wholly
+copied log on its own connection, so the next batch or replacement appends
+to an empty file. Writing a large log again from its start in place would
+read it back from the drive once it has left memory: a frame (a page and its
+header) never covers whole pages of the file, so each write fills part of a
+page the file system must read first. The copy thread does not truncate:
+starting the log over rewrites its header, and a connection that finds the
+header rewritten by another drops its whole page cache. The truncation waits
+up to 250 ms for readers still on the log; readers that begin after a whole
+copy read the index file and never block it. Work somebody waits for is
+written during a copy all the same, and the log is then truncated after a
+later copy. A reader still on an earlier state of the log keeps the copy
+from reaching its end: the copy takes what no reader holds and returns
+without waiting, since the writer and every worker behind it wait for the
+copy, and the log is truncated after a later copy. Once the log holds 1 GiB
+the writer goes on holding back the work nobody waits for, and copies
+again, each copy waiting up to two seconds for those readers, until the log
+is wholly copied and truncated: the log then stays under 1 GiB plus one
+batch and the work somebody waits for. The readers it waits for are summary
+folds and search batches, which hold their state for seconds and never wait
+for the writer meanwhile, and queries. After a minute the writer goes on
+and logs why; a reader that lasts longer (a query run with no deadline)
+leaves the log growing by every commit until it ends. Polylogue does not
+end such a reader. The writer counts copies a reader stopped short,
+truncations a reader refused, the largest log a batch left and the time it
+held its work for the log. Each full-text file's thread copies its own log
+on its own thread and truncates it (a TRUNCATE copy) with the same
+two-second wait, which holds back only its own work.
 
 **The archive files inside a batch.** The writer's connection has
 `inputs.db` and `authored.db` attached, and a transaction that reads an
