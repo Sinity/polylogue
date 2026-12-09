@@ -448,11 +448,11 @@ pub fn serve(
     if let Some(stopped) = super::storage_stop::this_boot(&startup.config.paths, root) {
         return Err(ServeFailure::Start(std::io::Error::other(stopped)));
     }
+    let phase = super::phase::path(&startup.config.paths.socket(root));
+    super::phase::remember_previous_run(&phase);
     let supervisor =
         super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
-    supervisor
-        .progress()
-        .publish_at(super::phase::path(&startup.config.paths.socket(root)));
+    supervisor.progress().publish_at(phase);
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
     // Held until the daemon has stopped: the spools belong to one archive.

@@ -7,6 +7,7 @@ fn record(phase: Phase, process: ProcessIdentity, failure: Option<&str>) -> Reco
         step: Some("opening the readers".into()),
         process,
         failure: failure.map(str::to_owned),
+        end: None,
     }
 }
 
@@ -97,10 +98,54 @@ fn a_published_phase_is_read_back_whole() {
         Phase::Opening,
         Some("starting the writers"),
         None,
+        None,
     )
     .unwrap();
     let read = current(&path(&socket)).unwrap().unwrap();
     assert_eq!(read.phase, Phase::Opening);
     assert_eq!(read.step.as_deref(), Some("starting the writers"));
     assert_eq!(read.process, this_process());
+}
+
+/// The next start reads how the previous run ended from what it last
+/// published: its recorded end, a storage failure, or, for a run that
+/// claimed a phase and recorded no end, `unknown`; nothing when nothing was
+/// published (operations.md, how each run ended).
+#[test]
+fn the_previous_run_ended_as_its_last_record_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    assert_eq!(ended(&path(&socket)), None);
+    let gone = ProcessIdentity {
+        start: this_process().start + 1,
+        ..this_process()
+    };
+    write(&socket, &record(Phase::Serving, gone.clone(), None));
+    assert_eq!(ended(&path(&socket)), Some(RunEnd::Unknown));
+    write(
+        &socket,
+        &record(
+            Phase::StoppedForStorage,
+            gone.clone(),
+            Some("disk sync failed"),
+        ),
+    );
+    assert_eq!(
+        ended(&path(&socket)),
+        Some(RunEnd::Failed {
+            kind: "io".into(),
+            message: "disk sync failed".into()
+        })
+    );
+    let refused = RunEnd::Refused {
+        reason: "authored.db is format 4".into(),
+    };
+    write(
+        &socket,
+        &Record {
+            end: Some(refused.clone()),
+            ..record(Phase::Ended, gone, None)
+        },
+    );
+    assert_eq!(ended(&path(&socket)), Some(refused));
 }

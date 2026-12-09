@@ -223,7 +223,7 @@ impl Progress {
     /// clients then report the daemon as they find it.
     pub(crate) fn publish(&self, phase: super::phase::Phase, step: Option<&str>) {
         if let Some(path) = self.1.get()
-            && let Err(error) = super::phase::publish(path, phase, step, None)
+            && let Err(error) = super::phase::publish(path, phase, step, None, None)
         {
             polylogue_store::log!(
                 warning,

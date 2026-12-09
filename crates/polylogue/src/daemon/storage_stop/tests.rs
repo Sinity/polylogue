@@ -43,6 +43,7 @@ fn a_failure_from_another_boot_does_not_refuse() {
             start: 1,
         },
         failure: Some(failure(root.path()).to_string()),
+        end: None,
     };
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(this_boot(&paths, root.path()).is_none());

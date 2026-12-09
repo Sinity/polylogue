@@ -589,3 +589,38 @@ fn a_relaunched_server_without_its_handed_over_session_exits() {
         "{stderr}"
     );
 }
+
+/// Status shows how the daemon's previous run ended: `unknown` after one
+/// that was killed, `clean` after one stopped by a signal; and the build
+/// revision beside the version (operations.md, how each run ended).
+#[test]
+fn status_shows_how_the_previous_run_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let previous = |env: &crate::Fixture| {
+        let out = cli(env, &["--json", "status"]);
+        assert!(out.status.success(), "{out:?}");
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        answer["value"]["previous_run"].clone()
+    };
+    let first = start_daemon(&env);
+    assert_eq!(previous(&env), Value::Null);
+    // Killed: it recorded no end.
+    drop(first);
+    let mut second = start_daemon(&env);
+    assert_eq!(previous(&env), json!({"end": "unknown"}));
+    // SAFETY: kill takes scalar arguments.
+    #[allow(unsafe_code)]
+    let signalled = unsafe { libc::kill(second.0.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(signalled, 0);
+    assert!(second.0.wait().unwrap().success());
+    let _third = start_daemon(&env);
+    assert_eq!(previous(&env), json!({"end": "clean"}));
+    let out = cli(&env, &["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(" · previous run clean · "), "{text}");
+}

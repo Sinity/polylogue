@@ -122,3 +122,61 @@ fn a_recorded_storage_failure_decides_the_exit_however_the_run_ended() {
         assert_eq!(end.exit_code(), 74);
     }
 }
+
+/// How each way a run ends is recorded for the next start's status
+/// (docs/operations.md, how each run ended): nothing where another daemon
+/// runs or a storage failure is kept for the boot.
+#[test]
+fn each_way_a_run_ends_is_recorded_for_the_next_start() {
+    use crate::protocol::status::RunEnd;
+    let refused = polylogue_store::StoreError::OtherFormat {
+        database: "inputs",
+        found: 1,
+    };
+    let refused_text = refused.to_string();
+    let ways = [
+        (Ok(None), Some(RunEnd::Clean)),
+        (
+            Ok(Some(idle(&["read input: synthetic"]))),
+            Some(RunEnd::Clean),
+        ),
+        (
+            Err(ServeFailure::Run(std::io::Error::other(
+                "synthetic worker failure",
+            ))),
+            Some(RunEnd::Failed {
+                kind: "io".into(),
+                message: "synthetic worker failure".into(),
+            }),
+        ),
+        (
+            Err(ServeFailure::Start(std::io::Error::other(refused))),
+            Some(RunEnd::Refused {
+                reason: refused_text,
+            }),
+        ),
+        (
+            Err(ServeFailure::Start(std::io::Error::other(
+                polylogue_store::StoreError::Locked {
+                    path: "/home/op/archive".into(),
+                    holder: Some(41),
+                },
+            ))),
+            None,
+        ),
+        (
+            Err(ServeFailure::Start(std::io::Error::other(
+                crate::daemon::storage_stop::StorageStopped("refusing to start".into()),
+            ))),
+            None,
+        ),
+    ];
+    for (served, recorded) in ways {
+        assert_eq!(DaemonEnd::of(&served, None).recorded(&served), recorded);
+    }
+    let stopped = Ok(None);
+    assert_eq!(
+        DaemonEnd::of(&stopped, Some(failure())).recorded(&stopped),
+        None
+    );
+}

@@ -41,6 +41,7 @@ pub(crate) fn remember(paths: &crate::config::Paths, root: &Path, failure: &Stor
         super::phase::Phase::StoppedForStorage,
         None,
         Some(failure.to_string()),
+        None,
     ) {
         polylogue_store::log!(
             error,
