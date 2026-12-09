@@ -339,8 +339,8 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
 }
 
 /// An answer whose value does not decode as its operation's declared type:
-/// the daemon that answered was built from other sources whose reply
-/// changed shape under the same socket protocol version.
+/// the daemon that answered was built from other sources, though its
+/// socket protocol identity matched.
 pub fn protocol_mismatch(operation: &str, error: impl std::fmt::Display) -> Failure {
     failure(
         polylogue_model::Code::DaemonProtocolMismatch,

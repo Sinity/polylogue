@@ -402,6 +402,9 @@ fn deadline_ms(context: &RequestContext<RoleServer>) -> Option<i64> {
 
 struct Server {
     target: Target,
+    /// This process relaunched as the installed program: a daemon that
+    /// still speaks another protocol is not the installed build.
+    relaunched: bool,
 }
 
 impl ServerHandler for Server {
@@ -451,6 +454,29 @@ impl ServerHandler for Server {
             tool_call_id,
         )
         .await;
+        let answer = match answer {
+            Ok((_, structured, _))
+                if self.relaunched
+                    && structured["error"]["code"]
+                        == polylogue_model::Code::DaemonProtocolMismatch.as_str() =>
+            {
+                let daemon = structured["error"]["reason"]["fields"]["daemon"]
+                    .as_str()
+                    .unwrap_or("not recorded")
+                    .to_owned();
+                let failure =
+                    crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled {
+                        daemon,
+                    });
+                Ok((
+                    error_text(&failure),
+                    serde_json::to_value(Answer::<Value>::error(failure))
+                        .expect("failure serializes"),
+                    true,
+                ))
+            }
+            answer => answer,
+        };
         Ok(tool_result(answer).into())
     }
 
@@ -531,26 +557,31 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         } else {
             item
         };
-        let refused = relaunching.is_some() && relaunch::refused_as_older(&message);
-        let writing = relaunching
+        // A server relaunched once does not relaunch again: what it gets
+        // refused, the server writes (as the daemon not being the installed
+        // build).
+        let refused = relaunching
             .as_ref()
-            .filter(|_| !refused)
-            .map(|relaunching| relaunching.writes.start());
+            .is_some_and(|relaunching| !relaunching.relaunch.relaunched)
+            && relaunch::refused_as_another_build(&message);
         // Not written until awaited.
         let write = self.inner.send(item);
         async move {
-            let mut writing = writing;
-            if let Some(relaunching) = relaunching.as_ref().filter(|_| refused) {
-                // A reply already given to the transport is written before
-                // the process is replaced; the refused request is handed
-                // over unanswered.
-                relaunching.writes.all_written().await;
-                let why = relaunch::replace(&relaunching.relaunch, &relaunching.session);
-                eprintln!(
-                    "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
-                );
-                writing = Some(relaunching.writes.start());
-            }
+            let writing = match &relaunching {
+                Some(relaunching) if refused => {
+                    // Every reply already admitted is written first; none is
+                    // admitted after, so its request is handed over instead.
+                    relaunching.writes.hold_for_relaunch().await;
+                    let why = relaunch::replace(&relaunching.relaunch, &relaunching.session);
+                    relaunching.writes.abandon_relaunch();
+                    eprintln!(
+                        "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
+                    );
+                    Some(relaunching.writes.admit().await)
+                }
+                Some(relaunching) => Some(relaunching.writes.admit().await),
+                None => None,
+            };
             let written = write.await;
             if let (Some(relaunching), Some(id), true) = (&relaunching, &id, written.is_ok()) {
                 relaunch::answered(&relaunching.session, id);
@@ -604,7 +635,14 @@ where
         started: false,
         relaunch,
     };
-    let running = match (Server { target }).serve_with_ct(transport, ended).await {
+    let server = Server {
+        target,
+        relaunched: transport
+            .relaunch
+            .as_ref()
+            .is_some_and(|relaunching| relaunching.relaunch.relaunched),
+    };
+    let running = match server.serve_with_ct(transport, ended).await {
         Ok(running) => running,
         // A client that leaves before initializing ends the session normally.
         Err(ServerInitializeError::ConnectionClosed(_) | ServerInitializeError::Cancelled) => {

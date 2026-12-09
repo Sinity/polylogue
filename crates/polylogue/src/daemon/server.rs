@@ -307,7 +307,7 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         if line.trim().is_empty() {
             continue;
         }
-        // A client of another protocol version is refused by its version
+        // A client of another protocol is refused by its protocol identity
         // before its request is decoded.
         let incoming = match crate::protocol::wire::incoming(line) {
             Ok(incoming) => incoming,

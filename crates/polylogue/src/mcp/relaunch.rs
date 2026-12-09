@@ -2,10 +2,10 @@
 //! with the installed program, inside the session its client already
 //! holds (docs/agents.md, MCP server). A process keeps the binary it was
 //! started with, so an agent session's MCP server outlives an activation;
-//! the daemon then refuses its requests by their socket protocol version
-//! with `client_older_than_daemon`, before reading them. Instead of writing
-//! that refusal, the server waits until every reply it has already given
-//! the transport is written, then executes the program its environment
+//! the daemon then refuses its requests by their socket protocol, before
+//! reading them. Instead of writing that refusal, the server stops admitting
+//! replies to its output once every reply already admitted is written (a
+//! later one is not written, and its request is handed over), then executes the program its environment
 //! names now (`polylogue` on its `PATH`, or `POLYLOGUE_MCP_COMMAND`),
 //! keeping its standard input and output, and hands the new process what
 //! continues the session through an inherited memory file: the client's
@@ -14,8 +14,9 @@
 //! them, which the daemon did not read), and the input bytes read but not
 //! yet parsed. The new process answers that `initialize` to nobody, tells
 //! the client its tools may have changed, and answers the requests. It
-//! relaunches at most once; a server that cannot relaunch, or was already
-//! relaunched, writes the refusal. A relaunched process that cannot read
+//! relaunches at most once: a server that cannot relaunch writes the
+//! refusal, and one already relaunched, being the installed program, says
+//! the daemon is not the installed build. A relaunched process that cannot read
 //! what was handed over exits with the reason on standard error, so the
 //! client reports a stopped server rather than waiting on its requests.
 //!
@@ -29,7 +30,6 @@ use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use tokio::io::unix::AsyncFd;
@@ -261,9 +261,9 @@ impl AsyncRead for Input {
 }
 
 /// Whether `message`, about to be written, is a tool result the daemon
-/// refused because this process is older than it.
-pub(super) fn refused_as_older(message: &Value) -> bool {
-    message["result"]["structuredContent"]["error"]["reason"]["name"] == "client_older_than_daemon"
+/// refused because this process is another build than it.
+pub(super) fn refused_as_another_build(message: &Value) -> bool {
+    message["result"]["structuredContent"]["error"]["code"] == "daemon_protocol_mismatch"
 }
 
 /// Notes that the request `id` is answered.
@@ -272,40 +272,82 @@ pub(super) fn answered(session: &Mutex<Session>, id: &Value) {
     session.pending.retain(|(pending, _)| pending != id);
 }
 
-/// The replies given to the transport and not yet written.
+/// The replies being written, and whether the process is about to be
+/// replaced. A reply is admitted to the output only while no relaunch is
+/// under way, and a relaunch begins only when no reply is being written;
+/// both are decided under one lock, so no reply starts between the last
+/// check and the exec. A reply that waits for admission is not written by
+/// this process: its request is still unanswered and is handed over.
 #[derive(Debug, Default)]
 pub(super) struct Writes {
-    unwritten: AtomicUsize,
-    written: tokio::sync::Notify,
+    state: Mutex<WriteState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct WriteState {
+    unwritten: usize,
+    relaunching: bool,
 }
 
 /// One reply being written; dropped once it is.
 pub(super) struct Writing(Arc<Writes>);
 
 impl Writes {
-    pub(super) fn start(self: &Arc<Self>) -> Writing {
-        self.unwritten.fetch_add(1, Ordering::SeqCst);
+    fn state(&self) -> std::sync::MutexGuard<'_, WriteState> {
+        self.state
+            .lock()
+            .expect("the write state lock is not poisoned")
+    }
+
+    /// Waits until `ready` holds for the state, then applies `then` under
+    /// the same lock.
+    async fn when(&self, ready: impl Fn(&WriteState) -> bool, then: impl FnOnce(&mut WriteState)) {
+        let mut then = Some(then);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.state();
+                if ready(&state) {
+                    if let Some(then) = then.take() {
+                        then(&mut state);
+                    }
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// Admits one reply to the output once no relaunch is under way.
+    pub(super) async fn admit(self: &Arc<Self>) -> Writing {
+        self.when(|state| !state.relaunching, |state| state.unwritten += 1)
+            .await;
         Writing(Arc::clone(self))
     }
 
-    /// Returns once no reply is being written.
-    pub(super) async fn all_written(&self) {
-        loop {
-            let written = self.written.notified();
-            tokio::pin!(written);
-            written.as_mut().enable();
-            if self.unwritten.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            written.await;
-        }
+    /// Waits until no reply is being written and stops admitting more.
+    pub(super) async fn hold_for_relaunch(&self) {
+        self.when(
+            |state| state.unwritten == 0,
+            |state| state.relaunching = true,
+        )
+        .await;
+    }
+
+    /// The relaunch did not happen: replies are admitted again.
+    pub(super) fn abandon_relaunch(&self) {
+        self.state().relaunching = false;
+        self.changed.notify_waiters();
     }
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        self.0.unwritten.fetch_sub(1, Ordering::SeqCst);
-        self.0.written.notify_waiters();
+        self.0.state().unwritten -= 1;
+        self.0.changed.notify_waiters();
     }
 }
 

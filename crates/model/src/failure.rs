@@ -453,15 +453,24 @@ reasons! {
     /// The daemon's published phase cannot be read.
     DaemonPhaseUnreadable "daemon_phase_unreadable" => NotRunning { problem: String }
         "no daemon answers, and its published phase cannot be read: {problem}";
-    /// The client speaks an earlier socket protocol than the daemon (a
-    /// client that names none speaks the earliest): it is a build from
-    /// before the daemon's, such as an MCP server an agent session started
-    /// before an activation.
-    ClientOlderThanDaemon "client_older_than_daemon" => DaemonProtocolMismatch { client: u32, daemon: u32 }
-        "this client is an older build than the daemon (socket protocol {client}, the daemon's {daemon}); start the client again: reconnect the MCP server (in Claude Code, /mcp), or run the command again";
-    /// The client speaks a later socket protocol than the daemon.
-    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch { client: u32, daemon: u32 }
-        "the daemon is an older build than this client (socket protocol {daemon}, the client's {client}); it is replaced at the operator's next activation";
+    /// The request names no socket protocol: the client is a build from
+    /// before protocol identities, such as an MCP server an agent session
+    /// started before an activation.
+    ClientOlderThanDaemon "client_older_than_daemon" => DaemonProtocolMismatch {}
+        "this client is an older build than the daemon; start the client again: reconnect the MCP server (in Claude Code, /mcp), or run the command again";
+    /// The client and the daemon speak different socket protocols; which is
+    /// older is not known.
+    OtherBuild "other_build" => DaemonProtocolMismatch { client: String, daemon: String }
+        "this client (revision {client}) and the daemon (revision {daemon}) are different builds whose requests and replies differ; run the installed client again (an MCP server: reconnect it, in Claude Code with /mcp), and if this is the installed client, the daemon is replaced at the operator's next activation";
+    /// The daemon predates protocol identities and refused the field that
+    /// names one.
+    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch {}
+        "the daemon is an older build than this client; it is replaced at the operator's next activation";
+    /// An MCP server that relaunched as the installed program still speaks
+    /// another protocol than the daemon: the daemon is not the installed
+    /// build.
+    DaemonNotInstalled "daemon_not_installed" => DaemonProtocolMismatch { daemon: String }
+        "the daemon (revision {daemon}) is not the installed build; it is replaced at the operator's next activation";
     NativeVersionMismatch "native_version_mismatch" => Refused { version: Option<u64> }
         "the browser host needs version 2; reload the extension";
     NativeMessageInvalid "native_message_invalid" => BadRequest { problem: String }

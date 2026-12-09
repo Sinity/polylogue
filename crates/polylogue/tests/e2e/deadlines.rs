@@ -50,10 +50,11 @@ fn answer(
             serde_json::from_value(envelope.as_object_mut().unwrap().remove("caller").unwrap())
                 .unwrap();
         assert!(!caller.controlling_terminal);
-        assert_eq!(
-            envelope.as_object_mut().unwrap().remove("protocol"),
-            Some(polylogue_model::SOCKET_PROTOCOL.into())
-        );
+        // This build's socket protocol identity, and its revision when
+        // the build recorded one.
+        let protocol = envelope.as_object_mut().unwrap().remove("protocol");
+        assert_eq!(protocol.and_then(|p| p.as_str().map(str::len)), Some(16));
+        envelope.as_object_mut().unwrap().remove("revision");
         let request: command_surface::RunnableRequest = serde_json::from_value(envelope).unwrap();
         assert_eq!(request.deadline, expected_deadline);
         if request.operation == "rows" {

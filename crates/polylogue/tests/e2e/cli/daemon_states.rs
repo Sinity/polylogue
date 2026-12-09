@@ -1,7 +1,7 @@
 //! How every client describes a daemon it cannot use (operations.md, the
 //! daemon's states): by the one reason the daemon's published phase gives,
-//! and, for a client of another socket protocol version, by the daemon's
-//! refusal naming which side is the older build.
+//! and, for a client of another socket protocol, by the daemon's refusal
+//! naming the builds and what replaces the older.
 
 use super::query_surfaces::Mcp;
 use super::*;
@@ -186,13 +186,13 @@ fn socket_answer_to(env: &crate::Fixture, line: &Value) -> Value {
     serde_json::to_value(super::socket_answer(socket)).unwrap()
 }
 
-/// The daemon serves a request of its own socket protocol version and
-/// refuses one of another before decoding it, naming which side is the
-/// older build; a request naming no version is from a build older than
-/// versions (interfaces.md, the socket protocol). No sentence asks anyone
-/// to restart the daemon.
+/// The daemon serves a request of its own socket protocol, and one of a
+/// client that ignores fields it does not know; it refuses another
+/// protocol before decoding the request, naming both revisions, and a
+/// request naming none as an older client's (interfaces.md, the socket
+/// protocol). No sentence asks anyone to restart the daemon.
 #[test]
-fn the_daemon_refuses_a_client_of_another_protocol_version_by_the_version() {
+fn the_daemon_refuses_a_client_of_another_protocol_by_its_identity() {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::new(
         &dir.path().join("archive"),
@@ -200,8 +200,7 @@ fn the_daemon_refuses_a_client_of_another_protocol_version_by_the_version() {
         &dir.path().join("config"),
     );
     let _daemon = start_daemon(&env);
-    let current = polylogue_model::SOCKET_PROTOCOL;
-    let status = |protocol: Option<u32>| {
+    let status = |protocol: Option<&str>| {
         let mut line = json!({"operation":"status","arguments":{},"request_id":"protocol-check"});
         if let Some(protocol) = protocol {
             line["protocol"] = protocol.into();
@@ -216,43 +215,105 @@ fn the_daemon_refuses_a_client_of_another_protocol_version_by_the_version() {
             error["message"].as_str().unwrap().to_owned(),
         )
     };
-    let older = |client: u32| {
+    assert_eq!(
+        refusal(&socket_answer_to(&env, &status(None))),
         (
-            json!({"name":"client_older_than_daemon","fields":{"client":client,"daemon":current}}),
-            format!(
-                "this client is an older build than the daemon (socket protocol {client}, the daemon's {current}); start the client again: reconnect the MCP server (in Claude Code, /mcp), or run the command again"
-            ),
+            json!({"name":"client_older_than_daemon","fields":{}}),
+            "this client is an older build than the daemon; start the client again: reconnect the MCP server (in Claude Code, /mcp), or run the command again".to_owned()
         )
-    };
-    assert_eq!(refusal(&socket_answer_to(&env, &status(None))), older(0));
-    assert_eq!(
-        refusal(&socket_answer_to(&env, &status(Some(current - 1)))),
-        older(current - 1)
     );
-    // A later client's request need not decode as this build's.
-    let later = json!({"protocol": current + 1, "operation": {"a later shape": true}});
+    // Another build's request need not decode as this build's.
+    let other = json!({"protocol": "0123456789abcdef", "revision": "a1b2c3d", "operation": {"another shape": true}});
+    let (reason, sentence) = refusal(&socket_answer_to(&env, &other));
+    let daemon = reason["fields"]["daemon"].as_str().unwrap().to_owned();
     assert_eq!(
-        refusal(&socket_answer_to(&env, &later)),
+        (reason, sentence),
         (
-            json!({"name":"daemon_older_than_client","fields":{"client":current + 1,"daemon":current}}),
+            json!({"name":"other_build","fields":{"client":"a1b2c3d","daemon":daemon}}),
             format!(
-                "the daemon is an older build than this client (socket protocol {current}, the client's {}); it is replaced at the operator's next activation",
-                current + 1
+                "this client (revision a1b2c3d) and the daemon (revision {daemon}) are different builds whose requests and replies differ; run the installed client again (an MCP server: reconnect it, in Claude Code with /mcp), and if this is the installed client, the daemon is replaced at the operator's next activation"
             ),
         )
     );
-    let served = socket_answer_to(&env, &status(Some(current)));
+    for protocol in [super::protocol(&env), "ignores_unknown_fields"] {
+        let served = socket_answer_to(&env, &status(Some(protocol)));
+        assert_eq!(
+            served["value"]["archive"],
+            env.archive().to_str().unwrap(),
+            "{served}"
+        );
+    }
+}
+
+/// A daemon built before protocol identities decodes requests refusing
+/// fields it does not know, so it refuses `protocol` as a bad request; a
+/// client of this build reads that as the daemon being the older build.
+#[test]
+fn a_daemon_from_before_protocol_identities_is_named_the_older_build() {
+    use std::io::{BufRead as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let socket = env.socket();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // As that daemon answers: the shared request is decoded once the
+    // caller details are taken off, and the first unknown field is named.
+    let earlier = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        let mut request: Value = serde_json::from_str(&line).unwrap();
+        let request = request.as_object_mut().unwrap();
+        request.remove("caller");
+        request.remove("parent_deadline_ms");
+        let unknown = request
+            .keys()
+            .find(|key| {
+                ![
+                    "operation",
+                    "arguments",
+                    "request_id",
+                    "deadline",
+                    "budget_tokens",
+                    "cursor",
+                    "fresh",
+                    "format",
+                ]
+                .contains(&key.as_str())
+            })
+            .unwrap()
+            .clone();
+        let answer = json!({"outcome":"error","error":{"kind":"bad_request","code":"bad_request",
+            "message": format!("unknown field `{unknown}`, expected one of `operation`, `arguments`, `request_id`, `deadline`, `budget_tokens`, `cursor`, `fresh`, `format`"),
+            "retryable":false},"notes":[],"next":[]});
+        let mut stream = stream;
+        write!(stream, "event: answer\ndata: {answer}\n\n").unwrap();
+    });
+    let out = cli(&env, &["--json", "status"]);
+    earlier.join().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+    let failure = cli_failure(&out);
+    assert_eq!(failure["code"], "daemon_protocol_mismatch", "{failure}");
     assert_eq!(
-        served["value"]["archive"],
-        env.archive().to_str().unwrap(),
-        "{served}"
+        failure["reason"],
+        json!({"name":"daemon_older_than_client","fields":{}})
+    );
+    assert_eq!(
+        failure["message"],
+        "the daemon is an older build than this client; it is replaced at the operator's next activation"
     );
 }
 
-/// A stand-in for a daemon that runs a later protocol than its clients: it
-/// passes each connection to the real daemon, dropping the protocol version
-/// from the request lines it is told to, so the daemon takes them for an
-/// earlier build's. A client reaches it through `POLYLOGUE_MCP_SOCKET`.
+/// A stand-in for a daemon of another build than its clients: it passes
+/// each connection to the real daemon, dropping the protocol from the
+/// request lines it is told to, so the daemon takes them for an earlier
+/// build's. A client reaches it through `POLYLOGUE_MCP_SOCKET`.
 struct Downgrading {
     socket: std::path::PathBuf,
     /// Requests downgraded so far.
@@ -461,7 +522,8 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
 }
 
 /// A relaunch that brings up a program the daemon still refuses happens
-/// once: the relaunched server writes the refusal, on every later call too.
+/// once: the relaunched server, now the installed program, says the daemon
+/// is not the installed build, on every later call too.
 #[test]
 fn an_mcp_server_relaunches_at_most_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,10 +541,18 @@ fn an_mcp_server_relaunches_at_most_once() {
             "tools/call",
             json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
         );
+        let error = &reply["result"]["structuredContent"]["error"];
         assert_eq!(
-            reply["result"]["structuredContent"]["error"]["reason"]["name"],
-            "client_older_than_daemon",
+            error["reason"],
+            json!({"name":"daemon_not_installed","fields":{"daemon":"not recorded"}}),
             "{reply}"
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "is not the installed build; it is replaced at the operator's next activation"
+            ),
+            "{text}"
         );
     }
     // Relaunched once, then refused twice by the relaunched server.

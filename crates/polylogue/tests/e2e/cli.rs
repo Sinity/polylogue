@@ -42,15 +42,25 @@ fn follow(
     assert_eq!(call.request.operation, "rows");
     let mut socket = UnixStream::connect(env.socket()).unwrap();
     socket.set_read_timeout(Some(READY_DEADLINE)).unwrap();
-    writeln!(socket, "{}", request_line(&call.request)).unwrap();
+    writeln!(socket, "{}", request_line(env, &call.request)).unwrap();
     socket_answer(socket)
 }
 
+/// The socket protocol this build speaks, as the running daemon of `env`
+/// reports it; the same for every fixture, since every one runs this build.
+pub(super) fn protocol(env: &crate::Fixture) -> &'static str {
+    static PROTOCOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROTOCOL.get_or_init(|| {
+        let status = json(&cli(env, &["--json", "status"]));
+        status["version"]["protocol"].as_str().unwrap().to_owned()
+    })
+}
+
 /// `request` as a line of this build's socket protocol, without its
-/// newline.
-pub(super) fn request_line(request: &impl serde::Serialize) -> String {
+/// newline; `env`'s daemon runs.
+pub(super) fn request_line(env: &crate::Fixture, request: &impl serde::Serialize) -> String {
     let mut line = serde_json::to_value(request).unwrap();
-    line["protocol"] = polylogue_model::SOCKET_PROTOCOL.into();
+    line["protocol"] = protocol(env).into();
     line.to_string()
 }
 

@@ -141,7 +141,7 @@ fn surface_answer(
                 fresh: false,
                 format: Default::default(),
             };
-            writeln!(stream, "{}", super::request_line(&request)).unwrap();
+            writeln!(stream, "{}", super::request_line(env, &request)).unwrap();
             super::socket_answer(stream)
         }
         "mcp" => {
@@ -287,7 +287,7 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
                 json!({"steps":[{"verb":"brief","cwd":"/synthetic","source":source}]}),
                 request_id,
             );
-            writeln!(socket, "{}", super::request_line(&request)).unwrap();
+            writeln!(socket, "{}", super::request_line(&env, &request)).unwrap();
             super::socket_answer(socket)
         };
         let brief = |answer| {

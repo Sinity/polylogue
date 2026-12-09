@@ -8,11 +8,12 @@ from pathlib import Path
 
 from .models import Answer, _copy
 
-__all__ = ["Client", "Refused", "SOCKET_PROTOCOL", "read_answer"]
+__all__ = ["Client", "Refused", "IGNORES_UNKNOWN_FIELDS", "read_answer"]
 
-# The daemon socket's protocol version this client speaks; the daemon serves
-# only requests of its own version (docs/interfaces.md, the socket protocol).
-SOCKET_PROTOCOL = 1
+# The socket protocol this client names: it reads replies by the fields it
+# knows and ignores the rest, so the daemon serves it whatever its build
+# (docs/interfaces.md, the socket protocol).
+IGNORES_UNKNOWN_FIELDS = "ignores_unknown_fields"
 
 # The exit status the CLI gives each outcome that is not a refusal.
 _EXIT_STATUS = {"ok": 0, "empty": 1, "degraded": 5}
@@ -187,7 +188,7 @@ class Client:
             self.socket = self.status().json()["value"]["socket"]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.connect(self.socket)
-            line = {**request, "protocol": SOCKET_PROTOCOL}
+            line = {**request, "protocol": IGNORES_UNKNOWN_FIELDS}
             connection.sendall(json.dumps(line, ensure_ascii=False).encode("utf-8") + b"\n")
             with connection.makefile("rb") as response:
                 answer = read_answer(response)

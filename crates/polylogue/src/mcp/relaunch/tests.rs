@@ -78,3 +78,46 @@ fn the_target_is_found_on_path_and_must_be_executable() {
         Some((program.clone(), Vec::new()))
     );
 }
+
+/// Polls `future` once.
+fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(std::task::Waker::noop()))
+}
+
+/// A relaunch begins only once every admitted reply is written, and from
+/// then no reply is admitted: one that comes between the last write and
+/// the exec waits, so this process never writes it and its request is
+/// handed over unanswered. If the relaunch does not happen, it is admitted.
+#[test]
+fn no_reply_is_admitted_between_the_last_write_and_the_relaunch() {
+    let writes = Arc::new(Writes::default());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let written = std::pin::pin!(writes.admit());
+    let Poll::Ready(writing) = poll_once(written) else {
+        panic!("a reply is admitted while no relaunch is under way");
+    };
+    let mut hold = std::pin::pin!(writes.hold_for_relaunch());
+    assert!(
+        poll_once(hold.as_mut()).is_pending(),
+        "the relaunch waits for the reply being written"
+    );
+    drop(writing);
+    assert!(
+        poll_once(hold.as_mut()).is_ready(),
+        "the relaunch holds once the reply is written"
+    );
+    // A reply handed over now, before the exec.
+    let mut late = std::pin::pin!(writes.admit());
+    assert!(
+        poll_once(late.as_mut()).is_pending(),
+        "no reply is admitted while the relaunch is under way"
+    );
+    writes.abandon_relaunch();
+    assert!(
+        poll_once(late.as_mut()).is_ready(),
+        "an abandoned relaunch admits the waiting reply"
+    );
+}

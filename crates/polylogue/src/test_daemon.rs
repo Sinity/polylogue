@@ -18,7 +18,7 @@ const DEFAULT_WORKERS: usize = 2;
 /// of this build's socket protocol, without its newline.
 pub(crate) fn request_line(request: &impl serde::Serialize) -> String {
     let mut line = serde_json::to_value(request).unwrap();
-    line["protocol"] = polylogue_model::SOCKET_PROTOCOL.into();
+    line["protocol"] = crate::protocol::wire::identity().into();
     line.to_string()
 }
 

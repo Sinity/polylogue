@@ -137,7 +137,8 @@ fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held(
                 "status"
             ),
             caller: Default::default(),
-            protocol: polylogue_model::SOCKET_PROTOCOL,
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
             parent_deadline_ms: None,
         })
         .unwrap()
@@ -176,7 +177,8 @@ fn listener_stop_is_visible_before_clients_join() {
                 "status"
             ),
             caller: Default::default(),
-            protocol: polylogue_model::SOCKET_PROTOCOL,
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
             parent_deadline_ms: None,
         })
         .unwrap()
@@ -286,7 +288,8 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         let outgoing = crate::protocol::wire::OutgoingRequest {
             request: &request,
             caller: Default::default(),
-            protocol: polylogue_model::SOCKET_PROTOCOL,
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
             parent_deadline_ms: Some(
                 polylogue_model::WallClock::new(jiff::Timestamp::now).now_ms() + 60_000,
             ),

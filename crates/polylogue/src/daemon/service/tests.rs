@@ -474,7 +474,8 @@ fn read_and_query_share_stored_titles() {
             &crate::protocol::wire::OutgoingRequest {
                 request: &envelope,
                 caller: Default::default(),
-                protocol: polylogue_model::SOCKET_PROTOCOL,
+                protocol: crate::protocol::wire::identity(),
+                revision: None,
                 parent_deadline_ms: None,
             },
         )
