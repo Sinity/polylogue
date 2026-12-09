@@ -55,13 +55,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The landing script at the common revision the lock pins answers
+      # whether a staging run already passed on this exact tree.
       - id: find
         name: Find the staging check of this exact tree
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tree=$(git rev-parse "$GITHUB_SHA^{tree}")
-          if run=$(timeout 20s python3 .github/scripts/staged_check.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$tree") && [ -n "$run" ]; then
+          rev=$(sed -n 's|^source = "git+https://github.com/Sinity/polylogue-sinex-common?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' Cargo.lock | sort -u)
+          test "$(wc -w <<<"$rev")" = 1
+          if run=$(curl -fsSL "https://raw.githubusercontent.com/Sinity/polylogue-sinex-common/$rev/crates/devkit/src/land.sh" |
+            timeout 60s bash -s -- --staged) && [ -n "$run" ]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
           else
             echo "No matching check found. Running full verification."
@@ -222,8 +226,6 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == land-queue-* ]]; then
             test "$actual" = "$GITHUB_SHA"
           fi
-      - name: Check staged-run selection
-        run: python3 -B .github/scripts/test_staged_check.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

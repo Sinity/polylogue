@@ -15,8 +15,6 @@ on:
     paths-ignore:
       - '.config/nextest.toml'
       - '.github/actions/rust/action.yml'
-      - '.github/scripts/staged_check.py'
-      - '.github/scripts/test_staged_check.py'
       - '.github/workflows/check.yml'
       - '.github/workflows/package.yml'
       - 'AGENTS.md'
