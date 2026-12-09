@@ -5,7 +5,7 @@ use polylogue_query::filter::Filter;
 use polylogue_query::transform_spans::{TransformSpan, TransformSpanKind};
 
 mod order;
-mod tool_failures;
+mod summary_counts;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RowSource {
@@ -327,23 +327,6 @@ impl<'a> Compiler<'a> {
         };
         let source_end = first;
         let first = first + read.stages;
-        let grouped_failures = purpose.answer
-            && preset.is_none()
-            && bound.source_condition.is_none()
-            && selection.stages_from == first
-            && self.opts.fields.is_empty();
-        // The stages read the selection's rows whole.
-        let purpose = RowPurpose {
-            answer: false,
-            ..purpose
-        };
-        let mut program = self.unit_rows_program_with(selection, unit_stages, preset, purpose)?;
-        if let Some(window) = read.window() {
-            program = program.windowed(window);
-        }
-        compiler.params = std::mem::take(&mut program.params);
-        compiler.similar_text = program.near.clone();
-        let mut relation = Relation::new(program);
         // The stages still to run: the projections the read passed over,
         // then everything after it.
         let remaining: Vec<TransformSpan> = selection
@@ -358,24 +341,44 @@ impl<'a> Compiler<'a> {
             })
             .cloned()
             .collect();
-        let mut stages = remaining.as_slice();
-        if grouped_failures
-            && compiler.params.is_empty()
-            && let Some((stage, remaining)) = stages.split_first()
-            && let Some((keys, aggregates, at)) =
-                tool_failures::grouping(selection, &query.transforms[stage.transforms.clone()])
+        // A count a session summary holds reads it, for any spelling of
+        // that count: stages before it that keep every row and name every
+        // field as itself (a sort, a projection of plain fields, or the
+        // `--fields` columns) do not change what it counts.
+        let kept = remaining
+            .iter()
+            .take_while(|stage| {
+                read.window().is_none()
+                    && keeps_rows_and_names(&query.transforms[stage.transforms.clone()])
+            })
+            .count();
+        let summary_count = if purpose.answer
+            && preset.is_none()
+            && bound.source_condition.is_none()
+            && selection.stages_from == source_end
+            && read.window().is_none()
+            && let Some(stage) = remaining.get(kept)
         {
-            relation.program.derived_mut().rows = tool_failures::rows();
-            compiler.relation_aggregate(
-                &mut relation,
-                Some(keys),
-                aggregates,
-                at,
-                "sum(r._failure_count)",
-            )?;
-            relation.program.derived_mut().count = None;
-            relation.program.derived_mut().members = None;
-            stages = remaining;
+            self.summary_count(selection, &query.transforms[stage.transforms.clone()])
+        } else {
+            None
+        };
+        // The stages read the selection's rows whole.
+        let purpose = RowPurpose {
+            answer: false,
+            ..purpose
+        };
+        let mut program = self.unit_rows_program_with(selection, unit_stages, preset, purpose)?;
+        if let Some(window) = read.window() {
+            program = program.windowed(window);
+        }
+        compiler.params = std::mem::take(&mut program.params);
+        compiler.similar_text = program.near.clone();
+        let mut relation = Relation::new(program);
+        let mut stages = remaining.as_slice();
+        if let Some(counting) = &summary_count {
+            compiler.summary_count_rows(&mut relation, counting)?;
+            stages = &stages[kept + 1..];
         }
         compiler.finish_relations(bound, stages, relation, bound.source_condition.as_ref())
     }
@@ -1579,5 +1582,18 @@ fn materialized_condition(
                 _ => false,
             },
         },
+    })
+}
+
+/// Whether `transforms` keep every row they read and name each field as
+/// itself: sorts, and projections of fields under their own names.
+fn keeps_rows_and_names(transforms: &[Transform]) -> bool {
+    transforms.iter().all(|transform| match &transform.kind {
+        TransformKind::Sort { .. } => true,
+        TransformKind::Fields { columns } => columns.iter().all(|column| {
+            matches!(&column.expression, query_language::ast::Expression::Field { name }
+                if column.name.as_ref().is_none_or(|alias| alias == name))
+        }),
+        _ => false,
     })
 }

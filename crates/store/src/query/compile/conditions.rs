@@ -168,6 +168,24 @@ impl<'a> Compiler<'a> {
         }
         let mut conjuncts = vec![];
         flatten(all, &mut conjuncts);
+        // AND is commutative: field conditions are lowered in one order
+        // whatever order they were written in, so every spelling of a
+        // conjunction is one statement. Other conditions keep their places,
+        // where a saved relation brings its unit's defaults.
+        let simple = |filter: &Filter| {
+            matches!(
+                filter,
+                Filter::Field(_) | Filter::Related { .. } | Filter::Session { .. }
+            )
+        };
+        let places: Vec<usize> = (0..conjuncts.len())
+            .filter(|&i| simple(conjuncts[i]))
+            .collect();
+        let mut fields: Vec<&Filter> = places.iter().map(|&i| conjuncts[i]).collect();
+        fields.sort_by_cached_key(|filter| without_spans(&format!("{filter:?}")));
+        for (place, filter) in places.into_iter().zip(fields) {
+            conjuncts[place] = filter;
+        }
         // `latest` beside other session conditions is the newest session that
         // also meets them.
         if scope.unit == Unit::Sessions
@@ -1127,4 +1145,20 @@ fn words_index(field: polylogue_query::fields::FieldId) -> Option<Index> {
         FieldId::SessionsThinking | FieldId::MessagesThinking => Some(Index::Thinking),
         _ => None,
     }
+}
+
+/// A bound condition's debug text without the source positions it holds,
+/// which differ between spellings of one condition.
+fn without_spans(text: &str) -> String {
+    const SPAN: &str = "Span { start: ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SPAN) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find('}').map_or(rest.len(), |end| end + 1);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }

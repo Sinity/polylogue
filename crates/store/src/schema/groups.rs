@@ -16,14 +16,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Rule versions. Raise one when the code named beside it changes what the
-// group's rows mean; a change of SQL alone is detected without it.
+// group's rows mean, or when the group's SQL changes:
+// `schema::tests::evolution::every_recorded_schema_snapshot_opens_with_this_build`
+// refuses an SQL change under the same rule.
 /// `schema.rs`: a change starts the index empty.
 pub const BASE_VERSION: u32 = 1;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
 /// the layout of parse rows and content groups, and how session rows are
 /// composed from them. A parser change for one origin moves that origin's
 /// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 6;
+pub const PARSE_ROWS_VERSION: u32 = 7;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/active_path.rs`: what a session's active path read outside its rows.

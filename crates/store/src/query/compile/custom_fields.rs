@@ -7,7 +7,7 @@ pub(crate) mod pages;
 
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
-use polylogue_query::filter::{Filter, SpecialCondition, Test, TimeTest, closed_set_message};
+use polylogue_query::filter::{SpecialCondition, Test, TimeTest, closed_set_message};
 
 /// A special field's compile rule.
 pub(crate) type CustomFieldRule =
@@ -266,10 +266,22 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             },
             x.cx.requires_match(),
         );
-        return Ok(if x.unit == Unit::ToolCalls {
-            format!("({test} OR {}.result_message_id IS NULL)", x.scope.a.t)
-        } else {
-            test
+        if x.unit != Unit::ToolCalls {
+            return Ok(test);
+        }
+        // A call without a result meets since: at any time. A call's own
+        // time is its message's start, so where only matches count, the
+        // calls with a result are also a range of the call's time widened
+        // by the longest message period, which tool_call_outcome_time (with an
+        // outcome) or tool_call_result_time seeks beside the calls without one.
+        let call = &x.scope.a.t;
+        return Ok(match stored.longest() {
+            Some(longest) if x.cx.requires_match() => format!(
+                "(((({call}.result_message_id IS NULL) = 0 AND {call}.at >= {} - {longest}) AND {test}) \
+                 OR ({call}.result_message_id IS NULL) = 1)",
+                time::ceil_ms(t.start())
+            ),
+            _ => format!("({test} OR {call}.result_message_id IS NULL)"),
         });
     }
     Ok(x.scope
@@ -554,64 +566,6 @@ pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
          THEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND lower(x.model) IN ({})) END",
         vs.join(", ")
     ))
-}
-
-/// Seek candidates when the whole selection asks for failed calls since a
-/// time. The exact predicate still tests the message period and the outcome.
-pub(super) fn failed_calls_since(filters: &[&Filter], aliases: &Aliases) -> Option<String> {
-    use polylogue_query::fields::FieldId::ToolCallsSince;
-    use polylogue_query::filter::FieldTest;
-
-    if !filters.iter().any(|filter| only_failed_calls(filter)) {
-        return None;
-    }
-    let start = filters
-        .iter()
-        .filter_map(|filter| match filter {
-            Filter::Field(FieldTest {
-                field: ToolCallsSince,
-                test: Test::Time(TimeTest::Within(time)),
-                ..
-            }) => Some(time::ceil_ms(time.value.start())),
-            _ => None,
-        })
-        .max()?;
-    let longest = fields::stored_time(Unit::ToolCalls, "at", aliases)?.longest()?;
-    let tool = &aliases.t;
-    // A tool call's at is its message's stored start. Allow the widest
-    // message period and also keep failures without a result at any time,
-    // as the since predicate does.
-    Some(format!(
-        "{tool}.pk IN (
-            SELECT pk FROM tool_call WHERE NULLIF(outcome, 'unknown') IN ('error')
-              AND (result_message_id IS NULL)=0 AND at >= {start} - {longest}
-            UNION ALL
-            SELECT pk FROM tool_call WHERE NULLIF(outcome, 'unknown') IN ('error')
-              AND (result_message_id IS NULL)=1
-        )"
-    ))
-}
-
-pub(super) fn only_failed_calls(filter: &Filter) -> bool {
-    use polylogue_query::fields::FieldId::ToolCallsOutcome;
-    use polylogue_query::filter::FieldTest;
-
-    let Filter::Field(FieldTest {
-        field: ToolCallsOutcome,
-        test,
-        ..
-    }) = filter
-    else {
-        return false;
-    };
-    match test {
-        Test::OneOf {
-            values,
-            unknown: false,
-        } => values.as_slice() == ["error"],
-        Test::TextCompare(Op::Eq, value) => value == "error",
-        _ => false,
-    }
 }
 
 /// `outcome:` compares the stored column through `NULLIF(outcome,

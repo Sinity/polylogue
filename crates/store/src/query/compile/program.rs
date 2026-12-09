@@ -192,11 +192,6 @@ impl<'a> Compiler<'a> {
         if let Some(filter) = &selection.filter {
             where_sql.push(self.lower(filter, &scope, cx)?);
         }
-        if scope.unit == Unit::ToolCalls
-            && let Some(seek) = super::custom_fields::failed_calls_since(&conjuncts, &scope.a)
-        {
-            where_sql.push(seek);
-        }
         self.snippet_terms.extend(selection.search.terms.clone());
         for clause in &selection.clauses {
             let saved_ctes = std::mem::take(&mut self.ctes);

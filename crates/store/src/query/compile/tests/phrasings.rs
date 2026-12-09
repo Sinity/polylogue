@@ -128,3 +128,39 @@ fn defaults_follow_the_conditions_of_a_where_stage() {
         "sessions | where kind:subagent",
     ]);
 }
+
+/// `since:` on tool calls is one plan whatever the outcome asked for and
+/// however the conditions are ordered or staged.
+#[test]
+fn a_bounded_tool_call_question_is_one_plan_however_written() {
+    one_plan(&[
+        "tool_calls where outcome:error since:2026-10-01",
+        "tool_calls where since:2026-10-01 outcome:error",
+        "tool_calls | where since:2026-10-01 | where outcome:error",
+    ]);
+    one_plan(&[
+        "tool_calls where tool:Bash command:\"cargo xtask\" outcome:error since:2026-10-01",
+        "tool_calls where outcome:error since:2026-10-01 command:\"cargo xtask\" tool:Bash",
+    ]);
+    one_plan(&[
+        "tool_calls where outcome:error since:2026-10-01 | group by tool | count",
+        "tool_calls where since:2026-10-01 outcome:error | group by tool | agg count()",
+    ]);
+}
+
+/// A count a session summary holds is one plan in every spelling.
+#[test]
+fn a_count_a_summary_holds_is_one_plan_however_written() {
+    one_plan(&[
+        "tool_calls where outcome:error | group by tool | count",
+        "tool_calls | where outcome:error | group by tool | agg count()",
+        "tool_calls where (outcome:error) | group by tool | count",
+        "tool_calls where outcome:error | fields tool | group by tool | count",
+        "tool_calls where outcome:error | sort by at | group by tool | count",
+    ]);
+    one_plan(&[
+        "tool_calls where outcome:error repo:east | group by tool, repo | count",
+        "tool_calls where repo:east outcome:error | group by tool, session.repo | count",
+        "tool_calls | where repo:east | where outcome:error | group by tool, repo | agg count()",
+    ]);
+}
