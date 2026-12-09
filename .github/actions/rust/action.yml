@@ -23,6 +23,9 @@ runs:
         actual=$(git rev-parse HEAD)
         printf 'requested commit: %s\nchecked commit: %s\n' "$EXPECTED_REV" "$actual"
         test "$actual" = "$EXPECTED_REV"
+        # A dispatch checks the tip of the branch it names, never another
+        # commit (a pull request's head run from master tests neither).
+        test "$actual" = "$GITHUB_SHA" || { echo "rev is not the tip of $GITHUB_REF_NAME; dispatch with --ref <its branch>" >&2; exit 1; }
     - name: Free disk space for the test build
       if: inputs.restore-build == 'true'
       shell: bash
