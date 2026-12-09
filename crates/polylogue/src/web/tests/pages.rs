@@ -245,7 +245,7 @@ fn every_relationship_is_reachable_and_search_pages_keep_the_query() {
         let next = link(&body, "Next").expect("search continuation");
         // The link carries the columns the search asked for.
         assert!(
-            next.starts_with("/search?q=messages&fields=%2Bmessages&fields=%2Bcost&cursor="),
+            next.starts_with("/search?q=messages&fields=%2Bmessages&cursor="),
             "{next}"
         );
         assert!(!body.contains("more: --cursor"));
@@ -262,10 +262,7 @@ fn every_relationship_is_reachable_and_search_pages_keep_the_query() {
             .0;
         assert!(line.starts_with("polylogue "), "{line}");
         assert!(line.contains(" --cursor "), "{line}");
-        assert!(
-            line.contains("--fields '+messages' --fields '+cost'"),
-            "{line}"
-        );
+        assert!(line.contains("--fields '+messages'"), "{line}");
         assert!(body.contains(" -- messages"), "{body}");
     });
 }

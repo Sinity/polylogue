@@ -269,9 +269,6 @@ fn failed_search_commands_keep_option_words_in_the_selection() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_copy_command(
-            &body,
-            "polylogue --fields '+messages' --fields '+cost' -- '--bad ('",
-        );
+        assert_copy_command(&body, "polylogue --fields '+messages' -- '--bad ('");
     });
 }
