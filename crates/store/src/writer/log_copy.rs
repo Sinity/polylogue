@@ -3,8 +3,17 @@
 //! log grown past [`crate::archive::LOG_RESTART_BYTES`], this thread copies
 //! the log on a connection of its own while the writer holds back the work
 //! nobody waits for. Nothing is written to the log meanwhile, so each page
-//! in it is copied once, and the writer's next batch, begun once the copy
-//! is done, finds the log wholly copied and writes it again from its start.
+//! in it is copied once. The writer then truncates the wholly copied log
+//! on its own connection ([`truncate_copied`]), so its next batch appends
+//! to an empty file: written again from its start in place, a log of a
+//! gigabyte that has left memory is read back from the drive, since a frame
+//! (a page and its header) never covers whole pages of the file and each
+//! write fills part of a page the file system must read first. This thread
+//! does not truncate: starting the log over rewrites its header, and a
+//! connection that finds the header rewritten by another drops its whole
+//! page cache, the writer's quarter of the memory budget. A reader on the
+//! log keeps it from being truncated; while it stays, the next batch
+//! appends.
 //! Work somebody waits for (a live capture, a flush) is written at once all
 //! the same: the log then starts over after a later batch. A reader still on
 //! an earlier state of the log keeps the copy from reaching its end; the
@@ -72,14 +81,14 @@ impl Drop for LogCopier {
 /// back until it hears.
 struct Done<'q> {
     queue: &'q WriterQueue,
-    frames: u64,
+    copied: Option<Copied>,
     started: Instant,
 }
 
 impl Drop for Done<'_> {
     fn drop(&mut self) {
         let _ = self.queue.send(IndexWriterMessage::LogCopied(
-            self.frames,
+            self.copied.unwrap_or_default(),
             self.started.elapsed(),
         ));
     }
@@ -95,11 +104,11 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         let _doing = crate::activity::doing("copying the index log into the index");
         let mut done = Done {
             queue,
-            frames: 0,
+            copied: None,
             started: Instant::now(),
         };
         match copy(conn, wait) {
-            Ok(copied) => done.frames = copied.frames,
+            Ok(copied) => done.copied = Some(copied),
             // A failed copy loses nothing: the log stays for the next one.
             Err(error) => crate::log!(warning, "copying the index log: {error}"),
         }
@@ -107,7 +116,7 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
 }
 
 /// What one copy did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Copied {
     /// A reader on an earlier state of the log was still there when the
     /// wait ended: the log was copied only up to what that reader sees, and
@@ -117,6 +126,13 @@ pub(super) struct Copied {
     pub log: u64,
     /// Frames in the log now copied into the index.
     pub frames: u64,
+}
+
+impl Copied {
+    /// The log is wholly copied, so the next write would start it over.
+    pub(super) fn whole(&self) -> bool {
+        !self.busy && self.log > 0 && self.frames == self.log
+    }
 }
 
 /// Copies the log of `conn`'s main database into the database, waiting at
@@ -138,6 +154,21 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
         log: u64::try_from(log).unwrap_or(0),
         frames: u64::try_from(frames).unwrap_or(0),
     })
+}
+
+/// Truncates the wholly copied log of `conn`'s main database to nothing,
+/// unless a reader is on it; whether it did. Nothing is left to copy, so
+/// this neither copies pages nor waits: SQLite truncates only once no
+/// reader reads frames of the log, and readers that come meanwhile read the
+/// database file, which holds everything the log held. Called on the
+/// database's writing connection, which keeps its page cache across it.
+pub(super) fn truncate_copied(conn: &Connection) -> Result<bool> {
+    conn.busy_timeout(Duration::ZERO)?;
+    let busy = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+    Ok(busy? == 0)
 }
 
 /// How long the writer waits to hear of a copy before it stops holding
