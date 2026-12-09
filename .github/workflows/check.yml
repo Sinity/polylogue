@@ -35,9 +35,13 @@ env:
   CHECKOUT_TEST: 'test(=sandbox::cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon)'
 
 concurrency:
-  group: check-${{ inputs.rev || github.ref }}
   # A newer push supersedes an older run on the same ref: on master the newest
-  # commit's run is the one that says whether master is green.
+  # commit's run is the one that says whether master is green. A manual full
+  # run of a head has a group of its own: someone reads it, and neither a push,
+  # a reopened pull request nor another dispatch of the same head ends it.
+  group: >-
+    check-${{ github.event_name == 'workflow_dispatch' && !startsWith(github.ref_name, 'land-queue-') && github.run_id
+    || inputs.rev || github.ref }}
   cancel-in-progress: true
 
 jobs:
