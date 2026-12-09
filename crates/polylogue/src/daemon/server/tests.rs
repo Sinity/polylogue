@@ -602,13 +602,24 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 }
 
 /// `(busy, frames left)` after a truncating checkpoint of `database`.
+/// Truncates `database`'s write-ahead log: whether a reader kept it busy,
+/// and the frames left. The daemon's writer copies its log after each
+/// commit, and a checkpoint begun meanwhile cannot run at all (busy, -1)
+/// and is begun again; a reader on an older snapshot leaves it busy with
+/// frames, which is returned.
 fn truncate_wal(database: &std::path::Path) -> (i64, i64) {
     let connection = rusqlite::Connection::open(database).unwrap();
-    connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .unwrap()
+    loop {
+        let result: (i64, i64) = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        if result != (1, -1) {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 #[test]
