@@ -68,6 +68,12 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+        // A query selection is recorded before any reader is taken, so a
+        // deadline that expires while waiting for one knows a query was to
+        // run; a saved query's name then replaces it.
+        if let Some(text) = query_selection(&rows, None) {
+            call.runs_query(text);
+        }
         let saved = saved_word(&rows, call)?;
         if let Some(text) = query_selection(&rows, saved.as_deref()) {
             call.runs_query(text);

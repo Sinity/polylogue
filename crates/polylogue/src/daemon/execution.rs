@@ -26,6 +26,10 @@ pub fn remaining(deadline_ms: i64) -> Duration {
     )
 }
 
+/// What a stopped read that may rank its rows is told instead of lifting
+/// its deadline.
+pub(crate) const RANKED_HINT: &str = "narrow to one session or a shorter time range";
+
 /// A stopped read names its stage and any shorter query suited to the caller.
 pub fn stopped_read<T>(
     error: &polylogue_store::StoreError,
@@ -44,8 +48,10 @@ pub fn stopped_read<T>(
     let hint = if let Some(query) = query {
         failure = failure.with_suggestion(command_surface::Suggestion::Query(query));
         "restrict the query to a shorter time range or one session"
-    } else {
+    } else if crate::daemon::handler::may_lift_deadline(limit, text.is_some()) {
         "rerun with `--deadline none`, or narrow to one session"
+    } else {
+        RANKED_HINT
     };
     failure.hint = Some(hint.into());
     failure.retryable = true;

@@ -413,6 +413,9 @@ fn write_with_snapshot(header: serde_json::Value) -> u8 {
     code
 }
 
+/// A read the client stops at its socket deadline is the daemon's timeout.
+/// A reference is offered again without a deadline; a query, which may rank
+/// its rows, is told to narrow instead (docs/query.md, Deadlines).
 #[test]
 fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
     let root = tempfile::tempdir().unwrap();
@@ -426,61 +429,67 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
     )
     .unwrap();
     let startup = crate::config::Startup::for_test(engine, root.path());
-    let parsed = super::super::line::parse(
-        &[
-            "session:claude-code:ID".into(),
-            "read".into(),
-            "--follow".into(),
-            "--deadline".into(),
-            "200".into(),
-        ],
-        false,
-    )
-    .unwrap();
-    for remaining in [
-        std::time::Duration::ZERO,
-        std::time::Duration::from_millis(1),
+    for (words, lifted) in [
+        (&["session:claude-code:ID", "read", "--follow"][..], true),
+        (&["messages where synthetic"][..], false),
     ] {
-        let (mut socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let until = std::time::Instant::now() + remaining;
-        let result = write_read_stream(
-            &startup.client,
-            &parsed,
-            &mut Default::default(),
-            |callback| crate::client::receive(&mut socket, Some(until), callback),
-        );
-        let Err(OutputError::Answer(answer)) = result else {
-            panic!("a client deadline must return the read deadline reply");
-        };
-        let error = answer.failure().unwrap();
-        assert_eq!(
-            (
-                error.code.as_deref(),
-                error.kind,
-                error.retryable,
-                answer.exit_code(),
-                answer.http_status()
-            ),
-            (
-                Some("deadline_exceeded"),
-                command_surface::FailureKind::Timeout,
-                true,
-                7,
-                Some(504)
-            )
-        );
-        assert_eq!(error.message, "the read deadline was exceeded");
-        assert_eq!(
-            error.hint.as_deref(),
-            Some("rerun with `--deadline none`, or narrow to one session")
-        );
-        assert_eq!(answer.envelope.next.len(), 1);
-        let mut expected = super::super::run_line::request(&parsed).unwrap();
-        expected.deadline = command_surface::Deadline::None;
-        assert_eq!(
-            answer.envelope.next[0].request.arguments,
-            expected.arguments
-        );
-        assert_eq!(answer.envelope.next[0].request.deadline, expected.deadline);
+        let mut line: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        line.extend(["--deadline".into(), "200".into()]);
+        let parsed = super::super::line::parse(&line, false).unwrap();
+        for remaining in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(1),
+        ] {
+            let (mut socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let until = std::time::Instant::now() + remaining;
+            let result = write_read_stream(
+                &startup.client,
+                &parsed,
+                &mut Default::default(),
+                |callback| crate::client::receive(&mut socket, Some(until), callback),
+            );
+            let Err(OutputError::Answer(answer)) = result else {
+                panic!("a client deadline must return the read deadline reply");
+            };
+            let error = answer.failure().unwrap();
+            assert_eq!(
+                (
+                    error.code.as_deref(),
+                    error.kind,
+                    error.retryable,
+                    answer.exit_code(),
+                    answer.http_status()
+                ),
+                (
+                    Some("deadline_exceeded"),
+                    command_surface::FailureKind::Timeout,
+                    true,
+                    7,
+                    Some(504)
+                )
+            );
+            assert_eq!(error.message, "the read deadline was exceeded");
+            if !lifted {
+                assert_eq!(
+                    error.hint.as_deref(),
+                    Some("narrow to one session or a shorter time range"),
+                    "{line:?}"
+                );
+                assert!(answer.envelope.next.is_empty(), "{line:?}");
+                continue;
+            }
+            assert_eq!(
+                error.hint.as_deref(),
+                Some("rerun with `--deadline none`, or narrow to one session")
+            );
+            assert_eq!(answer.envelope.next.len(), 1);
+            let mut expected = super::super::run_line::request(&parsed).unwrap();
+            expected.deadline = command_surface::Deadline::None;
+            assert_eq!(
+                answer.envelope.next[0].request.arguments,
+                expected.arguments
+            );
+            assert_eq!(answer.envelope.next[0].request.deadline, expected.deadline);
+        }
     }
 }

@@ -641,11 +641,11 @@ fn respond<O: Operation>(
                 .with_suggestion(command_surface::Suggestion::Request(start_over));
         }
         // A read stopped by its deadline offers the same request without
-        // one, unless it ran a query that ranks its rows.
+        // one, unless the request runs a query that ranks its rows or may.
         if failure.code.as_deref() == Some(polylogue_model::Code::DeadlineExceeded.as_str())
             && request.deadline != Deadline::None
             && policy.late == DeadlineAnswer::Refuse
-            && may_lift_deadline(&limit)
+            && may_lift_deadline(&limit, query.borrow().is_some())
         {
             let mut lifted = request.clone();
             lifted.deadline = Deadline::None;
@@ -772,17 +772,20 @@ pub(crate) fn limit(
     }
 }
 
+/// Whether a request stopped by its deadline may be offered again without
+/// one. A query that ranks its rows can, without a deadline, score or read
+/// its whole selection, so the offer stands only when every program the
+/// request ran keeps its rows unranked. A request that `runs_query` and
+/// stopped before lowering it (waiting for a reader, say) cannot tell what
+/// its retry would run, and gets no offer; one that runs no query does.
+pub(crate) fn may_lift_deadline(limit: &ReadLimit, runs_query: bool) -> bool {
+    limit.unranked().unwrap_or(!runs_query)
+}
+
 /// Runs `work` under the request's read limit. A read phase that has
 /// already run out is refused before the work starts and, unless the
 /// request answers empty when late, after it ends; a write without a read
 /// phase runs outside the limit.
-/// Whether a request stopped by its deadline may be offered again without
-/// one: not when it ran a query that ranks its rows, which without a
-/// deadline can score or read its whole selection.
-pub(crate) fn may_lift_deadline(limit: &ReadLimit) -> bool {
-    limit.unranked() != Some(false)
-}
-
 pub(crate) fn within_limit<T>(
     limit: &ReadLimit,
     read_phase: bool,
