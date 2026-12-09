@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const COMPILER_VERSION: &str = "shared-query-v5";
+const COMPILER_VERSION: &str = "shared-query-v6";
 
 /// The versions of what a query reads besides its text and definitions:
 /// the operation's settings, the query catalog and the ranking provider.
@@ -81,13 +81,15 @@ pub(super) fn ranking_state(
     };
     // Later pages rank the vectors the first page ranked, however many
     // the fill has stored since.
-    match context.versions.get("ranking") {
+    match context.versions.get("vectors_through") {
         Some(pin) => similarity
             .pinned(pin)
             .map(|pinned| Some(std::sync::Arc::new(pinned)))
             .ok_or_else(|| Failure::stale_cursor("the cursor names no vectors of this ranking")),
         None => {
-            context.versions.insert("ranking".into(), similarity.pin());
+            context
+                .versions
+                .insert("vectors_through".into(), similarity.pin());
             Ok(Some(similarity))
         }
     }

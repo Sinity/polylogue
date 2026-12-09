@@ -1079,11 +1079,6 @@ impl<'a> Compiler<'a> {
                 format!("{time} IS NULL"),
                 format!("{time} DESC"),
             ];
-            // The unit's own ties at one time, so rows of equal rank are
-            // read backwards in the time index's order.
-            if spec.session_order {
-                o.push(format!("{}.session_order DESC", a.m));
-            }
             o.extend(
                 spec.identity
                     .iter()

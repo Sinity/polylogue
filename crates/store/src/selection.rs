@@ -778,6 +778,7 @@ impl Reader<'_> {
         Ok(self.query(&format!("SELECT EXISTS(SELECT 1 FROM ({outer}) a JOIN ({inner}) b ON a.pk=b.pk) AS present"),&params)?.first().and_then(|row|row["present"].as_i64())==Some(1))
     }
     pub fn validate_selection(&self, program: &Program) -> Result<(), SelectionError> {
+        crate::read::limit::ReadLimit::runs_program(program.ranked || program.near.is_some());
         for cutoff in &program.annotation_cutoffs {
             self.prepare_annotation_history(*cutoff)?;
         }

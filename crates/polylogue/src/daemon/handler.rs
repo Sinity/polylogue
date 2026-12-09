@@ -651,10 +651,12 @@ fn respond<O: Operation>(
                 .clone()
                 .with_suggestion(command_surface::Suggestion::Request(start_over));
         }
-        // A read stopped by its deadline offers the same request without one.
+        // A read stopped by its deadline offers the same request without
+        // one, unless it ran a query that ranks its rows.
         if failure.code.as_deref() == Some(polylogue_model::Code::DeadlineExceeded.as_str())
             && request.deadline != Deadline::None
             && policy.late == DeadlineAnswer::Refuse
+            && may_lift_deadline(&limit)
         {
             let mut lifted = request.clone();
             lifted.deadline = Deadline::None;
@@ -785,6 +787,13 @@ pub(crate) fn limit(
 /// already run out is refused before the work starts and, unless the
 /// request answers empty when late, after it ends; a write without a read
 /// phase runs outside the limit.
+/// Whether a request stopped by its deadline may be offered again without
+/// one: not when it ran a query that ranks its rows, which without a
+/// deadline can score or read its whole selection.
+pub(crate) fn may_lift_deadline(limit: &ReadLimit) -> bool {
+    limit.unranked() != Some(false)
+}
+
 pub(crate) fn within_limit<T>(
     limit: &ReadLimit,
     read_phase: bool,

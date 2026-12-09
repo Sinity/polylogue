@@ -39,7 +39,7 @@ mod search_file;
 
 pub use prose::{ProseCursor, ProseText};
 pub(crate) use search::TextIds;
-pub use search::{BestTexts, LoadedVectors, RESCORED, SEARCH_DIMS, Similarity};
+pub use search::{BestTexts, LoadedVectors, RESCORED, SEARCH_DIMS, SPARSE, Similarity};
 pub use search_file::SearchFile;
 
 /// Characters per chunk: a text longer than this is embedded in chunks of

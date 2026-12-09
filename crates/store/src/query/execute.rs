@@ -453,46 +453,22 @@ impl Reader<'_> {
                                 .as_ref()
                                 .is_none_or(|scope| scope.recent.is_none()))
                 });
-                // A large selection ranked by similarity alone is read from
-                // its best texts in every direction and for any number of
-                // rows, so no page scores the whole selection.
-                // A cut that starts past the selection's start is read from
-                // its start: the rows before the cut are skipped.
-                let skipped = match (program.window, after) {
-                    (Some(window), None) => window.offset,
-                    _ => 0,
-                };
+                // A large selection ranked by similarity alone reads a
+                // page forward from its best texts, a cut too while the rows
+                // it has left are known.
                 let similar = match &program.statements {
                     super::compile::Statements::Keyed(rows)
-                        if limit != 0
-                            && search.is_none()
-                            && (plans
-                                || (program.window.is_none() && reverse)
-                                || (!reverse && (after.is_none() || left.is_some()))) =>
+                        if plans && !reverse && limit > 0 && search.is_none() =>
                     {
                         rows.similar.as_ref()
                     }
                     _ => None,
                 };
-                let driven = match (similar, after) {
-                    (Some(plan), Some(before)) if reverse => self
-                        .similar_keys_before(program, plan, before, limit)
+                let driven = match similar {
+                    Some(plan) => self
+                        .similar_keys(program, plan, after, limit)
                         .map_err(E::from)?,
-                    (Some(plan), _) if !reverse => {
-                        let wanted = if limit < 0 {
-                            i64::MAX
-                        } else {
-                            limit.saturating_add(skipped)
-                        };
-                        self.similar_keys(program, plan, after, wanted)
-                            .map_err(E::from)?
-                            .map(|mut keys| {
-                                let skip = usize::try_from(skipped).unwrap_or(usize::MAX);
-                                keys.drain(..skip.min(keys.len()));
-                                keys
-                            })
-                    }
-                    _ => None,
+                    None => None,
                 };
                 if let Some(keys) = driven {
                     let mut keys = keys.into_iter();
@@ -718,9 +694,10 @@ impl Reader<'_> {
     /// A page ranked by similarity alone, read from the best texts: the
     /// selected rows holding the best `n` texts, `n` doubling until the
     /// page is full and its last row ranks above every text left out, so
-    /// no row it did not reach can come before it. `None` when the page
-    /// was not prepared for it or every text was taken and the page is
-    /// not full: rows without a similarity follow, which the keys read.
+    /// no row it did not reach can come before it. Rows without a vector
+    /// follow the last ranked row and are read by whether a text has one.
+    /// `None` when the page was not prepared for it or the selection holds
+    /// few of the best texts: the keys read it.
     fn similar_keys(
         &self,
         program: &Program,
@@ -795,91 +772,13 @@ impl Reader<'_> {
             {
                 return Ok(Some(rows));
             }
+            // Rows the best texts reach have become rare (the selection
+            // holds few of these texts): the keys read the rest.
+            if !full && rows.len().saturating_mul(crate::vectors::SPARSE) < n - before {
+                return Ok(None);
+            }
             n = before + (n - before).saturating_mul(2);
         }
-    }
-
-    /// The page that ends before `before`, nearest first, read from the
-    /// best texts: the ranked rows above it are those holding a text that
-    /// scores at least as well as it, and rows without a vector follow the
-    /// last ranked row.
-    fn similar_keys_before(
-        &self,
-        program: &Program,
-        plan: &super::compile::SimilarSearch,
-        before: &[Value],
-        limit: i64,
-    ) -> Result<Option<Vec<Value>>, SelectionError> {
-        let Some(similarity) = crate::sql_functions::current_similarity() else {
-            return Ok(None);
-        };
-        let Some(from) = similarity.driven_from() else {
-            return Ok(None);
-        };
-        let check = || self.check();
-        let unranked = super::compile::in_second_part(&program.order, before);
-        let mut rows = if unranked {
-            self.unranked_page(program, plan, Some(before), limit, true)?
-        } else {
-            Vec::new()
-        };
-        if rows.len() as i64 >= limit {
-            return Ok(Some(rows));
-        }
-        // Every ranked row above `before`: before a row without a vector,
-        // all of them, which every text reaches.
-        let n = if unranked {
-            similarity.records()
-        } else {
-            let rank = program
-                .order
-                .iter()
-                .position(|key| key.column == "_rank")
-                .and_then(|at| before.get(at)?.as_f64());
-            match rank {
-                Some(rank) => from.max(similarity.texts_scoring_at_least(-rank as f32, &check)?),
-                None => similarity.records(),
-            }
-        };
-        let best = similarity.best_texts(n, &check)?;
-        let mut ids = crate::vectors::TextIds::default();
-        self.extend_text_ids(&best.texts, &mut ids)?;
-        let mut params = values(&program.params);
-        params.push(ids.json());
-        params.push(SqlValue::Null);
-        let left = limit - rows.len() as i64;
-        let ranked = if unranked {
-            let page = page_of(
-                &plan.by_texts,
-                &program.order,
-                program.params.len() + 2,
-                None,
-                false,
-                PageColumns::All,
-            );
-            params.push(SqlValue::Int(-1));
-            let mut all = self.query(&page, &params)?;
-            let keep = all
-                .len()
-                .saturating_sub(usize::try_from(left).unwrap_or(usize::MAX));
-            all.drain(..keep);
-            all.reverse();
-            all
-        } else {
-            let page = page_of(
-                &plan.by_texts,
-                &program.order,
-                program.params.len() + 2,
-                Some(false),
-                true,
-                PageColumns::All,
-            );
-            params.extend(before.iter().map(sql_value));
-            params.push(SqlValue::Int(left));
-            self.query(&page, &params)?
-        };
-        rows.extend(ranked);
-        Ok(Some(rows))
     }
 
     /// The keys of the selected rows without a vector after `after`, in
@@ -890,19 +789,6 @@ impl Reader<'_> {
         plan: &super::compile::SimilarSearch,
         after: Option<&[Value]>,
         limit: i64,
-    ) -> Result<Vec<Value>, SelectionError> {
-        self.unranked_page(program, plan, after, limit, false)
-    }
-
-    /// As [`Self::unranked_keys`], or before `after`, nearest first, when
-    /// `reverse`.
-    fn unranked_page(
-        &self,
-        program: &Program,
-        plan: &super::compile::SimilarSearch,
-        after: Option<&[Value]>,
-        limit: i64,
-        reverse: bool,
     ) -> Result<Vec<Value>, SelectionError> {
         // Their rank is unknown, so they are ordered by the terms after it,
         // which lead with the time: the time index pages them.
@@ -924,7 +810,7 @@ impl Reader<'_> {
             order,
             program.params.len(),
             after.map(|after| super::compile::in_second_part(order, after)),
-            reverse,
+            false,
             PageColumns::All,
         );
         let mut params = values(&program.params);

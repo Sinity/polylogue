@@ -435,6 +435,11 @@ pub struct BestTexts {
     pub next: Option<f32>,
 }
 
+/// A selection holding fewer than one in this many of the best texts is
+/// ranked by scoring its own texts, as a word search's scope drives when
+/// its texts are this rare among the word's (docs/search.md).
+pub const SPARSE: usize = 64;
+
 /// The text IDs of the best texts taken so far, each with its place among
 /// them, and how many texts were mapped.
 #[derive(Default)]
@@ -683,12 +688,6 @@ impl Similarity {
         })
     }
 
-    /// Every compact record this ranking may read: at least the number of
-    /// its texts.
-    pub fn records(&self) -> usize {
-        self.scores.len()
-    }
-
     /// How many texts have a compact score of at least `score`: where a
     /// continuation's rows begin among the best texts.
     pub fn texts_scoring_at_least(
@@ -769,8 +768,9 @@ impl Reader<'_> {
     /// names them among given text IDs) and re-scores them, as
     /// [`Self::rank_selection`] re-scores the best of the selection's
     /// texts, so either plan ranks every row by the same scores. A page
-    /// then starts from as many best texts as held those. `false` when no
-    /// vector is loaded.
+    /// then starts from as many best texts as held those. `false` when the
+    /// selection holds fewer than one in [`SPARSE`] of the best texts: it
+    /// then scores its own texts, which costs less.
     pub(crate) fn prepare_best_texts(
         &self,
         similarity: &Arc<Similarity>,
@@ -817,6 +817,9 @@ impl Reader<'_> {
                 let from = places.get(RESCORED - 1).map_or(n, |place| place + 1);
                 similarity.driven_from.store(from.max(1), Ordering::Release);
                 return Ok(true);
+            }
+            if places.len().saturating_mul(SPARSE) < n {
+                return Ok(false);
             }
             n = n.saturating_mul(2);
         }
