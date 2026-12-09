@@ -4,10 +4,12 @@ name: check
 # landing queue's staging commit, which holds the exact tree that merges;
 # the queue then posts the status `check` on each member's head, naming that
 # tree. A master push reuses the staging run of its tree or runs everything.
-# A manual dispatch runs everything on the given commit. The queue finds its
-# run by the staging title.
+# A manual dispatch runs everything on the given commit, typically a pull
+# request's head before an outside read; its result is `full check of the
+# head`, never `check`, since it did not test the tree that merges. The queue
+# finds its run by the staging title.
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev)
+  ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev) || format('Full check of {0}', inputs.rev))
   || '' }}
 
 on:
@@ -234,12 +236,16 @@ jobs:
           npm --prefix extension run check
 
   # The result of the run: `quick` on a pull request, which runs no Rust
-  # tests, and `check` elsewhere. A master check reuses the staging run of its
+  # tests, `full check of the head` on a manual dispatch, and `check` on
+  # staging and master. A master check reuses the staging run of its
   # tree for tests, Nix and browser checks, and runs lint to keep the shared
   # Cargo build current. No pull request head carries a `check` from this
   # job: there it comes only from the landing queue's staging run.
   check:
-    name: ${{ github.event_name == 'pull_request' && 'quick' || 'check' }}
+    name: >-
+      ${{ github.event_name == 'pull_request' && 'quick'
+      || github.event_name == 'workflow_dispatch' && !startsWith(github.ref_name, 'land-queue-') && 'full check of the head'
+      || 'check' }}
     needs: [verified, lint, test, nix, browser]
     if: ${{ always() }}
     runs-on: ubuntu-latest
