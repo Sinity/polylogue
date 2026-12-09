@@ -102,6 +102,9 @@ fn generation_selection_recovers_at_both_sides_of_the_rename() {
             index.path().map(Path::new),
             Some(paths.index_db().canonicalize().unwrap().as_path())
         );
+        // Opening leaves unused files to the serving loop's collection.
+        assert!(old.exists() && abandoned.exists());
+        crate::archive::index_build::sweep(&archive).unwrap();
         assert!(!old.exists());
         assert!(!abandoned.exists());
         if selected {
@@ -138,7 +141,8 @@ fn an_old_index_stays_on_disk_until_its_pool_releases_it() {
     }
     drop(reader);
     drop(pool);
-    let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    crate::archive::index_build::sweep(&archive).unwrap();
     assert!(!old.exists());
 }
 
