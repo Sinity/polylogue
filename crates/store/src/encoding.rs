@@ -176,6 +176,9 @@ pub(crate) struct PreparedMessage {
     /// The message's content hash: its version.
     #[serde(with = "bytes_as_text")]
     pub(crate) hash: [u8; 32],
+    /// The hash of the blocks it holds ([`Message::blocks_hash`]); `None`
+    /// when it holds none.
+    pub(crate) blocks_hash: Option<[u8; 32]>,
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
     /// Block offsets in the packed piece, available without decoding it.
@@ -234,12 +237,14 @@ impl PreparedMessage {
         stored: &[polylogue_model::StoredField],
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
+        let blocks_hash = message.blocks_hash()?.map(|hash| hash.0);
         let (bytes, pieces) = message_content(message, stored)?;
         let content = packer.add(&bytes)?;
         Ok(Self {
             id: message.id.clone(),
             time: time_bytes(message.at, message.time_accuracy())?,
             hash: hash.0,
+            blocks_hash,
             texts: text_hashes(&message.blocks),
             sparse_blocks,
             pieces,

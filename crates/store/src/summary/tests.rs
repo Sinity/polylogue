@@ -34,17 +34,20 @@ fn a_call_left_behind_has_passed_without_result() {
     msgs.truncate(1);
     w.write("a", msgs);
     assert_eq!(
-        one(&w, "SELECT outcome_reason FROM tool_call"),
-        json!({"outcome_reason": "no_result"})
+        w.rows(&calls_with_reasons("t.at"))
+            .into_iter()
+            .map(|row| row["outcome_reason"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("no_result")]
     );
     // A later model response: the harness moved on without a result.
     w.write("a", bash("a", 2, 2_000, "true", true, ""));
     assert_eq!(
-        w.rows("SELECT outcome_reason FROM tool_call ORDER BY at"),
-        vec![
-            json!({"outcome_reason": "passed_without_result"}),
-            json!({"outcome_reason": null})
-        ]
+        w.rows(&calls_with_reasons("t.at"))
+            .into_iter()
+            .map(|row| row["outcome_reason"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("passed_without_result"), json!(null)]
     );
 }
 
@@ -1373,11 +1376,11 @@ fn the_reasons_of_calls_and_the_response_population_read_one_boundary_rule() {
         )],
     )]);
     assert_eq!(
-        w.rows("SELECT outcome_reason FROM tool_call ORDER BY at"),
-        vec![
-            json!({"outcome_reason": "passed_without_result"}),
-            json!({"outcome_reason": null})
-        ]
+        w.rows(&calls_with_reasons("t.at"))
+            .into_iter()
+            .map(|row| row["outcome_reason"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("passed_without_result"), json!(null)]
     );
     assert_eq!(
         one(

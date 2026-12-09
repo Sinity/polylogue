@@ -13,6 +13,7 @@
 
 mod helpers;
 mod row_keys;
+pub(crate) mod run_state;
 pub use helpers::{ConnExt, OptionExt, ResultExt, meta_get, meta_set, to_i64, to_u64};
 
 pub mod annotations;
@@ -34,7 +35,6 @@ mod encoding;
 mod events;
 pub mod export_items;
 pub mod fault;
-pub(crate) mod file_walk;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 pub(crate) mod import_jobs;

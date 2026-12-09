@@ -28,8 +28,10 @@ pub(super) struct InputTotals {
     pub stored_bytes: u64,
 }
 
+/// The input totals at one archive position, with the row positions they
+/// were counted to.
 #[derive(Clone)]
-pub(super) struct CachedTotals {
+pub(super) struct InputTotalsAt {
     position: Position,
     rows: RowPositions,
     totals: InputTotals,
@@ -130,7 +132,7 @@ impl Reader<'_> {
         cache.store(
             scope,
             index_instance,
-            CachedTotals {
+            InputTotalsAt {
                 position,
                 rows,
                 totals,

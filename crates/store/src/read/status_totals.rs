@@ -19,7 +19,7 @@ struct Transcript {
 }
 
 /// Every session's totals at the index commit number `index`.
-pub(super) struct CachedTotals {
+pub(super) struct SessionTotalsAt {
     index: i64,
     rows: HashMap<String, (Counts, Option<Transcript>)>,
     by_origin: BTreeMap<String, BTreeSet<(Option<i64>, i64)>>,
@@ -27,7 +27,7 @@ pub(super) struct CachedTotals {
     roots: BTreeSet<String>,
 }
 
-impl CachedTotals {
+impl SessionTotalsAt {
     fn replace(
         &mut self,
         id: String,
@@ -179,7 +179,7 @@ impl Reader<'_> {
         }
         self.check()?;
         if after.is_none() {
-            let mut candidate = CachedTotals {
+            let mut candidate = SessionTotalsAt {
                 index: position.index,
                 rows: HashMap::with_capacity(updates.len()),
                 all: Counts::default(),

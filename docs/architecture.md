@@ -162,13 +162,14 @@ answers and never what it answers ([the daemon's cache](operations.md#the-daemon
 ## Stores
 
 An archive home (`$XDG_DATA_HOME/polylogue`, or the configured archive path)
-holds three directories and the lock:
+holds three directories, the run state and the lock:
 
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
 | `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files; `vectors/`, the compact search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
+| `run-state.json` | what the daemon saw of the files in its runs: the last count of stored files by state, which replies show as from the previous run until this run has counted, and each machine's last completed walk of its watched folders | the next count and walk; neither is a function of the archive, so neither is in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
 A backup is `archive/`. Deleting `index/` while the daemon is stopped is how
@@ -733,7 +734,7 @@ open path does only that work:
 | `active_path` | the messages outside a session that its active path walked through | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `parse` |
-| `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members, the last file walk and census | `base` |
+| `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members | `base` |
 
 What a change costs:
 

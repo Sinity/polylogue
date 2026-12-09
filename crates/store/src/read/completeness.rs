@@ -487,8 +487,7 @@ use polylogue_model::missing::{Missing, MissingKind};
 pub const COUNT_BOUND: u64 = 10_000;
 
 polylogue_model::stored_names! {
-    /// What happened to a stored file, as status counts it (index table
-    /// `file_census`, column `state`).
+    /// What happened to a stored file, as status counts it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum FileState {
         /// Read into sessions.
@@ -545,7 +544,7 @@ fn is_zero(n: &u64) -> bool {
 }
 
 /// The file counts of a census, and whether they are from before the
-/// restart (read back from `file_census`) because this run has not counted
+/// restart (read back from the run state) because this run has not counted
 /// yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FileCounts {
@@ -792,7 +791,7 @@ impl Reader<'_> {
     }
 
     /// Every stored file's state by origin, measured now: what status
-    /// counts and what the writer stores in `file_census`.
+    /// counts and what the writer stores in the run state.
     pub fn file_counts(&self, contracts: &[ParserContract]) -> Result<FileCounts> {
         check_contracts(contracts)?;
         let census = self.chain_census_at_position(contracts)?;
@@ -835,39 +834,10 @@ impl Reader<'_> {
         Ok(missing)
     }
 
-    /// The counts the last census stored (index table `file_census`),
-    /// marked as from before this run's count.
+    /// The counts the last census stored ([`crate::run_state`]), marked as
+    /// from before this run's count.
     pub fn stored_file_counts(&self) -> Result<FileCounts> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "SELECT origin, state, sum(count) FROM main.file_census GROUP BY origin, state",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-        let mut counts = Vec::new();
-        for row in rows {
-            let (origin, state, count) = row?;
-            let Some(state) = FileState::from_name(&state) else {
-                return Err(StoreError::stored_data(format!(
-                    "file_census holds an unknown state {state:?}"
-                )));
-            };
-            counts.push(FileCount {
-                origin,
-                state,
-                count: u64::try_from(count).unwrap_or(0),
-                bytes: 0,
-            });
-        }
-        Ok(FileCounts {
-            from_previous_run: !counts.is_empty(),
-            counts,
-        })
+        crate::run_state::stored_census(&self.archive().paths.run_state())
     }
 }
 

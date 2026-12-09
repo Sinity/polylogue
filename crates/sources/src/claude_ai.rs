@@ -114,6 +114,20 @@ impl crate::export::ExportParser for Export {
         })
     }
 
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            #[derive(serde::Deserialize)]
+            struct Header {
+                updated_at: Option<Json>,
+                created_at: Option<Json>,
+            }
+            let header = serde_json::from_slice::<Header>(raw).ok()?;
+            let at = header.updated_at.as_ref().and_then(time_of);
+            at.or_else(|| header.created_at.as_ref().and_then(time_of))
+                .map(crate::time::SourceTime::unix_ms)
+        }
+    }
+
     fn item(
         &mut self,
         bytes: &[u8],

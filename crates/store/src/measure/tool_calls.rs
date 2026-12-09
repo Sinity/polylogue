@@ -25,14 +25,16 @@ pub fn outcomes(reader: &Reader<'_>, selection: &Selection) -> Result<Outcomes> 
     let (cond, params) = selection.condition();
     Ok(reader.conn()?.query_row(
         &format!(
-            "SELECT sum(t.outcome = 'ok'), sum(t.outcome = 'error'),
-                    sum(t.outcome = 'unknown' AND t.outcome_reason = 'no_result'),
-                    sum(t.outcome = 'unknown' AND t.outcome_reason = 'passed_without_result'),
-                    sum(t.outcome = 'unknown'
-                        AND coalesce(t.outcome_reason, '') NOT IN ('no_result', 'passed_without_result'))
-             FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
-             JOIN message m ON m.pk = b.message_pk
-             WHERE {cond}"
+            "SELECT sum(outcome = 'ok'), sum(outcome = 'error'),
+                    sum(outcome = 'unknown' AND reason = 'no_result'),
+                    sum(outcome = 'unknown' AND reason = 'passed_without_result'),
+                    sum(outcome = 'unknown'
+                        AND coalesce(reason, '') NOT IN ('no_result', 'passed_without_result'))
+             FROM (SELECT t.outcome, {} AS reason
+                   FROM tool_call t JOIN block b ON b.pk = t.call_block_pk
+                   JOIN message m ON m.pk = b.message_pk
+                   WHERE {cond})",
+            crate::session_sql::call_reason("t", "m")
         ),
         rusqlite::params_from_iter(params),
         |r| {

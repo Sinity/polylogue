@@ -808,8 +808,8 @@ impl WriterSender {
         Ok(())
     }
 
-    /// Accepts one completed discovery walk; it is visible once its index
-    /// transaction commits.
+    /// Accepts one completed discovery walk; it is visible once the run
+    /// state holds it ([`crate::run_state`]).
     pub fn coverage(&self, coverage: polylogue_model::capture::FileWalk) -> Result<()> {
         self.index
             .ask(|reply| IndexWriterMessage::Coverage(Box::new(coverage), reply))
@@ -1612,15 +1612,11 @@ impl IndexWriterThread {
                 let _doing = crate::activity::doing("recomputing an index group");
                 let _ = reply.send(self.recompute_step(budget));
             }
-            if let Some(counts) = censuses.drain(..).next_back() {
-                let written = (|| -> Result<()> {
-                    let tx = crate::unit::Unit::begin(&self.index)?;
-                    capture::write_census(&tx, &counts)?;
-                    tx.commit()
-                })();
-                if let Err(error) = written {
-                    crate::log!(warning, "writer: file census: {error}");
-                }
+            if let Some(counts) = censuses.drain(..).next_back()
+                && let Err(error) =
+                    crate::run_state::record_census(&self.location.paths.run_state(), &counts)
+            {
+                crate::log!(warning, "writer: file census: {error}");
             }
             if !stage_runs.is_empty() {
                 let runs = std::mem::take(&mut stage_runs);
@@ -1859,14 +1855,10 @@ impl IndexWriterThread {
         coverage
             .validate()
             .map_err(|error| StoreError::Invalid(error.into()))?;
-        let tx = self.index.transaction()?;
-        bump_counter(&tx)?;
-        crate::file_walk::apply(&tx, &coverage)?;
-        tx.commit()?;
+        crate::run_state::record_walk(&self.location.paths.run_state(), &coverage)?;
         self.commits
             .locked()
             .committed(crate::completion::CommittedParts::CONTENT);
-        self.report.transactions += 1;
         Ok(())
     }
 

@@ -113,6 +113,7 @@ CREATE TABLE message (
   parent_id         TEXT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   version_hash      BLOB NOT NULL,           -- the statement's hash
+  blocks_hash       BLOB,                    -- the hash of its blocks alone; NULL: it holds none
   source_chain      INTEGER NOT NULL,
   in_progress       INTEGER NOT NULL DEFAULT 0,
   on_active_path    INTEGER,
@@ -204,6 +205,7 @@ CREATE TABLE message_other_parse (
   finish_state      TEXT NOT NULL,
   id_kind           TEXT NOT NULL,
   hash              BLOB NOT NULL,
+  blocks_hash       BLOB,                    -- the hash of its blocks alone; NULL: it holds none
   response_key      TEXT,
   content_name      TEXT,
   content_group     INTEGER NOT NULL REFERENCES content_group(id),
@@ -292,6 +294,8 @@ CREATE TABLE tool_call (
   command_norm      TEXT,                    -- written by session summaries
   path              TEXT,
   outcome           TEXT NOT NULL,
+  -- What pairing read of the call's end; the reason of a call nothing
+  -- answers is read from the rows after it (session_sql::call_reason).
   outcome_reason    TEXT,
   exit_code         INTEGER,
   run_by_script     INTEGER NOT NULL DEFAULT 0,

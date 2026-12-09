@@ -218,7 +218,6 @@ pub(crate) struct MessageRow {
     pub pk: i64,
     pub id: String,
     pub order: Vec<u8>,
-    pub role: String,
     pub written_by: String,
     pub prompt_kind: Option<String>,
     pub model: Option<String>,
@@ -232,8 +231,6 @@ pub(crate) struct MessageRow {
     /// Shown in the session's own population: not a duplicate, and not off
     /// the active path.
     pub own: bool,
-    /// The provider did not mark where its response ends.
-    pub boundary_unknown: bool,
     /// Its blocks in order: key, kind and whether a text row holds its text.
     pub blocks: Vec<BlockRow>,
     pub calls: Vec<CallRow>,
@@ -260,7 +257,6 @@ pub(crate) struct CallRow {
     /// The call's own time, else its message's.
     pub at: Option<i64>,
     pub outcome: String,
-    pub outcome_reason: Option<String>,
     /// A result names the call.
     pub paired: bool,
     /// The result's message, when the call has a result and it is stored.
@@ -341,7 +337,6 @@ pub(crate) struct States {
     span: <super::span::SessionSpan as OrderedSummary>::State,
     values: <super::values::Values as OrderedSummary>::State,
     title: <super::title::Title as OrderedSummary>::State,
-    calls: <super::tool_calls::Reasons as OrderedSummary>::State,
     links: <super::links::Links as OrderedSummary>::State,
     live: <super::live::Live as OrderedSummary>::State,
 }
@@ -372,11 +367,6 @@ macro_rules! each_fold {
         {
             type F = super::title::Title;
             let $f = &mut $states.title;
-            $body
-        }
-        {
-            type F = super::tool_calls::Reasons;
-            let $f = &mut $states.calls;
             $body
         }
         {
@@ -764,19 +754,22 @@ impl<'c> Rows<'c> {
         while self.messages.rows.is_empty() && !self.messages.done {
             let page: Vec<MessageRow> = conn
                 .prepare_cached(&format!(
-                    "SELECT m.pk, m.id, m.session_order, m.role, m.written_by, m.prompt_kind, m.model,
+                    "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
-                            {},
                             {},
                             m.at_until, m.at_precision
                      FROM message m INDEXED BY message_session
                      WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
                      ORDER BY m.session_order, m.id LIMIT ?4",
                     crate::session_sql::own_messages("m", None),
-                    crate::session_sql::response_boundary_unknown("m")
                 ))?
                 .query_map(
-                    params![self.session_pk, self.messages.from.0, self.messages.from.1, PAGE],
+                    params![
+                        self.session_pk,
+                        self.messages.from.0,
+                        self.messages.from.1,
+                        PAGE
+                    ],
                     |r| {
                         let id: String = r.get(1)?;
                         let order: Vec<u8> = r.get(2)?;
@@ -785,18 +778,16 @@ impl<'c> Rows<'c> {
                             pk: r.get(0)?,
                             id,
                             order,
-                            role: r.get(3)?,
-                            written_by: r.get(4)?,
-                            prompt_kind: r.get(5)?,
-                            model: r.get(6)?,
-                            at: r.get(7)?,
-                            words: r.get(8)?,
-                            stop_reason: r.get(9)?,
-                            duplicate: r.get(10)?,
-                            own: r.get(11)?,
-                            boundary_unknown: r.get(12)?,
-                            at_until: r.get(13)?,
-                            at_precision: r.get(14)?,
+                            written_by: r.get(3)?,
+                            prompt_kind: r.get(4)?,
+                            model: r.get(5)?,
+                            at: r.get(6)?,
+                            words: r.get(7)?,
+                            stop_reason: r.get(8)?,
+                            duplicate: r.get(9)?,
+                            own: r.get(10)?,
+                            at_until: r.get(11)?,
+                            at_precision: r.get(12)?,
                             blocks: Vec::new(),
                             calls: Vec::new(),
                             inputs: Vec::new(),
@@ -893,7 +884,7 @@ impl<'c> Rows<'c> {
         m.calls = conn
             .prepare_cached(&format!(
                 "SELECT t.pk, t.call_block_pk, t.tool, t.action, t.command, t.command_norm,
-                        t.run_by_script, coalesce(t.at, ?2), t.outcome, t.outcome_reason,
+                        t.run_by_script, coalesce(t.at, ?2), t.outcome,
                         rm.session_order, rm.id,
                         CASE WHEN {} THEN rm.at END,
                         t.result_message_id IS NOT NULL
@@ -904,7 +895,7 @@ impl<'c> Rows<'c> {
                 crate::session_sql::own_messages("rm", None)
             ))?
             .query_map(params![m.pk, m.at, self.session_pk], |r| {
-                let order: Option<Vec<u8>> = r.get(10)?;
+                let order: Option<Vec<u8>> = r.get(9)?;
                 Ok(CallRow {
                     pk: r.get(0)?,
                     block_pk: r.get(1)?,
@@ -915,13 +906,12 @@ impl<'c> Rows<'c> {
                     run_by_script: r.get(6)?,
                     at: r.get(7)?,
                     outcome: r.get(8)?,
-                    outcome_reason: r.get(9)?,
-                    paired: r.get(13)?,
+                    paired: r.get(12)?,
                     result: match order {
                         Some(order) => Some(ResultRow {
                             order,
-                            id: r.get(11)?,
-                            own_at: r.get(12)?,
+                            id: r.get(10)?,
+                            own_at: r.get(11)?,
                         }),
                         None => None,
                     },

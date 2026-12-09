@@ -183,10 +183,6 @@ const ALL: &[Summary] = &[
         <title::Title as ordered::OrderedSummary>::VERSION,
     ),
     folded(
-        <tool_calls::Reasons as ordered::OrderedSummary>::NAME,
-        <tool_calls::Reasons as ordered::OrderedSummary>::VERSION,
-    ),
-    folded(
         <links::Links as ordered::OrderedSummary>::NAME,
         <links::Links as ordered::OrderedSummary>::VERSION,
     ),
@@ -228,8 +224,6 @@ pub(crate) struct Output {
     >,
     pub values: Option<values::Value>,
     pub title: Option<Option<String>>,
-    /// Calls whose outcome reason the folded rows decide.
-    pub reasons: Vec<(i64, &'static str)>,
     pub links: Option<links::CallLinks>,
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
@@ -1268,7 +1262,6 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Resu
     if let Some(title) = &output.title {
         title::apply(tx, pk, title.as_deref())?;
     }
-    tool_calls::apply_reasons(tx, &output.reasons)?;
     if let Some(facts) = &output.session {
         session::apply(tx, pk, facts)?;
     }

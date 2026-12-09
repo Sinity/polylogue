@@ -110,6 +110,11 @@ pub struct ContainerDirectory {
 pub struct ParsePart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<polylogue_model::batch::ExportDelivery>,
+    /// For an export's delivery, the newest activity time its whole scan
+    /// found: the same on every delivery, so the export's place and its
+    /// rank between exports are settled before its first conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_newest_at: Option<i64>,
     /// Message positions in reading order for array records, apart from byte ranges.
     pub order_from: Option<u64>,
     pub parse_version: String,
@@ -181,6 +186,7 @@ impl ParsePart {
     ) -> Self {
         Self {
             delivery: None,
+            export_newest_at: None,
             order_from: None,
             parse_version: String::new(),
             resume: None,

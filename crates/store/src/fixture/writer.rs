@@ -206,6 +206,17 @@ pub fn event(session: &str, kind: &str, at: i64, after: Option<&str>) -> polylog
     }
 }
 
+/// Every tool call's ID, outcome and outcome reason as readers see it
+/// ([`crate::session_sql::call_reason`]), ordered by `order` over `t`.
+pub fn calls_with_reasons(order: &str) -> String {
+    format!(
+        "SELECT t.call_id, t.outcome, {} AS outcome_reason FROM tool_call t
+         JOIN block b ON b.pk = t.call_block_pk JOIN message m ON m.pk = b.message_pk
+         ORDER BY {order}",
+        crate::session_sql::call_reason("t", "m")
+    )
+}
+
 pub fn bash(session: &str, n: u32, at: i64, command: &str, ok: bool, output: &str) -> Vec<Message> {
     let result = if ok { Ok(output) } else { Err(output) };
     call(session, n, at, "Bash", Some(command), Json::Null, result)

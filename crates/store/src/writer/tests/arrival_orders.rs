@@ -1102,14 +1102,23 @@ fn a_time_taken_from_another_source_does_not_order_the_first_sources_later_messa
 #[test]
 fn a_statement_keeps_its_own_values_when_other_sources_supply_fields() {
     let w = test_archive();
-    let (live, _) = message("s", SHARED, &turn("t0", None, Body::Text(0)));
+    // Both finished and of the same text: the live statement supplies the
+    // content, and the export the time and model it lacks.
+    let (live, _) = message(
+        "s",
+        SHARED,
+        &Turn {
+            stop: true,
+            ..turn("t0", None, Body::Text(0))
+        },
+    );
     let (exported, _) = message(
         "s",
         SHARED,
         &Turn {
             stop: true,
             model: Some(7),
-            ..turn("t0", Some(5_000), Body::Text(1))
+            ..turn("t0", Some(5_000), Body::Text(0))
         },
     );
     w.store_reading(

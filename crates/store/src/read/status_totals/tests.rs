@@ -86,7 +86,7 @@ fn hot_status_totals_and_recent_activity_follow_changed_sessions() {
 
 #[test]
 fn origin_newest_time_recedes_after_removals_and_retains_untimed_transcripts() {
-    let mut totals = CachedTotals {
+    let mut totals = SessionTotalsAt {
         index: 0,
         rows: HashMap::new(),
         all: Counts::default(),

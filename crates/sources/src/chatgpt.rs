@@ -100,6 +100,27 @@ impl crate::export::ExportParser for Export {
         })
     }
 
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            #[derive(serde::Deserialize)]
+            struct Header {
+                update_time: Option<Json>,
+                create_time: Option<Json>,
+            }
+            let header = serde_json::from_slice::<Header>(raw).ok()?;
+            let at = header
+                .update_time
+                .as_ref()
+                .and_then(crate::time::epoch_seconds);
+            at.or_else(|| {
+                header
+                    .create_time
+                    .as_ref()
+                    .and_then(crate::time::epoch_seconds)
+            })
+            .map(crate::time::SourceTime::unix_ms)
+        }
+    }
     fn order_key(&self, raw: &serde_json::value::RawValue) -> Vec<u8> {
         #[derive(serde::Deserialize)]
         struct Header {

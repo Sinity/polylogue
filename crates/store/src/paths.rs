@@ -1,6 +1,7 @@
 //! Every path of an archive home, defined once. Nothing else joins a file
 //! name onto the home: `archive/` holds what cannot be rebuilt, `index/` what
-//! is derived from it, `scratch/` work files the open path clears.
+//! is derived from it, `scratch/` work files the open path clears, and
+//! `run-state.json` what the daemon saw of the files in its runs.
 use std::path::{Path, PathBuf};
 
 /// The size past which the segment put thread starts the next segment, after
@@ -84,6 +85,12 @@ impl HomePaths {
             .join("search")
             .join(set)
             .join(format!("{number}.db"))
+    }
+
+    /// What the daemon saw of the files in its runs that the archive does
+    /// not determine ([`crate::run_state`]).
+    pub fn run_state(&self) -> PathBuf {
+        self.home.join("run-state.json")
     }
 
     /// The compact search form of one embedding space's vectors, derived

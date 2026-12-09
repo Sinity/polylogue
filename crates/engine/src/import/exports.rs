@@ -48,7 +48,13 @@ impl<F: FnMut() -> R, R: std::io::Read> export::Input for CountingReader<F, R> {
     }
 }
 
-struct ItemWriter<'a>(&'a mut ExportItems);
+/// Stages the scanned items, and keeps the newest activity time their
+/// headers state ([`ExportParser::newest_time`]).
+struct ItemWriter<'a> {
+    items: &'a mut ExportItems,
+    newest_of: fn(&[u8]) -> Option<i64>,
+    newest: Option<i64>,
+}
 impl export::ItemSink for ItemWriter<'_> {
     fn push(
         &mut self,
@@ -57,23 +63,26 @@ impl export::ItemSink for ItemWriter<'_> {
         source_key: Option<&str>,
         raw: &[u8],
     ) -> Result<(), String> {
-        self.0
+        if let Some(at) = (self.newest_of)(raw) {
+            self.newest = Some(self.newest.map_or(at, |newest| newest.max(at)));
+        }
+        self.items
             .push(range, key, source_key, raw)
             .map_err(|e| e.to_string())
     }
     fn stage_metadata(&mut self, key: &str, rank: &[u8], data: &[u8]) -> Result<(), String> {
-        self.0
+        self.items
             .stage_metadata(key, rank, data)
             .map_err(|e| e.to_string())
     }
     fn begin(&mut self) -> Result<(), String> {
-        self.0.begin_scan().map_err(|e| e.to_string())
+        self.items.begin_scan().map_err(|e| e.to_string())
     }
     fn commit(&mut self) -> Result<(), String> {
-        self.0.commit_scan().map_err(|e| e.to_string())
+        self.items.commit_scan().map_err(|e| e.to_string())
     }
     fn rollback(&mut self) -> Result<(), String> {
-        self.0.rollback_scan().map_err(|e| e.to_string())
+        self.items.rollback_scan().map_err(|e| e.to_string())
     }
 }
 
@@ -143,6 +152,8 @@ pub(crate) struct ExportStep {
     previous_prefix: BlobHash,
     /// The scanner declined the container, for this reason.
     refused: Option<String>,
+    /// The export's newest activity time, from the whole scan.
+    newest: Option<i64>,
 }
 
 impl ExportStep {
@@ -194,6 +205,7 @@ impl ExportStep {
         step.order_from = Some(self.order_from);
         step.repeats_whole_conversations = self.repeats;
         step.reset = self.reset;
+        step.export_newest_at = self.newest;
         step.parse_version = parse_version;
         if let Some(reason) = self.refused {
             step.failure = Some(polylogue_model::ChainFailure::refused(reason));
@@ -247,6 +259,9 @@ pub(crate) struct ExportScan {
     completed: bool,
     handed: Option<Handed>,
     read: u64,
+    /// The newest activity time the scanned records' headers state, known
+    /// before the first delivery and carried by every one.
+    newest: Option<i64>,
 }
 
 impl ExportScan {
@@ -275,7 +290,13 @@ impl ExportScan {
     ) -> Result<Self, EngineError> {
         let mut scratch = ExportItems::new()?;
         let mut reader = CountingReader::new(open);
-        let scanned = parser.scan(source.id, &mut reader, &mut ItemWriter(&mut scratch));
+        let mut writer = ItemWriter {
+            items: &mut scratch,
+            newest_of: parser.newest_time(),
+            newest: None,
+        };
+        let scanned = parser.scan(source.id, &mut reader, &mut writer);
+        let newest = writer.newest;
         let refusal = match scanned {
             Err(export::ScanError::Malformed(error)) => Some(error.to_string()),
             Err(error) => {
@@ -319,6 +340,7 @@ impl ExportScan {
             completed: false,
             handed: None,
             read: reader.count,
+            newest,
         })
     }
 
@@ -348,6 +370,7 @@ impl ExportScan {
             // succeeds.
             self.handed = Some(Handed::Refusal);
             return Ok(Some(ExportStep {
+                newest: self.newest,
                 output: step.output,
                 counts: step.counts,
                 order_from: 0,
@@ -377,6 +400,7 @@ impl ExportScan {
                     messages: step.output.messages.len() as u64,
                 });
                 return Ok(Some(ExportStep {
+                    newest: self.newest,
                     output: step.output,
                     counts: step.counts,
                     order_from: 0,
@@ -393,6 +417,7 @@ impl ExportScan {
         let Some(ExportRecord { range, bytes }) = self.next.take() else {
             self.handed = Some(Handed::Complete);
             return Ok(Some(ExportStep {
+                newest: self.newest,
                 output: Output::default(),
                 counts: RecordCounts::default(),
                 order_from: self.order_from,
@@ -434,6 +459,7 @@ impl ExportScan {
             messages: step.output.messages.len() as u64,
         });
         Ok(Some(ExportStep {
+            newest: self.newest,
             output: step.output,
             counts: step.counts,
             order_from: self.order_from,

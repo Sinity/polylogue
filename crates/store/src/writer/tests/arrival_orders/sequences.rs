@@ -704,7 +704,10 @@ fn outcome(name: &str, native_call: bool, failed: bool) -> Outcome {
     }
 }
 
-const CALLS: &str = "SELECT c.call_id, c.outcome, c.outcome_reason FROM tool_call c";
+/// Each call's ID, outcome and reason as readers see them.
+fn calls() -> String {
+    crate::fixture::writer::calls_with_reasons("t.call_id")
+}
 
 /// A file reports the outcome of a call another input's message makes: ok
 /// in its first contents, an error in its rewrite. Saved back to its first
@@ -750,7 +753,7 @@ fn a_file_saved_back_to_earlier_contents_gives_its_calls_their_earlier_outcome()
         ],
     );
     assert_eq!(
-        query(&w, CALLS),
+        query(&w, &calls()),
         [json!({"call_id": "s~t0:code1", "outcome": "ok", "outcome_reason": null})]
     );
     assert_eq!(
@@ -825,7 +828,7 @@ fn an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last() {
         ],
     );
     assert_eq!(
-        query(&w, CALLS),
+        query(&w, &calls()),
         [json!({"call_id": "toolu-t0", "outcome": "ok", "outcome_reason": null})]
     );
 }
@@ -844,7 +847,7 @@ fn an_outcome_reported_under_a_copy_leaves_when_a_second_session_claims_it() {
         ],
     );
     assert_eq!(
-        query(&w, CALLS),
+        query(&w, &calls()),
         [json!({"call_id": "toolu-t0", "outcome": "unknown", "outcome_reason": "no_result"})]
     );
 }
@@ -884,7 +887,7 @@ fn an_outcome_named_after_a_copys_message_pairs_with_the_call_as_the_session_sho
         &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
     );
     assert_eq!(
-        query(&w, CALLS),
+        query(&w, &calls()),
         [json!({"call_id": "s~t0:code1", "outcome": "ok", "outcome_reason": null})]
     );
 }
@@ -1282,12 +1285,16 @@ fn the_active_path_runs_through_messages_another_session_shows() {
                     "b",
                     Route::Live,
                     vec![stating(vec![
+                        // Finished, as a live file records its answers: the live
+                        // route then outranks the export, whose finish is unknown.
                         Turn {
                             id_elsewhere: true,
+                            stop: true,
                             ..turn("t1", Some(2_000), Body::Text(0))
                         },
                         Turn {
                             id_elsewhere: true,
+                            stop: true,
                             ..turn("t3", Some(4_000), Body::Text(0))
                         },
                     ])],
@@ -1352,6 +1359,7 @@ fn a_parent_changed_in_another_session_walks_the_path_again() {
                     Turn {
                         id_elsewhere: true,
                         parent: Some(true),
+                        stop: true,
                         ..turn("t1", Some(2_000), Body::Text(0))
                     },
                 ])]),
@@ -1360,6 +1368,7 @@ fn a_parent_changed_in_another_session_walks_the_path_again() {
                     Route::Live,
                     vec![stating(vec![Turn {
                         id_elsewhere: true,
+                        stop: true,
                         ..turn("t1", Some(2_000), Body::Text(0))
                     }])],
                 )

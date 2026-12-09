@@ -790,15 +790,12 @@ impl<'c> CompositionWork<'_, 'c> {
             };
             let background = self.background_outcome(&session, &call_id)?;
             let columns = Pairing::of(result, background.as_ref());
-            // An unanswered call keeps the reason its session summary gave it.
             let same = self.tx().exists(
-                &format!(
-                    "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2 AND NOT (
-                         result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
-                         AND outcome_reason IS {SUMMARY_REASON}
-                         AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))"
-                ),
-                params![session_pk, call_id, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration, columns.reason_from_summary()],
+                "SELECT NOT EXISTS(SELECT 1 FROM tool_call WHERE session_pk=?1 AND call_id=?2 AND NOT (
+                     result_message_id IS ?3 AND result_position IS ?4 AND outcome IS ?5
+                     AND outcome_reason IS ?6
+                     AND exit_code IS ?7 AND result_at IS ?8 AND reported_duration_ms IS ?9))",
+                params![session_pk, call_id, columns.message(), columns.position(), columns.outcome, columns.reason, columns.exit, columns.result_at, columns.duration],
             )?;
             // The summaries read the result's message beside the call's
             // row (its time, its place), so the call's message is reached
@@ -811,12 +808,11 @@ impl<'c> CompositionWork<'_, 'c> {
                 continue;
             }
             self.tx()
-                .prepare_cached(&format!(
+                .prepare_cached(
                     "UPDATE tool_call SET result_message_id=?3,result_position=?4,outcome=?5,
-                         outcome_reason={SUMMARY_REASON},
-                         exit_code=?7,result_at=?8,reported_duration_ms=?9
-                     WHERE session_pk=?1 AND call_id=?2"
-                ))?
+                         outcome_reason=?6,exit_code=?7,result_at=?8,reported_duration_ms=?9
+                     WHERE session_pk=?1 AND call_id=?2",
+                )?
                 .execute(params![
                     session_pk,
                     call_id,
@@ -827,7 +823,6 @@ impl<'c> CompositionWork<'_, 'c> {
                     columns.exit,
                     columns.result_at,
                     columns.duration,
-                    columns.reason_from_summary()
                 ])?;
         }
         Ok(())
@@ -1004,13 +999,6 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 }
 
-/// The reason a pairing gives a call's row: `?6`, or the stored reason when
-/// the pairing leaves it to the session summary (`?10`) and the summary has
-/// set one.
-const SUMMARY_REASON: &str =
-    "(CASE WHEN ?10 AND outcome_reason IN ('no_result','passed_without_result')
-     THEN outcome_reason ELSE ?6 END)";
-
 /// What a call's pairing with its result sets on its row.
 struct Pairing {
     /// The result's message and its block's position, one fact: a call has
@@ -1024,9 +1012,9 @@ struct Pairing {
 }
 
 impl Pairing {
-    /// A call no result answers. Its reason is the session summary's
-    /// (`summary/tool_calls.rs`): whether the session went past the call
-    /// depends on the rows after it.
+    /// A call no result answers. Its row gives no reason: whether the
+    /// session went past the call depends on the rows after it, and is read
+    /// from them ([`crate::session_sql::call_reason`]).
     fn unpaired() -> Self {
         Self {
             result: None,
@@ -1068,7 +1056,7 @@ impl Pairing {
                 .and_then(|ms| i64::try_from(ms).ok());
         }
         // A background outcome that says only "no result" leaves an
-        // unanswered call's reason to the session summary too.
+        // unanswered call's reason to be read from the rows too.
         if !answered
             && columns.outcome == "unknown"
             && columns.reason.as_deref() == Some("no_result")
@@ -1076,12 +1064,6 @@ impl Pairing {
             columns.reason = None;
         }
         columns
-    }
-
-    /// The call's reason is the session summary's, which composition keeps
-    /// as stored ([`Pairing::unpaired`]).
-    fn reason_from_summary(&self) -> bool {
-        self.result.is_none() && self.outcome == "unknown" && self.reason.is_none()
     }
 
     /// The result's message ID column.
@@ -1157,7 +1139,12 @@ pub(super) const VALUE_COLUMNS: &[&str] = &[
 /// [`CONTENT_COLUMNS`] are its session and content; the rest are where it is
 /// placed and the statement it is shown from.
 static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
-    let mut columns = vec!["session_pk", "version_hash", "original_blocks"];
+    let mut columns = vec![
+        "session_pk",
+        "version_hash",
+        "blocks_hash",
+        "original_blocks",
+    ];
     columns.extend(VALUE_COLUMNS);
     columns.extend([
         "session_order",
@@ -1186,7 +1173,7 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
     columns
 });
 // A changed message start must rewrite its calls' copies of that start.
-const CONTENT_COLUMNS: usize = 27;
+const CONTENT_COLUMNS: usize = 28;
 
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
@@ -1280,6 +1267,7 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<
     let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len());
     columns.push(Value::Integer(row.session_pk));
     columns.push(Value::Blob(held.hash.clone()));
+    columns.push(held.blocks_hash.clone().map_or(Value::Null, Value::Blob));
     columns.push(text(row.original_blocks.map(|n| n.to_string()).as_deref()));
     columns.extend(values);
     columns.extend([
