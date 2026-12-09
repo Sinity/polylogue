@@ -151,6 +151,8 @@ fn similar_is_the_semantic_leg() {
         Some(("retry budget", Unit::Messages))
     );
     assert_eq!(conditions(&ranked), ["messages where role:\"user\""]);
+    let blocks = selection("blocks where similar:deploy");
+    assert_eq!(blocks.semantic.map(|s| s.unit), Some(Unit::Messages));
     let calls = selection("tool_calls where similar:deploy");
     assert_eq!(calls.semantic.map(|s| s.unit), Some(Unit::Sessions));
     assert!(calls.written.is_empty());

@@ -51,8 +51,8 @@ use conditions::unknown_field;
 use polylogue_query::filter::{bind_unit, value_text};
 use ranking::{LoweringContext, Ranking, RowPurpose};
 pub use statements::{
-    DerivedRows, KeyedRows, PageColumns, RecentSearch, ScopedSearch, Statements, TextSearch,
-    page_of,
+    DerivedRows, KeyedRows, PageColumns, RecentSearch, ScopedSearch, SimilarSearch, Statements,
+    TextSearch, page_of,
 };
 
 /// Reciprocal rank fusion gives a row `1 / (RANK_FUSION_OFFSET + place)` in

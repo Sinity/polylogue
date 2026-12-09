@@ -207,6 +207,11 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// The similarities `pl_similarity` answers from on this thread, if any.
+pub(crate) fn current_similarity() -> Option<std::sync::Arc<crate::vectors::Similarity>> {
+    SIMILARITY.with(|similarity| similarity.borrow().clone())
+}
+
 /// Count caches bind the active vector snapshot and query vector.
 pub(crate) fn similarity_count_inputs() -> Option<(String, i64, usize, [u8; 32])> {
     SIMILARITY.with(|similarity| {

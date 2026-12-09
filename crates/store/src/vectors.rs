@@ -38,7 +38,8 @@ mod search;
 mod search_file;
 
 pub use prose::{ProseCursor, ProseText};
-pub use search::{LoadedVectors, RESCORED, SEARCH_DIMS, Similarity};
+pub(crate) use search::TextIds;
+pub use search::{BestTexts, LoadedVectors, RESCORED, SEARCH_DIMS, SPARSE, Similarity};
 pub use search_file::SearchFile;
 
 /// Commits that stored vectors in this process. Only the daemon

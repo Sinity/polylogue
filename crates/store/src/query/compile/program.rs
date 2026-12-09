@@ -37,6 +37,7 @@ struct RowStatements {
     members: Option<String>,
     keyed: Option<(String, String)>,
     search: Option<TextSearch>,
+    similar: Option<Box<SimilarSearch>>,
 }
 
 impl RowStatements {
@@ -440,6 +441,7 @@ impl<'a> Compiler<'a> {
                 members: None,
                 keyed: None,
                 search: None,
+                similar: None,
             });
         }
         let order = parts
@@ -488,7 +490,7 @@ impl<'a> Compiler<'a> {
                 format!(
                     "{row_ctes}SELECT {} FROM {}",
                     row_select.join(", "),
-                    base_from(scope.unit, &scope.a)
+                    units::spec(scope.unit).keyed_from(&scope.a)
                 ),
             )
         });
@@ -512,6 +514,42 @@ impl<'a> Compiler<'a> {
                     },
                 )
             });
+        // The best texts can drive a page ranked by similarity alone.
+        let similar = match ranking {
+            Some(Ranking::Similar(similarity))
+                if parts.purpose.answer
+                    && parts.measure.is_none()
+                    && parts.explicit_order.is_none() =>
+            {
+                similarity.prefix.as_ref().map(|prefix| {
+                    let texts = format!("?{}", self.params.len() + 1);
+                    let next = format!("?{}", self.params.len() + 2);
+                    let mut listed = self.ctes.clone();
+                    if let Some((at, cte)) = &prefix.cte {
+                        listed[*at] = cte.replace("{texts}", &texts);
+                    }
+                    let wh = format!("{wh} AND {}", prefix.holds.replace("{texts}", &texts));
+                    let mut hidden = hidden.clone();
+                    hidden.push(format!("{next} AS _next_rank"));
+                    Box::new(SimilarSearch {
+                        by_texts: self.keys_statement(
+                            &super::search::with(&listed),
+                            (&from, &wh),
+                            &pk,
+                            &hidden,
+                            ranking,
+                        ),
+                        selected_texts: format!(
+                            "{}{}",
+                            super::search::with(&self.ctes),
+                            prefix.selected_texts.replace("{texts}", &texts)
+                        ),
+                        selected: format!("{}{}", super::search::with(&self.ctes), prefix.selected),
+                    })
+                })
+            }
+            _ => None,
+        };
         select.extend(hidden);
         let sql = format!(
             "{ctes}SELECT {} FROM {from} WHERE {wh} ORDER BY {}",
@@ -527,6 +565,7 @@ impl<'a> Compiler<'a> {
             members,
             keyed,
             search,
+            similar,
         })
     }
 
@@ -790,6 +829,7 @@ impl<'a> Compiler<'a> {
             members: row_membership,
             keyed,
             search,
+            similar,
         } = rows;
         let (why, why_of, why_defaults) = why;
         let unit = scope.unit;
@@ -809,6 +849,7 @@ impl<'a> Compiler<'a> {
                 rows,
                 count,
                 search,
+                similar,
             }),
             (_, count) => Statements::Derived(DerivedRows {
                 rows: sql,

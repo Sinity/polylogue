@@ -30,6 +30,24 @@ pub struct KeyedRows {
     /// Text-selection alternatives before row hydration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<TextSearch>,
+    /// The best texts by similarity can drive the page instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similar: Option<Box<SimilarSearch>>,
+}
+
+/// The statements a `similar:` ranking is read by from its best texts
+/// (docs/search.md: Semantic ranking). Both bind, after the query's
+/// parameters, a JSON array of text IDs; `by_texts` then binds the rank of
+/// the best text left out, which bounds every row it does not reach.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SimilarSearch {
+    /// The keys of selected rows holding one of the texts, in the keys'
+    /// order, each with the bound `_next_rank`.
+    pub by_texts: String,
+    /// The texts among them that selected rows hold.
+    pub selected_texts: String,
+    /// The selected rows, unranked, to tell how many there are.
+    pub selected: String,
 }
 
 /// The other statements a ranked text search can be read by

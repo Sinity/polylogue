@@ -138,11 +138,9 @@ impl Compiler<'_> {
         where_sql: &[String],
     ) -> ranking::Similarity {
         let a = &scope.a;
-        let selected = format!(
-            "{} WHERE {}",
-            base_from(rows.unit, &rows.a),
-            and_all(where_sql)
-        );
+        let base = base_from(rows.unit, &rows.a);
+        let wh = and_all(where_sql);
+        let selected = format!("{base} WHERE {wh}");
         // A message's similarity is its best text's.
         let best = |messages: &str| {
             format!(
@@ -150,7 +148,7 @@ impl Compiler<'_> {
                  WHERE xb.message_pk {messages})"
             )
         };
-        let (expression, join) = match scope.unit {
+        let (expression, join, prefix) = match scope.unit {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
                 let sessions = format!("n{}", self.ctes.len() + 1);
@@ -169,39 +167,57 @@ impl Compiler<'_> {
                         "LEFT JOIN {sessions} near_s ON near_s.p = {}.pk",
                         a.s
                     )),
+                    None,
                 )
             }
             Unit::Messages => {
                 let messages = format!("n{}", self.ctes.len() + 1);
-                self.ctes.push(format!(
-                    "{messages} AS MATERIALIZED (SELECT xs.pk AS m, {} AS s \
-                     FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
-                    best("= xs.pk"),
+                let cte = |selected: &str| {
+                    format!(
+                        "{messages} AS MATERIALIZED (SELECT xs.pk AS m, {} AS s \
+                         FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
+                        best("= xs.pk"),
+                        a.m
+                    )
+                };
+                // Read from the texts: their blocks, then the selected
+                // messages holding them, never the other way round.
+                let holding = format!(
+                    "json_each({{texts}}) ht CROSS JOIN block hb ON hb.text_id = ht.value \
+                     CROSS JOIN {base} WHERE {}.pk = hb.message_pk AND {wh}",
                     a.m
-                ));
+                );
+                let prefix = ranking::SimilarPrefix {
+                    cte: Some((self.ctes.len(), cte(&holding))),
+                    selected_texts: format!("SELECT DISTINCT hb.text_id FROM {holding}"),
+                    selected: format!("SELECT 1 FROM {selected}"),
+                    holds: format!("{}.pk IN (SELECT m FROM {messages})", a.m),
+                };
+                self.ctes.push(cte(&selected));
                 (
                     "-near_m.s".to_owned(),
                     Some(format!(
                         "LEFT JOIN {messages} near_m ON near_m.m = {}.pk",
                         a.m
                     )),
+                    Some(prefix),
                 )
             }
-            Unit::Blocks => (
-                format!(
-                    "-(SELECT pl_similarity(xt.hash) FROM text xt WHERE xt.id = {}.text_id)",
-                    a.b
-                ),
-                None,
-            ),
             _ => unreachable!("near units are checked when requested"),
         };
+        // The best texts drive a selection of messages, or of blocks
+        // ranked by their messages.
+        let prefix = prefix.filter(|_| matches!(rows.unit, Unit::Messages | Unit::Blocks));
         let mut near = near.clone();
         if let Some(other) = &self.similar_text {
             near.text_ranked &= other.text_ranked;
         }
         self.similar_text = Some(near);
-        ranking::Similarity { expression, join }
+        ranking::Similarity {
+            expression,
+            join,
+            prefix,
+        }
     }
 }
 

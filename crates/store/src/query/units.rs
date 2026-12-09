@@ -362,6 +362,13 @@ impl UnitSpec {
         self.from.render(a, 0)
     }
 
+    /// The FROM clause for reading given rows by their key: the same joins
+    /// without the order a walk in time order forces on them, so the key's
+    /// table can lead (a block's page reads its blocks, not every message).
+    pub fn keyed_from(&self, a: &Aliases) -> String {
+        self.from(a).replace(" CROSS JOIN ", " JOIN ")
+    }
+
     pub fn relation(&self, prefix: &str) -> Option<&'static Relation> {
         self.relations.iter().find(|r| r.prefix == prefix)
     }
