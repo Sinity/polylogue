@@ -132,7 +132,7 @@ fn failures_follow_the_shared_table() {
         (
             FailureKind::NotRunning,
             6,
-            None,
+            Some(503),
             true,
             &[
                 NotRunning,
