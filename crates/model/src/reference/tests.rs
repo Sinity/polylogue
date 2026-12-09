@@ -23,6 +23,26 @@ fn query_identity_is_only_a_full_query_hash() {
     }
 }
 
+/// A question hash or its prefix is 8 to 64 lowercase hexadecimal digits;
+/// only the full 64 make a query identity.
+#[test]
+fn a_question_hash_is_eight_to_sixty_four_lowercase_hex_digits() {
+    let full = "ab".repeat(32);
+    for (text, shaped, identity) in [
+        ("abcdef1", false, false),
+        ("abcdef12", true, false),
+        ("ABCDEF12", false, false),
+        (&full[..], true, true),
+        (&format!("{full}a")[..], false, false),
+        (&full.to_uppercase()[..], false, false),
+        ("abcdefg1", false, false),
+    ] {
+        assert_eq!(is_query_hash(text), shaped, "{text}");
+        let reference = Reference::parse(&format!("query:{text}")).unwrap();
+        assert_eq!(reference.query_id().is_some(), identity, "{text}");
+    }
+}
+
 #[test]
 fn reference_full_forms_round_trip_without_losing_source_names() {
     for text in [

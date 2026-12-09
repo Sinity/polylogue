@@ -386,13 +386,13 @@ pub(crate) fn apply_run_outcome(conn: &Connection, outcome: &QueryRunOutcome) ->
 }
 
 fn prefix(prefix: &str) -> Result<String> {
-    if !(8..=64).contains(&prefix.len()) || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !polylogue_model::is_query_hash(prefix) {
         return Err(polylogue_model::Reason::BadQueryHash {
             prefix: prefix.into(),
         }
         .into());
     }
-    Ok(prefix.to_ascii_lowercase())
+    Ok(prefix.to_owned())
 }
 
 pub(crate) fn lookup_run(

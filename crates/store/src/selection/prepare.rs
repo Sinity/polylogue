@@ -214,13 +214,10 @@ pub(crate) fn named_definitions(
         }
     }
     // `query:<prefix>`: a unique prefix of 8 or more hex characters names the
-    // saved query it starts. Saved names are never all hex, so a prefix
-    // cannot shadow one.
+    // saved query it starts. A saved name is never shaped like a question
+    // hash, so a prefix cannot shadow one.
     for name in &names {
-        let prefix = (8..64).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+        let prefix = name.len() < 64 && polylogue_model::is_query_hash(name);
         if !prefix || bindings.saved.contains_key(name) {
             continue;
         }

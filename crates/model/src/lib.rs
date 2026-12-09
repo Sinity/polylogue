@@ -52,7 +52,7 @@ pub mod saved_queries;
 pub use reference::{
     Reference, ReferenceError, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds, SpanError,
     SpanUnit, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, TextSpanPiece,
-    annotation_revisions, message_reference, span_bodies, text_body,
+    annotation_revisions, is_query_hash, message_reference, span_bodies, text_body,
 };
 pub mod read;
 mod route;
