@@ -431,3 +431,67 @@ fn invalid_search_files_recompute_search_and_keep_the_index() {
     settled(&w);
     assert_eq!(rows(&w, &["parse", "search"]), expected);
 }
+
+/// What the index keeps of inputs.db commits is the same whether they are
+/// taken in at once, newest first in steps of one commit (as a fresh index
+/// follows the archive), or oldest first in steps (as a recompute does):
+/// every step reads the newest facts as of the last commit.
+#[test]
+fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
+    let TestArchive {
+        mut writer,
+        _lock,
+        archive,
+        _dir,
+    } = filled();
+    writer.stop();
+    drop(writer);
+    let mut conn = rusqlite::Connection::open(archive.paths.index_db()).unwrap();
+    crate::source::attach(
+        &conn,
+        &archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let through: u64 = conn
+        .query_row(
+            "SELECT max(n) FROM (SELECT max(commit_number) AS n FROM inputs.observation
+             UNION ALL SELECT max(commit_number) FROM inputs.revision)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(through > 3, "the fixture spans several commits");
+    let taken = |conn: &mut rusqlite::Connection, steps: &[(u64, u64)]| -> Vec<String> {
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch("DELETE FROM catch_up_order; DELETE FROM side_file;")
+            .unwrap();
+        for &(after, upto) in steps {
+            crate::writer::capture::take_in_inputs(&tx, after, upto, through).unwrap();
+        }
+        let rows = tx
+            .prepare(
+                "SELECT 'order ' || input || ' ' || format || ' ' || chain || ' ' || ifnull(observed_at, '-')
+                 FROM catch_up_order
+                 UNION ALL SELECT 'side ' || input || ' ' || origin || ' ' || kind || ' ' || ifnull(session_id, '-')
+                 FROM side_file ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        tx.rollback().unwrap();
+        rows
+    };
+    let once = taken(&mut conn, &[(0, through)]);
+    assert!(once.iter().any(|row| row.starts_with("side ")), "{once:#?}");
+    assert!(
+        once.iter().any(|row| row.starts_with("order ")),
+        "{once:#?}"
+    );
+    let newest_first: Vec<(u64, u64)> = (1..=through).rev().map(|k| (k - 1, k)).collect();
+    assert_eq!(taken(&mut conn, &newest_first), once);
+    let oldest_first: Vec<(u64, u64)> = (1..=through).map(|k| (k - 1, k)).collect();
+    assert_eq!(taken(&mut conn, &oldest_first), once);
+}

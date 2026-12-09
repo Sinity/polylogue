@@ -550,6 +550,7 @@ impl IndexWriter {
             copying: None,
             lost: (0, None),
             follow,
+            archive_behind: false,
             published: Arc::clone(&queue.published),
             stop: stop.clone(),
             commits: commits.clone(),
@@ -916,6 +917,9 @@ struct IndexWriterThread {
     archive_commits: crate::archive::writer::ArchiveCommitReader,
     /// Wakes this writer once after archive commits, until it is drained.
     follow: crate::completion::CommitSubscription,
+    /// Archive commits are being taken in step by step and some are left
+    /// ([`Self::follow_archive`]).
+    archive_behind: bool,
     published: Arc<WriterPublication>,
     /// inputs.db and authored.db, read only.
     archive_reads: Connection,
@@ -1271,11 +1275,18 @@ impl IndexWriterThread {
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-            } else if following {
+            } else if following || self.archive_behind {
                 // What archive commits hand over goes into the next batch's
                 // transaction when one follows at once, as it does after a
                 // capture; otherwise it is applied in a transaction of its own.
-                match rx.recv_timeout(FOLLOW_AFTER) {
+                // While commits are left to take in, the next step follows at
+                // once unless other work is waiting.
+                let wait = if self.archive_behind {
+                    std::time::Duration::ZERO
+                } else {
+                    FOLLOW_AFTER
+                };
+                match rx.recv_timeout(wait) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         following = false;
@@ -1678,7 +1689,7 @@ impl IndexWriterThread {
             }
             if !flushes.is_empty() {
                 following = false;
-                if let Err(error) = self.follow_archive() {
+                if let Err(error) = self.follow_archive_fully() {
                     self.report.errors.push(polylogue_model::Failure::new(
                         "following the archive",
                         &error,
@@ -1713,7 +1724,7 @@ impl IndexWriterThread {
         }
         self.summaries.stop();
         self.search.stop();
-        let closed = self.follow_archive();
+        let closed = self.follow_archive_fully();
         self.published.close();
         if let Err(error) = closed {
             crate::log!(error, "writer: following the archive: {error}");
@@ -1724,19 +1735,40 @@ impl IndexWriterThread {
         }
     }
 
-    /// Takes in, in an index transaction of its own, what follows in the
+    /// Takes in, in index transactions of their own, what follows in the
     /// index from archive commits alone: inputs.db commits after the index's
     /// `inputs_commit` (the catch-up order and side files,
     /// [`capture::take_in_inputs`]) and authored.db commits after its
     /// `authored_commit` (alternate text and its search entries). Both
     /// positions advance to the archive's last commits.
+    ///
+    /// The inputs.db commits are taken in newest first, [`FOLLOW_STEP`]
+    /// commits to a transaction, so that from an empty index the newest
+    /// inputs are in the catch-up order within seconds and parsed while
+    /// older commits are still being taken in. This returns after one step;
+    /// the writer comes back while `archive_behind` says commits are left,
+    /// and publishes the position once every commit up to it is in.
+    /// Follows the archive until every commit it had is in: a flush
+    /// answers with everything sent before it applied.
+    fn follow_archive_fully(&mut self) -> Result<()> {
+        self.follow_archive()?;
+        while self.archive_behind {
+            self.stop.check()?;
+            self.follow_archive()?;
+        }
+        Ok(())
+    }
+
     fn follow_archive(&mut self) -> Result<()> {
         // Drained before reading the position, so a commit after this point
         // wakes the writer again.
         while self.follow.try_recv().is_ok() {}
         let followed = self.archive_commits.position();
         let kept = index_position(&self.index)?;
-        if kept.inputs >= followed.inputs && kept.authored >= followed.authored {
+        let taking = taking_in(&self.index)?;
+        if taking.is_none() && kept.inputs >= followed.inputs && kept.authored >= followed.authored
+        {
+            self.archive_behind = false;
             self.published.publish(followed);
             return Ok(());
         }
@@ -1744,16 +1776,29 @@ impl IndexWriterThread {
         let tx = crate::unit::Unit::begin(&self.index)?;
         let before = tx.total_changes();
         let mut counter = None;
-        if followed.inputs > kept.inputs {
-            capture::take_in_inputs(&tx, kept.inputs, followed.inputs)?;
-            let moved = capture::take_in_revisions(&tx, kept.inputs, followed.inputs)?;
+        // The commits being taken in, newest first: those after
+        // `inputs_commit` through `below` are left, those after `below`
+        // through `through` are in.
+        let (through, below) = taking.unwrap_or((followed.inputs, followed.inputs));
+        let mut done = through >= followed.inputs;
+        if through > kept.inputs {
+            let after = below.saturating_sub(FOLLOW_STEP).max(kept.inputs);
+            capture::take_in_inputs(&tx, after, below, through)?;
+            let moved = capture::take_in_revisions(&tx, after, below)?;
             if !moved.is_empty() {
                 let number = bump_counter(&tx)?;
                 recompute::recompose_inputs(&tx, number, &moved)?;
                 counter = Some(number);
             }
-            crate::meta_set(&tx, INPUTS_COMMIT, followed.inputs.to_string())?;
+            if after > kept.inputs {
+                crate::meta_set(&tx, INPUTS_TAKING_IN, format!("{through} {after}"))?;
+                done = false;
+            } else {
+                tx.execute("DELETE FROM meta WHERE key = ?1", [INPUTS_TAKING_IN])?;
+                crate::meta_set(&tx, INPUTS_COMMIT, through.to_string())?;
+            }
         }
+        self.archive_behind = !done;
         if followed.authored > kept.authored {
             let alternates: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM authored.alternate WHERE commit_number > ?1)",
@@ -1771,7 +1816,7 @@ impl IndexWriterThread {
         }
         tx.commit()?;
         self.after_commit(AfterCommit {
-            followed: Some(followed),
+            followed: done.then_some(followed),
             // Recomposed sessions wait for their summaries.
             derived_from: counter.is_some(),
             content: changed,
@@ -2549,6 +2594,28 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
 /// How long what archive commits handed over waits for a batch whose
 /// transaction it can join.
 const FOLLOW_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How many inputs.db commits one step of following the archive takes in.
+/// One under test, so every test archive is followed in several steps.
+const FOLLOW_STEP: u64 = if cfg!(test) { 1 } else { 10_000 };
+
+/// The index's meta key holding, while inputs.db commits are taken in
+/// newest first, `"<through> <below>"`: the commits after `inputs_commit`
+/// through `below` are left, those after `below` through `through` are in.
+const INPUTS_TAKING_IN: &str = "inputs_taking_in";
+
+/// The commits being taken in newest first, `(through, below)`
+/// ([`INPUTS_TAKING_IN`]).
+fn taking_in(index: &Connection) -> Result<Option<(u64, u64)>> {
+    let Some(value) = crate::meta_get(index, INPUTS_TAKING_IN)? else {
+        return Ok(None);
+    };
+    value
+        .split_once(' ')
+        .and_then(|(through, below)| Some((through.parse().ok()?, below.parse().ok()?)))
+        .map(Some)
+        .ok_or_else(|| StoreError::stored_data("the inputs being taken in are not two numbers"))
+}
 
 /// How long the writer waits without work before it truncates its logs.
 const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
