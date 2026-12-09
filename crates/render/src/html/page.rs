@@ -37,7 +37,7 @@ pub(super) fn slot(
                                 thead { tr { @for column in &table.columns { th { (column) } } } }
                                 tbody { @for cells in &table.rows { tr { @for cell in cells { td { (cell_text(cell)) } } } } }
                             }
-                            @if table.more { p class="omission" { "… more " (&table.unit) " match; list them all with the query" } }
+                            @if table.more { p class="omission" { (crate::encode::more_rows(&table.unit)) } }
                         },
                         ValueState::Error { reason } | ValueState::Unavailable { reason } => {
                             p class="error" { "the query did not run: " (reason) }

@@ -78,7 +78,7 @@ impl Screen {
             write!(
                 self.output,
                 "{}\r\n",
-                clipped(line, width.saturating_sub(1) as usize)
+                polylogue_render::cut(line, width.saturating_sub(1) as usize, false)
             )
             .map_err(Failure::io)?;
             self.lines += 1;
@@ -119,14 +119,4 @@ pub(super) fn safe_line(text: &str) -> String {
     polylogue_render::terminal::escape(text)
         .replace('\n', "\\n")
         .replace('\t', "\\t")
-}
-
-// UTF-8 bytes bound the number of occupied cells, including wide characters.
-// Combining characters may leave unused cells but cannot wrap the viewport.
-pub(super) fn clipped(text: &str, width: usize) -> String {
-    let mut end = text.len().min(width);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
 }

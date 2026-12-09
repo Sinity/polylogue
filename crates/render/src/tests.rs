@@ -4102,19 +4102,45 @@ fn alternate_indicator_names_partial_omission_and_stale_state() {
     );
 }
 #[test]
-fn short_duration_changes_unit_at_each_boundary() {
+fn a_duration_changes_unit_at_each_boundary_and_is_floored() {
+    use DurationUnit::{Minute, Second};
     let cases = [
-        (-5, "0s"),
-        (59_999, "59s"),
-        (60_000, "1m"),
-        (3_599_999, "59m"),
-        (3_600_000, "1h0m"),
-        (86_399_999, "23h59m"),
-        (86_400_000, "1d0h"),
+        (0, Minute, "0s"),
+        (59_999, Minute, "59s"),
+        (60_000, Minute, "1m"),
+        (90_500, Minute, "1m"),
+        (3_599_999, Minute, "59m"),
+        (3_600_000, Minute, "1h"),
+        (11_520_000, Minute, "3h 12m"),
+        (86_399_999, Minute, "23h 59m"),
+        (187_200_000, Minute, "2d 4h"),
+        (0, Second, "0ms"),
+        (850, Second, "850ms"),
+        (999, Second, "999ms"),
+        (12_999, Second, "12s"),
+        (223_600, Second, "3m 43s"),
+        (420_000, Second, "7m"),
+        (3_900_000, Second, "1h 5m"),
     ];
-    for (ms, expected) in cases {
-        assert_eq!(short_duration(ms), expected, "{ms} ms");
+    for (ms, finest, expected) in cases {
+        assert_eq!(duration(ms, finest), expected, "{ms} ms at {finest:?}");
     }
+}
+
+/// A cut counts display cells: colour sequences take none and a wide
+/// character two; the ellipsis fits inside the width when asked for.
+#[test]
+fn a_cut_counts_display_cells_and_keeps_colours() {
+    assert_eq!(cut("0123456789", 10, true), "0123456789");
+    assert_eq!(cut("0123456789abc", 10, true), "012345678…");
+    assert_eq!(cut("0123456789abc", 10, false), "0123456789");
+    assert_eq!(cut("日本語の文", 6, true), "日本…");
+    assert_eq!(cut("日本語の文", 5, false), "日本");
+    assert_eq!(
+        cut("\x1b[1mbold text\x1b[0m", 5, true),
+        "\x1b[1mbold…\x1b[0m"
+    );
+    assert_eq!(cut("\x1b[1mbold\x1b[0m", 4, true), "\x1b[1mbold\x1b[0m");
 }
 #[test]
 fn shell_quote_quotes_what_the_shell_would_split_or_expand() {

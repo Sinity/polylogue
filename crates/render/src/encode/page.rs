@@ -165,10 +165,7 @@ impl<W: Write> Encoder<'_, W> {
                             writeln!(self.out, "{}", row(cells.iter().map(cell_text).collect()))?;
                         }
                         if table.more {
-                            self.line(&format!(
-                                "… more {} match; list them all with the query",
-                                table.unit
-                            ))?;
+                            self.line(&super::more_rows(&table.unit))?;
                         }
                     }
                     ValueState::Error { reason } | ValueState::Unavailable { reason } => {

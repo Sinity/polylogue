@@ -70,6 +70,15 @@ fn the_status_line_counts_running_and_the_longest_wait() {
         sessions: vec![],
     };
     assert_eq!(none.line(now), "");
-    assert_eq!(short_duration(3 * 3_600_000 + 12 * 60_000), "3h12m");
-    assert_eq!(short_duration(45_000), "45s");
+    assert_eq!(
+        duration(
+            3 * 3_600_000 + 12 * 60_000,
+            polylogue_render::DurationUnit::Minute
+        ),
+        "3h 12m"
+    );
+    assert_eq!(
+        duration(45_000, polylogue_render::DurationUnit::Minute),
+        "45s"
+    );
 }

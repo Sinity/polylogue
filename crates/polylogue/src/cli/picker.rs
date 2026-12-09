@@ -775,7 +775,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
                 lines.push(String::new());
                 continue;
             }
-            let chunk = screen::clipped(word, width.max(4));
+            let chunk = polylogue_render::cut(word, width.max(4), false);
             if !line.is_empty() {
                 line.push(' ');
             }

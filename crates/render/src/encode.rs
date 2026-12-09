@@ -434,7 +434,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 why,
                 continue_call,
             } => {
-                self.line(&format!("… {} {unit}: {why}", value_text(count)))?;
+                self.line(&omission(&value_text(count), unit, why))?;
                 if let Some(call) = continue_call {
                     self.line(&self.call_text(call)?)?;
                 }
@@ -466,16 +466,13 @@ impl<'a, W: Write> Encoder<'a, W> {
                 ..
             } => {
                 if position.character > 0 {
-                    self.line(&format!(
-                        "… {} characters of this text came before",
-                        position.character
-                    ))?;
+                    self.line(&text_came_before(position.character))?;
                 }
                 self.line(text)?;
                 if until < total {
                     self.line(&format!(
-                        "… {} more characters of this text follow (characters {}..{until} of {total} shown)",
-                        total - until,
+                        "{} (characters {}..{until} of {total} shown)",
+                        text_follows(total - until),
                         position.character
                     ))?;
                 }
@@ -997,37 +994,32 @@ impl Days {
     }
 }
 
-/// A duration as a person reads it: `850ms`, `12s`, `3m 43s`, `7m`, `1h 5m`.
-pub(crate) fn duration_text(ms: u64) -> String {
-    if ms < 1_000 {
-        return format!("{ms}ms");
-    }
-    let seconds = (ms + 500) / 1_000;
-    let part = |major: u64, unit: &str, minor: u64, minor_unit: &str| {
-        if minor == 0 {
-            format!("{major}{unit}")
-        } else {
-            format!("{major}{unit} {minor}{minor_unit}")
-        }
-    };
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        60..3_600 => part(seconds / 60, "m", seconds % 60, "s"),
-        _ => part(seconds / 3_600, "h", seconds % 3_600 / 60, "m"),
-    }
+/// The note before a text piece that starts inside its text.
+pub(crate) fn text_came_before(characters: u64) -> String {
+    format!("… {characters} characters of this text came before")
 }
 
-/// How many characters of a call's target a line shows.
-const TARGET_CHARACTERS: usize = 120;
+/// The note after a text piece that ends inside its text.
+pub(crate) fn text_follows(characters: u64) -> String {
+    format!("… {characters} more characters of this text follow")
+}
+
+/// The note under a table that shows only the first rows of its query.
+pub(crate) fn more_rows(unit: &str) -> String {
+    format!("… more {unit} match; list them all with the query")
+}
+
+/// The line of an omission: how much of what was left out, and why.
+pub(crate) fn omission(count: &str, unit: &str, why: &str) -> String {
+    format!("… {count} {unit}: {why}")
+}
+
+/// How many cells of a call's target a line shows, its ellipsis included.
+const TARGET_CELLS: usize = 121;
 
 /// A target as shown on the call line: cut with `…` when long.
 pub(crate) fn cut_target(target: &str) -> String {
-    if target.chars().count() <= TARGET_CHARACTERS {
-        return target.into();
-    }
-    let mut cut: String = target.chars().take(TARGET_CHARACTERS).collect();
-    cut.push('…');
-    cut
+    crate::cut(target, TARGET_CELLS, true)
 }
 
 /// The call's target as the text encoders show it.
@@ -1053,7 +1045,12 @@ pub(crate) fn call_duration(call: &CallItem) -> Option<String> {
         call.action,
         polylogue_model::ToolAction::Shell | polylogue_model::ToolAction::Subagent
     )
-    .then(|| call.duration_ms.value().copied().map(duration_text))
+    .then(|| {
+        call.duration_ms
+            .value()
+            .copied()
+            .map(|ms| crate::duration(ms, crate::DurationUnit::Second))
+    })
     .flatten()
 }
 
@@ -1445,7 +1442,12 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
     };
     let spans: Vec<String> = [("wall_span", "wall"), ("clustered_time", "clustered")]
         .into_iter()
-        .filter_map(|(name, word)| Some(format!("{} {word}", duration_text(duration(name)?))))
+        .filter_map(|(name, word)| {
+            Some(format!(
+                "{} {word}",
+                crate::duration(duration(name)?, crate::DurationUnit::Second)
+            ))
+        })
         .collect();
     if !spans.is_empty() {
         when.push_str(&format!(" ({})", spans.join(", ")));
