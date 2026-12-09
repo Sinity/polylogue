@@ -1497,6 +1497,9 @@ mod hash_order;
 
 mod documents;
 
+#[cfg(feature = "faults")]
+mod search_settles;
+
 /// User writes commit on the authored writer, not behind the index writer's
 /// queue: one submitted while the index writer is held inside a batch, with
 /// more batches queued behind it, commits before the index writer goes on.

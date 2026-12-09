@@ -42,6 +42,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "search.build.before_commit",
     "search.build.fold_text",
     "search.read_queue",
+    "search.wait_settle",
     "segment.after_append",
     "segment.after_rotation",
     "segment.after_sync",

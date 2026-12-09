@@ -1147,6 +1147,12 @@ impl IndexWriterThread {
             let _ = self.index.execute_batch("ROLLBACK");
         }
         self.foreground_summaries = batch.foreground_before;
+        // Search settles it held are undone with it: their queue rows read
+        // as queued again on every connection, so the search threads may
+        // walk from the first row again without waiting for a commit.
+        self.settles_open
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.search.wake();
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
         // A stop interrupts the statement in progress, and the batch with
         // it: that is the stop taking effect, not a failure.
