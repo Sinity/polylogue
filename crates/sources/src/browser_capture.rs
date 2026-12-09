@@ -16,7 +16,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 4);
 
 mod files;
 
@@ -475,8 +475,10 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
             "assistant" | "model" => (Role::Assistant, None, AttachmentDirection::Output),
             "system" => (Role::System, None, AttachmentDirection::Input),
             other => {
-                sink.records
-                    .record(other, &RecordOutcome::skipped(format!("role {other}")));
+                sink.records.record(
+                    other,
+                    &RecordOutcome::unreadable(format!("unknown role {other}")),
+                );
                 continue;
             }
         };

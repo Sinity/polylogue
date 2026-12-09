@@ -437,6 +437,28 @@ fn temporary_chat_is_marked() {
     assert_eq!(standard.output.sessions[0].mode, None);
 }
 
+/// docs/capture.md: a captured turn whose role the reader does not know is
+/// an unreadable record; the other turns are read.
+#[test]
+fn an_unknown_turn_role_is_an_unreadable_record() {
+    let session = json!({"provider": "grok", "provider_session_id": "roles", "turns": [
+        {"role": "user", "text": "question", "ordinal": 0},
+        {"role": "narrator", "text": "aside", "ordinal": 1},
+        {"role": "assistant", "text": "answer", "ordinal": 2}
+    ]});
+    let bytes = capture_from("https://grok.com/c/roles", json!(null), session);
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(step.output.messages.len(), 2);
+    assert_eq!(
+        step.counts
+            .unreadable
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["narrator: unknown role narrator"]
+    );
+}
+
 /// An older extension labelled ordinary social pages as Grok chats, with
 /// posts by different people as alternating user and assistant turns. The
 /// page is not the conversation page Grok declares, so nothing is read.

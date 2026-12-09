@@ -3,7 +3,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 2);
 
 pub mod snapshot;
 
@@ -645,7 +645,11 @@ impl ExportParser for Database {
                     .get(&key)
                     .ok_or("missing Hermes message key")?;
                 if selected.seed.is_none() {
-                    sink.records.record(table, &RecordOutcome::skipped("unrecognized Hermes role or message shape; authorship was not assigned"));
+                    let reason = message::role(row)
+                        .err()
+                        .unwrap_or_else(|| "Hermes message is not an object".to_owned());
+                    sink.records
+                        .record(table, &RecordOutcome::unreadable(reason));
                     return Ok(());
                 }
                 let (Some(raw), Some(id), Some(_)) =
@@ -709,7 +713,9 @@ impl ExportParser for Database {
                         }
                         sink.records.record(table, &RecordOutcome::Used);
                     }
-                    Err(reason) => sink.records.record(table, &RecordOutcome::skipped(reason)),
+                    Err(reason) => sink
+                        .records
+                        .record(table, &RecordOutcome::unreadable(reason)),
                 }
             }
             "schema_version" => sink.records.record(table, &RecordOutcome::Used),

@@ -47,13 +47,18 @@ pub(crate) fn parse_input(
         .begin(bytes.len() as u64, first)?
         .into_iter()
         .collect();
+    // As in the engine: an element the parser cannot read is that
+    // element's outcome, and the export's other elements still parse.
     for (range, _, raw) in items {
-        steps.push(polylogue_sources::export::parse_item(
-            &mut **export,
-            &raw,
-            range,
-            &mut first_sessions,
-        )?);
+        steps.push(
+            polylogue_sources::export::parse_item(
+                &mut **export,
+                &raw,
+                range.clone(),
+                &mut first_sessions,
+            )
+            .unwrap_or_else(|error| polylogue_sources::export::unreadable_item(error, range)),
+        );
     }
     let repeats = steps
         .first()

@@ -32,6 +32,37 @@ fn run(convs: Vec<Json>) -> crate::parse::ParseStep {
     .unwrap()
 }
 
+/// docs/capture.md: a sender the reader does not know is an unreadable
+/// record, and the conversation's other messages are read.
+#[test]
+fn an_unknown_sender_is_an_unreadable_message() {
+    let step = run(vec![conv(vec![
+        m(
+            "u1",
+            "human",
+            ROOT_PARENT,
+            "2026-01-01T00:00:00Z",
+            json!([{"type": "text", "text": "hello"}]),
+        ),
+        m(
+            "u2",
+            "narrator",
+            "u1",
+            "2026-01-01T00:00:01Z",
+            json!([{"type": "text", "text": "aside"}]),
+        ),
+    ])]);
+    assert_eq!(step.output.messages.len(), 1);
+    assert_eq!(
+        step.counts
+            .unreadable
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["narrator: unknown role narrator"]
+    );
+}
+
 #[test]
 fn a_turn_with_a_server_tool_keeps_call_and_result_together() {
     let step = run(vec![conv(vec![

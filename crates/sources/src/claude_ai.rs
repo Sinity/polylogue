@@ -11,7 +11,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 2);
 
 mod fields;
 mod sidecars;
@@ -483,7 +483,7 @@ fn message(
             AttachmentDirection::Input,
         ),
         Some("assistant") => (Role::Assistant, None, AttachmentDirection::Output),
-        Some(other) => return Err(RecordOutcome::skipped(format!("sender {other}"))),
+        Some(other) => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
         None => return Err(RecordOutcome::unreadable("no sender")),
     };
     let mut blocks = Vec::new();
@@ -989,8 +989,10 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
             ),
             "assistant" => (Role::Assistant, None, AttachmentDirection::Output),
             other => {
-                sink.records
-                    .record(other, &RecordOutcome::skipped(format!("role {other}")));
+                sink.records.record(
+                    other,
+                    &RecordOutcome::unreadable(format!("unknown role {other}")),
+                );
                 continue;
             }
         };

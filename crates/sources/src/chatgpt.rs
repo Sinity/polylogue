@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 5);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -722,7 +722,7 @@ fn message(
         // Tool output is written by the harness in the conversation's
         // name, as in Claude Code: a user-side message of harness text.
         "tool" => (Role::User, Some(PromptKind::Harness)),
-        other => return Err(RecordOutcome::skipped(format!("author role {other}"))),
+        other => return Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
     };
     let direction = if role == Role::Assistant || role_name == "tool" {
         AttachmentDirection::Output
