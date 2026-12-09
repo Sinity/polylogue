@@ -6,7 +6,11 @@ use polylogue_model::read::ReadPage;
 
 /// The report of an import that succeeded. Its inputs are readable when it
 /// answers (docs/capture.md, Import), so what follows reads them at once.
-pub(super) fn import_report(out: &Output) -> polylogue_engine::ImportReport {
+/// The report of an import that stored and parsed everything it was given,
+/// once the daemon's status shows that: a reply composed in the moment
+/// before can still carry the counts the status read during the import
+/// (docs/operations.md, status).
+pub(super) fn import_report(env: &crate::Fixture, out: &Output) -> polylogue_engine::ImportReport {
     assert!(out.status.success(), "{out:?}");
     let report: polylogue_engine::ImportReport = serde_json::from_value(json(out)).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
@@ -16,6 +20,7 @@ pub(super) fn import_report(out: &Output) -> polylogue_engine::ImportReport {
         polylogue_engine::Readable::Now,
         "{report:?}"
     );
+    wait_caught_up(env);
     report
 }
 pub(super) fn target(reference: &str) -> String {
@@ -176,7 +181,7 @@ fn account_and_project_text_import_without_turns_or_invented_document_authorship
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let daemon = start_daemon(&env);
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
-    let _ = import_report(&imported);
+    let _ = import_report(&env, &imported);
     let old = messages(&env, "claude-ai:old-conversation");
     assert_eq!(old[0]["blocks"][0]["text"], "Existing conversation text.");
     assert_eq!(old[0]["blocks"][1]["name"], "upload.txt");
@@ -289,7 +294,7 @@ fn account_and_project_text_import_without_turns_or_invented_document_authorship
             .any(|record| matches!(record, Record::Session(_)))
     );
     let imported = cli(&env, &["--json", "import", copy.to_str().unwrap()]);
-    let _ = import_report(&imported);
+    let _ = import_report(&env, &imported);
     assert_eq!(document(&env, reference), before);
     let note = cli(
         &env,
