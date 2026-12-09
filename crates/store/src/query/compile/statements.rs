@@ -48,6 +48,9 @@ pub struct SimilarSearch {
     pub selected_texts: String,
     /// The selected rows, unranked, to tell how many there are.
     pub selected: String,
+    /// The keys of the selected rows without a vector, which follow every
+    /// ranked row, in the keys' order; nothing is scored.
+    pub unranked: String,
 }
 
 /// The other statements a ranked text search can be read by
@@ -234,11 +237,6 @@ impl super::Program {
     /// order where the order has one), so the count, the members and every
     /// later page agree on them. A relation's input is cut the same way.
     pub(super) fn windowed(mut self, window: super::RowWindow) -> Self {
-        let near = if self.counts_near {
-            "count(*) FILTER (WHERE _near IS NULL)"
-        } else {
-            "0"
-        };
         let cut = |source: &str, order: &[OrderKey]| {
             // The rows up to the window's end, then those after its start.
             let through = window
@@ -266,7 +264,20 @@ impl super::Program {
         match &mut self.statements {
             Statements::Keyed(keyed) => {
                 keyed.keys = cut(&keyed.keys, &self.order);
-                keyed.count = format!("SELECT count(*), {near} FROM ({})", keyed.keys);
+                // The cut holds the selection's rows from its offset on, so
+                // its count follows from the selection's, which ranks
+                // nothing; rows without a similarity, ordered after every
+                // ranked row, are those of the cut past the ranked ones.
+                let offset = window.offset;
+                let end = match window.count {
+                    Some(count) => format!("min(c, {})", offset.saturating_add(count)),
+                    None => "c".to_owned(),
+                };
+                keyed.count = format!(
+                    "WITH whole(c, w) AS ({}) SELECT max(0, {end} - {offset}), \
+                     max(0, {end} - max({offset}, c - w)) FROM whole",
+                    keyed.count
+                );
                 // The executor stops the search plans at the cut.
                 self.window = Some(window);
             }

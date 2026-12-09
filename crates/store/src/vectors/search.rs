@@ -435,11 +435,6 @@ pub struct BestTexts {
     pub next: Option<f32>,
 }
 
-/// A selection holding fewer than one in this many of the best texts is
-/// ranked by scoring its own texts, as a word search's scope drives when
-/// its texts are this rare among the word's (docs/search.md).
-pub const SPARSE: usize = 64;
-
 /// The text IDs of the best texts taken so far, each with its place among
 /// them, and how many texts were mapped.
 #[derive(Default)]
@@ -492,7 +487,13 @@ impl Similarity {
     /// This ranking over the vectors `pin` names, as the page that recorded
     /// it ranked; `None` when `pin` is not one.
     pub fn pinned(&self, pin: &str) -> Option<Self> {
-        let through = pin.parse().ok()?;
+        let through: i64 = pin.parse().ok()?;
+        // Row IDs are never reused, so a pin above every loaded row names
+        // vectors this store never held (a store restored from an older
+        // copy, which reuses them).
+        if through > self.through {
+            return None;
+        }
         if self.query.is_empty() {
             return Some(Self::unknown());
         }
@@ -617,7 +618,7 @@ impl Similarity {
     /// Re-scores `texts` from their stored f32 vectors in `store`: the
     /// best [`RESCORED`] texts of a selection, however they were found.
     pub fn rescore_texts(&self, store: &Vectors, texts: &[&[u8]]) -> Result<()> {
-        let stored = store.stored(&self.loaded.keys, texts)?;
+        let stored = store.stored(&self.loaded.keys, texts, self.through)?;
         let mut exact = self.exact.locked();
         for (hash, chunks) in stored {
             let score = chunks
@@ -680,6 +681,12 @@ impl Similarity {
             texts: texts[..n.min(texts.len())].to_vec(),
             next: texts.get(n).map(|(_, score)| *score),
         })
+    }
+
+    /// Every compact record this ranking may read: at least the number of
+    /// its texts.
+    pub fn records(&self) -> usize {
+        self.scores.len()
     }
 
     /// How many texts have a compact score of at least `score`: where a
@@ -762,9 +769,8 @@ impl Reader<'_> {
     /// names them among given text IDs) and re-scores them, as
     /// [`Self::rank_selection`] re-scores the best of the selection's
     /// texts, so either plan ranks every row by the same scores. A page
-    /// then starts from as many best texts as held those. `false` when the
-    /// selection holds fewer than one in [`SPARSE`] of the best texts: it
-    /// then scores its own texts, which costs less.
+    /// then starts from as many best texts as held those. `false` when no
+    /// vector is loaded.
     pub(crate) fn prepare_best_texts(
         &self,
         similarity: &Arc<Similarity>,
@@ -811,9 +817,6 @@ impl Reader<'_> {
                 let from = places.get(RESCORED - 1).map_or(n, |place| place + 1);
                 similarity.driven_from.store(from.max(1), Ordering::Release);
                 return Ok(true);
-            }
-            if places.len().saturating_mul(SPARSE) < n {
-                return Ok(false);
             }
             n = n.saturating_mul(2);
         }

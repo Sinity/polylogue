@@ -453,19 +453,46 @@ impl Reader<'_> {
                                 .as_ref()
                                 .is_none_or(|scope| scope.recent.is_none()))
                 });
+                // A large selection ranked by similarity alone is read from
+                // its best texts in every direction and for any number of
+                // rows, so no page scores the whole selection.
+                // A cut that starts past the selection's start is read from
+                // its start: the rows before the cut are skipped.
+                let skipped = match (program.window, after) {
+                    (Some(window), None) => window.offset,
+                    _ => 0,
+                };
                 let similar = match &program.statements {
                     super::compile::Statements::Keyed(rows)
-                        if plans && !reverse && limit > 0 && search.is_none() =>
+                        if limit != 0
+                            && search.is_none()
+                            && (plans
+                                || (program.window.is_none() && reverse)
+                                || (!reverse && (after.is_none() || left.is_some()))) =>
                     {
                         rows.similar.as_ref()
                     }
                     _ => None,
                 };
-                let driven = match similar {
-                    Some(plan) => self
-                        .similar_keys(program, plan, after, limit)
+                let driven = match (similar, after) {
+                    (Some(plan), Some(before)) if reverse => self
+                        .similar_keys_before(program, plan, before, limit)
                         .map_err(E::from)?,
-                    None => None,
+                    (Some(plan), _) if !reverse => {
+                        let wanted = if limit < 0 {
+                            i64::MAX
+                        } else {
+                            limit.saturating_add(skipped)
+                        };
+                        self.similar_keys(program, plan, after, wanted)
+                            .map_err(E::from)?
+                            .map(|mut keys| {
+                                let skip = usize::try_from(skipped).unwrap_or(usize::MAX);
+                                keys.drain(..skip.min(keys.len()));
+                                keys
+                            })
+                    }
+                    _ => None,
                 };
                 if let Some(keys) = driven {
                     let mut keys = keys.into_iter();
@@ -701,17 +728,17 @@ impl Reader<'_> {
         after: Option<&[Value]>,
         limit: i64,
     ) -> Result<Option<Vec<Value>>, SelectionError> {
-        // Past the last ranked row only rows without a similarity remain,
-        // which no text reaches.
-        if after.is_some_and(|after| super::compile::in_second_part(&program.order, after)) {
-            return Ok(None);
-        }
         let Some(similarity) = crate::sql_functions::current_similarity() else {
             return Ok(None);
         };
         let Some(mut n) = similarity.driven_from() else {
             return Ok(None);
         };
+        // Past the last ranked row only rows without a vector remain, which
+        // no text reaches.
+        if after.is_some_and(|after| super::compile::in_second_part(&program.order, after)) {
+            return self.unranked_keys(program, plan, after, limit).map(Some);
+        }
         let page = page_of(
             &plan.by_texts,
             &program.order,
@@ -747,10 +774,18 @@ impl Reader<'_> {
                 params.extend(after.iter().map(sql_value));
             }
             params.push(SqlValue::Int(limit));
-            let rows = self.query(&page, &params)?;
+            let mut rows = self.query(&page, &params)?;
             let full = rows.len() as u64 >= limit as u64;
             let Some(next_rank) = next_rank else {
-                return Ok(full.then_some(rows));
+                // Every text is taken: these are the last ranked rows, and
+                // the rows without a vector follow them.
+                if !full {
+                    // From the first of them: the cursor, if any, is a
+                    // ranked row, and every unranked row follows it.
+                    let rest = limit - rows.len() as i64;
+                    rows.extend(self.unranked_keys(program, plan, None, rest)?);
+                }
+                return Ok(Some(rows));
             };
             if full
                 && rows
@@ -760,14 +795,144 @@ impl Reader<'_> {
             {
                 return Ok(Some(rows));
             }
-            // Rows the best texts reach have become rare (the ranked rows
-            // are running out, or the selection holds few of these texts):
-            // the keys read the rest.
-            if !full && rows.len().saturating_mul(crate::vectors::SPARSE) < n - before {
-                return Ok(None);
-            }
             n = before + (n - before).saturating_mul(2);
         }
+    }
+
+    /// The page that ends before `before`, nearest first, read from the
+    /// best texts: the ranked rows above it are those holding a text that
+    /// scores at least as well as it, and rows without a vector follow the
+    /// last ranked row.
+    fn similar_keys_before(
+        &self,
+        program: &Program,
+        plan: &super::compile::SimilarSearch,
+        before: &[Value],
+        limit: i64,
+    ) -> Result<Option<Vec<Value>>, SelectionError> {
+        let Some(similarity) = crate::sql_functions::current_similarity() else {
+            return Ok(None);
+        };
+        let Some(from) = similarity.driven_from() else {
+            return Ok(None);
+        };
+        let check = || self.check();
+        let unranked = super::compile::in_second_part(&program.order, before);
+        let mut rows = if unranked {
+            self.unranked_page(program, plan, Some(before), limit, true)?
+        } else {
+            Vec::new()
+        };
+        if rows.len() as i64 >= limit {
+            return Ok(Some(rows));
+        }
+        // Every ranked row above `before`: before a row without a vector,
+        // all of them, which every text reaches.
+        let n = if unranked {
+            similarity.records()
+        } else {
+            let rank = program
+                .order
+                .iter()
+                .position(|key| key.column == "_rank")
+                .and_then(|at| before.get(at)?.as_f64());
+            match rank {
+                Some(rank) => from.max(similarity.texts_scoring_at_least(-rank as f32, &check)?),
+                None => similarity.records(),
+            }
+        };
+        let best = similarity.best_texts(n, &check)?;
+        let mut ids = crate::vectors::TextIds::default();
+        self.extend_text_ids(&best.texts, &mut ids)?;
+        let mut params = values(&program.params);
+        params.push(ids.json());
+        params.push(SqlValue::Null);
+        let left = limit - rows.len() as i64;
+        let ranked = if unranked {
+            let page = page_of(
+                &plan.by_texts,
+                &program.order,
+                program.params.len() + 2,
+                None,
+                false,
+                PageColumns::All,
+            );
+            params.push(SqlValue::Int(-1));
+            let mut all = self.query(&page, &params)?;
+            let keep = all
+                .len()
+                .saturating_sub(usize::try_from(left).unwrap_or(usize::MAX));
+            all.drain(..keep);
+            all.reverse();
+            all
+        } else {
+            let page = page_of(
+                &plan.by_texts,
+                &program.order,
+                program.params.len() + 2,
+                Some(false),
+                true,
+                PageColumns::All,
+            );
+            params.extend(before.iter().map(sql_value));
+            params.push(SqlValue::Int(left));
+            self.query(&page, &params)?
+        };
+        rows.extend(ranked);
+        Ok(Some(rows))
+    }
+
+    /// The keys of the selected rows without a vector after `after`, in
+    /// the answer's order, read without scoring a text.
+    fn unranked_keys(
+        &self,
+        program: &Program,
+        plan: &super::compile::SimilarSearch,
+        after: Option<&[Value]>,
+        limit: i64,
+    ) -> Result<Vec<Value>, SelectionError> {
+        self.unranked_page(program, plan, after, limit, false)
+    }
+
+    /// As [`Self::unranked_keys`], or before `after`, nearest first, when
+    /// `reverse`.
+    fn unranked_page(
+        &self,
+        program: &Program,
+        plan: &super::compile::SimilarSearch,
+        after: Option<&[Value]>,
+        limit: i64,
+        reverse: bool,
+    ) -> Result<Vec<Value>, SelectionError> {
+        // Their rank is unknown, so they are ordered by the terms after it,
+        // which lead with the time: the time index pages them.
+        let skip = program
+            .order
+            .iter()
+            .position(|key| key.column == "_rank")
+            .map_or(0, |at| at + 1);
+        // A ranked default order is the rank's part, then the unit's time
+        // order: whether the time is known, the time, identity.
+        let mut order = program.order[skip..].to_vec();
+        if let Some(first) = order.first_mut() {
+            first.partition = true;
+        }
+        let order = order.as_slice();
+        let after = after.map(|after| &after[skip.min(after.len())..]);
+        let page = page_of(
+            &plan.unranked,
+            order,
+            program.params.len(),
+            after.map(|after| super::compile::in_second_part(order, after)),
+            reverse,
+            PageColumns::All,
+        );
+        let mut params = values(&program.params);
+        if let Some(after) = after {
+            params.extend(after.iter().map(sql_value));
+        }
+        params.push(SqlValue::Int(limit));
+        Ok(self.query(&page, &params)?)
     }
 
     /// The rows of `keys`, in their order, each with its key's order
