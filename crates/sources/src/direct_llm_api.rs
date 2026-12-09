@@ -36,7 +36,7 @@ use std::path::Path;
 pub const ORIGIN: &str = "direct-llm-api";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("direct-llm-api", 3);
 
 /// The client's capture directory: its own variable, which the client
 /// writes to and a deployment sets for both.
@@ -556,10 +556,11 @@ fn request(
         Endpoint::Decisions => &DECISIONS_REQUEST,
     };
     records.fields(declared.kind(""), &body, declared);
-    for (index, (role, blocks)) in prompt(call.endpoint, &body, &mut out.blobs)
-        .into_iter()
-        .enumerate()
-    {
+    let prompt = match prompt(call.endpoint, &body, &mut out.blobs) {
+        Ok(prompt) => prompt,
+        Err(reason) => return RecordOutcome::unreadable(reason),
+    };
+    for (index, (role, blocks)) in prompt.into_iter().enumerate() {
         let part = if role == Role::System {
             "system".to_owned()
         } else {
@@ -690,12 +691,13 @@ fn body_json(payload: &Json) -> Option<Json> {
 /// The prompt side of a request: the system message (system text, tools,
 /// output format), then the request's own messages, each with its role.
 /// The system message comes first even where the API takes it in another
-/// field, and is left out when the request has none of it.
+/// field, and is left out when the request has none of it. A message whose
+/// role the API does not define makes the request unreadable: its reason.
 fn prompt(
     endpoint: Endpoint,
     body: &Json,
     blobs: &mut Vec<crate::parse::ExtractedBlob>,
-) -> Vec<(Role, Vec<Block>)> {
+) -> Result<Vec<(Role, Vec<Block>)>, String> {
     let mut system = Vec::new();
     let mut messages = Vec::new();
     match endpoint {
@@ -712,8 +714,10 @@ fn prompt(
             }
             for item in body.array("messages").into_iter().flatten() {
                 let role = match item.str("role") {
+                    Some("user") => Role::User,
                     Some("assistant") => Role::Assistant,
-                    _ => Role::User,
+                    Some(other) => return Err(format!("unknown role {other}")),
+                    None => return Err("a message with no role".into()),
                 };
                 let content = item.get("content").unwrap_or(&Json::Null);
                 messages.push((
@@ -730,7 +734,7 @@ fn prompt(
                 Some(Json::String(text)) => messages.push((Role::User, vec![text_block(text)])),
                 Some(Json::Array(items)) => {
                     for item in items {
-                        messages.push(input_item(item));
+                        messages.push(input_item(item)?);
                     }
                 }
                 _ => {}
@@ -742,7 +746,7 @@ fn prompt(
                 Some(Json::String(text)) => blocks.push(text_block(text)),
                 Some(Json::Array(items)) => {
                     for item in items {
-                        blocks.extend(input_item(item).1);
+                        blocks.extend(input_item(item)?.1);
                     }
                 }
                 _ => {}
@@ -788,7 +792,7 @@ fn prompt(
         prompt.push((Role::System, system));
     }
     prompt.extend(messages);
-    prompt
+    Ok(prompt)
 }
 
 fn text_block(text: &str) -> Block {
@@ -798,17 +802,25 @@ fn text_block(text: &str) -> Block {
 }
 
 /// One Responses input item: a message as the chat reader reads it, or an
-/// item of another type kept as a block.
-fn input_item(item: &Json) -> (Role, Vec<Block>) {
-    let role = match item.str("role") {
-        Some("assistant") => Role::Assistant,
-        Some("system" | "developer") => Role::System,
-        _ => Role::User,
+/// item of another type kept as a block. An item of another type has no
+/// role of its own: an output sent back (`*_output`) is the caller's, any
+/// other (a call, reasoning) repeats the model's. A message with a role the
+/// API does not define, or with none, is an error: its reason.
+fn input_item(item: &Json) -> Result<(Role, Vec<Block>), String> {
+    let typed = item.str("type").filter(|ty| *ty != "message");
+    let role = match (item.str("role"), typed) {
+        (Some("user"), _) => Role::User,
+        (Some("assistant"), _) => Role::Assistant,
+        (Some("system" | "developer"), _) => Role::System,
+        (Some(other), _) => return Err(format!("unknown role {other}")),
+        (None, Some(ty)) if ty.ends_with("_output") => Role::User,
+        (None, Some(_)) => Role::Assistant,
+        (None, None) => return Err("a message with no role".into()),
     };
-    match item.str("type") {
-        None | Some("message") => (role, crate::openai_chat::blocks(item, role)),
+    Ok(match typed {
+        None => (role, crate::openai_chat::blocks(item, role)),
         Some(_) => (role, output_item(item)),
-    }
+    })
 }
 
 /// The answer's content, model, usage and stop reason from a complete

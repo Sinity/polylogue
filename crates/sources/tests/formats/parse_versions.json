@@ -48,7 +48,7 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=5,hook-spool=2,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,hook-spool=2,inline-bytes=1",
     "31b1e08df9f4a5adfbe7ef2bbaadbf6d6c62e01de7136b2013a29f832332a1f0"
   ],
   "codex-cloud": [
@@ -56,11 +56,11 @@
     "767cb3a07f133a813a21bff568ccf4bb6b0c6d2d4ca0be0dffe8e5ad85c016fd"
   ],
   "codex-database": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=5,codex-database=1,hook-spool=2,row-dump=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,codex-database=1,hook-spool=2,row-dump=1,inline-bytes=1",
     "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
   ],
   "direct-llm-api": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=2,claude-code=3,inline-bytes=1,openai-chat=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=3,claude-code=3,inline-bytes=1,openai-chat=1",
     "7c34ffbb1a9096ff5ad2caeddff7469d7c5578c7236b3ada4b2215893d09ea0f"
   ],
   "gemini-app": [

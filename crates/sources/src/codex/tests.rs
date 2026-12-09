@@ -1553,3 +1553,47 @@ fn a_spawned_thread_without_a_fork_keeps_its_own_records() {
         ]
     );
 }
+
+/// A message item's role is one the Responses item format defines; one with
+/// another role or none is an unreadable record, never given a guessed role
+/// (docs/capture.md, "A bad record is not a bad file").
+#[test]
+fn a_message_with_an_unknown_role_is_an_unreadable_record() {
+    let message = |o: u64, role: Json| {
+        env(
+            o,
+            "response_item",
+            json!({"type": "message", "role": role,
+            "content": [{"type": "input_text", "text": format!("item {o}")}]}),
+        )
+    };
+    let records = [
+        meta(json!({})),
+        message(2, json!("developer")),
+        message(3, json!("system")),
+        message(4, json!("narrator")),
+        message(5, Json::Null),
+        user(6, "still read"),
+    ];
+    let mut parser_state = ParserState::default();
+    let step = run(&rollout(), &mut parser_state, &jsonl(&records), 0).unwrap();
+    let msgs = final_messages(std::slice::from_ref(&step));
+    assert_eq!(
+        msgs.iter().map(|m| (m.role, m.text())).collect::<Vec<_>>(),
+        [
+            (Role::System, "item 2".to_owned()),
+            (Role::System, "item 3".to_owned()),
+            (Role::User, "still read".to_owned()),
+        ]
+    );
+    assert_eq!(
+        step.counts.unreadable,
+        BTreeMap::from([
+            (
+                "response_item/message: a message with no role".to_owned(),
+                1
+            ),
+            ("response_item/message: unknown role narrator".to_owned(), 1),
+        ])
+    );
+}
