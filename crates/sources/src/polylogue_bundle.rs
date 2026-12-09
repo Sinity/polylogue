@@ -116,6 +116,33 @@ pub fn open(_: &Path) -> Option<Parse> {
 }
 struct Bundle;
 impl ExportParser for Bundle {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            // Only the time is read; the rest of the record is skipped.
+            #[derive(serde::Deserialize)]
+            struct Timed {
+                at: Option<polylogue_model::Timestamp>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Data {
+                message: Option<Timed>,
+                event: Option<Timed>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Item {
+                record: String,
+                data: Data,
+            }
+            let item = serde_json::from_slice::<Item>(raw).ok()?;
+            let timed = match item.record.as_str() {
+                "message" => item.data.message,
+                "event" => item.data.event,
+                _ => None,
+            };
+            timed?.at.map(|at| at.unix_ms())
+        }
+    }
+
     fn scan(
         &mut self,
         _: &str,
@@ -182,7 +209,6 @@ impl ExportParser for Bundle {
                     end: at,
                     message: record.message,
                     attributes: polylogue_model::MessageAttributes {
-                        declared_attachment_bindings: record.bindings,
                         declared_injections: record
                             .injections
                             .into_iter()

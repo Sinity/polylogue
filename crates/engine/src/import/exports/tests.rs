@@ -254,6 +254,9 @@ fn array_delivery_waits_for_the_previous_batchs_commit() {
         fn order_key(&self, _: &serde_json::value::RawValue) -> Vec<u8> {
             Vec::new()
         }
+        fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+            |_| None
+        }
         fn item(
             &mut self,
             _: &[u8],
@@ -438,6 +441,9 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         fn order_key(&self, raw: &serde_json::value::RawValue) -> Vec<u8> {
             self.parser.order_key(raw)
         }
+        fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+            self.parser.newest_time()
+        }
         fn item(
             &mut self,
             value: &[u8],
@@ -522,14 +528,16 @@ mod delivery;
 mod batches;
 
 /// Between two exports of one conversation the newer export supplies the
-/// message, by the newest time its whole scan found; the conversation that
-/// makes it newer sits last in each file, after the shared one, so a time
-/// learnt only as deliveries arrive would rank the exports by parse timing.
-/// Whichever export is imported first, the July export is shown.
+/// message, by the newest time its whole scan found; the message that makes
+/// it newer sits last in each file, after the shared ones, so a time learnt
+/// only as deliveries arrive would rank the exports by parse timing.
+/// Whichever export is imported first, the later export is shown: for
+/// claude.ai, whose records state their time in a header, and for
+/// OpenRouter, whose newest time is found by reading its messages.
 #[test]
 fn the_newer_export_supplies_a_shared_message_in_either_import_order() {
-    let export = |newest: &str| {
-        json!([
+    let claude = |newest: &str| {
+        serde_json::to_vec_pretty(&json!([
             {"uuid": "shared", "name": "Shared", "updated_at": "2026-06-01T00:00:00Z",
              "chat_messages": [
                 {"uuid": "question", "sender": "human", "text": "A question", "created_at": "2026-06-01T00:00:00Z"},
@@ -537,10 +545,35 @@ fn the_newer_export_supplies_a_shared_message_in_either_import_order() {
             {"uuid": format!("later-{newest}"), "name": "Later", "updated_at": newest,
              "chat_messages": [
                 {"uuid": format!("late-{newest}"), "sender": "human", "text": "Later", "created_at": newest}]}
-        ])
+        ]))
+        .unwrap()
     };
-    let june = serde_json::to_vec_pretty(&export("2026-06-30T00:00:00Z")).unwrap();
-    let july = serde_json::to_vec_pretty(&export("2026-07-31T00:00:00Z")).unwrap();
+    let room = |newest: &str| {
+        serde_json::to_vec_pretty(&json!({"version": "example", "title": "Room",
+            "characters": {"char": {"model": "example-model"}},
+            "messages": {
+                "q": {"id": "room-question", "type": "user", "content": "A question",
+                      "createdAt": "2026-06-01T00:00:00Z"},
+                "a": {"id": "room-answer", "type": "assistant", "characterId": "char",
+                      "parentMessageId": "room-question", "content": "An answer",
+                      "createdAt": "2026-06-01T00:01:00Z"},
+                "l": {"id": format!("late-{newest}"), "type": "user", "parentMessageId": "room-answer",
+                      "content": "Later", "createdAt": newest}}}))
+        .unwrap()
+    };
+    type Export = fn(&str) -> Vec<u8>;
+    let cases: [(Export, &str, &str); 2] = [
+        (claude, "conversations.json", "claude-ai:answer"),
+        (room, "OpenRouter Chat room.json", "openrouter:room-answer"),
+    ];
+    for (export, file, answer) in cases {
+        newer_export_case(export, file, answer);
+    }
+}
+
+fn newer_export_case(export: fn(&str) -> Vec<u8>, file: &str, answer: &str) {
+    let june = export("2026-06-30T00:00:00Z");
+    let july = export("2026-07-31T00:00:00Z");
     let july_input = polylogue_model::BlobHash::of(&july).to_string();
     for first_july in [false, true] {
         let w = ClaudeHome::new();
@@ -548,7 +581,7 @@ fn the_newer_export_supplies_a_shared_message_in_either_import_order() {
         for (name, bytes) in [("june", &june), ("july", &july)] {
             let dir = w.dir.path().join(name);
             fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("conversations.json");
+            let path = dir.join(file);
             fs::write(&path, bytes).unwrap();
             paths.push(path);
         }
@@ -567,14 +600,14 @@ fn the_newer_export_supplies_a_shared_message_in_either_import_order() {
             .unwrap()
             .query(
                 "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
-                 WHERE m.id = 'claude-ai:answer'",
-                &[],
+                 WHERE m.id = ?1",
+                &[polylogue_store::SqlValue::Text(answer.into())],
             )
             .unwrap();
         assert_eq!(
             shown,
             [json!({"input": july_input})],
-            "July first: {first_july}"
+            "{answer}, July first: {first_july}"
         );
     }
 }

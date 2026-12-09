@@ -479,3 +479,30 @@ fn a_finished_statement_of_other_text_gives_no_stop_reason() {
         assert_eq!(shown(&w), exported, "order {order:?}");
     }
 }
+
+/// Two statements without text state nothing alike: an export holding only
+/// a tool block takes no stop reason from a finished capture holding only
+/// another block, in either arrival order.
+#[test]
+fn statements_without_text_lend_no_stop_reason() {
+    let only = |name: &str| {
+        let mut message = answer("unused");
+        message.blocks = vec![polylogue_model::Block::Other {
+            type_name: name.into(),
+            data: serde_json::json!({}),
+        }];
+        message
+    };
+    let exported = timed(only("exported_block"), 5_000);
+    let mut captured = only("captured_block");
+    captured.model = Some("model-x".into());
+    captured.stop_reason = Some("end_turn".into());
+    let inputs = [
+        route_input("export", Route::Export, exported.clone(), false),
+        route_input("capture", Route::Copy, captured, false),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let w = store(&inputs, &order);
+        assert_eq!(shown(&w), exported, "order {order:?}");
+    }
+}

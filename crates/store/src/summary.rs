@@ -83,8 +83,9 @@ enum Kind {
     Ordered,
     /// Reads the rows the unordered summaries marked, in no order.
     AfterUnordered(fn(&Connection, i64, &mut Output) -> Result<()>),
-    /// Computed from the ordered summaries and the session's records.
-    AfterOrdered,
+    /// Computed from the ordered summaries and the session's records, every
+    /// time the ordered summaries run.
+    AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// The transcript lines ([`lines`]), from the last line the earliest
     /// change can reach.
     Lines,
@@ -148,56 +149,34 @@ impl Version {
     }
 }
 
-const fn folded(name: &'static str, version: i64) -> Summary {
-    Summary {
+/// Every summary, in the order its outputs are applied: the unordered ones,
+/// the ordered ones as [`ordered::DECLARED`] lists them, then those that
+/// follow from them.
+static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
+    let ordered = ordered::DECLARED.iter().map(|&(name, version)| Summary {
         name,
         version: Version::Rules(version),
         kind: Kind::Ordered,
-    }
-}
-
-/// Every summary, in the order its outputs are applied.
-const ALL: &[Summary] = &[
-    lineage::SUMMARY,
-    duplicates::SUMMARY,
-    active_path::SUMMARY,
-    folded(
-        <counts::Counts as ordered::OrderedSummary>::NAME,
-        <counts::Counts as ordered::OrderedSummary>::VERSION,
-    ),
-    tool_failures::SUMMARY,
-    folded(
-        <session::Inputs as ordered::OrderedSummary>::NAME,
-        <session::Inputs as ordered::OrderedSummary>::VERSION,
-    ),
-    folded(
-        <span::SessionSpan as ordered::OrderedSummary>::NAME,
-        <span::SessionSpan as ordered::OrderedSummary>::VERSION,
-    ),
-    folded(
-        <values::Values as ordered::OrderedSummary>::NAME,
-        <values::Values as ordered::OrderedSummary>::VERSION,
-    ),
-    folded(
-        <title::Title as ordered::OrderedSummary>::NAME,
-        <title::Title as ordered::OrderedSummary>::VERSION,
-    ),
-    folded(
-        <links::Links as ordered::OrderedSummary>::NAME,
-        <links::Links as ordered::OrderedSummary>::VERSION,
-    ),
-    folded(
-        <live::Live as ordered::OrderedSummary>::NAME,
-        <live::Live as ordered::OrderedSummary>::VERSION,
-    ),
-    session::SUMMARY,
-    repository::SUMMARY,
-    Summary {
-        name: lines::NAME,
-        version: Version::Rules(lines::VERSION),
-        kind: Kind::Lines,
-    },
-];
+    });
+    [
+        lineage::SUMMARY,
+        duplicates::SUMMARY,
+        active_path::SUMMARY,
+        tool_failures::SUMMARY,
+    ]
+    .into_iter()
+    .chain(ordered)
+    .chain([
+        session::SUMMARY,
+        repository::SUMMARY,
+        Summary {
+            name: lines::NAME,
+            version: Version::Rules(lines::VERSION),
+            kind: Kind::Lines,
+        },
+    ])
+    .collect()
+});
 
 /// What one session's summaries computed in one step: the rows the writer
 /// writes for them, and only those.
@@ -713,7 +692,10 @@ impl<'a> Pass<'a> {
                     )?,
                     Some(Kind::Unordered { compute, .. }) => compute(snapshot, pk, &mut output)?,
                     Some(
-                        Kind::Ordered | Kind::AfterUnordered(_) | Kind::AfterOrdered | Kind::Lines,
+                        Kind::Ordered
+                        | Kind::AfterUnordered(_)
+                        | Kind::AfterOrdered(_)
+                        | Kind::Lines,
                     ) => continue,
                 }
                 computed.push(i);
@@ -896,7 +878,7 @@ impl<'a> Pass<'a> {
                             ..
                         }) => pending.lineage,
                         Some(Kind::AfterUnordered(_)) => true,
-                        Some(Kind::Ordered | Kind::AfterOrdered | Kind::Lines) => {
+                        Some(Kind::Ordered | Kind::AfterOrdered(_) | Kind::Lines) => {
                             !after_unordered_only
                         }
                     }
@@ -969,8 +951,11 @@ impl Fold {
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
         compute_after_unordered(snapshot, pk, &stale, &mut output)?;
-        session::compute(snapshot, pk, &mut output)?;
-        repository::compute(snapshot, pk, &mut output)?;
+        for summary in ALL.iter() {
+            if let Kind::AfterOrdered(compute) = summary.kind {
+                compute(snapshot, pk, &mut output)?;
+            }
+        }
         let doing = crate::activity::doing_on("writing transcript lines", id.clone());
         let start = Key::start();
         let lines_from = if lines_moved { &start } else { &from };
@@ -999,7 +984,10 @@ impl Fold {
                 ALL.get(i).is_some_and(|summary| {
                     matches!(
                         summary.kind,
-                        Kind::Ordered | Kind::AfterUnordered(_) | Kind::AfterOrdered | Kind::Lines
+                        Kind::Ordered
+                            | Kind::AfterUnordered(_)
+                            | Kind::AfterOrdered(_)
+                            | Kind::Lines
                     )
                 })
             })

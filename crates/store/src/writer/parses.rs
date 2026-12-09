@@ -300,11 +300,6 @@ pub(crate) fn write(
         crate::repo_lookup::upsert_lookup(tx, lookup, chain.input_pk, chain.chain)?;
     }
     write_background_outcomes(tx, chain, step, touched)?;
-    step.prepared
-        .fragments
-        .apply(tx, chain.input_pk, chain.chain, step.parsed_upto, |_| {
-            Ok(chain.committed)
-        })?;
     if chain.holds_changed {
         // Once a more recent chain is parsed, another chain's content-named
         // messages that it no longer holds are gone (`current_message_parse`).

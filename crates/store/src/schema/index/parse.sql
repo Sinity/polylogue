@@ -179,52 +179,6 @@ CREATE TABLE message_hook_field (
   PRIMARY KEY (input_pk, chain, message_id, source_block_position, field)
 ) STRICT, WITHOUT ROWID;
 
--- One text fragment, whether or not its container's row exists.
-CREATE TABLE text_fragment (
-  hash              BLOB PRIMARY KEY,
-  container         TEXT NOT NULL,
-  version           TEXT NOT NULL CHECK (json_valid(version)),
-  start             BLOB NOT NULL,
-  end               BLOB NOT NULL,
-  total             BLOB,
-  record            BLOB NOT NULL
-) STRICT, WITHOUT ROWID;
-
--- One place in a chain where a text fragment was read.
-CREATE TABLE text_fragment_source (
-  hash              BLOB NOT NULL REFERENCES text_fragment(hash),
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  start             INTEGER NOT NULL,
-  end               INTEGER NOT NULL,
-  commit_number     INTEGER,
-  PRIMARY KEY (hash, input_pk, chain, start, end)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX text_fragment_source_chain ON text_fragment_source(input_pk, chain, hash);
-CREATE TRIGGER text_fragment_source_removed AFTER DELETE ON text_fragment_source BEGIN
-  DELETE FROM text_fragment WHERE hash = OLD.hash
-    AND NOT EXISTS(SELECT 1 FROM text_fragment_source WHERE hash = OLD.hash);
-END;
-
--- One attachment of a message bound to the stored bytes a stated source names.
-CREATE TABLE attachment_binding (
-  message            TEXT NOT NULL,
-  source_version     BLOB NOT NULL,
-  input              TEXT NOT NULL,
-  chain              INTEGER NOT NULL CHECK (chain > 0),
-  import_id          TEXT NOT NULL,
-  block              TEXT NOT NULL,          -- original u64 ordinal
-  attachment         TEXT NOT NULL,          -- original u64 attachment index
-  declared_input     TEXT NOT NULL,
-  declared_chain     INTEGER NOT NULL CHECK (declared_chain > 0),
-  declared_import_id TEXT NOT NULL,
-  claim              BLOB NOT NULL,
-  body               BLOB NOT NULL,
-  PRIMARY KEY (message, source_version, input, chain, import_id, block, attachment,
-               declared_input, declared_chain, declared_import_id, claim)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX attachment_binding_source ON attachment_binding(input, chain, import_id);
-
 -- One count of records or fields a chain's parse did not use:
 -- 'skipped:<kind>: <reason>', 'unreadable:<kind>: <reason>' or 'field:<kind>.<path>'.
 CREATE TABLE parse_unused (
@@ -253,36 +207,6 @@ CREATE TABLE tool_database_row (
   hash              BLOB NOT NULL,
   PRIMARY KEY (input_pk, table_name, key)
 ) STRICT, WITHOUT ROWID;
-
--- One annotation written by markup in a parsed message (`via: markup`). Read
--- through the same annotation reader as authored.db's annotations; always
--- current, never revised by a later write. Nothing writes these yet: markup
--- extraction is designed (docs/markup.md) but no parser emits it.
-CREATE TABLE markup_annotation (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  id                TEXT NOT NULL,           -- derived from origin, message and marker line
-  message_id        TEXT NOT NULL,
-  kind              TEXT NOT NULL,
-  key               TEXT,
-  value             TEXT,
-  author            TEXT NOT NULL,
-  created_at        INTEGER,
-  PRIMARY KEY (input_pk, chain, id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX markup_annotation_id ON markup_annotation(id);
-CREATE INDEX markup_annotation_kind_key ON markup_annotation(kind, key);
-
--- One reference a markup annotation makes, in one role.
-CREATE TABLE markup_annotation_link (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  annotation        TEXT NOT NULL,
-  role              TEXT NOT NULL,
-  ref               TEXT NOT NULL,
-  PRIMARY KEY (input_pk, chain, annotation, role, ref)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX markup_annotation_link_ref ON markup_annotation_link(ref, role, annotation);
 
 -- One content group: a zstd frame of pieces (texts, or message and event
 -- parse content) laid out in the order a parse worker wrote them. Its bytes

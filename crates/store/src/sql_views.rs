@@ -1,8 +1,8 @@
 //! The views `polylogue dev sql` offers outside programs. The tables are
 //! internal and change with the owning index format; these views keep their
-//! names and columns. A change that would alter a view's columns adds the
-//! next version beside it (`v2_sessions`), so a program written against one
-//! version keeps working. They are temporary views of each read connection,
+//! names and columns across index formats; a change to a view's columns
+//! changes the view and its documentation, with no second copy beside it.
+//! They are temporary views of each read connection,
 //! because a view stored in the index cannot read the attached archive files
 //! (`authored.db` holds notes).
 
@@ -42,16 +42,9 @@ pub const VIEWS: &[(&str, &str)] = &[
          FROM main.session_link l",
     ),
     (
+        // `about` is a JSON array of the references in order, since a
+        // reference may hold spaces.
         "v1_annotations",
-        "SELECT a.id,a.root,a.kind,a.key,a.value,a.author,a.via,a.machine,a.created_at,a.valid_until, \
-         (SELECT group_concat(ref,' ') FROM (SELECT ref FROM authored.annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
-         rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \
-         FROM authored.annotation a JOIN authored.annotation_current rs ON rs.id=a.id",
-    ),
-    (
-        // `about` is a JSON array of the references in order: v1 joined
-        // them with spaces, which a reference may hold.
-        "v2_annotations",
         "SELECT a.id,a.root,a.kind,a.key,a.value,a.author,a.via,a.machine,a.created_at,a.valid_until, \
          (SELECT json_group_array(ref) FROM (SELECT ref FROM authored.annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
          rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \

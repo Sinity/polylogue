@@ -44,10 +44,6 @@ fn each_view_keeps_its_columns() {
             "v1_annotations",
             "id root kind key value author via machine created_at valid_until about current withdrawn conflict",
         ),
-        (
-            "v2_annotations",
-            "id root kind key value author via machine created_at valid_until about current withdrawn conflict",
-        ),
     ] {
         let stmt = conn.prepare(&format!("SELECT * FROM {view}")).unwrap();
         assert_eq!(stmt.column_names().join(" "), columns, "{view}");
@@ -88,7 +84,7 @@ fn the_views_read_sessions_messages_and_annotations() {
             &[],
         )
         .unwrap();
-    assert_eq!(annotations[0]["about"], "session:test:s1");
+    assert_eq!(annotations[0]["about"], r#"["session:test:s1"]"#);
     assert_eq!(annotations[0]["key"], "research");
     assert!(annotations[0]["value"].is_null());
     assert_eq!(
@@ -256,12 +252,12 @@ fn the_sessions_view_leaves_out_stubs() {
     assert_eq!(sessions[0]["id"], "test:real");
 }
 
-/// `v2_annotations` gives an annotation's references as a JSON array in
-/// order, each exactly as written: a reference may hold spaces, which v1's
-/// space-joined text cannot tell from the separator. The array decodes to
-/// the references the annotation's links hold.
+/// `v1_annotations` gives an annotation's references as a JSON array in
+/// order, each exactly as written: a reference may hold spaces, which a
+/// space-joined text could not tell from the separator. The array decodes
+/// to the references the annotation's links hold.
 #[test]
-fn the_second_annotation_view_keeps_each_reference_whole_and_in_order() {
+fn the_annotation_view_keeps_each_reference_whole_and_in_order() {
     use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
     let f = WriterArchive::new();
     let targets = ["session:test:s1", "cwd:/work space/project"];
@@ -298,8 +294,8 @@ fn the_second_annotation_view_keeps_each_reference_whole_and_in_order() {
     let reader = pool.reader().unwrap();
     let rows = reader
         .query(
-            "SELECT about FROM v2_annotations WHERE id = ?1",
-            &[crate::read::SqlValue::Text(id.clone())],
+            "SELECT about FROM v1_annotations WHERE id = ?1",
+            &[crate::read::SqlValue::Text(id)],
         )
         .unwrap();
     let about: Vec<Reference> = serde_json::from_str(rows[0]["about"].as_str().unwrap()).unwrap();
@@ -310,11 +306,4 @@ fn the_second_annotation_view_keeps_each_reference_whole_and_in_order() {
             Reference::parse("session:test:s1").unwrap()
         ]
     );
-    let v1 = reader
-        .query(
-            "SELECT about FROM v1_annotations WHERE id = ?1",
-            &[crate::read::SqlValue::Text(id)],
-        )
-        .unwrap();
-    assert_eq!(v1[0]["about"], "cwd:/work space/project session:test:s1");
 }

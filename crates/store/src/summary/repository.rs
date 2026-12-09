@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(super) const SUMMARY: Summary = Summary {
     name: "repository",
     version: Version::Rules(2),
-    kind: Kind::AfterOrdered,
+    kind: Kind::AfterOrdered(compute),
 };
 
 /// The repository of the session's working directory and records, as the

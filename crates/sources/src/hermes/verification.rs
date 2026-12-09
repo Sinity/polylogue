@@ -23,6 +23,11 @@ struct Verification {
 }
 
 impl ExportParser for Verification {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // The ledger holds observations, not conversation turns.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         _: &str,

@@ -101,6 +101,11 @@ static MESSAGE_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for OpenAiChat {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // Chat messages in this export state no time; the parser sets none.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         input: &str,

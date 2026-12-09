@@ -85,6 +85,11 @@ fn kind(value: &Json) -> Option<&'static str> {
 }
 
 impl ExportParser for Atof {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // ATOF envelopes are observer telemetry, not conversation content.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         _: &str,

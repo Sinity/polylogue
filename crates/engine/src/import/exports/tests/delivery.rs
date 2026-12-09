@@ -352,6 +352,9 @@ struct ShortSuccess {
     rewind: bool,
 }
 impl ExportParser for ShortSuccess {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |_| None
+    }
     fn scan(
         &mut self,
         _: &str,

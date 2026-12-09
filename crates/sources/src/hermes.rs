@@ -291,6 +291,28 @@ impl Database {
 }
 
 impl ExportParser for Database {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let value: Json = serde_json::from_slice(raw).ok()?;
+            let (stated, row) = match Line::of(&value).ok()? {
+                Line::Row {
+                    table: "messages",
+                    row,
+                } => (&["timestamp"][..], row),
+                Line::Row {
+                    table: "sessions",
+                    row,
+                } => (&["started_at", "ended_at"][..], row),
+                _ => return None,
+            };
+            stated
+                .iter()
+                .filter_map(|field| row.get(*field).and_then(crate::time::epoch_seconds))
+                .map(crate::time::SourceTime::unix_ms)
+                .max()
+        }
+    }
+
     fn scan(
         &mut self,
         _input: &str,

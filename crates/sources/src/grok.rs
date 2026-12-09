@@ -113,6 +113,21 @@ static RESPONSE_WRAPPER_FIELDS: Fields =
     Fields::new("response_wrapper", &[("response", Rule::Read(T::Object))]);
 
 impl ExportParser for Export {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let value: Json = serde_json::from_slice(raw).ok()?;
+            value
+                .array("responses")?
+                .iter()
+                .filter_map(|entry| {
+                    let fields = entry.get("response").unwrap_or(entry);
+                    identity::time(fields).ok().flatten()
+                })
+                .map(crate::time::SourceTime::unix_ms)
+                .max()
+        }
+    }
+
     fn scan(
         &mut self,
         _input: &str,

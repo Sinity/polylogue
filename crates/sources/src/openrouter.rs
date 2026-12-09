@@ -181,6 +181,16 @@ static MESSAGE_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for OpenRouter {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let message: Json = serde_json::from_slice(raw).ok()?;
+            message
+                .get("createdAt")
+                .and_then(time_of)
+                .map(crate::time::SourceTime::unix_ms)
+        }
+    }
+
     fn scan(
         &mut self,
         _input: &str,

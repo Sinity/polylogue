@@ -150,6 +150,11 @@ pub(crate) fn task_shape(task: &Json) -> bool {
 }
 
 impl ExportParser for Cloud {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // Turns state no time, and the parser sets none on their messages.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         _input: &str,

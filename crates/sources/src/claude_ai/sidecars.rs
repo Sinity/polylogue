@@ -304,6 +304,12 @@ impl Sidecars {
 }
 
 impl ExportParser for Sidecars {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // Items are documents, not conversation turns: their times come from
+        // the enclosing object, which an item's bytes do not hold.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         input: &str,
