@@ -285,6 +285,9 @@ struct CompositionWork<'a, 'c> {
     /// Messages to compose because a statement of theirs came off the row
     /// of another message, by shown ID.
     displaced: Vec<String>,
+    /// The parents each message's statements state, by shown session and
+    /// stated ID: statements do not change while a run composes.
+    stated_parents: HashMap<(String, String), Vec<String>>,
     composed: u64,
     written: u64,
     reader: crate::content::Reader,
@@ -393,6 +396,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             events: BTreeSet::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
+            stated_parents: HashMap::new(),
             composed: 0,
             written: 0,
             reader: crate::content::Reader::with_group_cache(),

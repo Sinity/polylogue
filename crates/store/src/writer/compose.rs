@@ -2,8 +2,11 @@
 //! each input's latest reading and the route precedence (docs/sessions.md, one
 //! conversation through several routes). [`super::shown`] gathers the
 //! parses and writes the result.
-use polylogue_model::{FieldGroup, FinishState, Message, Route, Timestamp};
-use std::{cmp::Reverse, collections::BinaryHeap};
+use polylogue_model::{FieldGroup, FinishState, Message, MessageId, Route, Timestamp};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet, VecDeque},
+};
 
 /// One input's latest reading of a message.
 pub(super) struct ComposeMessageParse<'a> {
@@ -93,12 +96,16 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 /// whatever its blocks, and from another session's parse of the same
 /// content only when its parent resolves in a session that states the
 /// message (`parent_resolves(n)`: parse `n`'s own session states that
-/// parent). `None` without parses.
+/// parent). When the shown session's parses state different parents, the
+/// nearest one is shown ([`parent`]); `parents_of(session, id)` gives the
+/// parents the session's statements of message `id` state. `None` without
+/// parses.
 pub(super) fn message(
     parses: &[ComposeMessageParse<'_>],
     mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
     mut parent_resolves: impl FnMut(usize) -> crate::Result<bool>,
     mut same_texts: impl FnMut(usize, usize) -> crate::Result<bool>,
+    parents_of: impl FnMut(&str, &str) -> crate::Result<Vec<String>>,
 ) -> crate::Result<Option<Composition>> {
     // Build in linear time, then inspect possible explicit winners only
     // until the first one is confirmed. The input index preserves stable ties.
@@ -158,33 +165,25 @@ pub(super) fn message(
         }
     }
     let best = |group: FieldGroup| {
-        let candidates = (0..parses.len()).filter(|&n| match group {
-            FieldGroup::Parent => parent_eligible[n],
-            FieldGroup::Model | FieldGroup::Stop => eligible[n] || text_twin[n],
-            _ => eligible[n],
-        });
-        if group == FieldGroup::Parent {
-            // The shown session's own statement of the parent first: a
-            // forked or resumed copy stating the same blocks under another
-            // parent never wins over it by route, recency or hash.
-            candidates.min_by_key(|&n| {
-                (
-                    !group.present(parses[n].message),
-                    parses[n].session != shown.session,
-                    field_order(&parses[n], group),
-                )
+        (0..parses.len())
+            .filter(|&n| match group {
+                FieldGroup::Model | FieldGroup::Stop => eligible[n] || text_twin[n],
+                _ => eligible[n],
             })
-        } else {
-            candidates.min_by_key(|&n| field_order(&parses[n], group))
-        }
+            .min_by_key(|&n| field_order(&parses[n], group))
     };
+    let parent_from = parent(parses, &parent_eligible, shown.session, parents_of)?;
     let mut message = parses[main].message.clone();
     let mut groups = Vec::new();
     for &group in FieldGroup::ALL {
         if group == FieldGroup::Content {
             continue;
         }
-        let winner = best(group).expect("the main parse is always allowed");
+        let winner = match group {
+            FieldGroup::Parent => parent_from,
+            _ => best(group),
+        }
+        .expect("the main parse is always allowed");
         if winner != main && group.present(parses[winner].message) {
             group.take(&mut message, parses[winner].message);
             groups.push((group, winner));
@@ -195,6 +194,139 @@ pub(super) fn message(
         groups,
         message,
     }))
+}
+
+/// The parse whose parent is shown, among the `eligible` ones.
+///
+/// The shown session's own statements of the parent come first: a forked
+/// or resumed copy stating the same blocks under another parent never wins
+/// over them by route or hash. When they state different parents, the
+/// nearest one wins: the parent the others are ancestors of. An export that
+/// leaves nodes out (a later ChatGPT export drops tool, system and hidden
+/// nodes) links what it keeps across the gap, so it names an ancestor of
+/// the parent a fuller export names, and the fuller statement wins whichever
+/// export is newer: the date of an export never decides a parent. Of two
+/// parents neither of which is an ancestor of the other, the one with more
+/// ancestors wins, since the path through the message keeps the ancestors
+/// of the parent it shows; then route precedence and the content hash.
+/// Among the parses stating the chosen parent, the usual order picks the
+/// one recorded as its source, which changes nothing shown.
+fn parent(
+    parses: &[ComposeMessageParse<'_>],
+    eligible: &[bool],
+    session: &str,
+    mut parents_of: impl FnMut(&str, &str) -> crate::Result<Vec<String>>,
+) -> crate::Result<Option<usize>> {
+    let group = FieldGroup::Parent;
+    let credited = |n: usize| {
+        (
+            !group.present(parses[n].message),
+            parses[n].session != session,
+            field_order(&parses[n], group),
+        )
+    };
+    // Each distinct parent the shown session's parses state, with the
+    // parse credited with it. All agreeing is the common case, and costs
+    // no walk.
+    let mut stated: Vec<(&MessageId, usize)> = Vec::new();
+    for n in (0..parses.len()).filter(|&n| eligible[n] && parses[n].session == session) {
+        let Some(id) = &parses[n].message.parent else {
+            continue;
+        };
+        match stated.iter_mut().find(|(other, _)| *other == id) {
+            Some((_, by)) if credited(n) < credited(*by) => *by = n,
+            Some(_) => {}
+            None => stated.push((id, n)),
+        }
+    }
+    if stated.len() < 2 {
+        return Ok((0..parses.len())
+            .filter(|&n| eligible[n])
+            .min_by_key(|&n| credited(n)));
+    }
+    // An order of the stated parents that no export date enters, so the
+    // result does not depend on which export is newer.
+    let unranked = |n: usize| {
+        let parse = &parses[stated[n].1];
+        (group.rank(parse.route), parse.hash, parse.input)
+    };
+    let mut order: Vec<usize> = (0..stated.len()).collect();
+    order.sort_by_key(|&n| unranked(n));
+    let mut chosen = order[0];
+    for &next in &order[1..] {
+        let (first, second) = (stated[chosen].0.to_string(), stated[next].0.to_string());
+        match nearer(&first, &second, |id| parents_of(session, id))? {
+            Nearer::First => {}
+            Nearer::Second => chosen = next,
+            Nearer::Neither {
+                first_ancestors,
+                second_ancestors,
+            } => {
+                if second_ancestors > first_ancestors {
+                    chosen = next;
+                }
+            }
+        }
+    }
+    Ok(Some(stated[chosen].1))
+}
+
+/// Which of two parents stated for one message is nearer to it.
+#[derive(Debug, PartialEq)]
+pub(super) enum Nearer {
+    /// The second is an ancestor of the first.
+    First,
+    /// The first is an ancestor of the second.
+    Second,
+    /// Neither is an ancestor of the other; each has this many ancestors.
+    Neither {
+        first_ancestors: usize,
+        second_ancestors: usize,
+    },
+}
+
+/// Walks up from both messages at once, one message from each side in
+/// turn, through every parent `parents_of` gives (statements of a message
+/// may state several). The first walk to reach the other's start decides;
+/// in a tree only one can. Each side visits a message once, so cycles in
+/// the stated parents end the walk. When one parent lies `d` steps above
+/// the other, the walk reads about `2d` messages; only unrelated parents
+/// are walked to their roots.
+pub(super) fn nearer(
+    first: &str,
+    second: &str,
+    mut parents_of: impl FnMut(&str) -> crate::Result<Vec<String>>,
+) -> crate::Result<Nearer> {
+    let starts = [first, second];
+    let mut queues = starts.map(|start| VecDeque::from([start.to_owned()]));
+    let mut seen = starts.map(|start| HashSet::from([start.to_owned()]));
+    loop {
+        let mut walked = false;
+        for side in 0..2 {
+            let Some(at) = queues[side].pop_front() else {
+                continue;
+            };
+            walked = true;
+            for parent in parents_of(&at)? {
+                if parent == starts[1 - side] {
+                    return Ok(if side == 0 {
+                        Nearer::First
+                    } else {
+                        Nearer::Second
+                    });
+                }
+                if seen[side].insert(parent.clone()) {
+                    queues[side].push_back(parent);
+                }
+            }
+        }
+        if !walked {
+            return Ok(Nearer::Neither {
+                first_ancestors: seen[0].len() - 1,
+                second_ancestors: seen[1].len() - 1,
+            });
+        }
+    }
 }
 
 /// One input's latest reading of a document.

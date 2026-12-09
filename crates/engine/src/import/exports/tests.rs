@@ -571,6 +571,140 @@ fn the_newer_export_supplies_a_shared_message_in_either_import_order() {
     }
 }
 
+/// A later ChatGPT export can leave out the tool, system and hidden nodes of
+/// a conversation and link what it keeps across the gap: the final answer's
+/// parent is the question there, while the fuller, older export puts the
+/// call and its result between them. The shown path keeps every message the
+/// fuller export states and the call is counted, whichever export is
+/// imported first and after the index is built again from the archive: the
+/// date of an export never decides a parent. The answer's content still
+/// comes from the newer export, which no longer carries its citations.
+#[test]
+fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
+    let node = |id: &str, parent: Option<&str>, message: serde_json::Value| {
+        (
+            id.to_owned(),
+            json!({"id": id, "parent": parent, "children": [], "message": message}),
+        )
+    };
+    let message = |id: &str, role: &str, time: u64, content: serde_json::Value| {
+        json!({"id": id, "author": {"role": role, "name": null}, "create_time": time,
+               "content": content, "status": "finished_successfully", "recipient": "all",
+               "metadata": {}})
+    };
+    let text = |words: &str| json!({"content_type": "text", "parts": [words]});
+    let question = message("question", "user", 1, text("Run it"));
+    let mut call = message(
+        "call",
+        "assistant",
+        2,
+        json!({"content_type": "code", "language": "python", "text": "print(1)"}),
+    );
+    call["recipient"] = json!("python");
+    let mut result = message(
+        "result",
+        "tool",
+        3,
+        json!({"content_type": "execution_output", "text": "1"}),
+    );
+    result["author"]["name"] = json!("python");
+    let answer = message("answer", "assistant", 4, text("It printed 1"));
+    let mut cited = answer.clone();
+    cited["metadata"] = json!({"citations": [{"start_ix": 0, "end_ix": 2}]});
+    let conversation = |nodes: Vec<(String, serde_json::Value)>| {
+        json!({"id": "run", "title": "Run", "create_time": 1, "update_time": 10,
+               "current_node": "answer",
+               "mapping": nodes.into_iter().collect::<serde_json::Map<_, _>>()})
+    };
+    let fuller = serde_json::to_vec(&json!([conversation(vec![
+        node("root", None, serde_json::Value::Null),
+        node("question", Some("root"), question.clone()),
+        node("call", Some("question"), call),
+        node("result", Some("call"), result),
+        node("answer", Some("result"), cited),
+    ])]))
+    .unwrap();
+    // The later export is newer through another conversation it holds.
+    let cut = serde_json::to_vec(&json!([
+        conversation(vec![
+            node("root", None, serde_json::Value::Null),
+            node("question", Some("root"), question),
+            node("answer", Some("question"), answer),
+        ]),
+        {"id": "later", "title": "Later", "create_time": 20, "update_time": 20,
+         "current_node": "late",
+         "mapping": {"late": {"id": "late", "parent": null, "children": [],
+                              "message": message("late", "user", 20, text("Later"))}}}
+    ]))
+    .unwrap();
+    let cut_input = polylogue_model::BlobHash::of(&cut).to_string();
+    let check = |w: &ClaudeHome, case: &str| {
+        let reads = w.reads();
+        let reader = reads.reader().unwrap();
+        let path = reader
+            .query(
+                "SELECT m.id, m.parent_id AS parent FROM message m JOIN session s ON s.pk = m.session_pk
+                 WHERE s.id = 'chatgpt:run' AND m.duplicate_of IS NULL
+                   AND COALESCE(m.on_active_path, 1) = 1
+                 ORDER BY m.session_order",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            path,
+            [
+                json!({"id": "chatgpt:question", "parent": null}),
+                json!({"id": "chatgpt:call", "parent": "chatgpt:question"}),
+                json!({"id": "chatgpt:result", "parent": "chatgpt:call"}),
+                json!({"id": "chatgpt:answer", "parent": "chatgpt:result"}),
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            w.count("SELECT tool_call_count AS n FROM session WHERE id = 'chatgpt:run'"),
+            1,
+            "{case}"
+        );
+        let shown = reader
+            .query(
+                "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
+                 WHERE m.id = 'chatgpt:answer'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(shown, [json!({"input": cut_input})], "{case}");
+    };
+    for cut_first in [false, true] {
+        let w = ClaudeHome::new();
+        let mut paths = Vec::new();
+        for (name, bytes) in [("fuller", &fuller), ("cut", &cut)] {
+            let dir = w.dir.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("conversations.json");
+            fs::write(&path, bytes).unwrap();
+            paths.push(path);
+        }
+        if cut_first {
+            paths.reverse();
+        }
+        {
+            let (mut e, _lock) = engine(&w, 8);
+            for path in &paths {
+                let report = e.import(std::slice::from_ref(path)).unwrap();
+                assert!(report.refused.is_empty(), "{report:?}");
+            }
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
+        }
+        check(&w, &format!("cut export first: {cut_first}"));
+        polylogue_testkit::delete_index(&w.root);
+        {
+            let (mut e, _lock) = engine(&w, 8);
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
+        }
+        check(&w, &format!("rebuilt, cut export first: {cut_first}"));
+    }
+}
+
 fn newer_export_case(export: fn(&str) -> Vec<u8>, file: &str, answer: &str) {
     let june = export("2026-06-30T00:00:00Z");
     let july = export("2026-07-31T00:00:00Z");

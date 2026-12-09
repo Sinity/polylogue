@@ -88,6 +88,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             },
             |_| unreachable!("every parse states the shown session"),
             |_, _| Ok(false),
+            |_, _| unreachable!(),
         )
         .unwrap()
         .unwrap();
@@ -106,6 +107,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             |n| Ok(mask & (1 << n) != 0),
             |_| unreachable!(),
             |_, _| Ok(false),
+            |_, _| unreachable!(),
         )
         .unwrap()
         .unwrap();
@@ -170,6 +172,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         },
         |_| unreachable!(),
         |_, _| Ok(false),
+        |_, _| unreachable!(),
     )
     .unwrap()
     .unwrap();
@@ -178,7 +181,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         message(
             &parses,
             |_| Err(crate::StoreError::Invalid("needed fact".into())),
-            |_| unreachable!(), |_, _| Ok(false)),
+            |_| unreachable!(), |_, _| Ok(false), |_, _| unreachable!()),
         Err(crate::StoreError::Invalid(reason)) if reason == "needed fact"
     ));
     assert!(
@@ -186,7 +189,8 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             &[],
             |_| unreachable!(),
             |_| unreachable!(),
-            |_, _| Ok(false)
+            |_, _| Ok(false),
+            |_, _| unreachable!()
         )
         .unwrap()
         .is_none()
@@ -196,7 +200,8 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             std::slice::from_ref(&parses[0]),
             |_| unreachable!(),
             |_| unreachable!(),
-            |_, _| Ok(false)
+            |_, _| Ok(false),
+            |_, _| unreachable!()
         )
         .unwrap()
         .unwrap()
@@ -267,6 +272,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
+        |_, _| unreachable!(),
     )
     .unwrap()
     .unwrap();
@@ -306,6 +312,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
                 Ok(stated)
             },
             |_, _| Ok(false),
+            |_, _| unreachable!(),
         )
         .unwrap()
         .unwrap();
@@ -346,9 +353,15 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
             &text,
         ),
     ];
-    let by_route = message(&parses, |_| Ok(false), |_| unreachable!(), |_, _| Ok(false))
-        .unwrap()
-        .unwrap();
+    let by_route = message(
+        &parses,
+        |_| Ok(false),
+        |_| unreachable!(),
+        |_, _| Ok(false),
+        |_, _| unreachable!(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         by_route.main, 1,
         "capture ranks ahead of export by route alone"
@@ -378,6 +391,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
+        |_, _| unreachable!(),
     )
     .unwrap()
     .unwrap();
@@ -415,9 +429,15 @@ fn an_export_shows_the_model_and_stop_reason_its_capture_recorded() {
             &captured,
         ),
     ];
-    let composed = message(&parses, |_| Ok(false), |_| unreachable!(), |_, _| Ok(true))
-        .unwrap()
-        .unwrap();
+    let composed = message(
+        &parses,
+        |_| Ok(false),
+        |_| unreachable!(),
+        |_, _| Ok(true),
+        |_, _| unreachable!(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(composed.main, 0, "the export outranks the copy by route");
     assert_eq!(composed.message.model.as_deref(), Some("a-model"));
     assert_eq!(composed.message.stop_reason.as_deref(), Some("end_turn"));
@@ -459,9 +479,15 @@ fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blo
     // The streaming record is the main session's, the finished one a
     // sidechain's copy: the main session's content is shown.
     parses[1].main = false;
-    let composed = message(&parses, |_| Ok(false), |_| unreachable!(), |_, _| Ok(false))
-        .unwrap()
-        .unwrap();
+    let composed = message(
+        &parses,
+        |_| Ok(false),
+        |_| unreachable!(),
+        |_, _| Ok(false),
+        |_, _| unreachable!(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(composed.main, 0);
     assert_eq!(composed.message.stop_reason, None);
     assert_eq!(composed.message.model, None);
@@ -508,9 +534,187 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
             &copy,
         ),
     ];
-    let composed = message(&parses, |_| Ok(false), |_| Ok(true), |_, _| Ok(false))
-        .unwrap()
-        .unwrap();
+    let composed = message(
+        &parses,
+        |_| Ok(false),
+        |_| Ok(true),
+        |_, _| Ok(false),
+        |_, _| unreachable!(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(composed.main, 0);
     assert_eq!(composed.message.parent, own.parent);
+}
+
+/// The parents each message states, as `parents_of` gives them.
+fn graph<'a>(
+    edges: &'a [(&'a str, &'a str)],
+) -> impl FnMut(&str) -> crate::Result<Vec<String>> + 'a {
+    move |id| {
+        Ok(edges
+            .iter()
+            .filter(|(child, _)| *child == id)
+            .map(|(_, parent)| (*parent).to_owned())
+            .collect())
+    }
+}
+
+/// The nearer of two stated parents is the one the other is an ancestor
+/// of; the walk ends on cycles, and unrelated parents report how many
+/// ancestors each has.
+#[test]
+fn the_nearer_parent_is_the_one_the_other_is_an_ancestor_of() {
+    // A fuller export's chain, and a cut-down one's link across it.
+    let chain = [
+        ("result", "call"),
+        ("call", "question"),
+        ("question", "root"),
+        ("answer", "question"),
+    ];
+    assert_eq!(
+        nearer("result", "question", graph(&chain)).unwrap(),
+        Nearer::First
+    );
+    assert_eq!(
+        nearer("question", "result", graph(&chain)).unwrap(),
+        Nearer::Second
+    );
+    // Two branches below one root: neither is an ancestor of the other.
+    let branches = [("a", "x"), ("x", "root"), ("b", "root")];
+    assert_eq!(
+        nearer("a", "b", graph(&branches)).unwrap(),
+        Nearer::Neither {
+            first_ancestors: 2,
+            second_ancestors: 1
+        }
+    );
+    // A cycle above one parent, and a parent nothing states, end the walk.
+    let looped = [("a", "c1"), ("c1", "c2"), ("c2", "c1"), ("c2", "c2")];
+    assert_eq!(
+        nearer("a", "missing", graph(&looped)).unwrap(),
+        Nearer::Neither {
+            first_ancestors: 2,
+            second_ancestors: 0
+        }
+    );
+    // Two parents stated as each other's: the first walk to arrive decides.
+    let mutual = [("a", "b"), ("b", "a")];
+    assert_eq!(nearer("a", "b", graph(&mutual)).unwrap(), Nearer::First);
+    // Several parents stated for one message are all walked.
+    let several = [("p", "q"), ("p", "r"), ("r", "s")];
+    assert_eq!(nearer("p", "s", graph(&several)).unwrap(), Nearer::First);
+}
+
+/// A cut-down export names an ancestor of the parent a fuller export names:
+/// the fuller statement's parent is shown whichever export is newer and in
+/// whichever order the parses come, while the content stays the newer
+/// export's. Two parents neither of which is an ancestor of the other give
+/// the one with more ancestors, whatever the route and hash order.
+#[test]
+fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
+    let id = |name: &str| Some(polylogue_model::MessageId::parse(name).unwrap());
+    let mut fuller = source_message("answer", "s", Role::Assistant, 0, vec![]);
+    fuller.parent = id("chatgpt:result");
+    let mut cut = fuller.clone();
+    cut.parent = id("chatgpt:question");
+    let chain = [
+        ("chatgpt:result", "chatgpt:call"),
+        ("chatgpt:call", "chatgpt:question"),
+    ];
+    let a: &[u8] = &[1; 32];
+    let b: &[u8] = &[2; 32];
+    for (fuller_observed, cut_observed) in [(1, 2), (2, 1)] {
+        for reversed in [false, true] {
+            let mut parses = vec![
+                parse(
+                    "fuller",
+                    Route::Export,
+                    "chatgpt:s",
+                    Some(fuller_observed),
+                    FinishState::Unknown,
+                    Some(a),
+                    &fuller,
+                ),
+                parse(
+                    "cut",
+                    Route::Export,
+                    "chatgpt:s",
+                    Some(cut_observed),
+                    FinishState::Unknown,
+                    Some(b),
+                    &cut,
+                ),
+            ];
+            if reversed {
+                parses.reverse();
+            }
+            let mut walked = 0;
+            let composed = message(
+                &parses,
+                |_| Ok(false),
+                |_| unreachable!(),
+                |_, _| Ok(false),
+                |session, of| {
+                    assert_eq!(session, "chatgpt:s");
+                    walked += 1;
+                    graph(&chain)(of)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let case = format!("fuller {fuller_observed}, cut {cut_observed}, {reversed}");
+            assert_eq!(composed.message.parent, fuller.parent, "{case}");
+            assert!(walked > 0, "{case}");
+            let newer = if cut_observed > fuller_observed {
+                "cut"
+            } else {
+                "fuller"
+            };
+            assert_eq!(parses[composed.main].input, newer, "{case}");
+        }
+    }
+    // Unrelated parents: the deeper one, though the other ranks first by
+    // route.
+    let mut deep = fuller.clone();
+    deep.parent = id("chatgpt:deep");
+    let mut shallow = fuller.clone();
+    shallow.parent = id("chatgpt:shallow");
+    let branches = [
+        ("chatgpt:deep", "chatgpt:middle"),
+        ("chatgpt:middle", "chatgpt:root"),
+        ("chatgpt:shallow", "chatgpt:root"),
+    ];
+    let parses = [
+        parse(
+            "capture",
+            Route::Capture,
+            "chatgpt:s",
+            None,
+            FinishState::Unknown,
+            Some(a),
+            &shallow,
+        ),
+        parse(
+            "export",
+            Route::Export,
+            "chatgpt:s",
+            Some(1),
+            FinishState::Unknown,
+            Some(a),
+            &deep,
+        ),
+    ];
+    let composed = message(
+        &parses,
+        |_| Ok(false),
+        |_| unreachable!(),
+        |_, _| Ok(false),
+        |_, of| graph(&branches)(of),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(composed.main, 0);
+    assert_eq!(composed.message.parent, deep.parent);
+    assert_eq!(composed.groups, [(FieldGroup::Parent, 1)]);
 }
