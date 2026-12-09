@@ -5,14 +5,8 @@ use polylogue_model::{Block, Output, ParsedHookField};
 use std::collections::BTreeMap;
 
 pub(super) fn validate(output: &Output, messages: &[PreparedMessage]) -> Result<()> {
-    for (&index, stated) in &output.hook_fields {
-        let row = output
-            .messages
-            .get(index)
-            .or_invalid("stated hook field names a message the step does not hold")?;
-        let prepared = messages
-            .get(index)
-            .or_invalid("stated hook field names a message the step did not prepare")?;
+    for (row, prepared) in output.messages.iter().zip(messages) {
+        let stated = &row.attributes.hook_fields;
         let mut by_block = BTreeMap::<u64, &ParsedHookField>::new();
         let mut by_pointer = BTreeMap::new();
         for field in stated {
@@ -53,14 +47,11 @@ pub(super) fn validate(output: &Output, messages: &[PreparedMessage]) -> Result<
             }
         }
     }
-    for (&index, injections) in &output.declared_injections {
-        let row = output
-            .messages
-            .get(index)
-            .or_invalid("declared injection names a message the step does not hold")?;
-        let prepared = messages
-            .get(index)
-            .or_invalid("declared injection names a message the step did not prepare")?;
+    for (row, prepared) in output.messages.iter().zip(messages) {
+        let injections = &row.attributes.declared_injections;
+        if injections.is_empty() {
+            continue;
+        }
         let selection = prepared.selection();
         for injection in injections {
             injection.validate_for(&row.message.id, &selection)?;

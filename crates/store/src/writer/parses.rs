@@ -558,28 +558,25 @@ pub(super) fn write_hook_fields(
         .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(&field)?])?;
         Ok(())
     };
-    if let Some(stated) = step.output.hook_fields.get(&index) {
-        for stated_field in stated {
-            insert(
-                stated_field.block,
-                StatedHookField {
-                    input: chain.input.into(),
-                    chain: chain.chain,
-                    start: stated_field.start,
-                    end: stated_field.end,
-                    pointer: stated_field.pointer.clone(),
-                },
-            )?;
-        }
+    let attributes = &step.output.messages[index].attributes;
+    for stated_field in &attributes.hook_fields {
+        insert(
+            stated_field.block,
+            StatedHookField {
+                input: chain.input.into(),
+                chain: chain.chain,
+                start: stated_field.start,
+                end: stated_field.end,
+                pointer: stated_field.pointer.clone(),
+            },
+        )?;
     }
-    if let Some(injections) = step.output.declared_injections.get(&index) {
-        for injection in injections {
-            // A forged observed member stays a declaration from another source
-            // even if an importer skipped its into_declared conversion.
-            let declared = injection.clone().into_declared();
-            for field in declared.declared {
-                insert(declared.block, field)?;
-            }
+    for injection in &attributes.declared_injections {
+        // A forged observed member stays a declaration from another source
+        // even if an importer skipped its into_declared conversion.
+        let declared = injection.clone().into_declared();
+        for field in declared.declared {
+            insert(declared.block, field)?;
         }
     }
     Ok(())

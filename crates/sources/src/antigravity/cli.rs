@@ -150,7 +150,7 @@ impl Parser for Transcript {
                 "SYSTEM_MESSAGE" => "antigravity_system",
                 _ => return RecordOutcome::skipped("system step type has no reader"),
             };
-            out.events.push(Event {
+            out.push_event(Event {
                 session: Some(self.session.clone()),
                 kind: kind.into(),
                 at,
@@ -306,6 +306,7 @@ impl Parser for Transcript {
                 production: Default::default(),
                 attrs: crate::fields::attributes(value, &FIELDS),
             },
+            attributes: Default::default(),
         });
         RecordOutcome::Used
     }

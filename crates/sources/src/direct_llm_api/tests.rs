@@ -109,7 +109,7 @@ fn events(steps: &[ParseStep]) -> Vec<(String, Json)> {
     steps
         .iter()
         .flat_map(|step| &step.output.events)
-        .map(|event| (event.kind.clone(), event.data.clone()))
+        .map(|event| (event.event.kind.clone(), event.event.data.clone()))
         .collect()
 }
 

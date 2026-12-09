@@ -24,7 +24,10 @@ fn input_observations_are_typed_general_rows_and_do_not_enter_session_scopes() {
         "/neutral/verification_evidence.db.jsonl",
         Output {
             sessions: vec![Session::new(sid.clone(), SessionKind::Main)],
-            events: vec![event(None), event(Some(sid.clone()))],
+            events: vec![event(None), event(Some(sid.clone()))]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             ..Output::default()
         },
         100,

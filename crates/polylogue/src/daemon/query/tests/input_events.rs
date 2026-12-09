@@ -25,7 +25,10 @@ fn kept_input_observations_keep_their_data_and_their_missing_session() {
         "/neutral/verification_evidence.db.jsonl",
         Output {
             sessions: vec![Session::new(sid.clone(), SessionKind::Main)],
-            events: vec![event(None), event(Some(sid.clone()))],
+            events: vec![event(None), event(Some(sid.clone()))]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             ..Output::default()
         },
         100,

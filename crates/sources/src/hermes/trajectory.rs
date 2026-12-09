@@ -196,7 +196,7 @@ impl ExportParser for Trajectory {
                 if let Some(metrics) = facts.fields.get("final_metrics") {
                     data["final_metrics"] = metrics.clone();
                 }
-                output.events.push({
+                output.push_event({
                     let (at, time_accuracy) = crate::time::parts(None);
                     Event {
                         session: None,
@@ -370,7 +370,7 @@ impl ExportParser for Trajectory {
             document,
         });
         if !limits.is_empty() {
-            sink.out.events.push({
+            sink.out.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: None,

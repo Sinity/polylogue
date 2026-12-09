@@ -323,7 +323,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             .filter(|(k, _)| k.as_str() != "chat_messages")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        sink.out.events.push({
+        sink.out.push_event({
             let (at, time_accuracy) = crate::time::parts(conv.get("updated_at").and_then(time_of));
             Event {
                 session: Some(sid.clone()),
@@ -405,7 +405,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                         sink.push_message(IdKind::Content, summary_message);
                     }
                     let accuracy = msg.time_accuracy();
-                    sink.out.events.push(Event {
+                    sink.out.push_event(Event {
                         session: Some(sid.clone()),
                         kind: "compaction".into(),
                         at: msg.at,
@@ -441,6 +441,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                         offset,
                         end: offset + 1,
                         message: msg,
+                        attributes: Default::default(),
                     });
                 }
                 sink.records.record(&kind, &RecordOutcome::Used);
@@ -453,7 +454,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         .filter(|s| !s.is_empty())
         && let Some(id) = message_id(ORIGIN, leaf)
     {
-        sink.out.events.push({
+        sink.out.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(sid),
@@ -950,7 +951,7 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
     sink.out.sessions.push(session);
     sink.records.record("chat", &RecordOutcome::Used);
     if let Some(project) = chat.get("project").filter(|p| !p.is_null()) {
-        sink.out.events.push({
+        sink.out.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(sid.clone()),

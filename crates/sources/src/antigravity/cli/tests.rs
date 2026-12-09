@@ -96,15 +96,15 @@ fn antigravity_transcript_pairs_steps_with_calls_and_preserves_running_updates()
             .all(|row| row.message.prompt_kind == Some(PromptKind::Harness))
     );
     let event = &step.output.events[0];
-    assert_eq!(event.kind, "antigravity_checkpoint");
-    assert_eq!(event.data, rows[5]);
+    assert_eq!(event.event.kind, "antigravity_checkpoint");
+    assert_eq!(event.event.data, rows[5]);
     let mut offset = 0;
     for (row, original) in messages.iter().zip(&rows) {
         let len = serde_json::to_vec(original).unwrap().len() as u64;
         assert_eq!((row.offset, row.end), (offset, offset + len));
         offset += len + 1;
     }
-    assert_eq!(event.range, Some((offset, input.len() as u64 - 1)));
+    assert_eq!(event.event.range, Some((offset, input.len() as u64 - 1)));
 }
 
 #[test]

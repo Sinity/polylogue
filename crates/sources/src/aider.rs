@@ -167,7 +167,7 @@ impl ExportParser for History {
             }
         }
         self.context = messages;
-        sink.out.events.push({ let (at,time_accuracy)=crate::time::parts(None); Event {session:Some(sid),kind:"aider_request".into(),
+        sink.out.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {session:Some(sid),kind:"aider_request".into(),
  at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,after:self.last.clone(),range:None,data:serde_json::json!({"logged_at":header.strip_prefix("TO LLM "),"copied_prefix_messages":copied,"companion_name":COMPANION})} });
         sink.records.record("invocation", &RecordOutcome::Used);
         Ok(())
@@ -242,6 +242,7 @@ impl History {
                     )]),
                 }
             },
+            attributes: Default::default(),
         });
         self.last = Some(id);
         Ok(())

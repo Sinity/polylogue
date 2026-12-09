@@ -752,13 +752,14 @@ pub(in crate::writer) fn write(
         ids: &mut ids,
         sessions: &mut sessions,
     };
-    for (i, (event, prepared)) in step
+    for (i, (row, prepared)) in step
         .output
         .events
         .iter()
         .zip(&step.prepared.events)
         .enumerate()
     {
+        let event = &row.event;
         let id = &stated_ids[i];
         // The first statement of an event since its chain's replacement
         // began stands for the new parse alone.
@@ -766,7 +767,7 @@ pub(in crate::writer) fn write(
             .replaced
             .get(&(chain.input_pk, chain.chain))
             .is_some_and(|restated| !restated.events.contains_key(id));
-        let imported = step.output.imported_events.get(&i);
+        let imported = row.imported.as_ref();
         let position = step
             .order_from
             .map(|n| n as i64)
@@ -881,7 +882,7 @@ pub(in crate::writer) fn write(
         // keeps packed.
         let with_data = || -> Result<Event> {
             let mut event = event.clone();
-            if !step.output.stored_event_fields.contains_key(&i) {
+            if row.stored_fields.is_empty() {
                 event.data = step.prepared.event_data(i)?;
             }
             Ok(event)

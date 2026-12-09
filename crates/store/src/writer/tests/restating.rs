@@ -10,6 +10,7 @@ fn restating(input: &str, at: u64, texts: &[(&str, &str)]) -> Batch {
             offset: at,
             end: at + 100,
             message: text_message(id, "s", Role::User, text, None),
+            attributes: Default::default(),
         })
         .collect();
     let mut b = batch(input, Route::Live, at, rows, &["s"]);
@@ -75,7 +76,10 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
             .unwrap();
         w.writer.summarize().unwrap();
     };
-    hooks.parse[0].output.events = vec![marker.clone(), event("hook_run", None, 2)];
+    hooks.parse[0].output.events = vec![marker.clone(), event("hook_run", None, 2)]
+        .into_iter()
+        .map(Into::into)
+        .collect();
     replace(&hooks, stored_hooks.chain);
 
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
@@ -101,7 +105,7 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
     )
     .unwrap();
 
-    hooks.parse[0].output.events[1] = event("hook_run", None, 3);
+    hooks.parse[0].output.events[1] = event("hook_run", None, 3).into();
     replace(&hooks, stored_hooks.chain);
     assert_eq!(
         conn.query_row("SELECT at FROM event WHERE kind='hook_run'", [], |row| row
@@ -135,7 +139,7 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
         2
     );
 
-    hooks.parse[0].output.events.push(marker);
+    hooks.parse[0].output.push_event(marker);
     replace(&hooks, stored_hooks.chain);
     assert_eq!(path(), [Some(1), Some(1), Some(0)]);
     messages.parse[0].output.messages[0].message.parent =
@@ -178,7 +182,7 @@ fn repeated_active_leaf_uses_record_order_in_both_replay_orders() {
             let mut b = restating("a", at, &[("a", "A"), ("b", "B")]);
             b.change = Change::Reparse { chain: 1 };
             b.length = 300;
-            b.parse[0].output.events.push(polylogue_model::Event {
+            b.parse[0].output.push_event(polylogue_model::Event {
                 at_quality: polylogue_model::TimeQuality::Unknown,
                 at_precision: None,
                 at_until: None,
@@ -233,7 +237,7 @@ fn active_leaf_across_inputs_uses_known_time_and_stable_content_ties() {
             }
             for (input, leaf, at) in observations {
                 let mut b = restating(input, 0, &[("a", "A"), ("b", "B")]);
-                b.parse[0].output.events.push(polylogue_model::Event {
+                b.parse[0].output.push_event(polylogue_model::Event {
                     at_quality: if timed {
                         polylogue_model::TimeQuality::Intrinsic
                     } else {
@@ -280,7 +284,7 @@ fn empty_and_nonempty_path_markers_replace_each_other_in_both_replay_orders() {
                 let mut b = restating("a", at, &[("a", "A"), ("b", "B")]);
                 b.change = Change::Reparse { chain: 1 };
                 b.length = 300;
-                b.parse[0].output.events.push(polylogue_model::Event {
+                b.parse[0].output.push_event(polylogue_model::Event {
                     at_quality: polylogue_model::TimeQuality::Unknown,
                     at_precision: None,
                     at_until: None,
@@ -342,7 +346,7 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
         let w = test_archive();
         let mut b = restating("a", 0, &[("a", "A")]);
         if let Some((kind, after)) = invalid {
-            b.parse[0].output.events.push(polylogue_model::Event {
+            b.parse[0].output.push_event(polylogue_model::Event {
                 at_quality: polylogue_model::TimeQuality::Unknown,
                 at_precision: None,
                 at_until: None,
@@ -366,7 +370,7 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
         };
         assert!(activity().is_null());
         let mut b = restating("a", 100, &[("a", "A")]);
-        b.parse[0].output.events.push(polylogue_model::Event {
+        b.parse[0].output.push_event(polylogue_model::Event {
             at_quality: polylogue_model::TimeQuality::Unknown,
             at_precision: None,
             at_until: None,
@@ -410,7 +414,7 @@ fn empty_path_uses_the_same_cross_input_marker_order_as_an_active_leaf() {
             }
             for (input, empty, at) in inputs {
                 let mut b = restating(input, 0, &[("a", "A")]);
-                b.parse[0].output.events.push(polylogue_model::Event {
+                b.parse[0].output.push_event(polylogue_model::Event {
                     at_quality: if timed {
                         polylogue_model::TimeQuality::Intrinsic
                     } else {

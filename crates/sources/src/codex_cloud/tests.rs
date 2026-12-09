@@ -108,7 +108,7 @@ fn capture_counts_payload_once_and_shows_dom_turns() {
         [("session.turns[].role", 1), ("session.turns[].text", 1),]
     );
     assert_eq!(
-        step.output.events.last().unwrap().data["provider_meta"]["adapter"],
+        step.output.events.last().unwrap().event.data["provider_meta"]["adapter"],
         "cloud"
     );
 }
@@ -175,10 +175,10 @@ fn task_and_turn_metadata_are_kept_as_events_and_attributes() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "codex_cloud_task")
+        .filter(|e| e.event.kind == "codex_cloud_task")
         .collect();
     assert_eq!(task.len(), 1);
-    assert_eq!(task[0].data["archived"], false);
+    assert_eq!(task[0].event.data["archived"], false);
     // A turn's metadata is kept once, on its message.
     assert_eq!(step.output.events.len(), 1);
 }

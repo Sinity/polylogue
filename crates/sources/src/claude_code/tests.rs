@@ -349,7 +349,7 @@ fn background_completion_updates_the_outcome() {
             reason: Some(ErrorReason::ExitCode(7))
         }
     );
-    assert_eq!(out.events[0].kind, "queue");
+    assert_eq!(out.events[0].event.kind, "queue");
 }
 
 #[test]
@@ -427,8 +427,8 @@ fn a_session_names_its_plan_once_per_slug() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "plan")
-        .map(|e| e.data["slug"].as_str().unwrap().to_owned())
+        .filter(|e| e.event.kind == "plan")
+        .map(|e| e.event.data["slug"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(plans, ["quiet-river", "loud-sea"]);
 }
@@ -642,11 +642,11 @@ fn inline_compaction_keeps_one_summary_message_and_normalized_kept_coordinates()
     let events: Vec<_> = out
         .events
         .iter()
-        .filter(|event| event.kind == "compaction")
+        .filter(|row| row.event.kind == "compaction")
         .collect();
     assert_eq!(events.len(), 1);
     let boundary: polylogue_model::CompactionBoundary =
-        serde_json::from_value(events[0].data.clone()).unwrap();
+        serde_json::from_value(events[0].event.data.clone()).unwrap();
     assert_eq!(
         (
             boundary.pre_tokens,
@@ -706,10 +706,10 @@ fn rewritten_compactor_markers_report_unknown_session() {
     let issue = out
         .events
         .iter()
-        .find(|event| event.kind == "compaction_ownership_unknown")
+        .find(|row| row.event.kind == "compaction_ownership_unknown")
         .unwrap();
     assert!(
-        issue.data["reason"]
+        issue.event.data["reason"]
             .as_str()
             .unwrap()
             .contains("do not establish")
@@ -742,8 +742,9 @@ fn an_event_after_a_reopened_response_follows_the_latest_opened_message() {
         crate::chain_names::tests::settled(&steps)
             .iter()
             .flat_map(|step| step.output.events.clone())
-            .find(|event| event.kind == "informational")
+            .find(|row| row.event.kind == "informational")
             .unwrap()
+            .event
             .after
     };
     let whole = after(vec![
@@ -780,8 +781,9 @@ fn a_sessionless_event_follows_the_latest_opened_message_of_any_session() {
         crate::chain_names::tests::settled(&steps)
             .iter()
             .flat_map(|step| step.output.events.clone())
-            .find(|event| event.kind == "file_history")
+            .find(|row| row.event.kind == "file_history")
             .unwrap()
+            .event
             .after
     };
     let whole = after(vec![
@@ -818,7 +820,7 @@ fn a_title_summary_is_not_a_compaction_boundary() {
             .collect::<Vec<_>>(),
         ["claude-code:first"]
     );
-    assert!(out.events.iter().all(|event| event.kind != "compaction"));
+    assert!(out.events.iter().all(|row| row.event.kind != "compaction"));
     let title = out.sessions[0].title.as_ref().unwrap();
     assert_eq!(
         (title.text.as_str(), title.source),
@@ -846,14 +848,14 @@ fn a_compaction_summary_is_recorded() {
         one.output
             .events
             .iter()
-            .all(|event| event.kind != "compaction")
+            .all(|row| row.event.kind != "compaction")
     );
     let two = run(&parser, &mut state, &second, first.len() as u64).unwrap();
     let events: Vec<_> = two
         .output
         .events
         .iter()
-        .filter(|event| event.kind == "compaction")
+        .filter(|row| row.event.kind == "compaction")
         .collect();
     assert_eq!(events.len(), 1);
     // The event depends on both records: its range runs from the boundary
@@ -862,13 +864,18 @@ fn a_compaction_summary_is_recorded() {
     let boundary_line = serde_json::to_vec(&boundary).unwrap().len() as u64;
     let boundary_start = first.len() as u64 - 1 - boundary_line;
     let summary_end = (first.len() + second.len()) as u64 - 1;
-    assert_eq!(events[0].range, Some((boundary_start, summary_end)));
+    assert_eq!(events[0].event.range, Some((boundary_start, summary_end)));
     assert_eq!(
-        events[0].after.as_ref().map(ToString::to_string).as_deref(),
+        events[0]
+            .event
+            .after
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
         Some("claude-code:first")
     );
     let recorded: polylogue_model::CompactionBoundary =
-        serde_json::from_value(events[0].data.clone()).unwrap();
+        serde_json::from_value(events[0].event.data.clone()).unwrap();
     assert_eq!(
         recorded
             .summary
@@ -894,11 +901,11 @@ fn a_compaction_summary_is_recorded() {
     let events: Vec<_> = out
         .events
         .iter()
-        .filter(|event| event.kind == "compaction")
+        .filter(|row| row.event.kind == "compaction")
         .collect();
     assert_eq!(events.len(), 1);
     let recorded: polylogue_model::CompactionBoundary =
-        serde_json::from_value(events[0].data.clone()).unwrap();
+        serde_json::from_value(events[0].event.data.clone()).unwrap();
     assert_eq!(recorded.summary, None);
 
     // A summary with no boundary record before it is a boundary of its own.
@@ -908,8 +915,8 @@ fn a_compaction_summary_is_recorded() {
     let recorded: Vec<polylogue_model::CompactionBoundary> = out
         .events
         .iter()
-        .filter(|event| event.kind == "compaction")
-        .map(|event| serde_json::from_value(event.data.clone()).unwrap())
+        .filter(|row| row.event.kind == "compaction")
+        .map(|event| serde_json::from_value(event.event.data.clone()).unwrap())
         .collect();
     assert_eq!(recorded.len(), 1);
     assert_eq!(

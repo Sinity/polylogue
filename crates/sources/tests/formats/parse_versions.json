@@ -49,7 +49,7 @@
   ],
   "codex": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=5,hook-spool=2,inline-bytes=1",
-    "2d7126fbf9ddf23e9a903049a03962e3b73fe050681857e77d8affbb091085cd"
+    "31b1e08df9f4a5adfbe7ef2bbaadbf6d6c62e01de7136b2013a29f832332a1f0"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex-cloud=1",

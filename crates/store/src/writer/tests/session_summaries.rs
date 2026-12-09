@@ -118,7 +118,7 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
     for remove in [false, true] {
         let mut c = connection();
         let mut b = batch("events", Route::Live, 0, vec![], &["s", "to"]);
-        b.parse[0].output.events.push(Event {
+        b.parse[0].output.push_event(Event {
             session: Some(sid("s")),
             kind: "compaction".into(),
             at: None,

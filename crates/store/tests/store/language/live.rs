@@ -61,7 +61,7 @@ fn append_live_lines<K: AsRef<str>>(w: &mut WriterArchive, lines: &[(&str, K, i6
     }
     let output = Output {
         sessions,
-        events,
+        events: events.into_iter().map(Into::into).collect(),
         ..Output::default()
     };
     w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);
@@ -102,7 +102,7 @@ fn append_hooks_at(w: &mut WriterArchive, lines: &[(&str, &str, i64, Json)], at:
         })
         .collect();
     let output = Output {
-        events,
+        events: events.into_iter().map(Into::into).collect(),
         ..Output::default()
     };
     w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);

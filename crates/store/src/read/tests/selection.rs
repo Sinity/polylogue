@@ -271,6 +271,7 @@ fn reads_go_on_while_the_writer_works_through_a_backlog() {
                             &format!("synthetic backlog text {sent} {n}, long enough to cost a page write"),
                         )
                         .remove(0),
+                        attributes: Default::default(),
                     })
                     .collect();
                 let output = Output {

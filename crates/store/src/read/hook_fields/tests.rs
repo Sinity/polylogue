@@ -26,6 +26,7 @@ fn output() -> Output {
             offset: 0,
             end: 0,
             message,
+            attributes: Default::default(),
         }],
         ..Output::default()
     }
@@ -42,15 +43,12 @@ fn capture(
     bytes.push(b'\n');
     output.messages[0].end = end;
     if with_hook_field {
-        output.hook_fields.insert(
-            0,
-            vec![ParsedHookField {
-                block: 1,
-                start: 0,
-                end,
-                pointer: "/hookAdditionalContext/3".into(),
-            }],
-        );
+        output.messages[0].attributes.hook_fields = vec![ParsedHookField {
+            block: 1,
+            start: 0,
+            end,
+            pointer: "/hookAdditionalContext/3".into(),
+        }];
     }
     let mut batch =
         crate::fixture::writer::step(input, "claude-code", "/p/hook.jsonl", output, 0, 1);
@@ -156,22 +154,19 @@ fn forged_imported_observation_stays_outside_local_membership() {
     let mut output = output();
     let message = output.messages[0].message.clone();
     let version = message.content_hash().unwrap();
-    output.declared_injections.insert(
-        0,
-        vec![InjectionEvidence {
-            message: message.id.clone(),
-            source_version: version,
-            block: 1,
-            observed: Some(StatedHookField {
-                input: "other-input".into(),
-                chain: 77,
-                start: 900,
-                end: 1000,
-                pointer: "/hookAdditionalContext/0".into(),
-            }),
-            declared: vec![],
-        }],
-    );
+    output.messages[0].attributes.declared_injections = vec![InjectionEvidence {
+        message: message.id.clone(),
+        source_version: version,
+        block: 1,
+        observed: Some(StatedHookField {
+            input: "other-input".into(),
+            chain: 77,
+            start: 900,
+            end: 1000,
+            pointer: "/hookAdditionalContext/0".into(),
+        }),
+        declared: vec![],
+    }];
     capture(&mut w, "local-bundle", output, false);
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -200,30 +195,24 @@ fn sparse_injection_block_ordinals_keep_the_full_u64_domain() {
     let message = output.messages[0].message.clone();
     let version = BlobHash::of(b"unavailable full value");
     let block = u64::MAX - 1;
-    output.block_selections.insert(
-        0,
-        polylogue_model::bundle::ShownBlocks {
-            source_version: version,
-            block_count: u64::MAX,
-            block_ordinals: vec![block],
-        },
-    );
-    output.declared_injections.insert(
-        0,
-        vec![InjectionEvidence {
-            message: message.id.clone(),
-            source_version: version,
-            block,
-            observed: None,
-            declared: vec![StatedHookField {
-                input: "original-input".into(),
-                chain: 1,
-                start: 1,
-                end: 2,
-                pointer: "/hookAdditionalContext/0".into(),
-            }],
+    output.messages[0].attributes.block_selection = Some(polylogue_model::bundle::ShownBlocks {
+        source_version: version,
+        block_count: u64::MAX,
+        block_ordinals: vec![block],
+    });
+    output.messages[0].attributes.declared_injections = vec![InjectionEvidence {
+        message: message.id.clone(),
+        source_version: version,
+        block,
+        observed: None,
+        declared: vec![StatedHookField {
+            input: "original-input".into(),
+            chain: 1,
+            start: 1,
+            end: 2,
+            pointer: "/hookAdditionalContext/0".into(),
         }],
-    );
+    }];
     capture(&mut w, "sparse-bundle", output, false);
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();

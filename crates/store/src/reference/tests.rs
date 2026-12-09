@@ -223,17 +223,15 @@ fn sparse_source_blocks_keep_original_addresses_and_never_hash_as_complete_text(
                 offset: 0,
                 end: 1,
                 message: selected,
+                attributes: Default::default(),
             }],
             ..Default::default()
         };
-        output.block_selections.insert(
-            0,
-            ShownBlocks {
-                source_version: original.content_hash().unwrap(),
-                block_count: 3,
-                block_ordinals: ordinals.to_vec(),
-            },
-        );
+        output.messages[0].attributes.block_selection = Some(ShownBlocks {
+            source_version: original.content_hash().unwrap(),
+            block_count: 3,
+            block_ordinals: ordinals.to_vec(),
+        });
         output
     };
     archive.write_output(

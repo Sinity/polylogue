@@ -32,6 +32,7 @@ fn write_unparsed(
                 offset: records,
                 end: records + 1,
                 message,
+                attributes: Default::default(),
             });
             records += 1;
         }

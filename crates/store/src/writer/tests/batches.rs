@@ -149,10 +149,8 @@ fn background_counts_read_committed_branch_marks() {
         ],
         &["branched"],
     );
-    branched.parse[0]
-        .output
-        .events
-        .push(polylogue_model::Event {
+    branched.parse[0].output.events.push(
+        polylogue_model::Event {
             session: Some(sid("branched")),
             kind: "active_leaf".into(),
             at: None,
@@ -162,7 +160,9 @@ fn background_counts_read_committed_branch_marks() {
             after: Some(MessageId::parse("claude-code:active").unwrap()),
             range: None,
             data: Json::Null,
-        });
+        }
+        .into(),
+    );
     w.store_reading(branched, Some(&SOURCE_RECORD)).unwrap();
     pause.wait().unwrap();
 

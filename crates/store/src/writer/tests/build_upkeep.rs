@@ -53,7 +53,7 @@ fn move_events(restart: bool) -> SessionEvents {
         .output
         .sessions
         .push(Session::new(copy.clone(), SessionKind::Main));
-    input.parse[0].output.events.push(copied_event(&copy));
+    input.parse[0].output.push_event(copied_event(&copy));
     w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
     w.writer.summarize().unwrap();
     if restart {
@@ -118,7 +118,7 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
         .output
         .sessions
         .push(Session::new(copy.clone(), SessionKind::Main));
-    source.parse[0].output.events.push(copied.clone());
+    source.parse[0].output.push_event(copied.clone());
 
     let native_prompt = prompt(
         &known,
@@ -133,7 +133,7 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
     let mut facts = Session::new(known.clone(), SessionKind::Main);
     facts.aliases.push(copy.clone());
     native.parse[0].output.sessions.push(facts);
-    native.parse[0].output.events.push(unchanged.clone());
+    native.parse[0].output.push_event(unchanged.clone());
     let inputs = [source, native].map(|batch| {
         let chain = w
             .store_reading(batch.clone(), Some(&SOURCE_RECORD))

@@ -314,7 +314,7 @@ fn text_cast_refuses_a_json_object_value() {
         "claude-code",
         "/p/json-events",
         polylogue_model::Output {
-            events: vec![event],
+            events: vec![event].into_iter().map(Into::into).collect(),
             ..Default::default()
         },
         1,

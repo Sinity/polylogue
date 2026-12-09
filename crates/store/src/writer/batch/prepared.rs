@@ -57,31 +57,33 @@ impl PreparedRows {
         if !self.released {
             return Err(StoreError::Invalid("parse rows were not prepared".into()));
         }
-        for (&index, block_selection) in &output.block_selections {
-            let row = output
-                .messages
-                .get(index)
-                .ok_or(polylogue_model::bundle::BundleError::InvalidBlockSelection)?;
-            block_selection.validate(row.message.blocks.len())?;
-        }
-        for (&index, identity) in &output.imported_events {
-            if index >= output.events.len() {
-                return Err(StoreError::Invalid("imported identity has no event".into()));
+        for row in &output.messages {
+            if let Some(block_selection) = &row.attributes.block_selection {
+                block_selection.validate(row.message.blocks.len())?;
             }
-            if output.events[index].session.is_none() && output.events[index].after.is_some() {
-                return Err(StoreError::Invalid(
-                    "an imported input event cannot follow a message".into(),
-                ));
+            if row
+                .attributes
+                .order
+                .is_some_and(|order| i64::try_from(order).is_err())
+            {
+                return Err(StoreError::Invalid("invalid imported message order".into()));
             }
-            identity.validate().map_err(crate::StoreError::invalid)?;
         }
-        for (&index, id) in &output.event_ids {
-            if index >= output.events.len()
-                || id.is_empty()
-                || output
-                    .imported_events
-                    .get(&index)
-                    .is_some_and(|identity| &identity.id != id)
+        for row in &output.events {
+            if let Some(identity) = &row.imported {
+                if row.event.session.is_none() && row.event.after.is_some() {
+                    return Err(StoreError::Invalid(
+                        "an imported input event cannot follow a message".into(),
+                    ));
+                }
+                identity.validate().map_err(crate::StoreError::invalid)?;
+            }
+            if let Some(id) = &row.id
+                && (id.is_empty()
+                    || row
+                        .imported
+                        .as_ref()
+                        .is_some_and(|identity| &identity.id != id))
             {
                 return Err(StoreError::Invalid(
                     "event identity does not match its imported identity".into(),
@@ -95,11 +97,6 @@ impl PreparedRows {
                 return Err(StoreError::Invalid(
                     "copied-prefix member names no source parse".into(),
                 ));
-            }
-        }
-        for (&index, &order) in &output.message_order {
-            if index >= output.messages.len() || i64::try_from(order).is_err() {
-                return Err(StoreError::Invalid("invalid imported message order".into()));
             }
         }
         if self.messages.len() != output.messages.len()
@@ -120,8 +117,8 @@ impl PreparedRows {
                 "prepared rows no longer match their parsed records".into(),
             ));
         }
-        for (index, prepared) in self.messages.iter().enumerate() {
-            match output.block_selections.get(&index) {
+        for (prepared, row) in self.messages.iter().zip(&output.messages) {
+            match &row.attributes.block_selection {
                 Some(block_selection) if block_selection.source_version.0 != prepared.hash => {
                     return Err(polylogue_model::bundle::BundleError::SourceVersionMismatch.into());
                 }
@@ -152,16 +149,13 @@ impl ParsePart {
         // Messages and events lay their content into the step's groups in
         // the order the step states them.
         let mut content = crate::content::Packer::default();
-        let block_selections = &self.output.block_selections;
-        let stored = &self.output.stored_fields;
         let Ok(messages) = self
             .output
             .messages
             .iter_mut()
-            .enumerate()
-            .map(|(index, r)| {
-                let stored = stored.get(&index).map_or(&[][..], Vec::as_slice);
-                match block_selections.get(&index) {
+            .map(|r| {
+                let stored = &r.attributes.stored_fields;
+                match &r.attributes.block_selection {
                     Some(block_selection) => PreparedMessage::projected(
                         &mut r.message,
                         block_selection,
@@ -184,15 +178,16 @@ impl ParsePart {
         else {
             return;
         };
-        let stored = &self.output.stored_event_fields;
         let Ok(events) = self
             .output
             .events
             .iter_mut()
-            .enumerate()
-            .map(|(index, event)| {
-                let stored = stored.get(&index).map_or(&[][..], Vec::as_slice);
-                crate::encoding::PreparedEvent::new(event, stored, &mut content)
+            .map(|row| {
+                crate::encoding::PreparedEvent::new(
+                    &mut row.event,
+                    &row.stored_fields,
+                    &mut content,
+                )
             })
             .collect::<Result<Vec<_>>>()
         else {
@@ -257,9 +252,9 @@ impl ParsePart {
         // An event whose data holds a value left in the stored bytes keeps
         // its data: the index has only the value's place, and a producer of
         // complete rows needs the value ([`Self::complete_output`]).
-        for (index, event) in self.output.events.iter_mut().enumerate() {
-            if !self.output.stored_event_fields.contains_key(&index) {
-                event.data = Json::Null;
+        for row in &mut self.output.events {
+            if row.stored_fields.is_empty() {
+                row.event.data = Json::Null;
             }
         }
     }
@@ -288,8 +283,8 @@ impl ParsePart {
 
     pub(in crate::writer) fn message_position(&self, index: usize) -> Result<Option<i64>> {
         let order =
-            match self.output.message_order.get(&index) {
-                Some(&order) => Some(order),
+            match self.output.messages[index].attributes.order {
+                Some(order) => Some(order),
                 None => match self.order_from {
                     Some(from) => Some(from.checked_add(index as u64).ok_or_else(|| {
                         StoreError::Invalid("message reading order overflow".into())
@@ -324,9 +319,9 @@ impl ParsePart {
             row.document = crate::encoding::unpack_json(&prepared.fields)?;
             row.document.blocks = blocks;
         }
-        for (index, event) in output.events.iter_mut().enumerate() {
-            if !output.stored_event_fields.contains_key(&index) {
-                event.data = self.prepared.event_data(index)?;
+        for (index, row) in output.events.iter_mut().enumerate() {
+            if row.stored_fields.is_empty() {
+                row.event.data = self.prepared.event_data(index)?;
             }
         }
         Ok(output)
@@ -368,11 +363,9 @@ impl ParsePart {
     /// source supplies is kept as given and is not counted.
     pub(crate) fn input_events(&self) -> InputEvents {
         let mut found = InputEvents::default();
-        for (index, event) in self.output.events.iter().enumerate() {
-            if event.session.is_some()
-                || self.output.event_ids.contains_key(&index)
-                || self.output.imported_events.contains_key(&index)
-            {
+        for row in &self.output.events {
+            let event = &row.event;
+            if event.session.is_some() || row.id.is_some() || row.imported.is_some() {
                 continue;
             }
             found.any = true;
@@ -391,8 +384,8 @@ impl ParsePart {
             .events
             .iter()
             .zip(&self.prepared.events)
-            .enumerate()
-            .map(|(index, (event, packed))| {
+            .map(|(row, packed)| {
+                let event = &row.event;
                 let occurrence = if event.session.is_none() {
                     let next = occurrences
                         .entry(event.range.unwrap_or_default())
@@ -407,10 +400,10 @@ impl ParsePart {
                 } else {
                     0
                 };
-                if let Some(id) = self.output.event_ids.get(&index) {
+                if let Some(id) = &row.id {
                     return Ok(id.clone());
                 }
-                if let Some(identity) = self.output.imported_events.get(&index) {
+                if let Some(identity) = &row.imported {
                     return Ok(identity.id.clone());
                 }
                 super::super::parses::event_id(input, chain, event, &packed.content_id, occurrence)

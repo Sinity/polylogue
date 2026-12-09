@@ -230,7 +230,7 @@ impl Parser for HookSpool {
                 }
             }
         }
-        out.events.push({
+        out.push_event({
             let (at, time_accuracy) = crate::time::parts(at);
             Event {
                 session: Some(sid),

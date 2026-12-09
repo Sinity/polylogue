@@ -849,18 +849,21 @@ fn context_output_records_a_parsable_emission() {
             .output
             .events
             .iter()
-            .filter(|event| event.kind.ends_with("hook_context_emitted"))
+            .filter(|row| row.event.kind.ends_with("hook_context_emitted"))
             .collect::<Vec<_>>();
         if printed {
             assert_eq!(emissions.len(), 1);
-            assert_eq!(emissions[0].data["invocation"], invocation);
-            assert_eq!(emissions[0].data["session"], "claude-code:emission-session");
-            assert_eq!(emissions[0].data["hook_event"], "SessionStart");
+            assert_eq!(emissions[0].event.data["invocation"], invocation);
             assert_eq!(
-                emissions[0].data["deliveries"],
+                emissions[0].event.data["session"],
+                "claude-code:emission-session"
+            );
+            assert_eq!(emissions[0].event.data["hook_event"], "SessionStart");
+            assert_eq!(
+                emissions[0].event.data["deliveries"],
                 serde_json::json!(["delivery:first-receipt", "delivery:second:receipt"])
             );
-            assert_ne!(step.output.events[1].data["event_id"], invocation);
+            assert_ne!(step.output.events[1].event.data["event_id"], invocation);
         } else {
             assert!(emissions.is_empty());
         }

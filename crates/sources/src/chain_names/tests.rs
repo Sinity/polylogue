@@ -2,6 +2,7 @@ use super::*;
 use crate::parse::{Parse, ParseStep};
 use polylogue_model::{Block, Message, Role, Session};
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Settles a run of steps over one chain in order, as the engine does.
@@ -60,9 +61,9 @@ fn parsed(steps: &[ParseStep]) -> Parsed {
             );
         }
         for event in &out.events {
-            let (start, end) = event.range.unwrap_or_default();
+            let (start, end) = event.event.range.unwrap_or_default();
             parsed.events.insert(
-                (start, end, event.kind.clone()),
+                (start, end, event.event.kind.clone()),
                 serde_json::to_value(event).unwrap(),
             );
         }
@@ -263,7 +264,7 @@ fn ranged_rows(step: &ParseStep, end: u64) -> Vec<Json> {
     rows.extend(
         out.events
             .iter()
-            .filter(|event| event.range.is_some_and(|(_, e)| e <= end))
+            .filter(|row| row.event.range.is_some_and(|(_, e)| e <= end))
             .map(|event| serde_json::to_value(event).unwrap()),
     );
     rows.extend(
@@ -297,7 +298,7 @@ fn rows_carry_names_as_the_source_writes_them() {
             .messages
             .iter()
             .filter_map(|row| row.message.parent.as_ref())
-            .chain(out.events.iter().filter_map(|event| event.after.as_ref()))
+            .chain(out.events.iter().filter_map(|row| row.event.after.as_ref()))
             .chain(
                 out.links
                     .iter()
@@ -349,6 +350,7 @@ fn content_row(text: &str, position: u64) -> MessageRow {
         page_text: false,
         response: None,
         message,
+        attributes: Default::default(),
     }
 }
 
@@ -453,9 +455,9 @@ fn source_ids_and_text_that_look_like_content_names_are_kept() {
         .output
         .events
         .iter()
-        .find(|event| event.kind == "session_meta")
+        .find(|row| row.event.kind == "session_meta")
         .unwrap();
-    assert_eq!(meta.data["instructions"], literal.as_str());
+    assert_eq!(meta.event.data["instructions"], literal.as_str());
 
     // A later step that names the native message as a parent keeps it too.
     let mut child = content_row("B", 9);

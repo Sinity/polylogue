@@ -208,8 +208,8 @@ fn reports(step: &ParseStep) -> Vec<polylogue_model::UsageReport> {
     step.output
         .events
         .iter()
-        .filter(|e| e.kind == polylogue_model::reports::USAGE_REPORT)
-        .map(|e| serde_json::from_value(e.data.clone()).unwrap())
+        .filter(|e| e.event.kind == polylogue_model::reports::USAGE_REPORT)
+        .map(|e| serde_json::from_value(e.event.data.clone()).unwrap())
         .collect()
 }
 
@@ -239,7 +239,7 @@ fn rate_limits_are_stored_independently_when_they_change() {
         step.output
             .events
             .iter()
-            .filter(|e| e.kind == "quota_report")
+            .filter(|e| e.event.kind == "quota_report")
             .count(),
         1
     );
@@ -247,7 +247,7 @@ fn rate_limits_are_stored_independently_when_they_change() {
         step.output
             .events
             .iter()
-            .filter(|e| e.kind == "token_count")
+            .filter(|e| e.event.kind == "token_count")
             .count(),
         2
     );
@@ -272,8 +272,13 @@ fn a_reading_that_returns_is_a_new_report_in_its_place() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "quota_report")
-        .map(|e| (e.at.map(|at| at.unix_ms()), e.data["sample"].clone()))
+        .filter(|e| e.event.kind == "quota_report")
+        .map(|e| {
+            (
+                e.event.at.map(|at| at.unix_ms()),
+                e.event.data["sample"].clone(),
+            )
+        })
         .collect();
     let at = |second: i64| Some(1_772_359_200_000 + second * 1_000);
     assert_eq!(
@@ -298,8 +303,8 @@ fn a_reading_that_returns_is_a_new_report_in_its_place() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "quota_report")
-        .filter_map(|e| e.data["report_id"].as_str())
+        .filter(|e| e.event.kind == "quota_report")
+        .filter_map(|e| e.event.data["report_id"].as_str())
         .collect();
     assert_eq!(ids, [named(2, "12.0"), named(3, "40.0"), named(4, "12.0")]);
 }
@@ -314,8 +319,8 @@ fn the_golden_quota_report_is_named_by_its_time_and_reading() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "quota_report")
-        .filter_map(|e| e.data["report_id"].as_str())
+        .filter(|e| e.event.kind == "quota_report")
+        .filter_map(|e| e.event.data["report_id"].as_str())
         .collect();
     let expected = blake3::hash(
         br#"["2026-03-01T10:00:09Z",{"windows":[{"limit":"codex","minutes":300,"resets_at":"2026-03-01T13:00:00Z","used_percent":4.0}]}]"#,
@@ -639,9 +644,10 @@ fn only_starting_a_subagent_states_a_spawn() {
         let events = steps
             .iter()
             .flat_map(|step| &step.output.events)
-            .filter(|event| event.kind == "subagent_activity")
+            .filter(|row| row.event.kind == "subagent_activity")
             .map(|event| {
                 event
+                    .event
                     .data
                     .pointer("/item/id")
                     .and_then(Json::as_str)
@@ -773,8 +779,8 @@ fn the_index_names_threads_and_the_history_keeps_prompts() {
     let [e] = step.output.events.as_slice() else {
         panic!()
     };
-    assert_eq!(e.kind, "prompt");
-    assert_eq!(e.at.unwrap().unix_ms(), 1_772_359_200_000);
+    assert_eq!(e.event.kind, "prompt");
+    assert_eq!(e.event.at.unwrap().unix_ms(), 1_772_359_200_000);
 }
 
 #[test]
@@ -1035,11 +1041,11 @@ fn verified_answers_keep_their_payload_and_actual_call_across_appends() {
             .output
             .events
             .iter()
-            .find(|e| e.kind == "verified_answer")
+            .find(|e| e.event.kind == "verified_answer")
             .unwrap();
-        assert_eq!(answer.data, payload);
-        assert_eq!(answer.after, Some(actual_call));
-        assert_eq!(answer.session, session_id(THREAD));
+        assert_eq!(answer.event.data, payload);
+        assert_eq!(answer.event.after, Some(actual_call));
+        assert_eq!(answer.event.session, session_id(THREAD));
         let written = serde_json::to_value(answer).unwrap();
         assert_eq!(written["at"], "2026-03-01T10:00:04Z");
         assert_eq!(written["at_quality"], "intrinsic");
@@ -1051,7 +1057,7 @@ fn verified_answers_keep_their_payload_and_actual_call_across_appends() {
         let intervening =
             jsonl(&[user(3, "An intervening message is not the answer's call.")]).len();
         assert_eq!(
-            answer.range,
+            answer.event.range,
             Some((
                 (first_bytes.len() + intervening) as u64,
                 (first_bytes.len() + second_bytes.len() - 1) as u64
@@ -1085,16 +1091,16 @@ fn realtime_markers_keep_their_time_and_payload_without_a_message_anchor() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind.starts_with("realtime_session_"))
+        .filter(|e| e.event.kind.starts_with("realtime_session_"))
         .collect();
     assert_eq!(events.len(), 2);
     for (event, payload, time) in [
         (events[0], started, "2026-03-01T10:00:03Z"),
         (events[1], closed, "2026-03-01T10:00:09.125Z"),
     ] {
-        assert_eq!(event.data, payload);
-        assert_eq!(event.after, None);
-        assert_eq!(event.session, session_id(THREAD));
+        assert_eq!(event.event.data, payload);
+        assert_eq!(event.event.after, None);
+        assert_eq!(event.event.session, session_id(THREAD));
         assert_eq!(serde_json::to_value(event).unwrap()["at"], time);
     }
     assert_eq!(step.output.messages.len(), 1);
@@ -1121,11 +1127,11 @@ fn verified_answers_with_no_known_call_keep_an_unknown_anchor_and_time() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "verified_answer")
+        .find(|e| e.event.kind == "verified_answer")
         .unwrap();
-    assert_eq!(answer.data, payload);
-    assert_eq!(answer.after, None);
-    assert_eq!(answer.at, None);
+    assert_eq!(answer.event.data, payload);
+    assert_eq!(answer.event.after, None);
+    assert_eq!(answer.event.at, None);
     assert_eq!(
         serde_json::to_value(answer).unwrap()["at_quality"],
         "unknown"
@@ -1261,7 +1267,7 @@ fn encrypted_reasoning_and_restated_history_are_named_in_their_records() {
         .iter()
         .position(|row| matches!(row.message.blocks[0], Block::Thinking { .. }))
         .unwrap();
-    let fields = &step.output.stored_fields[&reasoning];
+    let fields = &step.output.messages[reasoning].attributes.stored_fields;
     assert_eq!(fields.len(), 1);
     assert_eq!(
         (fields[0].block, fields[0].field.as_str()),
@@ -1272,16 +1278,16 @@ fn encrypted_reasoning_and_restated_history_are_named_in_their_records() {
         .output
         .events
         .iter()
-        .position(|event| event.kind == "compaction")
+        .position(|row| row.event.kind == "compaction")
         .unwrap();
-    let fields = &step.output.stored_event_fields[&compaction];
+    let fields = &step.output.events[compaction].stored_fields;
     assert_eq!(
         (fields[0].block, fields[0].field.as_str()),
         (None, "/replacement_history")
     );
     assert_eq!(
         pointed(&bytes, &fields[0]),
-        step.output.events[compaction].data["replacement_history"]
+        step.output.events[compaction].event.data["replacement_history"]
     );
     // A 2025 rollout's items are bare.
     let bare = jsonl(&[
@@ -1289,7 +1295,7 @@ fn encrypted_reasoning_and_restated_history_are_named_in_their_records() {
         json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gBBB"}),
     ]);
     let step = run(&rollout(), &mut ParserState::default(), &bare, 0).unwrap();
-    let fields = &step.output.stored_fields[&0];
+    let fields = &step.output.messages[0].attributes.stored_fields;
     assert_eq!(fields[0].pointer, "/encrypted_content");
     assert_eq!(pointed(&bare, &fields[0]), json!("gBBB"));
 }
@@ -1322,7 +1328,7 @@ fn peer_delivery_preserves_model_authorship_and_opaque_source_content() {
         matches!(&message.blocks[2], Block::Other { type_name, .. } if type_name == "encrypted_agent_message")
     );
     assert_eq!(message.blocks[2].text(), None);
-    let field = &step.output.stored_fields[&0][0];
+    let field = &step.output.messages[0].attributes.stored_fields[0];
     assert_eq!(
         (field.block, field.field.as_str()),
         (Some(2), "/data/ciphertext")

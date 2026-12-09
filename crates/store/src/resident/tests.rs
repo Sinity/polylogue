@@ -50,6 +50,7 @@ fn message_row(session: &str, n: usize) -> MessageRow {
             1_000 + n as i64,
             blocks,
         ),
+        attributes: Default::default(),
     }
 }
 

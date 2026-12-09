@@ -356,13 +356,14 @@ impl Export {
                         production: Default::default(),
                     }
                 },
+                attributes: Default::default(),
             });
             sink.records.record("response", &RecordOutcome::Used);
         }
         if !warnings.is_empty() {
             warnings.sort();
             warnings.dedup();
-            sink.out.events.push({
+            sink.out.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid),

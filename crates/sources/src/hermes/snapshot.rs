@@ -246,7 +246,7 @@ impl ExportParser for Snapshot {
         message.id = id.clone();
         for (kind, data) in diagnostics {
             let (at, quality) = (message.at, message.time_accuracy());
-            sink.out.events.push(Event {
+            sink.out.push_event(Event {
                 session: Some(session.clone()),
                 kind,
                 at,
@@ -265,6 +265,7 @@ impl ExportParser for Snapshot {
             page_text: false,
             response: None,
             message,
+            attributes: Default::default(),
         });
         sink.records.record("messages", &RecordOutcome::Used);
         Ok(())

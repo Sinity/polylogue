@@ -71,11 +71,14 @@ fn a_chatgpt_capture_reads_the_provider_json_under_the_export_ids() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "browser_capture")
+        .find(|e| e.event.kind == "browser_capture")
         .unwrap();
-    assert_eq!(event.session.as_ref().unwrap().to_string(), "chatgpt:c1");
     assert_eq!(
-        event.data,
+        event.event.session.as_ref().unwrap().to_string(),
+        "chatgpt:c1"
+    );
+    assert_eq!(
+        event.event.data,
         json!({
             "schema_version": 1,
             "provenance": {"source_url": "https://chatgpt.com/c/c1",
@@ -401,11 +404,14 @@ fn observed_clock_never_fills_missing_source_times() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "browser_capture")
+        .find(|e| e.event.kind == "browser_capture")
         .unwrap();
-    assert_eq!(observation.at_quality, TimeQuality::Captured);
-    assert_eq!(observation.at_precision, Some(Precision::Second));
-    assert_eq!(observation.at.unwrap().to_string(), "2026-02-01T00:00:00Z");
+    assert_eq!(observation.event.at_quality, TimeQuality::Captured);
+    assert_eq!(observation.event.at_precision, Some(Precision::Second));
+    assert_eq!(
+        observation.event.at.unwrap().to_string(),
+        "2026-02-01T00:00:00Z"
+    );
 }
 
 #[test]

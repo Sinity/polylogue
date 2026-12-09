@@ -42,7 +42,7 @@ fn filled() -> TestArchive {
         ("hook-c", "hook_notification", 4_000),
     ] {
         let mut hooks = batch(input, Route::Live, 0, Vec::new(), &["s"]);
-        hooks.parse[0].output.events.push(Event {
+        hooks.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -83,10 +83,13 @@ fn filled() -> TestArchive {
     w.store_reading(message_only, Some(&SOURCE_RECORD)).unwrap();
     let mut detached = batch("input-events", Route::Capture, 0, Vec::new(), &[]);
     detached.input.format = "hermes".into();
-    detached.parse[0].output.events.extend([
-        super::input_events::event((1, 2), "first"),
-        super::input_events::event((4, 5), "second"),
-    ]);
+    detached.parse[0].output.events.extend(
+        [
+            super::input_events::event((1, 2), "first"),
+            super::input_events::event((4, 5), "second"),
+        ]
+        .map(Into::into),
+    );
     w.store_reading(detached, Some(&SOURCE_RECORD)).unwrap();
     for id in ["first-document", "second-document"] {
         let doc = super::documents::document(id, "this document has no session", 1);
@@ -307,7 +310,7 @@ fn branched() -> TestArchive {
         ],
         &["first"],
     );
-    first.parse[0].output.events.push(Event {
+    first.parse[0].output.push_event(Event {
         at_quality: polylogue_model::TimeQuality::Intrinsic,
         at_precision: Some(polylogue_model::Precision::Instant),
         at_until: None,

@@ -90,6 +90,7 @@ impl ChainRows {
             page_text: false,
             response: Some(key.to_owned()),
             message,
+            attributes: Default::default(),
         }))
     }
 

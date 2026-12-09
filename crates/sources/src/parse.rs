@@ -127,10 +127,10 @@ pub(crate) fn run_to<P: Parser>(
                     parser.parse_record(parser_state, record, &value, &mut output, &mut sink);
                 if sink.field_checks() == field_checks {
                     let events = &output.events[event_start..];
-                    let root_kept = events.iter().any(|event| event.data == value);
+                    let root_kept = events.iter().any(|row| row.event.data == value);
                     let payload_kept = value
                         .get("payload")
-                        .is_some_and(|payload| events.iter().any(|event| &event.data == payload));
+                        .is_some_and(|payload| events.iter().any(|row| &row.event.data == payload));
                     sink.remaining_fields(&kind, &value, root_kept, payload_kept);
                 }
                 sink.record(&kind, &outcome);
@@ -217,7 +217,7 @@ pub(crate) fn run_document<D: DocumentParser + ?Sized>(
         alias.offset = 0;
         alias.end = bytes.len() as u64;
     }
-    for event in &mut output.events {
+    for event in output.events.iter_mut().map(|row| &mut row.event) {
         event.range.get_or_insert((0, bytes.len() as u64));
     }
     let counts = sink.finish()?;
@@ -456,7 +456,7 @@ fn mark_whole_capture(step: &mut ParseStep, start: u64, end: u64) {
         alias.offset = start;
         alias.end = end;
     }
-    for event in &mut step.output.events {
+    for event in step.output.events.iter_mut().map(|row| &mut row.event) {
         event.range = Some((start, end));
     }
     step.repeats_whole_conversations = true;

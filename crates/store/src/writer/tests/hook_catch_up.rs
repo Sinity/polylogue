@@ -31,7 +31,7 @@ fn hooks(input: &str, ids: impl IntoIterator<Item = u64>) -> Batch {
     let mut input = batch(input, Route::Copy, 0, Vec::new(), &[]);
     input.input.format = "hook-spool".into();
     for (position, id) in ids.into_iter().enumerate() {
-        input.parse[0].output.events.push(Event {
+        input.parse[0].output.push_event(Event {
             session: Some(sid("s")),
             kind: "hook_run".into(),
             at: Timestamp::from_unix_ms(1_005 + id as i64 * 10),
@@ -42,10 +42,7 @@ fn hooks(input: &str, ids: impl IntoIterator<Item = u64>) -> Batch {
             range: Some((position as u64, position as u64 + 1)),
             data: serde_json::json!({"hook": "synthetic"}),
         });
-        input.parse[0]
-            .output
-            .event_ids
-            .insert(position, format!("hook-{id}"));
+        input.parse[0].output.events[position].id = Some(format!("hook-{id}"));
         input.parse[0].counts.add("hook_run", &RecordOutcome::Used);
     }
     input.parse[0].counts.records = input.parse[0].output.events.len() as u64;
@@ -305,7 +302,7 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
         next.parse[0].parsed_upto = through;
         next.parse[0].at_end = at_end;
         next.parse[0].reset = false;
-        next.parse[0].output.events[0].range = Some((from, from + 1));
+        next.parse[0].output.events[0].event.range = Some((from, from + 1));
         for result in w
             .writer
             .store_group(vec![PreparedBatch {
@@ -359,7 +356,7 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     let mut background = commit_hooks(&w, hooks("more-background", [1]));
     let mut live = hooks("mixed-live", [2]);
     live.input.route = Route::Recorded;
-    live.parse[0].output.events[0].session = Some(sid("other"));
+    live.parse[0].output.events[0].event.session = Some(sid("other"));
     let mut live = commit_hooks(&w, live);
     prepare_batches(&w.writer.sender.index, &mut [&mut background, &mut live]).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
@@ -463,7 +460,7 @@ fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
     next.parse[0].parsed_upto = 75;
     next.parse[0].at_end = false;
     next.parse[0].reset = false;
-    next.parse[0].output.events[0].range = Some((50, 51));
+    next.parse[0].output.events[0].event.range = Some((50, 51));
     foreground_rows(&w, next);
     assert_eq!(
         waiting_since(&w),
@@ -525,7 +522,7 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
 
     let mut live = hooks("live-under-alias", [0]);
     live.input.route = Route::Recorded;
-    live.parse[0].output.events[0].session = Some(sid("copy"));
+    live.parse[0].output.events[0].event.session = Some(sid("copy"));
     w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
     assert_eq!(waiting_since(&w), None);
 

@@ -565,7 +565,7 @@ pub fn parse_item(
         fragment.offset = range.start;
         fragment.end = range.end;
     }
-    for event in &mut output.events {
+    for event in output.events.iter_mut().map(|row| &mut row.event) {
         event.range.get_or_insert((range.start, range.end));
     }
     Ok(crate::parse::ParseStep {

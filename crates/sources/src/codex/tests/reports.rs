@@ -111,8 +111,9 @@ fn repeated_rate_only_recomputed_and_full_context_reports_are_not_completions() 
         step.output
             .events
             .iter()
-            .find(|e| e.kind == "quota_report")
+            .find(|e| e.event.kind == "quota_report")
             .unwrap()
+            .event
             .data
             .clone(),
     )
@@ -252,8 +253,8 @@ fn copied_token_records_keep_their_parent_scope_and_original_observation_identit
                 .output
                 .events
                 .iter()
-                .any(|e| e.kind == "response_boundaries_unknown"
-                    && e.session.as_ref().unwrap().native().as_str() == scope)
+                .any(|e| e.event.kind == "response_boundaries_unknown"
+                    && e.event.session.as_ref().unwrap().native().as_str() == scope)
         );
     }
     assert!(
@@ -261,16 +262,18 @@ fn copied_token_records_keep_their_parent_scope_and_original_observation_identit
             .output
             .events
             .iter()
-            .filter(|e| e.kind != "response_boundaries_unknown" && e.kind != "session_meta")
-            .all(|e| e.session.as_ref().unwrap().native().as_str() == PARENT)
+            .filter(
+                |e| e.event.kind != "response_boundaries_unknown" && e.event.kind != "session_meta"
+            )
+            .all(|e| e.event.session.as_ref().unwrap().native().as_str() == PARENT)
     );
     assert!(
         child
             .output
             .events
             .iter()
-            .any(|event| event.kind == "session_meta"
-                && event.session.as_ref().unwrap().native().as_str() == THREAD)
+            .any(|row| row.event.kind == "session_meta"
+                && row.event.session.as_ref().unwrap().native().as_str() == THREAD)
     );
 }
 
@@ -294,12 +297,12 @@ fn header_or_rate_only_rollouts_report_unknown_boundaries() {
             .output
             .events
             .iter()
-            .find(|e| e.kind == "response_boundaries_unknown")
+            .find(|e| e.event.kind == "response_boundaries_unknown")
             .unwrap();
-        assert_eq!(event.data, json!({}));
-        assert_eq!(event.at, None);
-        assert_eq!(event.after, None);
-        assert_eq!(event.range, None);
+        assert_eq!(event.event.data, json!({}));
+        assert_eq!(event.event.at, None);
+        assert_eq!(event.event.after, None);
+        assert_eq!(event.event.range, None);
     }
 }
 

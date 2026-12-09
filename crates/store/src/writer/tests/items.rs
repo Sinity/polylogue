@@ -118,7 +118,7 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
             "the fixture must discriminate equal stored length for {kind}"
         );
         let mut input = batch("boundary", Route::Live, 0, vec![], &["s"]);
-        input.parse[0].output.events.push(Event {
+        input.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Unknown,
             at_precision: None,
             at_until: None,
@@ -129,17 +129,14 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
             range: Some((0, 1)),
             data: before,
         });
-        input.parse[0]
-            .output
-            .event_ids
-            .insert(0, "synthetic-boundary".into());
+        input.parse[0].output.events[0].id = Some("synthetic-boundary".into());
         w.store_reading(input.clone(), Some(&SOURCE_RECORD))
             .unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
         let original = stored(&w, "s");
-        input.parse[0].output.events[0].data = after;
+        input.parse[0].output.events[0].event.data = after;
         input.parse[0].parse_version = "synthetic=2".into();
-        let expected = input.parse[0].output.events[0].clone();
+        let expected = input.parse[0].output.events[0].event.clone();
         let mut replacement = Replacement::new().unwrap();
         replacement.push(&mut input.parse[0]).unwrap();
         w.writer
@@ -190,15 +187,12 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
             range: Some((0, 1)),
             data: serde_json::json!({"value": 1}),
         };
-        input.parse[0].output.events.push(event);
-        input.parse[0]
-            .output
-            .event_ids
-            .insert(0, "synthetic-event".into());
+        input.parse[0].output.push_event(event);
+        input.parse[0].output.events[0].id = Some("synthetic-event".into());
         w.store_reading(input.clone(), Some(&SOURCE_RECORD))
             .unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        let event = &mut input.parse[0].output.events[0];
+        let event = &mut input.parse[0].output.events[0].event;
         match change {
             0 => {
                 event.data =
@@ -212,7 +206,7 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
             _ => unreachable!(),
         }
         input.parse[0].parse_version = "synthetic=2".into();
-        let expected = input.parse[0].output.events[0].clone();
+        let expected = input.parse[0].output.events[0].event.clone();
         let mut replacement = Replacement::new().unwrap();
         replacement.push(&mut input.parse[0]).unwrap();
         w.writer
@@ -357,7 +351,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     main.parse[0].order_from = Some(9);
     w.store_reading(main.clone(), Some(&SOURCE_RECORD)).unwrap();
     let mut events = batch("events", Route::Live, 0, vec![], &[]);
-    events.parse[0].output.events.push(Event {
+    events.parse[0].output.push_event(Event {
         at_quality: polylogue_model::TimeQuality::Unknown,
         at_precision: None,
         at_until: None,
@@ -667,7 +661,7 @@ fn an_event_naming_no_message_keeps_later_messages_appends() {
     let mut first = message("a", Role::User, "question");
     first.at = Timestamp::from_unix_ms(1_000);
     let mut opening = batch("i1", Route::Live, 0, vec![row(10, first)], &["s"]);
-    opening.parse[0].output.events.push(polylogue_model::Event {
+    opening.parse[0].output.push_event(polylogue_model::Event {
         session: Some(sid("s")),
         kind: "hook_run".into(),
         at: Timestamp::from_unix_ms(2_000),
@@ -746,12 +740,15 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
     unknown.at_quality = polylogue_model::TimeQuality::Unknown;
     unknown.after = Some(MessageId::parse("claude-code:missing").unwrap());
     let mut events = batch("events", Route::Live, 0, Vec::new(), &["s"]);
-    events.parse[0].output.events = vec![early, foreign, unknown];
+    events.parse[0].output.events = vec![early, foreign, unknown]
+        .into_iter()
+        .map(Into::into)
+        .collect();
     for (n, id) in ["early-event", "foreign-event", "unknown-event"]
         .into_iter()
         .enumerate()
     {
-        events.parse[0].output.event_ids.insert(n, id.into());
+        events.parse[0].output.events[n].id = Some(id.into());
     }
     w.store_reading(events, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
@@ -847,7 +844,7 @@ fn long_session_append_visits_only_suffix() {
         opening.parse[0]
             .output
             .events
-            .push(hook_event(1_005 + n as i64 * 10, (n / 3, n / 3 + 1)));
+            .push(hook_event(1_005 + n as i64 * 10, (n / 3, n / 3 + 1)).into());
     }
     w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
     w.writer.flush().unwrap();
@@ -859,7 +856,7 @@ fn long_session_append_visits_only_suffix() {
     append.parse[0]
         .output
         .events
-        .push(hook_event(5_005, (115, 116)));
+        .push(hook_event(5_005, (115, 116)).into());
     let (report, counted) = lines_counted(|| {
         w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
         w.writer.flush().unwrap()
@@ -992,7 +989,7 @@ fn a_late_hook_line_is_placed_by_its_time_from_the_suffix() {
     w.writer.flush().unwrap();
     // A hook line from another input, timed between the 15th and 16th messages.
     let mut late = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
-    late.parse[0].output.events.push(hook_event(1_155, (1, 2)));
+    late.parse[0].output.push_event(hook_event(1_155, (1, 2)));
     let (report, counted) = lines_counted(|| {
         w.store_reading(late, Some(&SOURCE_RECORD)).unwrap();
         w.writer.flush().unwrap()
@@ -1120,7 +1117,7 @@ fn an_append_reads_no_event_rows_of_stored_history() {
                 event.kind = "file_snapshot".into();
                 event.after = Some(MessageId::parse(&format!("claude-code:m{}", n % 19)).unwrap());
             }
-            side.parse[0].output.events.push(event);
+            side.parse[0].output.push_event(event);
         }
         w.store_reading(side, Some(&SOURCE_RECORD)).unwrap();
         let report = w.writer.flush().unwrap();
@@ -1135,7 +1132,7 @@ fn an_append_reads_no_event_rows_of_stored_history() {
         append.parse[0]
             .output
             .events
-            .push(hook_event(5_005, (115, 116)));
+            .push(hook_event(5_005, (115, 116)).into());
         let (report, counted) = lines_counted(|| {
             w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
             let report = w.writer.flush().unwrap();
@@ -1168,7 +1165,7 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
         followed.at = Timestamp::from_unix_ms(7_000);
         let messages = batch("i1", Route::Live, 0, vec![row(10, followed)], &["s"]);
         let mut side = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
-        side.parse[0].output.events.push(polylogue_model::Event {
+        side.parse[0].output.push_event(polylogue_model::Event {
             session: Some(sid("s")),
             kind: "progress".into(),
             at: None,
@@ -1349,7 +1346,7 @@ fn appending_to_a_long_session_folds_each_row_once() {
             .collect();
         let mut part = batch("i1", Route::Live, b * 100, rows, &["s"]);
         let last = b * PER_BATCH + PER_BATCH - 1;
-        part.parse[0].output.events.push(polylogue_model::Event {
+        part.parse[0].output.push_event(polylogue_model::Event {
             session: Some(sid("s")),
             kind: "progress".into(),
             at: None,

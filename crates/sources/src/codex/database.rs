@@ -234,7 +234,7 @@ impl Parser for Database {
                         row.get("generated_at").and_then(time::epoch_seconds),
                     )
                 };
-                out.events.push({
+                out.push_event({
                     let (at, time_accuracy) = crate::time::parts(at);
                     Event {
                         session: Some(session),

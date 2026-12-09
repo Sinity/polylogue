@@ -76,7 +76,10 @@ fn status_and_the_sessions_unit_agree() {
                 "synthetic",
                 1000,
                 None,
-            )],
+            )]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Default::default()
         },
         1,

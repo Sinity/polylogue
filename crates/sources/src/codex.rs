@@ -399,7 +399,7 @@ fn unwrap(v: &Json) -> CodexRecord<'_> {
 
 impl Rollout {
     fn unknown_boundaries(session: SessionId, out: &mut Output) {
-        out.events.push({
+        out.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(session),
@@ -602,7 +602,7 @@ impl Rollout {
         let Some(session) = self.own(parser_state) else {
             return RecordOutcome::unreadable("no thread ID in the file name or its header");
         };
-        out.events.push({
+        out.push_event({
             let (at, time_accuracy) = crate::time::parts(at);
             Event {
                 session: Some(session),
@@ -629,7 +629,7 @@ impl Rollout {
     ) -> RecordOutcome {
         let outcome = self.event(parser_state, data, kind, at, out);
         if outcome == RecordOutcome::Used {
-            let event = out.events.last_mut().expect("new event");
+            let event = &mut out.events.last_mut().expect("new event").event;
             event.after = None;
             if let Some(parent) = &parser_state.copied_session {
                 event.session = Some(parent.clone());
@@ -773,13 +773,14 @@ impl Rollout {
                 },
             }
         };
-        let row = MessageRow {
+        let mut row = MessageRow {
             response: None,
             page_text: false,
             id_kind,
             offset: record.offset,
             end: record.offset + record.bytes.len() as u64,
             message,
+            attributes: Default::default(),
         };
         if copied {
             let parent = row.message.session.clone();
@@ -793,12 +794,12 @@ impl Rollout {
                 });
             }
             parser_state.branch_point = Some(id);
-            stored_item_fields(out, ty, item, parser_state.item_at, &row);
+            row.attributes.stored_fields = stored_item_fields(ty, item, parser_state.item_at, &row);
             out.messages.push(row);
             return RecordOutcome::Used;
         }
         parser_state.last = Some(id);
-        stored_item_fields(out, ty, item, parser_state.item_at, &row);
+        row.attributes.stored_fields = stored_item_fields(ty, item, parser_state.item_at, &row);
         out.messages.push(row);
         RecordOutcome::Used
     }
@@ -1107,6 +1108,7 @@ impl Rollout {
                             production: Production::default(),
                         }
                     },
+                    attributes: Default::default(),
                 });
                 parser_state.last = Some(mid);
                 RecordOutcome::Used
@@ -1511,7 +1513,7 @@ impl Parser for Rollout {
                     .flatten();
                 let outcome = self.event_by_time(parser_state, p, kind, rec.at, out);
                 if outcome == RecordOutcome::Used {
-                    out.events.last_mut().expect("new event").after = after;
+                    out.events.last_mut().expect("new event").event.after = after;
                 }
                 outcome
             }
@@ -1586,21 +1588,18 @@ impl Parser for Rollout {
                     }
                 }
                 let restated = !boundary.replacement_history.is_null();
-                if let Some(event) = out.events.last_mut() {
-                    event.data = serde_json::to_value(boundary).expect("boundary is JSON");
-                }
-                // The restated history stays in the stored record.
-                if restated && !out.events.is_empty() {
-                    out.stored_event_fields.insert(
-                        out.events.len() - 1,
-                        vec![polylogue_model::StoredField {
+                if let Some(row) = out.events.last_mut() {
+                    row.event.data = serde_json::to_value(boundary).expect("boundary is JSON");
+                    // The restated history stays in the stored record.
+                    if restated {
+                        row.stored_fields = vec![polylogue_model::StoredField {
                             block: None,
                             field: "/replacement_history".into(),
                             start: record.offset,
                             end: record.offset + record.bytes.len() as u64,
                             pointer: format!("{}/replacement_history", parser_state.item_at),
-                        }],
-                    );
+                        }];
+                    }
                 }
                 outcome
             }
@@ -1637,8 +1636,13 @@ mod tests;
 
 /// Opaque provider values stay in the original bytes. The parsed block
 /// names their location for whole-value reads.
-fn stored_item_fields(out: &mut Output, ty: &str, item: &Json, item_at: &str, row: &MessageRow) {
-    let fields = match ty {
+fn stored_item_fields(
+    ty: &str,
+    item: &Json,
+    item_at: &str,
+    row: &MessageRow,
+) -> Vec<polylogue_model::StoredField> {
+    match ty {
         "reasoning"
             if matches!(
                 row.message.blocks.first(),
@@ -1675,8 +1679,5 @@ fn stored_item_fields(out: &mut Output, ty: &str, item: &Json, item_at: &str, ro
             })
             .collect(),
         _ => Vec::new(),
-    };
-    if !fields.is_empty() {
-        out.stored_fields.insert(out.messages.len(), fields);
     }
 }

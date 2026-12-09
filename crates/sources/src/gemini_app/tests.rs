@@ -64,9 +64,9 @@ fn prompts_group_into_their_conversation_oldest_first() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "activity")
+        .find(|e| e.event.kind == "activity")
         .unwrap();
-    assert_eq!(activity.data["verb"], "Used");
+    assert_eq!(activity.event.data["verb"], "Used");
     assert_eq!(step.counts.records, 3);
 }
 

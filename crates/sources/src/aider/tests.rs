@@ -43,7 +43,10 @@ fn request_snapshots_keep_new_messages_and_repeat_a_shared_prefix_once() {
         step.output.messages[3].message.parent.as_ref(),
         Some(&step.output.messages[2].message.id)
     );
-    assert_eq!(step.output.events[1].data["copied_prefix_messages"], 3);
+    assert_eq!(
+        step.output.events[1].event.data["copied_prefix_messages"],
+        3
+    );
 }
 #[test]
 fn markdown_is_a_companion_document_with_unchanged_text() {

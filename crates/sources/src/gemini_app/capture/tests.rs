@@ -169,9 +169,12 @@ fn a_gemini_capture_keeps_the_providers_ids_parents_thinking_models_and_files() 
         .output
         .events
         .iter()
-        .find(|e| e.kind == "active_leaf")
+        .find(|e| e.event.kind == "active_leaf")
         .unwrap();
-    assert_eq!(leaf.after.as_ref().unwrap().to_string(), "gemini-app:rc_2");
+    assert_eq!(
+        leaf.event.after.as_ref().unwrap().to_string(),
+        "gemini-app:rc_2"
+    );
     assert_eq!(step.counts.used["turn"], 2);
     assert_eq!(step.counts.used["reply"], 2);
 }

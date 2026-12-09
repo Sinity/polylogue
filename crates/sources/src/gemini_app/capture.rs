@@ -92,7 +92,7 @@ pub(crate) fn capture(raw: &Json, native: Option<&str>, sink: &mut Sink<'_>) {
         .and_then(|id| message_id(ORIGIN, id))
     {
         let (at, accuracy) = crate::time::parts(None);
-        sink.out.events.push(Event {
+        sink.out.push_event(Event {
             session: Some(sid),
             kind: "active_leaf".into(),
             at,

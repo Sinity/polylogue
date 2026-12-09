@@ -84,11 +84,11 @@ fn a_subagent_todo_list_belongs_to_the_subagent() {
         br#"[{"content":"x","status":"pending"}]"#,
     );
     assert_eq!(
-        out.events[0].session.as_ref().unwrap().to_string(),
+        out.events[0].event.session.as_ref().unwrap().to_string(),
         "claude-code:agent-a2"
     );
-    assert_eq!(out.events[0].kind, "todo_list");
-    assert_eq!(out.events[0].range, Some((0, 36)));
+    assert_eq!(out.events[0].event.kind, "todo_list");
+    assert_eq!(out.events[0].event.range, Some((0, 36)));
 }
 
 #[test]
@@ -99,10 +99,10 @@ fn meta_is_an_event_on_the_subagent() {
     );
     assert!(out.sessions.is_empty());
     assert_eq!(
-        out.events[0].session.as_ref().unwrap().to_string(),
+        out.events[0].event.session.as_ref().unwrap().to_string(),
         "claude-code:agent-x"
     );
-    assert_eq!(out.events[0].data["agentType"], "Explore");
+    assert_eq!(out.events[0].event.data["agentType"], "Explore");
     assert!(out.links.is_empty(), "no toolUseId, no link");
 }
 
@@ -134,7 +134,7 @@ fn a_job_names_its_session_and_the_one_it_resumed() {
     assert_eq!(out.sessions[0].mode.as_deref(), Some("bg"));
     assert_eq!(out.links[0].kind, LinkKind::Resume);
     assert_eq!(out.links[0].parent.to_string(), "claude-code:s1");
-    assert_eq!(out.events[0].kind, "background_job");
+    assert_eq!(out.events[0].event.kind, "background_job");
 }
 
 #[test]
@@ -143,10 +143,10 @@ fn tool_results_and_file_snapshots_cite_their_bytes() {
         "/h/.claude/projects/p/s1/tool-results/toolu_9.txt",
         b"big output",
     );
-    assert_eq!(out.events[0].data["ref"], "toolu_9");
+    assert_eq!(out.events[0].event.data["ref"], "toolu_9");
     let out = doc("/h/.claude/file-history/s1/ab12@v3", b"old text");
-    assert_eq!(out.events[0].data["path_hash"], "ab12");
-    assert_eq!(out.events[0].data["version"], "3");
+    assert_eq!(out.events[0].event.data["path_hash"], "ab12");
+    assert_eq!(out.events[0].event.data["version"], "3");
 }
 
 #[test]
@@ -214,8 +214,8 @@ fn history_lines_with_a_session_become_events() {
     let step = run(&History, &mut (), bytes, 0).unwrap();
     assert_eq!(step.counts.records, 2);
     assert_eq!(step.output.events.len(), 1);
-    assert_eq!(step.output.events[0].kind, "prompt_history");
-    assert!(step.output.events[0].at.is_some());
+    assert_eq!(step.output.events[0].event.kind, "prompt_history");
+    assert!(step.output.events[0].event.at.is_some());
 }
 
 #[test]

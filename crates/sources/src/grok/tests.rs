@@ -210,7 +210,7 @@ fn malformed_and_unknown_fields_are_not_read_and_invent_no_facts() {
     );
     assert_eq!(parsed.counts.skipped.values().sum::<u64>(), 1);
     assert_eq!(
-        parsed.output.events[0].data["warnings"],
+        parsed.output.events[0].event.data["warnings"],
         json!([
             "non-string response model was not inferred",
             "unrecognized Grok creation time; no time was inferred"
@@ -319,6 +319,7 @@ fn conflicting_native_ids_and_times_do_not_choose_one() {
     assert!(parsed.output.messages[0].message.at.is_none());
     assert!(
         parsed.output.events[0]
+            .event
             .data
             .to_string()
             .contains("conflicting Grok creation times")
@@ -362,6 +363,7 @@ fn unknown_time_object_fields_stay_unread_in_the_identity() {
     assert!(a.output.messages[0].message.at.is_none());
     assert!(
         a.output.events[0]
+            .event
             .data
             .to_string()
             .contains("unrecognized Grok creation time")

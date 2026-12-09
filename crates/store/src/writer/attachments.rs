@@ -101,10 +101,7 @@ fn normalize_using(
                 step.prepared.repack_message(
                     message_index,
                     &mut row.message,
-                    step.output
-                        .stored_fields
-                        .get(&message_index)
-                        .map_or(&[][..], Vec::as_slice),
+                    &row.attributes.stored_fields,
                 )?;
             }
         }

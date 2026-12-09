@@ -8,7 +8,7 @@ fn tied_source_positions_use_ids_in_physical_logical_and_prompt_reads() {
     // place: equal order, input and record position.
     let mut fixture = WriterArchive::new();
     let id = "claude-code:ties";
-    let messages = [
+    let messages: Vec<polylogue_model::MessageRow> = [
         "claude-code:z-tied",
         "claude-code:a-tied",
         "claude-code:zz-earlier",
@@ -30,6 +30,7 @@ fn tied_source_positions_use_ids_in_physical_logical_and_prompt_reads() {
                 text: message.into(),
             }],
         ),
+        attributes: Default::default(),
     })
     .collect();
     fixture.write_output(
@@ -41,8 +42,14 @@ fn tied_source_positions_use_ids_in_physical_logical_and_prompt_reads() {
                 SessionId::parse(id).unwrap(),
                 polylogue_model::SessionKind::Main,
             )],
-            messages,
-            message_order: [(0, 7), (1, 7), (2, 0)].into_iter().collect(),
+            messages: messages
+                .into_iter()
+                .zip([7, 7, 0])
+                .map(|(mut row, order)| {
+                    row.attributes.order = Some(order);
+                    row
+                })
+                .collect(),
             ..Default::default()
         },
         3,

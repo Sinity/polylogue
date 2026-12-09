@@ -475,7 +475,7 @@ impl ClaudeCode {
         }
         parser_state.names.insert(key, name.to_owned());
         if let Some(session) = session_id(stem) {
-            out.events.push({
+            out.push_event({
                 let (at, time_accuracy) =
                     crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
                 Event {
@@ -512,7 +512,7 @@ impl ClaudeCode {
         let Some(session) = session else {
             return RecordOutcome::unreadable("session ID is empty");
         };
-        out.events.push({
+        out.push_event({
             let (at, time_accuracy) =
                 crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
             Event {
@@ -546,7 +546,7 @@ impl ClaudeCode {
             if self.event(parser_state, decoded, "compaction", out) != RecordOutcome::Used {
                 return RecordOutcome::unreadable("compaction has no session");
             }
-            out.events.pop()
+            out.events.pop().map(|row| row.event)
         } else {
             None
         };
@@ -557,7 +557,7 @@ impl ClaudeCode {
                 serde_json::from_value(boundary.data.clone()).unwrap_or_default();
             data.summary = parser_state.last.clone();
             boundary.data = serde_json::to_value(data).expect("boundary is JSON");
-            out.events.push(boundary);
+            out.push_event(boundary);
         }
         outcome
     }
@@ -603,20 +603,15 @@ impl ClaudeCode {
             // stated in the message. The commit decides whether they were observed
             // locally or only declared by an import; neither changes the message hash.
             let injected_context = !context_blocks.is_empty();
-            if injected_context {
-                out.hook_fields.insert(
-                    out.messages.len(),
-                    context_blocks
-                        .into_iter()
-                        .map(|(block, source_index)| polylogue_model::ParsedHookField {
-                            block,
-                            start: record.offset,
-                            end: range(record).1,
-                            pointer: format!("/hookAdditionalContext/{source_index}"),
-                        })
-                        .collect(),
-                );
-            }
+            let hook_fields = context_blocks
+                .into_iter()
+                .map(|(block, source_index)| polylogue_model::ParsedHookField {
+                    block,
+                    start: record.offset,
+                    end: range(record).1,
+                    pointer: format!("/hookAdditionalContext/{source_index}"),
+                })
+                .collect();
             out.messages.push(MessageRow {
                 response: None,
                 page_text: false,
@@ -649,6 +644,10 @@ impl ClaudeCode {
                         attrs: Default::default(),
                         production: Production::default(),
                     }
+                },
+                attributes: polylogue_model::MessageAttributes {
+                    hook_fields,
+                    ..Default::default()
                 },
             });
             parser_state.last = Some(id);
@@ -829,6 +828,7 @@ impl ClaudeCode {
             offset: record.offset,
             end,
             message,
+            attributes: Default::default(),
         });
         parser_state.last = Some(id);
         RecordOutcome::Used
@@ -1399,7 +1399,7 @@ impl Parser for ClaudeCode {
             || (ty == "summary" && v.get("message").is_some());
         if !summary && let Some(mut boundary) = parser_state.pending_boundary.take() {
             boundary.range = boundary.range.map(|(start, _)| (start, range(record).1));
-            out.events.push(boundary);
+            out.push_event(boundary);
         }
         match ty {
             "user" if summary => self.compaction_summary(parser_state, decoded, out, records),
@@ -1416,7 +1416,7 @@ impl Parser for ClaudeCode {
                     records.fields("system/compact_boundary", v, &fields::COMPACTION_FIELDS);
                     let outcome = self.event(parser_state, decoded, "compaction", out);
                     if outcome == RecordOutcome::Used {
-                        parser_state.pending_boundary = out.events.pop();
+                        parser_state.pending_boundary = out.events.pop().map(|row| row.event);
                     }
                     outcome
                 }
@@ -1644,7 +1644,7 @@ impl ClaudeCode {
     fn compaction_ownership(&self, record: Record<'_>, v: &Json, out: &mut Output) {
         let session = self.own_session(out);
         let (at, accuracy) = crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
-        out.events.push(Event {
+        out.push_event(Event {
             session,
             kind: "compaction_ownership_unknown".into(),
             at,

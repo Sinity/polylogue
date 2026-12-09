@@ -87,6 +87,7 @@ fn an_attachment_whose_size_differs_is_unavailable_and_the_export_continues() {
                 offset: 0,
                 end: 1,
                 message: message("m", "attachments", Role::User, 1, vec![image(2)]),
+                attributes: Default::default(),
             }],
             ..Output::default()
         },

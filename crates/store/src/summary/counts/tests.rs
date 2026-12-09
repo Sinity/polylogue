@@ -202,6 +202,7 @@ fn stored_counts_leave_out_a_captured_turn_the_export_repeats() {
                     offset: n as u64,
                     end: n as u64 + 1,
                     message,
+                    attributes: Default::default(),
                 })
                 .collect(),
             ..Default::default()
@@ -314,7 +315,10 @@ fn append_update_equals_full_recompute() {
             events: vec![
                 event("compaction", None),
                 event("active_leaf", Some("claude-code:s-a1")),
-            ],
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Output::default()
         },
         2,

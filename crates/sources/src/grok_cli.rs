@@ -182,7 +182,7 @@ impl Parser for GrokCli {
         let end = record.offset + record.bytes.len() as u64;
         if kind == "backend_tool_call" {
             // A tool the provider ran itself (web search).
-            out.events.push({
+            out.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid),
@@ -351,6 +351,7 @@ impl Parser for GrokCli {
                     production,
                 }
             },
+            attributes: Default::default(),
         });
         RecordOutcome::Used
     }

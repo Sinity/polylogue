@@ -176,9 +176,9 @@ fn projection(output: &Output, origin: &str, with_events: bool) -> Value {
             .iter()
             .map(|event| {
                 json!({
-                    "session": event.session.as_ref().map(ToString::to_string),
-                    "kind": event.kind,
-                    "at": event.at.map(|at| at.to_string()),
+                    "session": event.event.session.as_ref().map(ToString::to_string),
+                    "kind": event.event.kind,
+                    "at": event.event.at.map(|at| at.to_string()),
                 })
             })
             .collect();

@@ -471,7 +471,7 @@ impl AiStudio {
                 data,
             }
         };
-        sink.out.events.push(whole_prompt(
+        sink.out.push_event(whole_prompt(
             "run_settings",
             doc.get("runSettings").cloned().unwrap_or(Json::Null),
         ));
@@ -479,8 +479,7 @@ impl AiStudio {
         attrs.remove("runSettings");
         if !attrs.is_empty() {
             sink.out
-                .events
-                .push(whole_prompt("prompt_metadata", Json::Object(attrs)));
+                .push_event(whole_prompt("prompt_metadata", Json::Object(attrs)));
         }
         if let Some(text) = system_text(doc.get("systemInstruction")) {
             let id = message_id(ORIGIN, &message_key(&self.native, "system", ""))
@@ -497,6 +496,7 @@ impl AiStudio {
                     Role::System,
                     vec![Block::Text { text }],
                 ),
+                attributes: Default::default(),
             });
             self.state.previous = Some(id);
         }

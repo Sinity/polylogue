@@ -608,6 +608,7 @@ fn capture_counts_follow_reportable_zero_unreadable_and_fault_replacements() {
                         ..Default::default()
                     })],
                 ),
+                attributes: Default::default(),
             }],
             ..Default::default()
         };
