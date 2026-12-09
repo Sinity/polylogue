@@ -812,7 +812,10 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
      coalesce(seen_at, file_mtime_ns / 1000000))";
 
 /// Takes in what the index keeps of inputs.db commits after `after` through
-/// `through` (group `capture_facts`, docs/architecture.md, the index's table groups): each touched input's
+/// `through`, as of commit `newest` (at least `through`: the commits up to it
+/// may be taken in in any order of such ranges, newest first included, and
+/// give the same rows) (group `capture_facts`, docs/architecture.md, the
+/// index's table groups): each touched input's
 /// place in the catch-up order, with its newest activity (the newest
 /// message time its parsed export deliveries state; else the file's
 /// modification time when the observation has file facts, else the time it
@@ -821,13 +824,14 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// input whose path is a side file of its origin, the
 /// file's kind and the session its path names. Upserts only, so taking a
 /// commit in again changes nothing.
-pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Result<()> {
-    let (after, through) = (after as i64, through as i64);
+pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
+    debug_assert!(through <= newest);
+    let (after, through, newest) = (after as i64, through as i64, newest as i64);
     tx.prepare_cached(&format!(
         "INSERT INTO catch_up_order(input, format, chain, observed_at)
          SELECT t.input, i.origin,
                 coalesce((SELECT r.chain FROM inputs.revision r
-                          WHERE r.input = t.input AND r.commit_number <= ?2
+                          WHERE r.input = t.input AND r.commit_number <= ?3
                           ORDER BY r.number DESC LIMIT 1), 0),
                 coalesce({stated}, max(t.at))
          FROM (SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
@@ -846,18 +850,28 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
         stated = stated_activity("t.input"),
         stated_now = stated_activity("excluded.input"),
     ))?
-    .execute(params![after, through])?;
-    // Side files: the newest path each touched input was observed at.
+    .execute(params![after, through, newest])?;
+    // Side files: the newest path each touched input was observed at, as of
+    // `newest`. An observation's ID starts with its commit number in
+    // fixed-width hex (inputs.sql), so the IDs of commits up to `newest` sort
+    // before `newest + 1` in hex. The newest observation of an input in the
+    // range is its row with the largest ID there (SQLite takes the other
+    // columns from that row); it stands unless the input was observed again
+    // after the range, which the input's index entries answer without
+    // reading its rows. One pass over the range, never a lookup per
+    // observation.
     let observed: Vec<(String, String, Vec<u8>)> = tx
         .prepare_cached(
-            "SELECT o.input, i.origin, o.path_bytes FROM inputs.observation o
+            "SELECT o.input, i.origin, o.path_bytes, max(o.id) FROM inputs.observation o
              JOIN inputs.input i ON i.id = o.input
              WHERE o.commit_number > ?1 AND o.commit_number <= ?2
-               AND o.id = (SELECT max(n.id) FROM inputs.observation n
-                           WHERE n.input = o.input AND n.commit_number <= ?2)",
+             GROUP BY o.input
+             HAVING NOT EXISTS (SELECT 1 FROM inputs.observation n
+                                WHERE n.input = o.input AND n.id >= printf('%016x', ?2 + 1)
+                                  AND n.id < printf('%016x', ?3 + 1))",
         )?
-        .query_map(params![after, through], |row| {
-            <(String, String, Vec<u8>)>::try_from(row)
+        .query_map(params![after, through, newest], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut side_files_changed = false;
