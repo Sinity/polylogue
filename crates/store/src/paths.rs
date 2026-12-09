@@ -93,6 +93,14 @@ impl HomePaths {
         self.home.join("run-state.json")
     }
 
+    /// The comparison cache of tool-database reads: what each input's newest
+    /// stored dump states, stamped with the revision it was built from
+    /// (`tool_databases/catalog.rs`). Run state, not archive content:
+    /// deleting it is always safe.
+    pub fn tool_database_comparison(&self) -> PathBuf {
+        self.home.join("tool-database-comparison.db")
+    }
+
     /// The compact search form of one embedding space's vectors, derived
     /// from `vectors.db` and kept beside the index generations.
     pub(crate) fn search_vectors(&self, file_name: &str) -> PathBuf {

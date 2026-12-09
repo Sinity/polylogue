@@ -46,7 +46,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "segment.after_rotation",
     "segment.after_sync",
     "source.walk",
-    "tool_database.comparison_commit",
+    "tool_database.replay",
     "vectors.call",
     "vectors.put",
     "vectors.read",

@@ -162,7 +162,7 @@ answers and never what it answers ([the daemon's cache](operations.md#the-daemon
 ## Stores
 
 An archive home (`$XDG_DATA_HOME/polylogue`, or the configured archive path)
-holds three directories, the run state and the lock:
+holds three directories, the run state, the tool-database comparison cache and the lock:
 
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
@@ -170,6 +170,7 @@ holds three directories, the run state and the lock:
 | `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files; `vectors/`, the compact search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `run-state.json` | what the daemon saw of the files in its runs: the last count of stored files by state, which replies show as from the previous run until this run has counted, and each machine's last completed walk of its watched folders | the next count and walk; neither is a function of the archive, so neither is in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
+| `tool-database-comparison.db` | for each tool-database input, what its newest stored dump states (the header, and each row's key and hash), stamped with the stored revision it was built from ([capture](capture.md#tool-databases)) | the archive, one replay of each database's stored dump at that database's next read. Deleting it is always safe, while the daemon runs too; it is run state, not archive content, and a backup or copy of `archive/` does not hold it |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
 A backup is `archive/`. Deleting `index/` while the daemon is stopped is how
@@ -494,19 +495,12 @@ version, or the index is being built again. There is no second builder.
   version it was parsed under, and the walk meets it.
 - **Capture and catch-up share only the archive.** Catch-up never reads a
   source. A capture that commits is found by its commit; a lost wake-up loses
-  nothing. Capture reads the serving index in three places, each for its own
-  input. After a restart, the local files a rollout names are collected
-  again from where its parse stands. Repository lookups read the directories
-  the indexed sessions name. And a read of a tool database stores the rows
-  that differ from the row hashes the serving index holds, which the parse
-  of the read before it committed ([capture](capture.md#tool-databases)):
-  what the archive stores of a tool database therefore depends on the index.
-  A database is read again only once the rows last stored of it are parsed,
-  so a rebuilt index holds the hashes before the next read; but when the
-  parse of those rows fails, the rebuilt index holds none, and the next read
-  stores every row again where the index it replaced would have stored only
-  the new ones. The bytes stored of every other source do not depend on what
-  an index holds.
+  nothing. Capture reads the serving index in one place: repository lookups
+  read the directories the indexed sessions name. The local files a rollout
+  names are collected from the bytes being stored, and a read of a tool
+  database compares with the input's newest stored dump
+  ([capture](capture.md#tool-databases)), so the bytes stored of a source
+  never depend on what an index holds.
 - **Newest first.** The walk reads the archive's inputs in order of their
   activity time, newest first: a file's modification time, an export's newest
   message time once its scan has found it. That time is kept with the
@@ -568,11 +562,8 @@ version, or the index is being built again. There is no second builder.
   parsed. A chain is parsed from whatever length is stored of it, so a file
   that keeps changing is parsed while it changes. Nothing of this blocks the
   loop that watches files and answers requests. Capture waits for parsing
-  in two cases. While a new index that was already finished once is being
-  selected, capture starts nothing (below). And a tool database is not read
-  again while the rows last stored of it are unparsed, because its next read
-  compares with what that parse commits
-  ([capture](capture.md#tool-databases)).
+  in one case: while a new index that was already finished once is being
+  selected, capture starts nothing (below).
 - **An import is a capture.** It answers once its bytes are committed and
   it has waited, within its own deadline, for the serving index to parse
   them.

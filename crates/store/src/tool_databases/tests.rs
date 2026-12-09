@@ -1,10 +1,10 @@
 use super::*;
-use crate::{Batch, Change, ParsePart, ReadPool, Writer, staging::PreparedBatch};
+use crate::{Batch, Change, ReadPool, Writer, staging::PreparedBatch};
 
 struct Test {
     dir: tempfile::TempDir,
     archive: Archive,
-    _lock: crate::ArchiveLock,
+    lock: Option<crate::ArchiveLock>,
     writer: Writer,
     db: PathBuf,
     input: InputKey,
@@ -32,7 +32,7 @@ impl Test {
             },
             dir,
             archive,
-            _lock: lock,
+            lock: Some(lock),
             writer,
             db,
             input: InputKey {
@@ -66,15 +66,7 @@ impl Test {
             due,
             |bytes, observation| {
                 let first = length == 0;
-                let from = length;
                 length += bytes.len() as u64;
-                let mut parse = ParsePart::new(
-                    polylogue_model::Output::default(),
-                    polylogue_model::RecordCounts::default(),
-                    from..length,
-                    true,
-                );
-                parse.compare_records(&bytes)?;
                 let (new_blob, files) = if bytes.is_empty() {
                     (None, vec![])
                 } else {
@@ -97,7 +89,7 @@ impl Test {
                     new_blob,
                     blobs: vec![],
                     length,
-                    parse: vec![parse],
+                    parse: Vec::new(),
                     capture_read: None,
                     release: Default::default(),
                 };
@@ -108,21 +100,76 @@ impl Test {
             },
         );
         self.length = length;
-        result.map(Some)
+        let done = result?;
+        reader.acknowledged(&self.db)?;
+        Ok(Some(done))
     }
-    fn lines(&self) -> Vec<Value> {
+    /// Appends `bytes` to the stored chain as they are, as a write that
+    /// stopped inside a record would have left them.
+    fn append_raw(&mut self, bytes: &[u8]) {
+        let (blob, file) = self.archive.prepare_blob(bytes).unwrap();
+        let from = self.length;
+        self.length += bytes.len() as u64;
+        let batch = Batch {
+            input: self.input.clone(),
+            change: Change::Appended { from },
+            observation: None,
+            continues: false,
+            new_blob: Some(blob),
+            blobs: vec![],
+            length: self.length,
+            parse: Vec::new(),
+            capture_read: None,
+            release: Default::default(),
+        };
+        for done in self
+            .writer
+            .store_group(vec![PreparedBatch {
+                batch,
+                files: file.into_iter().collect(),
+            }])
+            .unwrap()
+        {
+            done.unwrap();
+        }
+    }
+    fn stored(&self) -> Vec<u8> {
         let pool = ReadPool::open(&self.archive).unwrap();
         let reader = pool.reader().unwrap();
         let p = reader.latest_chain(&self.input.id).unwrap().unwrap();
-        let bytes = reader
+        reader
             .stored_chain(&self.input.id, p.chain, p.stored)
             .unwrap()
             .read_range(&self.archive.blobs().unwrap(), 0, p.stored)
-            .unwrap();
-        String::from_utf8(bytes)
             .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+    }
+    fn delete_cache(&self) {
+        let path = self.archive.paths.tool_database_comparison();
+        for suffix in ["", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(name));
+        }
+    }
+    /// Whether the comparison cache holds an entry for the input.
+    fn cached(&self) -> bool {
+        let path = self.archive.paths.tool_database_comparison();
+        path.exists()
+            && Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM dump WHERE input=?1",
+                    [&self.input.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0
+    }
+    /// The stored records; a line that is not one (a cut record) is left out.
+    fn lines(&self) -> Vec<Value> {
+        self.stored()
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice(l).ok())
             .collect()
     }
     fn sql(&self, sql: &str) {
@@ -324,60 +371,6 @@ fn an_empty_table_accepts_the_smallest_integer_key() {
 }
 
 #[test]
-fn parsing_earlier_bytes_preserves_newer_comparison_rows_and_schema() {
-    let mut t = Test::new(
-        "CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT); INSERT INTO items(body) VALUES('first');",
-    );
-    t.capture(&mut DatabaseReader::default()).unwrap();
-    let old: Vec<u8> = t
-        .lines()
-        .iter()
-        .flat_map(|r| format!("{r}\n").into_bytes())
-        .collect();
-    let earlier = t.length;
-    t.sql("UPDATE items SET body='newer'; INSERT INTO items(body) VALUES('second');");
-    t.sql("ALTER TABLE items ADD COLUMN n INTEGER DEFAULT 42;");
-    t.capture(&mut DatabaseReader::default()).unwrap();
-    let conn = Connection::open(t.archive.index_db()).unwrap();
-    let before: String = conn
-        .query_row("SELECT schema FROM tool_database", [], |r| r.get(0))
-        .unwrap();
-    let pk: i64 = conn
-        .query_row("SELECT pk FROM input_key WHERE id=?1", [&t.input.id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    let mut update = RowComparison::records(&old).unwrap();
-    update.length = earlier;
-    update.write(&conn, pk).unwrap();
-    assert_eq!(
-        conn.query_row("SELECT schema FROM tool_database", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        before
-    );
-    let hash: Vec<u8> = conn
-        .query_row(
-            "SELECT hash FROM tool_database_row WHERE key='[1]'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        hash,
-        blake3::hash(br#"{"body":"newer","id":1,"n":42}"#).as_bytes()
-    );
-    update.length = t.length;
-    update.write(&conn, pk).unwrap();
-    assert_eq!(
-        conn.query_row("SELECT schema FROM tool_database", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        before
-    );
-}
-
-#[test]
 fn a_column_order_change_does_not_repeat_unchanged_named_values() {
     let mut t = Test::new(
         "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES(1,'same');",
@@ -438,42 +431,6 @@ fn unchanged_sources_do_not_need_a_scheduled_read() {
 }
 
 #[test]
-fn an_invalid_comparison_position_does_not_change_row_hashes() {
-    let mut t = Test::new(
-        "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES(1,'same');",
-    );
-    t.capture(&mut DatabaseReader::default()).unwrap();
-    let conn = Connection::open(t.archive.index_db()).unwrap();
-    let (pk, before): (i64, Vec<u8>) = conn
-        .query_row(
-            "SELECT input_pk,hash FROM tool_database_row WHERE table_name='items'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    conn.execute("UPDATE tool_database SET length=-1", [])
-        .unwrap();
-    let mut update = RowComparison::records(
-        br#"{"t":"items","k":[1],"r":{"id":1,"body":"changed"}}
-"#,
-    )
-    .unwrap();
-    update.from = t.length;
-    update.length = t.length + 1;
-    assert!(
-        matches!(update.write(&conn,pk), Err(crate::StoreError::StoredValue { column: None, reason }) if reason == "negative database comparison length")
-    );
-    let after: Vec<u8> = conn
-        .query_row(
-            "SELECT hash FROM tool_database_row WHERE table_name='items'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(before, after);
-}
-
-#[test]
 fn row_dump_header_keeps_source_columns_unguessed() {
     let mut t = Test::new(
         "CREATE TABLE empty(a TEXT NOT NULL,b INTEGER DEFAULT 17,PRIMARY KEY(a,b)) WITHOUT ROWID; CREATE TABLE generated(n INTEGER,doubled INTEGER GENERATED ALWAYS AS(n*2) STORED); CREATE VIRTUAL TABLE search USING fts5(body);",
@@ -506,22 +463,149 @@ fn row_dump_header_keeps_source_columns_unguessed() {
     let length = t.length;
     t.capture(&mut DatabaseReader::default()).unwrap();
     assert_eq!(t.length, length);
-    // The comparison is derived state. A comparison saved from SQL alone must
-    // emit the metadata header once, then detect unchanged tables as before.
-    Connection::open(t.archive.index_db())
-        .unwrap()
-        .execute(
-            "UPDATE tool_database SET schema=?1",
-            [header["schema"].to_string()],
-        )
-        .unwrap();
-    t.capture(&mut DatabaseReader::default()).unwrap();
-    assert!(t.length > length);
-    assert_eq!(
-        t.lines()
-            .iter()
-            .filter(|line| line.get("table_metadata").is_some())
-            .count(),
-        2
+}
+
+/// The comparison is read from the input's stored dump, not from the index:
+/// a rebuilt index still stores only the rows that changed.
+#[test]
+fn a_new_index_stores_only_changed_rows() {
+    let mut t = Test::new(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES(1,'first'),(2,'second');",
     );
+    t.capture(&mut DatabaseReader::default()).unwrap();
+    t.writer.stop();
+    t.lock = None;
+    fs::remove_dir_all(t.archive.paths.index_dir()).unwrap();
+    let (archive, lock) = Archive::open_or_create(&t.dir.path().join("archive")).unwrap();
+    t.writer = Writer::start(&archive).unwrap();
+    (t.archive, t.lock) = (archive, Some(lock));
+    t.sql("UPDATE items SET body='changed' WHERE id=1;");
+    let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+    assert_eq!(
+        (done.changed, done.gone, done.visited, done.replayed),
+        (1, 0, 2, 0)
+    );
+    let rows: Vec<_> = t
+        .lines()
+        .into_iter()
+        .filter(|r| r["t"] == "items")
+        .collect();
+    assert_eq!(rows.len(), 3);
+}
+
+/// With a current cache a read replays no stored bytes and adds to the cache
+/// only what changed; a deleted cache is rebuilt by one replay and the read
+/// stores the same records as with the cache.
+#[test]
+fn a_read_with_a_current_cache_replays_nothing_and_a_deleted_cache_stores_the_same() {
+    let rows: String = (1..=50)
+        .map(|n| format!("({n},'row {n}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let setup = format!(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES{rows};"
+    );
+    let changes = [
+        "UPDATE items SET body='edited' WHERE id=7; DELETE FROM items WHERE id=9;",
+        "ALTER TABLE items ADD COLUMN n INTEGER DEFAULT 1; INSERT INTO items(id,body) VALUES(51,'new');",
+        "DELETE FROM items WHERE id IN (1,2); UPDATE items SET n=2 WHERE id=3;",
+    ];
+    let records = |delete_cache: bool| {
+        let mut t = Test::new(&setup);
+        let first = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+        assert_eq!((first.changed, first.replayed), (50, 0));
+        let mut reports = Vec::new();
+        for change in changes {
+            t.sql(change);
+            if delete_cache {
+                t.delete_cache();
+            }
+            let stored = t.length;
+            let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+            assert_eq!(done.replayed > 0, delete_cache);
+            if delete_cache {
+                assert_eq!(done.replayed, stored);
+            }
+            reports.push((done.changed, done.gone, done.visited));
+        }
+        let lines: Vec<Value> = t
+            .lines()
+            .into_iter()
+            .map(|mut line| {
+                if let Some(line) = line.as_object_mut() {
+                    line.remove("source");
+                    line.remove("db");
+                }
+                line
+            })
+            .collect();
+        (reports, lines)
+    };
+    let (reports, lines) = records(false);
+    // One edit and one deletion; then every row changes by its new column,
+    // plus one insert; then two deletions and one edit.
+    assert_eq!(reports, [(1, 1, 49), (50, 0, 50), (1, 2, 48)]);
+    assert_eq!(records(true), (reports, lines));
+}
+
+/// A start over unchanged databases reads no stored dump, with or without
+/// its cache; a missing cache is rebuilt by the next read that is due.
+#[test]
+fn a_start_replays_no_stored_dump() {
+    let mut t = Test::new(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES(1,'first'),(2,'second');",
+    );
+    t.capture(&mut DatabaseReader::default()).unwrap();
+    assert!(t.cached());
+    t.delete_cache();
+    // A new reader is a restarted daemon: it recalls the last read and,
+    // the files unchanged, reads nothing; the cache stays missing.
+    assert!(t.capture(&mut DatabaseReader::default()).unwrap().is_none());
+    assert!(!t.cached());
+    t.sql("UPDATE items SET body='changed' WHERE id=2;");
+    let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+    assert_eq!((done.changed, done.gone), (1, 0));
+    assert!(done.replayed > 0);
+    assert!(t.cached());
+}
+
+/// A stored chain that ends inside a record is closed by the next read: the
+/// cut record stays its own line, later reads still store only changes, and
+/// a replay of the whole chain agrees with the database.
+#[test]
+fn a_chain_cut_inside_a_record_is_still_captured() {
+    for cut in [
+        &br#"{"t":"items","k":[1],"r":{"id":1,"bo"#[..],
+        &br#"{"t":"items","k":[1],"r":{"id":1,"body":"cut"}}"#[..],
+    ] {
+        let mut t = Test::new(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES(1,'first'),(2,'second');",
+        );
+        t.capture(&mut DatabaseReader::default()).unwrap();
+        t.append_raw(cut);
+        let before = t.length;
+        t.sql("UPDATE items SET body='changed' WHERE id=2;");
+        let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+        // A complete record without its newline states its row, which the
+        // read then states again; a cut one states nothing.
+        let restated = u64::from(cut.ends_with(b"}"));
+        assert_eq!((done.changed, done.gone), (1 + restated, 0));
+        let stored = t.stored();
+        assert_eq!(stored[before as usize], b'\n');
+        t.sql("INSERT INTO items VALUES(3,'third');");
+        let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+        assert_eq!((done.changed, done.gone, done.replayed), (1, 0, 0));
+        t.delete_cache();
+        t.sql("UPDATE items SET body='again' WHERE id=3;");
+        let stored = t.length;
+        let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+        assert_eq!((done.changed, done.gone, done.replayed), (1, 0, stored));
+        let items: Vec<_> = t
+            .lines()
+            .into_iter()
+            .filter(|r| r["t"] == "items" && r["k"] == json!([1]))
+            .map(|r| r["r"]["body"].clone())
+            .collect();
+        assert_eq!(items.last(), Some(&json!("first")));
+    }
 }

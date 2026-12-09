@@ -59,37 +59,6 @@ fn interrupted_database_read_keeps_committed_batches_and_retries_without_duplica
 }
 
 #[test]
-fn a_failed_comparison_commit_recovers_stored_database_rows_on_retry() {
-    fault::clear();
-    let w = Morrow::lay_out(MorrowSet::Main);
-    let db = database(&w);
-    // Original bytes commit first. A failed parse must finish through the
-    // stored-input path before another source read compares the same rows.
-    fault::arm(
-        "tool_database.comparison_commit",
-        "kept_rows",
-        Action::Fail,
-        0,
-        2,
-    );
-    {
-        let (mut engine, _lock) = w.engine();
-        let result = engine.run_until_idle().unwrap();
-        assert!(
-            result.errors.iter().any(|e| e
-                .to_string()
-                .contains("injected fault at tool_database.comparison_commit")),
-            "{:?}",
-            result.errors
-        );
-    }
-    fault::clear();
-    w.run_until_idle();
-    let rows = row_lines(&w, &db);
-    assert_eq!(rows.iter().filter(|r| r["t"] == "kept_rows").count(), 12);
-}
-
-#[test]
 fn database_progress_does_not_reload_unrelated_sources() {
     fault::clear();
     let w = Morrow::lay_out(MorrowSet::Main);

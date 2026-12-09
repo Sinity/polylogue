@@ -57,7 +57,7 @@ fn collect(engine: &Engine, plan: &Stored) -> Vec<ParsePart> {
         &mut *parser(plan),
         &engine.blobs,
         |item| {
-            let (mut step, cursor) = item.into_parse(&plan.due, &plan.chain, &engine.blobs)?;
+            let (mut step, cursor) = item.into_parse(&plan.due)?;
             step.prepare();
             steps.push(step);
             Ok(cursor)
@@ -139,7 +139,7 @@ fn interrupted_delivery_delivers_the_same_sealed_prefix_again_from_archived_byte
         &mut *parser(&plan),
         &engine.blobs,
         |item| {
-            let (mut step, cursor) = item.into_parse(&plan.due, &plan.chain, &engine.blobs)?;
+            let (mut step, cursor) = item.into_parse(&plan.due)?;
             step.prepare();
             let delivery = step.delivery.unwrap();
             if matches!(delivery.source, ExportDeliverySource::Item { .. }) {
@@ -403,7 +403,7 @@ fn successful_short_scans_cannot_complete_even_after_a_full_rewound_pass() {
             &mut ShortSuccess { rewind },
             &engine.blobs,
             |item| {
-                let (mut step, cursor) = item.into_parse(&plan.due, &plan.chain, &engine.blobs)?;
+                let (mut step, cursor) = item.into_parse(&plan.due)?;
                 step.prepare();
                 steps.push(step);
                 Ok(cursor)

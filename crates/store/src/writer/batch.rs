@@ -145,7 +145,6 @@ pub struct ParsePart {
     /// Empty until [`Self::prepare`] runs; the writer refuses a step without them.
     #[serde(skip)]
     pub(crate) prepared: PreparedRows,
-    pub(crate) comparison: Option<crate::tool_databases::RowComparison>,
     /// The rows its messages have when its statements alone show them
     /// ([`super::message_rows`]), computed where the part was prepared; the
     /// writer computes them for a part that has none.
@@ -158,24 +157,6 @@ mod prepared;
 pub(crate) use prepared::{InputEvents, PreparedRows};
 
 impl ParsePart {
-    /// The comparison hashes of the row-dump records parsed in this step.
-    pub fn compare_records(&mut self, bytes: &[u8]) -> crate::Result<()> {
-        let mut update = crate::tool_databases::RowComparison::records(bytes)?;
-        update.from = self.start;
-        update.length = self.parsed_upto;
-        self.comparison = Some(update);
-        Ok(())
-    }
-
-    /// Whole row-dump parsers commit their comparison with completion.
-    pub fn compare_reader(&mut self, reader: impl std::io::BufRead) -> crate::Result<()> {
-        let mut update = crate::tool_databases::RowComparison::read(reader)?;
-        update.from = self.start;
-        update.length = self.parsed_upto;
-        self.comparison = Some(update);
-        Ok(())
-    }
-
     /// An unprepared parse over this byte range. A range beginning at zero
     /// replaces the record counts; row dumps may set `reset` independently.
     pub fn new(
@@ -199,7 +180,6 @@ impl ParsePart {
             at_end,
             failure: None,
             prepared: PreparedRows::default(),
-            comparison: None,
             message_rows: None,
         }
     }

@@ -295,9 +295,6 @@ pub(crate) struct Capture {
     pub(crate) databases: BTreeMap<PathBuf, &'static OriginSpec>,
     pub(crate) captures: Databases,
     pub(crate) capture_checked: Option<Instant>,
-    /// A tool database was not read because the index is behind its stored
-    /// rows: it is read once that parse has ended.
-    pub(crate) deferred_database: bool,
     collectors: crate::collectors::Collectors,
     pub(crate) collected_at: Option<Instant>,
     pub(crate) lookups: repo_lookup::Background,
@@ -339,7 +336,6 @@ impl Capture {
             databases: BTreeMap::new(),
             captures: Databases::default(),
             capture_checked: None,
-            deferred_database: false,
             collectors: Default::default(),
             collected_at: None,
             lookups: Default::default(),
@@ -439,22 +435,6 @@ impl Capture {
             && self.in_flight.is_empty()
             && !self.captures.pending()
             && !self.watcher.as_ref().is_some_and(watch::Roots::has_changes)
-    }
-
-    pub(crate) fn databases_deferred(&self) -> bool {
-        self.deferred_database && !self.captures.pending()
-    }
-
-    /// Reads the tool databases that waited for a parse, which has ended.
-    pub(crate) fn read_deferred_databases(
-        &mut self,
-        report: &mut Report,
-    ) -> Result<(), EngineError> {
-        self.capture_databases(&[], true, report)?;
-        // One that is still behind has no parse coming: it waits for the
-        // next timed read.
-        self.deferred_database = false;
-        Ok(())
     }
 
     /// Whether a source waits to be looked at again.

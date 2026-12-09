@@ -6,18 +6,6 @@ use polylogue_sources::origin::LocalReferences;
 use std::io::{BufRead, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
-/// What a scan of a transcript's local references recorded: nothing, or
-/// the manifest stored under `hash`, with whether some paths were not
-/// collected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalFileScan {
-    Empty,
-    Manifest {
-        hash: polylogue_model::BlobHash,
-        retry: bool,
-    },
-}
-
 /// Whether a record refers to a local file by a relative path.
 fn has_relative_reference(references: LocalReferences, value: &Json) -> bool {
     let mut relative = false;
@@ -108,7 +96,7 @@ impl ReferenceCapture {
         from: u64,
         new: impl std::io::Read,
         counts: &mut ReferenceCounts,
-    ) -> Result<LocalFileScan, EngineError> {
+    ) -> Result<(), EngineError> {
         let stored = match chain {
             Some(chain) if from > 0 => Some(context.archive.stored_chain(input, chain, from)?),
             _ => None,
@@ -193,7 +181,7 @@ impl<'a> Collector<'a> {
         directory_before: &mut dyn FnMut() -> Result<Option<PathBuf>, EngineError>,
         transcript: &str,
         counts: &mut ReferenceCounts,
-    ) -> Result<LocalFileScan, EngineError> {
+    ) -> Result<(), EngineError> {
         let references = self.capture.references;
         let mut manifest = None;
         let mut directory: Option<PathBuf> = None;
@@ -202,7 +190,6 @@ impl<'a> Collector<'a> {
         let mut looked_before = start == 0;
         let mut line = Vec::new();
         let mut offset = start;
-        let mut retry = false;
         while source.read_until(b'\n', &mut line)? > 0 {
             if let Ok(value) = serde_json::from_slice::<Json>(&line) {
                 if let Some(cwd) = (references.directory)(&value) {
@@ -227,7 +214,6 @@ impl<'a> Collector<'a> {
                     let mut record = serde_json::json!({"type":"polylogue.local_reference","transcript":transcript,"source_start":offset,"source_end":offset+line.len() as u64,"reference":raw,"cwd":directory.as_ref().map(|p|p.to_string_lossy()),"path":resolved.as_ref().map(|p|p.to_string_lossy())});
                     if let Some(path) = resolved {
                         self.observe_local_file(&path, &mut record, counts);
-                        retry |= record["status"] != "collected";
                     } else {
                         record["status"] = "unresolved".into();
                         record["reason"] = "relative reference has no recorded absolute cwd".into();
@@ -247,8 +233,8 @@ impl<'a> Collector<'a> {
             line.clear();
         }
         match manifest {
-            Some(file) => self.store_reference_manifest(file, transcript, retry),
-            None => Ok(LocalFileScan::Empty),
+            Some(file) => self.store_reference_manifest(file, transcript),
+            None => Ok(()),
         }
     }
 
@@ -270,8 +256,7 @@ impl<'a> Collector<'a> {
         &mut self,
         mut manifest: std::fs::File,
         transcript: &str,
-        retry: bool,
-    ) -> Result<LocalFileScan, EngineError> {
+    ) -> Result<(), EngineError> {
         manifest.rewind()?;
         let prepared = self.archive.prepare_bytes(&mut manifest)?;
         let hash = prepared.hash();
@@ -314,7 +299,7 @@ impl<'a> Collector<'a> {
                 .expect("coverage result")?;
         }
 
-        Ok(LocalFileScan::Manifest { hash, retry })
+        Ok(())
     }
 
     pub(crate) fn capture_local_file(

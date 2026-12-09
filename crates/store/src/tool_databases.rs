@@ -1,6 +1,8 @@
 //! Tool databases read in one SQLite transaction and emitted as row-dump
-//! records. The writer stores these bytes as an input like any other. Row-comparison
-//! hashes live in the index, beside the parsed rows. Every completed read
+//! records. The writer stores these bytes as an input like any other. A read
+//! writes only the rows that differ from what the input's newest stored dump
+//! last stated, kept in a disposable cache stamped with the stored revision
+//! it was built from ([`catalog`]). Every completed read
 //! records an observation with the database's and its log's file facts, so
 //! a database left as it was when the process restarts is not read again.
 use crate::row::{Row as _, Rows as _, row};
@@ -17,7 +19,6 @@ use std::{
 };
 
 mod catalog;
-pub use catalog::RowComparison;
 
 const BUSY_READ: Duration = Duration::from_secs(3600);
 /// A batching threshold, never a record-size limit.
@@ -94,6 +95,8 @@ struct DbState {
 #[derive(Default)]
 pub struct DatabaseReader {
     dbs: HashMap<PathBuf, DbState>,
+    /// Each read's comparison state, until the writer acknowledges its bytes.
+    unacknowledged: HashMap<PathBuf, catalog::Catalog>,
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -105,10 +108,22 @@ pub struct ReadReport {
     pub changed: u64,
     pub gone: u64,
     pub visited: u64,
+    /// Stored bytes replayed to rebuild the comparison state; 0 when its
+    /// cache held the newest stored revision.
+    pub replayed: u64,
 }
 impl DatabaseReader {
     pub fn forget(&mut self, path: &Path) {
         self.dbs.remove(path);
+        self.unacknowledged.remove(path);
+    }
+    /// The writer committed the bytes of the last read of `db`: what that
+    /// read found becomes the cached comparison state.
+    pub fn acknowledged(&mut self, db: &Path) -> Result<(), DatabaseError> {
+        match self.unacknowledged.remove(db) {
+            Some(catalog) => Ok(catalog.acknowledged()?),
+            None => Ok(()),
+        }
     }
     pub fn stop_when(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.stop = Some(stop);
@@ -167,8 +182,13 @@ impl DatabaseReader {
             return Ok(());
         };
         // A header this build states differently is written by a full read.
-        if !header_current(db, archive, input)? {
-            return Ok(());
+        // Without a current comparison cache the header is compared at the
+        // next read: a start never replays stored dumps.
+        if let Some(header) = catalog::current_header(archive, &input.id)? {
+            let (_source, tables) = open_read(db)?;
+            if header.as_ref() != Some(&signature(&tables)) {
+                return Ok(());
+            }
         }
         let st = self.dbs.entry(db.to_owned()).or_default();
         st.read = Some(facts);
@@ -199,7 +219,7 @@ impl DatabaseReader {
             ..observation.clone()
         };
         let mut sent = false;
-        let done = read_rows(
+        let (done, catalog) = read_rows(
             db,
             (archive, input.id.as_str()),
             json!({"machine": observation.machine, "path": observation.path}),
@@ -213,6 +233,7 @@ impl DatabaseReader {
         if !sent {
             send(Vec::new(), &observation)?;
         }
+        self.unacknowledged.insert(db.to_owned(), catalog);
         let st = self.dbs.entry(db.to_owned()).or_default();
         st.read = Some(due.facts);
         st.read_at = Some(Instant::now());
@@ -454,15 +475,6 @@ fn signature(tables: &[Table]) -> Value {
     json!({"schema":schema,"table_metadata":table_metadata})
 }
 
-/// Whether the archive's comparison state holds the header this database's
-/// tables give now; reading only its schema, no rows.
-fn header_current(db: &Path, archive: &Archive, input: &InputKey) -> Result<bool, DatabaseError> {
-    let (_source, tables) = open_read(db)?;
-    let index = archive.open_index_read()?;
-    let schema = catalog::recorded_schema(&index, &input.id)?;
-    Ok(schema.as_ref() == Some(&signature(&tables)))
-}
-
 /// Opens a tool database read-only in one read transaction, with its tables.
 fn open_read(db: &Path) -> Result<(Connection, Vec<Table>), DatabaseError> {
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
@@ -493,7 +505,7 @@ fn read_rows(
     at_ms: Option<i64>,
     stop: Option<&std::sync::atomic::AtomicBool>,
     send: &mut dyn FnMut(Vec<u8>) -> Result<(), DatabaseError>,
-) -> Result<ReadReport, DatabaseError> {
+) -> Result<(ReadReport, catalog::Catalog), DatabaseError> {
     let stopped = || {
         if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
             Err(DatabaseError::Stopped)
@@ -505,11 +517,23 @@ fn read_rows(
     let _busy = crate::timing::start_stage(crate::timing::TimedStage::Database);
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
     let (source, tables) = open_read(db)?;
-    let catalog = catalog::Catalog::open(archive, input)?;
+    let mut catalog = catalog::Catalog::open(archive, input)?;
+    let mut appended = 0_u64;
+    let send = &mut |bytes: Vec<u8>| {
+        appended += bytes.len() as u64;
+        send(bytes)
+    };
     let signature = signature(&tables);
     let (schema, table_metadata) = (&signature["schema"], &signature["table_metadata"]);
     let changed_schema = catalog.schema.as_ref() != Some(&signature);
-    let mut bytes = Vec::new();
+    // A stored chain that ends inside a record (a write cut short) is
+    // closed first, so that record stays its own unreadable line and the
+    // next record is never joined to it.
+    let mut bytes = if catalog.ends_inside_record {
+        vec![b'\n']
+    } else {
+        Vec::new()
+    };
     if changed_schema {
         push_record(
             &mut bytes,
@@ -520,6 +544,7 @@ fn read_rows(
         snapshot: Some(crate::source_read::DatabaseSnapshotToken {
             nonce: uuid::Uuid::now_v7().to_string(),
         }),
+        replayed: catalog.replayed,
         ..Default::default()
     };
     for table in &tables {
@@ -611,7 +636,9 @@ fn read_rows(
     if !bytes.is_empty() {
         send(bytes)?;
     }
-    Ok(done)
+    catalog.written_schema = changed_schema.then_some(signature);
+    catalog.appended = appended;
+    Ok((done, catalog))
 }
 
 #[cfg(test)]

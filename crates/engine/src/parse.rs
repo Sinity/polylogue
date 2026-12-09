@@ -957,7 +957,7 @@ impl Export {
             self.covered += item.source_bytes();
             self.stage.add(item.source_bytes());
             self.items.add(1);
-            let (part, position) = item.into_parse(chain, &self.stored, &context.blobs)?;
+            let (part, position) = item.into_parse(chain)?;
             self.rows.parts.push(part);
             scan.delivered(position)?;
             if whole || done || self.covered >= context.chunk {
@@ -1115,11 +1115,6 @@ fn read_part(
         );
         part.order_from = parser.is_document().then_some(0);
         part.repeats_whole_conversations = step.repeats_whole_conversations;
-        if chain.origin.is_row_dump(chain.path()) {
-            let (start, end) = (step.start as usize, step.consumed as usize);
-            part.compare_records(&bytes[start..end])
-                .map_err(|error| EngineError::Chain(ChainFailure::malformed(error.to_string())))?;
-        }
         part.parse_version = chain.origin.parse_version();
         out.parts.push(part);
     }
