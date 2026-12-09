@@ -31,7 +31,7 @@
 
 use crate::content_ids;
 use polylogue_model::{Alias, IdKind, Json, MessageId, MessageRow, Output, SessionId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// The rows a chain's parse already holds before the step being settled.
 pub trait EarlierRows {
@@ -408,7 +408,7 @@ fn number_content<E>(
             }
         }
     }
-    for event in &mut out.events {
+    for event in out.events.iter_mut().map(|row| &mut row.event) {
         if let Some(after) = &mut event.after {
             rename(after)?;
         }
@@ -494,8 +494,8 @@ fn join<E>(
     for (index, alias) in out.aliases.iter().enumerate() {
         stated.push((alias.offset, 0, index, StatedThing::Alias(index)));
     }
-    for (index, event) in out.events.iter().enumerate() {
-        let start = event.range.map_or(u64::MAX, |(start, _)| start);
+    for (index, row) in out.events.iter().enumerate() {
+        let start = row.event.range.map_or(u64::MAX, |(start, _)| start);
         stated.push((start, 1, index, StatedThing::Event(index)));
     }
     stated.sort_by_key(|(offset, order, index, _)| (*offset, *order, *index));
@@ -517,7 +517,7 @@ fn join<E>(
                 names.insert(alias.name.clone(), alias.target.clone());
             }
             StatedThing::Event(index) => {
-                let event = &mut out.events[index];
+                let event = &mut out.events[index].event;
                 if let Some(after) = event.after.take() {
                     let resolved = resolve(&names, earlier, after.clone())?;
                     let session = match &resolved {
@@ -579,7 +579,10 @@ fn join<E>(
                     .response(&response.0, &response.1)
                     .map_err(SettleError::Lookup)?
                 {
-                    let part = std::mem::replace(&mut out.messages[index], stated);
+                    let mut part = std::mem::replace(&mut out.messages[index], stated);
+                    // What the step states about the message is stated by
+                    // this record; the earlier row's was written with it.
+                    out.messages[index].attributes = std::mem::take(&mut part.attributes);
                     let alias = alias_of(&part, &out.messages[index]);
                     continue_response(&mut out.messages[index], part);
                     open.insert(response, index);
@@ -672,36 +675,15 @@ fn continue_response(into: &mut MessageRow, part: MessageRow) {
     }
 }
 
-/// Drops joined message rows, keeping the side maps keyed by message
-/// position with their rows, and leaves the rows in byte order.
+/// Drops joined message rows and leaves the rest in byte order.
 fn remove_messages(out: &mut Output, removed: &[bool]) {
-    let mut order: Vec<usize> = (0..out.messages.len()).filter(|i| !removed[*i]).collect();
-    order.sort_by_key(|i| out.messages[*i].offset);
-    let position: HashMap<usize, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(new, old)| (*old, new))
-        .collect();
-    fn rekey<T>(map: &mut BTreeMap<usize, T>, position: &HashMap<usize, usize>) {
-        *map = std::mem::take(map)
-            .into_iter()
-            .filter_map(|(old, value)| position.get(&old).map(|new| (*new, value)))
-            .collect();
-    }
-    rekey(&mut out.hook_fields, &position);
-    rekey(&mut out.stored_fields, &position);
-    rekey(&mut out.declared_injections, &position);
-    rekey(&mut out.declared_attachment_bindings, &position);
-    rekey(&mut out.message_order, &position);
-    rekey(&mut out.block_selections, &position);
-    let mut rows: Vec<Option<MessageRow>> = std::mem::take(&mut out.messages)
+    let mut kept: Vec<MessageRow> = std::mem::take(&mut out.messages)
         .into_iter()
-        .map(Some)
+        .zip(removed)
+        .filter_map(|(row, removed)| (!removed).then_some(row))
         .collect();
-    out.messages = order
-        .into_iter()
-        .map(|old| rows[old].take().expect("each row is kept once"))
-        .collect();
+    kept.sort_by_key(|row| row.offset);
+    out.messages = kept;
 }
 
 fn dedup<T: PartialEq>(items: &mut Vec<T>) {

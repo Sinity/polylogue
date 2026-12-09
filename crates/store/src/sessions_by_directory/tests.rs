@@ -46,7 +46,7 @@ fn hook(f: &mut WriterArchive, id: &str, kind: &str, at: i64, data: serde_json::
         "claude-code",
         &format!("/hooks/{id}"),
         polylogue_model::Output {
-            events: vec![e],
+            events: vec![e].into_iter().map(Into::into).collect(),
             ..Default::default()
         },
         1,

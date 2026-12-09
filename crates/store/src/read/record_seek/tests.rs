@@ -52,7 +52,7 @@ fn physical_family_counts_match_membership_without_reading_payload_columns() {
                     SessionId::parse(id).unwrap(),
                     SessionKind::Main,
                 )],
-                events,
+                events: events.into_iter().map(Into::into).collect(),
                 links,
                 ..Output::default()
             },

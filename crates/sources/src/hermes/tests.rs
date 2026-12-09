@@ -294,11 +294,11 @@ fn prose_and_reasoning_reach_blocks_without_duplicates() {
         1
     );
     assert!(
-        parsed
-            .output
-            .events
-            .iter()
-            .all(|event| !event.data.to_string().contains("only native item prose")),
+        parsed.output.events.iter().all(|event| !event
+            .event
+            .data
+            .to_string()
+            .contains("only native item prose")),
         "ordered text blocks must not be duplicated into independent event masking"
     );
 }
@@ -407,14 +407,14 @@ fn unknown_authorship_and_unreadable_times_remain_explicit_without_guesses() {
             .output
             .events
             .iter()
-            .any(|event| event.kind == "hermes_session_diagnostic")
+            .any(|row| row.event.kind == "hermes_session_diagnostic")
     );
     assert!(
         parsed
             .output
             .events
             .iter()
-            .any(|event| event.kind == "hermes_message_diagnostic")
+            .any(|row| row.event.kind == "hermes_message_diagnostic")
     );
 }
 
@@ -435,9 +435,9 @@ fn inactive_positive_rows_are_not_empty_compression_intermediaries() {
             .output
             .events
             .iter()
-            .any(|event| event.kind == "active_path_empty"
-                && event.after.is_none()
-                && event.data.is_null())
+            .any(|row| row.event.kind == "active_path_empty"
+                && row.event.after.is_none()
+                && row.event.data.is_null())
     );
 }
 
@@ -503,14 +503,14 @@ fn missing_or_malformed_activity_does_not_assert_an_empty_path() {
                 .output
                 .events
                 .iter()
-                .any(|e| e.kind == "active_path_unknown" && e.after.is_none())
+                .any(|e| e.event.kind == "active_path_unknown" && e.event.after.is_none())
         );
         assert!(
             !parsed
                 .output
                 .events
                 .iter()
-                .any(|e| matches!(e.kind.as_str(), "active_leaf" | "active_path_empty"))
+                .any(|e| matches!(e.event.kind.as_str(), "active_leaf" | "active_path_empty"))
         );
     }
 }

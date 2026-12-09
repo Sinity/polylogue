@@ -35,17 +35,14 @@ fn stored_batch(w: &TestArchive) -> crate::staging::PreparedBatch {
     row.end = reasoning.1;
     let mut batch = batch("input-codex", Route::Live, 0, vec![row], &["s"]);
     let step = &mut batch.parse[0];
-    step.output.stored_fields.insert(
-        0,
-        vec![polylogue_model::StoredField {
-            block: Some(0),
-            field: "/signature".into(),
-            start: reasoning.0,
-            end: reasoning.1,
-            pointer: "/payload/encrypted_content".into(),
-        }],
-    );
-    step.output.events.push(Event {
+    step.output.messages[0].attributes.stored_fields = vec![polylogue_model::StoredField {
+        block: Some(0),
+        field: "/signature".into(),
+        start: reasoning.0,
+        end: reasoning.1,
+        pointer: "/payload/encrypted_content".into(),
+    }];
+    step.output.push_event(Event {
         session: Some(sid("s")),
         kind: "compaction".into(),
         at: None,
@@ -57,16 +54,13 @@ fn stored_batch(w: &TestArchive) -> crate::staging::PreparedBatch {
         data: serde_json::json!({"replacement_history": [{"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": "the restated prompt"}]}]}),
     });
-    step.output.stored_event_fields.insert(
-        0,
-        vec![polylogue_model::StoredField {
-            block: None,
-            field: "/replacement_history".into(),
-            start: compaction.0,
-            end: compaction.1,
-            pointer: "/payload/replacement_history".into(),
-        }],
-    );
+    step.output.events[0].stored_fields = vec![polylogue_model::StoredField {
+        block: None,
+        field: "/replacement_history".into(),
+        start: compaction.0,
+        end: compaction.1,
+        pointer: "/payload/replacement_history".into(),
+    }];
     step.counts = counts(2);
     step.parsed_upto = bytes.len() as u64;
     batch.length = bytes.len() as u64;
@@ -155,7 +149,7 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
     let w = test_archive();
     let mut batch = stored_batch(&w).batch;
     let step = &mut batch.parse[0];
-    let history = step.output.events[0].data.clone();
+    let history = step.output.events[0].event.data.clone();
     step.prepare();
     let output = step.complete_output().unwrap();
     assert_eq!(
@@ -166,7 +160,7 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
             redacted: true,
         }]
     );
-    assert_eq!(output.events[0].data, history);
+    assert_eq!(output.events[0].event.data, history);
     // The prepared content holds the places instead.
     let stored = step.prepared.message_value(0).unwrap();
     let Block::Thinking {

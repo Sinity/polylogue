@@ -68,11 +68,11 @@ fn a_room_becomes_one_session_named_by_its_first_message() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "room_models")
+        .filter(|e| e.event.kind == "room_models")
         .collect();
     assert_eq!(models.len(), 1);
     assert_eq!(
-        models[0].data,
+        models[0].event.data,
         json!({"char-1": {"id": "char-1", "model": "openrouter/horizon-beta",
                           "description": "d", "samplingParameters": {}}})
     );

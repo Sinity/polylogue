@@ -264,7 +264,21 @@ fn seals_bind_original_event_identities_and_counts() {
         ExportDelivery::seed(),
     );
     step.validate_export().unwrap();
-    step.output.event_ids.insert(0, "original-event".into());
+    step.output.events.push(polylogue_model::EventRow {
+        id: Some("original-event".into()),
+        ..polylogue_model::Event {
+            session: None,
+            kind: "synthetic".into(),
+            at: None,
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: None,
+            range: Some((0, 1)),
+            data: serde_json::Value::Null,
+        }
+        .into()
+    });
     assert!(step.validate_export().is_err());
 }
 

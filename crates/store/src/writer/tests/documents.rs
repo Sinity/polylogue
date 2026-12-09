@@ -357,6 +357,7 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
                 offset: 0,
                 end: 90,
                 message,
+                attributes: Default::default(),
             }],
             &["s"],
         ),

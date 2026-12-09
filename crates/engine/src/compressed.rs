@@ -167,6 +167,9 @@ pub(crate) struct RolloutCapture {
     pub(crate) facts: FileFacts,
     context: crate::source_read::SourceReadContext,
     observation: Observation,
+    /// The local files the rollout's new records name are collected
+    /// before its bytes are handed to the writer.
+    references: Option<crate::local_files::ReferenceCapture>,
 }
 
 /// What a worker's rollout capture did, for the feeder to record.
@@ -187,6 +190,8 @@ struct RolloutCaptureState {
     added: u64,
     /// Bytes of the file read to capture it.
     read: u64,
+    /// What collecting the local files its new records name read and stored.
+    collected: crate::local_files::ReferenceCounts,
 }
 
 impl CapturedRollout {
@@ -403,6 +408,23 @@ impl RolloutCapture {
         } else {
             prepared.as_ref().expect("new bytes").len()
         };
+        let mut collected = crate::local_files::ReferenceCounts::default();
+        if let Some(references) = &self.references
+            && added > 0
+        {
+            let from = match (&previous, appended) {
+                (Some(previous), true) => previous.stored,
+                _ => 0,
+            };
+            references.collect(
+                serving,
+                id,
+                previous.as_ref().map(|previous| previous.chain),
+                from,
+                prepared.as_ref().expect("new bytes").reader()?,
+                &mut collected,
+            )?;
+        }
         let mut group = Vec::new();
         if let Some((container, container_length)) = original {
             observation.container = Some(polylogue_store::InContainer {
@@ -487,6 +509,7 @@ impl RolloutCapture {
             RolloutCaptureState {
                 added,
                 read: facts.size,
+                collected,
             },
             RolloutReply {
                 receiver: reply,
@@ -575,6 +598,7 @@ impl Capture {
             facts,
             context,
             observation: self.observation(path, Some(facts)),
+            references: crate::local_files::ReferenceCapture::of(origin, &self.config),
         })))
     }
 
@@ -628,19 +652,9 @@ impl Capture {
             }
         };
         self.works(&failing);
-        report.bytes_read += stored.read;
-        report.bytes_stored += stored.added;
+        report.bytes_read += stored.read + stored.collected.read;
+        report.bytes_stored += stored.added + stored.collected.stored;
         let origin = read_as(found_origin);
-        if stored.added > 0 {
-            self.capture_referenced_files(
-                origin,
-                &path,
-                &id,
-                latest.chain,
-                latest.stored.saturating_sub(stored.added)..latest.stored,
-                report,
-            );
-        }
         self.locations.insert(
             path,
             Location {

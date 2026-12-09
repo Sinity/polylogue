@@ -674,7 +674,10 @@ fn span_after_append_equals_full_recompute() {
             events: vec![
                 event("compaction", None),
                 event("active_leaf", Some("claude-code:s-c6")),
-            ],
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Output::default()
         },
         2,

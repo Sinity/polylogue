@@ -145,7 +145,10 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
     f.reparse_output(
         &input("test:parent"),
         Output {
-            events: vec![event("test:parent", "synthetic", 1_000, None)],
+            events: vec![event("test:parent", "synthetic", 1_000, None)]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             ..Output::default()
         },
         false,

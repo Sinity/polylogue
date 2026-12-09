@@ -477,6 +477,7 @@ fn forked_subagent(w: &mut WriterArchive, description: Option<&str>) {
                 offset: i as u64,
                 end: i as u64 + 1,
                 message,
+                attributes: Default::default(),
             })
             .collect(),
         links: vec![polylogue_model::Link {
@@ -489,7 +490,7 @@ fn forked_subagent(w: &mut WriterArchive, description: Option<&str>) {
             call_id: None,
             evidence: "fork-context-ref".into(),
         }],
-        events,
+        events: events.into_iter().map(Into::into).collect(),
         ..Output::default()
     };
     w.write_output(
@@ -612,6 +613,7 @@ fn write_shell_sessions(w: &mut WriterArchive, from: u32, to: u32) {
                 offset: i as u64,
                 end: i as u64 + 1,
                 message,
+                attributes: Default::default(),
             })
             .collect(),
         ..polylogue_model::Output::default()
@@ -776,6 +778,7 @@ fn user_write_served_between_derive_commits() {
                 offset: n,
                 end: n + 1,
                 message: prose(&format!("s{n}"), 1, 1_000, "a prompt").remove(0),
+                attributes: Default::default(),
             })
             .collect(),
         ..polylogue_model::Output::default()

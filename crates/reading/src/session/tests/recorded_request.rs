@@ -80,7 +80,10 @@ fn the_context_shows_the_recorded_request_at_its_place_and_names_a_missing_shape
                     T0 + 9,
                     request("unrecorded", "claude-haiku-5-5"),
                 ),
-            ],
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Output::default()
         },
         5,

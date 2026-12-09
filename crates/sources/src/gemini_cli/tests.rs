@@ -76,10 +76,10 @@ fn a_turn_with_a_tool_call_and_its_result() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "notice")
+        .find(|e| e.event.kind == "notice")
         .unwrap();
-    assert_eq!(notice.after.as_ref().unwrap().native().as_str(), "g1");
-    assert_eq!(notice.data, json!("Request cancelled."));
+    assert_eq!(notice.event.after.as_ref().unwrap().native().as_str(), "g1");
+    assert_eq!(notice.event.data, json!("Request cancelled."));
     assert_eq!(
         step.counts.unread_fields,
         std::collections::BTreeMap::from([
@@ -141,8 +141,8 @@ fn an_unknown_session_kind_reads_as_main_and_is_reported() {
     let reported: Vec<_> = out
         .events
         .iter()
-        .filter(|event| event.kind == "session_kind_unknown")
-        .map(|event| event.data.clone())
+        .filter(|row| row.event.kind == "session_kind_unknown")
+        .map(|row| row.event.data.clone())
         .collect();
     assert_eq!(reported, [json!({"kind": "delegate"})]);
     for known in ["main", "subagent"] {
@@ -150,7 +150,7 @@ fn an_unknown_session_kind_reads_as_main_and_is_reported() {
             parse(known)
                 .events
                 .iter()
-                .all(|event| event.kind != "session_kind_unknown")
+                .all(|row| row.event.kind != "session_kind_unknown")
         );
     }
     assert_eq!(parse("subagent").sessions[0].kind, SessionKind::Subagent);

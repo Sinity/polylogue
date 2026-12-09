@@ -287,6 +287,7 @@ fn hidden_current_blocks_never_fall_back_to_old_bodies() {
                 offset: 0,
                 end: 1,
                 message: call.clone(),
+                attributes: Default::default(),
             },
             MessageRow {
                 response: None,
@@ -295,26 +296,21 @@ fn hidden_current_blocks_never_fall_back_to_old_bodies() {
                 offset: 1,
                 end: 2,
                 message: result.clone(),
+                attributes: Default::default(),
             },
         ],
         ..Default::default()
     };
-    output.block_selections.insert(
-        0,
-        ShownBlocks {
-            source_version: BlobHash::of(b"partial original call"),
-            block_count: u64::MAX,
-            block_ordinals: vec![call_ordinal],
-        },
-    );
-    output.block_selections.insert(
-        1,
-        ShownBlocks {
-            source_version: BlobHash::of(b"partial original result"),
-            block_count: 8,
-            block_ordinals: vec![7],
-        },
-    );
+    output.messages[0].attributes.block_selection = Some(ShownBlocks {
+        source_version: BlobHash::of(b"partial original call"),
+        block_count: u64::MAX,
+        block_ordinals: vec![call_ordinal],
+    });
+    output.messages[1].attributes.block_selection = Some(ShownBlocks {
+        source_version: BlobHash::of(b"partial original result"),
+        block_count: 8,
+        block_ordinals: vec![7],
+    });
     archive.write_output("sparse", "synthetic", "/synthetic/sparse", output, 2);
     let pool = ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();

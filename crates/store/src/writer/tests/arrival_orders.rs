@@ -479,8 +479,6 @@ fn reading(
     part: &Part,
 ) -> Batch {
     let names = names_of(input);
-    let mut selections = BTreeMap::new();
-    let mut order = BTreeMap::new();
     let filler: Vec<Turn> = (0..part.filler)
         .map(|n| {
             turn(
@@ -497,19 +495,16 @@ fn reading(
         .enumerate()
         .map(|(n, turn)| {
             let (message, selection) = message(session, names, turn);
-            if let Some(selection) = selection {
-                selections.insert(n, selection);
-            }
-            if part.ordered {
-                order.insert(n, turn.order);
-            }
+            let mut row = row(start + 10 * n as u64, message);
+            row.attributes.block_selection = selection;
+            row.attributes.order = part.ordered.then_some(turn.order);
             MessageRow {
                 id_kind: if turn.content_named {
                     polylogue_model::IdKind::Content
                 } else {
                     polylogue_model::IdKind::Native
                 },
-                ..row(start + 10 * n as u64, message)
+                ..row
             }
         })
         .collect();
@@ -520,8 +515,6 @@ fn reading(
     let step = &mut read.parse[0];
     step.repeats_whole_conversations = repeats;
     let output = &mut step.output;
-    output.block_selections = selections;
-    output.message_order = order;
     if let Some(header) = &part.header {
         let mut facts = Session::new(
             session_id(session),
@@ -558,6 +551,7 @@ fn reading(
         .iter()
         .enumerate()
         .map(|(n, stated)| event(session, n, stated))
+        .map(Into::into)
         .collect();
     output.documents = part
         .documents

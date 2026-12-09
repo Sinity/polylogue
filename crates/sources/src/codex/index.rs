@@ -54,7 +54,7 @@ impl Parser for History {
         if v.str("text").is_none() {
             return RecordOutcome::skipped("prompt without text");
         }
-        out.events.push({
+        out.push_event({
             let (at, time_accuracy) = crate::time::parts(v.get("ts").and_then(time::epoch_seconds));
             Event {
                 session: Some(session),

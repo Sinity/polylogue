@@ -40,13 +40,13 @@ fn antigravity_summary_offers_title_workspaces_parent_and_source_time() {
     assert_eq!(link.parent.to_string(), "antigravity:parent");
     assert_eq!(link.evidence, "parent_conversation_id");
     let event = &step.output.events[0];
-    assert_eq!(event.at.unwrap().unix_ns(), 1_772_684_494_123_456_789);
+    assert_eq!(event.event.at.unwrap().unix_ns(), 1_772_684_494_123_456_789);
     assert_eq!(
-        event.at_precision,
+        event.event.at_precision,
         Some(polylogue_model::Precision::Instant)
     );
-    assert_eq!(event.range, Some((50, 50 + bytes.len() as u64 - 1)));
-    assert_eq!(event.data, row);
+    assert_eq!(event.event.range, Some((50, 50 + bytes.len() as u64 - 1)));
+    assert_eq!(event.event.data, row);
 }
 
 #[test]
@@ -60,9 +60,9 @@ fn missing_or_local_summary_times_stay_unknown_and_invalid_rows_are_accounted() 
     let step = run(&Summaries, &mut NoState {}, &bytes, 0).unwrap();
     assert_eq!(step.output.sessions.len(), 1);
     assert!(step.output.sessions[0].cwd.is_empty());
-    assert!(step.output.events[0].at.is_none());
+    assert!(step.output.events[0].event.at.is_none());
     assert_eq!(
-        step.output.events[0].at_quality,
+        step.output.events[0].event.at_quality,
         polylogue_model::TimeQuality::Unknown
     );
     assert_eq!(step.counts.records, 4);

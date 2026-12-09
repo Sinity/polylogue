@@ -288,6 +288,7 @@ impl ExportParser for Cloud {
                         attrs,
                     }
                 },
+                attributes: Default::default(),
             });
         }
         let mut metadata = task.as_object().cloned().unwrap_or_default();
@@ -295,7 +296,7 @@ impl ExportParser for Cloud {
             metadata.remove(field);
         }
         if !metadata.is_empty() {
-            sink.out.events.push({
+            sink.out.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid.clone()),

@@ -445,6 +445,7 @@ impl WriterArchive {
                 offset: start + i as u64,
                 end: start + i as u64 + 1,
                 message,
+                attributes: Default::default(),
             })
             .collect();
         let records = rows.len() as u64;
@@ -467,7 +468,10 @@ impl WriterArchive {
             messages: rows,
             prefix_copies,
             links: std::mem::take(&mut self.links),
-            events: std::mem::take(&mut self.events),
+            events: std::mem::take(&mut self.events)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             repo_lookups: std::mem::take(&mut self.repo_lookups),
             ..Output::default()
         };
@@ -522,6 +526,7 @@ impl WriterArchive {
                     offset: i as u64,
                     end: i as u64 + 1,
                     message,
+                    attributes: Default::default(),
                 })
                 .collect();
             let output = Output {
@@ -666,13 +671,17 @@ impl WriterArchive {
                 offset: i as u64,
                 end: i as u64 + 1,
                 message,
+                attributes: Default::default(),
             })
             .collect();
         let output = Output {
             sessions: vec![s],
             messages: rows,
             links: std::mem::take(&mut self.links),
-            events: std::mem::take(&mut self.events),
+            events: std::mem::take(&mut self.events)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             ..Output::default()
         };
         self.reparse_output(input, output, derive);

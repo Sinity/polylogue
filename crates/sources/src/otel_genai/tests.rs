@@ -162,8 +162,8 @@ fn unreadable_messages_and_missing_roles_are_said_not_guessed() {
         .output
         .events
         .iter()
-        .filter(|e| e.kind == "otel_span_diagnostic")
-        .map(|e| &e.data)
+        .filter(|e| e.event.kind == "otel_span_diagnostic")
+        .map(|e| &e.event.data)
         .collect();
     assert_eq!(diagnostics.len(), 2);
     assert_eq!(diagnostics[0]["attribute"], "gen_ai.input.messages");
@@ -254,9 +254,9 @@ fn malformed_middle_lines_discard_their_prefix_and_preserve_later_spans() {
     assert_eq!(step.counts.records, 3);
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
     for event in &step.output.events {
-        let (a, b) = event.range.unwrap();
+        let (a, b) = event.event.range.unwrap();
         let raw: Json = serde_json::from_slice(&bytes.as_bytes()[a as usize..b as usize]).unwrap();
-        assert_eq!(raw, event.data);
+        assert_eq!(raw, event.event.data);
     }
     let span_ids = |ranges: Vec<(u64, u64)>| -> Vec<Json> {
         ranges
@@ -273,7 +273,7 @@ fn malformed_middle_lines_discard_their_prefix_and_preserve_later_spans() {
             step.output
                 .events
                 .iter()
-                .map(|e| e.range.unwrap())
+                .map(|e| e.event.range.unwrap())
                 .collect()
         ),
         [json!("b"), json!("c")]
@@ -353,7 +353,7 @@ fn an_out_of_range_numeric_timestamp_stays_unknown_without_dropping_its_span() {
         ["large timestamp", "good"]
     );
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 0);
-    assert!(step.output.events[0].at.is_none());
+    assert!(step.output.events[0].event.at.is_none());
 }
 
 #[test]
@@ -368,10 +368,10 @@ fn span_bounds_and_message_clock_basis_survive() {
     )]);
     let step = parse(&serde_json::to_vec(&doc).unwrap());
     let event = &step.output.events[0];
-    assert_eq!(event.at.unwrap().unix_ns(), 1767323045123456789);
-    assert_eq!(event.at_until.unwrap().unix_ns(), 1767323047123456789);
-    assert_eq!(event.at_quality, TimeQuality::Intrinsic);
-    assert_eq!(event.at_precision, Some(Precision::Bounded));
+    assert_eq!(event.event.at.unwrap().unix_ns(), 1767323045123456789);
+    assert_eq!(event.event.at_until.unwrap().unix_ns(), 1767323047123456789);
+    assert_eq!(event.event.at_quality, TimeQuality::Intrinsic);
+    assert_eq!(event.event.at_precision, Some(Precision::Bounded));
     let input = &step.output.messages[0].message;
     assert!(input.at.is_none());
     assert_eq!(input.at_quality, TimeQuality::Unknown);
@@ -396,8 +396,8 @@ fn span_without_a_clock_does_not_invent_time() {
     );
     assert_eq!(step.output.events.len(), 1);
     let event = &step.output.events[0];
-    assert!(event.at.is_none() && event.at_until.is_none());
-    assert_eq!(event.at_quality, TimeQuality::Unknown);
+    assert!(event.event.at.is_none() && event.event.at_until.is_none());
+    assert_eq!(event.event.at_quality, TimeQuality::Unknown);
 }
 
 fn execute_tool_span(id: &str, start: u64, name: &str) -> Json {
@@ -431,7 +431,7 @@ fn tool_span_uses_the_recorded_parents_conversation_in_either_export_order() {
         let step = parse(wrapped(spans).to_string().as_bytes());
         assert_eq!(step.output.sessions.len(), 1);
         assert_eq!(step.output.events.len(), 2);
-        assert_eq!(step.output.events[0].data, child);
+        assert_eq!(step.output.events[0].event.data, child);
         let call = &step.output.messages[0].message;
         let result = &step.output.messages[1].message;
         assert_eq!(call.session.native().as_str(), "named");
@@ -464,12 +464,12 @@ fn repeated_span_copy_projects_once_and_conflicting_copy_is_evidence() {
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
     assert_eq!(step.output.messages.len(), 2);
     assert_eq!(step.output.events.len(), 2);
-    assert_eq!(step.output.events[0].kind, "otel_span");
-    assert_eq!(step.output.events[0].data, call);
-    assert_eq!(step.output.events[1].kind, "otel_conflicting_span_id");
-    assert_eq!(step.output.events[1].data["span"], different);
+    assert_eq!(step.output.events[0].event.kind, "otel_span");
+    assert_eq!(step.output.events[0].event.data, call);
+    assert_eq!(step.output.events[1].event.kind, "otel_conflicting_span_id");
+    assert_eq!(step.output.events[1].event.data["span"], different);
     assert_eq!(
-        step.output.events[1].data["reason"],
+        step.output.events[1].event.data["reason"],
         "different spans share the trace and span IDs"
     );
 }

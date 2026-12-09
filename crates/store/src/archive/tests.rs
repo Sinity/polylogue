@@ -384,6 +384,7 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
                 offset: 0,
                 end: 1,
                 message: crate::fixture::writer::prose("resume", 0, 1, "kept message").remove(0),
+                attributes: Default::default(),
             }],
             ..Default::default()
         };

@@ -29,13 +29,21 @@ fn each_line_is_an_event_on_the_harness_session() {
         json!({"event_id": "e3", "event": "Stop", "provider": "codex", "payload": {}}),
     ]);
     let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
-    let kinds: Vec<&str> = step.output.events.iter().map(|e| e.kind.as_str()).collect();
+    let kinds: Vec<&str> = step
+        .output
+        .events
+        .iter()
+        .map(|e| e.event.kind.as_str())
+        .collect();
     assert_eq!(kinds, ["hook_session_start", "hook_pre_tool_use"]);
     let pre = &step.output.events[1];
-    assert_eq!(pre.session.as_ref().unwrap().to_string(), "claude-code:s1");
-    assert_eq!(pre.data["event_id"], "e2");
-    assert_eq!(pre.data["tool_input"]["command"], "ls");
-    let (start, end) = pre.range.unwrap();
+    assert_eq!(
+        pre.event.session.as_ref().unwrap().to_string(),
+        "claude-code:s1"
+    );
+    assert_eq!(pre.event.data["event_id"], "e2");
+    assert_eq!(pre.event.data["tool_input"]["command"], "ls");
+    let (start, end) = pre.event.range.unwrap();
     assert_eq!(&input[start as usize..end as usize], {
         let first_len = input.iter().position(|&b| b == b'\n').unwrap() + 1;
         let second_len = input[first_len..].iter().position(|&b| b == b'\n').unwrap();
@@ -63,8 +71,8 @@ fn unreadable_hook_payload_has_its_recorded_reason() {
     let [event] = &step.output.events[..] else {
         panic!("unexpected events: {:?}", step.output.events);
     };
-    assert_eq!(event.data["event_id"], "e2");
-    assert_eq!(event.data["cwd"], "/repo");
+    assert_eq!(event.event.data["event_id"], "e2");
+    assert_eq!(event.event.data["cwd"], "/repo");
 }
 
 #[test]
@@ -106,9 +114,12 @@ fn the_hook_commands_lines_are_read() {
     let mut parser_state = NoState::default();
     let step = run(&HookSpool, &mut parser_state, &input, 0).unwrap();
     let e = &step.output.events[0];
-    assert_eq!(e.kind, "hook_pre_tool_use");
-    assert_eq!(e.session.as_ref().unwrap().to_string(), "claude-code:s9");
-    assert_eq!(e.at.unwrap().unix_ms(), 1_792_400_000_123);
+    assert_eq!(e.event.kind, "hook_pre_tool_use");
+    assert_eq!(
+        e.event.session.as_ref().unwrap().to_string(),
+        "claude-code:s9"
+    );
+    assert_eq!(e.event.at.unwrap().unix_ms(), 1_792_400_000_123);
     assert!(
         step.counts.unread_fields.is_empty(),
         "{:?}",
@@ -130,15 +141,18 @@ fn each_invocation_carries_its_own_time_and_process() {
         panic!("{:?}", step.output.events)
     };
     assert_ne!(
-        first.at, second.at,
+        first.event.at, second.event.at,
         "source nanosecond observations remain distinct"
     );
-    assert_eq!(first.at.unwrap().unix_ms(), second.at.unwrap().unix_ms());
-    assert_eq!(first.data["at_ns"], "1792400000123456789");
-    assert_eq!(second.data["at_ns"], "1792400000123456790");
-    assert_eq!(first.data["harness_pid"], 4242);
-    assert_eq!(first.data["tool_name"], "Bash");
-    assert_ne!(first.data, second.data);
+    assert_eq!(
+        first.event.at.unwrap().unix_ms(),
+        second.event.at.unwrap().unix_ms()
+    );
+    assert_eq!(first.event.data["at_ns"], "1792400000123456789");
+    assert_eq!(second.event.data["at_ns"], "1792400000123456790");
+    assert_eq!(first.event.data["harness_pid"], 4242);
+    assert_eq!(first.event.data["tool_name"], "Bash");
+    assert_ne!(first.event.data, second.event.data);
 }
 
 #[test]
@@ -154,13 +168,13 @@ fn work_live_events_keep_their_hook_record_range() {
     ]);
     let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
     let event = &step.output.events[0];
-    assert_eq!(event.range, Some((0, input.len() as u64 - 1)));
-    assert_eq!(event.data["git_identity"], git);
-    assert_eq!(event.data["terminal_identity"], terminal);
-    assert_eq!(event.data["objectives"][0]["reference"], "demo-1");
-    assert_eq!(event.data["boot_id"], "boot");
+    assert_eq!(event.event.range, Some((0, input.len() as u64 - 1)));
+    assert_eq!(event.event.data["git_identity"], git);
+    assert_eq!(event.event.data["terminal_identity"], terminal);
+    assert_eq!(event.event.data["objectives"][0]["reference"], "demo-1");
+    assert_eq!(event.event.data["boot_id"], "boot");
     assert_eq!(
-        event.data["unstated"],
+        event.event.data["unstated"],
         json!(["optional observation unavailable"])
     );
     assert!(step.output.sessions.is_empty());
@@ -175,12 +189,12 @@ fn nanosecond_times_keep_quality_and_unknown_clock() {
     ]);
     let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
     let event = &step.output.events[0];
-    assert_eq!(event.at.unwrap().unix_ns(), 1792400000123456789);
-    assert_eq!(event.at_quality, TimeQuality::Captured);
-    assert_eq!(event.at_precision, Some(Precision::Instant));
-    assert_eq!(event.data["at_ns"], "1792400000123456789");
-    assert_eq!(step.output.events[1].at, None);
-    assert_eq!(step.output.events[1].at_quality, TimeQuality::Unknown);
+    assert_eq!(event.event.at.unwrap().unix_ns(), 1792400000123456789);
+    assert_eq!(event.event.at_quality, TimeQuality::Captured);
+    assert_eq!(event.event.at_precision, Some(Precision::Instant));
+    assert_eq!(event.event.data["at_ns"], "1792400000123456789");
+    assert_eq!(step.output.events[1].event.at, None);
+    assert_eq!(step.output.events[1].event.at_quality, TimeQuality::Unknown);
 }
 
 fn emission_line() -> Json {
@@ -198,16 +212,15 @@ fn hook_emission_keeps_producer_references() {
     let [event] = &step.output.events[..] else {
         panic!("one emission event")
     };
-    assert_eq!(event.data["invocation"], "invocation1");
-    assert_eq!(event.data["session"], "claude-code:s1");
-    assert_eq!(event.data["hook_event"], "SessionStart");
+    assert_eq!(event.event.data["invocation"], "invocation1");
+    assert_eq!(event.event.data["session"], "claude-code:s1");
+    assert_eq!(event.event.data["hook_event"], "SessionStart");
     assert_eq!(
-        event.data["deliveries"],
+        event.event.data["deliveries"],
         json!(["delivery:receipt1", "delivery:receipt2"])
     );
-    assert_eq!(event.data["event_id"], "emission1");
+    assert_eq!(event.event.data["event_id"], "emission1");
     assert!(step.output.messages.is_empty());
-    assert!(step.output.hook_fields.is_empty());
 }
 
 /// Lines a later build's hook writes, from that build's rollback fixture:
@@ -237,7 +250,7 @@ fn rollback_lines_from_the_next_build_are_read() {
         .output
         .events
         .iter()
-        .map(|e| e.session.as_ref().unwrap().to_string())
+        .map(|e| e.event.session.as_ref().unwrap().to_string())
         .collect();
     assert_eq!(
         sessions,
@@ -249,7 +262,12 @@ fn rollback_lines_from_the_next_build_are_read() {
             "claude-code:rollback-claude",
         ]
     );
-    let kinds: Vec<&str> = step.output.events.iter().map(|e| e.kind.as_str()).collect();
+    let kinds: Vec<&str> = step
+        .output
+        .events
+        .iter()
+        .map(|e| e.event.kind.as_str())
+        .collect();
     assert_eq!(
         kinds,
         [
@@ -264,9 +282,9 @@ fn rollback_lines_from_the_next_build_are_read() {
         step.counts.skipped["Notification: event names no session"],
         1
     );
-    assert_eq!(step.output.events[1].data["tool_name"], "shell");
+    assert_eq!(step.output.events[1].event.data["tool_name"], "shell");
     assert_eq!(
-        step.output.events[0].data["event_id"],
+        step.output.events[0].event.data["event_id"],
         "019b7600-0000-7000-8000-000000000001"
     );
 }
@@ -287,15 +305,20 @@ fn process_and_registry_lines_are_live_events() {
                "session_id": "s1", "payload": {"tool_name": "Edit"}}),
     ]);
     let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
-    let kinds: Vec<&str> = step.output.events.iter().map(|e| e.kind.as_str()).collect();
+    let kinds: Vec<&str> = step
+        .output
+        .events
+        .iter()
+        .map(|e| e.event.kind.as_str())
+        .collect();
     assert_eq!(
         kinds,
         ["process_root_gone", "registry_status", "hook_pre_tool_use"]
     );
-    assert_eq!(step.output.events[0].data["pid"], 41);
-    assert_eq!(step.output.events[1].data["status"], "busy");
+    assert_eq!(step.output.events[0].event.data["pid"], 41);
+    assert_eq!(step.output.events[1].event.data["status"], "busy");
     // The hook line keeps the whole process identity.
-    assert_eq!(step.output.events[2].data["harness_start"], 901);
+    assert_eq!(step.output.events[2].event.data["harness_start"], 901);
     assert_eq!(step.counts.records, 4);
     for kind in &kinds {
         assert!(polylogue_model::live::is_live_event(kind), "{kind}");

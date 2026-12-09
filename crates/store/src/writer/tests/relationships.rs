@@ -114,7 +114,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
 
     let mut event = batch("hooks", Route::Recorded, 0, vec![], &[]);
     event.input.format = "hook-spool".into();
-    event.parse[0].output.events.push(polylogue_model::Event {
+    event.parse[0].output.push_event(polylogue_model::Event {
         session: Some(sid("parent")),
         kind: "hook_run".into(),
         at: None,

@@ -203,9 +203,6 @@ impl crate::pool::Work<crate::pool::Context> for RolloutWork {
 pub(crate) enum About {
     /// A file, by its path: a path need not be text.
     File(PathBuf),
-    /// The local files that the stored bytes of the file at this path
-    /// name.
-    References(PathBuf),
     /// A step, by its name.
     Step(String),
 }
@@ -410,7 +407,7 @@ impl Capture {
             .retries
             .keys()
             .filter(|about| {
-                let (About::File(path) | About::References(path)) = about else {
+                let About::File(path) = about else {
                     return false;
                 };
                 match path.symlink_metadata() {
@@ -484,17 +481,7 @@ impl Capture {
     }
 
     pub(crate) fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        Observation {
-            machine: self.config.machine.clone(),
-            host: self.config.host.clone(),
-            path: path.display().to_string(),
-            path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
-            facts,
-            seen_at_ms: self.config.clock.now().as_millisecond(),
-            import: None,
-            container: None,
-            database: None,
-        }
+        observation(&self.config, path, facts)
     }
 
     /// Finds what changed, compares it with the archive and hands captures
@@ -508,7 +495,7 @@ impl Capture {
         phases: &mut Phases,
     ) -> Result<bool, EngineError> {
         self.take_results(report);
-        self.load(report, phases)?;
+        self.load(phases)?;
         self.take_watched(report);
         // A file whose read failed for a cause that may pass is looked at
         // again when its time has come.
@@ -562,11 +549,7 @@ impl Capture {
         self.captures = Databases::default();
     }
 
-    pub(crate) fn load(
-        &mut self,
-        report: &mut Report,
-        phases: &mut Phases,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn load(&mut self, phases: &mut Phases) -> Result<(), EngineError> {
         if self.loaded {
             return Ok(());
         }
@@ -598,7 +581,7 @@ impl Capture {
             };
         }
         self.loaded = true;
-        self.resume_local_file_capture(report)
+        Ok(())
     }
 
     /// Moves what the watcher saw into the paths to look at.
@@ -1211,7 +1194,6 @@ impl Capture {
         };
         Ok(Some(FileCapture {
             path: path.to_path_buf(),
-            origin: known.origin,
             input: input_key(known.input_id.clone(), known.origin, false),
             change,
             observation,
@@ -1223,6 +1205,8 @@ impl Capture {
             frozen,
             framing: Framing::of(known.origin, path),
             context,
+            references: crate::local_files::ReferenceCapture::of(known.origin, &self.config),
+            collected: Default::default(),
         }))
     }
 
@@ -1287,12 +1271,11 @@ impl Capture {
             stored,
             times,
             result,
-            from,
             ..
         } = captured;
         self.ended(&work.input.id);
-        report.bytes_read += read + times.prefix_bytes;
-        report.bytes_stored += stored;
+        report.bytes_read += read + times.prefix_bytes + work.collected.read;
+        report.bytes_stored += stored + work.collected.stored;
         report.file_capture.add(times);
         let failing = work.path.clone();
         let known = self
@@ -1308,16 +1291,6 @@ impl Capture {
                 known.unread = None;
                 known.facts = Some(work.facts);
                 self.works(&failing);
-                if let Some(chain) = work.chain {
-                    self.capture_referenced_files(
-                        work.origin,
-                        &work.path,
-                        &work.input.id,
-                        chain,
-                        from..work.stored,
-                        report,
-                    );
-                }
             }
             Err(error) if matches!(error, EngineError::Stopped) || error.source_changed() => {
                 self.look_again(work.path);
@@ -1373,6 +1346,21 @@ pub(crate) fn batch(input: polylogue_store::InputKey, change: Change, length: u6
         parse: Vec::new(),
         capture_read: None,
         release: InFlight::default(),
+    }
+}
+
+/// This host's observation of the file at `path`, now.
+pub(crate) fn observation(config: &Config, path: &Path, facts: Option<FileFacts>) -> Observation {
+    Observation {
+        machine: config.machine.clone(),
+        host: config.host.clone(),
+        path: path.display().to_string(),
+        path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
+        facts,
+        seen_at_ms: config.clock.now().as_millisecond(),
+        import: None,
+        container: None,
+        database: None,
     }
 }
 

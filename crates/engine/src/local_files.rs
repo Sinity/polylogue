@@ -1,6 +1,5 @@
 //! Local-image references in session files are read when observed. Recorded directories
 //! alone resolve relative paths; coverage facts survive with the captured bytes.
-use crate::capture::Capture;
 use crate::*;
 use polylogue_model::Json;
 use polylogue_sources::origin::LocalReferences;
@@ -70,138 +69,132 @@ fn directory_before(
     Ok(None)
 }
 
-impl Capture {
-    /// Reopens a local observation whose original bytes committed before
-    /// the reference capture could finish.
-    pub(crate) fn resume_local_file_capture(
-        &mut self,
-        report: &mut Report,
-    ) -> Result<(), EngineError> {
-        let inputs: std::collections::BTreeSet<_> = self
-            .locations
-            .values()
-            .filter(|state| state.origin.local_references.is_some())
-            .map(|state| state.input_id.clone())
-            .collect();
-        let through = self.reads.reader()?.projected_archive_position()?.inputs;
-        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-        for batch in inputs.chunks(128) {
-            self.archive.stop().check()?;
-            let pending = self.reads.reader()?.pending_chains_for(
-                batch,
-                crate::parser_versions(),
-                through,
-            )?;
-            for chain in pending {
-                if !chain.current || chain.imported {
-                    continue;
-                }
-                let Some(origin) = polylogue_sources::origin::by_name(&chain.format) else {
-                    continue;
-                };
-                if chain
-                    .state
-                    .version()
-                    .is_some_and(|version| version != origin.parse_version())
-                {
-                    continue;
-                }
-                let Some(references) = origin.local_references else {
-                    continue;
-                };
-                self.capture_chain_references(
-                    references,
-                    &chain.input,
-                    chain.chain,
-                    chain.parse_from,
-                    chain.stored,
-                    report,
-                )?;
-            }
-        }
-        Ok(())
+/// What a capture needs to collect the local files that the records of the
+/// bytes it is about to commit name. The files are collected before those
+/// bytes' commit is handed to the writer, so a crash between the two
+/// repeats both and committed bytes never wait for their references.
+#[derive(Clone)]
+pub(crate) struct ReferenceCapture {
+    references: LocalReferences,
+    config: Config,
+}
+
+/// What collecting a range's local files read and stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReferenceCounts {
+    pub read: u64,
+    pub stored: u64,
+}
+
+impl ReferenceCapture {
+    /// The collection for an origin whose records name local files.
+    pub(crate) fn of(origin: &OriginSpec, config: &Config) -> Option<Self> {
+        Some(Self {
+            references: origin.local_references?,
+            config: config.clone(),
+        })
     }
 
-    pub(crate) fn capture_referenced_files(
-        &mut self,
-        origin: &'static OriginSpec,
-        path: &Path,
+    /// Collects the local files named by the records of chain `chain` of
+    /// `input` that `new` holds from byte `from` on, before those bytes are
+    /// committed. A record cut at `from` is finished from the chain's
+    /// committed bytes, and a relative reference before any directory in
+    /// `new` resolves against the directory recorded before `from`.
+    pub(crate) fn collect(
+        &self,
+        context: &crate::pool::Context,
         input: &str,
-        chain: i64,
-        captured: std::ops::Range<u64>,
-        report: &mut Report,
-    ) {
-        let Some(references) = origin.local_references else {
-            return;
-        };
-        if captured.is_empty() {
-            return;
-        }
-        // The failure is about the file whose bytes name them: it ends
-        // when a later range's references are stored, or with the file.
-        let step = crate::capture::About::References(path.to_path_buf());
-        match self.capture_chain_references(
-            references,
-            input,
-            chain,
-            captured.start,
-            captured.end,
-            report,
-        ) {
-            Ok(_) => self.retries.ended(&step),
-            Err(error) => {
-                let failure =
-                    polylogue_model::Failure::new(input, &error).doing("capture local references");
-                report.errors.push(failure.clone());
-                self.retries.failed(step, failure, None);
-            }
-        }
-    }
-
-    fn capture_chain_references(
-        &mut self,
-        references: LocalReferences,
-        input: &str,
-        chain: i64,
+        chain: Option<i64>,
         from: u64,
-        size: u64,
-        report: &mut Report,
-    ) -> Result<Option<LocalFileScan>, EngineError> {
-        let stored = self.reads.reader()?.stored_chain(input, chain, size)?;
-        // The previous acquisition may have ended inside a record. Finish
-        // that record with the newly captured bytes.
-        let mut start = from.min(size);
-        while start > 0 {
-            let window = start.saturating_sub(1 << 16);
-            let bytes = stored.read_range(&self.blobs, window, start)?;
-            if let Some(at) = bytes.iter().rposition(|&byte| byte == b'\n') {
-                start = window + at as u64 + 1;
-                break;
+        new: impl std::io::Read,
+        counts: &mut ReferenceCounts,
+    ) -> Result<LocalFileScan, EngineError> {
+        let stored = match chain {
+            Some(chain) if from > 0 => Some(context.archive.stored_chain(input, chain, from)?),
+            _ => None,
+        };
+        // The bytes of the record the committed chain ends inside.
+        let mut start = from;
+        let mut carry = Vec::new();
+        if let Some(stored) = &stored {
+            while start > 0 {
+                let window = start.saturating_sub(1 << 16);
+                let mut bytes = stored.read_range(&context.blobs, window, start)?;
+                bytes.extend_from_slice(&carry);
+                match bytes[..(start - window) as usize]
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                {
+                    Some(at) => {
+                        carry = bytes.split_off(at + 1);
+                        start = window + at as u64 + 1;
+                        break;
+                    }
+                    None => {
+                        carry = bytes;
+                        start = window;
+                    }
+                }
             }
-            start = window;
         }
-        let blobs = Arc::clone(&self.blobs);
-        let mut before = || directory_before(references, &stored, &blobs, start);
-        self.capture_local_files(
-            std::io::BufReader::new(stored.reader_from(Arc::clone(&self.blobs), start)?),
-            references,
+        let blobs = &context.blobs;
+        let references = self.references;
+        let mut before = || match &stored {
+            Some(stored) => directory_before(references, stored, blobs, start),
+            None => Ok(None),
+        };
+        Collector::new(self, context).scan(
+            std::io::BufReader::new(std::io::Read::chain(carry.as_slice(), new)),
             start,
             &mut before,
             input,
-            report,
+            counts,
         )
-        .map(Some)
+    }
+}
+
+/// One scan's collection: the archive, the serving writer and a reader of
+/// which inputs the archive already holds.
+pub(crate) struct Collector<'a> {
+    capture: &'a ReferenceCapture,
+    archive: &'a Archive,
+    writer: polylogue_store::WriterSender,
+    read_memory: u64,
+    reads: Option<ReadPool>,
+}
+
+impl<'a> Collector<'a> {
+    pub(crate) fn new(capture: &'a ReferenceCapture, context: &'a crate::pool::Context) -> Self {
+        Self {
+            capture,
+            archive: &context.archive,
+            writer: context.writer(),
+            read_memory: context.read_memory,
+            reads: None,
+        }
     }
 
-    pub(crate) fn capture_local_files(
+    /// Whether the archive holds input `id`.
+    fn holds(&mut self, id: &str) -> Result<bool, EngineError> {
+        if self.reads.is_none() {
+            self.reads = Some(self.writer.read_pool(1, self.read_memory)?);
+        }
+        let reads = self.reads.as_ref().expect("opened above");
+        Ok(reads.reader()?.latest_chain(id)?.is_some())
+    }
+
+    /// Reads the records of `source`, which starts at byte `start` of
+    /// `transcript`, collects the local files they name and stores the
+    /// manifest of what was found.
+    pub(crate) fn scan(
         &mut self,
         mut source: impl BufRead,
-        references: LocalReferences,
         start: u64,
         directory_before: &mut dyn FnMut() -> Result<Option<PathBuf>, EngineError>,
         transcript: &str,
-        report: &mut Report,
+        counts: &mut ReferenceCounts,
     ) -> Result<LocalFileScan, EngineError> {
+        let references = self.capture.references;
         let mut manifest = None;
         let mut directory: Option<PathBuf> = None;
         // The directory recorded before `start`, looked up only when a
@@ -233,7 +226,7 @@ impl Capture {
                     };
                     let mut record = serde_json::json!({"type":"polylogue.local_reference","transcript":transcript,"source_start":offset,"source_end":offset+line.len() as u64,"reference":raw,"cwd":directory.as_ref().map(|p|p.to_string_lossy()),"path":resolved.as_ref().map(|p|p.to_string_lossy())});
                     if let Some(path) = resolved {
-                        self.observe_local_file(&path, &mut record, report);
+                        self.observe_local_file(&path, &mut record, counts);
                         retry |= record["status"] != "collected";
                     } else {
                         record["status"] = "unresolved".into();
@@ -259,8 +252,8 @@ impl Capture {
         }
     }
 
-    fn observe_local_file(&mut self, path: &Path, record: &mut Json, report: &mut Report) {
-        match self.capture_local_file(path, report) {
+    fn observe_local_file(&mut self, path: &Path, record: &mut Json, counts: &mut ReferenceCounts) {
+        match self.capture_local_file(path, counts) {
             Ok(Some(hash)) => {
                 record["status"] = "collected".into();
                 record["input"] = hash.into();
@@ -283,11 +276,12 @@ impl Capture {
         let prepared = self.archive.prepare_bytes(&mut manifest)?;
         let hash = prepared.hash();
         let id = hash.to_string();
-        if self.reads.reader()?.latest_chain(&id)?.is_none() {
+        if !self.holds(&id)? {
             let origin =
                 polylogue_sources::origin::by_name(polylogue_sources::origin::TOOL_CONTEXT)
                     .expect("declared origin");
-            let observation = self.observation(
+            let observation = crate::capture::observation(
+                &self.capture.config,
                 Path::new(&format!("codex-local-references/{transcript}.jsonl")),
                 None,
             );
@@ -323,14 +317,19 @@ impl Capture {
         Ok(LocalFileScan::Manifest { hash, retry })
     }
 
-    fn capture_local_file(
+    pub(crate) fn capture_local_file(
         &mut self,
         path: &Path,
-        report: &mut Report,
+        counts: &mut ReferenceCounts,
     ) -> Result<Option<String>, EngineError> {
         let origin =
             polylogue_sources::origin::by_name("codex-local-file").expect("declared origin");
-        let context = self.source_read_context(path, origin.name);
+        let context = crate::source_read::SourceReadContext::of(
+            &self.capture.config,
+            path,
+            origin.name,
+            polylogue_store::source_read::ReadRoute::NativeCapture,
+        );
         // A FIFO can block during open, before metadata can reject it. Check
         // the opened descriptor so replacing the path cannot bypass the check.
         let mut file = match std::fs::OpenOptions::new()
@@ -363,9 +362,9 @@ impl Capture {
             .into());
         }
         let id = prepared.hash().to_string();
-        report.bytes_read += prepared.len();
-        let exists = self.reads.reader()?.latest_chain(&id)?.is_some();
-        let observation = self.observation(path, Some(facts));
+        counts.read += prepared.len();
+        let exists = self.holds(&id)?;
+        let observation = crate::capture::observation(&self.capture.config, path, Some(facts));
         let source_read = context.finish(
             polylogue_store::source_read::RawRange {
                 start: 0,
@@ -394,7 +393,7 @@ impl Capture {
             release: Default::default(),
         };
         if !exists {
-            report.bytes_stored += prepared.len();
+            counts.stored += prepared.len();
         }
         // Equal content may have another observed source path.
         if exists {

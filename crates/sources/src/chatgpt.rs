@@ -329,7 +329,7 @@ fn conversation_with_sessions(
         ("conversation_facts", conversation_facts(conv, native)),
     ] {
         let (at, time_accuracy) = crate::time::parts(conv.get("update_time").and_then(time_of));
-        sink.out.events.push(Event {
+        sink.out.push_event(Event {
             session: Some(sid.clone()),
             kind: kind.into(),
             at,
@@ -469,7 +469,7 @@ fn conversation_with_sessions(
         .and_then(|n| tree.nearest_message(n))
         && let Some(id) = message_id(ORIGIN, leaf)
     {
-        sink.out.events.push({
+        sink.out.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(sid),

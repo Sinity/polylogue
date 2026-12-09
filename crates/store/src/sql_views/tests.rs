@@ -238,7 +238,10 @@ fn the_sessions_view_leaves_out_stubs() {
                 after: None,
                 range: None,
                 data: serde_json::Value::Null,
-            }],
+            }]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Default::default()
         },
         1,

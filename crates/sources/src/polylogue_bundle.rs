@@ -174,31 +174,6 @@ impl ExportParser for Bundle {
                             position: copy.position,
                         }
                     }));
-                let index = sink.out.messages.len();
-                if !record.bindings.is_empty() {
-                    sink.out
-                        .declared_attachment_bindings
-                        .insert(index, record.bindings);
-                }
-                if !record.injections.is_empty() {
-                    sink.out.declared_injections.insert(
-                        index,
-                        record
-                            .injections
-                            .into_iter()
-                            .map(|injection| injection.into_declared())
-                            .collect(),
-                    );
-                }
-                sink.out.message_order.insert(index, record.order);
-                sink.out.block_selections.insert(
-                    index,
-                    polylogue_model::bundle::ShownBlocks {
-                        source_version: record.source_version,
-                        block_count: record.block_count,
-                        block_ordinals: record.block_ordinals,
-                    },
-                );
                 sink.out.messages.push(polylogue_model::MessageRow {
                     response: None,
                     page_text: false,
@@ -206,6 +181,21 @@ impl ExportParser for Bundle {
                     offset: at,
                     end: at,
                     message: record.message,
+                    attributes: polylogue_model::MessageAttributes {
+                        declared_attachment_bindings: record.bindings,
+                        declared_injections: record
+                            .injections
+                            .into_iter()
+                            .map(|injection| injection.into_declared())
+                            .collect(),
+                        order: Some(record.order),
+                        block_selection: Some(polylogue_model::bundle::ShownBlocks {
+                            source_version: record.source_version,
+                            block_count: record.block_count,
+                            block_ordinals: record.block_ordinals,
+                        }),
+                        ..Default::default()
+                    },
                 });
                 "message"
             }
@@ -220,11 +210,12 @@ impl ExportParser for Bundle {
                 "text_fragment"
             }
             Record::Event(record) => {
-                let index = sink.out.events.len();
-                sink.out.imported_events.insert(index, record.identity);
                 let mut event = record.event;
                 event.range = Some((at, at));
-                sink.out.events.push(event);
+                sink.out.events.push(polylogue_model::EventRow {
+                    imported: Some(record.identity),
+                    ..event.into()
+                });
                 "event"
             }
             Record::Document(record) => {

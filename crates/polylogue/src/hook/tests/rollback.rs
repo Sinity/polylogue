@@ -152,7 +152,7 @@ fn this_builds_reader_takes_every_rollback_fixture_line() {
         .output
         .events
         .iter()
-        .map(|event| event.session.as_ref().unwrap().to_string())
+        .map(|row| row.event.session.as_ref().unwrap().to_string())
         .collect();
     assert_eq!(
         sessions,

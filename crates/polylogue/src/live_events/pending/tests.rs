@@ -204,12 +204,12 @@ fn instance_spool_uses_the_payload_boot_identity() {
     let (step, _) = parser.step(None, &bytes, 0).unwrap();
     assert_eq!(step.output.events.len(), 1);
     let event = &step.output.events[0];
-    assert_eq!(event.kind, "registry_status");
+    assert_eq!(event.event.kind, "registry_status");
     assert_eq!(
-        event.session.as_ref().unwrap().to_string(),
+        event.event.session.as_ref().unwrap().to_string(),
         "claude-code:s1"
     );
-    assert_eq!(event.data["boot_id"], "payload-boot");
-    assert_eq!(event.data["status"], "busy");
-    assert_eq!(event.range, Some((0, bytes.len() as u64 - 1)));
+    assert_eq!(event.event.data["boot_id"], "payload-boot");
+    assert_eq!(event.event.data["status"], "busy");
+    assert_eq!(event.event.range, Some((0, bytes.len() as u64 - 1)));
 }

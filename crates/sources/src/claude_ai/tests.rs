@@ -317,11 +317,11 @@ fn a_compaction_summary_marks_the_discontinuity_before_its_message() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "compaction")
+        .find(|e| e.event.kind == "compaction")
         .unwrap();
-    assert_eq!(event.after.as_ref().unwrap().native().as_str(), "a1");
+    assert_eq!(event.event.after.as_ref().unwrap().native().as_str(), "a1");
     let boundary: polylogue_model::CompactionBoundary =
-        serde_json::from_value(event.data.clone()).unwrap();
+        serde_json::from_value(event.event.data.clone()).unwrap();
     let summary = step
         .output
         .messages
@@ -372,9 +372,9 @@ fn unknown_summary_parts_leave_an_explicit_boundary_without_an_empty_message() {
         .output
         .events
         .iter()
-        .find(|event| event.kind == "compaction")
+        .find(|row| row.event.kind == "compaction")
         .unwrap();
-    assert!(boundary.data["summary"].is_null());
+    assert!(boundary.event.data["summary"].is_null());
 }
 
 #[test]

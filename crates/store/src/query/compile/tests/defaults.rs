@@ -193,6 +193,7 @@ fn active_unknown_matches() {
                 offset: n as u64,
                 end: n as u64 + 1,
                 message,
+                attributes: Default::default(),
             })
             .collect(),
             events: vec![polylogue_model::Event {
@@ -205,7 +206,10 @@ fn active_unknown_matches() {
                 after: Some(polylogue_model::MessageId::parse("claude-code:on").unwrap()),
                 range: None,
                 data: serde_json::Value::Null,
-            }],
+            }]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Default::default()
         },
         3,

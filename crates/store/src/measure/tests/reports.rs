@@ -71,6 +71,7 @@ fn independent_usage_is_measured_once_without_fabricating_response_or_missing_us
                     offset: 0,
                     end: 1,
                     message: item,
+                    attributes: Default::default(),
                 },
                 MessageRow {
                     response: None,
@@ -79,13 +80,17 @@ fn independent_usage_is_measured_once_without_fabricating_response_or_missing_us
                     offset: 1,
                     end: 2,
                     message: child,
+                    attributes: Default::default(),
                 },
             ],
             events: vec![
                 event("usage_report", T0 + 2, measured("original", 10)),
                 event("usage_report", T0 + DAY + 3, measured("original", 10)),
                 event("usage_report", T0 + 4, unconfirmed),
-            ],
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Output::default()
         },
         5,
@@ -172,7 +177,10 @@ fn delayed_rate_only_snapshots_preserve_state_without_provider_time_or_window_sp
                 event("quota_report", T0, q.clone()),
                 event("quota_report", T0 + hour / 2, q),
                 event("usage_report", T0 + 2, measured("usage", 10)),
-            ],
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Output::default()
         },
         3,
@@ -228,7 +236,7 @@ fn boundary_scope_is_not_discarded_by_a_later_time_window_with_no_recorded_items
         "/synthetic/rollout.jsonl",
         Output {
             sessions: vec![Session::new(unknown_id, SessionKind::Main)],
-            events: vec![fact],
+            events: vec![fact].into_iter().map(Into::into).collect(),
             ..Output::default()
         },
         1,
@@ -283,7 +291,7 @@ fn an_unrelated_provider_scope_does_not_taint_known_boundary_counts() {
         "/synthetic/rollout.jsonl",
         Output {
             sessions: vec![Session::new(unknown_id, SessionKind::Main)],
-            events: vec![fact],
+            events: vec![fact].into_iter().map(Into::into).collect(),
             ..Output::default()
         },
         1,
@@ -376,7 +384,10 @@ fn recorded_usage_names_the_models_it_could_not_price() {
             events: vec![
                 event("usage_report", T0, measured("priced", 10)),
                 event("usage_report", T0 + 1, unknown),
-            ],
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Output::default()
         },
         2,

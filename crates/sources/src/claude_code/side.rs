@@ -161,7 +161,7 @@ fn file_event(
     let Some(session) = session_id(session) else {
         return RecordOutcome::unreadable("session ID in the path is empty");
     };
-    out.events.push({
+    out.push_event({
         let (at, time_accuracy) = crate::time::parts(None);
         Event {
             session: Some(session),
@@ -385,7 +385,7 @@ impl Parser for History {
         let Some(session) = session_id(sid) else {
             return RecordOutcome::unreadable("session ID is not valid");
         };
-        out.events.push({
+        out.push_event({
             let (at, time_accuracy) =
                 crate::time::parts(v.get("timestamp").and_then(crate::time::epoch_millis));
             Event {

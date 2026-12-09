@@ -89,25 +89,24 @@ fn bundle_import_keeps_stated_hook_fields_declared() {
     let mut parser = open(std::path::Path::new("bundle.jsonl")).unwrap();
     let step = crate::export::fixture::parse(&mut parser, &bytes).unwrap();
     assert_eq!(step.output.messages.len(), 2);
-    assert_eq!(step.output.declared_injections.len(), 2);
-    for (index, record) in records.iter().enumerate() {
-        assert_eq!(step.output.messages[index].message, record.message);
+    for (row, record) in step.output.messages.iter().zip(&records) {
+        assert_eq!(row.message, record.message);
         assert_eq!(
-            step.output.block_selections[&index],
-            ShownBlocks {
+            row.attributes.block_selection,
+            Some(ShownBlocks {
                 source_version: record.source_version,
                 block_count: 1,
                 block_ordinals: vec![0],
-            }
+            })
         );
-        assert_eq!(step.output.message_order[&index], record.order);
-        let [declared] = &step.output.declared_injections[&index][..] else {
+        assert_eq!(row.attributes.order, Some(record.order));
+        assert!(row.attributes.hook_fields.is_empty());
+        let [declared] = &row.attributes.declared_injections[..] else {
             panic!("one declared injection")
         };
         assert_eq!(*declared, record.injections[0].clone().into_declared());
         assert!(declared.observed.is_none());
     }
-    assert!(step.output.hook_fields.is_empty());
 }
 
 #[test]
@@ -130,7 +129,6 @@ fn imported_text_fragment_keeps_stated_sources() {
     assert_eq!(row.record, record);
     assert!(step.output.messages.is_empty());
     assert!(step.output.documents.is_empty());
-    assert!(step.output.hook_fields.is_empty());
 }
 
 #[test]

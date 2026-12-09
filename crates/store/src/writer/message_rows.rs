@@ -55,12 +55,7 @@ pub(in crate::writer) fn of_part(part: &super::ParsePart, route: Route) -> Resul
         }
         let decoded;
         let decoded_texts;
-        let (message, texts) = if part
-            .output
-            .stored_fields
-            .get(&index)
-            .is_some_and(|fields| !fields.is_empty())
-        {
+        let (message, texts) = if !row.attributes.stored_fields.is_empty() {
             // Values left in source bytes are encoded as references. Use
             // those stored values when they supply fields for shown rows.
             let (mut value, _) = part

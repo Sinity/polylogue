@@ -23,7 +23,7 @@ fn hook_fields_cite_context_blocks_and_keep_message() {
     let [row] = &step.output.messages[..] else {
         panic!("one summary message")
     };
-    let stated = &step.output.hook_fields[&0];
+    let stated = &row.attributes.hook_fields;
     assert_eq!(
         stated
             .iter()
@@ -41,7 +41,7 @@ fn hook_fields_cite_context_blocks_and_keep_message() {
             .all(|c| c.start == 41 && c.end == 41 + bytes.len() as u64 - 1)
     );
     // The complete original message is unchanged. Attribution lives
-    // in Output only and has no effect on this source-version identity.
+    // beside the message and has no effect on this source-version identity.
     let expected: Message = serde_json::from_value(json!({
         "id":"claude-code:hook1", "session":"claude-code:s1", "role":"system",
         "at":"2026-01-01T00:00:00Z", "at_quality":"intrinsic", "at_precision":"second",
@@ -61,7 +61,10 @@ fn hook_fields_cite_context_blocks_and_keep_message() {
     );
     let encoded = serde_json::to_value(&step.output).unwrap();
     let restored: Output = serde_json::from_value(encoded).unwrap();
-    assert_eq!(restored.hook_fields, step.output.hook_fields);
+    assert_eq!(
+        restored.messages[0].attributes.hook_fields,
+        row.attributes.hook_fields
+    );
 }
 
 #[test]
@@ -78,8 +81,8 @@ fn hook_fields_keep_source_and_output_indices() {
     )
     .unwrap();
     assert_eq!(step.output.messages.len(), 2);
-    assert!(!step.output.hook_fields.contains_key(&0));
-    let stated = &step.output.hook_fields[&1];
+    assert!(step.output.messages[0].attributes.hook_fields.is_empty());
+    let stated = &step.output.messages[1].attributes.hook_fields;
     assert_eq!(
         stated
             .iter()
@@ -111,7 +114,12 @@ fn hook_fields_ignore_tool_results_and_forged_values() {
         0,
     )
     .unwrap();
-    assert!(step.output.hook_fields.is_empty());
+    assert!(
+        step.output
+            .messages
+            .iter()
+            .all(|row| row.attributes.hook_fields.is_empty())
+    );
     let forged = step
         .output
         .messages
@@ -141,12 +149,12 @@ fn hook_fields_follow_their_row_when_a_response_is_joined() {
         0,
     )
     .unwrap();
-    let stated = step.output.hook_fields[&1].clone();
+    let stated = step.output.messages[1].attributes.hook_fields.clone();
     let step = crate::chain_names::tests::settled(&[step]).remove(0);
     assert_eq!(step.output.messages.len(), 2);
     assert_eq!(step.output.messages[0].message.text(), "earlier\n\nlater");
-    assert_eq!(step.output.hook_fields.len(), 1);
-    assert_eq!(step.output.hook_fields[&1], stated);
+    assert!(step.output.messages[0].attributes.hook_fields.is_empty());
+    assert_eq!(step.output.messages[1].attributes.hook_fields, stated);
     assert_eq!(
         step.output.messages[1].message.id,
         message_id("hook1").unwrap()

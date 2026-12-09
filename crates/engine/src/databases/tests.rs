@@ -359,7 +359,7 @@ fn a_database_waits_for_the_parse_of_its_stored_rows_and_the_pass_still_ends() {
     let origin = polylogue_sources::origin::by_name("codex-database").unwrap();
     let mut discovering = Report::default();
     let mut phases = crate::run::Phases::default();
-    engine.capture.load(&mut discovering, &mut phases).unwrap();
+    engine.capture.load(&mut phases).unwrap();
     engine
         .capture
         .capture_databases(

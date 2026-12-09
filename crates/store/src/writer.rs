@@ -2374,7 +2374,7 @@ impl Settling {
                     step.output
                         .events
                         .iter()
-                        .filter_map(|event| event.session.as_ref())
+                        .filter_map(|row| row.event.session.as_ref())
                         .map(ToString::to_string),
                 );
             }

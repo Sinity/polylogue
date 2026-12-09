@@ -29,18 +29,16 @@ fn step_with_second_block(second: Block) -> ParsePart {
             offset: 10,
             end: 80,
             message,
+            attributes: Default::default(),
         }],
         ..Output::default()
     };
-    output.hook_fields.insert(
-        0,
-        vec![ParsedHookField {
-            block: 1,
-            start: 10,
-            end: 80,
-            pointer: "/hookAdditionalContext/3".into(),
-        }],
-    );
+    output.messages[0].attributes.hook_fields = vec![ParsedHookField {
+        block: 1,
+        start: 10,
+        end: 80,
+        pointer: "/hookAdditionalContext/3".into(),
+    }];
     let mut step = ParsePart::new(output, RecordCounts::default(), 0..100, true);
     step.prepare();
     step
@@ -56,20 +54,19 @@ fn stated_hook_fields_bind_record_and_text_block() {
         complete.messages[0].message.content_hash().unwrap().0,
         before
     );
-    assert_eq!(complete.hook_fields, step.output.hook_fields);
-    for case in 0..6 {
+    assert_eq!(
+        complete.messages[0].attributes.hook_fields,
+        step.output.messages[0].attributes.hook_fields
+    );
+    for case in 0..5 {
         let mut invalid = step.clone();
-        let claim = &mut invalid.output.hook_fields.get_mut(&0).unwrap()[0];
+        let claim = &mut invalid.output.messages[0].attributes.hook_fields[0];
         match case {
             0 => claim.start = 11,
             1 => claim.end = 79,
             2 => claim.block = 2,
             3 => claim.pointer = "/hookAdditionalContext/03".into(),
-            4 => claim.pointer = "/content/0/text".into(),
-            // A claim for a message index the step does not have.
-            _ => {
-                invalid.output.hook_fields.insert(1, Vec::new());
-            }
+            _ => claim.pointer = "/content/0/text".into(),
         }
         let error = invalid
             .prepared
@@ -82,7 +79,6 @@ fn stated_hook_fields_bind_record_and_text_block() {
             "stated hook field names a block its message did not select",
             "stated hook field pointer is not a hook context index",
             "stated hook field pointer is not a hook context index",
-            "stated hook field names a message the step does not hold",
         ][case];
         assert_eq!(error, cause, "case {case}");
     }
@@ -126,31 +122,26 @@ fn sparse_hook_fields_keep_original_ordinals() {
             offset: 10,
             end: 80,
             message: original,
+            attributes: Default::default(),
         }],
         ..Output::default()
     };
-    output.block_selections.insert(
-        0,
-        polylogue_model::bundle::ShownBlocks {
-            source_version,
-            block_count: 4,
-            block_ordinals: vec![3],
-        },
-    );
-    output.hook_fields.insert(
-        0,
-        vec![ParsedHookField {
-            block: 3,
-            start: 10,
-            end: 80,
-            pointer: "/hookAdditionalContext/2".into(),
-        }],
-    );
+    output.messages[0].attributes.block_selection = Some(polylogue_model::bundle::ShownBlocks {
+        source_version,
+        block_count: 4,
+        block_ordinals: vec![3],
+    });
+    output.messages[0].attributes.hook_fields = vec![ParsedHookField {
+        block: 3,
+        start: 10,
+        end: 80,
+        pointer: "/hookAdditionalContext/2".into(),
+    }];
     let mut part = ParsePart::new(output, RecordCounts::default(), 0..100, true);
     part.prepare();
     part.prepared.validate(&part.output).unwrap();
     assert_eq!(part.prepared.messages[0].hash, source_version.0);
-    part.output.hook_fields.get_mut(&0).unwrap()[0].block = 0;
+    part.output.messages[0].attributes.hook_fields[0].block = 0;
     assert_eq!(
         part.prepared
             .validate(&part.output)

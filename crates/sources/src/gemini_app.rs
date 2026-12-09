@@ -137,7 +137,7 @@ impl ExportParser for GeminiApp {
             sink.out.sessions.push(s);
         }
         if e.verb != "Prompted" {
-            sink.out.events.push({
+            sink.out.push_event({
                 let (at, time_accuracy) = crate::time::parts(e.at);
                 Event {
                     session: Some(sid.clone()),

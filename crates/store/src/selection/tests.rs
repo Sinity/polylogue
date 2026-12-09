@@ -758,7 +758,10 @@ fn event_read_target_uses_event_grain() {
             after: None,
             range: Some((0, 1)),
             data: serde_json::json!({"synthetic":true}),
-        }],
+        }]
+        .into_iter()
+        .map(Into::into)
+        .collect(),
         ..Default::default()
     };
     archive.write_output(

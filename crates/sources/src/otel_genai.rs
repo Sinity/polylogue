@@ -203,7 +203,7 @@ impl ExportParser for OtelGenAi {
                     "reason": "different spans share the trace and span IDs",
                     "span": span.raw,
                 });
-                sink.out.events.push(evidence);
+                sink.out.push_event(evidence);
                 sink.records.record(
                     kind,
                     &RecordOutcome::unreadable("conflicting OpenTelemetry span ID"),
@@ -222,7 +222,7 @@ impl ExportParser for OtelGenAi {
             }
             sink.out.sessions.push(s);
         }
-        sink.out.events.push(span_event(&span, &sid));
+        sink.out.push_event(span_event(&span, &sid));
         match op {
             Some("execute_tool") => tool_span(&span, &sid, sink),
             _ => model_span(&span, &sid, first_sessions, sink)?,
@@ -297,7 +297,7 @@ fn model_span(
 ) -> Result<(), String> {
     let mut messages = |key: &str| {
         messages_attr(span, key).unwrap_or_else(|| {
-            sink.out.events.push(span_diagnostic(
+            sink.out.push_event(span_diagnostic(
                 span,
                 sid,
                 serde_json::json!({
@@ -340,7 +340,7 @@ fn model_span(
             Some("tool") => Role::User,
             Some("assistant") => Role::Assistant,
             _ => {
-                sink.out.events.push(span_diagnostic(
+                sink.out.push_event(span_diagnostic(
                     span,
                     sid,
                     serde_json::json!({
@@ -445,6 +445,7 @@ fn model_span(
             offset,
             end: offset + 1,
             message,
+            attributes: Default::default(),
         });
     }
     Ok(())
@@ -534,6 +535,7 @@ fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<
                 },
                 attrs: Default::default(),
             },
+            attributes: Default::default(),
         });
     };
     emit(

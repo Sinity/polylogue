@@ -370,7 +370,7 @@ impl DocumentParser for Capture {
         }
         if let Some(session) = session.filter(|_| !elsewhere) {
             let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
-            sink.out.events.push({ let (at,time_accuracy)=crate::time::parts(provenance.get("captured_at").and_then(time_of).map(crate::time::SourceTime::captured)); Event {
+            sink.out.push_event({ let (at,time_accuracy)=crate::time::parts(provenance.get("captured_at").and_then(time_of).map(crate::time::SourceTime::captured)); Event {
                 session: Some(session),
                 kind: "browser_capture".into(),
  at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,
@@ -556,6 +556,7 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
             offset,
             end: offset + 1,
             message,
+            attributes: Default::default(),
         });
         sink.records.record(&role_name, &RecordOutcome::Used);
     }

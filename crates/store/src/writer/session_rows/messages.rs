@@ -894,7 +894,11 @@ fn same_bytes(
         || u64::try_from(held.stored.length).ok() != Some(incoming.content.length)
         || !incoming.has_all_blocks()
         || !held.layout.is_complete()
-        || (!own && step.output.stored_fields.contains_key(&index))
+        || (!own
+            && !step.output.messages[index]
+                .attributes
+                .stored_fields
+                .is_empty())
     {
         return Ok(false);
     }
@@ -1358,11 +1362,7 @@ pub(in crate::writer) fn write(
         let (layout, hash, blocks_hash, content, keys) = match merged {
             Some((mut message, selection)) => {
                 let mut packer = crate::content::Packer::default();
-                let stored_fields = step
-                    .output
-                    .stored_fields
-                    .get(&i)
-                    .map_or(&[][..], Vec::as_slice);
+                let stored_fields = &step.output.messages[i].attributes.stored_fields;
                 let merged = PreparedMessage::projected(
                     &mut message,
                     &selection,

@@ -252,7 +252,10 @@ fn source_time_tests_accept_a_fixture_event_instant() {
                 after: None,
                 range: None,
                 data: serde_json::Value::Null,
-            }],
+            }]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
             ..Default::default()
         },
         1,

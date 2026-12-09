@@ -320,6 +320,7 @@ fn row(offset: u64, message: Message) -> MessageRow {
         offset,
         end: offset,
         message,
+        attributes: Default::default(),
     }
 }
 
@@ -1594,6 +1595,7 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
                     "committed text",
                     None,
                 ),
+                attributes: Default::default(),
             }],
             &["atomic-session"],
         )

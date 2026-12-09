@@ -213,13 +213,13 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
     let parsed =
         polylogue_sources::parse::run(&HookSpool, &mut NoState::default(), &bytes, 0).unwrap();
     let event = &parsed.output.events[0];
-    assert_eq!(event.range, Some((0, bytes.len() as u64 - 1)));
+    assert_eq!(event.event.range, Some((0, bytes.len() as u64 - 1)));
     assert_eq!(
-        event.data["terminal_identity"],
+        event.event.data["terminal_identity"],
         captured["terminal_identity"]
     );
-    assert_eq!(event.data["boot_id"], "synthetic-boot");
-    assert_eq!(event.data["objectives"], payload["objectives"]);
+    assert_eq!(event.event.data["boot_id"], "synthetic-boot");
+    assert_eq!(event.event.data["objectives"], payload["objectives"]);
     assert!(parsed.output.sessions.is_empty());
 }
 

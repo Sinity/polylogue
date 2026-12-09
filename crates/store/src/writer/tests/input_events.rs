@@ -17,7 +17,7 @@ pub(super) fn event(range: (u64, u64), name: &str) -> Event {
 fn unbound(input: &str, from: u64, events: Vec<Event>, prepared: bool) -> Batch {
     let mut b = batch(input, Route::Live, from, vec![], &[]);
     b.input.format = "hermes".into();
-    b.parse[0].output.events = events;
+    b.parse[0].output.events = events.into_iter().map(Into::into).collect();
     if prepared {
         b.parse[0].prepare();
     }

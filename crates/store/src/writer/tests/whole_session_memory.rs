@@ -112,6 +112,7 @@ fn reading(last: &str) -> Batch {
             range: Some((i as u64, i as u64 + 1)),
             data: serde_json::json!({"n": i, "note": "an event of a long session"}),
         })
+        .map(Into::into)
         .collect();
     let mut read = batch("long", Route::Live, 0, Vec::new(), &["s"]);
     read.length = EVENTS as u64;

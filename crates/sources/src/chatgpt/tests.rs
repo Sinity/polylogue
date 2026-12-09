@@ -78,9 +78,9 @@ fn every_branch_is_kept_and_the_active_leaf_is_marked() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "active_leaf")
+        .find(|e| e.event.kind == "active_leaf")
         .unwrap();
-    assert_eq!(leaf.after.as_ref().unwrap().native().as_str(), "a2");
+    assert_eq!(leaf.event.after.as_ref().unwrap().native().as_str(), "a2");
     assert_eq!(step.counts.records, 5, "one conversation, four messages");
     assert_eq!(step.counts.used["text"], 4);
 }
@@ -124,9 +124,9 @@ fn tool_results_and_active_leaf_use_the_names_of_repeated_id_nodes() {
         .output
         .events
         .iter()
-        .find(|e| e.kind == "active_leaf")
+        .find(|e| e.event.kind == "active_leaf")
         .unwrap();
-    assert_eq!(leaf.after.as_ref(), Some(&result.message.id));
+    assert_eq!(leaf.event.after.as_ref(), Some(&result.message.id));
 }
 
 #[test]
@@ -411,11 +411,14 @@ fn project_gpt_and_template_facts_keep_their_conversation_urls() {
         .output
         .events
         .iter()
-        .filter(|event| event.kind == "conversation_facts")
+        .filter(|row| row.event.kind == "conversation_facts")
         .collect();
     assert_eq!(facts.len(), 3);
     assert_eq!(
-        facts.iter().map(|event| &event.data).collect::<Vec<_>>(),
+        facts
+            .iter()
+            .map(|event| &event.event.data)
+            .collect::<Vec<_>>(),
         [
             &json!({"project":"g-p-project", "template":"template-opaque",
                     "web_url":"https://chatgpt.com/g/g-p-project/c/project-chat"}),
@@ -428,25 +431,31 @@ fn project_gpt_and_template_facts_keep_their_conversation_urls() {
             .output
             .events
             .iter()
-            .find(|event| event.kind == "conversation_settings" && event.session == fact.session)
+            .find(|event| {
+                event.event.kind == "conversation_settings"
+                    && event.event.session == fact.event.session
+            })
             .unwrap();
-        assert_eq!(fact.at, settings.at);
-        assert_eq!(fact.at_quality, settings.at_quality);
-        assert_eq!(fact.at_precision, settings.at_precision);
-        assert_eq!(fact.at_until, settings.at_until);
+        assert_eq!(fact.event.at, settings.event.at);
+        assert_eq!(fact.event.at_quality, settings.event.at_quality);
+        assert_eq!(fact.event.at_precision, settings.event.at_precision);
+        assert_eq!(fact.event.at_until, settings.event.at_until);
     }
-    assert_eq!(facts[2].at, None);
+    assert_eq!(facts[2].event.at, None);
     let original = step
         .output
         .events
         .iter()
         .find(|event| {
-            event.kind == "conversation_settings"
-                && event.session.as_ref().unwrap().native().as_str() == "project-chat"
+            event.event.kind == "conversation_settings"
+                && event.event.session.as_ref().unwrap().native().as_str() == "project-chat"
         })
         .unwrap();
-    assert_eq!(original.data["gizmo_id"], "g-p-project");
-    assert_eq!(original.data["conversation_template_id"], "template-opaque");
+    assert_eq!(original.event.data["gizmo_id"], "g-p-project");
+    assert_eq!(
+        original.event.data["conversation_template_id"],
+        "template-opaque"
+    );
 }
 
 #[test]
@@ -640,8 +649,8 @@ fn browsing_and_project_facts_match_between_export_and_browser_capture() {
         step.output
             .events
             .iter()
-            .filter(|event| event.kind == "conversation_facts")
-            .map(|event| (event.session.clone(), event.data.clone()))
+            .filter(|row| row.event.kind == "conversation_facts")
+            .map(|event| (event.event.session.clone(), event.event.data.clone()))
             .collect::<Vec<_>>()
     };
     let exported_facts = facts(&exported);

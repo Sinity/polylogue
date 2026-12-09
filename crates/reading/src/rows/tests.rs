@@ -96,6 +96,7 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
                 offset: ordinal as u64,
                 end: ordinal as u64 + 1,
                 message,
+                attributes: Default::default(),
             }
         })
         .collect();
@@ -111,6 +112,7 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
             range: Some((offset, offset + 1)),
             data: serde_json::json!({"notice": offset - 1}),
         })
+        .map(Into::into)
         .collect();
     fixture.write_output(
         "row-input",
@@ -343,6 +345,7 @@ fn session_with_events(fixture: &mut WriterArchive, name: &str, event_count: u64
                 offset: ordinal as u64,
                 end: ordinal as u64 + 1,
                 message,
+                attributes: Default::default(),
             }
         })
         .collect();
@@ -358,6 +361,7 @@ fn session_with_events(fixture: &mut WriterArchive, name: &str, event_count: u64
             range: Some((offset, offset + 1)),
             data: serde_json::json!({"notice": offset - 1}),
         })
+        .map(Into::into)
         .collect();
     fixture.write_output(
         &format!("{name}-input"),

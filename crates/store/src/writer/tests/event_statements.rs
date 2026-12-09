@@ -23,7 +23,7 @@ fn stated(kind: &str, at: i64, range: (u64, u64)) -> Event {
 /// The first reading of `input`, stating `events`.
 fn stating(input: &str, route: Route, events: Vec<Event>) -> Batch {
     let mut read = batch(input, route, 0, Vec::new(), &["s"]);
-    read.parse[0].output.events = events;
+    read.parse[0].output.events = events.into_iter().map(Into::into).collect();
     read
 }
 

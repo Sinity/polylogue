@@ -191,17 +191,15 @@ fn sparse_known_prefix_preserves_version_and_never_bridges_unknown_blocks() {
             offset: 0,
             end: 1,
             message: selected,
+            attributes: Default::default(),
         }],
         ..Default::default()
     };
-    output.block_selections.insert(
-        0,
-        ShownBlocks {
-            source_version: original.content_hash().unwrap(),
-            block_count: 3,
-            block_ordinals: vec![0, 2],
-        },
-    );
+    output.messages[0].attributes.block_selection = Some(ShownBlocks {
+        source_version: original.content_hash().unwrap(),
+        block_count: 3,
+        block_ordinals: vec![0, 2],
+    });
     archive.write_output("sparse", "synthetic", "/synthetic/sparse", output, 1);
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();

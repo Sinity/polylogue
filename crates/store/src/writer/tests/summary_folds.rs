@@ -242,11 +242,12 @@ fn output(records: &[Record], at: &[(usize, u64)]) -> Output {
                 offset,
                 end: offset + 1,
                 message: *message,
+                attributes: Default::default(),
             }),
             Parsed::Event(event) => {
                 let mut event = *event;
                 event.range = Some((offset, offset + 1));
-                output.events.push(event);
+                output.push_event(event);
             }
         }
     }

@@ -160,7 +160,7 @@ impl ExportParser for GeminiCli {
         let mut output = Output::default();
         let mut records = Records::default();
         self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
-        for event in &mut output.events {
+        for event in output.events.iter_mut().map(|row| &mut row.event) {
             event.range = Some((0, length));
         }
         Ok(Some(crate::parse::ParseStep {
@@ -194,7 +194,7 @@ impl ExportParser for GeminiCli {
             "user" => Role::User,
             "gemini" => Role::Assistant,
             "info" | "error" => {
-                sink.out.events.push({
+                sink.out.push_event({
                     let (at, time_accuracy) =
                         crate::time::parts(m.get("timestamp").and_then(time_of));
                     Event {
@@ -262,6 +262,7 @@ impl ExportParser for GeminiCli {
             offset,
             end: offset + 1,
             message,
+            attributes: Default::default(),
         });
         sink.records.record(&kind, &RecordOutcome::Used);
         Ok(())
@@ -293,7 +294,7 @@ impl GeminiCli {
         };
         if let Some(unknown) = stated_kind.filter(|kind| !matches!(*kind, "main" | "subagent")) {
             let (at, time_accuracy) = crate::time::parts(None);
-            sink.out.events.push(Event {
+            sink.out.push_event(Event {
                 session: Some(sid.clone()),
                 kind: "session_kind_unknown".into(),
                 at,
@@ -325,7 +326,7 @@ impl GeminiCli {
         sink.out.sessions.push(session);
         sink.records.record("session", &RecordOutcome::Used);
         if let Some(hash) = doc.str("projectHash").filter(|s| !s.is_empty()) {
-            sink.out.events.push({
+            sink.out.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid.clone()),

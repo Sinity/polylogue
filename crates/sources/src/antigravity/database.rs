@@ -141,7 +141,7 @@ impl Parser for Summaries {
         }
         let (at, evidence) =
             crate::time::parts(row.get("last_modified_time").and_then(crate::time::rfc3339));
-        out.events.push(Event {
+        out.push_event(Event {
             session: Some(id),
             kind: "antigravity_summary".into(),
             at,

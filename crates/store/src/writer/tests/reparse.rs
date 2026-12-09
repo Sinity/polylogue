@@ -80,7 +80,7 @@ fn fixture(changed: bool) -> Vec<Batch> {
         (&mut main, if changed { 90 } else { 100 }),
         (&mut child, 100),
     ] {
-        b.parse[0].output.events.push(Event {
+        b.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -103,7 +103,7 @@ fn fixture(changed: bool) -> Vec<Batch> {
         });
     }
     if !changed {
-        main.parse[0].output.events.push(Event {
+        main.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -495,7 +495,7 @@ fn a_later_reading_failure_rolls_back_retraction_and_prior_steps() {
     let mut parse = Replacement::new().unwrap();
     let mut later = b.parse[0].clone();
     parse.push(&mut b.parse[0]).unwrap();
-    later.output.events.push(Event {
+    later.output.push_event(Event {
         at_quality: polylogue_model::TimeQuality::Unknown,
         at_precision: None,
         at_until: None,
@@ -641,11 +641,9 @@ fn appending_uses_the_last_parse_time_and_inserting_before_it_updates_later_rows
             })
             .collect();
         let mut batch = batch("ordered", Route::Live, from, messages, &["s", "other"]);
-        batch.parse[0].output.message_order = entries
-            .iter()
-            .enumerate()
-            .map(|(index, &(_, _, position, _))| (index, position))
-            .collect();
+        for (row, &(_, _, position, _)) in batch.parse[0].output.messages.iter_mut().zip(entries) {
+            row.attributes.order = Some(position);
+        }
         batch
     };
     let times = || {
@@ -708,7 +706,7 @@ fn appending_uses_the_last_parse_time_and_inserting_before_it_updates_later_rows
 fn hook_event_times_produce_the_same_live_state_in_both_input_orders() {
     let make = |input, kind: &str, at, data| {
         let mut b = batch(input, Route::Live, 0, Vec::new(), &["s"]);
-        b.parse[0].output.events.push(Event {
+        b.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -788,7 +786,7 @@ fn changing_a_shared_event_marks_the_old_and_restored_sessions() {
     let w = test_archive();
     let make = |input, session, rank, limit| {
         let mut b = batch(input, rank, 0, Vec::new(), &[session]);
-        b.parse[0].output.events.push(Event {
+        b.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -960,7 +958,7 @@ fn events_follow_late_moved_and_removed_messages_without_changing_their_own_posi
     };
     let mut events = batch("events", Route::Live, 0, vec![], &["events"]);
     for (kind, range) in [("message_position", None), ("own_position", Some((7, 8)))] {
-        events.parse[0].output.events.push(Event {
+        events.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -1045,7 +1043,7 @@ fn messages_without_session_facts_show_a_transcript_in_either_reparse_order() {
     for messages_first in [false, true] {
         let w = test_archive();
         let mut events = batch("events", Route::Live, 0, vec![], &[]);
-        events.parse[0].output.events.push(Event {
+        events.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Intrinsic,
             at_precision: Some(polylogue_model::Precision::Instant),
             at_until: None,
@@ -1079,7 +1077,7 @@ fn messages_without_session_facts_show_a_transcript_in_either_reparse_order() {
             write(&w, [messages.clone()]);
             assert_eq!(transcript(), [json!({"has_transcript": 1})]);
         }
-        events.parse[0].output.events[0].range = Some((2, 3));
+        events.parse[0].output.events[0].event.range = Some((2, 3));
         let mut parse = Replacement::new().unwrap();
         parse.push(&mut events.parse[0]).unwrap();
         w.writer.replace_chain(events.input, 1, 100, parse).unwrap();
@@ -1407,7 +1405,7 @@ fn a_rewrite_back_shows_the_earlier_chain_of_a_file_without_session_facts() {
             vec![row(1, text_message("m", "s", Role::User, text, None))],
             &[],
         );
-        read.parse[0].output.events.push(Event {
+        read.parse[0].output.push_event(Event {
             at_quality: polylogue_model::TimeQuality::Unknown,
             at_precision: None,
             at_until: None,

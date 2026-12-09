@@ -21,6 +21,7 @@ fn exercise(sessions: u32) -> usize {
             offset: u64::from(n),
             end: u64::from(n) + 1,
             message,
+            attributes: Default::default(),
         });
     }
     archive.write_output(

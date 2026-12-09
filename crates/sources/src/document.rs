@@ -99,6 +99,7 @@ impl<'a> Sink<'a> {
             offset,
             end: offset + 1,
             message,
+            attributes: Default::default(),
         });
     }
 }

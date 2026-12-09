@@ -226,7 +226,7 @@ fn sort_takes_tie_breaking_keys() {
             "hook-spool",
             &format!("/hooks/{id}"),
             polylogue_model::Output {
-                events,
+                events: events.into_iter().map(Into::into).collect(),
                 ..Default::default()
             },
             1,

@@ -86,25 +86,14 @@ pub(crate) fn parse_input(
 }
 
 // Exhaustive destructuring keeps new Output fields visible at this aggregation
-// boundary. Sparse keys belong to their vector, never the global record count.
+// boundary.
 fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources::Output) {
-    let message_base = output.messages.len();
-    let event_base = output.events.len();
     let polylogue_sources::Output {
         mut sessions,
         mut messages,
-        hook_fields,
-        stored_fields,
-        stored_event_fields,
-        declared_injections,
-        declared_attachment_bindings,
         mut documents,
         mut fragments,
         mut events,
-        imported_events,
-        event_ids,
-        message_order,
-        block_selections,
         mut links,
         mut aliases,
         mut prefix_copies,
@@ -115,15 +104,6 @@ fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources
     } = next;
     macro_rules! append {
         ($($field:ident),*) => { $(output.$field.append(&mut $field);)* };
-    }
-    macro_rules! shift {
-        ($field:ident, $base:ident) => {
-            output.$field.extend(
-                $field
-                    .into_iter()
-                    .map(|(index, value)| (index + $base, value)),
-            );
-        };
     }
     append!(
         sessions,
@@ -139,15 +119,6 @@ fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources
         blobs,
         repo_lookups
     );
-    shift!(hook_fields, message_base);
-    shift!(stored_fields, message_base);
-    shift!(stored_event_fields, event_base);
-    shift!(declared_injections, message_base);
-    shift!(declared_attachment_bindings, message_base);
-    shift!(message_order, message_base);
-    shift!(block_selections, message_base);
-    shift!(imported_events, event_base);
-    shift!(event_ids, event_base);
 }
 
 type Row = (std::ops::Range<u64>, Vec<u8>, Vec<u8>);
@@ -210,7 +181,3 @@ impl polylogue_sources::export::ItemSink for Items {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "fixture/tests.rs"]
-mod tests;

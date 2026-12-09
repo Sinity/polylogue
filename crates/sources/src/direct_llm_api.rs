@@ -535,7 +535,7 @@ fn request(
     payload: &Json,
 ) -> RecordOutcome {
     let body = body_json(payload);
-    out.events.push(call.event(
+    out.push_event(call.event(
         "api_request",
         serde_json::json!({
             "call_id": call.id,
@@ -640,7 +640,7 @@ fn result(
             }
         }
     }
-    out.events.push(call.event("api_result", data));
+    out.push_event(call.event("api_result", data));
     RecordOutcome::Used
 }
 
@@ -675,6 +675,7 @@ fn push(out: &mut Output, (offset, end): (u64, u64), message: Message) {
         page_text: false,
         response: None,
         message,
+        attributes: Default::default(),
     });
 }
 

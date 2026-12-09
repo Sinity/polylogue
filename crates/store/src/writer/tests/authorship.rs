@@ -16,6 +16,7 @@ fn commit(origin: &str, messages: Vec<Message>) -> TestArchive {
                 offset: i as u64 * 10,
                 end: i as u64 * 10 + 1,
                 message,
+                attributes: Default::default(),
             }
         })
         .collect();

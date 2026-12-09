@@ -191,10 +191,14 @@ fn unavailable_server_is_a_session_event_written_once_and_conversion_replaces_it
     let before = fs::metadata(&status_path).unwrap().modified().unwrap();
     let bytes = fs::read(&status_path).unwrap();
     let parsed = read_export(&bytes);
-    assert_eq!(parsed.output.events[0].kind, "antigravity_conversion");
-    assert_eq!(parsed.output.events[0].data["status"], "server_unavailable");
+    assert_eq!(parsed.output.events[0].event.kind, "antigravity_conversion");
+    assert_eq!(
+        parsed.output.events[0].event.data["status"],
+        "server_unavailable"
+    );
     assert_eq!(
         parsed.output.events[0]
+            .event
             .session
             .as_ref()
             .unwrap()

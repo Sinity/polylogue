@@ -20,24 +20,6 @@ pub struct Output {
     /// into what it already holds ([`Session::merge`]).
     pub sessions: Vec<Session>,
     pub messages: Vec<MessageRow>,
-    /// Native parser claims, indexed by message. Receiving admission validates
-    /// their source before promoting them to observed injection evidence.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub hook_fields: BTreeMap<usize, Vec<crate::ParsedHookField>>,
-    /// Values the parser leaves in the stored bytes, by message: the index
-    /// keeps where each is and reads it from those bytes when it is shown.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stored_fields: BTreeMap<usize, Vec<StoredField>>,
-    /// Values the parser leaves in the stored bytes, by event.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stored_event_fields: BTreeMap<usize, Vec<StoredField>>,
-    /// Imported hook evidence remains declared, independent of local capture_read.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub declared_injections: BTreeMap<usize, Vec<crate::injection::InjectionEvidence>>,
-    /// Portable attachment claims are independent of receiving membership proof.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub declared_attachment_bindings:
-        BTreeMap<usize, Vec<crate::attachment_binding::AttachmentBinding>>,
     /// Textual provider records without conversation roles or usage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<DocumentRow>,
@@ -45,21 +27,7 @@ pub struct Output {
     /// record bytes; the payload retains foreign span and admission claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragments: Vec<FragmentRow>,
-    pub events: Vec<Event>,
-    /// Stable exported identities and their original stated sources, indexed by event.
-    /// The containing input still owns the local bytes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub imported_events: BTreeMap<usize, crate::bundle::ImportedEventIdentity>,
-    /// Event identities already derived from the original complete parse.
-    /// Interpretations keep these identities when earlier source values are hidden.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub event_ids: BTreeMap<usize, String>,
-    /// Explicit session reading order, indexed by message; byte ranges stay local.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub message_order: BTreeMap<usize, u64>,
-    /// Selected original block positions retain the original source version.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub block_selections: BTreeMap<usize, crate::bundle::ShownBlocks>,
+    pub events: Vec<EventRow>,
     /// Exact statements of provider relationships or references.
     pub links: Vec<Link>,
     /// Records that are not messages but stand in a chain of parents, each
@@ -180,6 +148,78 @@ pub struct MessageRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<String>,
     pub message: Message,
+    /// What the step states about the message besides the message itself.
+    #[serde(default, skip_serializing_if = "MessageAttributes::is_empty")]
+    pub attributes: MessageAttributes,
+}
+
+/// What a step states about one of its messages that is not part of the
+/// message: where values left in the stored bytes are, the hook fields its
+/// record cites, and what an imported bundle declares of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MessageAttributes {
+    /// Values the parser leaves in the stored bytes: the index keeps where
+    /// each is and reads it from those bytes when it is shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_fields: Vec<StoredField>,
+    /// Native parser claims. Receiving admission validates their source
+    /// before promoting them to observed injection evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_fields: Vec<crate::ParsedHookField>,
+    /// Imported hook evidence remains declared, independent of local capture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_injections: Vec<crate::injection::InjectionEvidence>,
+    /// Portable attachment claims are independent of receiving membership proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_attachment_bindings: Vec<crate::attachment_binding::AttachmentBinding>,
+    /// An explicit place in its session's reading order; byte ranges stay local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u64>,
+    /// The original blocks an imported message shows, with their source version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_selection: Option<crate::bundle::ShownBlocks>,
+}
+
+impl MessageAttributes {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// An event as one step states it, with what the step states about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EventRow {
+    #[serde(flatten)]
+    pub event: Event,
+    /// Values the parser leaves in the stored bytes, in the event's data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_fields: Vec<StoredField>,
+    /// A stable exported identity and its original stated sources. The
+    /// containing input still owns the local bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported: Option<crate::bundle::ImportedEventIdentity>,
+    /// An identity already derived from the original complete parse, kept
+    /// when earlier source values are hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl From<Event> for EventRow {
+    fn from(event: Event) -> Self {
+        Self {
+            event,
+            stored_fields: Vec::new(),
+            imported: None,
+            id: None,
+        }
+    }
+}
+
+impl Output {
+    /// Adds an event the step states with nothing else said about it.
+    pub fn push_event(&mut self, event: Event) {
+        self.events.push(event.into());
+    }
 }
 
 impl MessageRow {

@@ -213,7 +213,7 @@ impl ExportParser for OpenRouter {
             first.as_ref(),
             &mut Sink::new(&mut output, &mut records),
         );
-        for event in &mut output.events {
+        for event in output.events.iter_mut().map(|row| &mut row.event) {
             event.range = Some((0, length));
         }
         Ok(Some(ParseStep {
@@ -281,7 +281,7 @@ impl OpenRouter {
 
         self.characters = doc.get("characters").cloned().unwrap_or(Json::Null);
         self.items = doc.get("items").cloned().unwrap_or(Json::Null);
-        sink.out.events.push({
+        sink.out.push_event({
             let (at, time_accuracy) = crate::time::parts(None);
             Event {
                 session: Some(sid.clone()),
@@ -310,7 +310,7 @@ impl OpenRouter {
         })
         .collect();
         if !artifacts.is_empty() {
-            sink.out.events.push({
+            sink.out.push_event({
                 let (at, time_accuracy) = crate::time::parts(None);
                 Event {
                     session: Some(sid.clone()),

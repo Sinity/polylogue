@@ -238,7 +238,6 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     };
     let file = crate::file_capture::FileCapture {
         path: path.clone(),
-        origin,
         input: input.clone(),
         facts,
         at_once: true,
@@ -250,6 +249,8 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         chunk: 64,
         framing: crate::file_capture::Framing::Ranges,
         context: engine.capture.source_read_context(&path, origin.name),
+        references: None,
+        collected: Default::default(),
     };
     let mut captured = file.run(&engine.worker_context(), engine.pool.shared());
     captured.answered();
