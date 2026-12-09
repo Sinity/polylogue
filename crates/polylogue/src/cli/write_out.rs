@@ -723,13 +723,31 @@ fn write_read_stream(
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
             ) =>
         {
-            let mut lifted = super::run_line::request(parsed).map_err(|error| error.message)?;
-            lifted.deadline = command_surface::Deadline::None;
-            let answer = command_surface::Answer::error(
-                crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded)
-                    .with_hint("rerun with `--deadline none`, or narrow to one session"),
-            )
-            .with_next("complete without a deadline", lifted);
+            // The daemon did not say what it ran. A line that selects by a
+            // query (or a verb's usual rows) may rank its rows, and is not
+            // offered again without a deadline; references and commands are.
+            use super::line::FirstWord;
+            let failure =
+                crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded);
+            let answer = if !matches!(
+                parsed.first,
+                FirstWord::Nothing
+                    | FirstWord::Stdin
+                    | FirstWord::Command
+                    | FirstWord::Reference
+                    | FirstWord::RowNumbers
+            ) {
+                command_surface::Answer::error(
+                    failure.with_hint(crate::daemon::execution::RANKED_HINT),
+                )
+            } else {
+                let mut lifted = super::run_line::request(parsed).map_err(|error| error.message)?;
+                lifted.deadline = command_surface::Deadline::None;
+                command_surface::Answer::error(
+                    failure.with_hint("rerun with `--deadline none`, or narrow to one session"),
+                )
+                .with_next("complete without a deadline", lifted)
+            };
             Err(Refusal::Answer(Box::new(answer)))
         }
         Err(error) => Err(Refusal::Io(error)),

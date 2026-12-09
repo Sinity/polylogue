@@ -313,6 +313,7 @@ fn a_read_phase_that_has_run_out_refuses_the_handoff() {
 #[test]
 fn deadline_hint_not_repeating_existing_bound() {
     let limit = ReadLimit::new(Duration::ZERO, Default::default());
+    limit.scope(|| ReadLimit::runs_program(false));
     for query in [
         "sessions where since:7d",
         "sessions where until:today",
@@ -349,7 +350,10 @@ fn deadline_hint_not_repeating_existing_bound() {
 fn deadline_hint_uses_stopped_stage() {
     for stage in ["page", "similarity", "dev sql", "group"] {
         let limit = ReadLimit::new(Duration::ZERO, Default::default());
-        limit.scope(|| ReadLimit::set_stage(stage));
+        limit.scope(|| {
+            ReadLimit::runs_program(false);
+            ReadLimit::set_stage(stage);
+        });
         let command_surface::Answer {
             outcome: command_surface::Outcome::Error(error),
             envelope: command_surface::Envelope { notes, .. },
@@ -388,6 +392,7 @@ fn deadline_hint_uses_stopped_stage() {
 fn context_deadline_hint_names_the_context_form() {
     for stage in [None, Some("page"), Some("similarity")] {
         let limit = ReadLimit::new(Duration::ZERO, Default::default());
+        limit.scope(|| ReadLimit::runs_program(false));
         if let Some(stage) = stage {
             limit.scope(|| ReadLimit::set_stage(stage));
         }
@@ -447,13 +452,116 @@ fn only_a_request_that_ranked_nothing_may_lift_its_deadline() {
                 reader.query_page(&program, None).unwrap();
             }
         });
-        crate::daemon::handler::may_lift_deadline(&limit)
+        crate::daemon::handler::may_lift_deadline(&limit, !selections.is_empty())
     };
     assert!(lifts(&[]));
+    // A request that was to run a query and stopped before lowering it
+    // cannot tell whether its retry would rank.
+    assert!(!crate::daemon::handler::may_lift_deadline(
+        &ReadLimit::without_deadline(Default::default()),
+        true
+    ));
     assert!(lifts(&["sessions | sort by started"]));
     assert!(!lifts(&["messages where synthetic"]));
     assert!(!lifts(&[
         "sessions | sort by started",
         "messages where synthetic"
     ]));
+}
+
+/// A read that ran, or may run, a query ranking its rows is told to narrow,
+/// never to rerun with `--deadline none` (docs/search.md, Scan).
+#[test]
+fn a_ranked_or_unknown_query_is_not_told_to_lift_its_deadline() {
+    for ranked in [Some(true), None] {
+        let limit = ReadLimit::new(Duration::ZERO, Default::default());
+        if let Some(ranks) = ranked {
+            limit.scope(|| ReadLimit::runs_program(ranks));
+        }
+        let command_surface::Answer {
+            outcome: command_surface::Outcome::Error(error),
+            ..
+        } = stopped_read::<()>(
+            &polylogue_store::StoreError::ReadDeadlineExceeded,
+            "rows",
+            Some("messages where synthetic since:1d"),
+            &limit,
+        )
+        else {
+            panic!("expected a deadline refusal");
+        };
+        assert_eq!(error.suggestion(), None, "{ranked:?}");
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("narrow to one session or a shorter time range"),
+            "{ranked:?}"
+        );
+    }
+}
+
+/// With every reader held, a ranked listing expires waiting for one, before
+/// its query is lowered: its refusal offers no request without a deadline.
+/// A statement that runs no query, stopped the same way, is offered one.
+#[test]
+fn a_query_that_expires_waiting_for_a_reader_is_not_offered_without_a_deadline() {
+    let daemon = test_daemon::start("readers busy deadline");
+    let readers = daemon.daemon.reads.max_readers() + 1;
+    let (taken, held) = std::sync::mpsc::channel();
+    let releases: Vec<_> = (0..readers)
+        .map(|_| {
+            let daemon = std::sync::Arc::clone(&daemon.daemon);
+            let taken = taken.clone();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let limit = ReadLimit::without_deadline(Default::default());
+                let _reader = daemon
+                    .reads
+                    .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
+                    .unwrap();
+                taken.send(()).unwrap();
+                let _ = released.recv();
+            });
+            release
+        })
+        .collect();
+    for _ in 0..readers {
+        held.recv_timeout(Duration::from_secs(10))
+            .expect("every reader is held");
+    }
+    let call = |operation: &str, arguments: serde_json::Value| {
+        let request = command_surface::Request {
+            deadline: command_surface::Deadline::Milliseconds(200),
+            ..command_surface::RunnableRequest::new(
+                operation,
+                arguments,
+                polylogue_store::user_writes::new_request_id(),
+            )
+        };
+        crate::client::call(&daemon.daemon.address().socket, &request).unwrap()
+    };
+    let offers = |answer: &command_surface::Answer<serde_json::Value>| {
+        assert_eq!(
+            answer.failure().and_then(|failure| failure.code.as_deref()),
+            Some("deadline_exceeded"),
+            "{answer:?}"
+        );
+        answer
+            .envelope
+            .next
+            .iter()
+            .any(|next| next.label == "complete without a deadline")
+    };
+    let ranked = call(
+        "rows",
+        serde_json::json!({"selection": "messages where synthetic"}),
+    );
+    let statement = call("dev sql", serde_json::json!({"statement": "SELECT 1 AS n"}));
+    drop(releases);
+    assert!(!offers(&ranked), "{ranked:?}");
+    assert_ne!(
+        ranked.failure().and_then(|failure| failure.hint.as_deref()),
+        Some("rerun with `--deadline none`, or narrow to one session"),
+        "{ranked:?}"
+    );
+    assert!(offers(&statement), "{statement:?}");
 }
