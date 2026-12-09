@@ -24,8 +24,11 @@ pub(crate) struct SessionSpan;
 /// are often stamped a little before the message stored before them (by
 /// one or two rows, a few dozen at most); a message reaching back no
 /// further than these rows joins them instead. The state grows by these
-/// rows' clocks, call keys and IDs.
-const UNSETTLED_TAIL: usize = 64;
+/// rows' clocks, call keys and IDs, about 450 bytes each in each of its two
+/// calculations: 32 keeps all but a few sessions' kept states under
+/// `ordered::END_STATE_LIMIT`, which a state must fit to be stored, where
+/// 64 rows would not.
+const UNSETTLED_TAIL: usize = 32;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
