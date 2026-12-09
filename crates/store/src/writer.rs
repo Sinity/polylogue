@@ -296,10 +296,10 @@ const BATCH_ROWS: usize = 200_000;
 const BATCH_BYTES: u64 = 512 << 20;
 const BATCH_AGE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// How long the writer holds its work back for an index log past
-/// [`crate::archive::LOG_LIMIT_BYTES`] before it goes on writing: a reader
-/// that outlasts this (a query run with no deadline) leaves the log growing.
-const LOG_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// After how long of every copy stopping short of the index log's end the
+/// writer logs it, and at most how often.
+const COPIES_SHORT_LOGGED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const COPIES_SHORT_LOGGED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long the writer waits for readers still on a wholly copied index log
 /// before it truncates it. A reader that outlasts this leaves the log in
@@ -571,7 +571,11 @@ impl IndexWriter {
             page_bytes,
             copying: None,
             log_per_row: 0.0,
+            log_limit: archive.index_log_limit(),
             log_held: None,
+            log_hold_spent: false,
+            copies_short: None,
+            copies_short_logged: None,
             lost: (0, None),
             follow,
             archive_behind: false,
@@ -976,9 +980,17 @@ struct IndexWriterThread {
     /// The bytes of log per row the last batch with rows wrote
     /// ([`BATCH_LOG_BYTES`]).
     log_per_row: f64,
-    /// Since when the writer has held its work back for a log past
-    /// [`crate::archive::LOG_LIMIT_BYTES`] ([`Self::after_log_copy`]).
+    /// When it holds its work back for its log, and since when it has
+    /// ([`Self::after_log_copy`]).
+    log_limit: crate::archive::IndexLogLimit,
     log_held: Option<std::time::Instant>,
+    /// The hold ran out with the log still past its limit: the writer does
+    /// not hold again until the log has been truncated.
+    log_hold_spent: bool,
+    /// Since when every copy has stopped short of the log's end, and when
+    /// that was last logged.
+    copies_short: Option<std::time::Instant>,
+    copies_short_logged: Option<std::time::Instant>,
     /// Batches lost without a commit, and why the last one was.
     lost: (u64, Option<polylogue_model::Failure>),
 }
@@ -1250,7 +1262,7 @@ impl IndexWriterThread {
     /// the next write would start it over in place, unless a reader is
     /// still on it; with nothing committed since the copy, only the
     /// truncation is left to do ([`log_copy`]). While the log stays past
-    /// [`crate::archive::LOG_LIMIT_BYTES`] (a reader on an earlier state of
+    /// its limit ([`crate::archive::IndexLogLimit`]; a reader on an earlier state of
     /// it stopped the copy short, or kept it from being truncated), the
     /// writer goes on holding back the work nobody waits for and copies
     /// again, each copy waiting up to
@@ -1258,9 +1270,30 @@ impl IndexWriterThread {
     /// stays under that limit plus one batch and what somebody waits for.
     /// The readers it waits for are the summary folds and search batches,
     /// which hold their snapshot for seconds at most and never wait for
-    /// the writer while they hold it, and readers' queries. After
-    /// [`LOG_HOLD_LIMIT`] the writer goes on and says why.
+    /// the writer while they hold it, and readers' queries. After the
+    /// limit's `hold` the writer goes on and says why.
     fn after_log_copy(&mut self, done: log_copy::Copied) {
+        if done.busy {
+            let since = *self
+                .copies_short
+                .get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > COPIES_SHORT_LOGGED_AFTER
+                && self
+                    .copies_short_logged
+                    .is_none_or(|at| at.elapsed() > COPIES_SHORT_LOGGED_EVERY)
+            {
+                crate::log!(
+                    info,
+                    "writer: a reader on an earlier state of the index log has kept every copy \
+                     short of its end for {:.0} s; the log holds {} bytes",
+                    since.elapsed().as_secs_f64(),
+                    crate::archive::log_bytes(self.page_bytes)
+                );
+                self.copies_short_logged = Some(std::time::Instant::now());
+            }
+        } else {
+            self.copies_short = None;
+        }
         let mut truncated = false;
         if done.whole() && self.index.is_autocommit() && crate::archive::log_bytes(1) == done.log {
             match log_copy::truncate_copied(&self.index, TRUNCATE_WAIT) {
@@ -1270,18 +1303,26 @@ impl IndexWriterThread {
             }
         }
         let log = crate::archive::log_bytes(self.page_bytes);
-        if !truncated && log >= crate::archive::LOG_LIMIT_BYTES && !self.stop.is_cancelled() {
+        if truncated {
+            self.log_hold_spent = false;
+        }
+        if !truncated
+            && !self.log_hold_spent
+            && log >= self.log_limit.bytes
+            && !self.stop.is_cancelled()
+        {
             let since = *self.log_held.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() < LOG_HOLD_LIMIT {
+            if since.elapsed() < self.log_limit.hold {
                 if self.log_copier.copy(true) {
                     self.copying = Some(std::time::Instant::now());
                 }
                 return;
             }
+            self.log_hold_spent = true;
             crate::log!(
                 warning,
                 "writer: the index log holds {log} bytes and a reader kept it from being copied \
-                 and truncated for {:.0} s; writing goes on",
+                 and truncated for {:.0} s; writing goes on until the log is truncated",
                 since.elapsed().as_secs_f64()
             );
         }
@@ -1297,9 +1338,7 @@ impl IndexWriterThread {
             return;
         }
         let log = crate::archive::log_bytes(self.page_bytes);
-        if log >= crate::archive::LOG_RESTART_BYTES
-            && self.log_copier.copy(log >= crate::archive::LOG_LIMIT_BYTES)
-        {
+        if log >= self.log_limit.copy_after && self.log_copier.copy(log >= self.log_limit.bytes) {
             self.copying = Some(std::time::Instant::now());
         }
     }

@@ -312,3 +312,110 @@ fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
         assert_eq!(sessions[session], committed.1.0[session]);
     }
 }
+
+/// An archive whose index writer copies its log after every commit of 4 KiB
+/// or more and holds its work back past `bytes` of log for at most `hold`.
+fn archive_with_log_limit(bytes: u64, hold: Duration) -> TestArchive {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let archive = archive.with_index_log_limit(crate::archive::IndexLogLimit {
+        copy_after: 4 << 10,
+        bytes,
+        hold,
+    });
+    let writer = Writer::start(&archive).unwrap();
+    TestArchive {
+        _dir: dir,
+        archive,
+        _lock: lock,
+        writer,
+    }
+}
+
+fn log_size(w: &TestArchive) -> u64 {
+    let mut log = w.archive.paths.index_db().into_os_string();
+    log.push("-wal");
+    std::fs::metadata(log).map_or(0, |m| m.len())
+}
+
+fn messages_seen(w: &TestArchive) -> usize {
+    read(w).values().map(Vec::len).sum()
+}
+
+/// Catch-up groups, each committed in a batch of its own.
+fn write_apart(w: &TestArchive, names: std::ops::Range<usize>) {
+    let sender = w.writer.sender();
+    for n in names {
+        drop(
+            sender
+                .enqueue_group(group(w, &[format!("g{n}").as_str()]), Waits::Nobody)
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// A reader on an earlier state of the index log keeps every copy short of
+/// its end. Once the log passes its limit the writer holds back the work
+/// nobody waits for until the reader ends, so the log stays under its limit
+/// and one batch, and is truncated once the reader has gone
+/// (docs/architecture.md, index commits).
+#[test]
+fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
+    const LIMIT: u64 = 256 << 10;
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(120));
+    write_apart(&w, 0..1);
+    let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM message;")
+        .unwrap();
+    write_apart(&w, 1..30);
+    let held_at = messages_seen(&w);
+    let largest = log_size(&w);
+    assert!(
+        held_at < 30,
+        "catch-up was held back: {held_at} of 30 written"
+    );
+    let batch = largest.saturating_sub(LIMIT);
+    assert!(
+        largest < LIMIT + (128 << 10),
+        "the log stays under its limit and one batch: {largest} bytes ({batch} past it)"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while messages_seen(&w) < 30 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held work was written"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let record = crate::writer::record();
+    assert!(record.copies_stopped_short > 0);
+    assert!(record.log_held > Duration::ZERO);
+}
+
+/// A reader that outlasts the hold does not stop the writer: past the hold
+/// it goes on writing, and the log grows past its limit.
+#[test]
+fn the_writer_goes_on_after_the_hold() {
+    const LIMIT: u64 = 256 << 10;
+    let w = archive_with_log_limit(LIMIT, Duration::from_secs(1));
+    write_apart(&w, 0..1);
+    let reader = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM message;")
+        .unwrap();
+    write_apart(&w, 1..30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while messages_seen(&w) < 30 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the writer went on while the reader stayed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(crate::writer::record().largest_log_bytes > LIMIT);
+    reader.execute_batch("COMMIT").unwrap();
+}
