@@ -460,17 +460,26 @@ impl<'a> Compiler<'a> {
             });
         }
         let similarity = ranking.and_then(Ranking::similarity);
-        let without = similarity.map_or_else(
-            || "0".to_owned(),
-            |near| format!("count(*) FILTER (WHERE ({near}) IS NULL)"),
-        );
         let (count_from, count_where) = count_relation
             .as_ref()
             .map(|(from, wh)| (from.as_str(), wh.as_str()))
             .unwrap_or((&from, &wh));
-        let count = Some(format!(
-            "{ctes}SELECT count(*), {without} FROM {count_from} WHERE {count_where}"
-        ));
+        // `similar:` orders and never filters: the count reads the selected
+        // rows without their similarity, and the rows without a vector by
+        // whether any of their texts has one, so it scores nothing.
+        let count = Some(match ranking.and_then(Ranking::has_vector) {
+            Some(has_vector) if count_relation.is_some() => format!(
+                "{ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {} WHERE {count_where}",
+                self.from(scope, None)
+            ),
+            _ => format!(
+                "{ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
+                similarity.map_or_else(
+                    || "0".to_owned(),
+                    |near| format!("count(*) FILTER (WHERE ({near}) IS NULL)"),
+                )
+            ),
+        });
         let members = Some(format!(
             "{ctes}SELECT {pk} AS _pk,{} AS _near FROM {count_from} WHERE {count_where}",
             similarity.unwrap_or("1")

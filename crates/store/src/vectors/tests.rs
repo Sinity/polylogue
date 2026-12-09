@@ -1201,7 +1201,7 @@ fn pages(
         let near = |_: &str| Ok(Arc::clone(&similarity));
         let page = reader
             .with_query_context(&program, Some(&near), || {
-                reader.query_page(&program, after.as_deref())
+                reader.query_page_at(&program, after.as_deref(), Some(rows.len() as u64))
             })
             .unwrap();
         driven.get_or_insert(similarity.driven_from().is_some());
@@ -1233,19 +1233,32 @@ fn pages(
 #[test]
 fn both_plans_of_a_ranked_selection_give_the_same_pages() {
     let f = equivalence_archive(60);
-    for (text, selected, driven) in [
-        ("messages where similar:\"near\"", 180, true),
-        ("messages where similar:\"near\" role:assistant", 120, true),
-        ("blocks where similar:\"near\"", 120, true),
+    // Each query, the rows it answers, the rows its selection holds.
+    for (text, answered, selected, driven) in [
+        ("messages where similar:\"near\"", 180, 180, true),
+        (
+            "messages where similar:\"near\" role:assistant",
+            120,
+            120,
+            true,
+        ),
+        ("blocks where similar:\"near\"", 120, 120, true),
+        // A cut answer reads on from where its last page ended.
+        (
+            "messages where similar:\"near\" | first 100",
+            100,
+            180,
+            true,
+        ),
         // No prompt has a vector: every row follows the ranked ones, which
         // the keys read once the best texts are all taken.
-        ("messages where similar:\"near\" role:user", 60, true),
+        ("messages where similar:\"near\" role:user", 60, 60, true),
     ] {
         let (whole, scored) = every_page(&f, text, 1 << 40);
         assert!(!scored, "{text}");
-        assert_eq!(whole.len(), selected, "{text}");
+        assert_eq!(whole.len(), answered, "{text}");
         let unique: std::collections::BTreeSet<_> = whole.iter().collect();
-        assert_eq!(unique.len(), selected, "{text}: {whole:?}");
+        assert_eq!(unique.len(), answered, "{text}: {whole:?}");
         for from in [0, selected - 1] {
             let (best, by_texts) = every_page(&f, text, from);
             assert_eq!(by_texts, driven, "{text} from {from}");
@@ -1273,4 +1286,27 @@ fn a_page_read_from_the_best_texts_proves_its_boundary() {
     let (best, by_texts) = pages(&f, text, 0, 3);
     assert!(by_texts);
     assert_eq!(best, whole);
+}
+
+/// The count of a ranked selection, and of its rows without a vector,
+/// scores no text: `similar:` orders and never filters.
+#[test]
+fn counting_a_ranked_selection_scores_nothing() {
+    let f = equivalence_archive(30);
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let program =
+        crate::query::compile("messages where similar:\"near\"", &ranked_options()).unwrap();
+    let similarity = loaded_similarity(&f, &[1.0, 0.0]);
+    let counted = crate::sql_functions::with_similarity(Arc::clone(&similarity), || {
+        reader
+            .query_counts(
+                &program.statements.count(program.counts_near),
+                &crate::selection::values(&program.params),
+            )
+            .unwrap()
+    });
+    // 90 messages; the answers have vectors (one text shared by three).
+    assert_eq!(counted, (90, 60));
+    assert_eq!(similarity.vectors_scored(), 0);
 }

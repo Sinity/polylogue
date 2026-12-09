@@ -370,7 +370,7 @@ impl Reader<'_> {
         scope.check()?;
         let position = self.read_position()?;
         let index_file = self.index_identity()?;
-        let mut versions = BTreeMap::from([
+        let versions = BTreeMap::from([
             ("compiler".into(), "shared-query-v1".into()),
             (
                 "catalog".into(),
@@ -378,9 +378,6 @@ impl Reader<'_> {
             ),
             ("definitions".into(), plan.query_id().to_string()),
         ]);
-        if program.near.is_some() {
-            versions.insert("ranking".into(), crate::vectors::writes().to_string());
-        }
         let mut context = CursorContext {
             query: plan.query_id(),
             clock: options.clock.clone(),
@@ -599,7 +596,7 @@ impl Reader<'_> {
         selection.check_owner(self).map_err(E::from)?;
         // The enclosing selection context has validated the program once.
         let program = &selection.program;
-        self.visit_page(program, after, reverse, -1, |mut row| {
+        self.visit_page(program, after, None, reverse, -1, |mut row| {
             selection
                 .scope
                 .check()

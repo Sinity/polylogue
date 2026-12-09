@@ -162,6 +162,8 @@ impl FullTextPart {
 pub(super) struct Similarity {
     pub expression: String,
     pub join: Option<String>,
+    /// Whether a row has a vector to rank by, without scoring it.
+    pub has_vector: String,
     /// How the rows holding a given set of texts are read, so the best
     /// texts can drive a page; `None` where a row's similarity is not its
     /// own texts'.
@@ -212,6 +214,16 @@ impl Ranking {
             Ranking::Text(_) => None,
             Ranking::Similar(similarity) | Ranking::Fused { similarity, .. } => {
                 Some(&similarity.expression)
+            }
+        }
+    }
+
+    /// Whether a row has a vector, when `similar:` ranks the rows.
+    pub fn has_vector(&self) -> Option<&str> {
+        match self {
+            Ranking::Text(_) => None,
+            Ranking::Similar(similarity) | Ranking::Fused { similarity, .. } => {
+                Some(&similarity.has_vector)
             }
         }
     }

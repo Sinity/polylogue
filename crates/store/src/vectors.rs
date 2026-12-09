@@ -42,11 +42,6 @@ pub(crate) use search::TextIds;
 pub use search::{BestTexts, LoadedVectors, RESCORED, SEARCH_DIMS, SPARSE, Similarity};
 pub use search_file::SearchFile;
 
-/// Commits that stored vectors in this process. Only the daemon
-/// writes `vectors.db` (its embedding fill), so a copy
-/// loaded at the same count holds what the file holds.
-static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Characters per chunk: a text longer than this is embedded in chunks of
 /// this many characters of its NFC form, and its best chunk ranks it. Every
 /// vector row records it (`vector.chunk_chars`), so a later change leaves
@@ -76,14 +71,6 @@ pub enum VectorRestoreOutcome {
     Present,
     /// Not written, for the reason given.
     Refused(String),
-}
-
-pub fn writes() -> u64 {
-    WRITES.load(std::sync::atomic::Ordering::Acquire)
-}
-
-pub(crate) fn wrote() {
-    WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// One vector to store.
@@ -659,9 +646,6 @@ impl Vectors {
         }
         crate::fault::check("vectors.put", key)?;
         tx.commit()?;
-        if stored > 0 {
-            wrote();
-        }
         Ok(())
     }
 
@@ -738,9 +722,6 @@ impl Vectors {
             raise_revision(&tx, key, *rows)?;
         }
         tx.commit()?;
-        if !changed.is_empty() {
-            wrote();
-        }
         Ok(out)
     }
 

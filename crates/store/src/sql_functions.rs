@@ -31,6 +31,8 @@
 //! - `pl_live(live_facts, grew_at, now, part)`: one part of a session's live
 //!   view at `now` ([`polylogue_model::live::view`]): `state`, `until`,
 //!   `since`, `waiting_on`, `stall`, `process_alive` or `rank`;
+//! - `pl_has_vector(text_hash)`: whether the text has a vector the current
+//!   `near:` query ranks by, without scoring it.
 //! - `pl_similarity(text_hash)`: the text's similarity to the query text of
 //!   a `near:` ranking ([`with_similarity`]), NULL for a text with no
 //!   vector or outside such a query;
@@ -191,6 +193,12 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         FLAGS,
         Percentile::<i64> { order: i64::cmp },
     )?;
+    conn.create_scalar_function("pl_has_vector", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
+            return Ok(None);
+        };
+        Ok(SIMILARITY.with(|s| s.borrow().as_ref().map(|s| s.has_vector(&hash))))
+    })?;
     conn.create_scalar_function("pl_similarity", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
         let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
             return Ok(None);

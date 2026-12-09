@@ -144,7 +144,7 @@ impl Reader<'_> {
         self.validate_selection(program).map_err(E::from)?;
         let scope = self.scope_token();
         self.with_query_context(program, near, || {
-            self.visit_page(program, None, false, -1, |mut row| {
+            self.visit_page(program, None, None, false, -1, |mut row| {
                 scope.check().map_err(SelectionError::from)?;
                 present(program, &mut row)?;
                 visit(row)
@@ -157,6 +157,18 @@ impl Reader<'_> {
         &self,
         program: &Program,
         after: Option<&[Value]>,
+    ) -> Result<QueryPage, SelectionError> {
+        self.query_page_at(program, after, None)
+    }
+
+    /// The page after the row whose order values are `after`, `served`
+    /// being the rows the answer gave before it when that is known: a cut
+    /// answer (`| first N`) then reads on from its ranked plans too.
+    pub fn query_page_at(
+        &self,
+        program: &Program,
+        after: Option<&[Value]>,
+        served: Option<u64>,
     ) -> Result<QueryPage, SelectionError> {
         self.validate_selection(program)?;
         if program.page_size == 0 {
@@ -171,6 +183,7 @@ impl Reader<'_> {
             self.visit_page(
                 program,
                 after,
+                served,
                 false,
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
@@ -204,6 +217,7 @@ impl Reader<'_> {
             self.visit_page(
                 program,
                 Some(before),
+                None,
                 true,
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
@@ -327,6 +341,7 @@ impl Reader<'_> {
         &self,
         program: &Program,
         after: Option<&[Value]>,
+        served: Option<u64>,
         reverse: bool,
         limit: i64,
         mut visit: impl FnMut(Value) -> Result<std::ops::ControlFlow<()>, E>,
@@ -345,8 +360,24 @@ impl Reader<'_> {
         }
         // A cut answer never yields more than its window holds. Its keys
         // select only the window's rows; the search plans read the uncut
-        // selection, so they serve a window only from the selection's start.
-        let count = program.window.and_then(|window| window.count);
+        // selection, so they serve a window from the selection's start, or
+        // after a row when the rows the window gave before it (`served`)
+        // say how many it has left.
+        let left = match (after, served) {
+            (None, _) => Some(0),
+            (Some(_), served) => served,
+        }
+        .map(|served| {
+            let served = i64::try_from(served).unwrap_or(i64::MAX);
+            program
+                .window
+                .and_then(|window| window.count)
+                .map(|count| count.saturating_sub(served))
+        });
+        let count = match left {
+            Some(left) => left,
+            None => program.window.and_then(|window| window.count),
+        };
         // A visit that asked for no limit may stop at any row.
         let open_ended = limit < 0;
         let limit = match count {
@@ -355,7 +386,7 @@ impl Reader<'_> {
         };
         let plans = program
             .window
-            .is_none_or(|window| window.offset == 0 && after.is_none() && !reverse);
+            .is_none_or(|window| window.offset == 0 && left.is_some() && !reverse);
         let mut params = values(&program.params);
         if let Some(after) = after {
             params.extend(after.iter().map(sql_value));
@@ -796,7 +827,7 @@ impl Reader<'_> {
         self.validate_selection(program)?;
         let mut rows = Vec::new();
         self.with_clock(&program.clock, || {
-            self.visit_page(program, None, false, -1, |row| {
+            self.visit_page(program, None, None, false, -1, |row| {
                 rows.push(row);
                 Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
             })

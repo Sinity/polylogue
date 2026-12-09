@@ -243,6 +243,14 @@ impl LoadedVectors {
     /// The similarity of texts to `query`, a vector of the stored dimension,
     /// scored as a query asks for them: nothing is scored here.
     pub fn similarity(self: &Arc<Self>, query: &[f32]) -> Result<Similarity> {
+        let newest = (0..self.len).map(|record| self.record(record).id).max();
+        self.similarity_through(query, newest.unwrap_or(0))
+    }
+
+    /// As [`Self::similarity`], over the vectors stored up to the row
+    /// `through`: what an earlier page of the same query ranked over,
+    /// whatever was stored since.
+    fn similarity_through(self: &Arc<Self>, query: &[f32], through: i64) -> Result<Similarity> {
         if query.len() != self.dims && self.vectors() > 0 {
             return Err(StoreError::internal(format!(
                 "the query vector has {} values; vectors under {} have {}",
@@ -275,6 +283,7 @@ impl LoadedVectors {
             rescored: AtomicBool::new(false),
             ranked: Mutex::default(),
             driven_from: AtomicUsize::new(0),
+            through,
         })
     }
 }
@@ -401,6 +410,9 @@ pub struct Similarity {
     /// The number of best texts a page driven by them starts from: enough
     /// to hold every re-scored text; 0 until such a page is prepared.
     driven_from: AtomicUsize,
+    /// The newest stored vector row this ranks by; rows stored after it
+    /// are not read, so every page of one query ranks the same vectors.
+    through: i64,
 }
 
 /// Every record's compact score and number, ordered best first up to
@@ -464,10 +476,27 @@ impl Similarity {
         }
         (
             &self.loaded.key,
-            self.loaded.revision,
+            self.through,
             self.loaded.dims,
             query.finalize(),
         )
+    }
+
+    /// What a continuation of this ranking is pinned to: the newest stored
+    /// vector row it ranks by. Row numbers are never reused, so the pin
+    /// names the same vectors after a restart.
+    pub fn pin(&self) -> String {
+        self.through.to_string()
+    }
+
+    /// This ranking over the vectors `pin` names, as the page that recorded
+    /// it ranked; `None` when `pin` is not one.
+    pub fn pinned(&self, pin: &str) -> Option<Self> {
+        let through = pin.parse().ok()?;
+        if self.query.is_empty() {
+            return Some(Self::unknown());
+        }
+        self.loaded.similarity_through(&self.query, through).ok()
     }
 
     /// No text's similarity is known: a `similar:` ranking whose query
@@ -485,6 +514,7 @@ impl Similarity {
             rescored: AtomicBool::new(false),
             ranked: Mutex::default(),
             driven_from: AtomicUsize::new(0),
+            through: 0,
         }
     }
 
@@ -523,11 +553,19 @@ impl Similarity {
         }
         self.loaded
             .records_of(hash)
+            .filter(|record| self.loaded.record(*record).id <= self.through)
             .map(|record| {
                 self.asked[record].store(true, Ordering::Relaxed);
                 self.score(record)
             })
             .reduce(f32::max)
+    }
+
+    /// Whether the text has a vector this ranking reads, without scoring.
+    pub fn has_vector(&self, hash: &[u8]) -> bool {
+        self.loaded
+            .records_of(hash)
+            .any(|record| self.loaded.record(record).id <= self.through)
     }
 
     /// Compact records scored so far.
@@ -607,7 +645,11 @@ impl Similarity {
             for start in (0..records).step_by(SCORED_BETWEEN_CHECKS) {
                 check()?;
                 let end = (start + SCORED_BETWEEN_CHECKS).min(records);
-                order.extend((start..end).map(|record| (self.score(record), record)));
+                order.extend(
+                    (start..end)
+                        .filter(|record| self.loaded.record(*record).id <= self.through)
+                        .map(|record| (self.score(record), record)),
+                );
             }
             ranked.order = order;
             ranked.scored = true;
