@@ -92,11 +92,35 @@ impl Reader<'_> {
                 let similarity =
                     near(&request.text).map_err(|error| E::from(SelectionError::from(error)))?;
                 crate::read::limit::ReadLimit::set_stage("similarity");
-                self.rank_selection(
-                    &similarity,
-                    &program.statements.members(true),
-                    &crate::selection::values(&program.params),
-                )
+                let params = crate::selection::values(&program.params);
+                // A selection larger than its best texts are likely to
+                // reach is ranked from those texts; a smaller one has each
+                // of its texts scored.
+                let best_texts = match &program.statements {
+                    super::compile::Statements::Keyed(rows) => match &rows.similar {
+                        Some(plan) => self
+                            .query(
+                                &format!(
+                                    "SELECT 1 FROM ({}) LIMIT 1 OFFSET {BEST_TEXTS_FROM}",
+                                    plan.selected
+                                ),
+                                &params,
+                            )
+                            .map_err(|error| E::from(SelectionError::from(error)))?
+                            .first()
+                            .map(|_| plan),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                match best_texts {
+                    Some(plan) => {
+                        self.prepare_best_texts(&similarity, &plan.selected_texts, &params)
+                    }
+                    None => {
+                        self.rank_selection(&similarity, &program.statements.members(true), &params)
+                    }
+                }
                 .map_err(|error| E::from(SelectionError::from(error)))?;
                 self.with_similarity(similarity, run)
             } else {
@@ -396,7 +420,34 @@ impl Reader<'_> {
                                 .as_ref()
                                 .is_none_or(|scope| scope.recent.is_none()))
                 });
-                if let Some(search) = selected {
+                let similar = match &program.statements {
+                    super::compile::Statements::Keyed(rows)
+                        if plans && !reverse && limit > 0 && search.is_none() =>
+                    {
+                        rows.similar.as_ref()
+                    }
+                    _ => None,
+                };
+                let driven = match similar {
+                    Some(plan) => self
+                        .similar_keys(program, plan, after, limit)
+                        .map_err(E::from)?,
+                    None => None,
+                };
+                if let Some(keys) = driven {
+                    let mut keys = keys.into_iter();
+                    loop {
+                        let chunk = keys.by_ref().take(HYDRATE_BATCH).collect::<Vec<_>>();
+                        if chunk.is_empty() {
+                            break Ok(());
+                        }
+                        if let Err(error) =
+                            self.visit_hydrated(program, &hydrate, chunk, &mut visit)
+                        {
+                            break Err(error);
+                        }
+                    }
+                } else if let Some(search) = selected {
                     let keys = if driver == SearchDriver::Recency {
                         self.recent_keys(program, search, after, limit)
                     } else {
@@ -601,6 +652,67 @@ impl Reader<'_> {
             // Overflow selects the complete index, rather than imposing a
             // correctness limit on a large valid result.
             prefix = prefix.checked_mul(2).unwrap_or(-1);
+        }
+    }
+
+    /// A page ranked by similarity alone, read from the best texts: the
+    /// selected rows holding the best `n` texts, `n` doubling until the
+    /// page is full and its last row ranks above every text left out, so
+    /// no row it did not reach can come before it. `None` when the page
+    /// was not prepared for it or every text was taken and the page is
+    /// not full: rows without a similarity follow, which the keys read.
+    fn similar_keys(
+        &self,
+        program: &Program,
+        plan: &super::compile::SimilarSearch,
+        after: Option<&[Value]>,
+        limit: i64,
+    ) -> Result<Option<Vec<Value>>, SelectionError> {
+        let Some(similarity) = crate::sql_functions::current_similarity() else {
+            return Ok(None);
+        };
+        let Some(mut n) = similarity.driven_from() else {
+            return Ok(None);
+        };
+        let page = page_of(
+            &plan.by_texts,
+            &program.order,
+            program.params.len() + 2,
+            after.map(|after| super::compile::in_second_part(&program.order, after)),
+            false,
+            PageColumns::All,
+        );
+        loop {
+            self.check()?;
+            let (texts, next) = similarity.best_texts(n);
+            let ids: Vec<i64> = self
+                .text_ids(&texts)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            // Ranks are negated similarities, lower first.
+            let next_rank = next.map(|score| -f64::from(score));
+            let mut params = values(&program.params);
+            params.push(SqlValue::Text(Value::from(ids).to_string()));
+            params.push(next_rank.map_or(SqlValue::Null, SqlValue::Real));
+            if let Some(after) = after {
+                params.extend(after.iter().map(sql_value));
+            }
+            params.push(SqlValue::Int(limit));
+            let rows = self.query(&page, &params)?;
+            let full = rows.len() as u64 >= limit as u64;
+            let Some(next_rank) = next_rank else {
+                return Ok(full.then_some(rows));
+            };
+            if full
+                && rows
+                    .last()
+                    .and_then(|last| last["_rank"].as_f64())
+                    .is_some_and(|rank| rank < next_rank)
+            {
+                return Ok(Some(rows));
+            }
+            n = n.saturating_mul(2);
         }
     }
 
@@ -1057,6 +1169,8 @@ pub fn why(
 const CANDIDATE_BATCH: usize = 256;
 
 /// Rows read per statement while a key-first answer streams.
+/// A selection with more rows than this is ranked from its best texts.
+const BEST_TEXTS_FROM: usize = 4096;
 const HYDRATE_BATCH: usize = 256;
 
 fn flow<E>(visited: Result<std::ops::ControlFlow<()>, E>) -> Result<(), StreamError<E>> {

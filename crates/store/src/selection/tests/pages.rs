@@ -35,7 +35,11 @@ fn page_steps(text: &str, sessions: usize, embeddings: bool) -> (u64, u64, u64) 
     opts.page_size = None;
     opts.embeddings = embeddings;
     let program = crate::query::compile(text, &opts).unwrap();
-    assert_eq!(program.near.is_some(), embeddings, "{text}");
+    assert_eq!(
+        program.near.is_some(),
+        embeddings && text.contains("similar:"),
+        "{text}"
+    );
     let steps = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&steps);
     let conn = reader.conn().unwrap();
@@ -76,6 +80,21 @@ fn page_steps_flat_as_observations_grow() {
             "{text}: {small} steps over 100 sessions, {large} over 2000"
         );
     }
+}
+
+/// A page of blocks reads its blocks by key, not every message.
+#[test]
+fn block_page_steps_flat_as_messages_grow() {
+    let steps = |sessions| {
+        let (rows, steps, page_size) = page_steps("blocks", sessions, true);
+        assert_eq!(rows, page_size + 1);
+        steps
+    };
+    let (small, large) = (steps(100), steps(2_000));
+    assert!(
+        large <= small + small / 10,
+        "{small} steps over 100 sessions, {large} over 2000"
+    );
 }
 
 #[test]

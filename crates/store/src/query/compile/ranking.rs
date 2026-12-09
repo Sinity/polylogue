@@ -162,6 +162,25 @@ impl FullTextPart {
 pub(super) struct Similarity {
     pub expression: String,
     pub join: Option<String>,
+    /// How the rows holding a given set of texts are read, so the best
+    /// texts can drive a page; `None` where a row's similarity is not its
+    /// own texts'.
+    pub prefix: Option<SimilarPrefix>,
+}
+
+/// The rows holding some texts, `{texts}` standing for a JSON array of
+/// text IDs bound after the query's parameters.
+#[derive(Debug, Clone)]
+pub(super) struct SimilarPrefix {
+    /// The condition that a selected row holds one of the texts.
+    pub holds: String,
+    /// The similarity CTE at this place in the CTE list, computed only for
+    /// the rows holding one of the texts.
+    pub cte: Option<(usize, String)>,
+    /// The texts among them that selected rows hold.
+    pub selected_texts: String,
+    /// The selected rows, without their similarity.
+    pub selected: String,
 }
 
 /// How a selection's rows rank, lower first.

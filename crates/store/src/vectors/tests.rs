@@ -984,3 +984,96 @@ fn the_writer_raises_a_key_revision_once_per_changed_row() {
     assert_eq!(v.revision(key).unwrap(), 4);
     assert_eq!(v.revision(other).unwrap(), 0);
 }
+
+/// The first page of `text` and the next, ranked by `similarity`, with the
+/// SQLite steps both took, preparation included.
+fn ranked_pages(
+    f: &WriterArchive,
+    text: &str,
+    similarity: &Arc<Similarity>,
+) -> (Vec<String>, Vec<String>, u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = ranked_options();
+    options.page_size = Some(50);
+    let program = crate::query::compile(text, &options).unwrap();
+    let near = |_: &str| Ok(Arc::clone(similarity));
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&steps);
+    let conn = reader.conn().unwrap();
+    conn.progress_handler(
+        1,
+        Some(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let ids = |page: &crate::query::execute::QueryPage| -> Vec<String> {
+        page.rows
+            .iter()
+            .map(|row| {
+                // A block is named by its message and position.
+                match row["id"].as_str() {
+                    Some(id) => id.to_owned(),
+                    None => format!("{}#{}", row["message"].as_str().unwrap(), row["position"]),
+                }
+            })
+            .collect()
+    };
+    let (first, second) = reader
+        .with_query_context(&program, Some(&near), || {
+            let first = reader.query_page(&program, None)?;
+            let last = first.rows.last().unwrap();
+            let after: Vec<serde_json::Value> = program
+                .order
+                .iter()
+                .map(|key| last[key.column.as_str()].clone())
+                .collect();
+            let second = reader.query_page(&program, Some(&after))?;
+            Ok::<_, crate::selection::SelectionError>((ids(&first), ids(&second)))
+        })
+        .unwrap();
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    (first, second, steps.load(Ordering::Relaxed))
+}
+
+/// Without other conditions, a page ranked by similarity is read from the
+/// best texts: it is the order every text's score gives, the f32 re-score
+/// of the best ones included, and its work does not grow with the number
+/// of rows the query selects.
+#[test]
+fn a_ranked_page_of_a_large_selection_reads_its_best_texts() {
+    // Along the query, session 20's 0.303 is nearer than session 10's
+    // 0.298, which int8 ranks first (see the test above); every other
+    // session is farther, nearer the higher its number.
+    let along = |x: f32| vec![x, (1.0 - x * x).sqrt()];
+    let mut steps = vec![];
+    for sessions in [1_400, 2_800] {
+        let f = ranked_archive(sessions, |n| match n {
+            10 => along(0.298),
+            20 => along(0.303),
+            n => along(0.25 * n as f32 / sessions as f32),
+        });
+        let expected: Vec<String> = [20, 10]
+            .into_iter()
+            .chain((0..sessions).rev().filter(|n| *n != 10 && *n != 20))
+            .map(|n| format!("claude-code:many-{n}-2"))
+            .collect();
+        let similarity = loaded_similarity(&f, &[1.0, 0.0]);
+        let (first, second, taken) =
+            ranked_pages(&f, "messages where similar:\"near\"", &similarity);
+        assert_eq!(first, expected[..50], "{sessions} sessions");
+        assert_eq!(second, expected[50..100], "{sessions} sessions");
+        steps.push(taken);
+    }
+    // Twice the selected rows may deepen an index by a level, never add
+    // work per row.
+    assert!(
+        steps[1] <= steps[0] + steps[0] / 5,
+        "{} steps over 1400 sessions, {} over 2800",
+        steps[0],
+        steps[1]
+    );
+}

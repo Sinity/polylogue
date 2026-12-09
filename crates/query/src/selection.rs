@@ -507,11 +507,14 @@ fn lift(
     })
 }
 
-/// The unit whose similarity ranks `unit`'s rows: its own when it declares
-/// `similar`, else its session's.
+/// The unit whose similarity ranks `unit`'s rows (docs/search.md, Forms
+/// and meaning): its own when it declares `similar`, a block's message's,
+/// else its session's.
 fn similar_unit(unit: Unit) -> Option<Unit> {
     if crate::fields::lookup(unit, "similar").is_some() {
         Some(unit)
+    } else if unit == Unit::Blocks {
+        Some(Unit::Messages)
     } else if crate::fields::has_session(unit)
         && crate::fields::lookup(Unit::Sessions, "similar").is_some()
     {
