@@ -34,7 +34,7 @@ pub const ROOT: crate::origin::Root = crate::origin::Root {
     default: ".codex",
 };
 
-pub const SQLITE_HOME: crate::origin::RootSetting = crate::origin::RootSetting {
+pub(crate) const SQLITE_HOME: crate::origin::RootSetting = crate::origin::RootSetting {
     root: ROOT,
     file_root: super::ROOT,
     file: "config.toml",
@@ -42,7 +42,7 @@ pub const SQLITE_HOME: crate::origin::RootSetting = crate::origin::RootSetting {
     otherwise: super::ROOT,
 };
 
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     "state_*.sqlite",
     "goals_*.sqlite",
     "memories_*.sqlite",

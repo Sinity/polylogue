@@ -193,7 +193,7 @@ pub trait DocumentParser {
 
 /// Parses a complete document. Each step covers the whole input, so there
 /// is no parser state: a changed document is parsed again from its first byte.
-pub fn run_document<D: DocumentParser + ?Sized>(
+pub(crate) fn run_document<D: DocumentParser + ?Sized>(
     parser: &D,
     bytes: &[u8],
 ) -> Result<ParseStep, ParseError> {
@@ -248,10 +248,6 @@ pub enum Parse {
 }
 
 impl Parse {
-    pub fn is_capture_log(&self) -> bool {
-        matches!(self, Parse::CaptureLog(_))
-    }
-
     /// Whether ranges are read in order, so a parse can stop at a record's
     /// end and continue from there (lines or capture frames).
     pub fn reads_in_order(&self) -> bool {

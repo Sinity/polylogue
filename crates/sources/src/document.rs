@@ -86,7 +86,7 @@ impl<'a> Sink<'a> {
 
     /// Adds a message at the next position. The provider's own text, never
     /// the browser extension's page text.
-    pub fn push_message(
+    pub(crate) fn push_message(
         &mut self,
         id_kind: polylogue_model::IdKind,
         message: polylogue_model::Message,

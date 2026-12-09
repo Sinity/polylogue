@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// The database and observer formats, in the main home and named profiles.
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     "state.db",
     "verification_evidence.db",
     "observability/nemo-relay/atif/*.json",
@@ -89,7 +89,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
         && crate::document::starts_object_lines(head)
 }
 
-pub fn is_database(path: &Path) -> bool {
+pub(crate) fn is_database(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         matches!(
             name.to_str(),

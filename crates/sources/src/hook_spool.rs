@@ -60,7 +60,7 @@ const WRAPPER_FIELDS: &[&str] = &[
     "unstated",
 ];
 
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     "polylogue/hooks/*.ndjson",
     "polylogue/hooks/process/*.ndjson",
     "polylogue/hooks/registry/*.ndjson",

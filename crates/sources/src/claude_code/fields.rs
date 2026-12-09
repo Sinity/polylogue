@@ -5,7 +5,7 @@
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule::*};
 
-pub static MESSAGE_FIELDS: Fields = Fields::new(
+pub(crate) static MESSAGE_FIELDS: Fields = Fields::new(
     "unlisted_message",
     &[
         ("type", Read(T::String)),
@@ -369,7 +369,7 @@ pub static MESSAGE_FIELDS: Fields = Fields::new(
     ],
 );
 
-pub static COMPACTION_FIELDS: Fields = Fields::new(
+pub(crate) static COMPACTION_FIELDS: Fields = Fields::new(
     "compaction",
     &[
         ("type", Read(T::String)),
@@ -417,7 +417,7 @@ pub static COMPACTION_FIELDS: Fields = Fields::new(
     ],
 );
 
-pub static TITLE_FIELDS: Fields = Fields::new(
+pub(crate) static TITLE_FIELDS: Fields = Fields::new(
     "title",
     &[
         ("type", Read(T::String)),
@@ -430,7 +430,7 @@ pub static TITLE_FIELDS: Fields = Fields::new(
         ("timestamp", Read(T::StringOrNumber)),
     ],
 );
-pub static CONTINUATION_FIELDS: Fields = Fields::new(
+pub(crate) static CONTINUATION_FIELDS: Fields = Fields::new(
     "continuation",
     &[
         ("type", Read(T::String)),
@@ -438,7 +438,7 @@ pub static CONTINUATION_FIELDS: Fields = Fields::new(
     ],
 );
 
-pub static AGENT_PROGRESS_FIELDS: Fields = Fields::new(
+pub(crate) static AGENT_PROGRESS_FIELDS: Fields = Fields::new(
     "agent_progress",
     &[
         ("", Kept("complete progress record in the event")),

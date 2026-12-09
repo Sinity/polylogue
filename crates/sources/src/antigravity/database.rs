@@ -15,9 +15,9 @@ use std::path::Path;
 pub const PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("antigravity-database", 1);
 
-pub const LOCATIONS: &[&str] = &[".gemini/antigravity-cli/conversation_summaries.db"];
+pub(crate) const LOCATIONS: &[&str] = &[".gemini/antigravity-cli/conversation_summaries.db"];
 
-pub fn is_database(path: &Path) -> bool {
+pub(crate) fn is_database(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name == "conversation_summaries.db")
 }

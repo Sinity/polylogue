@@ -20,7 +20,7 @@ pub const ORIGIN: &str = "llm";
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("datasette-llm", 1);
 
-pub fn is_database(path: &Path) -> bool {
+pub(crate) fn is_database(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name == "logs.db" || name == "logs.db.jsonl")
 }

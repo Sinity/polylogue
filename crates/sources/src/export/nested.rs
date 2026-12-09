@@ -5,7 +5,7 @@ use super::*;
 use polylogue_model::Json;
 use serde::de::{Error as _, MapAccess};
 
-pub fn scan_nested(
+pub(crate) fn scan_nested(
     reader: impl Read,
     path: &[&str],
     item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
@@ -15,7 +15,7 @@ pub fn scan_nested(
 
 /// A named array whose enclosing objects must have unique field names.
 /// Use this for typed wrappers; record schemas remain the caller's concern.
-pub fn scan_nested_unique(
+pub(crate) fn scan_nested_unique(
     reader: impl Read,
     path: &[&str],
     item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
@@ -25,7 +25,7 @@ pub fn scan_nested_unique(
 
 /// Accepts either a bare record array or the named array in a wrapper object.
 /// A bare array returns `[]` as metadata; a wrapper keeps its other fields.
-pub fn scan_array_or_nested(
+pub(crate) fn scan_array_or_nested(
     reader: impl Read,
     path: &[&str],
     item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,

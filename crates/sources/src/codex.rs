@@ -50,7 +50,7 @@ pub const ROOT: Root = Root {
     default: ".codex",
 };
 
-pub const LOCATIONS: &[&str] = &[
+pub(crate) const LOCATIONS: &[&str] = &[
     "sessions/**/rollout-*.jsonl",
     "archived_sessions/**/rollout-*.jsonl",
     "history.jsonl",
@@ -121,7 +121,7 @@ fn local_references(
 /// history up to a record (`history_base`), is its own input named by that
 /// record too (`codex:rollout:<session id>:page:<record>`): two files of one
 /// thread are never one input's rewrites of each other.
-pub const ROLLOUT_ID: crate::origin::ProviderId = crate::origin::ProviderId {
+pub(crate) const ROLLOUT_ID: crate::origin::ProviderId = crate::origin::ProviderId {
     named: |path| matches!(File::from_path(path), Some(File::Rollout { .. })),
     read: |reader| {
         Ok(match rollout_id(reader)? {

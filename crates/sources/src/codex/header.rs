@@ -7,7 +7,7 @@ use std::io::BufRead;
 
 /// Reads the first nonempty record. Only a rollout header establishes
 /// identity; file names and conversation text do not.
-pub fn rollout_id(mut reader: impl BufRead) -> std::io::Result<RecordedId> {
+pub(crate) fn rollout_id(mut reader: impl BufRead) -> std::io::Result<RecordedId> {
     let mut line = Vec::new();
     let mut first = true;
     loop {
@@ -51,7 +51,7 @@ pub fn rollout_id(mut reader: impl BufRead) -> std::io::Result<RecordedId> {
 /// Where a later page of a paginated thread takes up the thread's history:
 /// the header's `history_base` names the same thread and the number of its
 /// records the page continues from. `None` for a thread's first file.
-pub fn history_page(header: &Json, id: &str) -> Option<u64> {
+pub(crate) fn history_page(header: &Json, id: &str) -> Option<u64> {
     if header.str("history_mode") != Some("paginated") {
         return None;
     }
@@ -64,7 +64,7 @@ pub fn history_page(header: &Json, id: &str) -> Option<u64> {
 /// The working directory a rollout record states for what follows it: a
 /// session header's or a turn context's. A mid-2025 header has no type and
 /// states it at the top level.
-pub fn recorded_directory(record: &Json) -> Option<&str> {
+pub(crate) fn recorded_directory(record: &Json) -> Option<&str> {
     let holder = match record.str("type").filter(|t| !t.is_empty()) {
         Some("session_meta" | "turn_context") => record.get("payload")?,
         None if record.get("id").is_some() => record,

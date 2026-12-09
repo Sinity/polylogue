@@ -9,7 +9,11 @@ pub fn parse(parser: &mut Parse, bytes: &[u8]) -> Result<ParseStep, String> {
     )
 }
 
-pub fn parse_input(parser: &mut Parse, input: &str, bytes: &[u8]) -> Result<ParseStep, String> {
+pub(crate) fn parse_input(
+    parser: &mut Parse,
+    input: &str,
+    bytes: &[u8],
+) -> Result<ParseStep, String> {
     let Parse::Export(export) = parser else {
         let (mut step, _) = parser.step(None, bytes, 0).map_err(|e| e.to_string())?;
         polylogue_sources::chain_names::settle(

@@ -42,7 +42,7 @@ impl Records {
 
     /// A key the record repeats: JSON readers keep only its last value, so
     /// the earlier values are leaves nothing read. The bytes stay stored.
-    pub fn repeated_key(&mut self, kind: &str, path: &str) {
+    pub(crate) fn repeated_key(&mut self, kind: &str, path: &str) {
         self.counts
             .unread(kind, &format!("{path} (repeated key; earlier value)"));
     }
@@ -104,7 +104,7 @@ impl Records {
 
     /// Source database table names are schema identifiers. Row scalar bodies
     /// remain absent from these derived observations.
-    pub fn unknown_table(&mut self, kind: &str, table: &str, row: &Json) {
+    pub(crate) fn unknown_table(&mut self, kind: &str, table: &str, row: &Json) {
         static ROW: Fields = Fields::new(
             "row",
             &[(
@@ -118,7 +118,12 @@ impl Records {
     /// The row body has its own table-column scope. Framing leaves are observed
     /// separately, against the row dump's envelope declaration, so a new
     /// header field cannot disappear behind that walk.
-    pub fn unknown_table_row_wrapper(&mut self, table: &str, record: &Json, envelope: &Fields) {
+    pub(crate) fn unknown_table_row_wrapper(
+        &mut self,
+        table: &str,
+        record: &Json,
+        envelope: &Fields,
+    ) {
         self.account(
             "row envelope",
             &crate::fields::header(record, &["r"]),
@@ -148,7 +153,7 @@ impl Records {
         self.account("table metadata", metadata, &METADATA, Some(table), false);
     }
 
-    pub fn unknown_table_schema(&mut self, table: &str, schema: &Json) {
+    pub(crate) fn unknown_table_schema(&mut self, table: &str, schema: &Json) {
         static SCHEMA: Fields = Fields::new(
             "schema",
             &[(

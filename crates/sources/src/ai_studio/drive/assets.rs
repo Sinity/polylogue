@@ -4,7 +4,7 @@ use super::*;
 use polylogue_model::BlobHash;
 
 pub const ORIGIN: &str = "ai-studio-drive-attachment";
-pub const LOCATIONS: &[&str] = &["polylogue/drive/ai-studio/attachments/**/*.body"];
+pub(crate) const LOCATIONS: &[&str] = &["polylogue/drive/ai-studio/attachments/**/*.body"];
 const DIRECTORY: &str = "attachments";
 
 #[derive(Debug)]

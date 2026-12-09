@@ -3,7 +3,7 @@
 use super::*;
 use serde::de::{Error as _, IgnoredAny, MapAccess};
 
-pub fn scan_path(
+pub(crate) fn scan_path(
     reader: impl Read,
     path: &[&str],
     mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,

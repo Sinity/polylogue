@@ -1010,7 +1010,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
 
 /// The origin's collector: Google's Drive, the token the operator
 /// explicitly authorized, and the origin's spool.
-pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
+pub(crate) const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
     advance: Some(|paths, accepted| {
         let state = paths.state;
         if !token_path(state).is_file() {

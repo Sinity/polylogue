@@ -251,7 +251,7 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
 
 /// A file of the `claude-code-side` origin, its kind and session named by
 /// the reader's own rule for where it lies ([`crate::claude_code::side`]).
-pub fn claude_code_side_file(path: &Path) -> Option<SideFile> {
+pub(crate) fn claude_code_side_file(path: &Path) -> Option<SideFile> {
     use crate::claude_code::side::SideFileKind;
     let (kind, session) = match SideFileKind::from_path(path)? {
         SideFileKind::Todos { session, .. } => (SideKind::TodoList, Some(session)),
@@ -385,7 +385,7 @@ pub fn ends_in(path: &Path, root: &str, pattern: &str) -> bool {
     })
 }
 
-pub const HERMES_ROOT: Root = Root {
+pub(crate) const HERMES_ROOT: Root = Root {
     env: Some("HERMES_HOME"),
     default: ".hermes",
 };

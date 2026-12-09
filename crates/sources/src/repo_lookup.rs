@@ -15,7 +15,7 @@ use std::path::Path;
 
 pub const ORIGIN: &str = "polylogue-repo-lookup";
 
-pub const LOCATIONS: &[&str] = &["polylogue/repo-lookup/*.json"];
+pub(crate) const LOCATIONS: &[&str] = &["polylogue/repo-lookup/*.json"];
 
 /// The document Polylogue writes: `{"path": …, "remote": …, …}`.
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {

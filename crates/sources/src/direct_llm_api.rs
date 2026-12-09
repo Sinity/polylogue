@@ -45,7 +45,7 @@ pub const ROOT: crate::origin::Root = crate::origin::Root {
     default: ".local/state/sinnix-llm",
 };
 /// The daily capture files, named after the directory (the lane).
-pub const LOCATIONS: &[&str] = &["*.jsonl"];
+pub(crate) const LOCATIONS: &[&str] = &["*.jsonl"];
 
 const ENVELOPE_SCHEMA: &str = "sinnix-capture-v1";
 
@@ -409,7 +409,7 @@ pub struct ParserState {
     stated: BTreeSet<String>,
 }
 
-pub struct DirectApi;
+pub(crate) struct DirectApi;
 
 impl Parser for DirectApi {
     type ParserState = ParserState;

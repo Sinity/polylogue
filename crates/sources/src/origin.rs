@@ -72,7 +72,7 @@ pub enum RecordedId {
 }
 
 /// Visits the local file paths written in a source record.
-pub type VisitLocalReferences =
+pub(crate) type VisitLocalReferences =
     fn(&polylogue_model::Json, &mut dyn FnMut(&str) -> std::io::Result<()>) -> std::io::Result<()>;
 
 /// Local files an origin's records refer to (images attached by path),
@@ -258,7 +258,7 @@ fn always(_: &Path) -> bool {
 
 impl Import {
     /// A file import never takes on its own; no export holds it.
-    pub const NOT_IMPORTED: Import = Import {
+    pub(crate) const NOT_IMPORTED: Import = Import {
         alone: StandaloneRule::No,
         member: None,
         holds_package: always,
@@ -314,7 +314,7 @@ pub static ROOT_SETTINGS: &[RootSetting] = &[crate::codex::database::SQLITE_HOME
 
 /// Where `root` lies, given the absolute directories the root variables
 /// name (`dirs`, by variable) and `home`.
-pub fn root_dir(
+pub(crate) fn root_dir(
     root: Root,
     home: &Path,
     dirs: &std::collections::BTreeMap<String, PathBuf>,
@@ -497,7 +497,7 @@ pub struct OriginSpec {
 }
 
 /// The side file at a path, or `None` when the file there is not one.
-pub type SideFileOf = fn(&Path) -> Option<crate::locations::SideFile>;
+pub(crate) type SideFileOf = fn(&Path) -> Option<crate::locations::SideFile>;
 
 /// Fetches an origin's files into its spool on an engine worker.
 pub struct Collector {
@@ -511,10 +511,11 @@ pub struct Collector {
 
 /// Whether the complete input bytes have reached the archive. In primary
 /// mode this means Sinex confirmed them, not only that the producer prepared them.
-pub type CollectorAcceptance<'a> =
+pub(crate) type CollectorAcceptance<'a> =
     dyn Fn(&Path, polylogue_model::BlobHash, u64) -> Result<bool, String> + 'a;
 
-pub type AdvanceCollector = fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) -> Result<(), String>;
+pub(crate) type AdvanceCollector =
+    fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) -> Result<(), String>;
 
 /// Configured directories a collector reads from and writes to.
 pub struct CollectorPaths<'a> {
@@ -540,7 +541,7 @@ pub struct ExportAssets {
 }
 
 /// Reads one sidecar member, handing each asset's metadata to the callback.
-pub type ReadSidecar = fn(
+pub(crate) type ReadSidecar = fn(
     &str,
     &mut dyn std::io::Read,
     &mut dyn FnMut(AssetMetadata) -> Result<(), String>,
