@@ -50,6 +50,10 @@ fn answer(
             serde_json::from_value(envelope.as_object_mut().unwrap().remove("caller").unwrap())
                 .unwrap();
         assert!(!caller.controlling_terminal);
+        assert_eq!(
+            envelope.as_object_mut().unwrap().remove("protocol"),
+            Some(polylogue_model::SOCKET_PROTOCOL.into())
+        );
         let request: command_surface::RunnableRequest = serde_json::from_value(envelope).unwrap();
         assert_eq!(request.deadline, expected_deadline);
         if request.operation == "rows" {
