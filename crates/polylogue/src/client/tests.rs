@@ -140,3 +140,57 @@ fn an_async_caller_that_cancels_hangs_up_its_connection() {
     );
     daemon.join().unwrap();
 }
+
+/// A call cancelled while the archive's daemon is still opening (its lock
+/// held, no socket yet) ends at once as cancelled, and the daemon that
+/// publishes its socket afterwards gets nothing from it (operations.md,
+/// the daemon).
+#[test]
+fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let address = Address {
+        archive: Archive::at(dir.path()),
+        socket: dir.path().join("daemon.sock"),
+    };
+    let request =
+        command_surface::RunnableRequest::new("status", serde_json::json!({}), "withdrawn-call");
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let answer = runtime
+        .block_on(async {
+            let target = Target::Daemon(address.clone());
+            let call = call_as_bounded(&target, &request, &cancelled, this_process(), None);
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancelled.cancel();
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                answer = call => answer,
+                () = cancel => unreachable!(),
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        answer.failure().and_then(|failure| failure.code.as_deref()),
+        Some("cancelled"),
+        "{answer:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call waited for a daemon that never listened"
+    );
+    // The daemon now publishes its socket: no connection from the call comes.
+    let listener = crate::socket::bind(&address.socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        listener.accept().map(|_| ()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
