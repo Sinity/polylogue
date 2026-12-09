@@ -761,7 +761,7 @@ fn finish(
                     .is_some_and(|worker| worker.problem(&thread.name).is_some())
         });
     }
-    let (gaps, notes) = polylogue_model::missing::sentences(&status.missing);
+    let (gaps, notes) = polylogue_model::missing::sentences(&headline::said_missing(&status));
     problems.extend(gaps);
     let mut answer = if problems.is_empty() {
         command_surface::Answer::ok(status)

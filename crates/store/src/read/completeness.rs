@@ -790,6 +790,12 @@ impl Reader<'_> {
         self.read_missing(contracts, false)
     }
 
+    /// Whether this index is still being filled from empty: it records why
+    /// it started empty until its first fill has finished.
+    pub fn index_filling(&self) -> Result<bool> {
+        Ok(crate::index::file::IndexStart::recorded(self.conn()?)?.is_some())
+    }
+
     /// Every stored file's state by origin, measured now: what status
     /// counts and what the writer stores in the run state.
     pub fn file_counts(&self, contracts: &[ParserContract]) -> Result<FileCounts> {

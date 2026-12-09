@@ -50,7 +50,17 @@ fn every_kind_has_one_plain_sentence() {
         ),
         (
             left(Missing::new(IndexBuilding), [3_900, 4_500]),
-            "there is no index to read yet: an empty one is being filled from the stored files, newest first (1 h 5 min to 1 h 15 min left)",
+            "the index is being filled from the stored files, newest first: this reply covers only the part indexed so far (1 h 5 min to 1 h 15 min left)",
+        ),
+        (
+            Missing {
+                reached: crate::Timestamp::parse_rfc3339("2026-12-02T11:53:18Z"),
+                ..left(
+                    Missing::counted(IndexBuilding, 118_733, false),
+                    [6_424, 9_259],
+                )
+            },
+            "the index is being filled from the stored files, newest first: sessions last active before 2 Dec 2026 11:53 UTC are not all in it yet (118,733 files left to parse; 1 h 48 min to 2 h 35 min left)",
         ),
     ];
     for (item, sentence) in cases {
@@ -99,4 +109,80 @@ fn time_left_reads_as_words() {
     assert_eq!(time_left([3_700, 3_700]), "about 1 h 2 min left");
     assert_eq!(time_left([3_134, 9_400]), "53 min to 2 h 37 min left");
     assert_eq!(time_left([1_200, 2_700]), "20 to 45 min left");
+}
+
+/// A reply carries one item for the stored files not parsed yet, and one
+/// for those with new lines, whatever their origins, each with the latest
+/// time left of those it stands for; status keeps them by origin
+/// (docs/query.md, Replies).
+#[test]
+fn a_reply_folds_the_files_of_every_origin_into_one_item() {
+    use MissingKind::*;
+    let by_origin = vec![
+        Missing::new(FoldersBeingChecked),
+        left(
+            Missing::files(FilesNotRead, "claude-code", 25_818),
+            [6_424, 9_259],
+        ),
+        left(Missing::files(NewLinesNotRead, "codex", 3), [6_424, 9_259]),
+        left(
+            Missing::files(FilesNotRead, "codex", 10_813),
+            [6_424, 9_259],
+        ),
+        left(
+            Missing::files(FilesNotRead, "hook-spool", 5_589),
+            [6_641, 15_438],
+        ),
+        left(Missing::files(FilesReadAgain, "gemini-cli", 26), [60, 120]),
+        Missing::counted(SessionDetails, 4_311, false),
+        Missing::counted(SearchText, 10_000, true),
+    ];
+    let said: Vec<String> = folded(by_origin.clone(), None)
+        .iter()
+        .map(Missing::sentence)
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "watched folders are still being checked for new files since the start; files not reached yet are not in this reply",
+            "42,220 files are stored but not parsed yet; they are being parsed now, newest first (1 h 51 min to 4 h 18 min left)",
+            "3 files have new lines not parsed yet; they are being parsed (1 h 48 min to 2 h 35 min left)",
+            "26 gemini-cli files are being parsed again by the updated gemini-cli reader; until then they show what the earlier reader found (1 to 2 min left)",
+            "titles, message counts and transcript lines of 4,311 sessions are still being computed; those sessions show without them",
+            "more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
+        ]
+    );
+
+    // While the index is filled from empty, one sentence stands for both
+    // kinds and says how far back the walk has reached.
+    let reached = crate::Timestamp::parse_rfc3339("2026-12-02T11:53:18Z");
+    let said: Vec<String> = folded(by_origin, Some(reached))
+        .iter()
+        .map(Missing::sentence)
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "watched folders are still being checked for new files since the start; files not reached yet are not in this reply",
+            "the index is being filled from the stored files, newest first: sessions last active before 2 Dec 2026 11:53 UTC are not all in it yet (42,223 files left to parse; 1 h 51 min to 4 h 18 min left)",
+            "26 gemini-cli files are being parsed again by the updated gemini-cli reader; until then they show what the earlier reader found (1 to 2 min left)",
+            "titles, message counts and transcript lines of 4,311 sessions are still being computed; those sessions show without them",
+            "more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
+        ]
+    );
+
+    // Before this run has counted the files, and before the walk has read
+    // a page, the fill is still said.
+    let said: Vec<String> = folded(vec![Missing::new(CountFromPreviousRun)], Some(None))
+        .iter()
+        .map(Missing::sentence)
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "the index is being filled from the stored files, newest first: this reply covers only the part indexed so far",
+            "the file counts are from before the restart; this run's count is still being made",
+        ]
+    );
+    assert!(folded(Vec::new(), None).is_empty());
 }

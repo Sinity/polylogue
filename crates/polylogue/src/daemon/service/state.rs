@@ -196,12 +196,10 @@ impl Daemon {
         let contracts = polylogue_engine::parser_contracts();
         let missing = reader.missing_during_catch_up(&contracts)?;
         let mut missing = self.missing_at(missing, &loop_status);
-        super::status::with_time_left(
-            &mut missing,
-            &polylogue_store::activity::stages(),
-            &self.status_snapshot.time_left(),
-        );
-        Ok(missing)
+        let stages = polylogue_store::activity::stages();
+        super::status::with_time_left(&mut missing, &stages, &self.status_snapshot.time_left());
+        let rebuilding = reader.index_filling()?.then(|| walk_reached(&stages));
+        Ok(polylogue_model::missing::folded(missing, rebuilding))
     }
 
     /// `missing` with what the index cannot count: the watched folders not
@@ -218,6 +216,21 @@ impl Daemon {
         }
         missing
     }
+}
+
+/// The activity time the running newest-first parse walk has reached, if
+/// it has read a page yet: how far back a reply says the index reaches
+/// while it is filled from empty.
+pub(crate) fn walk_reached(
+    stages: &[polylogue_store::activity::Stage],
+) -> Option<polylogue_model::Timestamp> {
+    stages.iter().find_map(|stage| {
+        if stage.name == polylogue_model::missing::stages::PARSING && stage.ended.is_none() {
+            stage.reached
+        } else {
+            walk_reached(&stage.children)
+        }
+    })
 }
 
 impl Daemon {

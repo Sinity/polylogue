@@ -27,6 +27,15 @@ pub(crate) fn query_outcome(
     } = answer;
     let (gaps, missing_notes) = polylogue_model::missing::sentences(missing);
     let mut notes = notes;
+    // While the index is rebuilt an empty answer covers only what it holds
+    // so far; the rebuild's own sentence says how far that reaches.
+    if outcome == crate::daemon::query::Outcome::Empty
+        && missing
+            .iter()
+            .any(|item| item.kind == polylogue_model::missing::MissingKind::IndexBuilding)
+    {
+        notes.push("nothing matched in the part of the archive indexed so far".to_owned());
+    }
     let degraded = !gaps.is_empty();
     notes.extend(gaps);
     notes.extend(missing_notes);

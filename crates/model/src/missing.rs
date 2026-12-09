@@ -42,7 +42,10 @@ stored_names! {
         SearchText => "search_text",
         /// Live session states being replayed after an upgrade.
         LiveStates => "live_states",
-        /// No index can be read: an empty one is being filled.
+        /// The index started empty (a new archive, or a version whose
+        /// base or parse tables changed) and is being filled from the
+        /// stored files, newest first. It stands in a reply for the
+        /// stored files not parsed yet, of every origin.
         IndexBuilding => "index_building",
     }
 }
@@ -64,6 +67,12 @@ pub struct Missing {
     /// equal for a steady rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_seconds: Option<[u64; 2]>,
+    /// For [`MissingKind::IndexBuilding`]: the activity time the
+    /// newest-first walk has reached. Every session last active after it
+    /// is parsed or queued; of those last active before it, not all are
+    /// in the index yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<crate::Timestamp>,
 }
 
 impl Missing {
@@ -74,6 +83,7 @@ impl Missing {
             count: None,
             at_least: false,
             left_seconds: None,
+            reached: None,
         }
     }
 
@@ -163,9 +173,30 @@ impl Missing {
                 many("texts")
             ),
             LiveStates => "live session states are being replayed after the upgrade; a running session can show as finished for a few seconds".to_owned(),
-            IndexBuilding => format!(
-                "there is no index to read yet: an empty one is being filled from the stored files, newest first{left}"
-            ),
+            IndexBuilding => {
+                let mut said = Vec::new();
+                if self.count.is_some() {
+                    said.push(format!("{} left to parse", files_of(None, n)));
+                }
+                if let Some(left) = self.left_seconds {
+                    said.push(time_left(left));
+                }
+                format!(
+                    "the index is being filled from the stored files, newest first: {}{}",
+                    match self.reached {
+                        Some(reached) => format!(
+                            "sessions last active before {} are not all in it yet",
+                            utc_minute(reached)
+                        ),
+                        None => "this reply covers only the part indexed so far".to_owned(),
+                    },
+                    if said.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", said.join("; "))
+                    }
+                )
+            }
         }
     }
 
@@ -189,6 +220,56 @@ pub fn is_side_file_origin(origin: &str) -> bool {
 /// Whether a reply with these items is degraded: some item is not a note.
 pub fn degrades(missing: &[Missing]) -> bool {
     missing.iter().any(|item| !item.is_note())
+}
+
+/// `missing` as a reply carries it: the stored files not parsed yet, or
+/// whose new lines are not, become one item of each kind whatever their
+/// origins, and while the index is being filled from empty (`filling`,
+/// with the activity time its walk has reached) one
+/// [`MissingKind::IndexBuilding`] item stands for both, there even before
+/// this run has counted the files. Each folded item takes the latest time left of
+/// those it stands for, soonest and latest bound apart. `status` keeps the
+/// items by origin.
+pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) -> Vec<Missing> {
+    use MissingKind::*;
+    let mut out: Vec<Missing> = Vec::with_capacity(missing.len());
+    for item in missing {
+        let kind = match item.kind {
+            FilesNotRead | NewLinesNotRead if filling.is_some() => IndexBuilding,
+            kind @ (FilesNotRead | NewLinesNotRead) => kind,
+            _ => {
+                out.push(item);
+                continue;
+            }
+        };
+        match out.iter_mut().find(|folded| folded.kind == kind) {
+            Some(folded) => {
+                folded.count = Some(folded.count.unwrap_or(0) + item.count.unwrap_or(0));
+                folded.left_seconds = match (folded.left_seconds, item.left_seconds) {
+                    (Some([s, l]), Some([s2, l2])) => Some([s.max(s2), l.max(l2)]),
+                    (one, other) => one.or(other),
+                };
+            }
+            None => out.push(Missing {
+                kind,
+                origin: None,
+                reached: filling.flatten().filter(|_| kind == IndexBuilding),
+                ..item
+            }),
+        }
+    }
+    if let Some(reached) = filling
+        && !out.iter().any(|item| item.kind == IndexBuilding)
+    {
+        out.insert(
+            0,
+            Missing {
+                reached,
+                ..Missing::new(IndexBuilding)
+            },
+        );
+    }
+    out
 }
 
 /// The sentences of the items that degrade a reply, and of its notes.
@@ -250,6 +331,14 @@ fn files_of(origin: Option<&str>, n: u64) -> String {
         Some(origin) => format!("{} {origin} {noun}", thousands(n)),
         None => format!("{} {noun}", thousands(n)),
     }
+}
+
+/// `2 Dec 2026 11:53 UTC`: a reply's sentences are composed without the
+/// reader's zone, so the time says its own.
+fn utc_minute(at: crate::Timestamp) -> String {
+    jiff::Timestamp::from_millisecond(at.unix_ms())
+        .map(|at| at.strftime("%-d %b %Y %H:%M UTC").to_string())
+        .unwrap_or_default()
 }
 
 /// A count with thousands separators.

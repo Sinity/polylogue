@@ -84,12 +84,24 @@ fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
         drop(lock);
         let env = crate::Fixture::new(&root, &home, &dir.path().join("config"));
         let _daemon = start_daemon(&env);
-        let status = wait_status(&env, |s| {
-            s["index"]["installed"]["state"] == "current" && s["store"]["index_start"].is_object()
+        // The empty home fills at once, and the record of why the index
+        // started empty goes when the fill ends (docs/operations.md, What
+        // it shows); the log keeps why.
+        wait_status(&env, |s| {
+            s["index"]["installed"]["state"] == "current" && s["store"]["index_start"].is_null()
         });
+        let logged = json(&cli(&env, &["--json", "status", "--log"]));
+        let started: Vec<&str> = logged["recent_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|record| record["text"].as_str())
+            .filter(|text| text.starts_with("index: starting an empty index"))
+            .collect();
         assert_eq!(
-            status["store"]["index_start"]["kind"], "tables_changed",
-            "{change}: {status}"
+            started,
+            ["index: starting an empty index: its base or parse tables changed in this version"],
+            "{change}"
         );
         let conn = rusqlite::Connection::open(archive.index_db()).unwrap();
         let marker: Option<String> = conn
