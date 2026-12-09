@@ -6,7 +6,11 @@
 //! thread and the files are written in parallel. It then asks the writer to
 //! settle the queue rows its entries answer
 //! ([`crate::text_rows::settle_entries`]): the writer is the one connection
-//! that writes the index.
+//! that writes the index. It goes on to its next batch without waiting for
+//! that answer, up to [`SETTLES_IN_FLIGHT`] unanswered: the writer settles
+//! in its next turn, and a turn can wait behind a commit or a copy of the
+//! index log for seconds, so a thread that waited for every answer spent
+//! nearly all its time waiting.
 
 use super::*;
 use crate::text_rows::{FIRST_SEARCH_KEY, LAST_SEARCH_KEY, SearchKey};
@@ -63,6 +67,13 @@ impl FenceReply {
     }
 }
 
+/// Settle requests a search thread sends before it waits for the oldest
+/// answer. The writer takes every request waiting at its turn together, so
+/// this bounds what a thread has written to its file and not yet settled
+/// (a batch is up to [`crate::text_rows::SEARCH_BYTES`] of text), not the
+/// writer's turns.
+const SETTLES_IN_FLIGHT: usize = 4;
+
 /// One file thread's handle.
 struct FileThread {
     wake: Option<SyncSender<()>>,
@@ -94,6 +105,7 @@ impl Search {
                 stop: stop.clone(),
                 cache_mib,
                 opened: None,
+                settling: std::collections::VecDeque::new(),
             };
             let handle =
                 polylogue_model::spawn_named(format!("polylogue-search-{file}"), move || {
@@ -175,6 +187,8 @@ struct Worker {
     /// The index read connection, the file's write connection and its
     /// page size.
     opened: Option<(Connection, Connection, u64)>,
+    /// Answers to settle requests sent and not yet received, oldest first.
+    settling: std::collections::VecDeque<Receiver<Result<u64>>>,
 }
 
 impl Worker {
@@ -217,10 +231,22 @@ impl Worker {
                     Ok(None) => {
                         // The end: a walk that started from the first row
                         // found nothing more; one that started further on
-                        // goes back for what a later write left behind it.
-                        more = after.take().is_some() && !settles_open();
+                        // goes back for what a later write left behind it,
+                        // once what it wrote is settled, so it does not
+                        // read those entries again.
+                        match self.settled() {
+                            Ok(()) => more = after.take().is_some() && !settles_open(),
+                            Err(error) => {
+                                after = None;
+                                more = false;
+                                if !matches!(error, StoreError::WriterGone) {
+                                    crate::log!(warning, "search thread {}: {error}", self.file);
+                                }
+                            }
+                        }
                     }
                     Err(error) => {
+                        let _ = self.settled();
                         after = None;
                         more = false;
                         if !matches!(error, StoreError::WriterGone | StoreError::ScopeChanged) {
@@ -268,17 +294,35 @@ impl Worker {
         Ok(())
     }
 
-    fn finish(&self, fence: &Fence) -> Result<()> {
+    fn finish(&mut self, fence: &Fence) -> Result<()> {
+        // What earlier walks wrote is settled first: a batch here reads the
+        // queue rows those settles answer.
+        self.settled()?;
         // Walk the prefix present at the writer's boundary. New work above
         // `through`, or requeued behind this cursor, belongs to later catch-up.
         let mut after = FIRST_SEARCH_KEY;
         while let Some(next) = self.batch(after, fence.through)? {
             after = next;
         }
-        Ok(())
+        self.settled()
     }
 
-    fn batch(&self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
+    /// Waits for every settle request sent; the first failure.
+    fn settled(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        while let Some(answer) = self.settling.pop_front() {
+            let answered = answer
+                .recv()
+                .map_err(|_| StoreError::WriterGone)
+                .and_then(|settled| settled.map(|_| ()));
+            if result.is_ok() {
+                result = answered;
+            }
+        }
+        result
+    }
+
+    fn batch(&mut self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
         self.stop.check()?;
         let (index, file, page) = self.opened.as_ref().expect("search index was opened");
         let kind = if through == LAST_SEARCH_KEY {
@@ -314,10 +358,18 @@ impl Worker {
                 self.file
             );
         }
+        let (reply, answer) = sync_channel(1);
         self.queue
-            .ask(|reply| IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
+            .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))
+            .map_err(|_| StoreError::WriterGone)?;
+        self.settling.push_back(answer);
         // A later commit that overtook this read leaves its queue row for
         // ordinary catch-up. It cannot keep the older request here.
+        if self.settling.len() > SETTLES_IN_FLIGHT
+            && let Some(oldest) = self.settling.pop_front()
+        {
+            oldest.recv().map_err(|_| StoreError::WriterGone)??;
+        }
         Ok(Some(last))
     }
 }
