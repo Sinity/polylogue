@@ -107,7 +107,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
                 &["--json", "import", imported_path.to_str().unwrap()],
             );
             let _ = import_report(&result);
-            let imported = cli(
+            let imported = query_rows(
                 &second_env,
                 &[
                     "--json",
@@ -116,8 +116,6 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
                     "events",
                 ],
             );
-            assert!(imported.status.success(), "{imported:?}");
-            let imported = listing(json(&imported));
             assert_eq!(imported["count"], 1);
             assert_ne!(imported["rows"][0]["input"], row["input"]);
             assert_eq!(imported["rows"][0]["source"], "polylogue-bundle");
@@ -369,12 +367,10 @@ fn hermes_atif_documents_preserve_roles_unknown_media_and_ordered_parts() {
     let _daemon = start_daemon(&env);
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
     let _ = import_report(&imported);
-    let listed = cli(
+    let listed = query_rows(
         &env,
         &["--json", "documents where origin:hermes | sort by id"],
     );
-    assert!(listed.status.success(), "{listed:?}");
-    let listed = listing(json(&listed));
     assert_eq!(listed["count"], 2);
     for row in listed["rows"].as_array().unwrap() {
         let reference = format!("document:{}", row["id"].as_str().unwrap());
