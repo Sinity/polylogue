@@ -24,13 +24,13 @@ GitHub runs these jobs in parallel. On a pull request it runs `lint`, `nix` and 
 
 | Job | Command |
 |---|---|
-| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. |
+| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. On a pull request and a staging commit, `cargo xtask schema-history --base REV` checks that the recorded schema does not go back from master ([archive](archive.md#how-the-stored-layout-changes)). |
 | `test-build` | `cargo xtask test-archive FILE` builds the suite once. The checkout launcher test runs on this runner because it invokes Cargo. |
 | `test` | Nextest runs four hash partitions from that archive. |
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
 
-A pull request's jobs run on GitHub's merge commit. Clippy covers every target, so tests type-check, but no test runs. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. The staging commit holds the batch's exact tree on master's tip and runs everything. When it is green the queue posts the commit status `check` on each member's head; its description names the merged tree and the staging commit, and its link is the run. A new head starts without it. To see the full suite on a head before it is ready, dispatch it: `gh workflow run check.yml --ref BRANCH -f rev=HEAD` runs every job on that exact commit, titled `Full check of HEAD`, with the result `full check of the head`. It tests that commit, not a merge with master, so it never counts as `check`. `gh run list -w check.yml -e workflow_dispatch -b BRANCH` finds it.
+A pull request's jobs run on GitHub's merge commit. Clippy covers every target, so tests type-check, but no test runs. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. The staging commit holds the batch's exact tree on master's tip and runs everything. When it is green the queue posts the commit status `check` on each member's head; its description names the merged tree and the staging commit, and its link is the run. A new head starts without it. To see the full suite on a head before it is ready, dispatch it: `gh workflow run check.yml --ref BRANCH -f rev=HEAD` runs every job on that exact commit, titled `Full check of HEAD`, with the result `full check of the head`. It tests that commit, not a merge with master, so it never counts as `check`. A `rev` that is not the tip of the dispatched branch is refused. `gh run list -w check.yml -e workflow_dispatch -b BRANCH` finds it.
 
 On a master push, `check` links to the successful staging attempt when its final pull request and Git tree match the push. Direct pushes, different trees and unavailable results run every check. Master still runs lint and publishes the shared build cache for subsequent runs.
 

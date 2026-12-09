@@ -140,7 +140,7 @@ So a change to a schema file is one of two things: an addition appended to the a
 cargo test -p polylogue-store --lib --features fixture -- --ignored --exact schema::tests::evolution::record_the_schema_snapshot
 ```
 
-The recorder appends a snapshot only when the declarations or their numbers change. A snapshot whose index no deployment still holds may be retired; copy any SQL it supplied to the first remaining snapshot that needs it so that layout stays the same.
+The recorder appends a snapshot only when the declarations or their numbers change. A snapshot whose index no deployment still holds may be retired; copy any SQL it supplied to the first remaining snapshot that needs it so that layout stays the same. The history only moves forward: the newest recorded snapshot is never removed, and no format number or rule version goes down. `cargo xtask schema-history --base REV` checks that against master on every pull request and staging commit.
 
 ## Parsing
 
