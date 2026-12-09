@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 pub(crate) struct FileCapture {
     pub path: PathBuf,
-    pub origin: &'static OriginSpec,
     pub input: InputKey,
     pub facts: FileFacts,
     /// The file is being written now: its commit is not held for others.
@@ -26,6 +25,11 @@ pub(crate) struct FileCapture {
     pub framing: Framing,
     /// The serving writer, whose archive half commits the bytes.
     pub context: crate::source_read::SourceReadContext,
+    /// For an origin whose records name local files: they are collected
+    /// from each range before its commit.
+    pub references: Option<crate::local_files::ReferenceCapture>,
+    /// What collecting them read and stored.
+    pub collected: crate::local_files::ReferenceCounts,
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +51,6 @@ impl Framing {
 
 pub(crate) struct CapturedFile {
     pub file: FileCapture,
-    pub from: u64,
     pub read: u64,
     pub stored: u64,
     pub times: CaptureTimes,
@@ -145,7 +148,6 @@ impl FileWork {
         times.worker_seconds = self.began.elapsed().as_secs_f64();
         CapturedFile {
             file: self.file,
-            from: self.from,
             read: self.read,
             stored: self.stored,
             times,
@@ -314,6 +316,16 @@ impl FileCapture {
                     self.read_range(archive, &context.blobs, from, end, times)?;
                 times.range_read_seconds += started.elapsed().as_secs_f64();
                 *read += bytes.len() as u64;
+                if let Some(references) = &self.references {
+                    references.collect(
+                        context,
+                        &self.input.id,
+                        self.chain,
+                        from,
+                        bytes.as_slice(),
+                        &mut self.collected,
+                    )?;
+                }
                 let (blob, files) = time(TimedStage::Store, || {
                     if matches!(self.framing, Framing::Document)
                         && from == 0

@@ -79,7 +79,7 @@ Ignored: `.credentials.json`, `.claude.json`, `mcp-needs-auth-cache.json` (secre
 | `attachments/**`, `shell_snapshots/**`, `ambient-suggestions/**` | attachments, context documents |
 | files named by `local_images` in a rollout line | attachment bytes, read when the line is observed; the opened descriptor must be a regular file, and a nonregular source is reported unreadable without waiting for a pipe writer ([sessions.md](sessions.md#attachments)) |
 
-The capture that stores a rollout's new bytes also notes the local files those bytes name, and collects them as soon as the bytes are committed: it reads the bytes it stored, never parsed rows, so a file named in a line is collected while it still exists however far behind parsing is. A missing or unreadable path is tried again when the rollout next grows or at the next walk. Parsing a rollout never reads other files.
+The capture that stores a rollout's new bytes also notes the local files those bytes name, and collects them before it hands the bytes to the writer: it reads the bytes it is storing, never parsed rows, so a file named in a line is collected while it still exists however far behind parsing is, and a crash before the commit repeats the capture and the collection together. A missing or unreadable path is tried again when the rollout next grows or at the next walk. Parsing a rollout never reads other files.
 
 A rollout whose first complete record does not state a session ID is kept under its location and reported as refused. Its bytes and the refusal remain available after the source disappears. An incomplete first record waits for another read when the file grows.
 

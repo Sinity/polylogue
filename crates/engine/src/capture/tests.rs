@@ -103,10 +103,6 @@ fn a_files_failure_ends_when_a_look_no_longer_finds_the_file() {
     }
     engine
         .capture
-        .retries
-        .failed(About::References(goes.clone()), failure("references"), None);
-    engine
-        .capture
         .failed("a step", failure("a step"), &mut report);
 
     std::fs::remove_file(&goes).unwrap();
@@ -153,7 +149,6 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
         let known = &engine.capture.locations[&path];
         let file = crate::file_capture::FileCapture {
             path: path.clone(),
-            origin,
             input: crate::parse::input_key(known.input_id.clone(), origin, false),
             facts,
             at_once: true,
@@ -165,6 +160,8 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
             chunk: 64,
             framing: crate::file_capture::Framing::Ranges,
             context: engine.capture.source_read_context(&path, origin.name),
+            references: None,
+            collected: Default::default(),
         };
         let mut captured = crate::file_capture::FileWork::new(file).finish(None);
         captured.result = Err(std::io::Error::new(kind, "a read that failed").into());
@@ -204,7 +201,7 @@ fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
     let (mut engine, _lock) = engine_of(&home);
     let mut report = Report::default();
     let mut phases = crate::run::Phases::unseen();
-    engine.capture.load(&mut report, &mut phases).unwrap();
+    engine.capture.load(&mut phases).unwrap();
     engine.capture.walk();
     engine.capture.look(&mut report, &mut phases).unwrap();
     assert!(engine.capture.walked.is_some());
@@ -239,7 +236,6 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
     let known = &engine.capture.locations[&path];
     let file = crate::file_capture::FileCapture {
         path: path.clone(),
-        origin,
         input: crate::parse::input_key(known.input_id.clone(), origin, false),
         facts,
         at_once: true,
@@ -251,6 +247,8 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
         chunk: 64,
         framing: crate::file_capture::Framing::Ranges,
         context: engine.capture.source_read_context(&path, origin.name),
+        references: None,
+        collected: Default::default(),
     };
     let captured = crate::file_capture::FileWork::new(file)
         .finish(Some(crate::pool::Cut::Panicked("a defect".into())));

@@ -1,6 +1,14 @@
 use super::*;
 use crate::import::tests::engine;
 use polylogue_testkit::ClaudeHome;
+
+fn codex_references(engine: &Engine) -> ReferenceCapture {
+    ReferenceCapture::of(
+        polylogue_sources::origin::by_name("codex").unwrap(),
+        &engine.config,
+    )
+    .unwrap()
+}
 #[test]
 fn recorded_directory_captures_original_assets_and_reports_missing_and_unresolved_references() {
     let w = ClaudeHome::new();
@@ -88,7 +96,9 @@ fn every_reference_after_four_thousand_is_still_reported() {
     }
 }
 
-fn commit_rollout_before_reference_capture(engine: &mut Engine, path: &Path) -> String {
+/// Captures a rollout on the caller's thread up to the writer's answer, as
+/// a worker does: what the capture loop does with the result never runs.
+fn commit_rollout(engine: &mut Engine, path: &Path) -> String {
     let found = crate::collect::FoundFile {
         path: path.to_path_buf(),
         origin: polylogue_sources::origin::by_name("codex").unwrap(),
@@ -116,8 +126,12 @@ fn commit_rollout_before_reference_capture(engine: &mut Engine, path: &Path) -> 
     input
 }
 
+/// The local files a rollout's records name are collected before its bytes
+/// are committed: a process killed once the commit is answered, before the
+/// capture loop hears of it, has them, and the next start parses the chain
+/// without reading the source again.
 #[test]
-fn reopen_observes_local_references_after_raw_commit_before_parse() {
+fn a_rollouts_local_files_are_collected_before_its_commit() {
     for remove_source in [false, true] {
         let w = ClaudeHome::new();
         let dir = w.home.join(".codex/sessions");
@@ -130,12 +144,12 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
         {
             let (mut e, _lock) = engine(&w, 64);
             assert_eq!(
-                commit_rollout_before_reference_capture(&mut e, &path),
+                commit_rollout(&mut e, &path),
                 "codex:rollout:interrupted-native@test-machine"
             );
             assert_eq!(
                 w.count("SELECT count(*) AS n FROM inputs.input WHERE origin='codex-local-file'"),
-                0
+                1
             );
         }
         if remove_source {
@@ -153,6 +167,15 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
             r.stored_range(&id, progress.chain, 0, progress.stored, &e.blobs)
                 .unwrap(),
             b"image after commit boundary"
+        );
+        assert_eq!(
+            w.count("SELECT count(*) AS n FROM inputs.input WHERE origin='codex-local-file'"),
+            1
+        );
+        assert_eq!(
+            w.count("SELECT count(*) AS n FROM session WHERE id='codex:interrupted-native'"),
+            1,
+            "the chain is parsed"
         );
     }
 }
@@ -176,10 +199,14 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     {
         let (mut e, _lock) = engine(&w, 64);
         assert_eq!(
-            commit_rollout_before_reference_capture(&mut e, &path),
+            commit_rollout(&mut e, &path),
             "codex:rollout:no-sources-native@test-machine"
         );
     }
+    let collected = "SELECT count(*) AS n FROM inputs.input WHERE origin IN ('codex-local-file','tool-context')";
+    // The file and the manifest of what the rollout names.
+    assert_eq!(w.count(collected), 2);
+    std::fs::remove_file(&image).unwrap();
     let (mut e, _lock) = engine(&w, 64);
     e.config.captures = false;
     let before = polylogue_store::writer::record();
@@ -195,18 +222,13 @@ fn a_loop_without_sources_reads_no_referenced_file() {
         w.count("SELECT count(*) AS n FROM inputs.input WHERE id='codex:rollout:no-sources-native@test-machine'"),
         1
     );
-    assert_eq!(
-        w.count(
-            "SELECT count(*) AS n FROM inputs.input WHERE origin IN ('codex-local-file','tool-context')"
-        ),
-        0
-    );
+    assert_eq!(w.count(collected), 2);
 }
 
 #[test]
 fn regular_local_files_keep_binary_bytes_empty_files_and_descriptor_facts() {
     let home = ClaudeHome::new();
-    let (mut engine, _lock) = engine(&home, 64);
+    let (engine, _lock) = engine(&home, 64);
     for (name, bytes) in [
         ("binary", b"original\0bytes\xff".as_slice()),
         ("empty", b"".as_slice()),
@@ -217,14 +239,13 @@ fn regular_local_files_keep_binary_bytes_empty_files_and_descriptor_facts() {
         let link = home.dir.path().join(format!("{name}-link"));
         std::os::unix::fs::symlink(&path, &link).unwrap();
         for reference in [&path, &link] {
-            let mut pass = Report::default();
-            let id = engine
-                .capture
-                .capture_local_file(reference, &mut pass)
+            let mut counts = ReferenceCounts::default();
+            let id = Collector::new(&codex_references(&engine), &engine.worker_context())
+                .capture_local_file(reference, &mut counts)
                 .unwrap()
                 .unwrap();
             assert_eq!(id, polylogue_model::BlobHash::of(bytes).to_string());
-            assert_eq!(pass.bytes_read, bytes.len() as u64);
+            assert_eq!(counts.read, bytes.len() as u64);
             let reader = engine.reads.reader().unwrap();
             let progress = reader.latest_chain(&id).unwrap().unwrap();
             assert_eq!(
@@ -251,21 +272,19 @@ fn fifo_local_reference_child() {
         return;
     };
     let home = ClaudeHome::new();
-    let (mut engine, _lock) = engine(&home, 64);
+    let (engine, _lock) = engine(&home, 64);
     let row = serde_json::json!({"local_images":[PathBuf::from(path)]});
-    let mut pass = Report::default();
-    engine
-        .capture
-        .capture_local_files(
+    let mut counts = ReferenceCounts::default();
+    Collector::new(&codex_references(&engine), &engine.worker_context())
+        .scan(
             std::io::Cursor::new(format!("{row}\n")),
-            polylogue_sources::codex::LOCAL_REFERENCES,
             0,
             &mut || Ok(None),
             "fifo-source",
-            &mut pass,
+            &mut counts,
         )
         .unwrap();
-    assert_eq!(pass.bytes_read, 0);
+    assert_eq!(counts.read, 0);
     let reader = engine.reads.reader().unwrap();
     assert_eq!(
         reader
@@ -422,15 +441,14 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
         image,
     ];
     let text = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
-    let (mut e, _lock) = engine(&w, 64);
-    e.capture
-        .capture_local_files(
+    let (e, _lock) = engine(&w, 64);
+    Collector::new(&codex_references(&e), &e.worker_context())
+        .scan(
             std::io::Cursor::new(text.into_bytes()),
-            polylogue_sources::codex::LOCAL_REFERENCES,
             0,
             &mut || Ok(None),
             "cwd-tracking",
-            &mut Report::default(),
+            &mut ReferenceCounts::default(),
         )
         .unwrap();
     let r = e.reads.reader().unwrap();
