@@ -5,7 +5,7 @@ use polylogue_query::filter::Filter;
 use polylogue_query::transform_spans::{TransformSpan, TransformSpanKind};
 
 mod order;
-mod tool_failures;
+mod summary_counts;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RowSource {
@@ -327,11 +327,19 @@ impl<'a> Compiler<'a> {
         };
         let source_end = first;
         let first = first + read.stages;
-        let grouped_failures = purpose.answer
+        // A count a session summary holds reads it, for any spelling of
+        // that count.
+        let summary_count = if purpose.answer
             && preset.is_none()
             && bound.source_condition.is_none()
             && selection.stages_from == first
-            && self.opts.fields.is_empty();
+            && self.opts.fields.is_empty()
+            && let Some(stage) = selection.stages.first()
+        {
+            self.summary_count(selection, &query.transforms[stage.transforms.clone()])
+        } else {
+            None
+        };
         // The stages read the selection's rows whole.
         let purpose = RowPurpose {
             answer: false,
@@ -359,23 +367,9 @@ impl<'a> Compiler<'a> {
             .cloned()
             .collect();
         let mut stages = remaining.as_slice();
-        if grouped_failures
-            && compiler.params.is_empty()
-            && let Some((stage, remaining)) = stages.split_first()
-            && let Some((keys, aggregates, at)) =
-                tool_failures::grouping(selection, &query.transforms[stage.transforms.clone()])
-        {
-            relation.program.derived_mut().rows = tool_failures::rows();
-            compiler.relation_aggregate(
-                &mut relation,
-                Some(keys),
-                aggregates,
-                at,
-                "sum(r._failure_count)",
-            )?;
-            relation.program.derived_mut().count = None;
-            relation.program.derived_mut().members = None;
-            stages = remaining;
+        if let Some(counting) = &summary_count {
+            compiler.summary_count_rows(&mut relation, counting)?;
+            stages = &stages[1..];
         }
         compiler.finish_relations(bound, stages, relation, bound.source_condition.as_ref())
     }

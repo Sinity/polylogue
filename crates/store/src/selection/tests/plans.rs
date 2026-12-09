@@ -365,12 +365,35 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
     ).unwrap(), 1);
     drop(index);
 
+    // Whatever the outcome asked for, or none: calls with a result seek a
+    // range of times and calls without one are read beside them.
+    for (query, index, expected) in [
+        (
+            "tool_calls where since:1970-01-01T00:00:05Z",
+            "INDEX tool_call_result_time",
+            &["unpaired", "coarse", "recent", "ok"][..],
+        ),
+        (
+            "tool_calls where since:1970-01-01T00:00:05Z outcome:ok",
+            "INDEX tool_call_outcome_time",
+            &["ok"][..],
+        ),
+    ] {
+        let steps = page_plan(&fixture, query);
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains(index) && step.contains("at>?")),
+            "{query}: {steps:#?}"
+        );
+        assert_eq!(ids(&fixture, query, "command"), expected, "{query}");
+    }
     let query = "tool_calls where outcome:error since:1970-01-01T00:00:05Z";
     let steps = page_plan(&fixture, query);
     assert!(
         steps
             .iter()
-            .any(|step| step.contains("INDEX tool_call_failure_time") && step.contains("at>?")),
+            .any(|step| step.contains("INDEX tool_call_outcome_time") && step.contains("at>?")),
         "{steps:#?}"
     );
 

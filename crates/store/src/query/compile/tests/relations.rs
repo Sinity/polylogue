@@ -89,54 +89,115 @@ fn a_grouped_row_count_reads_the_selected_relation_once() {
     );
 }
 
+/// A count of failed calls narrowed by session conditions reads the tool
+/// failures summary for current sessions and the calls of pending ones, in
+/// every spelling, and answers what the calls themselves answer.
 #[test]
-fn grouped_failures_agree_with_calls_for_current_and_pending_sessions() {
+fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     use polylogue_model::{Block, ToolOutcome};
 
     let mut fixture = WriterArchive::new();
-    for (id, tool) in [
-        ("named", Some("Shell")),
-        ("unnamed", None),
-        ("hidden", Some("Shell")),
+    for (id, repo, tool, failures) in [
+        ("named", "east", Some("Shell"), 2),
+        ("unnamed", "east", None, 1),
+        ("west", "west", Some("Read"), 1),
+        ("hidden", "west", Some("Shell"), 1),
     ] {
         let session = format!("claude-code:{id}");
-        let mut call = shell_block("call", "exit 1");
-        if let Block::ToolCall { tool: name, .. } = &mut call {
-            *name = tool.map(str::to_owned);
+        let mut messages = vec![];
+        for n in 0..failures {
+            let call_id = format!("call-{n}");
+            let mut call = shell_block(&call_id, "exit 1");
+            if let Block::ToolCall { tool: name, .. } = &mut call {
+                *name = tool.map(str::to_owned);
+            }
+            messages.push(message_in(
+                &session,
+                &format!("{session}-call-{n}"),
+                Role::Assistant,
+                10 * n + 1,
+                vec![call],
+            ));
+            messages.push(message_in(
+                &session,
+                &format!("{session}-result-{n}"),
+                Role::User,
+                10 * n + 2,
+                vec![result_block(
+                    &call_id,
+                    ToolOutcome::Error { reason: None },
+                    "failure",
+                )],
+            ));
         }
-        fixture.write_session(
-            session_of(&session),
-            vec![
-                message_in(
-                    &session,
-                    &format!("{session}-call"),
-                    Role::Assistant,
-                    1,
-                    vec![call],
-                ),
-                message_in(
-                    &session,
-                    &format!("{session}-result"),
-                    Role::User,
-                    2,
-                    vec![result_block(
-                        "call",
-                        ToolOutcome::Error { reason: None },
-                        "failure",
-                    )],
-                ),
-            ],
-        );
+        let placed = Session {
+            repo: Some(repo.into()),
+            ..session_of(&session)
+        };
+        fixture.write_session(placed, messages);
     }
     fixture.note("hidden", None, None, "session:claude-code:hidden");
-    let text = "tool_calls where outcome:error | group by tool | count";
-    let program = compile(text, &opts(&[])).unwrap();
-    assert!(program.rows().contains("tool_error_counts"));
-    let direct = "tool_calls where outcome:error | fields tool | group by tool | count";
-    let expected = rows(&fixture, direct);
-    assert_eq!(expected.len(), 2);
-    assert!(expected.iter().all(|row| row["count"] == 1));
-    assert_eq!(rows(&fixture, text), expected);
+    // Each count in two spellings the summary answers, and the same count
+    // with a condition no summary holds, which reads the calls.
+    let questions = [
+        (
+            "tool_calls where outcome:error | group by tool | count",
+            "tool_calls | where outcome:error | group by tool | agg count()",
+        ),
+        (
+            "tool_calls where outcome:error repo:east | group by tool | count",
+            "tool_calls where repo:east outcome:error | group by tool | agg count()",
+        ),
+        (
+            "tool_calls where outcome:error | group by tool, repo | agg count() as n",
+            "tool_calls where (outcome:error) | group by tool, session.repo | agg count() as n",
+        ),
+        (
+            "tool_calls where outcome:error hidden:* | group by repo | count",
+            "tool_calls where hidden:* outcome:error | group by session.repo | count",
+        ),
+        (
+            "tool_calls where outcome:error NOT repo:west | count",
+            "tool_calls where NOT session.repo:west outcome:error | agg count()",
+        ),
+    ];
+    let calls = |text: &str| {
+        text.replacen(
+            "outcome:error",
+            "outcome:error (outcome:error OR outcome:ok)",
+            1,
+        )
+    };
+    let spellings: Vec<&str> = questions.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let mut expected = vec![];
+    for text in &spellings {
+        assert!(
+            compile(text, &opts(&[]))
+                .unwrap()
+                .rows()
+                .contains("tool_error_counts"),
+            "{text}"
+        );
+        assert!(
+            !compile(&calls(text), &opts(&[]))
+                .unwrap()
+                .rows()
+                .contains("tool_error_counts")
+        );
+        let answer = rows(&fixture, &calls(text));
+        assert!(!answer.is_empty(), "{text}");
+        assert_eq!(rows(&fixture, text), answer, "{text}");
+        expected.push(answer);
+    }
+    assert_eq!(
+        expected[0],
+        [
+            json!({"tool":"Shell", "count":2}),
+            json!({"tool":null, "count":1}),
+            json!({"tool":"Read", "count":1})
+        ]
+    );
+    // A pending session's stored counts are not read: its calls are.
     fixture.writer.stop();
     let writer = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     writer
@@ -146,7 +207,9 @@ fn grouped_failures_agree_with_calls_for_current_and_pending_sessions() {
          UPDATE session SET tool_error_counts='[[\"Shell\",100]]' WHERE id='claude-code:named';",
         )
         .unwrap();
-    assert_eq!(rows(&fixture, text), expected);
+    for (text, answer) in spellings.iter().zip(&expected) {
+        assert_eq!(&rows(&fixture, text), answer, "{text}");
+    }
 }
 
 #[test]
