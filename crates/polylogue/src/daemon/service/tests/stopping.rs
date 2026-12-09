@@ -187,13 +187,13 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
             .filter(|id| !reader.messages(id, false).unwrap().is_empty())
             .collect();
         // Until this run has counted the stored files, the counts are the
-        // ones stored before the restart.
+        // ones stored before the restart. The index fills from empty, so
+        // one item stands for the files not parsed yet (docs/query.md,
+        // Replies).
         let counted = |missing: &[Missing]| {
-            missing.iter().any(|item| {
-                item.kind == MissingKind::FilesNotRead
-                    && item.origin.as_deref() == Some("claude-code")
-                    && item.count == Some(1)
-            })
+            missing
+                .iter()
+                .any(|item| item.kind == MissingKind::IndexBuilding && item.count == Some(1))
         };
         if let [visible] = visible.as_slice()
             && counted(&runtime.daemon.missing(&reader).unwrap())

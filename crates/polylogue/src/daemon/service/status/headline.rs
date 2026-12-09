@@ -10,12 +10,21 @@ use polylogue_model::missing::{Missing, MissingKind, stages, time_left};
 /// into the fill's one item while the index is filled from empty. The
 /// reply's typed `missing` keeps the items by origin.
 pub(super) fn said_missing(status: &Answer) -> Vec<Missing> {
-    let filling = status
-        .store
-        .as_ref()
-        .and_then(|store| store.index_start.as_ref())
-        .map(|_| crate::daemon::service::state::walk_reached(&status.work));
+    let filling =
+        filling(status).then(|| crate::daemon::service::state::walk_reached(&status.work));
     polylogue_model::missing::folded(status.missing.clone(), filling)
+}
+
+/// Whether the index is being filled from empty, as `status` shows it:
+/// the index records why it started empty until the fill ends. The record
+/// is removed without a commit status follows, so a snapshot read before
+/// can still hold it; a status caught up has no fill running.
+fn filling(status: &Answer) -> bool {
+    !status.caught_up
+        && status
+            .store
+            .as_ref()
+            .is_some_and(|store| store.index_start.is_some())
 }
 
 /// The headline of a reply before its reasons are known; [`set`] replaces
@@ -172,6 +181,9 @@ fn rebuilding_words(status: &Answer, now_ms: i64) -> Option<String> {
     use crate::daemon::service::time_left::WorkKind;
     use polylogue_model::missing::thousands;
     use polylogue_store::index::file::IndexStart;
+    if !filling(status) {
+        return None;
+    }
     let store = status.store.as_ref()?;
     let doing = match store.index_start.as_ref()? {
         IndexStart::NoIndex => "building the index",

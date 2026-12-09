@@ -33,6 +33,7 @@ fn parsing(kind: WorkKind, pending: u64, left: Option<[u64; 2]>) -> KindLeft {
 /// `status` in the middle of a rebuild: `messages` indexed, `pending`
 /// estimated, conversation and hook files with their own time left.
 fn rebuilding(mut status: Answer, messages: u64, pending: u64) -> Answer {
+    status.caught_up = false;
     let store = status.store.as_mut().unwrap();
     store.index_start = Some(IndexStart::TablesChanged);
     store.messages = messages;
@@ -166,6 +167,11 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
         )
     );
     status.store.as_mut().unwrap().index_start = None;
+    assert_eq!(of(&status, [note.clone(), denied.clone()], 0).words, note);
+    // A status caught up has no fill running, whatever an older snapshot
+    // of the index still records.
+    status.store.as_mut().unwrap().index_start = Some(IndexStart::TablesChanged);
+    status.caught_up = true;
     assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
 }
 

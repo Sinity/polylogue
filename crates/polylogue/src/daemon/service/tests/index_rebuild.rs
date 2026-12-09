@@ -30,6 +30,16 @@ fn status_when(
     }
 }
 
+/// Waits for the fill's end to remove the index's record of why it
+/// started empty; the writer removes it after the last parse commits.
+fn fill_ended(d: &test_daemon::TestDaemon) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while d.daemon.reads.reader().unwrap().index_filling().unwrap() {
+        assert!(std::time::Instant::now() < until, "the fill did not end");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// A Claude Code file in the test home holding one record, its time set to
 /// `unix_seconds` (the records' own time is 2026-03-01T10:00Z).
 fn older_session(d: &test_daemon::TestDaemon, name: &str, text: &str, unix_seconds: u64) {
@@ -67,9 +77,8 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     // which was written now, and newer than their records.
     older_session(&d, "older-a", "harbour lantern", 1_772_370_000);
     older_session(&d, "older-b", "harbour lantern", 1_772_366_400);
-    d.wait_for(|status| {
-        status["store"]["messages"] == 3 && status["store"]["index_start"].is_null()
-    });
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    fill_ended(&d);
     let index = d.daemon.archive.paths.index_db();
     fault::clear();
     // With one worker held on the newer of the two older files, the oldest
@@ -131,9 +140,8 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
 
     fault::release();
     // The fill's end removes the record of why the index started empty.
-    d.wait_for(|status| {
-        status["store"]["messages"] == 3 && status["store"]["index_start"].is_null()
-    });
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    fill_ended(&d);
     fault::clear();
     let done = status(&d);
     assert_eq!(done["headline"]["state"], "problem", "{done}");

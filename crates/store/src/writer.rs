@@ -1637,16 +1637,10 @@ impl IndexWriterThread {
                     crate::log!(warning, "writer: stage runs: {error}");
                 }
             }
-            if std::mem::take(&mut filled) {
-                match crate::index::file::clear_start(&self.index) {
-                    // Status reads the start again: the rebuild it shows has ended.
-                    Ok(true) => self
-                        .commits
-                        .locked()
-                        .committed(crate::completion::CommittedParts::CONTENT),
-                    Ok(false) => {}
-                    Err(error) => crate::log!(warning, "writer: index start: {error}"),
-                }
+            if std::mem::take(&mut filled)
+                && let Err(error) = crate::index::file::clear_start(&self.index)
+            {
+                crate::log!(warning, "writer: index start: {error}");
             }
             for reply in pending_counts.drain(..) {
                 let _ = reply.send(
