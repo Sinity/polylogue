@@ -1,4 +1,4 @@
-"""Find verification that can be reused for the exact tree being checked."""
+"""Find the staging check of the exact tree a master push holds."""
 
 import json
 import re
@@ -80,53 +80,9 @@ def checked_run(repository, master_sha, master_tree):
     return None
 
 
-def pull_request_identity(run, repository, number, head):
-    identity = run_identity(run, repository, "pull_request")
-    # Only the workflow that runs all four shards uses this title. It names
-    # github.sha, the merge commit checked out, rather than the API's head_sha.
-    title = re.fullmatch(r"Full check ([0-9a-f]{40})", run.get("display_title") or "")
-    if identity and identity[2] == head and title and any(
-        pr.get("number") == number and pr.get("base", {}).get("ref") == "master"
-        and pr.get("head", {}).get("sha") == head
-        for pr in run.get("pull_requests") or ()
-    ):
-        return identity[0], identity[1], title[1]
-    return None
-
-
-def checked_pull_request(repository, staging_sha, staging_tree):
-    root = f"repos/{repository}"
-    staged = api(f"{root}/git/commits/{staging_sha}")
-    match = re.match(r"#([1-9][0-9]*)\n\nSource head: ([0-9a-f]{40})\n", staged["message"])
-    if not match or staged["tree"]["sha"] != staging_tree or len(staged["parents"]) != 1:
-        return None
-    number, head = int(match[1]), match[2]
-    base = staged["parents"][0]["sha"]
-    # GitHub's success-filtered list can lag behind the completed run which
-    # admitted the PR. Verify completion from the run and attempt records.
-    runs = api(
-        f"{root}/actions/workflows/check.yml/runs",
-        "event=pull_request", f"head_sha={head}", "per_page=12",
-    )
-    for run in runs["workflow_runs"]:
-        identity = pull_request_identity(run, repository, number, head)
-        if identity is None:
-            continue
-        run_id, attempt, merge = identity
-        commit = api(f"{root}/git/commits/{merge}")
-        if commit["tree"]["sha"] != staging_tree or [p["sha"] for p in commit["parents"]] != [base, head]:
-            continue
-        result = api(f"{root}/actions/runs/{run_id}/attempts/{attempt}")
-        if pull_request_identity(result, repository, number, head) == identity:
-            return run_id, attempt
-    return None
-
-
 if __name__ == "__main__":
-    lookup = {"master": checked_run, "staging": checked_pull_request}
     try:
-        mode, *arguments = sys.argv[1:]
-        proof = lookup[mode](*arguments)
+        proof = checked_run(*sys.argv[1:])
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
         sys.exit(f"Could not look up verification: {error}")
     if proof is not None:
