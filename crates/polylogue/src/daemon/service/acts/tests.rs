@@ -1910,7 +1910,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     )
     .unwrap();
     crate::mailbox::raise(d.daemon.acts.mail(), &s2).unwrap();
-    super::finish_ended(&d.daemon, now, true);
+    super::finish_ended(&d.daemon, now, false);
     let reader = d.daemon.reads.reader().unwrap();
     let (row, _) = reader.delivery("message-to-s2").unwrap().unwrap();
     assert_eq!(row.events, Vec::<String>::new());
@@ -2579,6 +2579,42 @@ fn a_sweep_keeps_mail_of_a_session_its_live_record_says_runs() {
     super::finish_ended(&d.daemon, now, false);
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, "queued-by-hand"), ["not_sent"]);
+}
+
+/// The sweep at start only raises flags: the index has not caught up at
+/// start, so a message pending for a session the index reads as ended stays
+/// pending with its flag raised, and the sweep after the catch-up records
+/// it `not_sent` (session-control.md, the mailbox). The start sweep reads
+/// neither live state nor the catch-up census, whose cost is the archive's
+/// size.
+#[test]
+fn the_start_sweep_raises_flags_and_closes_nothing() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("start sweep", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    hook_events(
+        &d.config,
+        &[("claude-code", "s1", "SessionEnd", "2026-03-01T10:04:00Z")],
+    );
+    d.wait_for(|_| {
+        !d.daemon.status_snapshot.catching_up()
+            && d.daemon
+                .reads
+                .reader()
+                .unwrap()
+                .live_state("claude-code:s1", now)
+                .unwrap()
+                .is_some_and(|s| s.view.state == LiveState::Ended && s.stopped())
+    });
+    prepared(&d, "left-at-stop", "rebase");
+    crate::mailbox::lower(d.daemon.acts.mail(), &s1()).unwrap();
+    super::finish_ended(&d.daemon, now, true);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, "left-at-stop"), Vec::<String>::new());
+    assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
+    super::finish_ended(&d.daemon, now, false);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, "left-at-stop"), ["not_sent"]);
 }
 
 /// An act recorded before its facts were typed, where the converted record

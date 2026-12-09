@@ -434,6 +434,18 @@ impl Engine {
         lifetime: Lifetime,
         ready: impl FnOnce(),
     ) -> Result<RunSummary, EngineError> {
+        self.capture.wake = Some(tx.clone());
+        self.capture.walk();
+        // The stop request wakes a waiting loop.
+        let stop = self.archive.stop().clone();
+        let wake = tx.clone();
+        let _stop_wake = stop.on_cancel(move || {
+            let _ = wake.send(LoopMsg::Stop);
+        });
+        // Watching a large tree of sources takes seconds, and requests need
+        // none of it: the daemon serves first. The first walk runs after the
+        // watches exist, so nothing written meanwhile is missed.
+        ready();
         self.capture.watcher = if self.config.captures {
             Some(watch::Roots::new(
                 &self.config,
@@ -443,15 +455,6 @@ impl Engine {
         } else {
             None
         };
-        self.capture.wake = Some(tx.clone());
-        self.capture.walk();
-        // The stop request wakes a waiting loop.
-        let stop = self.archive.stop().clone();
-        let wake = tx.clone();
-        let _stop_wake = stop.on_cancel(move || {
-            let _ = wake.send(LoopMsg::Stop);
-        });
-        ready();
         let summary =
             polylogue_store::cancellation::under(&stop, || self.serve(&tx, &rx, status, lifetime));
         self.new_index = None;
