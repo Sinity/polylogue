@@ -74,7 +74,7 @@ impl Reader<'_> {
                    UNION ALL
                    SELECT n.key || ':' || json_extract(n.value, '$.value') FROM authored.annotation n
                    WHERE n.kind='tag' AND json_extract(n.value, '$.value') IS NOT NULL AND {current})
-                 WHERE value >= ?1 AND (?2 IS NULL OR value < ?2) GROUP BY value"
+                 WHERE value >= ?1 AND value < coalesce(?2, X'') GROUP BY value"
             ))?;
             let mut rows = statement.query(params![prefix, upper])?;
             while let Some(row) = rows.next()? {
@@ -84,7 +84,7 @@ impl Reader<'_> {
         } else {
             let mut statement = conn.prepare(
                 "SELECT value, sum(count) FROM session_field_count WHERE field = ?1 AND count > 0
-                 AND value >= ?2 AND (?3 IS NULL OR value < ?3) GROUP BY value",
+                 AND value >= ?2 AND value < coalesce(?3, X'') GROUP BY value",
             )?;
             let mut rows = statement.query(params![field, prefix, upper])?;
             while let Some(row) = rows.next()? {
@@ -114,7 +114,7 @@ impl Reader<'_> {
              (SELECT min(n.id) FROM session n WHERE n.id > s.id)"
         );
         let mut statement = conn.prepare(&format!(
-            "SELECT {columns} FROM session s WHERE s.id >= ?1 AND (?2 IS NULL OR s.id < ?2)"
+            "SELECT {columns} FROM session s WHERE s.id >= ?1 AND s.id < coalesce(?2, X'')"
         ))?;
         let mut sessions = Vec::new();
         // The native ID follows the origin's colon, so each origin's range
@@ -167,7 +167,7 @@ impl Reader<'_> {
         let mut statement = conn.prepare(
             "SELECT k.id, k.name, k.unit, k.row_count
              FROM authored.saved_result k
-             WHERE (k.name >= ?1 AND (?2 IS NULL OR k.name < ?2)) OR (k.id >= ?1 AND (?2 IS NULL OR k.id < ?2))
+             WHERE (k.name >= ?1 AND k.name < coalesce(?2, X'')) OR (k.id >= ?1 AND k.id < coalesce(?2, X''))
              ORDER BY coalesce(k.name, k.id), k.id",
         )?;
         let mut rows = statement.query(params![prefix, prefix_end(prefix)])?;
@@ -195,7 +195,7 @@ impl Reader<'_> {
         let ids: Vec<String> = self
             .conn()?
             .prepare_cached(
-                "SELECT id FROM session WHERE id >= ?1 AND (?2 IS NULL OR id < ?2)
+                "SELECT id FROM session WHERE id >= ?1 AND id < coalesce(?2, X'')
                  ORDER BY id LIMIT ?3",
             )?
             .query_map(params![prefix, prefix_end(prefix), limit], |row| row.get(0))?
@@ -216,7 +216,7 @@ impl Reader<'_> {
             .conn()?
             .prepare(&format!(
                 "SELECT DISTINCT n.key FROM authored.annotation n WHERE n.kind='saved_query' AND {current}
-                 AND n.key >= ?1 AND (?2 IS NULL OR n.key < ?2) ORDER BY n.key"
+                 AND n.key >= ?1 AND n.key < coalesce(?2, X'') ORDER BY n.key"
             ))?
             .query_map(params![prefix, prefix_end(prefix)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -341,7 +341,10 @@ fn common_prefix(a: &str, b: &str) -> usize {
 
 /// The smallest string above every string that starts with `prefix`; `None`
 /// means no upper bound (the empty prefix, or a prefix of only the greatest
-/// character).
+/// character). Statements compare with `coalesce(end, X'')`:
+/// every text sorts below a blob, and a bound that is never null keeps the
+/// range on the index, where `end IS NULL OR column < end` reads on to the
+/// index's end.
 fn prefix_end(prefix: &str) -> Option<String> {
     let mut value = prefix.to_owned();
     while let Some(c) = value.pop() {

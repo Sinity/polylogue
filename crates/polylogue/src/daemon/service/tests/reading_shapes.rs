@@ -1272,7 +1272,7 @@ fn priced_session_with_calls(dir: &std::path::Path, id: &str, calls: usize) {
 /// allowance or deferred with the command that computes them, as a listing
 /// defers its count (docs/transcripts.md, the header). The first page of a
 /// session of 8,001 priced messages costs what the first page of one of 81
-/// costs and the four deferred figures' allowances; with the deadline
+/// costs and one deferred figure's allowance; with the deadline
 /// lifted every figure is computed.
 #[test]
 fn a_session_page_header_costs_the_same_at_any_length() {
@@ -1375,12 +1375,12 @@ fn a_session_page_header_costs_the_same_at_any_length() {
         ],
         "{text}"
     );
-    // Each deferred figure spends its allowance and no more, whatever the
-    // session's length.
+    // The first deferred figure spends its allowance and the rest nothing,
+    // whatever the session's length.
     let (short_steps, long_steps) = (short_limit.sqlite_steps(), long_limit.sqlite_steps());
     let allowances = 4 * polylogue_reading::FIGURE_STEPS;
     assert!(
-        long_steps < 2 * short_steps + allowances,
+        long_steps < 2 * short_steps + polylogue_reading::FIGURE_STEPS,
         "the first page of 8,001 messages took {long_steps} SQLite steps, of 81 took {short_steps}"
     );
 

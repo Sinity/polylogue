@@ -183,6 +183,10 @@ const SUMMARY_FIELDS: &[&str] = &[
     "live",
 ];
 
+/// The header fields that read the session's rows (or its spawn tree's),
+/// cheapest per message first.
+const ROW_FIELDS: &[&str] = &["model", "cost", "subagent_cost", "cost_complete"];
+
 /// The SQLite steps one header statement may spend before its figures are
 /// deferred: a page of a reading costs what the page holds, not what the
 /// session or its subagent tree holds. The summary's fields of a current
@@ -197,8 +201,9 @@ pub const FIGURE_STEPS: u64 = 25_000;
 /// so none computes a session's counts or cost for itself.
 ///
 /// The summary fields are read in one statement and each field that reads
-/// the session's rows (`model` and the costs) in its own, each within
-/// [`FIGURE_STEPS`]. A field that needs more is unknown, `deferred` with
+/// the session's rows ([`ROW_FIELDS`]) in its own, each within
+/// [`FIGURE_STEPS`]. A field that needs more, and every row field after
+/// it, is unknown, `deferred` with
 /// the command that computes it without a deadline; a read whose deadline
 /// was lifted computes every field.
 pub(super) fn figures(
@@ -210,20 +215,24 @@ pub(super) fn figures(
     let mut read: Vec<Option<polylogue_store::selection::SessionField>> =
         HEADER_FIELDS.iter().map(|_| None).collect();
     let mut deferred = vec![false; HEADER_FIELDS.len()];
-    let groups = std::iter::once(SUMMARY_FIELDS.to_vec()).chain(
-        HEADER_FIELDS
-            .iter()
-            .filter(|field| !SUMMARY_FIELDS.contains(field))
-            .map(|field| vec![*field]),
-    );
+    let groups = std::iter::once(SUMMARY_FIELDS).chain(ROW_FIELDS.iter().map(std::slice::from_ref));
+    // Once one row field needs more than its allowance, the costlier ones
+    // after it would too: they are deferred without reading.
+    let mut rows_deferred = false;
     for group in groups {
-        let fields = match polylogue_store::read::limit::ReadLimit::current() {
-            Some(limit) => limit.within_steps(FIGURE_STEPS, || {
-                reader.session_fields(session, &group, &operation.clock)
-            })?,
-            None => Some(reader.session_fields(session, &group, &operation.clock)?),
+        let row_field = !std::ptr::eq(group, SUMMARY_FIELDS);
+        let fields = if row_field && rows_deferred {
+            None
+        } else {
+            match polylogue_store::read::limit::ReadLimit::current() {
+                Some(limit) => limit.within_steps(FIGURE_STEPS, || {
+                    reader.session_fields(session, group, &operation.clock)
+                })?,
+                None => Some(reader.session_fields(session, group, &operation.clock)?),
+            }
         };
-        for name in &group {
+        rows_deferred |= row_field && fields.is_none();
+        for name in group {
             let at = HEADER_FIELDS
                 .iter()
                 .position(|field| field == name)
