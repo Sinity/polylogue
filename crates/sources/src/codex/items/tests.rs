@@ -145,7 +145,7 @@ fn plain_data_urls_stay_references_and_malformed_base64_records_a_failure() {
 
 #[test]
 fn harness_text_is_marked() {
-    let k = |t: &str| prompt_kind(&json!([{"type": "input_text", "text": t}]));
+    let k = |t: &str| prompt_kind(&json!({"content": [{"type": "input_text", "text": t}]}));
     assert_eq!(
         k("<environment_context>\n  <cwd>/x</cwd>"),
         PromptKind::Harness

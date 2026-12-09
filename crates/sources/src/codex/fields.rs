@@ -56,7 +56,28 @@ static MESSAGE: Fields = Fields::new(
             "end_turn",
             Excluded("the turn's end is its task_complete record"),
         ),
-        PASSTHROUGH,
+        (
+            "internal_chat_message_metadata_passthrough",
+            Read(T::Object),
+        ),
+        // What each content part of a user message is: the person's own
+        // text and images, or context the harness added.
+        (
+            "internal_chat_message_metadata_passthrough.content_item_kinds",
+            Read(T::Array),
+        ),
+        (
+            "internal_chat_message_metadata_passthrough.content_item_metadata",
+            Excluded("per-part provenance the part kinds already state"),
+        ),
+        (
+            "internal_chat_message_metadata_passthrough.turn_id",
+            Excluded("opaque metadata the harness hands back to the API"),
+        ),
+        (
+            "internal_chat_message_metadata_passthrough.create_time",
+            Excluded("opaque metadata the harness hands back to the API"),
+        ),
     ],
 )
 .shape(

@@ -370,6 +370,18 @@ pub fn exit_code(text: &str) -> Option<i64> {
     })
 }
 
+/// Whether the harness recorded this turn as a person's: its writer, or
+/// where no writer is recorded a prompt typed or queued at the terminal.
+pub fn persons_turn(record: &Json) -> bool {
+    match record.get("origin").and_then(|o| o.str("kind")) {
+        Some(kind) => kind == "human",
+        None => matches!(record.str("promptSource"), Some("typed" | "queued")),
+    }
+}
+
+/// What the harness recorded about a turn decides first, and the text never
+/// overrides it: a person's turn is theirs whatever it opens with, since
+/// people paste and quote notices, notes and other agents' messages.
 pub fn prompt_kind(record: &Json, content: &Json) -> PromptKind {
     let text = match content {
         Json::String(s) => s.as_str(),
@@ -382,32 +394,10 @@ pub fn prompt_kind(record: &Json, content: &Json) -> PromptKind {
         _ => "",
     };
     let t = text.trim_start();
-    if t.starts_with(
-        "This session is being continued from a previous session that ran out of context.",
-    ) {
-        return PromptKind::CompactionSummary;
-    }
-    if t.starts_with("Base directory for this skill:") || t.starts_with("<system-reminder>") {
-        return PromptKind::InjectedContext;
-    }
-    // Newer versions state who wrote the prompt; they also mark another
-    // agent's message as meta, so the writer is read first.
-    if let Some(kind) = record.get("origin").and_then(|o| o.str("kind"))
-        && kind != "human"
+    if !persons_turn(record)
+        && let Some(kind) = composed(record, t)
     {
-        // A peer agent's message, or the coordinating agent's message to
-        // its worker, is a model's; notices and plugins are the harness's.
-        return if matches!(kind, "peer" | "coordinator") {
-            PromptKind::Model
-        } else {
-            PromptKind::Harness
-        };
-    }
-    if record.bool("isMeta") == Some(true) {
-        return PromptKind::Harness;
-    }
-    if HARNESS_PREFIXES.iter().any(|m| t.starts_with(m)) {
-        return PromptKind::Harness;
+        return kind;
     }
     let slash = t.strip_prefix('/').is_some_and(|rest| {
         !t.trim_end().contains('\n')
@@ -431,13 +421,72 @@ pub fn prompt_kind(record: &Json, content: &Json) -> PromptKind {
     }
 }
 
+/// The kind of a turn no person is recorded to have submitted, when the
+/// harness or another agent composed it: by the writer the record names,
+/// else by its fields, else by how the harness opens such text.
+fn composed(record: &Json, t: &str) -> Option<PromptKind> {
+    if CONTINUATION_SUMMARIES.iter().any(|m| t.starts_with(m)) {
+        return Some(PromptKind::CompactionSummary);
+    }
+    if t.starts_with("Base directory for this skill:") || t.starts_with("<system-reminder>") {
+        return Some(PromptKind::InjectedContext);
+    }
+    // Newer versions state who wrote the prompt; they also mark another
+    // agent's message as meta, so the writer is read first.
+    if let Some(kind) = record.get("origin").and_then(|o| o.str("kind")) {
+        // A peer agent's message, or the coordinating agent's message to
+        // its worker, is a model's; notices and plugins are the harness's.
+        return Some(if matches!(kind, "peer" | "coordinator") {
+            PromptKind::Model
+        } else {
+            PromptKind::Harness
+        });
+    }
+    // Versions that name no writer wrap another agent's message.
+    if let Some(rest) = AGENT_PREFIXES.iter().find_map(|m| t.strip_prefix(m)) {
+        // The team's own notices come under the reserved member `system`.
+        return Some(if rest.starts_with(" teammate_id=\"system\"") {
+            PromptKind::Harness
+        } else {
+            PromptKind::Model
+        });
+    }
+    if record.bool("isMeta") == Some(true) {
+        return Some(PromptKind::Harness);
+    }
+    // An accepted plan starts its session as a prompt holding the plan the
+    // model wrote.
+    if record.get("planContent").is_some() {
+        return Some(PromptKind::Model);
+    }
+    (HARNESS_PREFIXES.iter().any(|m| t.starts_with(m)) || t.trim_end() == "(no content)")
+        .then_some(PromptKind::Harness)
+}
+
+/// How the harness opens the summary that continues a session whose context
+/// ran out; versions before the `isCompactSummary` flag wrote only the text.
+const CONTINUATION_SUMMARIES: &[&str] = &[
+    "This session is being continued from a previous session that ran out of context.",
+    "This session is being continued from a previous conversation that ran out of context.",
+];
+
+/// How versions that name no writer open a user-role message carrying
+/// another agent's text: a message from another session, a teammate's.
+const AGENT_PREFIXES: &[&str] = &[
+    "Another Claude session sent a message:",
+    "<teammate-message",
+];
+
 /// Text prefixes this harness writes at the start of user-role messages
 /// (compaction summaries and injected context are recognized before these).
 const HARNESS_PREFIXES: &[&str] = &[
     "<local-command-stdout>",
     "<local-command-stderr>",
     "<local-command-caveat>",
+    "<bash-stdout>",
+    "<bash-stderr>",
     "<task-notification>",
+    "<agent-notification>",
     "[Request interrupted by user",
     "Caveat: The messages below were generated by the user while running local commands",
     "Caveat: The messages below are were generated by the user while running local commands",

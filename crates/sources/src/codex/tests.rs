@@ -1439,3 +1439,99 @@ fn prompt_writers_follow_how_the_thread_was_started() {
         (polylogue_model::WrittenBy::Human, Some(PromptKind::Prose))
     );
 }
+
+/// What the harness puts in the user role is the harness's: versions that
+/// name each content part say so, and earlier ones are known by how the
+/// text opens. The person's own text is theirs however it opens.
+#[test]
+fn user_items_the_harness_composed_are_not_the_persons() {
+    let item = |ordinal: u64, text: &str, kinds: Json| {
+        let mut payload = json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]});
+        if !kinds.is_null() {
+            payload["internal_chat_message_metadata_passthrough"] =
+                json!({"turn_id": "t1", "content_item_kinds": kinds});
+        }
+        env(ordinal, "response_item", payload)
+    };
+    let records = [
+        meta(json!({})),
+        item(
+            2,
+            "<goal_context>\nContinue working toward the active thread goal.\n</goal_context>",
+            Json::Null,
+        ),
+        item(
+            3,
+            "Warning: The maximum number of unified exec processes you can keep open is 60 and you currently have 60 processes open.",
+            Json::Null,
+        ),
+        item(
+            4,
+            "Warning: apply_patch was requested via exec_command. Use the apply_patch tool instead of exec_command.",
+            Json::Null,
+        ),
+        item(
+            5,
+            "Continue with the queued work.",
+            json!(["goal.internal_context"]),
+        ),
+        item(6, "Warning: the cache is cold, wait for it", Json::Null),
+        item(7, "<goal_context> is the tag I mean", json!(["user.text"])),
+        item(8, "run the tests", json!(["user.image", "user.text"])),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let kinds: Vec<_> = final_messages(&[step])
+        .iter()
+        .map(|m| (polylogue_model::WrittenBy::of(m), m.prompt_kind))
+        .collect();
+    let harness = (
+        polylogue_model::WrittenBy::Harness,
+        Some(PromptKind::Harness),
+    );
+    let person = (polylogue_model::WrittenBy::Human, Some(PromptKind::Prose));
+    assert_eq!(
+        kinds,
+        [harness, harness, harness, harness, person, person, person]
+    );
+}
+
+/// A thread spawned without a fork holds only its own records, whatever
+/// ordinal its header carries: they stay in its session and its prompt is
+/// the delegating agent's.
+#[test]
+fn a_spawned_thread_without_a_fork_keeps_its_own_records() {
+    let records = [
+        meta(
+            json!({"thread_source": "subagent", "parent_thread_id": PARENT,
+            "subagent_history_start_ordinal": 9,
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT}}}}),
+        ),
+        user(2, "Review the change and report."),
+        env(
+            3,
+            "response_item",
+            json!({"type": "message", "id": "msg_c1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "No findings."}]}),
+        ),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let messages = final_messages(&[step]);
+    let stated: Vec<_> = messages
+        .iter()
+        .map(|m| {
+            (
+                m.session.native().as_str(),
+                m.role,
+                polylogue_model::WrittenBy::of(m),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stated,
+        [
+            (THREAD, Role::User, polylogue_model::WrittenBy::Model),
+            (THREAD, Role::Assistant, polylogue_model::WrittenBy::Model),
+        ]
+    );
+}

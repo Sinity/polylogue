@@ -229,7 +229,8 @@ fn copied_token_records_keep_their_parent_scope_and_original_observation_identit
         token.clone(),
     ];
     let child = vec![
-        meta(json!({"parent_thread_id":PARENT,"subagent_history_start_ordinal":4})),
+        meta(json!({"parent_thread_id":PARENT,"forked_from_id":PARENT,
+            "subagent_history_start_ordinal":4})),
         item(2, "parent-item", "reasoning"),
         token,
     ];
@@ -346,23 +347,5 @@ fn observation_identity_ignores_json_object_key_order_but_preserves_values_and_a
     assert_ne!(
         crate::content_ids::untagged_hash(&a),
         crate::content_ids::untagged_hash(&json!({"a":[1,2],"z":{"first":0,"second":2}}))
-    );
-}
-
-#[test]
-fn copied_usage_with_unknown_origin_is_not_charged_to_the_child() {
-    let trace = vec![
-        meta(json!({"subagent_history_start_ordinal":4})),
-        count(3, counters(10, 2), counters(10, 2)),
-        count(4, counters(30, 5), counters(20, 3)),
-    ];
-    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
-    assert_eq!(reports(&step).len(), 1);
-    assert_eq!(reports(&step)[0].usage.input, Some(20));
-    assert!(
-        step.output
-            .events
-            .iter()
-            .any(|e| e.kind == "copied_token_count" && e.data == trace[1]["payload"])
     );
 }

@@ -10,15 +10,16 @@
 //! do not identify complete response membership across stream retries.
 //! Usage and quota are independent observations, not item attributes.
 //!
-//! A subagent's rollout starts with its parent's history copied in
-//! (`subagent_history_start_ordinal` says where its own begins). The copy
-//! is stored once, in the parent: copied items that carry an ID keep it
-//! and their parent session, and the rest is accounted as copied.
+//! A forked subagent's rollout (`forked_from_id`) starts with its source's
+//! history copied in (`subagent_history_start_ordinal` says where its own
+//! begins). The copy is stored once, in the source: copied items that carry
+//! an ID keep it and their original session, and the rest is accounted as
+//! copied. A thread spawned without a fork holds only its own records.
 
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 5);
 
 mod fields;
 mod header;
@@ -536,29 +537,23 @@ impl Rollout {
                     .and_then(|t| t.str("parent_thread_id").filter(|s| !s.is_empty()))
             });
         let forked = p.str("forked_from_id").filter(|s| !s.is_empty());
-        let copies_history = p.u64("subagent_history_start_ordinal");
+        // Only a fork starts from copied history. A thread spawned without
+        // one also carries the ordinal, there counting its own records.
+        let copies_history = forked.and(p.u64("subagent_history_start_ordinal"));
         if let Some(start) = copies_history {
             parser_state.copied_until = Some(start);
             parser_state.copied_history_complete = false;
-            parser_state.copied_from = forked.or(parent).map(str::to_owned);
+            parser_state.copied_from = forked.map(str::to_owned);
         }
-        // The thread this one branched from: the fork source, or for a copied
-        // history its parent when no fork source is named. The header states
-        // a plain fork; subsequent evidence can locate the branch point.
+        // The thread this one branched from is its fork source. The header
+        // states a plain fork; subsequent evidence can locate the branch
+        // point.
         let (kind, evidence) = if forked.is_some_and(|f| Some(f) != parent) {
             (LinkKind::Fork, "forked_from_id")
         } else {
             (LinkKind::Spawn, "parent_thread_id")
         };
-        let branched_from = if copies_history.is_some() {
-            forked.or(parent)
-        } else {
-            forked
-        };
-        if let Some(from) = branched_from
-            .and_then(session_id)
-            .filter(|from| *from != id)
-        {
+        if let Some(from) = forked.and_then(session_id).filter(|from| *from != id) {
             let relation = Link {
                 kind,
                 copies_prefix: copies_history.is_some(),
@@ -845,7 +840,7 @@ impl Rollout {
                 match item.str("role").filter(|s| !s.is_empty()) {
                     Some("user") => (
                         Role::User,
-                        prompt_writer(parser_state, session, items::prompt_kind(content)),
+                        prompt_writer(parser_state, session, items::prompt_kind(item)),
                         blocks,
                     ),
                     Some("assistant") => (Role::Assistant, None, blocks),
@@ -1416,19 +1411,6 @@ impl Parser for Rollout {
             .flatten();
         let token_observation =
             rec.ty == "event_msg" && p.str("type").filter(|s| !s.is_empty()) == Some("token_count");
-        if Self::copied(parser_state, rec.ordinal)
-            && token_observation
-            && parser_state.copied_from.is_none()
-        {
-            if let Some(info) = p.get("info").filter(|info| !info.is_null()) {
-                // Advance the observed counters without charging an unknown
-                // original session as usage of the child.
-                parser_state
-                    .usage
-                    .read(info, crate::content_ids::untagged_hash(p), None, None);
-            }
-            return self.event_by_time(parser_state, p, "copied_token_count", rec.at, out);
-        }
         if Self::copied(parser_state, rec.ordinal)
             && rec.ty != "response_item"
             && !token_observation

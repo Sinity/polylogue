@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 3);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -174,6 +174,11 @@ pub(crate) struct ParserState {
     sidechains: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_tasks: BTreeMap<String, BTreeMap<String, String>>,
+    /// The file opened with a prompt queued and no prompt has followed
+    /// yet: the next one is the prompt the session was started with, which
+    /// a program supplied (`claude -p`, or a prompt on the command line).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    queued_prompt: bool,
 }
 
 impl ParserState {
@@ -746,7 +751,13 @@ impl ClaudeCode {
                 && (sidechain_start
                     || session_kind == SessionKind::Subagent
                         && (written_parent(v).is_none() || own_subagent));
-            prompt_kind(v, content, session_kind, delegated)
+            prompt_kind(
+                v,
+                content,
+                session_kind,
+                delegated,
+                &mut parser_state.queued_prompt,
+            )
         } else {
             None
         };
@@ -889,27 +900,37 @@ impl ClaudeCode {
 }
 
 /// Explicit authorship wins over the position of the prompt in the file.
-/// `None` when the writer is unknown: a prompt a program supplied through
-/// the SDK, which may relay a person's words or another agent's.
+/// `None` when the writer is unknown: a prompt a program supplied (through
+/// the SDK, or as the prompt a session was started with), which may relay a
+/// person's words or another agent's. Versions that record no prompt source
+/// name the SDK as the record's entry point; before that only the prompt
+/// queued at the head of the file shows it, and `queued` holds until that
+/// prompt has been read.
 fn prompt_kind(
     v: &Json,
     content: &Json,
     session_kind: SessionKind,
     delegated: bool,
+    queued: &mut bool,
 ) -> Option<PromptKind> {
     if v.bool("isCompactSummary") == Some(true) {
         return Some(PromptKind::CompactionSummary);
     }
     let kind = blocks::prompt_kind(v, content);
-    let human = v.pointer("/origin/kind").and_then(Json::as_str) == Some("human");
+    let human = blocks::persons_turn(v);
     let written = matches!(kind, PromptKind::Prose | PromptKind::Command);
+    let started_with = written && std::mem::take(queued);
     if kind == PromptKind::Prose && session_kind == SessionKind::Compaction && !human {
         return None;
     }
     if delegated && !human && written {
         return Some(PromptKind::Model);
     }
-    if !human && written && v.str("promptSource") == Some("sdk") {
+    let entry = v.str("entrypoint").filter(|s| !s.is_empty());
+    let supplied = v.str("promptSource") == Some("sdk")
+        || entry.is_some_and(|e| e.starts_with("sdk"))
+        || started_with && entry.is_none();
+    if !human && written && supplied {
         return None;
     }
     Some(kind)
@@ -1342,6 +1363,10 @@ impl Parser for ClaudeCode {
         let Some(ty) = v.str("type").filter(|s| !s.is_empty()) else {
             return RecordOutcome::skipped("no type field");
         };
+        if record.offset == 0 {
+            parser_state.queued_prompt =
+                ty == "queue-operation" && v.str("operation") == Some("enqueue");
+        }
         // Worked out once, before the sidechain map below moves on.
         let record_session = self.record_session(parser_state, v);
         let decoded = Decoded {

@@ -97,15 +97,32 @@ fn data_url(url: &str) -> Option<(&str, Option<&str>)> {
     Some((media_type, data))
 }
 
-pub fn prompt_kind(content: &Json) -> PromptKind {
-    let first = content
-        .as_array()
+/// What a user message item is. Versions that say what each content part is
+/// (`content_item_kinds`) decide it: the person's own text or image makes a
+/// prompt, and an item of other parts only (goal context, instructions,
+/// notices) is the harness's. Otherwise the text's opening decides.
+pub fn prompt_kind(item: &Json) -> PromptKind {
+    let first = item
+        .array("content")
         .and_then(|items| items.iter().find_map(|c| c.str("text")))
         .map(str::trim_start)
         .unwrap_or("");
     if first.starts_with("<user_shell_command>") {
-        PromptKind::Command
-    } else if HARNESS_PREFIXES.iter().any(|m| first.starts_with(m)) {
+        return PromptKind::Command;
+    }
+    let mut kinds = item
+        .pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_str)
+        .peekable();
+    let harness = if kinds.peek().is_some() {
+        !kinds.any(|kind| matches!(kind, "user.text" | "user.image"))
+    } else {
+        HARNESS_PREFIXES.iter().any(|m| first.starts_with(m))
+    };
+    if harness {
         PromptKind::Harness
     } else {
         PromptKind::Prose
@@ -649,6 +666,11 @@ pub(crate) const HARNESS_PREFIXES: &[&str] = &[
     "<skill>",
     "<user_action>",
     "<permissions instructions>",
+    "<goal_context>",
+    "<hook_prompt",
+    "<external_codex_apps_open_page>",
+    "Warning: The maximum number of unified exec processes you can keep open is ",
+    "Warning: apply_patch was requested via ",
 ];
 
 #[cfg(test)]
