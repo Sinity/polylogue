@@ -8,18 +8,55 @@
 //! ([`crate::text_rows::settle_entries`]): the writer is the one connection
 //! that writes the index. It goes on to its next batch without waiting for
 //! that answer, with at most [`SETTLES_IN_FLIGHT`] unanswered: the writer
-//! settles in its next turn, and a turn can wait behind a commit or a copy
-//! of the index log for seconds, so a thread that waited for every answer
-//! spent nearly all its time waiting. A walk starts again from the first row
-//! only with every request answered: it reads the rows those requests
-//! answer, and an older request answered after the entry was written again
-//! could settle a row the newer entry no longer answers.
+//! settles in a later turn and answers once that settle has committed
+//! ([`answer_settle`]), which can be seconds behind its open batch or a copy
+//! of the index log, so a thread that waited for every answer spent nearly
+//! all its time waiting.
+//!
+//! A walk starts again from the first row only with every request
+//! answered. It reads the rows those requests answer: an older request
+//! answered after the entry was written again could settle a row the newer
+//! entry no longer answers, and a settle answered before its commit leaves
+//! its row reading as queued here while the writer has already decided it,
+//! so the walk would write an entry from a membership the open batch has
+//! since changed, and its own settle would then find no row.
 
 use super::*;
 use crate::text_rows::{FIRST_SEARCH_KEY, LAST_SEARCH_KEY, SearchKey};
 use std::sync::mpsc::{Sender, channel};
 
 pub(super) type SearchReply = SyncSender<Result<()>>;
+
+/// Sends a settle request's `result` to the search thread once what it
+/// changed is committed. Inside the writer's `open` batch the answer is
+/// owed until that batch commits, and fails with it when it is lost; with
+/// no batch open the settle committed on its own. A thread that has its
+/// answers therefore reads the queue on its own connection as they left
+/// it, which is what lets every walk, the background's and a fence's
+/// alike, start again from the first row once its answers are in.
+///
+/// Inside a batch the answer waits for its commit: at most `BATCH_AGE`
+/// while catch-up keeps the batch open, `BATCH_IDLE` once nothing more
+/// arrives (the writer commits an idle batch on its own), and at once when
+/// a fence or flush asks for committed rows or a fence is active. A thread
+/// at its bound of answers waits that long.
+pub(super) fn answer_settle(
+    result: Result<u64>,
+    reply: SyncSender<Result<u64>>,
+    open: Option<&mut Vec<Owed>>,
+) {
+    match open {
+        Some(owed) if result.is_ok() => owed.push(Box::new(move |lost| {
+            let _ = reply.send(match lost {
+                Some(error) => Err(error.for_group_member()),
+                None => result,
+            });
+        })),
+        _ => {
+            let _ = reply.send(result);
+        }
+    }
+}
 
 /// A wait for the queue up to `through` to be settled in every file: the
 /// last file thread to finish answers.
@@ -37,10 +74,15 @@ impl Fence {
         through: SearchKey,
         threads: usize,
         reply: SearchReply,
+        active: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> impl Iterator<Item = Fence> {
+        if let Some(active) = &active {
+            active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let shared = Arc::new(FenceReply {
             left: Mutex::new((threads, None)),
             reply,
+            active,
         });
         (0..threads).map(move |_| Fence {
             through,
@@ -67,6 +109,16 @@ struct FenceReply {
     /// File threads still walking, and the first failure.
     left: Mutex<(usize, Option<StoreError>)>,
     reply: SearchReply,
+    /// Active fences on [`Search`]; decremented when this fence ends.
+    active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl Drop for FenceReply {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active {
+            active.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl FenceReply {
@@ -88,10 +140,12 @@ impl FenceReply {
 }
 
 /// The most settle requests a search thread has unanswered: with this many,
-/// it waits for the oldest answer before it reads its next batch. The
-/// writer takes every request waiting at its turn together, so this bounds
-/// what a thread has written to its file and not yet settled (a batch is up
-/// to [`crate::text_rows::SEARCH_BYTES`] of text), not the writer's turns.
+/// it waits for the oldest answer before it reads its next batch. This
+/// bounds what a thread has written to its file and not yet seen settled
+/// (a batch is up to [`crate::text_rows::SEARCH_BYTES`] of text). A writer
+/// turn takes one request unless it follows a batch of rows, and answers
+/// come at commits, so it does not bound how many turns or commits that
+/// takes.
 pub(super) const SETTLES_IN_FLIGHT: usize = 4;
 
 /// One file thread's handle.
@@ -105,6 +159,8 @@ struct FileThread {
 pub(super) struct Search {
     files: Vec<FileThread>,
     stop: crate::cancellation::Cancellation,
+    /// Fences handed to the file threads and not yet answered.
+    fences: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Search {
@@ -136,7 +192,15 @@ impl Search {
                 handle: Some(handle),
             });
         }
-        Ok(Self { files, stop })
+        Ok(Self {
+            files,
+            stop,
+            fences: Arc::default(),
+        })
+    }
+
+    pub(super) fn has_fences(&self) -> bool {
+        self.fences.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
     pub(super) fn wake(&self) {
@@ -150,7 +214,12 @@ impl Search {
     /// Answers `reply` once every file thread has settled the queue up to
     /// `through`.
     pub(super) fn finish_through(&self, through: SearchKey, reply: SearchReply) {
-        let fences = Fence::for_threads(through, self.files.len(), reply);
+        let fences = Fence::for_threads(
+            through,
+            self.files.len(),
+            reply,
+            Some(Arc::clone(&self.fences)),
+        );
         for (file, fence) in self.files.iter().zip(fences) {
             if let Err(refused) = file.fences.send(fence) {
                 refused.0.answer(Err(StoreError::WriterGone));
@@ -263,15 +332,6 @@ impl Worker {
             self.restart(after);
             return true;
         }
-        // Entries the writer settled in its open batch read as queued here
-        // until that batch commits: the walk goes on past them, and starts
-        // again from the first row only once they are committed (a commit
-        // wakes this thread).
-        let settles_open = Arc::clone(&self.queue.settles_open);
-        let settles_open = || settles_open.load(std::sync::atomic::Ordering::Acquire);
-        if after.is_none() && settles_open() {
-            return false;
-        }
         match self
             .open()
             .and_then(|()| self.batch(after.unwrap_or(FIRST_SEARCH_KEY), LAST_SEARCH_KEY))
@@ -286,7 +346,7 @@ impl Worker {
             // does not read those entries again.
             Ok(None) => {
                 let from_first = after.is_none();
-                self.restart(after) && !from_first && !settles_open()
+                self.restart(after) && !from_first
             }
             Err(error) => {
                 self.restart(after);
@@ -338,10 +398,7 @@ impl Worker {
 
     fn finish(&mut self, fence: &Fence) -> Result<()> {
         // What earlier walks wrote is settled first: a batch here reads the
-        // queue rows those settles answer. Rows the writer settled in its
-        // still open batch read as queued all the same and are written
-        // again; unlike the background walk, a fence does not wait for that
-        // commit, since its caller waits for the fence.
+        // queue rows those settles answer, as their commits left them.
         self.settled()?;
         // Walk the prefix present at the writer's boundary. New work above
         // `through`, or requeued behind this cursor, belongs to later catch-up.
@@ -384,10 +441,11 @@ impl Worker {
 
     /// Waits for the answer to the oldest settle request unanswered.
     fn wait_oldest(&mut self) -> Result<()> {
-        let Some(answer) = self.settling.pop_front() else {
+        if self.settling.is_empty() {
             return Ok(());
-        };
+        }
         crate::fault::check("search.wait_settle", "")?;
+        let answer = self.settling.pop_front().expect("checked above");
         answer
             .recv()
             .map_err(|_| StoreError::WriterGone)
