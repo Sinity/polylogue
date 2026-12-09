@@ -85,7 +85,7 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
         assert_eq!(range(&second), format!("Rows {}–{}", size + 1, 2 * size));
         assert_eq!(
             link(&second, "First").as_deref(),
-            Some("/search?q=messages&fields=%2Bmessages&fields=%2Bcost")
+            Some("/search?q=messages&fields=%2Bmessages")
         );
         // Back from the second page is the first page's rows and range.
         let start = page(&r, &link(&second, "Previous").unwrap()).await;

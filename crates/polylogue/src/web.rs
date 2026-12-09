@@ -867,8 +867,11 @@ struct CostQuery {
     q: String,
 }
 
-/// What the search page adds to a unit's own columns.
-const SEARCH_FIELDS: [&str; 2] = ["+messages", "+cost"];
+/// What the search page adds to a unit's own columns. A session's cost
+/// reads every response of the session until sessions keep it, which on a
+/// page of large sessions runs past the search deadline; a line that names
+/// `+cost` still gets it.
+const SEARCH_FIELDS: [&str; 1] = ["+messages"];
 
 /// `/search?q=QUERY` is the line `QUERY` with no steps: the reader route's
 /// request under the query field's name, with every option of that request
@@ -892,9 +895,9 @@ async fn search(
             (name.to_owned(), value.clone())
         })
         .collect();
-    // A search that names no columns asks for a row's message count and
-    // cost beside the unit's own columns; a unit without them leaves them
-    // out. Both are worked out for the page's rows only. A page read from
+    // A search that names no columns asks for a row's message count beside
+    // the unit's own columns; a unit without one leaves it out. It is
+    // worked out for the page's rows only. A page read from
     // a cursor keeps the columns its listing was asked with, which its
     // link carries: a view's section continues here with its own.
     if !values
