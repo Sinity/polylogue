@@ -18,7 +18,7 @@ impl Mcp {
         Self::start_command(env.command())
     }
 
-    fn start_command(mut command: Command) -> Self {
+    pub(super) fn start_command(mut command: Command) -> Self {
         command
             .arg("mcp")
             .stdin(Stdio::piped())
@@ -48,6 +48,33 @@ impl Mcp {
         )
         .unwrap();
         mcp
+    }
+
+    /// The server's process.
+    pub(super) fn pid(&self) -> u32 {
+        self._process.0.id()
+    }
+
+    /// Writes `bytes` to the server's input as they are.
+    pub(super) fn write_raw(&mut self, bytes: &[u8]) {
+        self.input.write_all(bytes).unwrap();
+        self.input.flush().unwrap();
+    }
+
+    /// The next reply with `id`.
+    pub(super) fn reply(&mut self, id: u64) -> Value {
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                self.output.read_line(&mut line).unwrap(),
+                0,
+                "MCP closed before replying to {id}"
+            );
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == id {
+                return reply;
+            }
+        }
     }
 
     pub(super) fn request(&mut self, method: &str, params: Value) -> Value {

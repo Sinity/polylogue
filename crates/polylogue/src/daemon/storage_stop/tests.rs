@@ -21,7 +21,7 @@ fn a_remembered_failure_refuses_this_boot_and_names_the_file_and_errno() {
     let stopped = this_boot(&paths, root.path()).expect("the failure is kept for this boot");
     assert!(stopped.0.contains("archive.db-wal"), "{}", stopped.0);
     assert!(stopped.0.contains("errno 5"), "{}", stopped.0);
-    std::fs::remove_file(marker(&paths, root.path())).unwrap();
+    std::fs::remove_file(phase_path(&paths, root.path())).unwrap();
 }
 
 #[test]
@@ -32,26 +32,36 @@ fn a_failure_from_another_boot_does_not_refuse() {
         root.path().as_os_str().to_owned(),
     )]))
     .unwrap();
-    let path = marker(&paths, root.path());
+    let path = phase_path(&paths, root.path());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, format!("another-boot\n{}", failure(root.path()))).unwrap();
+    let record = super::super::phase::Record {
+        phase: super::super::phase::Phase::StoppedForStorage,
+        step: None,
+        process: polylogue_model::live::ProcessIdentity {
+            boot: "another-boot".into(),
+            pid: std::process::id(),
+            start: 1,
+        },
+        failure: Some(failure(root.path()).to_string()),
+    };
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(this_boot(&paths, root.path()).is_none());
     std::fs::remove_file(path).unwrap();
 }
 
-/// Only a missing marker means no failure: one that cannot be read may hide
+/// Only a missing record means no failure: one that cannot be read may hide
 /// a failure of this boot.
 #[test]
-fn an_unreadable_marker_refuses_to_start() {
+fn an_unreadable_record_refuses_to_start() {
     let root = tempfile::tempdir().unwrap();
     let paths = crate::config::Paths::resolve(&crate::config::EnvSnapshot::from_values([(
         "HOME".into(),
         root.path().as_os_str().to_owned(),
     )]))
     .unwrap();
-    // A directory in the marker's place cannot be read as text.
-    std::fs::create_dir_all(marker(&paths, root.path())).unwrap();
-    let stopped = this_boot(&paths, root.path()).expect("an unreadable marker refuses");
+    // A directory in the record's place cannot be read.
+    std::fs::create_dir_all(phase_path(&paths, root.path())).unwrap();
+    let stopped = this_boot(&paths, root.path()).expect("an unreadable record refuses");
     assert!(stopped.0.contains("could not be read"), "{}", stopped.0);
 }
 

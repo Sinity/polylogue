@@ -126,6 +126,7 @@ pub(crate) fn serve_socket(
             input,
             output,
             Target::Daemon(crate::client::Address::for_test(archive)),
+            None,
         )
         .await
     })

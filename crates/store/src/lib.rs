@@ -156,6 +156,17 @@ pub enum StoreError {
         database: &'static str,
         difference: String,
     },
+    /// A row an addition's conversion cannot read; the whole open rolls
+    /// back and the file stays at its format.
+    #[error(
+        "{database}.db: {row} cannot be converted to this Polylogue build's format ({problem}); \
+         it is left as it was"
+    )]
+    ConversionRefused {
+        database: &'static str,
+        row: String,
+        problem: String,
+    },
     /// An archive file of another archive than `archive.json` names.
     #[error(
         "{database}.db belongs to another archive than archive.json names; it is left as it was"
@@ -352,6 +363,7 @@ impl StoreError {
             Self::NewerSchema { .. } => Code::Refused,
             Self::OtherFormat { .. } => Code::Refused,
             Self::SchemaDiffers { .. } => Code::Refused,
+            Self::ConversionRefused { .. } => Code::Refused,
             Self::OtherArchive { .. } => Code::Refused,
             Self::EarlierLayout { .. } => Code::Refused,
             Self::IndexStartsEmpty => Code::IndexBuilding,
@@ -400,6 +412,7 @@ impl polylogue_model::HasCause for StoreError {
             Self::NewerSchema { .. } => Cause::StoredData,
             Self::OtherFormat { .. } => Cause::StoredData,
             Self::SchemaDiffers { .. } => Cause::StoredData,
+            Self::ConversionRefused { .. } => Cause::StoredData,
             Self::OtherArchive { .. } => Cause::StoredData,
             Self::EarlierLayout { .. } => Cause::StoredData,
             Self::IndexStartsEmpty => Cause::Transient,

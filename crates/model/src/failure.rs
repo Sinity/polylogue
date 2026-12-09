@@ -438,6 +438,29 @@ reasons! {
         "the note may or may not be saved; retry it with the same ID";
     ReaderNotRunning "reader_not_running" => ReaderUnavailable {}
         "the reader is not running; start it with `polylogue web`";
+    /// Nothing answers on the archive's socket and no daemon of it runs.
+    DaemonNotRunning "daemon_not_running" => NotRunning { socket: String }
+        "no daemon answers on {socket}; start it with `polylogue daemon`, or start its service";
+    /// The archive's daemon runs and is still opening the archive.
+    DaemonOpening "daemon_opening" => NotRunning { step: String }
+        "the daemon is still opening the archive ({step}); try again once it serves";
+    /// The archive's daemon runs and is stopping.
+    DaemonStopping "daemon_stopping" => NotRunning { step: String }
+        "the daemon is stopping ({step}); try again once it, or the daemon after it, serves";
+    /// The archive's daemon stopped for a storage failure this boot.
+    DaemonStoppedForStorage "daemon_stopped_for_storage" => NotRunning { failure: String }
+        "the daemon stopped for a storage failure and does not start again until the machine reboots: {failure}";
+    /// The daemon's published phase cannot be read.
+    DaemonPhaseUnreadable "daemon_phase_unreadable" => NotRunning { problem: String }
+        "no daemon answers, and its published phase cannot be read: {problem}";
+    /// A Polylogue process that started before the daemon was replaced
+    /// runs the build it started with, whose requests and answers the
+    /// daemon's may no longer match.
+    ClientOlderThanDaemon "client_older_than_daemon" => DaemonProtocolMismatch { client: String, daemon: String }
+        "this Polylogue process ({client}) started before the daemon was replaced and runs an older build than the daemon ({daemon}); restart it: reconnect the MCP server (in Claude Code, /mcp), or run the command again";
+    /// The daemon runs an older build than the Polylogue process calling it.
+    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch { client: String, daemon: String }
+        "the daemon ({daemon}) runs an older build than this Polylogue process ({client}); restart the daemon, or its service";
     NativeVersionMismatch "native_version_mismatch" => Refused { version: Option<u64> }
         "the browser host needs version 2; reload the extension";
     NativeMessageInvalid "native_message_invalid" => BadRequest { problem: String }

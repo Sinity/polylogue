@@ -120,7 +120,7 @@ it("asks for an extension reload on another host version", async () => {
 it("joins spool and archive state while the daemon is down", async () => {
   const chrome = fakeChrome({ operations: {
     spooled: () => ({ json: { spooled: [true, false] } }),
-    "internal conversations": () => ({ status: 503, json: { error: "daemon_required", reason: { name: "daemon_did_not_answer", fields: {} } } }),
+    "internal conversations": () => ({ status: 503, json: { error: "not_running", reason: { name: "daemon_not_running", fields: { socket: "/home/op/run/daemon.sock" } } } }),
   } });
   const answer = await globalThis.polylogueCaptureState.conversations(new Host(chrome.runtime), "chatgpt", ["saved", "absent"]);
   expect(answer).toEqual({ daemon: "no_answer", conversations: [{ id: "saved", state: "spooled" }, { id: "absent", state: "unknown" }] });

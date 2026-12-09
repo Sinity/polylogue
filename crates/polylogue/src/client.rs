@@ -121,8 +121,10 @@ pub(crate) fn wait_for_socket(
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
-                                "the daemon did not start before the deadline \
-                                 (last connection error: {last_error})"
+                                "the daemon did not serve before the deadline: {} \
+                                 (last connection error: {last_error})",
+                                crate::protocol::refusal(&crate::daemon::phase::not_running(path))
+                                    .message
                             ),
                         ));
                     }
@@ -341,9 +343,11 @@ impl<'a> Exchange<'a> {
     /// Connects to `socket` at once, without waiting for a daemon that is
     /// still starting, and takes the one answer.
     pub(crate) fn call(&self, socket: &Path) -> io::Result<Answer<Value>> {
-        let connection = crate::socket::connect(socket)?;
-        self.on(connection, refuse_events)
-            .map(|answer| answer.expect("a call without events runs to its answer"))
+        let answer = crate::socket::connect(socket).and_then(|connection| {
+            self.on(connection, refuse_events)
+                .map(|answer| answer.expect("a call without events runs to its answer"))
+        });
+        answer_down(socket, answer)
     }
 
     /// Connects once the archive's daemon listens, waiting for one still
@@ -364,8 +368,20 @@ impl<'a> Exchange<'a> {
         });
         match answer {
             Err(_) if self.hang_up.is_some_and(HangUp::hung_up) => Ok(cancelled()),
-            answer => answer_with_deadline(answer),
+            answer => answer_with_deadline(answer_down(&daemon.socket, answer)),
         }
+    }
+}
+
+/// A socket nothing listens on, answered with the reason the daemon's
+/// published phase gives ([`crate::daemon::phase::not_running`]): the one
+/// account of an unreachable daemon every client gives.
+fn answer_down(socket: &Path, answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
+    match answer {
+        Err(error) if is_down(&error) => Ok(Answer::error(crate::protocol::refusal(
+            &crate::daemon::phase::not_running(socket),
+        ))),
+        answer => answer,
     }
 }
 
@@ -537,8 +553,10 @@ pub(crate) fn call_streaming(
         budget,
         ..Exchange::new(request)
     };
-    let connection = exchange.connect(daemon)?;
-    exchange.on(connection, event)
+    match exchange.connect(daemon) {
+        Ok(connection) => exchange.on(connection, event),
+        Err(error) => answer_down(&daemon.socket, Err(error)).map(Some),
+    }
 }
 
 #[cfg(test)]

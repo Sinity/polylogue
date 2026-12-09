@@ -23,9 +23,6 @@ use std::collections::BTreeMap;
 struct EventFacts {
     channel: Option<Channel>,
     reason: Option<NotSentReason>,
-    /// The sweep of a stopped session's mailbox wrote it (`session_<state>`),
-    /// so its delivery waited for the session's hook.
-    swept: bool,
 }
 
 /// What a delivery's rows decide.
@@ -98,13 +95,9 @@ fn event_from_text(sender: &str, event: &str, outcome: &str, detail: &str) -> Ev
         Some(rest) => (true, rest),
         None => (false, detail),
     };
-    let not_sent = outcome == "not_sent";
-    let reason = not_sent.then(|| reason_from_text(text)).flatten();
-    let swept = not_sent
-        && text
-            .strip_prefix("session_")
-            .and_then(LiveState::from_name)
-            .is_some();
+    let reason = (outcome == "not_sent")
+        .then(|| reason_from_text(text))
+        .flatten();
     const PROTOCOL: &[&str] = &[
         "the first turn of a session hosted over ",
         "accepted by the hosted relay",
@@ -136,23 +129,24 @@ fn event_from_text(sender: &str, event: &str, outcome: &str, detail: &str) -> Ev
             {
                 Some(Channel::Resume)
             }
-            // A channel that failed to take it: a mailbox message fails only
-            // in a headless resume; a direct message (an inbox failure says
-            // so), an answer, an interrupt and a first turn only on the hosted
-            // connection.
+            // Only a headless resume's worker stops.
+            Some(NotSentReason::Failed { message })
+                if message.starts_with("the resume worker stopped: ") =>
+            {
+                Some(Channel::Resume)
+            }
+            // A direct message (an inbox failure says so), an answer, an
+            // interrupt and a first turn fail only on the hosted connection.
+            // A failed `send` message proves nothing: builds of late November
+            // stored every message as `send`.
             Some(NotSentReason::Failed { .. }) => match (sender, event) {
-                ("send", "message") => Some(Channel::Resume),
                 ("act", "message" | "control" | "first_turn") => Some(Channel::Protocol),
                 _ => None,
             },
             _ => None,
         }
     };
-    EventFacts {
-        channel,
-        reason,
-        swept,
-    }
+    EventFacts { channel, reason }
 }
 
 /// The reason a `not_sent` event's text names, or `None` when it names none
@@ -240,8 +234,14 @@ fn delivery_facts(
         let facts = match (sender.as_str(), event.as_str()) {
             (_, "control") => {
                 let (control, chosen) = old_control(&id, &body)?;
+                // The hosted path records its outcome before it replies, so a
+                // standing answer with no event waits in the mailbox.
+                let pending_standing =
+                    events.is_empty() && matches!(control, Control::Answer { standing: true, .. });
                 DeliveryFacts {
-                    channel: chosen.or_else(|| first(&[Channel::Hook, Channel::Protocol])),
+                    channel: chosen
+                        .or_else(|| first(&[Channel::Hook, Channel::Protocol]))
+                        .or(pending_standing.then_some(Channel::Hook)),
                     control: Some(control),
                 }
             }
@@ -254,16 +254,11 @@ fn delivery_facts(
                 channel: first(&[Channel::Inbox, Channel::Protocol]),
                 control: None,
             },
-            // A mailbox message: resumed headlessly, else waited for the
-            // session's hook. A refusal took no channel.
+            // A message resumed headlessly was accepted for the resume. A
+            // hook's claim or the sweep proves only that it waited in the
+            // mailbox, where a resume no longer queued waits too.
             ("send", "message") => DeliveryFacts {
-                channel: if any(Channel::Resume) {
-                    Some(Channel::Resume)
-                } else if any(Channel::Hook) || events.iter().any(|e| e.swept) {
-                    Some(Channel::Hook)
-                } else {
-                    None
-                },
+                channel: any(Channel::Resume).then_some(Channel::Resume),
                 control: None,
             },
             // Context a hook wrote itself, and notices, name no channel.
@@ -301,10 +296,12 @@ struct OldInterrupt {
 /// The act and chosen channel a control delivery's body held. A body that
 /// is neither form is refused, naming the delivery.
 fn old_control(id: &str, body: &[u8]) -> Result<(Control, Option<Channel>)> {
-    let refuse = |why: String| {
-        StoreError::stored_data(format!(
-            "authored.db delivery {id} is a control delivery whose body this build cannot read as an answer or an interrupt ({why}); the file is left at format 2"
-        ))
+    let refuse = |why: String| StoreError::ConversionRefused {
+        database: "authored",
+        row: format!("delivery {id}"),
+        problem: format!(
+            "it is a control delivery whose body this build cannot read as an answer or an interrupt ({why})"
+        ),
     };
     let text = crate::encoding::unpack_text(body).map_err(|error| refuse(error.to_string()))?;
     if let Ok(OldInterrupt { interrupt: true }) = serde_json::from_str(&text) {
@@ -343,16 +340,27 @@ fn rewrite_requests(
     events: &BTreeMap<EventKey, EventFacts>,
     deliveries: &BTreeMap<String, DeliveryFacts>,
 ) -> Result<()> {
+    // Every request whose own write is a delivery or an event, and every
+    // request whose effect carries a delivery record: a notice commit that
+    // wrote only notice events carries the deliveries it reports on.
     let mut statement = conn.prepare(&format!(
-        "SELECT id, request, effect FROM {schema}.request
-         WHERE id IN (SELECT id FROM {schema}.delivery)
-            OR id IN (SELECT request FROM {schema}.delivery_event)
-            OR commit_number IN (SELECT commit_number FROM {schema}.delivery
-                                 UNION SELECT commit_number FROM {schema}.delivery_event)"
+        "SELECT id, request, effect FROM {schema}.request WHERE effect IS NOT NULL
+            OR id IN (SELECT id FROM {schema}.delivery)
+            OR id IN (SELECT request FROM {schema}.delivery_event)"
     ))?;
     let rows: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let writes_delivery: std::collections::BTreeSet<&str> = deliveries
+        .keys()
+        .map(String::as_str)
+        .chain(events.keys().map(|(_, request)| request.as_str()))
+        .collect();
+    let refused = |id: &str, what: &str, problem: String| StoreError::ConversionRefused {
+        database: "authored",
+        row: format!("request {id}"),
+        problem: format!("its stored {what} cannot be read by this build: {problem}"),
+    };
     let set_delivery = |delivery: &mut Delivery, facts: &DeliveryFacts| {
         delivery.channel = facts.channel;
         delivery.control = facts.control.clone();
@@ -364,7 +372,22 @@ fn rewrite_requests(
         }
     };
     for (id, packed, effect) in rows {
-        let mut request: UserRequest = crate::encoding::unpack_json(&packed)?;
+        let effect = effect
+            .map(|effect| {
+                crate::encoding::unpack_json::<serde_json::Value>(&effect)
+                    .map_err(|error| refused(&id, "effect", error.to_string()))
+            })
+            .transpose()?;
+        let carries = effect.as_ref().is_some_and(|effect| {
+            effect["deliveries"]
+                .as_array()
+                .is_some_and(|deliveries| !deliveries.is_empty())
+        });
+        if !carries && !writes_delivery.contains(id.as_str()) {
+            continue;
+        }
+        let mut request: UserRequest = crate::encoding::unpack_json(&packed)
+            .map_err(|error| refused(&id, "write", error.to_string()))?;
         let before = request.clone();
         match &mut request.write {
             UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => {
@@ -395,8 +418,11 @@ fn rewrite_requests(
                 ],
             )?;
         }
-        let Some(effect) = effect else { continue };
-        let mut effect: AuthoredEffect = crate::encoding::unpack_json(&effect)?;
+        let Some(effect) = effect.filter(|_| carries) else {
+            continue;
+        };
+        let mut effect: AuthoredEffect = serde_json::from_value(effect)
+            .map_err(|error| refused(&id, "effect", error.to_string()))?;
         let before = effect.clone();
         for change in &mut effect.deliveries {
             let record = &mut change.delivery;

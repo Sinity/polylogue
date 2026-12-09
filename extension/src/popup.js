@@ -37,7 +37,7 @@
     } else if (status.daemon !== "running") {
       tone = "warn";
       label = "The daemon did not answer";
-      detail = "Captures are still stored. It is stopped (start it with `polylogue daemon`) or busy.";
+      detail = `Captures are still stored. ${status.daemon_reason || "It is stopped or busy."}`;
     } else if (status.chat_actions) {
       detail = "Chat actions are on.";
     }

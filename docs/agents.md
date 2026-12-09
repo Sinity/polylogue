@@ -46,6 +46,8 @@ How the author of a record affects rendering: operator annotations are quoted as
 
 `polylogue mcp` (stdio) is a thin proxy: each tool call goes to the daemon as the request the CLI sends for the same line, with the caller identity of [annotations.md](annotations.md#how-each-channel-decides). It holds no archive state. `polylogue install HARNESS` registers it with Claude Code, Codex, Gemini CLI and Hermes ([installing.md#installing](installing.md#installing)).
 
+**An MCP server older than the daemon replaces itself.** A server keeps the program it was started with, so one an agent session started before an activation outlives it, and the daemon refuses its requests as `client_older_than_daemon` ([operations.md](operations.md#the-daemons-states)). Instead of writing that refusal, the server executes the program its environment names now (`polylogue` on its `PATH` with the arguments it was run with, or `POLYLOGUE_MCP_COMMAND`), keeping its standard input and output, and the new process continues the session: it receives, through an inherited memory file, the client's `initialize`, every request not yet answered, and the input bytes read but not yet parsed, and answers those requests. The client sees answers, never a reconnect. A server relaunches at most once; one that finds no program to run, or was relaunched already, writes the daemon's refusal, which tells a person to reconnect it.
+
 ### Three tools, nested by access
 
 | Tool | Hints | Operations | Steps in `rows` |

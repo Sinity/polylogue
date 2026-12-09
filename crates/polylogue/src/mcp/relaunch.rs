@@ -1,0 +1,273 @@
+//! An MCP server that the daemon finds older than itself replaces itself
+//! with the installed program, inside the session its client already
+//! holds (docs/agents.md, MCP server). A process keeps the binary it was
+//! started with, so an agent session's MCP server outlives an activation;
+//! the daemon then refuses its requests with `client_older_than_daemon`
+//! ([`crate::daemon::peer_build`]). Instead of writing that refusal, the
+//! server executes the program its environment names now (`polylogue` on
+//! its `PATH`, or `POLYLOGUE_MCP_COMMAND`), keeping its standard input and
+//! output, and hands the new process what continues the session through
+//! an inherited memory file: the client's `initialize` request under an id
+//! of its own, the `initialized` notification, every request not yet
+//! answered (the refused ones among them, which the daemon did not read),
+//! and the input bytes read but not yet parsed. The new process answers
+//! that `initialize` to nobody and the requests to the client. It relaunches
+//! at most once; a server that cannot relaunch, or was already relaunched,
+//! writes the refusal.
+//!
+//! So that no input byte is lost, the reader hands rmcp at most one line
+//! per read, reads the descriptor only while holding the session, and the
+//! relaunch takes the session before it executes.
+use serde_json::Value;
+use std::ffi::OsString;
+use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, ReadBuf};
+
+/// The id the handed-over `initialize` request carries in the new process.
+pub(super) const RELAUNCH_ID: &str = "polylogue-relaunch";
+/// The variable naming the inherited memory file's descriptor.
+const HANDOFF: &str = "POLYLOGUE_MCP_HANDOFF";
+/// Set in a relaunched process: it never relaunches again.
+const RELAUNCHED: &str = "POLYLOGUE_MCP_RELAUNCHED";
+
+/// How this process would relaunch, from its environment and arguments.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Relaunch {
+    /// `POLYLOGUE_MCP_COMMAND`: the program that starts this MCP server.
+    pub command: Option<OsString>,
+    /// The arguments `polylogue` was run with, used when no command is set.
+    pub arguments: Vec<OsString>,
+    /// `PATH`, searched for the program.
+    pub path: Option<OsString>,
+    /// The memory file a previous process handed over, by descriptor.
+    pub handoff: Option<i32>,
+    /// This process is a relaunch.
+    pub relaunched: bool,
+}
+
+impl Relaunch {
+    pub(crate) fn from_environment(
+        environment: &crate::config::EnvSnapshot,
+        arguments: Vec<OsString>,
+    ) -> Self {
+        Self {
+            command: environment
+                .get_os("POLYLOGUE_MCP_COMMAND")
+                .filter(|command| !command.is_empty())
+                .map(ToOwned::to_owned),
+            arguments,
+            path: environment.get_os("PATH").map(ToOwned::to_owned),
+            handoff: environment
+                .get_os(HANDOFF)
+                .and_then(|fd| fd.to_str()?.parse().ok()),
+            relaunched: environment.get_os(RELAUNCHED).is_some(),
+        }
+    }
+
+    /// The executable file and arguments a relaunch runs, when one is found.
+    fn target(&self) -> Option<(PathBuf, Vec<OsString>)> {
+        let (program, arguments) = match &self.command {
+            Some(command) => (command.clone(), Vec::new()),
+            None => ("polylogue".into(), self.arguments.clone()),
+        };
+        let program = PathBuf::from(program);
+        let executable = |path: &std::path::Path| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        };
+        if program.components().count() > 1 {
+            return executable(&program).then_some((program, arguments));
+        }
+        std::env::split_paths(self.path.as_deref()?)
+            .map(|directory| directory.join(&program))
+            .find(|candidate| executable(candidate))
+            .map(|found| (found, arguments))
+    }
+}
+
+/// What the session has read that a new process needs to continue it.
+#[derive(Debug, Default)]
+pub(super) struct Session {
+    initialize: Option<Vec<u8>>,
+    /// Requests read and not yet answered, by id, in arrival order.
+    pending: Vec<(Value, Vec<u8>)>,
+    /// The bytes of the line rmcp is reading, handed to it already.
+    partial: Vec<u8>,
+    /// Bytes read from the descriptor and not yet handed to rmcp.
+    unread: Vec<u8>,
+}
+
+impl Session {
+    fn line(&mut self, line: Vec<u8>) {
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            return;
+        };
+        let method = message["method"].as_str();
+        match (method, message.get("id")) {
+            (Some("initialize"), Some(_)) => self.initialize = Some(line),
+            (Some(_), Some(id)) => self.pending.push((id.clone(), line)),
+            (Some("notifications/cancelled"), None) => {
+                let id = &message["params"]["requestId"];
+                self.pending.retain(|(pending, _)| pending != id);
+            }
+            _ => {}
+        }
+    }
+
+    /// The bytes that continue the session in a new process.
+    fn handoff(&self) -> Option<Vec<u8>> {
+        let mut initialize: Value = serde_json::from_slice(self.initialize.as_ref()?).ok()?;
+        initialize["id"] = RELAUNCH_ID.into();
+        let mut bytes = serde_json::to_vec(&initialize).ok()?;
+        bytes.extend_from_slice(
+            b"\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        );
+        for (_, line) in &self.pending {
+            bytes.extend_from_slice(line);
+        }
+        bytes.extend_from_slice(&self.partial);
+        bytes.extend_from_slice(&self.unread);
+        Some(bytes)
+    }
+}
+
+/// Standard input as rmcp reads it, through the shared session.
+pub(super) struct Input {
+    fd: AsyncFd<OwnedFd>,
+    session: Arc<Mutex<Session>>,
+}
+
+impl Input {
+    /// Standard input, made non-blocking, after the bytes a previous
+    /// process handed over.
+    #[allow(unsafe_code)]
+    pub(super) fn stdin(relaunch: &Relaunch) -> io::Result<(Self, Arc<Mutex<Session>>)> {
+        let mut session = Session::default();
+        if let Some(handoff) = relaunch.handoff {
+            // SAFETY: the descriptor was handed over by the process this one
+            // replaced and is used only here.
+            let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(handoff) });
+            session.unread = std::io::Read::bytes(file).collect::<io::Result<_>>()?;
+        }
+        let fd = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
+        let flags = rustix::fs::fcntl_getfl(&fd)?;
+        rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+        let session = Arc::new(Mutex::new(session));
+        // SAFETY: this privately owned duplicate stays open and unchanged
+        // until AsyncFd is dropped.
+        let fd = unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?;
+        Ok((
+            Self {
+                fd,
+                session: Arc::clone(&session),
+            },
+            session,
+        ))
+    }
+}
+
+impl AsyncRead for Input {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            {
+                let mut session = this
+                    .session
+                    .lock()
+                    .expect("the session lock is not poisoned");
+                if !session.unread.is_empty() {
+                    let line_end = session
+                        .unread
+                        .iter()
+                        .position(|byte| *byte == b'\n')
+                        .map_or(session.unread.len(), |at| at + 1);
+                    let take = line_end.min(buf.remaining());
+                    let taken: Vec<u8> = session.unread.drain(..take).collect();
+                    buf.put_slice(&taken);
+                    session.partial.extend_from_slice(&taken);
+                    if taken.last() == Some(&b'\n') {
+                        let line = std::mem::take(&mut session.partial);
+                        session.line(line);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            let mut guard = ready!(this.fd.poll_read_ready(cx))?;
+            let mut session = this
+                .session
+                .lock()
+                .expect("the session lock is not poisoned");
+            let mut chunk = [0u8; 65536];
+            match rustix::io::read(guard.get_inner(), &mut chunk) {
+                Ok(0) => return Poll::Ready(Ok(())),
+                Ok(n) => session.unread.extend_from_slice(&chunk[..n]),
+                Err(rustix::io::Errno::AGAIN) => guard.clear_ready(),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Poll::Ready(Err(error.into())),
+            }
+        }
+    }
+}
+
+/// Whether `message`, about to be written, is a tool result the daemon
+/// refused because this process is older than it.
+pub(super) fn refused_as_older(message: &Value) -> bool {
+    message["result"]["structuredContent"]["error"]["reason"]["name"] == "client_older_than_daemon"
+}
+
+/// Notes that the request `id` is answered.
+pub(super) fn answered(session: &Mutex<Session>, id: &Value) {
+    let mut session = session.lock().expect("the session lock is not poisoned");
+    session.pending.retain(|(pending, _)| pending != id);
+}
+
+/// Replaces this process with the relaunch target, continuing the session;
+/// returns only when it cannot, saying why, and the caller writes the
+/// refusal instead.
+pub(super) fn replace(relaunch: &Relaunch, session: &Mutex<Session>) -> io::Error {
+    use std::os::unix::process::CommandExt as _;
+    if relaunch.relaunched {
+        return io::Error::other("this MCP server was relaunched already");
+    }
+    let Some((program, arguments)) = relaunch.target() else {
+        return io::Error::other("no program to relaunch was found");
+    };
+    // Held until the image is replaced: no input is read meanwhile.
+    let session = session.lock().expect("the session lock is not poisoned");
+    let Some(bytes) = session.handoff() else {
+        return io::Error::other("the session has no initialize request to hand over");
+    };
+    let memory =
+        match rustix::fs::memfd_create("polylogue-mcp-handoff", rustix::fs::MemfdFlags::empty()) {
+            Ok(memory) => memory,
+            Err(error) => return error.into(),
+        };
+    let mut file = std::fs::File::from(memory);
+    if let Err(error) = file
+        .write_all(&bytes)
+        .and_then(|()| std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).map(drop))
+    {
+        return error;
+    }
+    let error = std::process::Command::new(&program)
+        .args(arguments)
+        .env(HANDOFF, file.as_raw_fd().to_string())
+        .env(RELAUNCHED, "1")
+        .exec();
+    drop(session);
+    error
+}
+
+#[cfg(test)]
+mod tests;

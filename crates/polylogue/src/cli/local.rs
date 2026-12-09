@@ -138,6 +138,7 @@ impl DaemonEnd {
                 polylogue_store::StoreError::NewerSchema { .. }
                 | polylogue_store::StoreError::OtherFormat { .. }
                 | polylogue_store::StoreError::SchemaDiffers { .. }
+                | polylogue_store::StoreError::ConversionRefused { .. }
                 | polylogue_store::StoreError::OtherArchive { .. }
                 | polylogue_store::StoreError::EarlierLayout { .. },
             ) => return Self::ArchiveRefused,
@@ -177,7 +178,11 @@ pub fn mcp(
             &client.archive,
         )),
     };
-    match crate::mcp::serve_stdio(target) {
+    let relaunch = crate::mcp::relaunch::Relaunch {
+        arguments: std::env::args_os().skip(1).collect(),
+        ..client.mcp_relaunch.clone()
+    };
+    match crate::mcp::serve_stdio(target, relaunch) {
         Ok(()) => ExitCode::SUCCESS,
         // Standard output carries the MCP protocol, so the failure goes to
         // standard error as text.
@@ -810,14 +815,21 @@ fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
     let auth = match access::reader_url(&client.paths, &root) {
         Ok(url) => url,
         Err(error) => {
-            return fail(
-                client.output,
-                json,
-                polylogue_model::Code::DaemonRequired,
-                &format!(
-                    "no running daemon serves the web reader ({error}); start it with `polylogue daemon`"
+            let socket = client.paths.socket(&root);
+            return match crate::socket::connect(&socket) {
+                Err(down) if crate::client::is_down(&down) => super::fail_with(
+                    client.output,
+                    json,
+                    &crate::protocol::refusal(&crate::daemon::phase::not_running(&socket)),
+                    &[],
                 ),
-            );
+                _ => fail(
+                    client.output,
+                    json,
+                    polylogue_model::Code::ReaderUnavailable,
+                    &format!("the running daemon serves no web reader ({error})"),
+                ),
+            };
         }
     };
     let url = auth.split("auth#").next().unwrap_or(&auth);

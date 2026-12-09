@@ -66,6 +66,10 @@ impl EnvSnapshot {
             "XDG_RUNTIME_DIR",
             "POLYLOGUE_LISTEN",
             "POLYLOGUE_MCP_SOCKET",
+            "POLYLOGUE_MCP_COMMAND",
+            "POLYLOGUE_MCP_HANDOFF",
+            "POLYLOGUE_MCP_RELAUNCHED",
+            "PATH",
             "POLYLOGUE_AUTH_TOKEN_FILE",
             "POLYLOGUE_TLS_CERT",
             "POLYLOGUE_TLS_KEY",
@@ -343,6 +347,9 @@ pub struct Client {
     pub paths: Paths,
     pub archive: PathBuf,
     pub(crate) mcp_socket: Option<PathBuf>,
+    /// How `polylogue mcp` relaunches itself (its arguments are set by the
+    /// command).
+    pub(crate) mcp_relaunch: crate::mcp::relaunch::Relaunch,
     pub clock: WallClock,
     pub output: OutputConfig,
     /// The pager a terminal read is shown through: `$PAGER`, else `less -FRX`.
@@ -571,6 +578,10 @@ impl Client {
             paths,
             archive,
             mcp_socket,
+            mcp_relaunch: crate::mcp::relaunch::Relaunch::from_environment(
+                &process.environment,
+                Vec::new(),
+            ),
             clock: process.clock.clone(),
             output: process.output,
             pager: process
@@ -865,6 +876,7 @@ impl Client {
             paths: config.paths.clone(),
             archive: config.archive.clone(),
             mcp_socket: None,
+            mcp_relaunch: crate::mcp::relaunch::Relaunch::default(),
             clock,
             output: OutputConfig::new(false, false, true, None),
             pager: "cat".into(),

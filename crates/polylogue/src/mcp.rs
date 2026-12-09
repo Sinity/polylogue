@@ -8,6 +8,7 @@
 //! crate owns the protocol: framing, versions, lifecycle and cancellation.
 
 mod completion;
+pub(crate) mod relaunch;
 
 use crate::client::Target;
 use crate::commands::{COMMANDS, Command, Tool};
@@ -79,9 +80,11 @@ fn format_answer(
     command: &Command,
     answer: Result<&Answer<Value>, &std::io::Error>,
 ) -> Result<String, String> {
+    // An unreachable daemon is an answer with its reason; what is left is a
+    // failed exchange.
     let answer = answer.map_err(|e| {
         polylogue_render::terminal::escape(&format!(
-            "error (daemon_required): no Polylogue daemon answered ({e}); start it with `polylogue daemon`"
+            "error (io): the exchange with the daemon failed: {e}"
         ))
     })?;
     let notes = crate::protocol::notes(answer)
@@ -335,7 +338,10 @@ async fn run(
     let structured = match &answer {
         Ok(answer) => serde_json::to_value(answer).expect("answer serializes"),
         Err(error) => serde_json::to_value(command_surface::Answer::<Value>::error(
-            crate::protocol::failure(polylogue_model::Code::NotRunning, error.to_string()),
+            crate::protocol::failure(
+                polylogue_model::Code::Io,
+                format!("the exchange with the daemon failed: {error}"),
+            ),
         ))
         .expect("failure serializes"),
     };
@@ -492,6 +498,11 @@ struct EndsWithInput<T> {
     inner: T,
     ended: CancellationToken,
     started: bool,
+    /// On standard input: how to relaunch, and the session that continues.
+    relaunch: Option<(
+        relaunch::Relaunch,
+        std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
+    )>,
 }
 
 impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
@@ -501,7 +512,31 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         &mut self,
         item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.inner.send(item)
+        let mut write = true;
+        if let Some((relaunch, session)) = &self.relaunch
+            && let Ok(message) = serde_json::to_value(&item)
+        {
+            if message["id"] == relaunch::RELAUNCH_ID {
+                // The handed-over initialize: its client was answered by the
+                // process this one replaced.
+                write = false;
+            } else {
+                if relaunch::refused_as_older(&message) {
+                    let why = relaunch::replace(relaunch, session);
+                    eprintln!(
+                        "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
+                    );
+                }
+                relaunch::answered(session, &message["id"]);
+            }
+        }
+        let sent = write.then(|| self.inner.send(item));
+        async move {
+            match sent {
+                Some(sent) => sent.await,
+                None => Ok(()),
+            }
+        }
     }
 
     async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleServer>> {
@@ -531,7 +566,15 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
 }
 
 /// Serves MCP on `input` and `output` until the client closes its input.
-async fn serve<R, W>(input: R, output: W, target: Target) -> io::Result<()>
+async fn serve<R, W>(
+    input: R,
+    output: W,
+    target: Target,
+    relaunch: Option<(
+        relaunch::Relaunch,
+        std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
+    )>,
+) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -541,6 +584,7 @@ where
         inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(input, output),
         ended: ended.clone(),
         started: false,
+        relaunch,
     };
     let running = match (Server { target }).serve_with_ct(transport, ended).await {
         Ok(running) => running,
@@ -563,9 +607,18 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-pub(crate) fn serve_stdio(target: Target) -> io::Result<()> {
-    let (input, output) = rmcp::transport::stdio();
-    runtime()?.block_on(serve(input, output, target))
+/// Serves MCP on standard input and output; an input that cannot be read
+/// through the session (not a pipe or socket) is served without relaunching.
+pub(crate) fn serve_stdio(target: Target, relaunch: relaunch::Relaunch) -> io::Result<()> {
+    let runtime = runtime()?;
+    let output = tokio::io::stdout();
+    let stdin = runtime.block_on(async { relaunch::Input::stdin(&relaunch) });
+    match stdin {
+        Ok((input, session)) => {
+            runtime.block_on(serve(input, output, target, Some((relaunch, session))))
+        }
+        Err(_) => runtime.block_on(serve(tokio::io::stdin(), output, target, None)),
+    }
 }
 
 #[cfg(test)]

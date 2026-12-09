@@ -355,6 +355,21 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
                 continue;
             }
         };
+        // Another build of Polylogue is told which side to restart before
+        // its request is read.
+        if let Some(reason) = super::peer_build::this_daemon().and_then(|daemon| {
+            super::peer_build::Running::of(&pid.to_string())
+                .ok()
+                .and_then(|peer| super::peer_build::refusal(daemon, &peer))
+        }) {
+            let answer = command_surface::Answer::<serde_json::Value>::error(
+                crate::protocol::refusal(&reason),
+            );
+            if !write_answer(&mut out, &answer) {
+                return;
+            }
+            continue;
+        }
         let root_of = |session: &polylogue_model::SessionId| {
             let now = d.clock.now_ms();
             d.reads
@@ -442,9 +457,17 @@ pub fn serve(
         return Err(ServeFailure::Start(std::io::Error::other(refused.clone())));
     }
     raise_open_file_limit();
+    let root = &startup.config.archive;
+    // Checked before anything is published: the failure is the daemon's
+    // published phase, which an opening step would replace.
+    if let Some(stopped) = super::storage_stop::this_boot(&startup.config.paths, root) {
+        return Err(ServeFailure::Start(std::io::Error::other(stopped)));
+    }
     let supervisor =
         super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
-    let root = &startup.config.archive;
+    supervisor
+        .progress()
+        .publish_at(super::phase::path(&startup.config.paths.socket(root)));
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
     // Held until the daemon has stopped: the spools belong to one archive.
@@ -485,6 +508,9 @@ pub fn serve(
     steps.next("starting the web reader");
     let web = crate::web::start(Arc::clone(&runtime.daemon));
     drop(steps);
+    supervisor
+        .progress()
+        .publish(super::phase::Phase::Serving, None);
     supervisor
         .run(runtime, server, web)
         .map_err(ServeFailure::Run)?;

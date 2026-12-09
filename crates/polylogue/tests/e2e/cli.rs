@@ -560,7 +560,7 @@ fn line(uuid: &str, session: &str, text: &str) -> String {
 }
 
 #[test]
-fn status_list_read_and_import_through_the_daemon_then_daemon_required() {
+fn status_list_read_and_import_through_the_daemon_then_not_running() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
@@ -621,14 +621,18 @@ fn status_list_read_and_import_through_the_daemon_then_daemon_required() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("from a live file"));
 
     drop(daemon);
+    let not_running =
+        serde_json::json!({"name":"daemon_not_running","fields":{"socket":env.socket()}});
     let out = cli(&env, &["--json", "status"]);
     assert_eq!(out.status.code(), Some(6));
-    assert_eq!(json(&out)["error"]["code"], "daemon_required");
+    assert_eq!(json(&out)["error"]["code"], "not_running");
+    assert_eq!(json(&out)["error"]["reason"], not_running);
     // The web reader is the running daemon's: without one there is no
     // reader to open.
     let out = cli(&env, &["--json", "web"]);
     assert_eq!(out.status.code(), Some(6));
-    assert_eq!(json(&out)["error"]["code"], "daemon_required");
+    assert_eq!(json(&out)["error"]["code"], "not_running");
+    assert_eq!(json(&out)["error"]["reason"], not_running);
 }
 
 #[test]
@@ -861,6 +865,8 @@ mod read_bench;
 mod python;
 
 mod query_surfaces;
+
+mod daemon_states;
 
 mod surface_table;
 
