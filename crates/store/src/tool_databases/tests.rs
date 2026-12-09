@@ -609,3 +609,79 @@ fn a_chain_cut_inside_a_record_is_still_captured() {
         assert_eq!(items.last(), Some(&json!("first")));
     }
 }
+
+/// A damaged comparison cache never stops capture: a value it cannot read
+/// is found when the read opens it and the state is replayed at once; a
+/// damaged page met during the read fails that read and deletes the file,
+/// and the next read replays. Either way only the changed row is stored.
+#[test]
+fn a_damaged_comparison_cache_is_replaced_by_a_replay() {
+    let rows: String = (1..=2000)
+        .map(|n| format!("({n},'row {n} {}')", "x".repeat(40)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let setup = format!(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY,body TEXT); INSERT INTO items VALUES{rows};"
+    );
+    let cache = |t: &Test| Connection::open(t.archive.paths.tool_database_comparison()).unwrap();
+
+    // A header that is not JSON: a restarted reader trusts the recorded
+    // file facts and reads nothing; the next read replays.
+    let mut t = Test::new(&setup);
+    t.capture(&mut DatabaseReader::default()).unwrap();
+    cache(&t)
+        .execute("UPDATE dump SET header='{not json'", [])
+        .unwrap();
+    assert!(t.capture(&mut DatabaseReader::default()).unwrap().is_none());
+    assert!(!t.cached());
+    t.sql("UPDATE items SET body='changed' WHERE id=5;");
+    let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+    assert_eq!((done.changed, done.gone), (1, 0));
+    assert!(done.replayed > 0);
+
+    // Again with the header damaged only after the restart's recall.
+    cache(&t)
+        .execute("UPDATE dump SET header='{not json'", [])
+        .unwrap();
+    t.sql("UPDATE items SET body='again' WHERE id=6;");
+    let done = t.capture(&mut DatabaseReader::default()).unwrap().unwrap();
+    assert_eq!((done.changed, done.gone), (1, 0));
+    assert!(done.replayed > 0);
+
+    // A page of the row hashes overwritten.
+    let (page_size, root): (i64, i64) = {
+        let conn = cache(&t);
+        (
+            conn.query_row("PRAGMA page_size", [], |r| r.get(0))
+                .unwrap(),
+            conn.query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name='dump_row'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+    };
+    {
+        use std::io::{Seek, Write};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(t.archive.paths.tool_database_comparison())
+            .unwrap();
+        file.seek(std::io::SeekFrom::Start(((root - 1) * page_size) as u64))
+            .unwrap();
+        file.write_all(&vec![0xA5; page_size as usize]).unwrap();
+    }
+    t.sql("UPDATE items SET body='third' WHERE id=7;");
+    let mut reader = DatabaseReader::default();
+    let failed = t.capture(&mut reader).unwrap_err();
+    assert_eq!(
+        polylogue_model::HasCause::cause(&failed),
+        polylogue_model::Cause::StoredData,
+        "{failed}"
+    );
+    assert!(!t.archive.paths.tool_database_comparison().exists());
+    let done = t.capture(&mut reader).unwrap().unwrap();
+    assert_eq!((done.changed, done.gone), (1, 0));
+    assert!(done.replayed > 0);
+}
