@@ -677,3 +677,66 @@ fn a_capture_file_is_recognized_by_its_first_key() {
         &crate::document::Head::new(other)
     ));
 }
+
+/// A request message with a role its API does not define, or with none,
+/// makes the request unreadable; it is never given a guessed role
+/// (docs/capture.md, "A bad record is not a bad file"). A Responses item of
+/// another type takes the role its type gives.
+#[test]
+fn a_request_message_with_an_unknown_role_is_unreadable() {
+    let messages = |call: &str, role: Json| {
+        request(
+            call,
+            MESSAGES,
+            json!({"model": "claude-test", "messages": [{"role": role, "content": "hello"}]}),
+            json!({}),
+        )
+    };
+    let responses = |call: &str, input: Json| {
+        request(
+            call,
+            RESPONSES,
+            json!({"model": "gpt-6-luna", "input": input}),
+            json!({}),
+        )
+    };
+    let (shown, step) = parse(&[
+        messages("m1", json!("narrator")),
+        messages("m2", Json::Null),
+        responses("r1", json!([{"role": "critic", "content": "x"}])),
+        responses("r2", json!([{"type": "message", "content": "x"}])),
+        responses(
+            "r3",
+            json!([
+                {"role": "developer", "content": "be brief"},
+                {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "c1"},
+                {"type": "function_call_output", "call_id": "c1", "output": "found"}
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        step.counts.unreadable.values().sum::<u64>(),
+        4,
+        "{:?}",
+        step.counts.unreadable
+    );
+    let keys: Vec<_> = step.counts.unreadable.keys().cloned().collect();
+    assert!(
+        keys.iter().any(|k| k.ends_with("unknown role narrator")),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with("unknown role critic")),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with("a message with no role")),
+        "{keys:?}"
+    );
+    let roles: Vec<_> = shown
+        .iter()
+        .filter(|m| m.session == session_id(ORIGIN, "r3").unwrap())
+        .map(|m| m.role)
+        .collect();
+    assert_eq!(roles, [Role::System, Role::Assistant, Role::User]);
+}

@@ -19,7 +19,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 5);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 6);
 
 mod fields;
 mod header;
@@ -226,6 +226,18 @@ impl File {
                 Some(Self::Rollout { thread })
             }
         }
+    }
+}
+
+/// A message item's role, of the four the Responses item format defines, or the
+/// unreadable record a message with another role or none is.
+fn message_role(item: &Json) -> Result<Role, RecordOutcome> {
+    match item.str("role").filter(|s| !s.is_empty()) {
+        Some("user") => Ok(Role::User),
+        Some("assistant") => Ok(Role::Assistant),
+        Some("developer" | "system") => Ok(Role::System),
+        Some(other) => Err(RecordOutcome::unreadable(format!("unknown role {other}"))),
+        None => Err(RecordOutcome::unreadable("a message with no role")),
     }
 }
 
@@ -675,6 +687,11 @@ impl Rollout {
                 }
             }
         };
+        if ty == "message"
+            && let Err(outcome) = message_role(item)
+        {
+            return outcome;
+        }
         let Some((role, prompt_kind, mut blocks)) =
             self.item_blocks(parser_state, &session, ty, item, at, out)
         else {
@@ -832,14 +849,13 @@ impl Rollout {
             "message" => {
                 let content = item.get("content").unwrap_or(&Json::Null);
                 let blocks = items::message_blocks(content, &mut out.blobs);
-                match item.str("role").filter(|s| !s.is_empty()) {
-                    Some("user") => (
+                match message_role(item).ok()? {
+                    Role::User => (
                         Role::User,
                         prompt_writer(parser_state, session, items::prompt_kind(item)),
                         blocks,
                     ),
-                    Some("assistant") => (Role::Assistant, None, blocks),
-                    _ => (Role::System, None, blocks),
+                    role => (role, None, blocks),
                 }
             }
             "agent_message" => {
