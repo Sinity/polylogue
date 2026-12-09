@@ -260,7 +260,7 @@ impl Worker {
         let file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
         // This thread copies its file's log itself, between two of its
-        // transactions ([`crate::archive::restart_log`]).
+        // transactions ([`crate::archive::copy_and_truncate_log`]).
         file.pragma_update(None, "wal_autocheckpoint", 0)?;
         let page: u64 = file.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         crate::archive::count_log_frames(&file);
@@ -301,8 +301,11 @@ impl Worker {
         self.stop.check()?;
         let written = crate::text_rows::write_file_entries(file, index, entries)?;
         if crate::archive::log_bytes(*page) >= crate::archive::LOG_RESTART_BYTES
-            && let Err(error) =
-                crate::archive::restart_log(file, "main", crate::archive::LOG_RESTART_WAIT)
+            && let Err(error) = crate::archive::copy_and_truncate_log(
+                file,
+                "main",
+                crate::archive::LOG_RESTART_WAIT,
+            )
         {
             // A failed copy loses nothing: the log stays for the next one.
             crate::log!(

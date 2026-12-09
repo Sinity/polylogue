@@ -535,32 +535,36 @@ pub(crate) fn log_bytes(page: u64) -> u64 {
 }
 
 /// Copies the write-ahead log of `conn`'s database `schema` into the
-/// database and makes the next write start the log from its beginning;
-/// returns the frames copied. The connection that writes the database calls
-/// it between two of its transactions, once the log holds
+/// database and truncates it to nothing, so the next write appends to an
+/// empty file; whether it was truncated. The connection that writes the
+/// database calls it between two of its transactions, once the log holds
 /// [`LOG_RESTART_BYTES`]: nothing is being written then, so each page in the
 /// log is copied once, and a page many commits wrote is copied once for all
-/// of them. Readers still on an earlier state of the log are waited for at
-/// most `wait`; with one still there the log is copied as far as it can be
-/// and started over after a later commit.
-pub(crate) fn restart_log(
+/// of them. Readers still on the log are waited for at most `wait`; with
+/// one still there the log is copied as far as it can be and stays, and is
+/// truncated after a later commit. Truncating, rather than writing the log
+/// again from its start in place, keeps a large log that has left memory
+/// from being read back: a frame (a page and its header) never covers whole
+/// pages of the file, so overwriting one fills part of a page the file
+/// system must read first.
+pub(crate) fn copy_and_truncate_log(
     conn: &Connection,
     schema: &str,
     wait: std::time::Duration,
-) -> Result<i64> {
+) -> Result<bool> {
     let _doing = crate::activity::doing("copying a SQLite log into its database");
     conn.busy_timeout(wait)?;
-    let copied = conn.query_row(
-        &format!("PRAGMA {schema}.wal_checkpoint(RESTART)"),
+    let busy = conn.query_row(
+        &format!("PRAGMA {schema}.wal_checkpoint(TRUNCATE)"),
         [],
-        |row| row.get::<_, i64>(2),
+        |row| row.get::<_, i64>(0),
     );
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    Ok(copied?)
+    Ok(busy? == 0)
 }
 
 /// The log size at which a writer of an index file copies its log into the
-/// file and starts it over ([`restart_log`]), and how long that waits for
+/// file and truncates it ([`copy_and_truncate_log`]), and how long that waits for
 /// readers.
 pub(crate) const LOG_RESTART_BYTES: u64 = 64 << 20;
 pub(crate) const LOG_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(2);

@@ -664,7 +664,11 @@ after the one before it committed, a database capture its next batch), or
 when a group brought no rows and is answered once the index has followed the
 archive commit that stored it. Otherwise, during catch-up, when the parse
 pool has nothing more in flight, when no group has come for 250 ms, or when
-the batch covers 200,000 rows, 512 MB of input or 20 seconds. A part that
+the batch covers 200,000 rows, 512 MB of input, 20 seconds, or the rows that
+at the previous batch's pages per row write 256 MiB of log. A commit writes
+every page the batch changed, so without that last bound a batch's log is as
+large as the writer's page cache (a quarter of the memory budget), and its
+commit and the copy after it hold the writer for as long. A part that
 waits for room ends no batch: the writer makes that room by taking in what
 it holds. A live change
 arriving while a catch-up batch is open is written into it and commits it,
@@ -679,8 +683,14 @@ log at 64 MiB or more (of a batch, or of the replacements of chains parsed
 again, which come with no batch between them), a thread copies the whole log
 into the index file while the writer holds back the work nobody waits for,
 those replacements among it; nothing is written to the log during the copy,
-so each page in it is copied once, and the next batch or replacement finds
-the log wholly copied and writes it again from its start. Work
+so each page in it is copied once, and the wholly copied log is truncated,
+so the next batch or replacement appends to an empty file. Writing a large
+log again from its start in place would read it back from the drive once it
+has left memory: a frame (a page and its header) never covers whole pages of
+the file, so each write fills part of a page the file system must read
+first. A reader still on the copied log keeps it from being truncated; the
+writer tries again before it next writes, and while such a reader stays the
+next batch appends to the log. Work
 somebody waits for is written during a copy all the same, and the log then
 starts over after a later batch. A reader still on an earlier state of the
 log keeps the copy from reaching its end: the copy takes what no reader
@@ -691,7 +701,7 @@ spaces the writer's batches by up to that wait; a reader that lasts longer
 (a query run with no deadline) leaves the log growing by every commit until
 it ends, and the log is copied and started over after the next commit once
 it has. Polylogue does not end such a reader. Each full-text file's thread
-copies its own log on its own thread, starting it over (a RESTART copy)
+copies its own log on its own thread and truncates it (a TRUNCATE copy)
 with the same two-second wait, which holds back only its own work.
 
 **The archive files inside a batch.** The writer's connection has
