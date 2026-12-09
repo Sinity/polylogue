@@ -26,7 +26,7 @@ fn grok_account_import_reads_turns_without_path_or_export_order_identity() {
     let original = serde_json::to_vec_pretty(&first).unwrap();
     std::fs::write(&source, &original).unwrap();
     let import = cli(&env, &["--json", "import", source.to_str().unwrap()]);
-    let _ = import_report(&import);
+    let _ = import_report(&env, &import);
     let query = cli(&env, &["--json", "origin:grok | sort by id"]);
     assert!(query.status.success(), "{query:?}");
     let rows = listing(json(&query))["rows"].as_array().unwrap().clone();
@@ -80,7 +80,7 @@ fn grok_account_import_reads_turns_without_path_or_export_order_identity() {
     std::fs::create_dir_all(renamed.parent().unwrap()).unwrap();
     std::fs::write(&renamed, serde_json::to_vec(&reordered).unwrap()).unwrap();
     let import = cli(&env, &["--json", "import", renamed.to_str().unwrap()]);
-    let _ = import_report(&import);
+    let _ = import_report(&env, &import);
     let query = cli(&env, &["--json", "origin:grok | sort by id"]);
     let rows = listing(json(&query))["rows"].as_array().unwrap().clone();
     assert_eq!(
@@ -117,7 +117,7 @@ fn grok_account_import_reads_turns_without_path_or_export_order_identity() {
     )
     .unwrap();
     let imported = cli(&env, &["--json", "import", appended.to_str().unwrap()]);
-    let _ = import_report(&imported);
+    let _ = import_report(&env, &imported);
     let query = cli(&env, &["--json", "origin:grok"]);
     assert_eq!(
         listing(json(&query))["count"],
@@ -214,13 +214,16 @@ fn a_renamed_grok_export_with_metadata_first_is_recognized_by_its_structure() {
     );
     let renamed = dir.path().join("renamed-metadata-first.json");
     std::fs::write(&renamed, &bytes).unwrap();
-    let report = import_report(&cli(&env, &["--json", "import", renamed.to_str().unwrap()]));
+    let report = import_report(
+        &env,
+        &cli(&env, &["--json", "import", renamed.to_str().unwrap()]),
+    );
     assert_eq!(report.imported.len(), 1);
     assert_eq!(report.members[0].origin.as_deref(), Some("grok"));
     let standard = dir.path().join("prod-grok-backend.json");
     std::fs::write(&standard, &bytes).unwrap();
     let imported = cli(&env, &["--json", "import", standard.to_str().unwrap()]);
-    let report = import_report(&imported);
+    let report = import_report(&env, &imported);
     assert!(report.imported.is_empty());
     assert_eq!(report.already_stored.len(), 1);
     assert_eq!(report.members[0].origin.as_deref(), Some("grok"));
