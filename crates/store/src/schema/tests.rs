@@ -854,10 +854,9 @@ fn answers_and_interrupts_written_as_json_become_typed_acts() {
             Some(Channel::Hook),
             standing_answer.clone(),
         ),
-        // A standing answer with no event waits in the mailbox: the hosted
-        // path records its outcome before it replies.
-        ("unclaimed", standing, Some(Channel::Hook), standing_answer),
-        // Any other answer with no event and no stored channel names none.
+        // An answer with no event and no stored channel names none, a
+        // standing one included: no row records where it waited.
+        ("unclaimed", standing, None, standing_answer),
         (
             "unanswered",
             unanswered,

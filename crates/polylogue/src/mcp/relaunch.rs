@@ -2,28 +2,34 @@
 //! with the installed program, inside the session its client already
 //! holds (docs/agents.md, MCP server). A process keeps the binary it was
 //! started with, so an agent session's MCP server outlives an activation;
-//! the daemon then refuses its requests with `client_older_than_daemon`
-//! ([`crate::daemon::peer_build`]). Instead of writing that refusal, the
-//! server executes the program its environment names now (`polylogue` on
-//! its `PATH`, or `POLYLOGUE_MCP_COMMAND`), keeping its standard input and
-//! output, and hands the new process what continues the session through
-//! an inherited memory file: the client's `initialize` request under an id
-//! of its own, the `initialized` notification, every request not yet
-//! answered (the refused ones among them, which the daemon did not read),
-//! and the input bytes read but not yet parsed. The new process answers
-//! that `initialize` to nobody and the requests to the client. It relaunches
-//! at most once; a server that cannot relaunch, or was already relaunched,
-//! writes the refusal.
+//! the daemon then refuses its requests by their socket protocol version
+//! with `client_older_than_daemon`, before reading them. Instead of writing
+//! that refusal, the server waits until every reply it has already given
+//! the transport is written, then executes the program its environment
+//! names now (`polylogue` on its `PATH`, or `POLYLOGUE_MCP_COMMAND`),
+//! keeping its standard input and output, and hands the new process what
+//! continues the session through an inherited memory file: the client's
+//! `initialize` request under an id of its own, the `initialized`
+//! notification, every request not yet answered (the refused ones among
+//! them, which the daemon did not read), and the input bytes read but not
+//! yet parsed. The new process answers that `initialize` to nobody, tells
+//! the client its tools may have changed, and answers the requests. It
+//! relaunches at most once; a server that cannot relaunch, or was already
+//! relaunched, writes the refusal. A relaunched process that cannot read
+//! what was handed over exits with the reason on standard error, so the
+//! client reports a stopped server rather than waiting on its requests.
 //!
 //! So that no input byte is lost, the reader hands rmcp at most one line
 //! per read, reads the descriptor only while holding the session, and the
-//! relaunch takes the session before it executes.
+//! relaunch takes the session before it executes. A request counts as
+//! answered once its reply is written, not when it is handed over.
 use serde_json::Value;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use tokio::io::unix::AsyncFd;
@@ -102,6 +108,9 @@ pub(super) struct Session {
     partial: Vec<u8>,
     /// Bytes read from the descriptor and not yet handed to rmcp.
     unread: Vec<u8>,
+    /// Standard input's flags before it was made non-blocking, restored
+    /// before the image is replaced.
+    stdin_flags: Option<rustix::fs::OFlags>,
 }
 
 impl Session {
@@ -142,34 +151,65 @@ impl Session {
 pub(super) struct Input {
     fd: AsyncFd<OwnedFd>,
     session: Arc<Mutex<Session>>,
+    /// The flags to restore when the server ends.
+    flags: rustix::fs::OFlags,
 }
 
 impl Input {
     /// Standard input, made non-blocking, after the bytes a previous
-    /// process handed over.
+    /// process handed over. Fails when what was handed over cannot be
+    /// read, or standard input cannot be polled (a regular file).
     #[allow(unsafe_code)]
     pub(super) fn stdin(relaunch: &Relaunch) -> io::Result<(Self, Arc<Mutex<Session>>)> {
         let mut session = Session::default();
         if let Some(handoff) = relaunch.handoff {
-            // SAFETY: the descriptor was handed over by the process this one
-            // replaced and is used only here.
+            // SAFETY: borrowed only for the check, which reads no data; a
+            // descriptor that is not open fails it.
+            let open =
+                rustix::io::fcntl_getfd(unsafe { std::os::fd::BorrowedFd::borrow_raw(handoff) });
+            if open.is_err() {
+                return Err(io::Error::other(format!(
+                    "{HANDOFF} names descriptor {handoff}, which is not open"
+                )));
+            }
+            // SAFETY: the descriptor is open (checked above), was handed
+            // over by the process this one replaced, and is used only here.
             let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(handoff) });
-            session.unread = std::io::Read::bytes(file).collect::<io::Result<_>>()?;
+            session.unread = std::io::Read::bytes(file)
+                .collect::<io::Result<_>>()
+                .map_err(|error| {
+                    io::Error::other(format!("the handed-over session cannot be read: {error}"))
+                })?;
         }
         let fd = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
         let flags = rustix::fs::fcntl_getfl(&fd)?;
         rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+        session.stdin_flags = Some(flags);
         let session = Arc::new(Mutex::new(session));
         // SAFETY: this privately owned duplicate stays open and unchanged
         // until AsyncFd is dropped.
-        let fd = unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?;
+        let fd = match unsafe { AsyncFd::register(fd) }.map_err(io::Error::from) {
+            Ok(fd) => fd,
+            Err(error) => {
+                let _ = rustix::fs::fcntl_setfl(std::io::stdin(), flags);
+                return Err(error);
+            }
+        };
         Ok((
             Self {
                 fd,
                 session: Arc::clone(&session),
+                flags,
             },
             session,
         ))
+    }
+}
+
+impl Drop for Input {
+    /// The description is shared with whoever else holds standard input.
+    fn drop(&mut self) {
+        let _ = rustix::fs::fcntl_setfl(self.fd.get_ref(), self.flags);
     }
 }
 
@@ -232,6 +272,54 @@ pub(super) fn answered(session: &Mutex<Session>, id: &Value) {
     session.pending.retain(|(pending, _)| pending != id);
 }
 
+/// The replies given to the transport and not yet written.
+#[derive(Debug, Default)]
+pub(super) struct Writes {
+    unwritten: AtomicUsize,
+    written: tokio::sync::Notify,
+}
+
+/// One reply being written; dropped once it is.
+pub(super) struct Writing(Arc<Writes>);
+
+impl Writes {
+    pub(super) fn start(self: &Arc<Self>) -> Writing {
+        self.unwritten.fetch_add(1, Ordering::SeqCst);
+        Writing(Arc::clone(self))
+    }
+
+    /// Returns once no reply is being written.
+    pub(super) async fn all_written(&self) {
+        loop {
+            let written = self.written.notified();
+            tokio::pin!(written);
+            written.as_mut().enable();
+            if self.unwritten.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            written.await;
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.unwritten.fetch_sub(1, Ordering::SeqCst);
+        self.0.written.notify_waiters();
+    }
+}
+
+/// The notification a relaunched process sends once the handed-over
+/// `initialize` is answered: the client holds the tool list of the build
+/// it started with.
+pub(super) fn tools_changed() -> rmcp::service::TxJsonRpcMessage<rmcp::RoleServer> {
+    serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed",
+    }))
+    .expect("the tool list notification is a server message")
+}
+
 /// Replaces this process with the relaunch target, continuing the session;
 /// returns only when it cannot, saying why, and the caller writes the
 /// refusal instead.
@@ -260,11 +348,17 @@ pub(super) fn replace(relaunch: &Relaunch, session: &Mutex<Session>) -> io::Erro
     {
         return error;
     }
+    if let Some(flags) = session.stdin_flags {
+        let _ = rustix::fs::fcntl_setfl(std::io::stdin(), flags);
+    }
     let error = std::process::Command::new(&program)
         .args(arguments)
         .env(HANDOFF, file.as_raw_fd().to_string())
         .env(RELAUNCHED, "1")
         .exec();
+    if let Some(flags) = session.stdin_flags {
+        let _ = rustix::fs::fcntl_setfl(std::io::stdin(), flags | rustix::fs::OFlags::NONBLOCK);
+    }
     drop(session);
     error
 }

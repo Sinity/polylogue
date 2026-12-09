@@ -339,13 +339,14 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
 }
 
 /// An answer whose value does not decode as its operation's declared type:
-/// the daemon that answered was built from other sources.
+/// the daemon that answered was built from other sources whose reply
+/// changed shape under the same socket protocol version.
 pub fn protocol_mismatch(operation: &str, error: impl std::fmt::Display) -> Failure {
     failure(
         polylogue_model::Code::DaemonProtocolMismatch,
         format!(
             "the daemon answered {operation} in a shape this build does not read ({error}); \
-             it speaks another protocol version, so restart it with `polylogue daemon`"
+             the daemon and this client are different builds"
         ),
     )
 }

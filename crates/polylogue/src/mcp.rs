@@ -410,6 +410,7 @@ impl ServerHandler for Server {
             ServerCapabilities::builder()
                 .enable_completions()
                 .enable_tools()
+                .enable_tool_list_changed()
                 .build(),
         )
         .with_server_info(Implementation::new("polylogue", env!("CARGO_PKG_VERSION")))
@@ -499,10 +500,15 @@ struct EndsWithInput<T> {
     ended: CancellationToken,
     started: bool,
     /// On standard input: how to relaunch, and the session that continues.
-    relaunch: Option<(
-        relaunch::Relaunch,
-        std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
-    )>,
+    relaunch: Option<Relaunching>,
+}
+
+/// What a server serving standard input needs to relaunch.
+#[derive(Clone)]
+struct Relaunching {
+    relaunch: relaunch::Relaunch,
+    session: std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
+    writes: std::sync::Arc<relaunch::Writes>,
 }
 
 impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
@@ -512,30 +518,45 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         &mut self,
         item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let mut write = true;
-        if let Some((relaunch, session)) = &self.relaunch
-            && let Ok(message) = serde_json::to_value(&item)
-        {
-            if message["id"] == relaunch::RELAUNCH_ID {
-                // The handed-over initialize: its client was answered by the
-                // process this one replaced.
-                write = false;
-            } else {
-                if relaunch::refused_as_older(&message) {
-                    let why = relaunch::replace(relaunch, session);
-                    eprintln!(
-                        "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
-                    );
-                }
-                relaunch::answered(session, &message["id"]);
-            }
-        }
-        let sent = write.then(|| self.inner.send(item));
+        let relaunching = self.relaunch.clone();
+        let message = relaunching
+            .as_ref()
+            .and_then(|_| serde_json::to_value(&item).ok())
+            .unwrap_or_default();
+        let id = message.get("id").cloned();
+        // The handed-over initialize was answered to its client by the
+        // process this one replaced; its tools may have changed since.
+        let item = if relaunching.is_some() && message["id"] == relaunch::RELAUNCH_ID {
+            relaunch::tools_changed()
+        } else {
+            item
+        };
+        let refused = relaunching.is_some() && relaunch::refused_as_older(&message);
+        let writing = relaunching
+            .as_ref()
+            .filter(|_| !refused)
+            .map(|relaunching| relaunching.writes.start());
+        // Not written until awaited.
+        let write = self.inner.send(item);
         async move {
-            match sent {
-                Some(sent) => sent.await,
-                None => Ok(()),
+            let mut writing = writing;
+            if let Some(relaunching) = relaunching.as_ref().filter(|_| refused) {
+                // A reply already given to the transport is written before
+                // the process is replaced; the refused request is handed
+                // over unanswered.
+                relaunching.writes.all_written().await;
+                let why = relaunch::replace(&relaunching.relaunch, &relaunching.session);
+                eprintln!(
+                    "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
+                );
+                writing = Some(relaunching.writes.start());
             }
+            let written = write.await;
+            if let (Some(relaunching), Some(id), true) = (&relaunching, &id, written.is_ok()) {
+                relaunch::answered(&relaunching.session, id);
+            }
+            drop(writing);
+            written
         }
     }
 
@@ -570,10 +591,7 @@ async fn serve<R, W>(
     input: R,
     output: W,
     target: Target,
-    relaunch: Option<(
-        relaunch::Relaunch,
-        std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
-    )>,
+    relaunch: Option<Relaunching>,
 ) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
@@ -607,16 +625,32 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// Serves MCP on standard input and output; an input that cannot be read
-/// through the session (not a pipe or socket) is served without relaunching.
+/// Serves MCP on standard input and output. A terminal, or an input that
+/// cannot be polled (a regular file), is served without relaunching; a
+/// relaunched process that cannot read what was handed over stops, since
+/// the requests it holds would never be answered.
 pub(crate) fn serve_stdio(target: Target, relaunch: relaunch::Relaunch) -> io::Result<()> {
+    use std::io::IsTerminal as _;
     let runtime = runtime()?;
     let output = tokio::io::stdout();
+    if relaunch.handoff.is_none() && std::io::stdin().is_terminal() {
+        return runtime.block_on(serve(tokio::io::stdin(), output, target, None));
+    }
     let stdin = runtime.block_on(async { relaunch::Input::stdin(&relaunch) });
     match stdin {
-        Ok((input, session)) => {
-            runtime.block_on(serve(input, output, target, Some((relaunch, session))))
-        }
+        Ok((input, session)) => runtime.block_on(serve(
+            input,
+            output,
+            target,
+            Some(Relaunching {
+                relaunch,
+                session,
+                writes: Default::default(),
+            }),
+        )),
+        Err(error) if relaunch.handoff.is_some() => Err(io::Error::other(format!(
+            "relaunched, but cannot continue the session: {error}"
+        ))),
         Err(_) => runtime.block_on(serve(tokio::io::stdin(), output, target, None)),
     }
 }

@@ -17,6 +17,12 @@ pub use cause::{
 pub mod failure;
 pub use failure::{Code, Names, Reason};
 
+/// The version of the daemon socket's requests and replies that this build
+/// speaks. Every client sends it with each request, and the daemon serves a
+/// request only of its own version (docs/interfaces.md, the socket
+/// protocol, says when it is raised).
+pub const SOCKET_PROTOCOL: u32 = 1;
+
 pub mod annotation;
 pub mod attachment_binding;
 pub mod authored;

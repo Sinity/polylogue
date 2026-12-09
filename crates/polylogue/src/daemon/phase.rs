@@ -35,8 +35,16 @@ pub(crate) struct Record {
     pub failure: Option<String>,
 }
 
-/// Where the phase of the daemon answering on `socket` is published.
+/// Where the phase of the daemon answering on `socket` is published: beside
+/// the socket a link at `socket` names (the managed MCP endpoint, which
+/// stays when its daemon has stopped), else beside `socket`.
 pub(crate) fn path(socket: &Path) -> PathBuf {
+    let socket = match std::fs::read_link(socket) {
+        Ok(target) => socket
+            .parent()
+            .map_or_else(|| target.clone(), |directory| directory.join(&target)),
+        Err(_) => socket.to_owned(),
+    };
     socket.with_file_name("phase")
 }
 

@@ -61,7 +61,7 @@ fn a_hang_up_stops_a_read_on_the_socket() {
     writeln!(
         socket,
         "{}",
-        serde_json::to_string(&sql("socket-hang-up", command_surface::Deadline::None)).unwrap()
+        crate::test_daemon::request_line(&sql("socket-hang-up", command_surface::Deadline::None))
     )
     .unwrap();
     daemon.wait_for_a_read();

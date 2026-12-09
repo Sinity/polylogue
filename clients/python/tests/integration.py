@@ -12,7 +12,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 from polylogue.models import Answer
-from polylogue.client import Client, Refused, read_answer
+from polylogue.client import SOCKET_PROTOCOL, Client, Refused, read_answer
 
 ARCHIVE, EXECUTABLE = sys.argv[1:3]
 del sys.argv[1:3]
@@ -99,7 +99,7 @@ class ClientTests(unittest.TestCase):
                 except Refused as error:
                     refusal, answer = error, error.answer.json()
                 worker.join()
-                self.assertEqual(observed["request"], request)
+                self.assertEqual(observed["request"], {**request, "protocol": SOCKET_PROTOCOL})
                 self.assertEqual(answer, observed["answer"])
                 if refusal is not None:
                     raise refusal

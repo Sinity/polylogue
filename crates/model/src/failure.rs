@@ -453,14 +453,15 @@ reasons! {
     /// The daemon's published phase cannot be read.
     DaemonPhaseUnreadable "daemon_phase_unreadable" => NotRunning { problem: String }
         "no daemon answers, and its published phase cannot be read: {problem}";
-    /// A Polylogue process that started before the daemon was replaced
-    /// runs the build it started with, whose requests and answers the
-    /// daemon's may no longer match.
-    ClientOlderThanDaemon "client_older_than_daemon" => DaemonProtocolMismatch { client: String, daemon: String }
-        "this Polylogue process ({client}) started before the daemon was replaced and runs an older build than the daemon ({daemon}); restart it: reconnect the MCP server (in Claude Code, /mcp), or run the command again";
-    /// The daemon runs an older build than the Polylogue process calling it.
-    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch { client: String, daemon: String }
-        "the daemon ({daemon}) runs an older build than this Polylogue process ({client}); restart the daemon, or its service";
+    /// The client speaks an earlier socket protocol than the daemon (a
+    /// client that names none speaks the earliest): it is a build from
+    /// before the daemon's, such as an MCP server an agent session started
+    /// before an activation.
+    ClientOlderThanDaemon "client_older_than_daemon" => DaemonProtocolMismatch { client: u32, daemon: u32 }
+        "this client is an older build than the daemon (socket protocol {client}, the daemon's {daemon}); start the client again: reconnect the MCP server (in Claude Code, /mcp), or run the command again";
+    /// The client speaks a later socket protocol than the daemon.
+    DaemonOlderThanClient "daemon_older_than_client" => DaemonProtocolMismatch { client: u32, daemon: u32 }
+        "the daemon is an older build than this client (socket protocol {daemon}, the client's {client}); it is replaced at the operator's next activation";
     NativeVersionMismatch "native_version_mismatch" => Refused { version: Option<u64> }
         "the browser host needs version 2; reload the extension";
     NativeMessageInvalid "native_message_invalid" => BadRequest { problem: String }

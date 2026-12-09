@@ -61,11 +61,12 @@
     }));
   }
 
-  /** The host could not reach the daemon: it is down, opening, stopping or
-   *  stopped for a storage failure (`not_running`, with the reason in the
-   *  message), or did not answer the exchange (`daemon_required`). */
+  /** The host could not use the daemon: it is down, opening, stopping or
+   *  stopped for a storage failure (`not_running`), speaks another socket
+   *  protocol (`daemon_protocol_mismatch`), each with the reason in the
+   *  message, or did not answer the exchange (`daemon_required`). */
   function daemonUnreachable(error) {
-    return error.code === "not_running" || error.code === "daemon_required";
+    return ["not_running", "daemon_protocol_mismatch", "daemon_required"].includes(error.code);
   }
 
   /** Joins the spool's facts and the daemon's reply in the order asked. */

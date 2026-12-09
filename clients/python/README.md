@@ -34,7 +34,7 @@ A listing is the `rows` reply with `kind: "listing"`.
 A read page's next and previous calls are generated `rows` requests;
 `client.follow_read(request)` sends one unchanged to the daemon socket, keeping
 its arguments, request ID, cursor and omitted-versus-null deadline and budget
-fields. Any other operation is refused with `ValueError`. The daemon checks the
+fields, with the socket protocol version the client speaks (`SOCKET_PROTOCOL`). Any other operation is refused with `ValueError`. The daemon checks the
 request's options against its declarations. A socket refusal has
 `returncode=None`; CLI refusals keep their process exit code.
 Use `client.read(identity, page_tokens=600)` to choose the number of tokens transferred in one page.

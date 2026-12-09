@@ -307,13 +307,13 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         if line.trim().is_empty() {
             continue;
         }
+        // A client of another protocol version is refused by its version
+        // before its request is decoded.
         let incoming = match crate::protocol::wire::incoming(line) {
             Ok(incoming) => incoming,
-            Err(error) => {
-                let answer = command_surface::Answer::error(crate::protocol::failure(
-                    polylogue_model::Code::BadRequest,
-                    error.to_string(),
-                ));
+            Err(rejected) => {
+                let answer =
+                    command_surface::Answer::<serde_json::Value>::error(rejected.failure());
                 if !write_answer(&mut out, &answer) {
                     return;
                 }
@@ -355,21 +355,6 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
                 continue;
             }
         };
-        // Another build of Polylogue is told which side to restart before
-        // its request is read.
-        if let Some(reason) = super::peer_build::this_daemon().and_then(|daemon| {
-            super::peer_build::Running::of(&pid.to_string())
-                .ok()
-                .and_then(|peer| super::peer_build::refusal(daemon, &peer))
-        }) {
-            let answer = command_surface::Answer::<serde_json::Value>::error(
-                crate::protocol::refusal(&reason),
-            );
-            if !write_answer(&mut out, &answer) {
-                return;
-            }
-            continue;
-        }
         let root_of = |session: &polylogue_model::SessionId| {
             let now = d.clock.now_ms();
             d.reads

@@ -309,6 +309,7 @@ impl<'a> Exchange<'a> {
             request: self.request,
             caller: self.caller.clone(),
             parent_deadline_ms: self.parent_deadline_ms,
+            protocol: polylogue_model::SOCKET_PROTOCOL,
         };
         let mut line = serde_json::to_vec(&outgoing).map_err(io::Error::other)?;
         line.push(b'\n');

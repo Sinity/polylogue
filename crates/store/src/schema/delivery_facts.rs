@@ -234,14 +234,8 @@ fn delivery_facts(
         let facts = match (sender.as_str(), event.as_str()) {
             (_, "control") => {
                 let (control, chosen) = old_control(&id, &body)?;
-                // The hosted path records its outcome before it replies, so a
-                // standing answer with no event waits in the mailbox.
-                let pending_standing =
-                    events.is_empty() && matches!(control, Control::Answer { standing: true, .. });
                 DeliveryFacts {
-                    channel: chosen
-                        .or_else(|| first(&[Channel::Hook, Channel::Protocol]))
-                        .or(pending_standing.then_some(Channel::Hook)),
+                    channel: chosen.or_else(|| first(&[Channel::Hook, Channel::Protocol])),
                     control: Some(control),
                 }
             }

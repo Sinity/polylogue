@@ -42,9 +42,16 @@ fn follow(
     assert_eq!(call.request.operation, "rows");
     let mut socket = UnixStream::connect(env.socket()).unwrap();
     socket.set_read_timeout(Some(READY_DEADLINE)).unwrap();
-    serde_json::to_writer(&mut socket, &call.request).unwrap();
-    socket.write_all(b"\n").unwrap();
+    writeln!(socket, "{}", request_line(&call.request)).unwrap();
     socket_answer(socket)
+}
+
+/// `request` as a line of this build's socket protocol, without its
+/// newline.
+pub(super) fn request_line(request: &impl serde::Serialize) -> String {
+    let mut line = serde_json::to_value(request).unwrap();
+    line["protocol"] = polylogue_model::SOCKET_PROTOCOL.into();
+    line.to_string()
 }
 
 /// The final answer of one reply on the socket: its server-sent-event
