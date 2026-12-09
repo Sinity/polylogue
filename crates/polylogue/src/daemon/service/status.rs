@@ -8,11 +8,16 @@ use polylogue_store::activity::Stage;
 /// cover the rest.
 const FAILED_CHAINS_SHOWN: usize = 5;
 
-/// After commits, the snapshot is read again once this long has passed
-/// since its last read ended. Reading it after every commit kept a reader
-/// on an earlier state of the index log nearly all the time during a
-/// re-parse, and the writer's copy of the log waited for it.
+/// After commits, the snapshot is read again once the reader has been free
+/// for `REFRESH_PAUSES` times as long as its last read took, and at most
+/// this long after that read ended. Reading it after every commit kept a
+/// reader on an earlier state of the index log nearly all the time during
+/// a re-parse, and the writer's copy of the log waited for it; a pause in
+/// proportion to the read keeps the reader on the log for at most a fifth
+/// of the time, and a read that takes milliseconds is not held back by
+/// seconds.
 pub(crate) const REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+const REFRESH_PAUSES: u32 = 4;
 
 /// The responses of unknown cost are read again at most this often: on a
 /// large archive the read takes minutes.
@@ -144,8 +149,8 @@ pub(crate) struct StatusSnapshot {
     quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentQuotaSamples>,
     /// Each kind of pending work's samples, for the time left.
     progress: std::sync::Mutex<super::time_left::Samples>,
-    /// When the last read ended.
-    read_end: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When the last read ended, and how long it took.
+    read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
 /// Whether `missing` names stored files still being read
@@ -198,6 +203,7 @@ impl StatusSnapshot {
         reader: &polylogue_store::Reader<'_>,
         commits_read: u64,
     ) {
+        let started = std::time::Instant::now();
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
         let previous = match &*self.latest.locked() {
             LatestSnapshot::Read(previous) => previous.files.clone().ok(),
@@ -230,21 +236,24 @@ impl StatusSnapshot {
             progress.record(std::time::Instant::now(), measured);
         }
         *self.latest.locked() = LatestSnapshot::Read(snapshot);
-        *self.read_end.locked() = Some(std::time::Instant::now());
+        let ended = std::time::Instant::now();
+        *self.read_end.locked() = Some((ended, ended - started));
         d.status.changed();
     }
 
-    /// When the snapshot is to be read again: [`REFRESH_GAP`] after its
-    /// last read ended, once the writer has made more than the
-    /// `commits_made` commits the snapshot shows; never while it shows them
-    /// all, and at once while none is read.
+    /// When the snapshot is to be read again: once the writer has made more
+    /// than the `commits_made` commits the snapshot shows, `REFRESH_PAUSES`
+    /// times the last read's length after it ended, at most [`REFRESH_GAP`];
+    /// never while it shows them all, and at once while none is read.
     pub(crate) fn due_at(&self, commits_made: u64) -> Option<std::time::Instant> {
         match self.latest() {
             LatestSnapshot::Read(snapshot) if snapshot.commits_read >= commits_made => None,
             LatestSnapshot::Read(_) => Some(
                 self.read_end
                     .locked()
-                    .map_or_else(std::time::Instant::now, |end| end + REFRESH_GAP),
+                    .map_or_else(std::time::Instant::now, |(end, took)| {
+                        end + (took * REFRESH_PAUSES).min(REFRESH_GAP)
+                    }),
             ),
             LatestSnapshot::NotRead(_) => Some(std::time::Instant::now()),
         }
@@ -253,8 +262,8 @@ impl StatusSnapshot {
     /// Whether stored files are still being read: never read, read again by
     /// an updated reader, an index being filled, or sessions put together
     /// again. Assumed until a snapshot says otherwise. A live file's new
-    /// lines are not this. The snapshot can be [`REFRESH_GAP`] and a read
-    /// old: this is for display and for planning; a decision that acts on
+    /// lines are not this. The snapshot can be up to [`REFRESH_GAP`] and a
+    /// read old: this is for display and for planning; a decision that acts on
     /// it reads [`catching_up_in`] instead.
     pub(crate) fn catching_up(&self) -> bool {
         match self.latest() {

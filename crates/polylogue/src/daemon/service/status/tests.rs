@@ -1037,15 +1037,15 @@ fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
 }
 
 /// The snapshot follows commits on a cadence, not after each one: commits
-/// that come right after a read wait until `REFRESH_GAP` after that read
-/// ended, however many there are, and none is owed while the snapshot shows
-/// every commit (docs/operations.md#status).
+/// that come right after a read wait for one pause after that read ended,
+/// however many there are, four times the read's length and at most
+/// `REFRESH_GAP`; none is owed while the snapshot shows every commit
+/// (docs/operations.md#status).
 #[test]
-fn commits_after_a_snapshot_read_wait_for_the_refresh_gap() {
+fn commits_after_a_snapshot_read_wait_for_a_pause_in_proportion_to_the_read() {
     let daemon = crate::test_daemon::start("synthetic source");
     let d = &daemon.daemon;
     let snapshot = StatusSnapshot::default();
-    let now = std::time::Instant::now();
     assert!(
         snapshot
             .due_at(0)
@@ -1056,8 +1056,23 @@ fn commits_after_a_snapshot_read_wait_for_the_refresh_gap() {
     snapshot.refresh(d, &d.reads.reader().unwrap(), commits);
     let ended = std::time::Instant::now();
     assert_eq!(snapshot.due_at(commits), None);
-    for burst in 1..=50 {
-        let due = snapshot.due_at(commits + burst).unwrap();
-        assert!(due >= now + REFRESH_GAP && due <= ended + REFRESH_GAP);
+    let first = snapshot.due_at(commits + 1).unwrap();
+    assert!(first <= ended + REFRESH_GAP);
+    for burst in 2..=50 {
+        assert_eq!(snapshot.due_at(commits + burst), Some(first));
     }
+
+    let end = std::time::Instant::now();
+    let read_of = |took| {
+        *snapshot.read_end.lock().unwrap() = Some((end, took));
+        snapshot.due_at(commits + 1).unwrap()
+    };
+    assert_eq!(
+        read_of(std::time::Duration::from_millis(30)),
+        end + std::time::Duration::from_millis(120)
+    );
+    assert_eq!(
+        read_of(std::time::Duration::from_secs(2)),
+        end + REFRESH_GAP
+    );
 }

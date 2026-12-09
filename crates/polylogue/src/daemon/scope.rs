@@ -162,8 +162,8 @@ impl ScopeWorker {
                     || {
                         // Each commit moves the map of sessions by
                         // directory, which reads only what changed; the
-                        // status snapshot follows at most every
-                        // `REFRESH_GAP`.
+                        // status snapshot follows after a pause in
+                        // proportion to its read (`StatusSnapshot::due_at`).
                         let commits_read = daemon.writer().commits_made();
                         let result = daemon.reads.reader().and_then(|reader| {
                             daemon.scope.refresh(&reader)?;
