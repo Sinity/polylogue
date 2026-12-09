@@ -203,6 +203,15 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert_eq!(rows(&fixture, text), answer, "{text}");
         expected.push(answer);
     }
+    // A name a skipped stage dropped, or one that does not exist, is
+    // refused on both paths: binding refuses it before either is lowered.
+    for text in [
+        "tool_calls where outcome:error | fields tool | group by repo | count",
+        "tool_calls where outcome:error | sort by nonexistent | group by tool | count",
+    ] {
+        assert!(compile(text, &opts(&[])).is_err(), "{text}");
+        assert!(compile(&calls(text), &opts(&[])).is_err(), "{text}");
+    }
     // The `--fields` columns are what each call shows; they change no count.
     let mut with_fields = opts(&[]);
     with_fields.fields = vec!["tool".into(), "session.title".into()];
