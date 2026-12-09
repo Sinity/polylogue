@@ -20,7 +20,7 @@ Run `cargo fmt --all` (`fmt`) and stage the formatted files. The commit hook che
 
 ## Hosted check
 
-GitHub runs these jobs in parallel for pull requests, pushes to master and manual runs. The required `check` job requires success from every job below.
+GitHub runs these jobs in parallel. On a pull request it runs `lint`, `nix` and `browser`, and their result is the status `quick`. On the landing queue's staging commit, on a push to master and on a manual run it runs every job, and their result is `check`. Master requires `quick` and `check` on a pull request's head: `quick` from the pull request's own run, `check` from the queue after a green staging run of the tree that merges.
 
 | Job | Command |
 |---|---|
@@ -30,7 +30,7 @@ GitHub runs these jobs in parallel for pull requests, pushes to master and manua
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
 
-A pull request runs the full Rust suite on GitHub's merge commit. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. Protected staging can reuse the full Rust result and lint when its tree, base and source head match a successful pull request attempt. Staging runs Nix and browser checks on its own commit. Other exact-revision dispatches check everything.
+A pull request's jobs run on GitHub's merge commit. Clippy covers every target, so tests type-check, but no test runs. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. The staging commit holds the batch's exact tree on master's tip and runs everything. When it is green the queue posts the commit status `check` on each member's head; its description names the merged tree and the staging commit, and its link is the run. A new head starts without it. To see the full suite on a head before it is ready, dispatch it: `gh workflow run check.yml --ref BRANCH -f rev=HEAD` runs every job on that exact commit, titled `Full check of HEAD`, with the result `full check of the head`. It tests that commit, not a merge with master, so it never counts as `check`. `gh run list -w check.yml -e workflow_dispatch -b BRANCH` finds it.
 
 On a master push, `check` links to the successful staging attempt when its final pull request and Git tree match the push. Direct pushes, different trees and unavailable results run every check. Master still runs lint and publishes the shared build cache for subsequent runs.
 
@@ -48,9 +48,9 @@ Resolve review threads after answering their findings, then mark the pull reques
 
 `cargo xtask land --queue` (devkit's landing script, which Sinex and the shared repository run too) takes up to eight ready pull requests oldest first and tests their combined tree on master's tip. It leaves out a pull request if it conflicts with an earlier one in the batch. Each hosted run records its exact staging branch, commit and requested revision. The queue waits for a new run to report those details before it trusts the result. On Linux with `flock`, a replacement controller in the same checkout can resume the hosted run for the same base, ordered source heads and staged trees. Independent controllers use separate staging branches and commits.
 
-After the check, changed or no longer ready pull requests wait for the next cycle. An unchanged green batch is squash-merged in order with the exact heads it tested. If master moved in a package the batch changes, the queue tests again. A red batch splits in half. A single red pull request gets one numbered rerun before the queue comments with the failures and waits for its head to change.
+After the check, changed or no longer ready pull requests wait for the next cycle. An unchanged green batch gets `check` on its heads and is squash-merged in order with the exact heads it tested. If master moved while the batch was tested, the queue tests again. A red batch splits in half. A single red pull request gets one numbered rerun. If that also fails, the queue posts a failed `check` on its head, comments with the failures and waits for its head to change. A pull request with nothing run on its head is listed as `no check`: GitHub runs no check on a branch that conflicts with master.
 
-Use `--once` for one cycle or `--dry-run` to see its batch without pushing or merging. `cargo xtask land NUMBER` waits for one ready pull request and uses the base recorded by its check to decide whether it needs another check. It normally refuses while a staging branch exists. Its dry run exits 0 only when it would merge now.
+Use `--once` for one cycle or `--dry-run` to see its batch without pushing or merging. `cargo xtask land NUMBER` waits for `quick` on one ready pull request, then tests it alone on a staging commit and merges it when green. It normally refuses while a staging branch exists. Its dry run exits 0 only when it would merge now.
 
 ## A daemon to probe
 

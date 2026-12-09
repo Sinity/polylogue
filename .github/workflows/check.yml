@@ -1,8 +1,15 @@
 name: check
-# The titles identify the checked commit for verification reuse and landing.
+# A pull request's head gets the quick checks (formatting, Clippy over every
+# target, Nix, browser) under the status `quick`. The full suite runs on the
+# landing queue's staging commit, which holds the exact tree that merges;
+# the queue then posts the status `check` on each member's head, naming that
+# tree. A master push reuses the staging run of its tree or runs everything.
+# A manual dispatch runs everything on the given commit, typically a pull
+# request's head before an outside read; its result is `full check of the
+# head`, never `check`, since it did not test the tree that merges. The queue
+# finds its run by the staging title.
 run-name: >-
-  ${{ github.event_name == 'pull_request' && format('Full check {0}', github.sha)
-  || github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev)
+  ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev) || format('Full check of {0}', inputs.rev))
   || '' }}
 
 on:
@@ -35,7 +42,7 @@ concurrency:
 
 jobs:
   verified:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-'))
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -48,19 +55,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The landing script at the common revision the lock pins answers
+      # whether a staging run already passed on this exact tree.
       - id: find
-        name: Find a successful check of this exact tree
+        name: Find the staging check of this exact tree
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_REV: ${{ inputs.rev }}
         run: |
-          mode=master
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            test "$EXPECTED_REV" = "$GITHUB_SHA"
-            mode=staging
-          fi
-          tree=$(git rev-parse "$GITHUB_SHA^{tree}")
-          if run=$(timeout 20s python3 .github/scripts/staged_check.py "$mode" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$tree") && [ -n "$run" ]; then
+          rev=$(sed -n 's|^source = "git+https://github.com/Sinity/polylogue-sinex-common?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' Cargo.lock | sort -u)
+          test "$(wc -w <<<"$rev")" = 1
+          if run=$(curl -fsSL "https://raw.githubusercontent.com/Sinity/polylogue-sinex-common/$rev/crates/devkit/src/land.sh" |
+            timeout 60s bash -s -- --staged) && [ -n "$run" ]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
           else
             echo "No matching check found. Running full verification."
@@ -68,7 +73,7 @@ jobs:
 
   lint:
     needs: verified
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -104,7 +109,7 @@ jobs:
 
   test-build:
     needs: verified
-    if: ${{ !cancelled() && (needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
@@ -221,8 +226,6 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == land-queue-* ]]; then
             test "$actual" = "$GITHUB_SHA"
           fi
-      - name: Check staged-run selection
-        run: python3 -B .github/scripts/test_staged_check.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -234,24 +237,25 @@ jobs:
           npm --prefix extension ci
           npm --prefix extension run check
 
-  # The one required status. A staged check can reuse full Rust tests and
-  # lint from a pull request. A master check also reuses Nix and browser checks
-  # and runs lint to keep the shared Cargo build current.
+  # The result of the run: `quick` on a pull request, which runs no Rust
+  # tests, `full check of the head` on a manual dispatch, and `check` on
+  # staging and master. A master check reuses the staging run of its
+  # tree for tests, Nix and browser checks, and runs lint to keep the shared
+  # Cargo build current. No pull request head carries a `check` from this
+  # job: there it comes only from the landing queue's staging run.
   check:
+    name: >-
+      ${{ github.event_name == 'pull_request' && 'quick'
+      || github.event_name == 'workflow_dispatch' && !startsWith(github.ref_name, 'land-queue-') && 'full check of the head'
+      || 'check' }}
     needs: [verified, lint, test, nix, browser]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
     steps:
-      # The base commit under the tested merge commit, as an annotation on
-      # this check run, where `cargo xtask land` reads it.
-      - name: Record the tested base
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          base=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
-          echo "::notice title=tested base::$base"
-      - name: Require verification and lint
+      - name: Require what this event runs
         env:
           VERIFIED_RUN: ${{ needs.verified.result == 'success' && needs.verified.outputs.run || '' }}
           LINT: ${{ needs.lint.result }}
@@ -263,15 +267,26 @@ jobs:
           lint=success
           tests=success
           other=success
-          if [ -n "$VERIFIED_RUN" ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             tests=skipped
-            if [ "$GITHUB_EVENT_NAME" = push ]; then
-              other=skipped
-              reused='Rust tests, Nix, and browser checks'
-            else
-              lint=skipped
-              reused='Rust tests and lint'
-            fi
-            echo "$reused already passed on this tree. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Quick checks only; the full suite runs on the landing queue's staging commit." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$VERIFIED_RUN" ]; then
+            tests=skipped other=skipped
+            echo "Rust tests, Nix, and browser checks already passed on this tree. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           test "$LINT" = "$lint" && test "$TEST" = "$tests" && test "$NIX" = "$other" && test "$BROWSER" = "$other"
+      # The staging run marks its members' heads with `check`, with this
+      # run's token, using the landing script at the revision the lock pins.
+      - name: Mark the members' heads
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          rev=$(gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.lock?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' |
+            sed -n 's|^source = "git+https://github.com/Sinity/polylogue-sinex-common?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' | sort -u)
+          test "$(wc -w <<<"$rev")" = 1
+          state=success
+          [ "$RESULT" = success ] || state=failure
+          curl -fsSL "https://raw.githubusercontent.com/Sinity/polylogue-sinex-common/$rev/crates/devkit/src/land.sh" |
+            bash -s -- --mark "$state"

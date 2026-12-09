@@ -178,11 +178,11 @@ that.
 commit. Locally, run only the tests the change writes or changes: the
 development host's build queue is shared. In the hosted check one build
 supplies four parallel Rust shards and runs the checkout launcher test on
-the build runner. A pull request runs the parts of `cargo xtask check` as
-parallel jobs on the merge commit. The landing queue checks the full combined
-tree and can reuse Rust tests and lint that passed on the same tree and base
-in the pull request. A master push without a matching staged check runs
-every test. Run a full local `cargo xtask check` only to
+the build runner. A pull request runs the quick parts of `cargo xtask check`
+(formatting, Clippy over every target, Nix and browser checks) on the merge
+commit as the status `quick`; its tests run first in the landing queue,
+which checks the full combined tree that merges. A master push without a
+matching staged check runs every test. Run a full local `cargo xtask check` only to
 reproduce a failure the hosted check reported. Before treating a failure as yours,
 compare with the same test on current master (`gh run list -b master`).
 
@@ -205,8 +205,9 @@ plain messages whose body says why. Stage explicit paths. Land a feature as a
 sequence of pull requests, each of which compiles, passes its tests and
 leaves master coherent: complete for what it covers, with no stub to replace
 later and no compatibility path between steps. Small related fixes share one
-pull request, since each pull request costs a full CI run. Master requires
-the `check` status on the pull request's head; branches need not be up to
+pull request, since each one costs a staging run. Master requires `quick`
+on the pull request's head and `check`, which the landing queue posts there
+after the full check of the merged tree passes; branches need not be up to
 date with master, so rebase only to resolve a conflict, taking master's names
 and structure and reapplying your change. The owner's part is to finish the
 pull request: not a draft, hosted review findings answered with a fix or a
@@ -214,8 +215,9 @@ refutation and their threads resolved. The landing queue (`cargo xtask land --qu
 with Sinex)
 then tests it in a batch with other ready pull requests on master's tip and
 merges the batch when that test is green; with the queue running an owner
-does not land by hand. A pull request the queue sends back fails only
-combined with master; a new head puts it back. The label `hold`, with the
+does not land by hand. A pull request the queue sends back failed the full
+check on the merged tree, through its own tests or combined with master; a
+new head puts it back. The label `hold`, with the
 reason in a comment, parks a finished one. GitHub auto-merge is not used, since
 armed on a clean, green head it sometimes never fires. Development speed
 comes before a perfectly green master: when two
