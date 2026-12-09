@@ -1,0 +1,243 @@
+//! The session span fold kept at any rows gives what one fold over every
+//! row gives, and a message stamped a few rows before the messages stored
+//! before it continues the fold instead of starting it over.
+use super::{State, UNSETTLED_TAIL};
+use crate::measure::time::{PartyTime, Span};
+use crate::summary::ordered::{BlockRow, CallRow, Key, MessageRow, ResultRow, ResumeCheck};
+use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
+
+/// One generated message: who wrote it, how many rows before its place its
+/// clock is stamped (0: in order), and its calls.
+#[derive(Debug, Clone)]
+struct Generated {
+    author: u8,
+    /// `None`: no clock.
+    back: Option<u32>,
+    calls: Vec<GeneratedCall>,
+}
+
+#[derive(Debug, Clone)]
+struct GeneratedCall {
+    /// How long before its message's clock it starts; `None`: no clock.
+    before: Option<i64>,
+    code: bool,
+    script: bool,
+    failed: bool,
+    /// How many messages later its result is; `None`: no result.
+    result_after: Option<usize>,
+}
+
+fn call() -> impl Strategy<Value = GeneratedCall> {
+    (
+        prop::option::weighted(0.9, 0i64..3_000),
+        prop::bool::weighted(0.2),
+        prop::bool::weighted(0.05),
+        prop::bool::weighted(0.2),
+        prop::option::weighted(0.95, 1usize..4),
+    )
+        .prop_map(
+            |(before, code, script, failed, result_after)| GeneratedCall {
+                before,
+                code,
+                script,
+                failed,
+                result_after,
+            },
+        )
+}
+
+/// Messages mostly in clock order; some stamped up to 8 rows early, fewer
+/// up to `reach` rows early.
+fn messages(reach: u32) -> impl Strategy<Value = Vec<Generated>> {
+    let message = (
+        0u8..3,
+        prop::option::weighted(
+            0.95,
+            prop_oneof![40 => Just(0u32), 4 => 1..=8u32, 1 => 1..=reach],
+        ),
+        prop::collection::vec(call(), 0..3),
+    )
+        .prop_map(|(author, back, calls)| Generated {
+            author,
+            back,
+            calls,
+        });
+    prop::collection::vec(message, 1..400)
+}
+
+fn order(i: usize) -> Vec<u8> {
+    (i as u64).to_be_bytes().to_vec()
+}
+
+/// The fold's rows for the generated messages: message `i` at
+/// `1_000 * (i + 1)`, less `back` rows.
+fn rows(generated: &[Generated]) -> Vec<MessageRow> {
+    let at = |i: usize| -> Option<i64> {
+        generated[i]
+            .back
+            .map(|back| 1_000_000 + 1_000 * (i as i64 + 1) - 1_000 * i64::from(back) - 7)
+    };
+    generated
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let author = ["human", "model", "harness"][usize::from(g.author)];
+            let mut blocks = vec![BlockRow {
+                pk: (i as i64) * 10,
+                kind: "text".into(),
+                has_text: true,
+            }];
+            let calls = g
+                .calls
+                .iter()
+                .enumerate()
+                .map(|(n, c)| {
+                    let block_pk = (i as i64) * 10 + 1 + n as i64;
+                    blocks.push(BlockRow {
+                        pk: block_pk,
+                        kind: "tool_call".into(),
+                        has_text: false,
+                    });
+                    let result = c
+                        .result_after
+                        .map(|after| i + after)
+                        .filter(|&r| r < generated.len());
+                    CallRow {
+                        pk: block_pk,
+                        block_pk,
+                        tool: Some(if c.code { "run" } else { "Bash" }.into()),
+                        action: Some(if c.code { "code" } else { "shell" }.into()),
+                        command: (!c.code).then(|| format!("cmd{}", n % 2)),
+                        command_norm: (!c.code).then(|| format!("cmd{}", n % 2)),
+                        run_by_script: c.script,
+                        at: match (c.before, at(i)) {
+                            (Some(before), Some(at)) => Some(at - before),
+                            _ => at(i),
+                        },
+                        outcome: if c.failed { "error" } else { "ok" }.into(),
+                        paired: result.is_some(),
+                        result: result.map(|r| ResultRow {
+                            order: order(r),
+                            id: format!("m{r}"),
+                            own_at: at(r),
+                        }),
+                    }
+                })
+                .collect();
+            MessageRow {
+                key: Key(order(i)),
+                pk: i as i64,
+                id: format!("m{i}"),
+                order: order(i),
+                written_by: author.into(),
+                prompt_kind: (author == "human").then(|| "prose".into()),
+                model: None,
+                at: at(i),
+                at_until: None,
+                at_precision: None,
+                words: 1,
+                stop_reason: (author == "model").then(|| "end_turn".into()),
+                duplicate: false,
+                own: true,
+                blocks,
+                calls,
+                inputs: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Adds one message as the fold's step does; whether it could continue.
+fn add(state: &mut State, m: &MessageRow) -> bool {
+    state.script |= m.calls.iter().any(|c| c.run_by_script);
+    matches!(state.with_code.add(m, |_| true), ResumeCheck::Continue)
+        && matches!(
+            state.without_code.add(m, |c| !c.is_code()),
+            ResumeCheck::Continue
+        )
+}
+
+/// The fold's value over `rows`, keeping (settling) its state after each
+/// row in `kept`, and starting over from the first row without keeping as
+/// the driver does when it cannot continue; and how often it started over.
+fn fold(rows: &[MessageRow], kept: &[usize]) -> ((Span, Vec<PartyTime>), usize) {
+    let mut state = State::default();
+    let mut restarts = 0;
+    for (i, m) in rows.iter().enumerate() {
+        if !add(&mut state, m) {
+            restarts += 1;
+            state = State::default();
+            for m in &rows[..=i] {
+                assert!(add(&mut state, m), "a fold from the first row continues");
+            }
+        }
+        if kept.contains(&i) {
+            state.with_code.settle();
+            state.without_code.settle();
+        }
+    }
+    let part = if state.script {
+        &state.without_code
+    } else {
+        &state.with_code
+    };
+    (part.whole().finish(), restarts)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+        ..ProptestConfig::default()
+    })]
+
+    /// Kept after any rows, with clocks reaching back anywhere in the
+    /// session, the fold gives what one fold over every row gives.
+    #[test]
+    fn a_fold_kept_after_any_rows_equals_one_fold(
+        generated in messages(400),
+        kept in prop::collection::vec(0usize..400, 0..200),
+    ) {
+        let rows = rows(&generated);
+        let (whole, _) = fold(&rows, &[]);
+        let (pieces, _) = fold(&rows, &kept);
+        prop_assert_eq!(pieces, whole);
+    }
+
+    /// A message stamped no more than a few rows before the messages stored
+    /// before it continues a fold kept after any rows.
+    #[test]
+    fn a_message_stamped_a_few_rows_early_continues_the_fold(
+        generated in messages(8),
+        kept in prop::collection::vec(0usize..400, 1..200),
+    ) {
+        let rows = rows(&generated);
+        let (whole, _) = fold(&rows, &[]);
+        let (pieces, restarts) = fold(&rows, &kept);
+        prop_assert_eq!(restarts, 0);
+        prop_assert_eq!(pieces, whole);
+    }
+}
+
+/// A long session kept after every row settles all but its latest rows:
+/// the state stays bounded while a late message still continues it.
+#[test]
+fn a_kept_state_holds_only_the_latest_rows_unsettled() {
+    let generated: Vec<Generated> = (0..1_000)
+        .map(|i| Generated {
+            author: (i % 3) as u8,
+            back: Some(0),
+            calls: Vec::new(),
+        })
+        .collect();
+    let rows = rows(&generated);
+    let mut state = State::default();
+    for m in &rows {
+        assert!(add(&mut state, m));
+        state.with_code.settle();
+        state.without_code.settle();
+    }
+    assert_eq!(state.with_code.pending.len(), UNSETTLED_TAIL);
+    assert_eq!(state.without_code.pending.len(), UNSETTLED_TAIL);
+}
