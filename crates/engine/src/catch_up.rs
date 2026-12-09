@@ -278,6 +278,9 @@ impl CatchUp {
         }
         if matches!(self.walk, Walk::Reading { read: true, .. }) && self.quiet() {
             self.walk = Walk::Done;
+            // Every input walked with nothing pending: an index filling
+            // from empty has finished its first fill.
+            self.writer.index_filled();
         }
         Ok(())
     }

@@ -9,7 +9,8 @@
 //! index of another archive, or one ahead of the archive files beside it, is
 //! never read: it is [`InstalledIndex::Unusable`], and the holder's open replaces
 //! it with an empty index that catch-up fills, newest first. Why an index
-//! started empty is kept in its meta (`index_start`) for `status`.
+//! started empty is kept in its meta (`index_start`) until its first fill
+//! has finished, for `status` and for replies.
 //!
 //! Replacing the selector at `index/index.db` selects a complete directory
 //! on the same filesystem. A crash leaves either the earlier index or the
@@ -288,6 +289,14 @@ pub(crate) fn record_start(
     crate::meta_set(index, ARCHIVE_ID, &archive.0)?;
     crate::meta_set(index, INPUTS_COMMIT, "0")?;
     crate::meta_set(index, AUTHORED_COMMIT, "0")
+}
+
+/// Forgets why `index` started empty once its first fill has finished: a
+/// recorded start means the fill is still running, which is what replies
+/// and the status headline say (docs/operations.md, What it shows).
+pub(crate) fn clear_start(index: &Connection) -> Result<()> {
+    index.execute("DELETE FROM main.meta WHERE key = ?1", [INDEX_START])?;
+    Ok(())
 }
 
 /// What `index` is beside the archive `archive` at its position; `None`

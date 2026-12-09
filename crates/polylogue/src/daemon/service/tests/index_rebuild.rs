@@ -9,29 +9,151 @@ fn status(d: &test_daemon::TestDaemon) -> serde_json::Value {
     .unwrap()
 }
 
+/// The status reply as soon as it satisfies `ok`, whether or not it has
+/// caught up: the state in the middle of a fill.
+fn status_when(
+    d: &test_daemon::TestDaemon,
+    ok: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let seen = d.daemon.status.changes();
+        let status = status(d);
+        if ok(&status) {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "status never matched: {status}"
+        );
+        d.daemon.status.wait_past(seen, until, None);
+    }
+}
+
+/// Waits for the fill's end to remove the index's record of why it
+/// started empty; the writer removes it after the last parse commits.
+fn fill_ended(d: &test_daemon::TestDaemon) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while d.daemon.reads.reader().unwrap().index_filling().unwrap() {
+        assert!(std::time::Instant::now() < until, "the fill did not end");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A Claude Code file in the test home holding one record, its time set to
+/// `unix_seconds` (the records' own time is 2026-03-01T10:00Z).
+fn older_session(d: &test_daemon::TestDaemon, name: &str, text: &str, unix_seconds: u64) {
+    let written = d.dir.path().join(format!("{name}.jsonl"));
+    std::fs::write(
+        &written,
+        polylogue_testkit::claude_user(&format!("{name}-1"), name, text),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&written)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_seconds))
+        .unwrap();
+    std::fs::rename(
+        &written,
+        d.home.join(format!(".claude/projects/-p/{name}.jsonl")),
+    )
+    .unwrap();
+}
+
+/// A daemon over an index of another format starts an empty one and fills
+/// it newest first. While it fills, status leads with the rebuild, a reply
+/// carries one sentence for the stored files not parsed yet with how far
+/// back the walk has reached, and an empty answer over the part not parsed
+/// yet says that it covers only what is indexed. Once the fill ends, the
+/// record of why the index started empty is gone and none of this is said
+/// (docs/operations.md, What it shows; docs/query.md, Replies).
 #[test]
-fn a_daemon_over_an_index_from_another_format_starts_an_empty_one_and_catches_up() {
-    let mut d = test_daemon::start("text the catch-up reads again");
+fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
+    use polylogue_store::fault::{self, Action};
+    let mut d = test_daemon::start_with_workers("text the catch-up reads again", 1);
+    // 2026-03-01T13:00Z and 12:00Z: older than the first session's file,
+    // which was written now, and newer than their records.
+    older_session(&d, "older-a", "harbour lantern", 1_772_370_000);
+    older_session(&d, "older-b", "harbour lantern", 1_772_366_400);
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    fill_ended(&d);
     let index = d.daemon.archive.paths.index_db();
+    fault::clear();
+    // With one worker held on the newer of the two older files, the oldest
+    // stays waiting.
+    fault::arm("parse", "older-a", Action::Hold, 0, 1);
     d.restart_after_stop(|| {
         rusqlite::Connection::open(&index)
             .unwrap()
             .execute_batch("PRAGMA user_version=1; CREATE TABLE synthetic_older(value)")
             .unwrap();
     });
-    d.wait_for(|status| {
+    // A failed assertion below still lets the held parse go, so the
+    // daemon can stop.
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            fault::release();
+        }
+    }
+    let _release = Release;
+    assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+    let filling = status_when(&d, |status| {
         status["store"]["messages"] == 1
-            && status["index"]["installed"]["state"] == "current"
-            && status["store"]["index_start"].is_object()
+            && status["store"]["summaries_pending"] == 0
+            && status["store"]["search_pending"] == 0
+            && status["files"]["counts"].is_array()
+            && status["files"]["from_previous_run"].is_null()
     });
-    let start = status(&d)["store"]["index_start"].clone();
-    assert_eq!(start, serde_json::json!({"kind": "tables_changed"}));
-    let found = crate::test_answers::ok(
-        test_daemon::Call::new("rows", serde_json::json!({"selection": "sessions"}))
-            .answer(&d.daemon),
+    assert_eq!(
+        filling["store"]["index_start"],
+        serde_json::json!({"kind": "tables_changed"})
     );
-    assert_eq!(found["kind"], "listing", "{found}");
-    assert_eq!(found["reply"]["count"], 1, "{found}");
+    // The pending messages are estimated from the bytes per message of the
+    // file parsed so far; this home has no Drive authorization, a note
+    // that follows the rebuild.
+    assert_eq!(
+        filling["headline"]["words"],
+        "rebuilding the index: 1 of about 3 messages (33%) · not enough yet to say how long · AI Studio through Drive is not authorized; run `polylogue install drive` to collect it",
+        "{filling}"
+    );
+    assert_eq!(filling["headline"]["state"], "problem", "{filling}");
+
+    // The walk read all three files in its first page, the oldest last.
+    let sentence = "the index is being filled from the stored files, newest first: sessions last active before 1 Mar 2026 12:00 UTC are not all in it yet (2 files left to parse)";
+    let query = |selection: &str| {
+        test_daemon::Call::new("rows", serde_json::json!({"selection": selection}))
+            .answer(&d.daemon)
+    };
+    let (_, reasons) = crate::test_answers::degraded(query("sessions"));
+    assert_eq!(reasons, [sentence]);
+    let (_, reasons) = crate::test_answers::degraded(query("\"harbour lantern\" until:2026-03-02"));
+    assert_eq!(
+        reasons,
+        [
+            "nothing matched in the part of the archive indexed so far",
+            sentence
+        ]
+    );
+
+    fault::release();
+    // The fill's end removes the record of why the index started empty.
+    d.wait_for(|status| status["store"]["messages"] == 3);
+    fill_ended(&d);
+    fault::clear();
+    let done = status(&d);
+    assert_eq!(done["headline"]["state"], "problem", "{done}");
+    assert!(
+        !done["headline"]["words"]
+            .as_str()
+            .unwrap()
+            .contains("index"),
+        "{done}"
+    );
+    let found = crate::test_answers::ok(query("\"harbour lantern\" until:2026-03-02"));
+    assert_eq!(found["reply"]["count"], 2, "{found}");
     let tables: Vec<String> = rusqlite::Connection::open(&index)
         .unwrap()
         .prepare("SELECT name FROM sqlite_master WHERE name = 'synthetic_older'")

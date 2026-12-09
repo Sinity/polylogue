@@ -127,6 +127,9 @@ enum IndexWriterMessage {
     Census(crate::read::FileCounts),
     /// Finished stages' rates to keep for later estimates.
     StageRuns(Vec<crate::activity::StageRun>),
+    /// Catch-up has walked every input with nothing pending: the index's
+    /// first fill, if it was filling, has finished.
+    Filled,
     /// One step of a queued group recompute (docs/architecture.md, the index's table groups).
     Recompute(usize, SyncSender<Result<Option<RecomputeProgress>>>),
     /// Work asked for again by the operator: a group recompute queued, an
@@ -1223,6 +1226,7 @@ impl IndexWriterThread {
         let mut pending_counts = Vec::new();
         let mut censuses = Vec::new();
         let mut stage_runs = Vec::new();
+        let mut filled = false;
         let mut recomputes = Vec::new();
         let mut agains = Vec::new();
         let mut summary_writes = Vec::new();
@@ -1413,6 +1417,10 @@ impl IndexWriterThread {
                 }
                 IndexWriterMessage::StageRuns(runs) => {
                     stage_runs.extend(runs);
+                    false
+                }
+                IndexWriterMessage::Filled => {
+                    filled = true;
                     false
                 }
                 IndexWriterMessage::Recompute(budget, reply) => {
@@ -1628,6 +1636,11 @@ impl IndexWriterThread {
                 if let Err(error) = written {
                     crate::log!(warning, "writer: stage runs: {error}");
                 }
+            }
+            if std::mem::take(&mut filled)
+                && let Err(error) = crate::index::file::clear_start(&self.index)
+            {
+                crate::log!(warning, "writer: index start: {error}");
             }
             for reply in pending_counts.drain(..) {
                 let _ = reply.send(

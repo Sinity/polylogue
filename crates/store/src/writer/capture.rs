@@ -982,6 +982,15 @@ impl WriterSender {
         }
     }
 
+    /// Tells the writer that catch-up has walked every input with nothing
+    /// pending, so the index's first fill has finished
+    /// ([`crate::index::file::clear_start`]). Sent without waiting.
+    pub fn index_filled(&self) {
+        if self.index.send(IndexWriterMessage::Filled).is_err() {
+            crate::log!(warning, "writer: index start: the writer has stopped");
+        }
+    }
+
     /// Stores finished stages' rates for later estimates (`stage_run`),
     /// keeping the latest 20 of each stage. Sent without waiting.
     pub fn record_stage_runs(&self, runs: Vec<crate::activity::StageRun>) {
