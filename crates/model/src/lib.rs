@@ -52,7 +52,7 @@ pub mod saved_queries;
 pub use reference::{
     Reference, ReferenceError, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds, SpanError,
     SpanUnit, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, TextSpanPiece,
-    annotation_revisions, message_reference, span_bodies, text_body,
+    annotation_revisions, is_query_hash, message_reference, span_bodies, text_body,
 };
 pub mod read;
 mod route;
@@ -81,7 +81,9 @@ pub use event::{
     CompactionBoundary, Event, KeptRange, LINK_KIND_NAMES, LINK_REASON_NAMES, Link, LinkKind,
     MicrocompactionBoundary, PrefixCopy, PrefixMember, PrefixSource, ReferenceReason,
 };
-pub use id::{BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId};
+pub use id::{
+    BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId, is_uuid,
+};
 pub use read_position::ReadPosition;
 pub mod reports;
 pub use authorship::Author;

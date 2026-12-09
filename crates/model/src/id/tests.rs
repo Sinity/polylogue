@@ -85,6 +85,23 @@ fn run_ids_keep_one_uuid_spelling() {
     }
 }
 
+/// A UUID's shape is its hyphen positions and hexadecimal groups; case is
+/// the provider's. A run ID adds Polylogue's own lowercase spelling.
+#[test]
+fn uuid_shape_is_groups_of_hexadecimal_digits_in_either_case() {
+    for (text, shaped, run) in [
+        ("019a2f20-1234-7000-8000-0123456789ab", true, true),
+        ("019A2F20-1234-7000-8000-0123456789AB", true, false),
+        ("019a2f2-01234-7000-8000-0123456789ab", false, false),
+        ("019a2f20-1234-7000-8000-0123456789a-", false, false),
+        ("019a2f20-1234-7000-8000-0123456789ag", false, false),
+        ("019a2f20-1234-7000-8000-0123456789abc", false, false),
+    ] {
+        assert_eq!(crate::is_uuid(text), shaped, "{text}");
+        assert_eq!(RunId::parse(text).is_ok(), run, "{text}");
+    }
+}
+
 #[test]
 fn canonical_v4_run_ids_roundtrip_as_opaque_identities() {
     let run = RunId::parse("7f564f3c-0d2b-4d43-91ae-c07dd4e521d9").unwrap();

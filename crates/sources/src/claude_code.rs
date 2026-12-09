@@ -62,15 +62,6 @@ pub fn open(path: &Path) -> Option<Parse> {
     File::from_path(path).map(|file| Parse::Lines(Box::new(ClaudeCode { file })))
 }
 
-/// `claude --resume <id>`. Subagents and sidechains are not resumable on
-/// their own.
-pub fn resume(native: &str) -> Option<Vec<String>> {
-    if native.starts_with("agent-") || native.contains("~side-") {
-        return None;
-    }
-    Some(vec!["claude".into(), "--resume".into(), native.into()])
-}
-
 /// Which kind of file is being read, from its place in the directory tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum File {

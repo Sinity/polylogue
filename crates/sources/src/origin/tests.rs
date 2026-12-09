@@ -54,13 +54,7 @@ fn every_spool_lies_in_polylogue_s_state_directory() {
 }
 
 #[test]
-fn only_session_tools_resume_and_take_bare_ids() {
-    let resumes: Vec<&str> = ORIGINS
-        .iter()
-        .filter(|o| o.resume.is_some())
-        .map(|o| o.name)
-        .collect();
-    assert_eq!(resumes, ["claude-code", "codex", "gemini-cli"]);
+fn only_session_tools_take_bare_ids() {
     let bare: Vec<&str> = ORIGINS
         .iter()
         .filter(|o| o.bare_uuid_ids)

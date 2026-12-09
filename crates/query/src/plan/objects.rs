@@ -49,11 +49,7 @@ fn catalog(outputs: &[SourceOutput]) -> Arc<Catalog> {
     catalog
 }
 fn parse_id(name: &str) -> Result<QueryId, QueryError> {
-    if name.len() != 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if name.len() != 64 || !polylogue_model::is_query_hash(name) {
         return Err(QueryError::invalid(format!(
             "saved source {name:?} has no resolved question identity"
         )));

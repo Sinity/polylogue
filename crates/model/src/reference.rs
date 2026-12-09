@@ -118,6 +118,16 @@ pub enum ReferenceError {
     #[error("reference {0:?}: {1}")]
     Invalid(String, &'static str),
 }
+/// Whether `text` can name a saved question by its hash: 8 to 64 lowercase
+/// hexadecimal digits, all 64 for the exact hash and fewer for a unique
+/// prefix of it.
+pub fn is_query_hash(text: &str) -> bool {
+    (8..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Sinex citation kinds whose local forms need a global correction in Polylogue.
 pub const SINEX_LOCAL_KINDS: [&str; 5] = ["ev", "record", "key", "at", "window"];
 
@@ -128,7 +138,7 @@ impl Reference {
         let Self::Query { key, parameters } = self else {
             return None;
         };
-        if !parameters.is_empty() || key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        if !parameters.is_empty() || key.len() != 64 || !is_query_hash(key) {
             return None;
         }
         crate::BlobHash::parse(key)

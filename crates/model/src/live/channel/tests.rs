@@ -346,3 +346,43 @@ fn a_hosted_session_is_never_resumed_whatever_its_state_reads() {
         }
     }
 }
+
+/// The terminal resume and the headless resume follow one rule: a Claude
+/// Code subagent or sidechain is not resumed on its own, its main session
+/// is, and a harness without a resume line resumes nothing.
+#[test]
+fn both_resume_lines_refuse_what_is_not_resumed_on_its_own() {
+    let claude = harness("claude-code").unwrap();
+    for native in ["agent-a7f3", "7f3a2c10-0002~side-1"] {
+        assert_eq!(claude.resume_command(native, None), None, "{native}");
+        assert_eq!(claude.resume_command(native, Some("go")), None, "{native}");
+    }
+    let main = "7f3a2c10-0002-4000-8000-000000000002";
+    assert_eq!(
+        claude.resume_command(main, None).unwrap(),
+        ["claude", "--resume", main]
+    );
+    assert_eq!(
+        claude.resume_command(main, Some("go")).unwrap(),
+        ["claude", "--resume", main, "-p", "--", "go"]
+    );
+    let resumable: Vec<_> = HARNESSES
+        .iter()
+        .filter(|h| h.resume_command("s1", None).is_some())
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(resumable, ["claude-code", "codex", "gemini-cli"]);
+    assert_eq!(
+        harness("codex")
+            .unwrap()
+            .resume_command("t1", None)
+            .unwrap(),
+        ["codex", "resume", "t1"]
+    );
+    assert_eq!(
+        harness("gemini-cli")
+            .unwrap()
+            .resume_command("s1", Some("go")),
+        None
+    );
+}

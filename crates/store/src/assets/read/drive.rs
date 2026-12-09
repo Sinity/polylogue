@@ -1,6 +1,6 @@
 //! Attachments confirmed beside one exact watched AI Studio prompt revision.
 use super::*;
-use polylogue_sources::ai_studio::drive::assets::{self, AssetBody};
+use polylogue_sources::ai_studio::drive_attachments::{self as assets, AssetBody};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;

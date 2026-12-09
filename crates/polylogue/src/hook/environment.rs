@@ -260,10 +260,7 @@ fn git_identity(
 fn save_roots(path: &Path, roots: &::git_identity::KnownRoots) -> std::io::Result<()> {
     let parent = path.parent().expect("Git roots path has a parent");
     std::fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(file.as_file_mut(), roots)?;
-    file.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    polylogue_engine::atomic_write::write_atomic(path, &serde_json::to_vec(roots)?, None)
 }
 
 #[cfg(test)]

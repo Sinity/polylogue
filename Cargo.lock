@@ -2119,6 +2119,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-normalization",
+ "ureq",
  "uuid",
  "workspace-hack",
  "zip",
@@ -2226,7 +2227,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "ureq",
  "workspace-hack",
 ]
 
@@ -2243,6 +2243,7 @@ dependencies = [
  "hashed-blobs",
  "jiff",
  "libc",
+ "polylogue-engine",
  "polylogue-model",
  "polylogue-query",
  "polylogue-sources",
@@ -4151,7 +4152,6 @@ dependencies = [
  "clap",
  "clap_builder",
  "command-surface",
- "crc32fast",
  "form_urlencoded",
  "futures-channel",
  "futures-io",

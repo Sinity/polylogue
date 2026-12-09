@@ -77,7 +77,7 @@ pub fn write_access_files(dir: &Path, token: &str, origin: &Origin) -> io::Resul
 }
 
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    polylogue_sources::atomic_write::write_atomic(path, text.as_bytes(), None)
+    polylogue_engine::atomic_write::write_atomic(path, text.as_bytes(), None)
 }
 
 /// The running reader's authenticated entry point, as written by that

@@ -16,7 +16,7 @@ Composition edges are recorded at compile time in `query_edge(query, uses, kind)
 ## Identity
 
 - **`query:<hash>`** is the BLAKE3 hash of the query's normal form and declared parameter types. The normal form resolves surface references to their stored forms and saved-query names to the hashes they resolved to, sorts operands where order carries no meaning, and removes spelling differences. Its explicit encoding is independent of the Rust AST's serialization layout. Equal normal forms and parameter declarations have equal hashes. The normal form and the hash function belong to the shared language, so Sinex hashes its queries the same way.
-- `query:<hash>` accepts the full 64-hex hash or a unique prefix of at least eight hex characters; replies print the shortest unique prefix, as footers do (`query:3f9a1c2e`).
+- `query:<hash>` accepts the full 64-hex hash or a unique prefix of at least eight hex characters, in lowercase as replies print them; replies print the shortest unique prefix, as footers do (`query:3f9a1c2e`).
 - Relative times stay as expressions in the normal form (`since:7d`, not an instant); each run records what they resolved to in its stored body.
 - `queries.query(hash, normal_form, definition)` holds each distinct query once; its first run is the run with the least start time, then the least run ID.
 
@@ -102,7 +102,7 @@ A [figure](#figures) on a page is saved as a value: `polylogue errors-30d save p
 
 ## Saved names
 
-A name is lowercase letters, digits and `-`, starting with a letter. Saving a name is refused when it equals a command, a verb, a unit, a reserved word (`latest`, `self`, `here`) or a typed reference prefix, or when it is entirely hexadecimal, or contains `:`: each would be read by an earlier first-word rule or as an ID ([interfaces.md](interfaces.md#the-first-word)), so a saved name is always reachable as a first word, and `page:NAME` after `save` is never a name. A built-in name may be reused, and yours wins. Two current revisions under one name are a conflict ([annotations.md](annotations.md#current-revisions)), and `query:NAME` is then refused as `ambiguous`, listing both.
+A name is lowercase letters, digits and `-`, starting with a letter. Saving a name is refused when it equals a command, a verb, a unit, a reserved word (`latest`, `self`, `here`) or a typed reference prefix, or when it has the shape of a pasted ID (eight or more hexadecimal digits and dashes, which also covers a question hash and its prefixes), or contains `:`: each would be read by an earlier first-word rule or as an ID ([interfaces.md](interfaces.md#the-first-word)), so a saved name is always reachable as a first word, and `page:NAME` after `save` is never a name. A built-in name may be reused, and yours wins. Two current revisions under one name are a conflict ([annotations.md](annotations.md#current-revisions)), and `query:NAME` is then refused as `ambiguous`, listing both.
 
 ## Built-in saved queries
 

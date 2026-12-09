@@ -1,7 +1,7 @@
 //! Drive consent and revocation use the collector's one credential file.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-pub(crate) use polylogue_sources::ai_studio::drive::SCOPE;
-use polylogue_sources::ai_studio::drive::{AuthorizedUser, token_path};
+pub(crate) use polylogue_engine::collectors::drive::SCOPE;
+use polylogue_engine::collectors::drive::{AuthorizedUser, token_path};
 use reqwest::Url;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -192,7 +192,7 @@ impl Drive {
         user.client_secret = client_secret.map(str::to_owned);
         let bytes = serde_json::to_vec_pretty(&user).map_err(io::Error::other)?;
         fs::create_dir_all(&directory)?;
-        polylogue_sources::atomic_write::write_atomic_if_absent(&path, &bytes)?;
+        polylogue_engine::atomic_write::write_atomic_if_absent(&path, &bytes)?;
         Ok(Installation::Authorized { path })
     }
 }

@@ -124,8 +124,8 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
             })
         {
             Some("reference prefix")
-        } else if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            Some("hexadecimal identifier")
+        } else if polylogue_query::defaults::id_shaped(name) {
+            Some("native ID prefix")
         } else {
             None
         };

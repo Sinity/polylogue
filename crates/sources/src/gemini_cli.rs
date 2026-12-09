@@ -44,10 +44,6 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 /// `gemini --resume <id>`.
-pub fn resume(native: &str) -> Option<Vec<String>> {
-    Some(vec!["gemini".into(), "--resume".into(), native.into()])
-}
-
 pub fn open(path: &Path) -> Option<Parse> {
     in_chats_dir(path).then(|| Parse::Export(Box::new(GeminiCli::default())))
 }

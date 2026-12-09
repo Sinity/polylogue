@@ -450,7 +450,7 @@ fn install_drive(
     let result = (|| -> std::io::Result<()> {
         let archive = polylogue_store::Archive::at(&startup.config.archive);
         let state = startup.engine.state_dir();
-        let path = polylogue_sources::ai_studio::drive::token_path(&state);
+        let path = polylogue_engine::collectors::drive::token_path(&state);
         let (client_id, client_secret) =
             if arguments.remove || path.exists() || !archive.root.exists() {
                 (None, None)

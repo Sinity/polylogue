@@ -1,5 +1,5 @@
 use crate::{auth, config::Startup};
-use polylogue_sources::ai_studio::drive::{AuthorizedUser, token_path};
+use polylogue_engine::collectors::drive::{AuthorizedUser, token_path};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -276,8 +276,8 @@ fn install_drive_authorizes_reopens_collects_and_removes_through_one_token() {
     );
     assert_eq!(install(&restarted, &driver, &[]).0, ExitCode::SUCCESS);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    let collector = polylogue_sources::ai_studio::drive::Drive {
-        endpoints: polylogue_sources::ai_studio::drive::Endpoints {
+    let collector = polylogue_engine::collectors::drive::Drive {
+        endpoints: polylogue_engine::collectors::drive::Endpoints {
             api: format!("{}/drive", server.base),
             token: driver.token.clone(),
         },
@@ -460,8 +460,8 @@ fn collector_keeps_legacy_client_secret_refresh_semantics() {
     std::fs::write(&path, br#"{"type":"authorized_user","client_id":"old-client","client_secret":"old-secret","refresh_token":"old-refresh"}"#).unwrap();
     let original = std::fs::read(&path).unwrap();
     let server = Provider::good();
-    let collector = polylogue_sources::ai_studio::drive::Drive {
-        endpoints: polylogue_sources::ai_studio::drive::Endpoints {
+    let collector = polylogue_engine::collectors::drive::Drive {
+        endpoints: polylogue_engine::collectors::drive::Endpoints {
             api: format!("{}/drive", server.base),
             token: format!("{}/token", server.base),
         },
@@ -529,8 +529,8 @@ fn install_drive_sends_a_set_client_secret_with_the_exchange_and_the_refresh() {
     let path = token_path(&startup.engine.state_dir());
     let user: AuthorizedUser = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(user.client_secret.as_deref(), Some("synthetic-secret"));
-    let collector = polylogue_sources::ai_studio::drive::Drive {
-        endpoints: polylogue_sources::ai_studio::drive::Endpoints {
+    let collector = polylogue_engine::collectors::drive::Drive {
+        endpoints: polylogue_engine::collectors::drive::Endpoints {
             api: format!("{}/drive", server.base),
             token: driver.token.clone(),
         },

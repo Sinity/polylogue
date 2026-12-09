@@ -46,7 +46,7 @@ pub(crate) fn remember(paths: &crate::config::Paths, root: &Path, failure: &Stor
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| {
             // Whole or absent: a torn marker would not match this boot.
-            polylogue_sources::atomic_write::write_atomic(
+            polylogue_engine::atomic_write::write_atomic(
                 &path,
                 format!("{boot}\n{failure}").as_bytes(),
                 None,

@@ -117,9 +117,7 @@ pub(crate) fn socket_path(dir: &Path, key: &str) -> PathBuf {
 pub(crate) fn write_record(dir: &Path, key: &str, record: &Record) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = record_path(dir, key);
-    let partial = dir.join(format!(".{key}.json.partial"));
-    std::fs::write(&partial, serde_json::to_vec(record)?)?;
-    std::fs::rename(partial, path)
+    polylogue_engine::atomic_write::write_atomic(&path, &serde_json::to_vec(record)?, None)
 }
 
 /// Every record, with its key.

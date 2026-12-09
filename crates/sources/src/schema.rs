@@ -572,9 +572,7 @@ impl<R: Read> Read for CaptureReader<'_, R> {
 /// Identifier-shaped members describe map entries rather than fixed fields.
 fn identifier(name: &str) -> bool {
     let hex = |text: &str| text.bytes().all(|c| c.is_ascii_hexdigit());
-    let uuid = name.len() == 36
-        && [8, 13, 18, 23].iter().all(|i| name.as_bytes()[*i] == b'-')
-        && name.split('-').all(hex);
+    let uuid = polylogue_model::is_uuid(name);
     let hash = name.len() >= 16 && hex(name);
     let numeral = name.len() >= 6 && name.bytes().all(|c| c.is_ascii_digit());
     let date = name.len() >= 10

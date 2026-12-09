@@ -63,32 +63,29 @@ const DELIVERED_BUDGET: Duration = Duration::from_millis(20);
 pub enum Harness {
     ClaudeCode,
     Codex,
-    Hermes,
     GeminiCli,
+    Hermes,
 }
 
 impl Harness {
-    #[cfg(test)]
-    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::Hermes, Self::GeminiCli];
+    /// In the order of the harness declarations
+    /// ([`polylogue_model::live::channel::HARNESSES`]).
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::GeminiCli, Self::Hermes];
+
+    /// What the harness declares: its name, programs and hook events.
+    pub fn declaration(self) -> &'static polylogue_model::live::channel::Harness {
+        &polylogue_model::live::channel::HARNESSES[self as usize]
+    }
 
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "claude-code" => Some(Self::ClaudeCode),
-            "codex" => Some(Self::Codex),
-            "hermes" => Some(Self::Hermes),
-            "gemini-cli" => Some(Self::GeminiCli),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|harness| harness.origin() == name)
     }
 
     /// The origin whose sessions its hook events belong to.
     pub fn origin(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => "claude-code",
-            Self::Codex => "codex",
-            Self::GeminiCli => "gemini-cli",
-            Self::Hermes => polylogue_sources::hermes::ORIGIN,
-        }
+        self.declaration().name
     }
 }
 
@@ -430,7 +427,7 @@ fn pasted_session_ids(prompt: &str) -> Vec<SessionId> {
             && !native.is_empty()
         {
             push(id);
-        } else if is_uuid(word) {
+        } else if polylogue_model::is_uuid(word) {
             for origin in ORIGINS.iter().filter(|o| o.bare_uuid_ids) {
                 if let Ok(id) = SessionId::parse(&format!("{}:{word}", origin.name)) {
                     push(id);
@@ -448,15 +445,6 @@ fn session_link(word: &str) -> Option<SessionId> {
     url.starts_with("https://")
         .then(|| polylogue_sources::origin::conversation_session(url))
         .flatten()
-}
-
-fn is_uuid(w: &str) -> bool {
-    let b = w.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
 }
 
 /// A session-start result uses the same durable input as the hook event.
@@ -1310,8 +1298,7 @@ fn receipt(startup: &Startup, delivery: &str, outcome: DeliveryOutcome, detail: 
 /// tool result and at a prompt, never before a tool runs. Declared with
 /// the harness's other channels (`polylogue_model::live::channel`).
 fn accepts_mail(harness: Harness, event: &str) -> bool {
-    polylogue_model::live::channel::harness(harness.origin())
-        .is_some_and(|declared| declared.mail_events.contains(&event))
+    harness.declaration().mail_events.contains(&event)
 }
 
 /// Takes the session's pending messages and notices from the daemon: their

@@ -739,6 +739,18 @@ fn files_are_told_apart_by_name() {
     assert_eq!(f("sessions/notes.jsonl"), None);
     let non_ascii = format!("rollout-{}x.jsonl", "é".repeat(18));
     assert_eq!(f(&non_ascii), Some(File::Rollout { thread: None }));
+    // Four hyphens in the last 36 bytes do not make a thread ID: the
+    // groups must be a UUID's.
+    assert_eq!(
+        f("rollout-2026-03-01T10-00-00-019a0000-0000-7000-80000-00000000001.jsonl"),
+        Some(File::Rollout { thread: None })
+    );
+    assert_eq!(
+        f("rollout-2026-03-01T10-00-00-019A0000-0000-7000-8000-00000000000A.jsonl"),
+        Some(File::Rollout {
+            thread: Some("019A0000-0000-7000-8000-00000000000A".into())
+        })
+    );
 }
 
 #[test]

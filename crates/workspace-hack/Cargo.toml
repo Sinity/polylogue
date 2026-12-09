@@ -19,7 +19,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "string", "unstable-ext"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "help", "std", "string", "suggestions", "unstable-ext", "usage"] }
 command-surface = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
-crc32fast = { version = "1" }
 form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", default-features = false, features = ["sink", "std"] }
 futures-io = { version = "0.3" }

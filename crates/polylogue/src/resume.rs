@@ -31,8 +31,9 @@ pub struct Command {
 
 /// The harness's own resume command for a session, when it has one.
 fn harness_resume(session: &SessionId, cwd: Option<&str>) -> Option<Command> {
-    let resume = polylogue_sources::origin::by_name(session.origin().as_str())?.resume?;
-    let mut argv = resume(session.native().as_str())?.into_iter();
+    let mut argv = polylogue_model::live::channel::harness(session.origin().as_str())?
+        .resume_command(session.native().as_str(), None)?
+        .into_iter();
     Some(Command {
         program: argv.next()?,
         args: argv.collect(),

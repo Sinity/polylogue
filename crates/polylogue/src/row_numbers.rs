@@ -158,7 +158,7 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
         let _ = fs::create_dir_all(parent);
     }
     replace_listing(&path, shown, |path, bytes| {
-        polylogue_sources::atomic_write::write_atomic(path, bytes, None)
+        polylogue_engine::atomic_write::write_atomic(path, bytes, None)
     });
 }
 /// Remembering rows is a convenience, so a failure is not reported; but a

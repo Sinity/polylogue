@@ -16,9 +16,9 @@ archives = ["dep:polylogue-engine", "dep:polylogue-model", "dep:polylogue-source
 # builds on; a test that selects one package then builds these packages as
 # the workspace's test build does, and xtask's build shares those units.
 [dependencies]
-polylogue-engine = { workspace = true, features = ["faults"], optional = true }
+polylogue-engine = { workspace = true, features = ["faults", "fixture"], optional = true }
 polylogue-model = { workspace = true, features = ["fixture"], optional = true }
-polylogue-sources = { workspace = true, features = ["fixture"], optional = true }
+polylogue-sources = { workspace = true, optional = true }
 polylogue-store = { workspace = true, features = ["faults", "fixture"], optional = true }
 serde_json = { workspace = true, optional = true }
 tempfile.workspace = true

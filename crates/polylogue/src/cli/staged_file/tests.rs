@@ -66,17 +66,12 @@ fn a_new_file_output_gets_the_ordinary_mode_under_the_umask() {
     let path = directory.path().join("export.md");
     let mut pending = StagedFile::new(&path).unwrap();
     pending.write_all(b"exported").unwrap();
-    assert_eq!(
-        pending
-            .temporary
-            .as_file()
-            .metadata()
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    // Until it is committed, the output is a private file beside the target.
+    let staged: Vec<_> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().permissions().mode() & 0o777)
+        .collect();
+    assert_eq!(staged, [0o600]);
     pending.commit().unwrap();
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,

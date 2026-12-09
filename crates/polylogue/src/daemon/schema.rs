@@ -286,7 +286,9 @@ fn observe_bytes(
     spec: &polylogue_sources::OriginSpec,
     path: &str,
 ) -> Result<(), &'static str> {
-    let framing = if spec.capture.is_row_dump() {
+    // An origin that captures databases as rows keeps other files beside them
+    // (Hermes' JSON trajectories); only a database's own input is a row dump.
+    let framing = if spec.is_row_dump(Path::new(path)) {
         Framing::RowDump
     } else {
         match (spec.open)(Path::new(path)).ok_or("unsupported_framing")? {

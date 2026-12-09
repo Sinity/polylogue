@@ -17,17 +17,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 base64.workspace = true
 percent-encoding.workspace = true
-ureq.workspace = true
 blake3.workspace = true
 globset.workspace = true
-tempfile.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
-[features]
-# Test support: a fake Drive API for the AI Studio collector.
-fixture = []
-
 [dev-dependencies]
+tempfile.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -94,7 +94,7 @@ copy.
 | `crates/query` | the catalog and units, compilation to a `Plan`. No SQL |
 | `crates/render` | text, markdown and HTML over typed replies |
 | `crates/reading` | reading stored sessions and records as pages and streams: composition, paging both ways, the links walk, layout facts, the invocation context. No SQL |
-| `crates/engine` | discovery and capture, the catch-up loop and its worker pool, exports, tool-database capture, recognition |
+| `crates/engine` | discovery and capture, the catch-up loop and its worker pool, exports, tool-database capture, recognition, the collectors that fetch files into spools (Drive, the Antigravity language server), crash-safe file replacement |
 | `crates/polylogue` | daemon, CLI, MCP, web, browser host and brief builder |
 | `crates/testkit` | test archives built through the real loop: the synthetic Morrow archive (`examples/morrow/`), independent goldens |
 | `clients/python/` | standard-library Python client and real-daemon contract tests |
