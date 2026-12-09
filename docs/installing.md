@@ -142,6 +142,8 @@ Stop the current daemon and place the closed index and its side files in one `ge
 
 A failure before selection leaves the previous index selected. Once selection succeeds, later starts of the new release use that selection. A reader that already pinned the previous files keeps them until it finishes. New requests resume when the new daemon starts listening.
 
+**Unused index files.** Every `generation-…` directory in `index/` other than the selected one, and the files of an index that is no longer selected, are deleted by the serving loop, not while the daemon opens: from its first turn after it starts serving, and again after a rebuild or a prepared selection, each turn until no reader holds them. A generation placed in `index/` is therefore deleted by the next daemon that starts without `--prepared-index` naming it; one set aside for a rollback is moved out of `index/` before that start.
+
 ### Moving to a new layout
 
 When a release changes the archive's layout (which files exist and what their tables are), it does not convert an existing archive: the open path refuses a home in an earlier layout, unchanged. The move is fresh capture into a new home:

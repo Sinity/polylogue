@@ -862,7 +862,8 @@ impl Engine {
             phases: Default::default(),
             loop_failure: None,
             bundles_to_restore: true,
-            collect_indexes: false,
+            // An earlier run may have left unused index files.
+            collect_indexes: true,
             recomputing: true,
             recompute_stage: None,
             pool_idle: true,

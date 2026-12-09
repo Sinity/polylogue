@@ -404,7 +404,7 @@ pub(crate) fn start_with_prepared_index(
         }
     })?;
     runtime.storage = Some((storage_stop, storage));
-    steps.next("starting the loop and watching its sources");
+    steps.next("starting the loop");
     let (ready, wait) = sync_channel(1);
     let worker_events = runtime.worker_events.clone();
     let idle = Arc::clone(&runtime.idle);

@@ -337,9 +337,9 @@ impl Archive {
             step("checking the prepared index");
             Some(index_build::open_prepared(&archive, directory)?)
         } else {
+            // Unused index files are collected by the serving loop, so
+            // deleting an old generation never delays the start.
             index_build::prepare(&archive, &mut step)?;
-            step("collecting unused index files");
-            index_build::sweep(&archive)?;
             None
         };
         Ok((archive, lock, replacement))

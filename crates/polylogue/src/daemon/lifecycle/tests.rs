@@ -251,6 +251,11 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         .unwrap();
     let root = dir.path().join("archive");
     drop(polylogue_store::Archive::open_or_create(&root).unwrap());
+    // An index generation an earlier run left unselected: the serving loop
+    // collects it, not the opening.
+    let unused = root.join("index/generation-Unused0000000000");
+    std::fs::create_dir_all(&unused).unwrap();
+    std::fs::write(unused.join("index.db"), b"left over").unwrap();
     let mut process = spawn("daemon", &root, Some(&notify), false);
     let opening = notifications_until(&receiver, "READY=1");
     // The start timeout is extended before the first step can run long.
@@ -280,6 +285,14 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     );
     let serving = notification(&receiver).unwrap();
     assert!(serving.starts_with("STATUS=Serving"), "{serving}");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while unused.exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the unused generation stayed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let status = crate::client::call_ready(
         &daemon_address(&root),
@@ -333,7 +346,6 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
             "opening the installed index writer",
             "checking the installed index groups",
             "checking the index read generation",
-            "collecting unused index files",
         ]
     );
 

@@ -1419,10 +1419,12 @@ fn claim(
 /// flags are raised. Run by the live worker after each change, and at start
 /// for every session with pending items (a resumed run queued when the
 /// daemon stopped is among them).
-/// `everyone` reads every session with pending items (at start); otherwise
-/// only sessions whose flag is up are looked at. Items already handed out
-/// are left to their hook or run.
-pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
+/// `starting` reads every session with pending items and only raises their
+/// flags: the index has not caught up at start, so nothing is closed and no
+/// live state or catch-up census is read, which would cost the archive's
+/// size before the daemon serves. Otherwise only sessions whose flag is up
+/// are looked at. Items already handed out are left to their hook or run.
+pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
     let invocation = d.invocation(&polylogue_reading::operation::Context::worker_authorship(
         "mailbox",
     ));
@@ -1439,7 +1441,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     // ended. Pending sessions keep their flags raised, so the sweep after
     // the catch-up decides them. Read in this reader's snapshot, not from
     // the cached status snapshot, which can be seconds old.
-    let index_current = !super::status::catching_up_in(&reader);
+    let index_current = !starting && !super::status::catching_up_in(&reader);
     // Even then a session has ended only when it does not run ([`running`]:
     // no live harness record, not hosted, settled live state not running)
     // and, beyond that, by its recorded live facts (`LiveSession::stopped`):
@@ -1470,7 +1472,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             }
         }
     }
-    let sessions: Vec<String> = if everyone {
+    let sessions: Vec<String> = if starting {
         match reader.sessions_with_pending_hook_deliveries() {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -1498,14 +1500,6 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
                 continue;
             }
         };
-        let state = match reader.live_state(&session, now) {
-            Ok(state) => state,
-            Err(error) => {
-                d.acts
-                    .mailbox_failed(&format!("read live state for {session}"), error);
-                continue;
-            }
-        };
         let pending = match reader.pending_hook_deliveries(&session) {
             Ok(pending) => pending,
             Err(error) => {
@@ -1522,12 +1516,24 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
         // A session the caught-up index does not know is missing; one it
         // knows ends only by `stopped`; neither while it runs by its live
         // harness record or its hosted connection.
-        let ended = match (&state, running(d, &reader, &id, state.as_ref())) {
-            (None, Running::Absent) => Some(None),
-            (Some(state), Running::Stopped) if state.stopped() => Some(Some(state.view.state)),
-            _ => None,
+        let ended = if index_current {
+            let state = match reader.live_state(&session, now) {
+                Ok(state) => state,
+                Err(error) => {
+                    d.acts
+                        .mailbox_failed(&format!("read live state for {session}"), error);
+                    continue;
+                }
+            };
+            match (&state, running(d, &reader, &id, state.as_ref())) {
+                (None, Running::Absent) => Some(None),
+                (Some(state), Running::Stopped) if state.stopped() => Some(Some(state.view.state)),
+                _ => None,
+            }
+        } else {
+            None
         };
-        match ended.filter(|_| index_current) {
+        match ended {
             Some(state) => stopped.push((id, state, pending)),
             None => {
                 if !pending.is_empty()
