@@ -305,8 +305,12 @@ fn pending_deliveries_from_before_the_execution_column_stay_live() {
         )
         .unwrap();
     }
+    let with_execution = ArchiveFile {
+        additions: &AUTHORED.additions[..1],
+        ..AUTHORED
+    };
     assert_eq!(
-        archive_file::open(&conn, &AUTHORED, Some(1), &id()).unwrap(),
+        archive_file::open(&conn, &with_execution, Some(1), &id()).unwrap(),
         2
     );
     let executions: Vec<String> = conn
@@ -317,4 +321,352 @@ fn pending_deliveries_from_before_the_execution_column_stay_live() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(executions, ["live", "live"]);
+}
+
+/// An authored file at format 2: deliveries whose facts lived only in their
+/// events' text.
+fn authored_before_typed_facts(dir: &std::path::Path) -> Connection {
+    let conn = attached(dir, ArchiveSchema::Authored);
+    let before = ArchiveFile {
+        additions: &AUTHORED.additions[..1],
+        ..AUTHORED
+    };
+    assert_eq!(archive_file::open(&conn, &before, None, &id()).unwrap(), 2);
+    conn
+}
+
+fn old_delivery(conn: &Connection, id: &str, sender: &str, event: &str, details: &[(&str, &str)]) {
+    conn.execute(
+        "INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,at,content_hash,bytes,body,refs_json,commit_number,execution)
+         VALUES(?1,'session','claude-code:s1',?2,?3,1,x'00',0,x'00','[]',1,'live')",
+        [id, sender, event],
+    )
+    .unwrap();
+    for (n, (outcome, detail)) in details.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number)
+             VALUES(?1,?2,?3,?4,?5,1)",
+            rusqlite::params![
+                id,
+                outcome,
+                10 + n as i64,
+                detail,
+                format!("{id}-event-{n}")
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// The addition that gives deliveries their typed facts sets them once from
+/// the text earlier builds wrote, for every form those builds wrote; the
+/// text stays as each event's note (agent-context.md, Deliveries). The
+/// expected facts are written from the forms, not from the reader.
+#[test]
+fn delivery_facts_written_as_text_become_typed_once() {
+    use polylogue_model::DeliveryOutcome::*;
+    use polylogue_model::authored::DeliveryFacts;
+    use polylogue_model::delivery::NotSentReason;
+    use polylogue_model::live::LiveState;
+    use polylogue_model::live::channel::Channel;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = authored_before_typed_facts(dir.path());
+    /// A delivery's ID, sender and event, its events' outcome and text as
+    /// earlier builds wrote them, and the channel and event facts expected.
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        Option<Channel>,
+        Vec<DeliveryFacts>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "inbox-seen",
+            "act",
+            "message",
+            vec![
+                (
+                    "unknown",
+                    "inbox: written to the session's inbox socket, which acknowledges nothing",
+                ),
+                ("in_conversation", "in the recipient's transcript"),
+            ],
+            Some(Channel::Inbox),
+            vec![
+                DeliveryFacts::new(
+                    Unknown,
+                    Some(Channel::Inbox),
+                    "inbox: written to the session's inbox socket, which acknowledges nothing",
+                ),
+                DeliveryFacts::new(InConversation, None, "in the recipient's transcript"),
+            ],
+        ),
+        (
+            "inbox-gone",
+            "act",
+            "message",
+            vec![("not_sent", "inbox: failed(the session's inbox is gone)")],
+            Some(Channel::Inbox),
+            vec![DeliveryFacts {
+                detail: Some("inbox: failed(the session's inbox is gone)".into()),
+                ..DeliveryFacts::not_sent(
+                    NotSentReason::Failed {
+                        message: "the session's inbox is gone".into(),
+                    },
+                    Some(Channel::Inbox),
+                )
+            }],
+        ),
+        (
+            "refused",
+            "act",
+            "message",
+            vec![("not_sent", "unsupported: waking is for the operator")],
+            None,
+            vec![DeliveryFacts {
+                detail: Some("unsupported: waking is for the operator".into()),
+                ..DeliveryFacts::not_sent(
+                    NotSentReason::Unsupported {
+                        message: "waking is for the operator".into(),
+                    },
+                    None,
+                )
+            }],
+        ),
+        (
+            "hosted",
+            "act",
+            "message",
+            vec![("delivered", "sent over the hosted connection")],
+            Some(Channel::Protocol),
+            vec![DeliveryFacts::new(
+                Delivered,
+                Some(Channel::Protocol),
+                "sent over the hosted connection",
+            )],
+        ),
+        (
+            "resumed",
+            "send",
+            "message",
+            vec![
+                ("delivered", "resumed headlessly (claude pid 7)"),
+                ("failed", "failed(exit status: 1)"),
+            ],
+            Some(Channel::Resume),
+            vec![
+                DeliveryFacts::new(
+                    Delivered,
+                    Some(Channel::Resume),
+                    "resumed headlessly (claude pid 7)",
+                ),
+                DeliveryFacts::new(Failed, None, "failed(exit status: 1)"),
+            ],
+        ),
+        (
+            "no-directory",
+            "send",
+            "message",
+            vec![("not_sent", "directory_missing(/home/op/gone)")],
+            Some(Channel::Resume),
+            vec![DeliveryFacts {
+                detail: Some("directory_missing(/home/op/gone)".into()),
+                ..DeliveryFacts::not_sent(
+                    NotSentReason::DirectoryMissing {
+                        path: "/home/op/gone".into(),
+                    },
+                    None,
+                )
+            }],
+        ),
+        (
+            "claimed",
+            "send",
+            "message",
+            vec![
+                (
+                    "unknown",
+                    "claimed by the session's hook; its receipt has not arrived",
+                ),
+                ("delivered", "written to the harness hook output"),
+            ],
+            Some(Channel::Hook),
+            vec![
+                DeliveryFacts::new(
+                    Unknown,
+                    Some(Channel::Hook),
+                    "claimed by the session's hook; its receipt has not arrived",
+                ),
+                DeliveryFacts::new(
+                    Delivered,
+                    Some(Channel::Hook),
+                    "written to the harness hook output",
+                ),
+            ],
+        ),
+        (
+            "swept",
+            "send",
+            "message",
+            vec![("not_sent", "session_ended")],
+            Some(Channel::Hook),
+            vec![DeliveryFacts {
+                detail: Some("session_ended".into()),
+                ..DeliveryFacts::not_sent(
+                    NotSentReason::SessionNotLive {
+                        state: LiveState::Ended,
+                    },
+                    None,
+                )
+            }],
+        ),
+        (
+            "skipped",
+            "send",
+            "message",
+            vec![("not_sent", "session_not_live: the session is stale")],
+            None,
+            vec![DeliveryFacts {
+                detail: Some("session_not_live: the session is stale".into()),
+                ..DeliveryFacts::not_sent(
+                    NotSentReason::SessionNotLive {
+                        state: LiveState::Stale,
+                    },
+                    None,
+                )
+            }],
+        ),
+        (
+            "missing",
+            "send",
+            "message",
+            vec![("not_sent", "session_missing")],
+            None,
+            vec![DeliveryFacts {
+                detail: Some("session_missing".into()),
+                ..DeliveryFacts::not_sent(NotSentReason::SessionMissing, None)
+            }],
+        ),
+        (
+            "first-turn",
+            "act",
+            "first_turn",
+            vec![(
+                "unknown",
+                "the first turn could not be confirmed: timed out",
+            )],
+            Some(Channel::Protocol),
+            vec![DeliveryFacts::new(
+                Unknown,
+                None,
+                "the first turn could not be confirmed: timed out",
+            )],
+        ),
+        (
+            "brief",
+            "hook",
+            "session_start",
+            vec![("delivered", "written to the harness hook output")],
+            None,
+            vec![DeliveryFacts::new(
+                Delivered,
+                Some(Channel::Hook),
+                "written to the harness hook output",
+            )],
+        ),
+    ];
+    for (id, sender, event, details, _, _) in &cases {
+        old_delivery(&conn, id, sender, event, details);
+    }
+    // The answer reasons only a control delivery's events carried, on a
+    // delivery of another event: the addition refuses control deliveries.
+    old_delivery(
+        &conn,
+        "answer-reasons",
+        "act",
+        "first_turn",
+        &[
+            (
+                "not_sent",
+                "permission request cancelled: no matching option (offered: [\"reject_once\", \"reject_always\"])",
+            ),
+            ("not_sent", "already_answered by delivery:winner-1"),
+            ("not_sent", "session_unsettled"),
+            ("not_sent", "directory_unknown"),
+            ("not_sent", "something no reason names"),
+        ],
+    );
+    assert_eq!(
+        archive_file::open(&conn, &AUTHORED, Some(2), &id()).unwrap(),
+        AUTHORED.format()
+    );
+    for (id, _, _, _, channel, facts) in cases {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT channel FROM authored.delivery WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), channel.map(|c| c.as_str()), "{id}");
+        let events = crate::authored_records::delivery_events_from(&conn, id, None).unwrap();
+        assert_eq!(
+            events.into_iter().map(|e| e.facts).collect::<Vec<_>>(),
+            facts,
+            "{id}"
+        );
+    }
+    let reasons: Vec<Option<NotSentReason>> =
+        crate::authored_records::delivery_events_from(&conn, "answer-reasons", None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.facts.reason)
+            .collect();
+    assert_eq!(
+        reasons,
+        [
+            Some(NotSentReason::Cancelled {
+                options: vec!["reject_once".into(), "reject_always".into()]
+            }),
+            Some(NotSentReason::AlreadyAnswered {
+                delivery: "winner-1".into()
+            }),
+            Some(NotSentReason::SessionUnsettled),
+            Some(NotSentReason::DirectoryUnknown),
+            Some(NotSentReason::Failed {
+                message: "something no reason names".into()
+            }),
+        ]
+    );
+}
+
+/// A control delivery's act was inside its compressed body, which the
+/// addition cannot read: a file holding one is refused, and stays at its
+/// format with every row as it was, readable by the build that wrote it.
+#[test]
+fn a_file_with_untyped_control_deliveries_is_refused_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = authored_before_typed_facts(dir.path());
+    old_delivery(
+        &conn,
+        "answer",
+        "act",
+        "control",
+        &[("delivered", "answered over the hosted connection")],
+    );
+    assert!(archive_file::open(&conn, &AUTHORED, Some(2), &id()).is_err());
+    let version: i64 = conn
+        .query_row("PRAGMA authored.user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('delivery', 'authored')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!columns.iter().any(|c| c == "control"), "{columns:?}");
 }

@@ -148,6 +148,10 @@ pub enum UserWrite {
         delivery: String,
         outcome: DeliveryOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<crate::live::channel::Channel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::delivery::NotSentReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
     SetSetting {
@@ -222,6 +226,14 @@ pub struct Delivery {
     /// seen through. Absent where it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_position: Option<crate::ReadPosition>,
+    /// The channel an act chose for it when it was accepted; none for a
+    /// delivery refused before any channel took it, and for context a hook
+    /// wrote itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<crate::live::channel::Channel>,
+    /// The act a `control` delivery carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<crate::delivery::Control>,
 }
 
 /// A reference or section a delivery did not include, and why.
@@ -232,6 +244,26 @@ pub struct LeftOut {
 }
 
 impl UserWrite {
+    /// One event on the delivery `delivery`.
+    pub fn delivery_event(
+        delivery: impl Into<String>,
+        facts: crate::authored::DeliveryFacts,
+    ) -> Self {
+        let crate::authored::DeliveryFacts {
+            outcome,
+            channel,
+            reason,
+            detail,
+        } = facts;
+        Self::DeliveryEvent {
+            delivery: delivery.into(),
+            outcome,
+            channel,
+            reason,
+            detail,
+        }
+    }
+
     /// The caller's content, without data resolved when the write runs.
     pub fn intent(&self) -> Self {
         let mut intent = match self {

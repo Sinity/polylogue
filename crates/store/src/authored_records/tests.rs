@@ -176,6 +176,8 @@ fn accepted() -> Vec<PreparedRequest> {
             refs: vec![],
             left_out: vec![],
             read_position: None,
+            channel: None,
+            control: None,
         }),
     ];
     let mut ids = Vec::new();
@@ -207,6 +209,8 @@ fn accepted() -> Vec<PreparedRequest> {
             UserWrite::DeliveryEvent {
                 delivery: delivery.clone(),
                 outcome: polylogue_model::DeliveryOutcome::Used,
+                channel: None,
+                reason: None,
                 detail: Some(format!("use {use_}")),
             },
         );

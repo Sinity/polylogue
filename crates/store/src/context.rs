@@ -62,6 +62,14 @@ impl PendingAct {
     }
 }
 
+/// An answer given ahead (`answer --standing`), accepted here and not yet
+/// taken: its delivery ID and its act.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StandingAnswer {
+    pub id: String,
+    pub control: polylogue_model::delivery::Control,
+}
+
 /// A session Polylogue started, from its first turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartedSession {
@@ -487,21 +495,57 @@ impl Reader<'_> {
     }
 
     /// Answers given ahead (`answer --standing`) to `session` that were
-    /// accepted here and not yet taken, oldest first, with their bodies.
-    pub fn standing_answers(&self, session: &str) -> Result<Vec<PendingAct>> {
-        Ok(self
-            .pending_acts(
-                "WHERE d.recipient_id = ?1 AND d.event = 'control' AND d.sender = 'act'
-                    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
-                  ORDER BY d.at, d.id",
-                session,
+    /// accepted here and not yet taken, oldest first.
+    pub fn standing_answers(&self, session: &str) -> Result<Vec<StandingAnswer>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT d.id, d.control FROM {ACCEPTED_HERE} d
+              WHERE d.recipient_id = ?1 AND d.event = 'control' AND d.sender = 'act'
+                AND json_extract(d.control, '$.standing')
+                AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
+              ORDER BY d.at, d.id"
+        ))?;
+        let rows = stmt.query_map([session], |r| <(String, String)>::try_from(r))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, control) = row?;
+            out.push(StandingAnswer {
+                id,
+                control: serde_json::from_str(&control)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The newest earlier answer to `request` of `session` (standing or
+    /// not, as `standing` says) that still counts: one known not to have
+    /// been sent does not.
+    pub fn earlier_answer(
+        &self,
+        session: &str,
+        request: &str,
+        standing: bool,
+    ) -> Result<Option<String>> {
+        let ids: Vec<String> = self
+            .conn()?
+            .prepare_cached(
+                "SELECT id FROM authored.delivery
+                  WHERE recipient_id = ?1 AND event = 'control'
+                    AND json_extract(control, '$.act') = 'answer'
+                    AND json_extract(control, '$.request') = ?2
+                    AND json_extract(control, '$.standing') = ?3
+                  ORDER BY commit_number DESC",
             )?
-            .into_iter()
-            .filter(|act| {
-                serde_json::from_str::<serde_json::Value>(&act.text)
-                    .is_ok_and(|body| body["standing"] == true)
-            })
-            .collect())
+            .query_map(rusqlite::params![session, request, standing], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in ids {
+            if let Some(row) = self.deliveries("WHERE d.id = ?1", &id)?.pop()
+                && row.outcome() != Some(polylogue_model::DeliveryOutcome::NotSent)
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
 
     /// Deliveries accepted here that `filter` selects, oldest first, with

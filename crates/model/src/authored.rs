@@ -64,10 +64,50 @@ pub struct SavedResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryEvent {
     pub request: String,
-    pub outcome: DeliveryOutcome,
     pub at: Timestamp,
+    #[serde(flatten)]
+    pub facts: DeliveryFacts,
+}
+/// What one event says happened to a delivery: its outcome, the channel
+/// that handed it over (none for evidence such as `in_conversation`), why
+/// it was not sent (with `not_sent`, and only then), and a note for people
+/// that nothing reads back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DeliveryFacts {
+    pub outcome: DeliveryOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<crate::live::channel::Channel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::delivery::NotSentReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+impl DeliveryFacts {
+    /// An outcome handed over (or seen) through `channel`, with a note.
+    pub fn new(
+        outcome: DeliveryOutcome,
+        channel: Option<crate::live::channel::Channel>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            outcome,
+            channel,
+            reason: None,
+            detail: Some(detail.into()),
+        }
+    }
+    /// `not_sent`, for `reason`, on `channel` when one took it.
+    pub fn not_sent(
+        reason: crate::delivery::NotSentReason,
+        channel: Option<crate::live::channel::Channel>,
+    ) -> Self {
+        Self {
+            outcome: DeliveryOutcome::NotSent,
+            channel,
+            reason: Some(reason),
+            detail: None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryRecord {

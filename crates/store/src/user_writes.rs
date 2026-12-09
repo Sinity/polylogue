@@ -158,9 +158,12 @@ pub(crate) fn prepare_delivery(
     let events = if matches!(r.write, UserWrite::Delivered(_)) {
         vec![DeliveryEvent {
             request: r.id.clone(),
-            outcome: polylogue_model::DeliveryOutcome::Delivered,
             at,
-            detail: Some("written to the harness hook output".into()),
+            facts: polylogue_model::authored::DeliveryFacts::new(
+                polylogue_model::DeliveryOutcome::Delivered,
+                Some(polylogue_model::live::channel::Channel::Hook),
+                "written to the harness hook output",
+            ),
         }]
     } else {
         Vec::new()
@@ -400,6 +403,8 @@ pub(crate) fn apply_resolving(
         UserWrite::DeliveryEvent {
             delivery,
             outcome,
+            channel,
+            reason,
             detail,
         } => {
             let known: bool = tx
@@ -413,9 +418,13 @@ pub(crate) fn apply_resolving(
                 delivery,
                 &polylogue_model::authored::DeliveryEvent {
                     request: r.id.clone(),
-                    outcome: *outcome,
                     at: r.at,
-                    detail: detail.clone(),
+                    facts: polylogue_model::authored::DeliveryFacts {
+                        outcome: *outcome,
+                        channel: *channel,
+                        reason: reason.clone(),
+                        detail: detail.clone(),
+                    },
                 },
                 seq,
             )?;

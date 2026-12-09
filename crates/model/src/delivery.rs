@@ -99,6 +99,69 @@ pub fn state(outcomes: impl IntoIterator<Item = DeliveryOutcome>) -> Option<Deli
         .map(|(_, outcome)| outcome)
 }
 
+/// Why a delivery is known never to have reached its recipient: the typed
+/// fact a `not_sent` event records.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+    thiserror::Error,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NotSentReason {
+    #[error("session_missing")]
+    SessionMissing,
+    #[error("session_not_live: the session is {}", state.as_str())]
+    SessionNotLive { state: crate::live::LiveState },
+    /// Its live state is not settled yet, so it may be running: it
+    /// is neither resumed nor reached through a channel it may lack.
+    #[error("session_unsettled")]
+    SessionUnsettled,
+    #[error("unsupported: {message}")]
+    Unsupported { message: String },
+    #[error("directory_unknown")]
+    DirectoryUnknown,
+    #[error("directory_missing({})", path.display())]
+    DirectoryMissing { path: std::path::PathBuf },
+    #[error("failed({message})")]
+    Failed { message: String },
+    /// A hosted permission request's answer matched none of the options
+    /// the harness offered (their kinds), so the request was cancelled.
+    #[error("cancelled: no option matched among {}", options.join(", "))]
+    Cancelled { options: Vec<String> },
+    /// An earlier answer to the same request counts: that delivery won.
+    #[error("already_answered by delivery:{delivery}")]
+    AlreadyAnswered { delivery: String },
+}
+
+/// What a live-session act that carries no text for a model does: the
+/// typed body of a `control` delivery.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "act", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Control {
+    /// An answer to a pending permission request, `request:SESSION#AT`.
+    /// `standing` answers the same tool and input the next time the
+    /// session asks; `tool` and `input` are the request's as the session's
+    /// live facts showed it (none for a hosted request).
+    Answer {
+        request: String,
+        approve: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        standing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+        input: serde_json::Value,
+    },
+    /// Stop the session's current turn.
+    Interrupt,
+}
+
 /// A delivery's state names: `prepared` while no event decides it, then
 /// the deciding outcomes in order of precedence.
 pub const DELIVERY_STATES: &[&str] = &[

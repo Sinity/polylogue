@@ -11,6 +11,7 @@ pub(crate) mod test_db;
 mod tests;
 #[cfg(test)]
 pub(crate) use records::declared_rows;
+pub(crate) use records::delivery_from;
 pub(crate) use records::{
     capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_saved_result,
 };

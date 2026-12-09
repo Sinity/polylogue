@@ -96,7 +96,8 @@ pub mod writer;
 pub use archive::{Archive, ArchiveLock};
 pub use blobs::{Change, Chunk, FileFacts, NewBlob};
 pub use context::{
-    DeliveryRow, Neighbour, OpenItems, Passage, PendingAct, Prompt, SessionSummary, StartedSession,
+    DeliveryRow, Neighbour, OpenItems, Passage, PendingAct, Prompt, SessionSummary, StandingAnswer,
+    StartedSession,
 };
 pub use read::{
     CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass, KnownInput,

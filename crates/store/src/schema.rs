@@ -74,6 +74,49 @@ pub const AUTHORED: ArchiveFile = ArchiveFile {
         // or restored as if it were; both ran as live, so they stay live.
         "ALTER TABLE delivery ADD COLUMN execution TEXT;
 UPDATE delivery SET execution = 'live';",
+        // The typed facts a delivery and its events hold: the channel an act
+        // chose (`delivery.channel`), its control act as JSON
+        // (`delivery.control`), the channel that handed an event over
+        // (`delivery_event.channel`) and why a `not_sent` event was not sent,
+        // as JSON (`delivery_event.reason`). Earlier rows held these only in
+        // the event's text, which this sets them from once; `detail` keeps
+        // that text. A control delivery's act was inside its compressed body,
+        // which the statements cannot read, so a file holding one is refused
+        // here (the first statement breaks `meta.value NOT NULL`) rather than
+        // left without its act.
+        r#"INSERT INTO meta(key, value) SELECT 'control_delivery_without_typed_control', NULL FROM delivery WHERE event = 'control' LIMIT 1;
+ALTER TABLE delivery ADD COLUMN channel TEXT;
+ALTER TABLE delivery ADD COLUMN control TEXT;
+ALTER TABLE delivery_event ADD COLUMN channel TEXT;
+ALTER TABLE delivery_event ADD COLUMN reason TEXT;
+UPDATE delivery_event SET channel = CASE
+  WHEN detail LIKE 'inbox: %' THEN 'inbox'
+  WHEN detail LIKE 'resumed headlessly%' THEN 'resume'
+  WHEN detail LIKE 'claimed by the session''s hook%' OR detail = 'written to the harness hook output' THEN 'hook'
+  WHEN detail LIKE '%over the hosted connection%' OR detail LIKE 'the first turn of a session hosted over %' OR detail LIKE 'accepted by the hosted relay%' THEN 'protocol'
+END;
+UPDATE delivery_event SET reason = (SELECT CASE
+  WHEN d IN ('session_missing', 'session_unsettled', 'directory_unknown') THEN json_object('kind', d)
+  WHEN d LIKE 'directory\_missing(%)' ESCAPE '\' THEN json_object('kind', 'directory_missing', 'path', substr(d, 19, length(d) - 19))
+  WHEN d LIKE 'failed(%)' THEN json_object('kind', 'failed', 'message', substr(d, 8, length(d) - 8))
+  WHEN d LIKE 'unsupported: %' THEN json_object('kind', 'unsupported', 'message', substr(d, 14))
+  WHEN d LIKE 'session\_not\_live: the session is %' ESCAPE '\' THEN json_object('kind', 'session_not_live', 'state', substr(d, 34))
+  WHEN d IN ('session_working', 'session_waiting', 'session_idle', 'session_unknown', 'session_stale', 'session_ended') THEN json_object('kind', 'session_not_live', 'state', substr(d, 9))
+  WHEN d LIKE 'permission request cancelled: no matching option (offered: %)' THEN json_object('kind', 'cancelled', 'options', json(substr(d, 60, length(d) - 60)))
+  WHEN d LIKE 'already\_answered by delivery:%' ESCAPE '\' THEN json_object('kind', 'already_answered', 'delivery', substr(d, 30))
+  ELSE json_object('kind', 'failed', 'message', d)
+END FROM (SELECT CASE WHEN detail LIKE 'inbox: %' THEN substr(detail, 8) ELSE coalesce(detail, '') END AS d))
+WHERE outcome = 'not_sent';
+UPDATE delivery SET channel = CASE
+  WHEN event = 'first_turn' THEN 'protocol'
+  WHEN sender = 'act' AND event = 'message' THEN (SELECT e.channel FROM delivery_event e WHERE e.delivery = delivery.id AND e.channel IN ('inbox', 'protocol') ORDER BY e.at, e.request LIMIT 1)
+  WHEN sender IN ('send', 'notice') AND event IN ('message', 'notice') THEN CASE
+    WHEN EXISTS (SELECT 1 FROM delivery_event e WHERE e.delivery = delivery.id AND (e.channel = 'resume' OR json_extract(e.reason, '$.kind') IN ('directory_unknown', 'directory_missing') OR (json_extract(e.reason, '$.kind') = 'unsupported' AND json_extract(e.reason, '$.message') LIKE '% has no headless resume'))) THEN 'resume'
+    WHEN EXISTS (SELECT 1 FROM delivery_event e WHERE e.delivery = delivery.id AND json_extract(e.reason, '$.kind') IN ('session_missing', 'session_unsettled', 'unsupported') AND e.channel IS NULL) THEN NULL
+    WHEN EXISTS (SELECT 1 FROM delivery_event e WHERE e.delivery = delivery.id AND json_extract(e.reason, '$.kind') = 'session_not_live' AND e.detail LIKE 'session_not_live:%') THEN NULL
+    ELSE 'hook'
+  END
+END;"#,
     ],
 };
 pub const QUERIES: ArchiveFile = ArchiveFile {

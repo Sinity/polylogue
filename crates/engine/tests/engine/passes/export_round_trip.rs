@@ -337,10 +337,14 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         refs: vec!["session:claude-code:s1".into()],
         left_out: vec![],
         read_position: None,
+        channel: None,
+        control: None,
     }));
     write(UserWrite::DeliveryEvent {
         delivery,
         outcome: DeliveryOutcome::Delivered,
+        channel: None,
+        reason: None,
         detail: None,
     });
     let chat_request = serde_json::json!({"provider": "chatgpt", "text": "synthetic"});

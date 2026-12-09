@@ -267,6 +267,8 @@ fn accepted_deliveries_are_pending_until_their_commit() {
                 authored: 7,
                 queries: 0,
             }),
+            channel: None,
+            control: None,
         }),
         ..setting("delivery-one", "on")
     };
@@ -333,7 +335,7 @@ fn followed_returns_once_the_index_holds_the_alternate_text() {
     let committed = archive
         .writer
         .archive()
-        .commit(Group::RestoredRequest(super::alternate()))
+        .commit(Group::RestoredRequest(Box::new(super::alternate())))
         .unwrap();
     archive.writer.followed(committed.position, None).unwrap();
     assert!(archive.writer.followed_position() >= committed.position);

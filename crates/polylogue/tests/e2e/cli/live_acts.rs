@@ -208,7 +208,7 @@ printf '%s\n' '{"type":"result"}'
 #[test]
 fn an_answer_without_a_matching_option_reports_cancellation() {
     let root = tempfile::tempdir().unwrap();
-    let (env, _daemon) = fixture(
+    let (env, mut daemon) = fixture(
         root.path(),
         "gemini",
         r#"#!/bin/sh
@@ -241,14 +241,35 @@ done
     assert_eq!(started.status.code(), Some(0), "{started:?}");
     assert_eq!(json(&started)["session"], "gemini-cli:morrow");
     // Allowing is the operator's (or the starter's, here a script).
-    let answer = env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
-    assert_eq!(answer.status.code(), Some(0), "{answer:?}");
-    let value = json(&answer);
-    let row = &step(&value)[0];
+    let answer = || {
+        let out = env.operator_output(&[
+            "--json",
+            "--request-id",
+            "cancelled-answer",
+            "session:gemini-cli:morrow",
+            "answer",
+            "allow",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        step(&json(&out))[0].clone()
+    };
+    let row = answer();
     assert_eq!(row["request"], "request:gemini-cli:morrow#7");
     assert_eq!(row["channel"], "protocol");
     assert_eq!(row["outcome"], "cancelled");
     assert_eq!(row["cancellation"], json!({"options": ["reject_once"]}));
+    // The same accepted request repeats the same record, cancellation
+    // included, and answers nothing again (session-control.md, One accepted
+    // act).
+    let mut repeated = answer();
+    assert!(
+        repeated["note"]
+            .as_str()
+            .is_some_and(|note| note.starts_with("repeats the act")),
+        "{repeated}"
+    );
+    repeated.as_object_mut().unwrap().remove("note");
+    assert_eq!(repeated, row);
     wait_status(&env, |_| root.path().join("cancelled.json").exists());
     let sent: Value =
         serde_json::from_slice(&std::fs::read(root.path().join("cancelled.json")).unwrap())
@@ -257,6 +278,13 @@ done
         sent,
         json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"cancelled"}}})
     );
+    // A restarted daemon reads the same stored record and repeats the same
+    // reply, cancellation included.
+    kill_daemon(&mut daemon);
+    let _daemon = start_daemon_with(&env, env.command());
+    let mut after_restart = answer();
+    after_restart.as_object_mut().unwrap().remove("note");
+    assert_eq!(after_restart, row);
 }
 
 #[test]
