@@ -182,12 +182,6 @@ fn quota(q: &Json) -> Option<QuotaSample> {
     };
     (sample != QuotaSample::default()).then_some(sample)
 }
-
-/// `codex resume <id>`.
-pub fn resume(native: &str) -> Option<Vec<String>> {
-    Some(vec!["codex".into(), "resume".into(), native.into()])
-}
-
 pub fn open(path: &Path) -> Option<Parse> {
     Some(Parse::Lines(match File::from_path(path)? {
         File::Rollout { thread } => Box::new(Rollout { thread }),

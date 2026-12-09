@@ -70,7 +70,7 @@ stored_names! {
 
 /// What one harness offers Polylogue's acts, as probed on its installed
 /// versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Harness {
     /// The origin name of its sessions.
     pub name: &'static str,
@@ -86,10 +86,16 @@ pub struct Harness {
     pub permission_hook: Option<&'static str>,
     /// The program that runs it.
     pub program: &'static str,
+    /// The arguments that resume a session in the harness's own terminal
+    /// interface, when it can: `{id}` stands for the session's native ID.
+    pub resume: Option<&'static [&'static str]>,
     /// The arguments that resume a session headlessly with a prompt, when it
     /// can: `{id}` stands for the session's native ID and `{text}` for the
     /// prompt.
     pub headless_resume: Option<&'static [&'static str]>,
+    /// Whether the session with this native ID can be resumed on its own:
+    /// a Claude Code subagent or sidechain cannot, its main session can.
+    pub resumes_alone: fn(&str) -> bool,
     /// The protocol its hosted sessions run on.
     pub host: Option<HostProtocol>,
     /// Its running sessions have an inbox that takes a message and wakes an
@@ -101,7 +107,32 @@ pub struct Harness {
     pub host_arguments: Option<&'static [&'static str]>,
 }
 
+/// Every session of the harness can be resumed on its own.
+fn every_session(_: &str) -> bool {
+    true
+}
+
+/// A Claude Code subagent (`agent-<id>`) or sidechain (`<id>~side-<n>`)
+/// lives inside its main session and is not resumed on its own.
+fn claude_code_main_session(native: &str) -> bool {
+    !native.starts_with("agent-") && !native.contains("~side-")
+}
+
 impl Harness {
+    /// The command that resumes the session `native` in the harness's
+    /// terminal interface, or headlessly with `text` when it is given. `None`
+    /// when the harness cannot, or the session is not resumed on its own.
+    pub fn resume_command(&self, native: &str, text: Option<&str>) -> Option<Vec<String>> {
+        if !(self.resumes_alone)(native) {
+            return None;
+        }
+        let arguments = match text {
+            Some(_) => self.headless_resume?,
+            None => self.resume?,
+        };
+        self.command(arguments, Some(native), text)
+    }
+
     /// The command line of `arguments` (this harness's `headless_resume` or
     /// `host_arguments`), with the session ID and the prompt in their
     /// places. `None` when the arguments name an ID and there is none.
@@ -149,7 +180,9 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: Some("PermissionRequest"),
         program: "claude",
+        resume: Some(&["--resume", "{id}"]),
         headless_resume: Some(&["--resume", "{id}", "-p", "--", "{text}"]),
+        resumes_alone: claude_code_main_session,
         host: Some(HostProtocol::ClaudeStreamJson),
         // Permission prompts go to the host process.
         host_arguments: Some(&[
@@ -180,7 +213,9 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: None,
         program: "codex",
+        resume: Some(&["resume", "{id}"]),
         headless_resume: Some(&["exec", "resume", "{id}", "--", "{text}"]),
+        resumes_alone: every_session,
         host: Some(HostProtocol::CodexAppServer),
         host_arguments: None,
         inbox: false,
@@ -201,7 +236,9 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["AfterTool", "BeforeAgent"],
         permission_hook: None,
         program: "gemini",
+        resume: Some(&["--resume", "{id}"]),
         headless_resume: None,
+        resumes_alone: every_session,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["--acp"]),
         inbox: false,
@@ -214,7 +251,9 @@ pub const HARNESSES: &[Harness] = &[
         mail_events: &["pre_llm_call"],
         permission_hook: None,
         program: "hermes",
+        resume: None,
         headless_resume: None,
+        resumes_alone: every_session,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["acp"]),
         inbox: false,

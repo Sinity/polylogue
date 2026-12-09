@@ -14,7 +14,7 @@ mod spans;
 /// The harness's declaration: its hook events with the rest of what it
 /// offers (`polylogue_model::live::channel`).
 fn declared(harness: Harness) -> &'static channel::Harness {
-    channel::harness(harness.origin()).expect("every hook harness is declared")
+    harness.declaration()
 }
 
 /// The harness's hook settings file in its configured directory.

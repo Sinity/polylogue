@@ -381,11 +381,6 @@ impl Capture {
         matches!(self, Capture::RowDump { .. })
     }
 }
-
-/// A tool's resume command line (program first) from a session's native
-/// ID, or `None` when that session cannot be resumed on its own.
-pub type Resume = fn(&str) -> Option<Vec<String>>;
-
 /// A part of the parsers with its own version: one origin's parser, or a
 /// piece several parsers share. Its name is written beside the code it
 /// versions and never derived from where that code lives, so moving or
@@ -461,10 +456,6 @@ pub struct OriginSpec {
     /// line by line or whole; `None` when the path is not one this origin
     /// parses.
     pub open: fn(&Path) -> Option<Parse>,
-    /// The tool's own command line that reopens a session, from its
-    /// native ID; `None` inside when that session cannot be resumed on its
-    /// own.
-    pub resume: Option<Resume>,
     /// Whether a bare UUID the operator pastes can name one of this
     /// origin's sessions.
     pub bare_uuid_ids: bool,
@@ -679,7 +670,6 @@ const LIVE: OriginSpec = OriginSpec {
     capture: Capture::Bytes,
     recognize: recognizes_nothing,
     open: opens_nothing,
-    resume: None,
     bare_uuid_ids: false,
     quota: None,
     web: None,
@@ -708,7 +698,6 @@ const CLAUDE_CODE: OriginSpec = OriginSpec {
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
     open: crate::claude_code::open,
-    resume: Some(crate::claude_code::resume),
     bare_uuid_ids: true,
     quota: Some(crate::claude_code::QUOTA_LIMITS),
     ..LIVE
@@ -767,7 +756,6 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::codex::LOCATIONS,
         recognize: crate::codex::recognize,
         open: crate::codex::open,
-        resume: Some(crate::codex::resume),
         bare_uuid_ids: true,
         quota: Some(&[]),
         ..LIVE
@@ -796,7 +784,6 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::gemini_cli::LOCATIONS,
         recognize: crate::gemini_cli::recognize,
         open: crate::gemini_cli::open,
-        resume: Some(crate::gemini_cli::resume),
         ..LIVE
     },
     OriginSpec {

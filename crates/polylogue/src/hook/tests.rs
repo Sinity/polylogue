@@ -1572,3 +1572,22 @@ fn a_failed_spool_write_leaves_the_harness_running() {
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
 }
+
+/// The hook's harnesses are the declared ones, in declaration order, and
+/// each is spelled on the command line as its declaration names it.
+#[test]
+fn hook_harnesses_are_the_declared_harnesses() {
+    let declared: Vec<&str> = polylogue_model::live::channel::HARNESSES
+        .iter()
+        .map(|harness| harness.name)
+        .collect();
+    let hooked: Vec<&str> = Harness::ALL.iter().map(|h| h.origin()).collect();
+    assert_eq!(hooked, declared);
+    for harness in Harness::ALL {
+        assert_eq!(
+            serde_json::to_value(harness).unwrap(),
+            serde_json::json!(harness.origin())
+        );
+        assert_eq!(Harness::parse(harness.origin()), Some(harness));
+    }
+}

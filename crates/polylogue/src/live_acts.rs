@@ -33,9 +33,8 @@ pub(crate) struct ResumeRun {
 /// The harness's headless resume command line for a session, when the
 /// harness declares one.
 pub(crate) fn headless_resume(session: &SessionId, text: &str) -> Option<Vec<String>> {
-    let harness = polylogue_model::live::channel::harness(session.origin().as_str())?;
-    let id = session.native().to_string();
-    harness.command(harness.headless_resume?, Some(&id), Some(text))
+    polylogue_model::live::channel::harness(session.origin().as_str())?
+        .resume_command(session.native().as_str(), Some(text))
 }
 
 /// A Codex thread Polylogue started on the shared app-server, with the

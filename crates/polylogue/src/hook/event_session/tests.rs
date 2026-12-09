@@ -12,20 +12,20 @@ fn each_harness_and_use_names_one_session() {
     let expected: &[(EventUse, Harness, &str)] = &[
         (Capture, ClaudeCode, "claude-code:p1"),
         (Capture, Codex, "codex:p1"),
-        (Capture, Hermes, "hermes:p1"),
         (Capture, GeminiCli, "gemini-cli:p1"),
+        (Capture, Hermes, "hermes:p1"),
         (Context, ClaudeCode, "claude-code:agent-a1"),
         (Context, Codex, "codex:a1"),
-        (Context, Hermes, ""),
         (Context, GeminiCli, ""),
+        (Context, Hermes, ""),
         (StandingAnswer, ClaudeCode, "claude-code:p1"),
         (StandingAnswer, Codex, "codex:p1"),
-        (StandingAnswer, Hermes, "hermes:p1"),
         (StandingAnswer, GeminiCli, "gemini-cli:p1"),
+        (StandingAnswer, Hermes, "hermes:p1"),
         (Authorship, ClaudeCode, "claude-code:agent-a1"),
         (Authorship, Codex, "codex:a1"),
-        (Authorship, Hermes, ""),
         (Authorship, GeminiCli, ""),
+        (Authorship, Hermes, ""),
     ];
     let mut pairs = Vec::new();
     for purpose in EventUse::ALL {
