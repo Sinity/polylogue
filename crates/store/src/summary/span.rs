@@ -3,9 +3,10 @@
 //!
 //! The calculation adds across a settled message, one no interval crosses,
 //! so the fold holds the clocks after its last settled message and settles
-//! them when its state is kept. Consecutive rows with no start clock
-//! contribute counts and ordering constraints. If a message or call starts
-//! before the settled message, the run starts again from the first row.
+//! them when its state is kept, leaving the latest [`UNSETTLED_TAIL`] rows
+//! unsettled. Consecutive rows with no start clock contribute counts and
+//! ordering constraints. If a message or call starts before the settled
+//! message, the run starts again from the first row.
 //! Which code calls count depends on whether the session holds a call run
 //! by a script, so the fold keeps both calculations and chooses at the end.
 use super::Output;
@@ -16,6 +17,18 @@ use polylogue_model::derived::CLUSTER_GAP_MS;
 use serde::{Deserialize, Serialize};
 
 pub(crate) struct SessionSpan;
+
+/// How many of the latest rows a kept state leaves unsettled. A message
+/// that starts before the settled message makes the fold start over from
+/// the session's first row, and harness lines, prompts and parallel calls
+/// are often stamped a little before the message stored before them (by
+/// one or two rows, a few dozen at most); a message reaching back no
+/// further than these rows joins them instead. The state grows by these
+/// rows' clocks, call keys and IDs, about 450 bytes each in each of its two
+/// calculations: 32 keeps all but a few sessions' kept states under
+/// `ordered::END_STATE_LIMIT`, which a state must fit to be stored, where
+/// 64 rows would not.
+const UNSETTLED_TAIL: usize = 32;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct State {
@@ -185,10 +198,11 @@ impl SpanCalculation {
         ResumeCheck::Continue
     }
 
-    /// The last message whose intervals can be summed independently.
-    /// No later row reaches back before its clock. Calls up to it have
-    /// their results up to it, or a later model message has passed them.
-    fn settled(&self) -> Option<usize> {
+    /// The last message before row `before` whose intervals can be summed
+    /// independently. No later row reaches back before its clock. Calls up
+    /// to it have their results up to it, or a later model message has
+    /// passed them.
+    fn settled(&self, before: usize) -> Option<usize> {
         let last_model = self
             .pending
             .iter()
@@ -208,7 +222,13 @@ impl SpanCalculation {
         let mut found = None;
         let mut latest = self.prefix.last();
         let mut furthest = None;
-        for (i, (row, later)) in self.pending.iter().zip(later.into_iter().rev()).enumerate() {
+        for (i, (row, later)) in self
+            .pending
+            .iter()
+            .zip(later.into_iter().rev())
+            .enumerate()
+            .take(before)
+        {
             let placement = row.placement();
             if i >= last_model && placement.waiting {
                 break;
@@ -229,9 +249,10 @@ impl SpanCalculation {
         found
     }
 
-    /// Adds the pending messages up to the last settled one to the prefix.
+    /// Adds the pending messages up to the last settled one before the
+    /// unsettled tail to the prefix.
     fn settle(&mut self) {
-        let Some(c) = self.settled() else {
+        let Some(c) = self.settled(self.pending.len().saturating_sub(UNSETTLED_TAIL)) else {
             return;
         };
         let UnsettledRow::Clocked { key, message, .. } = &self.pending[c] else {
@@ -310,3 +331,6 @@ impl OrderedSummary for SessionSpan {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

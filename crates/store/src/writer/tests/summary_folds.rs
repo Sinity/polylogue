@@ -17,8 +17,9 @@ const PATH: &str = "/p/s";
 /// One record of the generated session.
 #[derive(Debug, Clone)]
 enum Record {
-    /// A person's prompt.
-    Prompt,
+    /// A person's prompt, stamped `back` records before its place (0: in
+    /// clock order).
+    Prompt { back: u16 },
     /// A model reply that ends its turn, naming one of two models.
     Reply { model: u8, thinking: bool },
     /// A model's shell call, whose command is one of [`COMMANDS`]; one a
@@ -53,7 +54,12 @@ const HOOKS: &[&str] = &[
 
 fn record() -> impl Strategy<Value = Record> {
     prop_oneof![
-        3 => Just(Record::Prompt),
+        3 => prop_oneof![
+            30 => Just(0u16),
+            4 => 1u16..=8,
+            6 => 9u16..=200,
+        ]
+        .prop_map(|back| Record::Prompt { back }),
         3 => (0u8..2, any::<bool>()).prop_map(|(model, thinking)| Record::Reply { model, thinking }),
         3 => (0..COMMANDS.len() as u8, prop::bool::weighted(0.1))
             .prop_map(|(command, script)| Record::Call { command, script }),
@@ -64,9 +70,16 @@ fn record() -> impl Strategy<Value = Record> {
     ]
 }
 
-/// The records and where the steps divide them.
+/// The records and where the steps divide them: mostly short sessions, and
+/// some longer than the span fold's unsettled tail and its 512-row
+/// checkpoints, so states are settled and kept, and a prompt stamped far
+/// back makes the fold start over.
 fn session() -> impl Strategy<Value = (Vec<Record>, Vec<usize>)> {
-    prop::collection::vec(record(), 1..24).prop_flat_map(|records| {
+    prop_oneof![
+        6 => prop::collection::vec(record(), 1..24),
+        1 => prop::collection::vec(record(), 80..640),
+    ]
+    .prop_flat_map(|records| {
         let n = records.len();
         (Just(records), prop::collection::vec(0..=n, 0..6))
     })
@@ -88,11 +101,11 @@ fn parsed(records: &[Record]) -> Vec<Parsed> {
             let at = 1_000 * (i as i64 + 1);
             let id = format!("m{i}");
             match record {
-                Record::Prompt => Parsed::Message(Box::new(message(
+                Record::Prompt { back } => Parsed::Message(Box::new(message(
                     &id,
                     "s",
                     Role::User,
-                    at,
+                    at - 1_000 * i64::from(*back),
                     vec![Block::Text {
                         text: format!("prompt {i}\nmore"),
                     }],
@@ -378,6 +391,7 @@ fn summaries(w: &WriterArchive) -> Json {
     // The line count and the counts over every line; the counters follow
     // the division into steps (an append moves one, a rewrite the other).
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&index).unwrap();
     let sessions: Vec<(String, i64)> = index
         .prepare("SELECT id, pk FROM session ORDER BY id")
         .unwrap()
@@ -397,6 +411,30 @@ fn summaries(w: &WriterArchive) -> Json {
         })
         .collect();
     out.insert("line_totals".into(), Json::Array(totals));
+    // The stored span equals the read-time calculation over the session's
+    // rows in one pass ([`crate::measure::time::compute`]).
+    let stored: Vec<(i64, String)> = index
+        .prepare("SELECT s.pk, s.id FROM session s JOIN session_timing t ON t.session_pk = s.pk")
+        .unwrap()
+        .query_map([], |r| <(i64, String)>::try_from(r))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (pk, id) in stored {
+        let (span, mut parties) =
+            crate::measure::time::compute(&index, pk, polylogue_model::derived::CLUSTER_GAP_MS)
+                .unwrap();
+        let (stored_span, mut stored_parties, computed) =
+            crate::measure::time::read(&index, pk, false).unwrap();
+        assert!(!computed, "the span of {id} is current");
+        parties.sort_by(|a, b| (a.party, &a.key).cmp(&(b.party, &b.key)));
+        stored_parties.sort_by(|a, b| (a.party, &a.key).cmp(&(b.party, &b.key)));
+        assert_eq!(
+            (stored_span, stored_parties),
+            (Some(span), parties),
+            "the stored span of {id} equals one pass over its rows"
+        );
+    }
     Json::Object(out)
 }
 
