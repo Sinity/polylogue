@@ -37,8 +37,8 @@ struct Worker {
     progress: Receiver<StoredDatabase>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
-/// The reader keeps what it compared each database with in the serving
-/// index; a new serving index starts with a new one.
+/// The reader keeps each database's file facts and its reads' comparison
+/// states until the writer acknowledges them.
 #[derive(Default)]
 pub(super) struct Databases {
     reader: Option<DatabaseReader>,
@@ -160,6 +160,15 @@ impl Databases {
                 );
                 match queue.finish() {
                     Ok(Some(stored)) => {
+                        // The stored bytes stand whatever happens to the
+                        // comparison cache; a failed update only costs the
+                        // next read a replay.
+                        if let Err(error) = reader.acknowledged(&source.path) {
+                            completed.errors.push(
+                                polylogue_model::Failure::new(source.path.display(), &error)
+                                    .doing("keep database comparison"),
+                            );
+                        }
                         if notify.send(stored).is_ok()
                             && let Some(wake) = &wake
                         {
@@ -441,30 +450,6 @@ impl Capture {
         }
     }
 
-    /// Whether the index is behind the stored rows of the database at
-    /// `path`. A database is read again only after the parse of its last
-    /// read: the comparison a read starts from commits with that parse.
-    fn parse_pending(&self, path: &Path) -> Result<bool, EngineError> {
-        let Some(known) = self.locations.get(path) else {
-            return Ok(false);
-        };
-        if !has_parse(known.origin) || known.stored == 0 {
-            return Ok(false);
-        }
-        let Some(latest) = self.reads.reader()?.latest_chain(&known.input_id)? else {
-            return Ok(false);
-        };
-        let need = polylogue_model::chain::parse_need(
-            &latest.state,
-            &polylogue_model::chain::ChainFacts {
-                stored: latest.stored,
-                parser: Some(known.origin.parse_version()),
-                finished: latest.imported || known.origin.route.is_imported(),
-            },
-        );
-        Ok(!matches!(need, polylogue_model::chain::ParseNeed::No))
-    }
-
     /// Takes what the tool-database reader committed, and the reader
     /// itself once it has ended.
     pub(super) fn take_database_results(&mut self, report: &mut Report) {
@@ -495,18 +480,12 @@ impl Capture {
             return Ok(());
         }
         self.capture_checked = Some(Instant::now());
-        self.deferred_database = false;
-        let mut sources = Vec::new();
-        for (path, origin) in &self.databases {
-            if !self.captures.needs_check(path) {
-                continue;
-            }
-            if self.parse_pending(path)? {
-                self.deferred_database = true;
-            } else {
-                sources.push((path.clone(), *origin));
-            }
-        }
+        let sources: Vec<_> = self
+            .databases
+            .iter()
+            .filter(|(path, _)| self.captures.needs_check(path))
+            .map(|(path, origin)| (path.clone(), *origin))
+            .collect();
         // Each path is one consistent snapshot. File modification time
         // cannot order database activity (especially in WAL mode).
         let databases = collect::interleave_origins(sources, |(_, origin)| origin.name)

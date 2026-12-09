@@ -138,18 +138,6 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
         (stored.input.chain, stored.input.length),
         (known.chain, known.stored)
     );
-    assert_eq!(
-        reader
-            .query("SELECT count(*) AS n FROM tool_database_row", &[])
-            .unwrap()[0]["n"],
-        0
-    );
-    assert_eq!(
-        reader
-            .query("SELECT count(*) AS n FROM tool_database", &[])
-            .unwrap()[0]["n"],
-        0
-    );
     drop(reader);
     drop(reads);
 
@@ -320,92 +308,6 @@ fn capture_continues_the_input_at_the_observed_path() {
         progress.stored
     );
     assert_eq!(reader.query("SELECT s.id,r.chain,r.commit_number AS committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_key i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap(), commit);
-}
-
-#[test]
-fn a_database_waits_for_the_parse_of_its_stored_rows_and_the_pass_still_ends() {
-    let home = polylogue_testkit::ClaudeHome::new();
-    let db = home.home.join(".codex/state_5.sqlite");
-    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch("CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT);")
-        .unwrap();
-    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
-    let bytes = b"{\"t\":\"kept\"";
-    let input = engine.capture.location_id(&db);
-    engine
-        .writer
-        .store_bytes(
-            engine.archive.prepare_bytes(bytes.as_slice()).unwrap(),
-            Batch {
-                input: InputKey {
-                    id: input.clone(),
-                    format: "codex-database".into(),
-                    route: polylogue_model::Route::Live,
-                },
-                change: Change::First,
-                observation: Some(engine.observation(&db, None)),
-                continues: false,
-                new_blob: None,
-                blobs: vec![],
-                length: bytes.len() as u64,
-                parse: vec![],
-                capture_read: None,
-                release: Default::default(),
-            },
-        )
-        .unwrap();
-    let origin = polylogue_sources::origin::by_name("codex-database").unwrap();
-    let mut discovering = Report::default();
-    let mut phases = crate::run::Phases::default();
-    engine.capture.load(&mut phases).unwrap();
-    engine
-        .capture
-        .capture_databases(
-            &[collect::FoundFile {
-                path: db.clone(),
-                origin,
-            }],
-            false,
-            &mut discovering,
-        )
-        .unwrap();
-    assert!(engine.capture.deferred_database);
-    assert!(
-        !engine.capture.captures.pending(),
-        "confirmed bytes need their first parse"
-    );
-    // The stored rows end inside a record: their parse waits for it, and
-    // the database, now gone, is not read again in its place.
-    std::fs::remove_file(&db).unwrap();
-    let parsed = engine.run_until_idle().unwrap();
-    assert!(parsed.errors.is_empty(), "{parsed:?}");
-    let before = engine
-        .reads
-        .reader()
-        .unwrap()
-        .latest_chain(&input)
-        .unwrap()
-        .unwrap();
-    assert_eq!(before.state.parsed_to(), 0);
-    assert_eq!(before.state.seen_to(), bytes.len() as u64);
-    assert_eq!(before.stored, bytes.len() as u64);
-    let pass = engine.run_until_idle().unwrap();
-    assert!(pass.errors.is_empty(), "{pass:?}");
-    assert!(!pass.more_work);
-    assert_eq!(pass.bytes_read, 0);
-    assert!(!engine.capture.captures.pending());
-    assert_eq!(
-        engine
-            .reads
-            .reader()
-            .unwrap()
-            .latest_chain(&input)
-            .unwrap()
-            .unwrap(),
-        before
-    );
 }
 
 #[test]

@@ -185,18 +185,11 @@ impl Engine {
             &mut self.phases,
         )?;
         self.step_new_index(stopping, went_idle)?;
-        // The step above may have begun holding capture.
-        let held = self.new_index_holds_capture();
         let waiting = !stopping
             && (!captures || self.capture.quiet())
             && self.catch_up.quiet()
             && self.catch_up.walked();
-        if waiting && captures && !held && self.capture.databases_deferred() {
-            // A tool database waited for the parse of its last read, which
-            // has ended: once that is committed it is read again.
-            self.commit(report);
-            self.capture.read_deferred_databases(report)?;
-        } else if waiting && self.recomputing {
+        if waiting && self.recomputing {
             self.recompute()?;
             // The next step follows at once.
             again |= self.recomputing;

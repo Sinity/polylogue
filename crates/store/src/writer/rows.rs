@@ -85,9 +85,6 @@ pub(crate) fn write_append(
         ));
     }
     state::check_start(&b.input.id, chain, &previous, p)?;
-    if let Some(update) = &p.comparison {
-        update.write(tx, input_pk)?;
-    }
     let source_commit = w.source_commit;
     let next = state::next(&previous, p, b.length)?;
     // A new input has no parse rows to retract. A known input can have

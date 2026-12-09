@@ -261,14 +261,15 @@ impl Archive {
     }
 
     /// A read connection to the index that refuses application writes.
+    #[cfg(test)]
     pub(crate) fn open_index_read(&self) -> Result<Connection> {
         let conn = self.open_index_connection(&self.index_db())?;
         conn.pragma_update(None, "query_only", true)?;
         Ok(conn)
     }
 
-    /// An internal read connection with TEMP writes available to hydration
-    /// and tool-database comparisons. Its facade owns application-write refusal.
+    /// An internal read connection with TEMP writes available to hydration.
+    /// Its facade owns application-write refusal.
     pub(crate) fn open_index_connection(&self, path: &Path) -> Result<Connection> {
         if self.index_build.holds() {
             return super::open_read_connection(path);

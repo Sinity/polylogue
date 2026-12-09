@@ -191,23 +191,6 @@ CREATE TABLE parse_unused (
   PRIMARY KEY (input_pk, chain, item)
 ) STRICT, WITHOUT ROWID;
 
--- One tool database input's last stored dump: its length and schema.
-CREATE TABLE tool_database (
-  input_pk          INTEGER PRIMARY KEY REFERENCES input_key(pk) ON DELETE CASCADE,
-  length            INTEGER NOT NULL,
-  schema            TEXT NOT NULL
-) STRICT;
-
--- One row of a tool database input, by table and key, with its hash, so the
--- next dump stores only changed rows.
-CREATE TABLE tool_database_row (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk) ON DELETE CASCADE,
-  table_name        TEXT NOT NULL,
-  key               TEXT NOT NULL,
-  hash              BLOB NOT NULL,
-  PRIMARY KEY (input_pk, table_name, key)
-) STRICT, WITHOUT ROWID;
-
 -- One content group: a zstd frame of pieces (texts, or message and event
 -- parse content) laid out in the order a parse worker wrote them. Its bytes
 -- are appended to the index's content file (content.rs), so they are

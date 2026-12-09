@@ -166,32 +166,20 @@ impl ExportStep {
     }
 
     /// Extracted blobs are prepared by the caller before sealing. Delivery
-    /// metadata is identical for a first parse and a re-parse. The
-    /// completing step of a row dump also commits the comparison of the
-    /// whole stored chain, whether the rows were parsed on arrival or
-    /// again.
+    /// metadata is identical for a first parse and a re-parse.
     pub(crate) fn into_parse(
         self,
         due: &crate::parse::Pending,
-        chain: &polylogue_store::blobs::StoredChain,
-        blobs: &Arc<polylogue_store::blobs::Blobs>,
     ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
-        let row_dump = due
-            .path
-            .as_ref()
-            .is_some_and(|path| due.origin.is_row_dump(path));
-        let compare: Option<Box<dyn std::io::Read + '_>> = (self.done && row_dump)
-            .then(|| Box::new(chain.reader(Arc::clone(blobs))) as Box<dyn std::io::Read>);
-        self.sealed(due.stored, due.origin.parse_version(), compare)
+        self.sealed(due.stored, due.origin.parse_version())
     }
 
     /// The delivery as a parse part with its export cursor, for an export
-    /// of `size` bytes; `compare` is a completed row dump's whole bytes.
+    /// of `size` bytes.
     fn sealed(
         self,
         size: u64,
         parse_version: String,
-        compare: Option<Box<dyn std::io::Read + '_>>,
     ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
         let mut step = ParsePart::new(
             self.output,
@@ -199,9 +187,6 @@ impl ExportStep {
             0..if self.done { size } else { 0 },
             self.done,
         );
-        if let Some(compare) = compare {
-            step.compare_reader(std::io::BufReader::new(compare))?;
-        }
         step.order_from = Some(self.order_from);
         step.repeats_whole_conversations = self.repeats;
         step.reset = self.reset;

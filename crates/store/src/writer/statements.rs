@@ -599,11 +599,6 @@ mod tests {
         ),
         ("document_block", "a shown document's blocks"),
         (
-            "tool_database",
-            "a tool's database, which belongs to an input and not to a chain of it",
-        ),
-        ("tool_database_row", "a row of a tool's database"),
-        (
             "side_file",
             "a file beside an origin's sessions, by the input observed at its path",
         ),
