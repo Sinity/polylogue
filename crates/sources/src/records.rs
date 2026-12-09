@@ -1,8 +1,6 @@
 //! Record and wire-field counts shared by line and document parsers.
-
-/// This module is versioned with [`crate::parse::PART`].
-#[allow(dead_code, reason = "the parser part test reads it from the source")]
-pub const PART: crate::origin::ParserPart = crate::parse::PART;
+//!
+//! Its output is versioned by [`crate::parse::PART`].
 
 use crate::fields::{Fields, inspect};
 use polylogue_model::{CountMismatch, Json, RecordCounts, RecordOutcome};

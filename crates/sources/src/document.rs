@@ -1,8 +1,7 @@
 //! Helpers shared by the parsers of whole documents (exports, captures):
 //! a running position for the rows they emit, and small JSON readers.
-
-/// This module is versioned with [`crate::parse::PART`].
-pub const PART: crate::origin::ParserPart = crate::parse::PART;
+//!
+//! Its output is versioned by [`crate::parse::PART`].
 
 use crate::Records;
 use crate::parse::Output;

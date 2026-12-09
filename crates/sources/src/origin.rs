@@ -389,12 +389,11 @@ pub type Resume = fn(&str) -> Option<Vec<String>>;
 /// A part of the parsers with its own version: one origin's parser, or a
 /// piece several parsers share. Its name is written beside the code it
 /// versions and never derived from where that code lives, so moving or
-/// renaming a module changes no stored parser version. A module belongs to
-/// the part it declares, to the part of another module it names, or else to
-/// the part of the module above it. A test follows each origin's entry
-/// point, its modules' children and their `crate::` references and checks
-/// that every module reached belongs to a part the origin lists; it does not
-/// follow the registry's references to other origins or indirect calls.
+/// renaming a module changes no stored parser version. A shared module
+/// without its own part says in its module documentation which part
+/// versions it. The format fixtures catch an origin whose output changes
+/// while its version does not, which is also what an origin that omits a
+/// shared part it reads shows when that part changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParserPart {
     /// Lowercase words joined by hyphens; never holds `=` or `,`.

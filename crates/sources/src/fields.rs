@@ -1,7 +1,6 @@
 //! Each leaf is read at its path, kept in row attributes, or reported unused.
-
-/// This module is versioned with [`crate::parse::PART`].
-pub const PART: crate::origin::ParserPart = crate::parse::PART;
+//!
+//! Its output is versioned by [`crate::parse::PART`].
 
 use polylogue_model::Json;
 use std::borrow::Cow;

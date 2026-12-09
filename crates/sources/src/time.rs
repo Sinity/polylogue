@@ -1,8 +1,7 @@
 //! Decode each source's declared timestamp encoding together with its accuracy.
 //! Units and precision come from the representation the source wrote, never the clock.
-
-/// This module is versioned with [`crate::parse::PART`].
-pub const PART: crate::origin::ParserPart = crate::parse::PART;
+//!
+//! Its output is versioned by [`crate::parse::PART`].
 
 use polylogue_model::{Json, Precision, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp};
 use serde::{Deserialize, Serialize};
