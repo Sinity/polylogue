@@ -85,6 +85,8 @@ pub fn pending_delivery(
             refs: vec![],
             left_out: vec![],
             read_position: None,
+            channel: None,
+            control: None,
         },
         metadata: Metadata {
             delivery: Delivery {

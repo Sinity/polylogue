@@ -136,11 +136,11 @@ pub enum Group {
     },
     /// A request recorded by another archive, as its bundle states it, for
     /// the authored writer.
-    RestoredRequest(polylogue_model::authored::PreparedRequest),
+    RestoredRequest(Box<polylogue_model::authored::PreparedRequest>),
     /// An annotation recorded by another archive, as its bundle states it,
     /// for the authored writer.
     RestoredAnnotation {
-        fact: polylogue_model::annotation::AnnotationFact,
+        fact: Box<polylogue_model::annotation::AnnotationFact>,
         import: Option<polylogue_model::authored::ImportAttribution>,
     },
 }
@@ -601,6 +601,75 @@ impl ArchiveSender {
         *self.0.followed.locked()
     }
 
+    /// The request accepted under `id`, and the delivery it recorded under
+    /// that ID (none when the request recorded something else), with every
+    /// event of it committed or still queued for the writer, in the stored
+    /// event order: what an act's reply is derived from.
+    pub fn accepted_delivery(&self, id: &str) -> Result<Option<AcceptedDelivery>> {
+        // Queued events first: one that commits meanwhile is then read
+        // committed, never missed.
+        let queued: Vec<UserRequest> = self
+            .pending_deliveries()
+            .into_iter()
+            .filter(
+                |r| matches!(&r.write, UserWrite::DeliveryEvent { delivery, .. } if delivery == id),
+            )
+            .collect();
+        let conn = self.authored_reads()?;
+        let Some(receipt) = crate::authored_records::stored_request(&conn, id)? else {
+            return Ok(None);
+        };
+        let request = receipt.request;
+        let known: bool = conn
+            .prepare_cached("SELECT 1 FROM authored.delivery WHERE id = ?1")?
+            .exists([id])?;
+        let delivery = match known
+            && matches!(
+                request.write,
+                UserWrite::Deliver(_) | UserWrite::Delivered(_)
+            ) {
+            false => None,
+            true => {
+                let mut record = crate::authored_records::delivery_from(&conn, id)?;
+                for r in queued {
+                    let UserWrite::DeliveryEvent {
+                        outcome,
+                        channel,
+                        reason,
+                        detail,
+                        ..
+                    } = r.write
+                    else {
+                        continue;
+                    };
+                    if record.events.iter().any(|event| event.request == r.id) {
+                        continue;
+                    }
+                    let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms()).ok_or_else(
+                        || StoreError::Invalid(format!("event {} has no stored time", r.id)),
+                    )?;
+                    record
+                        .events
+                        .push(polylogue_model::authored::DeliveryEvent {
+                            request: r.id,
+                            at,
+                            facts: polylogue_model::authored::DeliveryFacts {
+                                outcome,
+                                channel,
+                                reason,
+                                detail,
+                            },
+                        });
+                }
+                record
+                    .events
+                    .sort_by(|a, b| (a.at, &a.request).cmp(&(b.at, &b.request)));
+                Some(record)
+            }
+        };
+        Ok(Some(AcceptedDelivery { request, delivery }))
+    }
+
     /// The outcomes committed on a delivery, including those recorded while
     /// the index was unavailable.
     pub fn delivery_events(
@@ -623,6 +692,12 @@ impl ArchiveSender {
         self.wake(Queue::Queries);
         wait.recv().map_err(|_| StoreError::WriterGone)?
     }
+}
+
+/// A request an act was accepted under ([`ArchiveSender::accepted_delivery`]).
+pub struct AcceptedDelivery {
+    pub request: UserRequest,
+    pub delivery: Option<polylogue_model::authored::DeliveryRecord>,
 }
 
 /// Where [`ArchiveSender::try_submit`] left a request.
@@ -795,13 +870,13 @@ impl WriterThread {
                         outcome: Outcome::Stored(committed.outcome),
                     }),
                 Group::RestoredRequest(prepared) => {
-                    self.restore_request(prepared).map(|committed| Committed {
+                    self.restore_request(*prepared).map(|committed| Committed {
                         position: committed.position,
                         outcome: Outcome::Restored(committed.outcome),
                     })
                 }
                 Group::RestoredAnnotation { fact, import } => self
-                    .restore_annotation(fact, import)
+                    .restore_annotation(*fact, import)
                     .map(|committed| Committed {
                         position: committed.position,
                         outcome: Outcome::Restored(committed.outcome),

@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 
 pub mod archive_file;
+mod delivery_facts;
 pub mod groups;
 
 pub use groups::{
@@ -41,6 +42,21 @@ pub struct ArchiveFile {
     pub schema: ArchiveSchema,
     pub base: &'static str,
     pub additions: &'static [&'static str],
+    /// Steps in Rust that finish an addition on a file that already holds
+    /// rows, where SQL cannot read what is converted.
+    pub conversions: &'static [Conversion],
+}
+
+/// A step that runs, in the opening transaction, right after the addition
+/// that brings a file holding rows to `format`. It may set the columns that
+/// addition added and rewrite the stored copies of the same facts (a
+/// request's own write and its effect), so the file holds the one shape
+/// this build writes; it refuses a row it cannot convert, naming it, and
+/// the whole open rolls back. `run` gets the connection and the file's
+/// schema name.
+pub struct Conversion {
+    pub format: u32,
+    pub run: fn(&Connection, &str) -> Result<()>,
 }
 
 impl ArchiveFile {
@@ -63,6 +79,7 @@ pub const INPUTS: ArchiveFile = ArchiveFile {
         "ALTER TABLE observation ADD COLUMN host TEXT;
 UPDATE observation SET host = (SELECT m.host FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) WHERE (SELECT count(*) FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) = 1;",
     ],
+    conversions: &[],
 };
 pub const AUTHORED: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Authored,
@@ -74,12 +91,27 @@ pub const AUTHORED: ArchiveFile = ArchiveFile {
         // or restored as if it were; both ran as live, so they stay live.
         "ALTER TABLE delivery ADD COLUMN execution TEXT;
 UPDATE delivery SET execution = 'live';",
+        // The typed facts a delivery and its events hold: the channel an act
+        // chose (`delivery.channel`), its control act as JSON
+        // (`delivery.control`), the channel that handed an event over
+        // (`delivery_event.channel`) and why a `not_sent` event was not sent,
+        // as JSON (`delivery_event.reason`). Earlier rows held these only as
+        // text; `delivery_facts::convert` sets them once.
+        "ALTER TABLE delivery ADD COLUMN channel TEXT;
+ALTER TABLE delivery ADD COLUMN control TEXT;
+ALTER TABLE delivery_event ADD COLUMN channel TEXT;
+ALTER TABLE delivery_event ADD COLUMN reason TEXT;",
     ],
+    conversions: &[Conversion {
+        format: 3,
+        run: delivery_facts::convert,
+    }],
 };
 pub const QUERIES: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Queries,
     base: include_str!("schema/queries.sql"),
     additions: &[],
+    conversions: &[],
 };
 pub const VECTORS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Vectors,
@@ -105,6 +137,7 @@ pub const VECTORS: ArchiveFile = ArchiveFile {
   cost_nusd     INTEGER NOT NULL
 ) STRICT;",
     ],
+    conversions: &[],
 };
 pub const ARCHIVE_FILES: [&ArchiveFile; 4] = [&INPUTS, &AUTHORED, &QUERIES, &VECTORS];
 

@@ -24,6 +24,8 @@ fn pending_notices_are_selected_by_directory_scope_and_acknowledgement() {
                     refs: vec![],
                     left_out: vec![],
                     read_position: None,
+                    channel: None,
+                    control: None,
                 }),
             ))
             .unwrap();
@@ -40,6 +42,8 @@ fn pending_notices_are_selected_by_directory_scope_and_acknowledgement() {
             UserWrite::DeliveryEvent {
                 delivery: "acknowledged".into(),
                 outcome: polylogue_model::DeliveryOutcome::Delivered,
+                channel: None,
+                reason: None,
                 detail: None,
             },
         ))
@@ -185,6 +189,8 @@ fn delivery_sender_and_event_refuse_unknown_values() {
                 refs: vec![],
                 left_out: vec![],
                 read_position: None,
+                channel: None,
+                control: None,
             }),
         ))
         .unwrap();
@@ -250,6 +256,8 @@ fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
                     refs: vec![],
                     left_out: vec![],
                     read_position,
+                    channel: None,
+                    control: None,
                 }),
             ))
             .unwrap();
@@ -391,19 +399,24 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
                     refs,
                     left_out: vec![],
                     read_position: None,
+                    channel: None,
+                    control: (event == E::Control).then(|| {
+                        polylogue_model::delivery::Control::Answer {
+                            request: "request:claude-code:s1#1".into(),
+                            approve: true,
+                            text: None,
+                            standing: true,
+                            tool: Some("Bash".into()),
+                            input: serde_json::json!({}),
+                        }
+                    }),
                 }),
             ))
             .unwrap();
     };
     deliver("message", S::Send, E::Message, "hello", vec![]);
     deliver("notice", S::Signal, E::Notice, "a notice", vec![]);
-    deliver(
-        "answer",
-        S::Act,
-        E::Control,
-        r#"{"standing":true,"tool":"Bash","input":{}}"#,
-        vec![],
-    );
+    deliver("answer", S::Act, E::Control, "", vec![]);
     deliver(
         "start",
         S::Act,

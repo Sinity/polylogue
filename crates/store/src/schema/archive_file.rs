@@ -15,8 +15,10 @@ use rusqlite::Connection;
 /// declared format nor reachable by additions, and a file of another archive.
 /// `recorded` is the format `archive.json` names for the file (`None` or 0
 /// when it names none). Returns the format the file is now at; the caller
-/// records it in `archive.json`. No stored value is rewritten; an addition
-/// may only fill the column it adds.
+/// records it in `archive.json`. An addition fills only the columns it adds;
+/// a [`super::Conversion`] after it may also rewrite the stored copies of
+/// those facts. Every addition and conversion runs in one transaction with
+/// the format bump, so a refusal leaves the file at its format, unchanged.
 pub fn open(
     conn: &Connection,
     file: &ArchiveFile,
@@ -94,8 +96,12 @@ pub fn open(
     // A file at this build's format is only read: opening a serving archive
     // writes nothing into its log.
     if found < current {
-        for addition in &file.additions[found as usize - 1..] {
+        for (n, addition) in file.additions.iter().enumerate().skip(found as usize - 1) {
             tx.execute_batch(&qualified(addition, schema))?;
+            let format = n as u32 + 2;
+            for conversion in file.conversions.iter().filter(|c| c.format == format) {
+                (conversion.run)(&tx, schema)?;
+            }
         }
         tx.pragma_update(Some(schema), "user_version", current)?;
     }

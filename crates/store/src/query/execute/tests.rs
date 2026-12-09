@@ -439,6 +439,8 @@ fn delivery_filters_read_string_refs_and_structured_omissions_without_reparsing_
                     refs,
                     left_out,
                     read_position: None,
+                    channel: None,
+                    control: None,
                 }),
             ))
             .unwrap();
@@ -705,6 +707,8 @@ fn a_deliverys_outcome_is_its_furthest_event_not_its_latest() {
                 refs: vec![],
                 left_out: vec![],
                 read_position: None,
+                channel: None,
+                control: None,
             }),
         );
     }
@@ -723,6 +727,8 @@ fn a_deliverys_outcome_is_its_furthest_event_not_its_latest() {
             UserWrite::DeliveryEvent {
                 delivery: delivery.into(),
                 outcome,
+                channel: None,
+                reason: None,
                 detail: None,
             },
         );

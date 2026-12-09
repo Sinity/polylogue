@@ -8,7 +8,7 @@ use polylogue_model::authored::{ImportAttribution, PreparedRequest};
 impl ArchiveSender {
     /// Restores a request a bundle carried without resolving its intent again.
     pub fn restore_authored(&self, prepared: PreparedRequest) -> Result<UserOutcome> {
-        restored(self.commit(Group::RestoredRequest(prepared))?)
+        restored(self.commit(Group::RestoredRequest(Box::new(prepared)))?)
     }
 
     /// Restores an assertion and its separately observed import unchanged.
@@ -17,7 +17,10 @@ impl ArchiveSender {
         fact: AnnotationFact,
         import: Option<ImportAttribution>,
     ) -> Result<UserOutcome> {
-        restored(self.commit(Group::RestoredAnnotation { fact, import })?)
+        restored(self.commit(Group::RestoredAnnotation {
+            fact: Box::new(fact),
+            import,
+        })?)
     }
 }
 

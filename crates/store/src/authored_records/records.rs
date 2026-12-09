@@ -41,11 +41,13 @@ row! {
         at: i64,
         detail: Option<String>,
         request: String,
+        channel: Option<String>,
+        reason: Option<String>,
     }
     statements {
-        const OF_DELIVERY = "SELECT outcome,at,detail,request FROM authored.delivery_event
+        const OF_DELIVERY = "SELECT outcome,at,detail,request,channel,reason FROM authored.delivery_event
             WHERE delivery=?1 ORDER BY at,request";
-        const OF_DELIVERY_AT = "SELECT outcome,at,detail,request FROM authored.delivery_event
+        const OF_DELIVERY_AT = "SELECT outcome,at,detail,request,channel,reason FROM authored.delivery_event
             WHERE delivery=?1 AND commit_number=?2 ORDER BY at,request";
     }
 }
@@ -62,9 +64,11 @@ row! {
         refs_json: String,
         left_out_json: String,
         read_position: Option<String>,
+        channel: Option<String>,
+        control: Option<String>,
     }
     statements {
-        const OF_ID = "SELECT recipient_kind,recipient_id,sender,event,cwd,at,body,refs_json,left_out_json,read_position
+        const OF_ID = "SELECT recipient_kind,recipient_id,sender,event,cwd,at,body,refs_json,left_out_json,read_position,channel,control
             FROM authored.delivery WHERE id=?1";
     }
 }
@@ -136,9 +140,16 @@ pub(crate) fn delivery_events_from(
     let mut add_event = |row: DeliveryEventRow| {
         events.push(DeliveryEvent {
             request: row.request,
-            outcome: serde_json::from_value(serde_json::Value::String(row.outcome))?,
             at: time(row.at)?,
-            detail: row.detail,
+            facts: DeliveryFacts {
+                outcome: decode_name(0, row.outcome)?,
+                channel: row.channel.map(|name| decode_name(4, name)).transpose()?,
+                reason: row
+                    .reason
+                    .map(|json| serde_json::from_str(&json))
+                    .transpose()?,
+                detail: row.detail,
+            },
         });
         Ok(ControlFlow::Continue(()))
     };
@@ -155,7 +166,7 @@ pub(crate) fn delivery_events_from(
 fn delivery(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
     delivery_from(conn, id)
 }
-pub(super) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
+pub(crate) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
     let row = conn.one(&DeliveryRow::OF_ID, [id])?;
     let sender = decode_name(2, row.sender)?;
     let event = decode_name(3, row.event)?;
@@ -180,6 +191,11 @@ pub(super) fn delivery_from(conn: &Connection, id: &str) -> Result<DeliveryRecor
                         ))
                     })
                 })
+                .transpose()?,
+            channel: row.channel.map(|name| decode_name(10, name)).transpose()?,
+            control: row
+                .control
+                .map(|json| serde_json::from_str(&json))
                 .transpose()?,
         },
         at: time(row.at)?,
@@ -330,7 +346,7 @@ pub(crate) fn insert_delivery(
     } else {
         RunsHere::Live
     };
-    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position,execution) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string),execution.as_str()])?;
+    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position,execution,channel,control) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string),execution.as_str(),d.channel.map(|c| c.as_str()),d.control.as_ref().map(serde_json::to_string).transpose()?])?;
     if let Some(mut signal) = value.signal.clone() {
         if historical {
             signal.execution = RunsHere::Historical;
@@ -369,7 +385,15 @@ pub(crate) fn insert_delivery_event(
     event: &DeliveryEvent,
     counter: i64,
 ) -> Result<()> {
-    conn.execute("INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number) VALUES(?1,?2,?3,?4,?5,?6)",params![delivery,event.outcome.as_str(),event.at.unix_ms(),event.detail,event.request,counter])?;
+    let facts = &event.facts;
+    // A `not_sent` recorded before reasons were typed has none.
+    if facts.reason.is_some() && facts.outcome != polylogue_model::DeliveryOutcome::NotSent {
+        return Err(StoreError::Invalid(format!(
+            "delivery {delivery}: a reason goes only with `not_sent`, not with `{}`",
+            facts.outcome.as_str()
+        )));
+    }
+    conn.execute("INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number,channel,reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![delivery,facts.outcome.as_str(),event.at.unix_ms(),facts.detail,event.request,counter,facts.channel.map(|c| c.as_str()),facts.reason.as_ref().map(serde_json::to_string).transpose()?])?;
     Ok(())
 }
 fn append_delivery(

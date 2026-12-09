@@ -37,9 +37,12 @@ const USER_STATE: &[(&str, &str)] = &[
     ("saved_result_row", "*"),
     (
         "delivery",
-        "id, recipient_kind, recipient_id, sender, event, cwd, at, content_hash, bytes, body, refs_json, left_out_json",
+        "id, recipient_kind, recipient_id, sender, event, cwd, at, content_hash, bytes, body, refs_json, left_out_json, channel, control",
     ),
-    ("delivery_event", "delivery, outcome, at, detail"),
+    (
+        "delivery_event",
+        "delivery, outcome, at, detail, channel, reason",
+    ),
     (
         "chat_action",
         "id, request_key, request_hash, request_json, stage_only, needs_approval, created_at",
@@ -337,10 +340,14 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         refs: vec!["session:claude-code:s1".into()],
         left_out: vec![],
         read_position: None,
+        channel: None,
+        control: None,
     }));
     write(UserWrite::DeliveryEvent {
         delivery,
         outcome: DeliveryOutcome::Delivered,
+        channel: None,
+        reason: None,
         detail: None,
     });
     let chat_request = serde_json::json!({"provider": "chatgpt", "text": "synthetic"});
@@ -730,4 +737,109 @@ fn rebuilding_an_import_keeps_a_record_without_a_final_newline() {
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     assert_eq!(messages(), 1);
+}
+
+/// Deliveries recorded before their facts were typed, converted when the
+/// archive is first opened by this build, export and import into a fresh
+/// archive with the same build: the conversion leaves every stored copy of
+/// a record (rows, request and effect) in the one shape this build writes
+/// (docs/archive.md, Evolution).
+#[test]
+fn deliveries_converted_to_typed_facts_export_and_import_with_the_same_build() {
+    use polylogue_model::DeliveryEvent::{Control, Message, SessionStart};
+    use polylogue_model::DeliveryOutcome::*;
+    use polylogue_model::DeliverySender;
+    use polylogue_store::fixture::old_deliveries::{OldDelivery, replace_with_format_two};
+    let w = ClaudeHome::new();
+    w.append(
+        "s1.jsonl",
+        &(user("u1", "s1", "hello") + &assistant("a1", "s1", "hi")),
+    );
+    {
+        let (mut e, _lock) = w.installed_engine(64 << 20);
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+    }
+    let message = |id, sender, events| OldDelivery {
+        id,
+        sender,
+        event: Message,
+        text: "Message from operator:\nhello",
+        hook_written: false,
+        events,
+    };
+    replace_with_format_two(
+        &w.root,
+        &[
+            OldDelivery {
+                id: "brief",
+                sender: DeliverySender::Hook,
+                event: SessionStart,
+                text: "brief",
+                hook_written: true,
+                events: &[],
+            },
+            message(
+                "claimed",
+                DeliverySender::Send,
+                &[
+                    (Unknown, "claimed by the session's hook; its receipt has not arrived"),
+                    (Delivered, "written to the harness hook output"),
+                ],
+            ),
+            message(
+                "refused",
+                DeliverySender::Act,
+                &[(NotSent, "unsupported: waking is for the operator")],
+            ),
+            message(
+                "unnamed-reason",
+                DeliverySender::Send,
+                &[(NotSent, "something no reason names")],
+            ),
+            message(
+                "inbox",
+                DeliverySender::Act,
+                &[
+                    (Unknown, "inbox: written to the session's inbox socket, which acknowledges nothing"),
+                    (InConversation, "in the recipient's transcript"),
+                ],
+            ),
+            OldDelivery {
+                id: "answer",
+                sender: DeliverySender::Act,
+                event: Control,
+                text: r#"{"request":"request:claude-code:s1#5","decision":"approve","text":null,"standing":false,"tool":null,"input":null,"channel":"protocol"}"#,
+                hook_written: false,
+                events: &[(Delivered, "answered over the hosted connection")],
+            },
+            OldDelivery {
+                id: "interrupt",
+                sender: DeliverySender::Act,
+                event: Control,
+                text: r#"{"interrupt":true}"#,
+                hook_written: false,
+                events: &[(Delivered, "interrupted over the hosted connection")],
+            },
+        ],
+    )
+    .unwrap();
+    let (mut e, _lock) = w.installed_engine(64 << 20);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM authored.delivery WHERE control IS NOT NULL"),
+        2
+    );
+    let source_state = user_state(&w);
+    let source_authored = stored_authored(&w);
+    assert_eq!(source_authored.len(), 15);
+    let file = export_file(&w, &["claude-code:s1"]);
+
+    let fresh = ClaudeHome::new();
+    let (mut e2, _lock2) = fresh.engine(64 << 20);
+    polylogue_testkit::install_empty_index(&mut e2);
+    let report = e2.import(std::slice::from_ref(&file)).unwrap();
+    assert_eq!(report.imported, std::slice::from_ref(&file), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
+    assert_eq!(user_state(&fresh), source_state);
+    assert_eq!(stored_authored(&fresh), source_authored);
 }

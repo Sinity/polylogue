@@ -341,6 +341,8 @@ pub(crate) fn context(
         refs: prepared.refs.clone(),
         left_out: prepared.left_out.clone(),
         read_position: Some(prepared_position),
+        channel: None,
+        control: None,
     });
     // The advisory's cooldown starts when it is handed to the hook.
     if record.is_some()
@@ -384,11 +386,17 @@ pub(crate) fn delivery_event(
             ))
             .answer();
         }
+        // A hand-over the session's hook reports went through the hook;
+        // what it saw in the transcript is evidence, through no channel.
         None => invocation.request(
             request_id,
             UserWrite::DeliveryEvent {
                 delivery,
                 outcome,
+                channel: (outcome == polylogue_model::DeliveryOutcome::Delivered
+                    && invocation.authorship.via == polylogue_model::authorship::Channel::Hook)
+                    .then_some(polylogue_model::live::channel::Channel::Hook),
+                reason: None,
                 detail,
             },
         ),

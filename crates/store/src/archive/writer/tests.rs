@@ -302,6 +302,8 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             refs: vec![],
             left_out: vec![],
             read_position: None,
+            channel: None,
+            control: None,
         };
         let request = crate::fixture::authored::operator_request(
             format!("delivery-{advice}"),

@@ -317,12 +317,14 @@ pub fn act(acted: &protocol::acts::ActReply, _style: TextStyle) -> String {
         ActReply::Answered(answered) => {
             let _ = write!(
                 out,
-                "answered {} (delivery:{}): {} through {}",
+                "answered {} (delivery:{}): {}",
                 answered.request,
                 answered.delivery,
                 name_of(&answered.outcome),
-                name_of(&answered.channel)
             );
+            if let Some(channel) = &answered.channel {
+                let _ = write!(out, " through {}", name_of(channel));
+            }
             if let Some(cancellation) = &answered.cancellation {
                 let _ = write!(
                     out,

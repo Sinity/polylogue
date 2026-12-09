@@ -411,6 +411,8 @@ fn other_delivery(d: &test_daemon::TestDaemon, event: polylogue_model::DeliveryE
             refs: vec![],
             left_out: vec![],
             read_position: None,
+            channel: None,
+            control: None,
         }),
     )
     .unwrap();

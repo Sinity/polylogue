@@ -99,70 +99,7 @@ pub struct DeliveredSession {
     pub started: Option<String>,
 }
 
-/// The cause of an unsent delivery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, thiserror::Error)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum NotSentReason {
-    #[error("session_missing")]
-    SessionMissing,
-    #[error("session_not_live: the session is {}", state.as_str())]
-    SessionNotLive {
-        state: polylogue_model::live::LiveState,
-    },
-    /// Its live state is not settled yet, so it may be running: it
-    /// is neither resumed nor reached through a channel it may lack.
-    #[error("session_unsettled")]
-    SessionUnsettled,
-    #[error("unsupported: {message}")]
-    Unsupported { message: String },
-    #[error("directory_unknown")]
-    DirectoryUnknown,
-    #[error("directory_missing({})", path.display())]
-    DirectoryMissing { path: PathBuf },
-    #[error("failed({message})")]
-    Failed { message: String },
-}
-
-impl NotSentReason {
-    /// The reason a recorded `not_sent` event's detail states: the detail is
-    /// this reason's text, or `session_<state>` from the sweep of sessions
-    /// that stopped running. Any other detail is a failure it describes.
-    pub fn from_detail(detail: &str) -> Self {
-        let failed = || Self::Failed {
-            message: detail.to_owned(),
-        };
-        let wrapped = |prefix: &str| {
-            detail
-                .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_suffix(')'))
-        };
-        if detail == "session_missing" {
-            Self::SessionMissing
-        } else if detail == "session_unsettled" {
-            Self::SessionUnsettled
-        } else if detail == "directory_unknown" {
-            Self::DirectoryUnknown
-        } else if let Some(path) = wrapped("directory_missing(") {
-            Self::DirectoryMissing { path: path.into() }
-        } else if let Some(message) = wrapped("failed(") {
-            Self::Failed {
-                message: message.to_owned(),
-            }
-        } else if let Some(message) = detail.strip_prefix("unsupported: ") {
-            Self::Unsupported {
-                message: message.to_owned(),
-            }
-        } else if let Some(state) = detail
-            .strip_prefix("session_not_live: the session is ")
-            .or_else(|| detail.strip_prefix("session_"))
-        {
-            <polylogue_model::live::LiveState as polylogue_model::StoredName>::from_name(state)
-                .map_or_else(failed, |state| Self::SessionNotLive { state })
-        } else {
-            failed()
-        }
-    }
-}
+pub use polylogue_model::delivery::NotSentReason;
 
 /// A message sent to one address: the message annotation (none when it
 /// started a role's instance) and each session it went to.
@@ -224,7 +161,10 @@ pub struct AnswerReply {
     pub delivery: String,
     /// The request answered, `request:SESSION#AT`
     pub request: String,
-    pub channel: Channel,
+    /// The channel the answer took; absent for one recorded before channels
+    /// were typed whose record did not say
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
     pub outcome: ActOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation: Option<AnswerCancellation>,

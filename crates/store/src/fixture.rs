@@ -5,6 +5,7 @@
 
 pub mod authored;
 pub mod notices;
+pub mod old_deliveries;
 pub mod options;
 pub mod query_archives;
 pub mod writer;

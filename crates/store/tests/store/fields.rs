@@ -180,6 +180,8 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
                 refs: vec![format!("session:{}", session(about))],
                 left_out: vec![],
                 read_position: None,
+                channel: None,
+                control: None,
             }),
         );
         submit(
@@ -188,6 +190,8 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
             UserWrite::DeliveryEvent {
                 delivery: delivery.clone(),
                 outcome,
+                channel: None,
+                reason: None,
                 detail: None,
             },
         );

@@ -34,6 +34,8 @@ fn prepared(d: &test_daemon::TestDaemon, id: &str, text: &str) {
             refs: vec![],
             left_out: vec![],
             read_position: None,
+            channel: Some(Channel::Hook),
+            control: None,
         }),
     )
     .unwrap();
@@ -766,7 +768,13 @@ fn a_delivery_reads_as_the_request_that_created_it() {
     let d = test_daemon::start_with_clock("delivery read", at("2026-03-02T10:00:00Z"));
     prepared(&d, "m1", "rebase please");
     for outcome in [DeliveryOutcome::Unknown, DeliveryOutcome::InConversation] {
-        super::record_outcome(&d.daemon, &invocation(&d), "m1", outcome, "seen".into()).unwrap();
+        super::record_outcome(
+            &d.daemon,
+            &invocation(&d),
+            "m1",
+            DeliveryFacts::new(outcome, None, "seen"),
+        )
+        .unwrap();
     }
     let reader = d.daemon.reads.reader().unwrap();
     match reader
@@ -779,8 +787,9 @@ fn a_delivery_reads_as_the_request_that_created_it() {
 }
 
 /// A headless resume runs only in the session's recorded directory: with
-/// none recorded, or one that no longer exists, it is `not_sent` by name
-/// and nothing runs in the daemon's own directory.
+/// none recorded, or one that no longer exists, it is `not_sent` by name,
+/// the reason recorded with its `kind` and directory, and nothing runs in
+/// the daemon's own directory.
 #[test]
 fn resume_with_missing_directory_is_refused_by_name() {
     let d = test_daemon::start_with_clock("no directory", at("2026-03-02T10:00:00Z"));
@@ -797,41 +806,62 @@ fn resume_with_missing_directory_is_refused_by_name() {
     )
     .unwrap();
     d.wait_for(|status| status["store"]["messages"] == 2);
-    let detail = |session: &str, request: &str| {
-        let answer = crate::test_answers::ok(
-            super::send(
-                &d.daemon,
-                &invocation(&d),
-                request,
-                session,
-                "rebase",
-                false,
-                None,
+    let reason = |session: &str, request: &str| {
+        let send = || {
+            crate::test_answers::ok(
+                super::send(
+                    &d.daemon,
+                    &invocation(&d),
+                    request,
+                    session,
+                    "rebase",
+                    false,
+                    None,
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        );
-        let row = &answer.deliveries[0];
+            .deliveries[0]
+                .clone()
+        };
+        let row = &send();
         assert_eq!(row.outcome, ActOutcome::NotSent);
+        assert_eq!(row.channel, Some(Channel::Resume));
+        // A repeat of the request repeats the same row from the same
+        // record, only noting that it repeats.
+        let repeated = send();
+        assert!(
+            repeated
+                .note
+                .as_deref()
+                .is_some_and(|note| note.starts_with("repeats the act"))
+        );
+        assert_eq!(
+            DeliveredSession {
+                note: None,
+                ..repeated
+            },
+            *row
+        );
         let delivery = row.delivery.as_deref().unwrap();
         d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
         let reader = d.daemon.reads.reader().unwrap();
         let rows = reader
             .query(
-                "SELECT outcome, detail FROM delivery_event WHERE delivery=?1",
+                "SELECT outcome, reason FROM delivery_event WHERE delivery=?1",
                 &[polylogue_store::SqlValue::Text(delivery.into())],
             )
             .unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["outcome"], "not_sent");
-        rows[0]["detail"].as_str().unwrap().to_owned()
+        serde_json::from_str::<Value>(rows[0]["reason"].as_str().unwrap()).unwrap()
     };
     assert_eq!(
-        detail("claude-code:s1", "resume-unknown"),
-        "directory_unknown"
+        reason("claude-code:s1", "resume-unknown"),
+        json!({"kind": "directory_unknown"})
     );
     assert_eq!(
-        detail("claude-code:s9", "resume-missing"),
-        "directory_missing(/home/op/gone)"
+        reason("claude-code:s9", "resume-missing"),
+        json!({"kind": "directory_missing", "path": "/home/op/gone"})
     );
 }
 
@@ -868,13 +898,19 @@ fn standing_answer(d: &test_daemon::TestDaemon, id: &str, tool: &str, input: Val
             sender: DeliverySender::Act,
             event: DeliveryEvent::Control,
             cwd: None,
-            text:
-                json!({"request": "request:claude-code:s1#1", "decision": "approve", "text": null,
-                "standing": true, "tool": tool, "input": input, "channel": "hook"})
-                .to_string(),
+            text: String::new(),
             refs: vec!["request:claude-code:s1#1".into()],
             left_out: vec![],
             read_position: None,
+            channel: Some(Channel::Hook),
+            control: Some(Control::Answer {
+                request: "request:claude-code:s1#1".into(),
+                approve: true,
+                text: None,
+                standing: true,
+                tool: Some(tool.into()),
+                input,
+            }),
         }),
     )
     .unwrap();
@@ -1055,7 +1091,7 @@ fn a_send_request_id_names_one_accepted_act() {
     assert_eq!(conflict["error"]["kind"], "conflict", "{conflict}");
     // A message waiting in the mailbox.
     prepared(&d, "waiting-0", "unused");
-    let waiting = super::previous_send(&d.daemon, "waiting-0", &s1())
+    let waiting = super::previous_send(&d.daemon, &invocation(&d), "waiting-0", &s1())
         .unwrap()
         .unwrap();
     assert_eq!(waiting.outcome, ActOutcome::Prepared);
@@ -1868,6 +1904,8 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
             refs: vec![],
             left_out: vec![],
             read_position: None,
+            channel: None,
+            control: None,
         }),
     )
     .unwrap();
@@ -1972,6 +2010,11 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
     let row = crate::test_answers::json(answer)["deliveries"][0].clone();
     assert_eq!(row["channel"], "inbox", "{row}");
     assert_eq!(row["outcome"], "in_conversation", "{row}");
+    assert_eq!(outcomes(&d, "seen-0"), ["unknown", "in_conversation"]);
+    // The daemon's settle pass afterwards finds nothing left to record: the
+    // send settled it through the same hand-over note.
+    super::finish_ended(&d.daemon, d.daemon.clock.now_ms(), false);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, "seen-0"), ["unknown", "in_conversation"]);
     let received = shown.join().unwrap();
 
@@ -2368,6 +2411,8 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
             refs: vec!["role:reviewer".into()],
             left_out: vec![],
             read_position: None,
+            channel: None,
+            control: None,
         }),
     )
     .unwrap();
@@ -2375,8 +2420,11 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         &d.daemon,
         &invocation(&d),
         &first_turn,
-        DeliveryOutcome::Delivered,
-        "started".into(),
+        DeliveryFacts::new(
+            DeliveryOutcome::Delivered,
+            Some(Channel::Protocol),
+            "started",
+        ),
     )
     .unwrap();
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
@@ -2531,4 +2579,77 @@ fn a_sweep_keeps_mail_of_a_session_its_live_record_says_runs() {
     super::finish_ended(&d.daemon, now, false);
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, "queued-by-hand"), ["not_sent"]);
+}
+
+/// An act recorded before its facts were typed, where the converted record
+/// names no channel or no reason, is repeated saying so; nothing is
+/// guessed (agent-context.md, Deliveries).
+#[test]
+fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
+    let at = polylogue_model::Timestamp::from_unix_ms(1_790_000_000_000).unwrap();
+    let record = |control: Option<Control>| DeliveryRecord {
+        signal: None,
+        id: "old-act".into(),
+        prepared: Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("claude-code:s1".into()),
+            sender: DeliverySender::Act,
+            event: DeliveryEvent::Control,
+            cwd: None,
+            text: String::new(),
+            refs: Vec::new(),
+            left_out: Vec::new(),
+            read_position: None,
+            channel: None,
+            control,
+        },
+        at,
+        events: vec![polylogue_model::authored::DeliveryEvent {
+            request: "old-act-event-0".into(),
+            at,
+            facts: DeliveryFacts {
+                outcome: DeliveryOutcome::NotSent,
+                channel: None,
+                reason: None,
+                detail: Some("something no reason names".into()),
+            },
+        }],
+    };
+    let answer = record(Some(Control::Answer {
+        request: "request:claude-code:s1#5".into(),
+        approve: true,
+        text: None,
+        standing: false,
+        tool: None,
+        input: Value::Null,
+    }));
+    let reply =
+        serde_json::to_value(answer_reply(&answer, Waiting::Nowhere, false).unwrap()).unwrap();
+    assert_eq!(
+        reply["value"],
+        json!({
+            "delivery": "old-act",
+            "request": "request:claude-code:s1#5",
+            "outcome": "not_sent",
+            "note": "its channel is not recorded; why it was not sent is not recorded; its note says: something no reason names",
+            "undo": "none: an answer cannot be taken back",
+        })
+    );
+    let interrupt = record(Some(Control::Interrupt));
+    let reply = serde_json::to_value(interrupt_reply(&s1(), &interrupt, false).unwrap()).unwrap();
+    assert_eq!(reply["error"]["kind"], "refused");
+    assert_eq!(
+        reply["error"]["message"],
+        "not_sent: why it was not sent is not recorded; its note says: something no reason names"
+    );
+    let row = delivered_session(&s1(), &record(None), Waiting::Nowhere).unwrap();
+    assert_eq!(
+        (row.channel, row.outcome, row.reason, row.note.as_deref()),
+        (
+            None,
+            ActOutcome::NotSent,
+            None,
+            Some("why it was not sent is not recorded; its note says: something no reason names")
+        )
+    );
 }
