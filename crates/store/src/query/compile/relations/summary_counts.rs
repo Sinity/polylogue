@@ -62,13 +62,24 @@ fn failed_calls(filter: &Filter) -> bool {
     }
 }
 
-/// Whether `filter` tests only the row's session.
-fn on_session(filter: &Filter) -> bool {
+/// Whether `filter` tests only the session of a `unit` row: its fields, or
+/// a relation that reads the row's own session (`session.`, never
+/// `child.`, which reads sessions the row's call spawned).
+fn on_session(unit: Unit, filter: &Filter) -> bool {
     query_language::depth::deeper(|| match filter {
-        Filter::All(parts) | Filter::Any(parts) => parts.iter().all(on_session),
-        Filter::Not(inner) => on_session(inner),
+        Filter::All(parts) | Filter::Any(parts) => parts.iter().all(|part| on_session(unit, part)),
+        Filter::Not(inner) => on_session(unit, inner),
         Filter::Session { .. } => true,
-        Filter::Related { target, .. } => *target == Unit::Sessions,
+        Filter::Related { prefix, target, .. } => {
+            *target == Unit::Sessions
+                && crate::query::units::spec(unit)
+                    .relations
+                    .iter()
+                    .any(|relation| {
+                        relation.prefix == prefix
+                            && matches!(relation.via, crate::query::units::Via::Same)
+                    })
+        }
         Filter::Field(test) => test.field.declaration().unit == Unit::Sessions,
         _ => false,
     })
@@ -124,7 +135,9 @@ impl<'a> Compiler<'a> {
             let (population, sessions): (Vec<&Filter>, Vec<&Filter>) = conjuncts
                 .into_iter()
                 .partition(|filter| (count.condition)(filter));
-            if population.is_empty() || !sessions.iter().all(|filter| on_session(filter)) {
+            if population.is_empty()
+                || !sessions.iter().all(|filter| on_session(count.unit, filter))
+            {
                 return None;
             }
             // Each key is an expression over the summary's key and the

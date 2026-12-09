@@ -388,6 +388,28 @@ fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
         );
         assert_eq!(ids(&fixture, query, "command"), expected, "{query}");
     }
+    // Failed calls without a time bound are counted from the failed calls
+    // alone: a listing's count, a count by day and a narrowed count.
+    for query in [
+        "tool_calls where outcome:error",
+        "tool_calls where outcome:error | group by day(at) | count",
+        "tool_calls where outcome:error tool:Bash | count",
+    ] {
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let program = crate::query::compile(query, &options()).unwrap();
+        let statement = match &program.statements {
+            crate::query::Statements::Derived(rows) => rows.rows.clone(),
+            keyed => keyed.count(false),
+        };
+        let steps = plan(&reader, &statement);
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("INDEX tool_call_failure_time")),
+            "{query}: {steps:#?}"
+        );
+    }
     let query = "tool_calls where outcome:error since:1970-01-01T00:00:05Z";
     let steps = page_plan(&fixture, query);
     assert!(

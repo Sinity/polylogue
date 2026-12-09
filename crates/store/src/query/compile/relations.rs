@@ -327,14 +327,37 @@ impl<'a> Compiler<'a> {
         };
         let source_end = first;
         let first = first + read.stages;
+        // The stages still to run: the projections the read passed over,
+        // then everything after it.
+        let remaining: Vec<TransformSpan> = selection
+            .stages
+            .iter()
+            .filter(|stage| {
+                stage.transforms.start >= first
+                    || (stage.transforms.start >= source_end
+                        && read
+                            .projections
+                            .contains(&(stage.transforms.start - source_end)))
+            })
+            .cloned()
+            .collect();
         // A count a session summary holds reads it, for any spelling of
-        // that count.
+        // that count: stages before it that keep every row and name every
+        // field as itself (a sort, a projection of plain fields, or the
+        // `--fields` columns) do not change what it counts.
+        let kept = remaining
+            .iter()
+            .take_while(|stage| {
+                read.window().is_none()
+                    && keeps_rows_and_names(&query.transforms[stage.transforms.clone()])
+            })
+            .count();
         let summary_count = if purpose.answer
             && preset.is_none()
             && bound.source_condition.is_none()
-            && selection.stages_from == first
-            && self.opts.fields.is_empty()
-            && let Some(stage) = selection.stages.first()
+            && selection.stages_from == source_end
+            && read.window().is_none()
+            && let Some(stage) = remaining.get(kept)
         {
             self.summary_count(selection, &query.transforms[stage.transforms.clone()])
         } else {
@@ -352,24 +375,10 @@ impl<'a> Compiler<'a> {
         compiler.params = std::mem::take(&mut program.params);
         compiler.similar_text = program.near.clone();
         let mut relation = Relation::new(program);
-        // The stages still to run: the projections the read passed over,
-        // then everything after it.
-        let remaining: Vec<TransformSpan> = selection
-            .stages
-            .iter()
-            .filter(|stage| {
-                stage.transforms.start >= first
-                    || (stage.transforms.start >= source_end
-                        && read
-                            .projections
-                            .contains(&(stage.transforms.start - source_end)))
-            })
-            .cloned()
-            .collect();
         let mut stages = remaining.as_slice();
         if let Some(counting) = &summary_count {
             compiler.summary_count_rows(&mut relation, counting)?;
-            stages = &stages[1..];
+            stages = &stages[kept + 1..];
         }
         compiler.finish_relations(bound, stages, relation, bound.source_condition.as_ref())
     }
@@ -1573,5 +1582,18 @@ fn materialized_condition(
                 _ => false,
             },
         },
+    })
+}
+
+/// Whether `transforms` keep every row they read and name each field as
+/// itself: sorts, and projections of fields under their own names.
+fn keeps_rows_and_names(transforms: &[Transform]) -> bool {
+    transforms.iter().all(|transform| match &transform.kind {
+        TransformKind::Sort { .. } => true,
+        TransformKind::Fields { columns } => columns.iter().all(|column| {
+            matches!(&column.expression, query_language::ast::Expression::Field { name }
+                if column.name.as_ref().is_none_or(|alias| alias == name))
+        }),
+        _ => false,
     })
 }

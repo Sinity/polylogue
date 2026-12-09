@@ -308,6 +308,9 @@ CREATE INDEX tool_call_action ON tool_call(action, NULLIF(outcome, 'unknown'));
 -- call without one: by outcome when the query names one, else by time.
 CREATE INDEX tool_call_result_time ON tool_call((result_message_id IS NULL), at);
 CREATE INDEX tool_call_outcome_time ON tool_call((result_message_id IS NULL), NULLIF(outcome, 'unknown'), at);
+-- Failed calls, a small part of all calls, whatever else the query asks.
+CREATE INDEX tool_call_failure_time ON tool_call((result_message_id IS NULL), at)
+  WHERE NULLIF(outcome, 'unknown') IN ('error');
 CREATE INDEX tool_call_repo_command ON tool_call(command_norm, at) WHERE command_norm IS NOT NULL;
 CREATE INDEX tool_call_result ON tool_call(result_message_id) WHERE result_message_id IS NOT NULL;
 CREATE INDEX tool_call_script ON tool_call(session_pk) WHERE run_by_script = 1;

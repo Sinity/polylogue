@@ -37,7 +37,11 @@ fn plain(session: &str, id: &str, role: Role, at: i64) -> Message {
 }
 
 fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
-    let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    rows_with(fixture, text, &opts(&[]))
+}
+
+fn rows_with(fixture: &WriterArchive, text: &str, options: &Options) -> Vec<Value> {
+    let program = compile(text, options).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let mut rows = reader
@@ -160,6 +164,16 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             "tool_calls where outcome:error NOT repo:west | count",
             "tool_calls where NOT session.repo:west outcome:error | agg count()",
         ),
+        // Stages that keep every row and name fields as themselves do not
+        // change what is counted.
+        (
+            "tool_calls where outcome:error | fields tool | group by tool | count",
+            "tool_calls where outcome:error | sort by at | group by tool | count",
+        ),
+        (
+            "tool_calls where outcome:error | sort by at desc | fields tool, at | count",
+            "tool_calls where outcome:error | fields tool | sort by tool | agg count()",
+        ),
     ];
     let calls = |text: &str| {
         text.replacen(
@@ -188,6 +202,31 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert!(!answer.is_empty(), "{text}");
         assert_eq!(rows(&fixture, text), answer, "{text}");
         expected.push(answer);
+    }
+    // The `--fields` columns are what each call shows; they change no count.
+    let mut with_fields = opts(&[]);
+    with_fields.fields = vec!["tool".into(), "session.title".into()];
+    let text = "tool_calls where outcome:error | group by tool | count";
+    assert!(
+        compile(text, &with_fields)
+            .unwrap()
+            .rows()
+            .contains("tool_error_counts")
+    );
+    assert_eq!(rows_with(&fixture, text, &with_fields), expected[0]);
+    // `child.` reads the sessions a call spawned, not the call's session:
+    // the calls answer it.
+    for text in [
+        "tool_calls where outcome:error child.kind:subagent | group by tool | count",
+        "tool_calls where outcome:error child.kind:subagent | count",
+    ] {
+        assert!(
+            !compile(text, &opts(&[]))
+                .unwrap()
+                .rows()
+                .contains("tool_error_counts")
+        );
+        assert_eq!(rows(&fixture, text), rows(&fixture, &calls(text)), "{text}");
     }
     assert_eq!(
         expected[0],
