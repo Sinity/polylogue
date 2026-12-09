@@ -1077,3 +1077,200 @@ fn a_ranked_page_of_a_large_selection_reads_its_best_texts() {
         steps[1]
     );
 }
+
+/// `sessions` sessions of three messages: a model message without text, a
+/// prompt (`Prompt <n>`, no vector) and a model answer. Every tenth answer
+/// is one text shared by those sessions; every seventh answer's vector
+/// ties with the others of its kind; the rest are farther from the query
+/// the lower their number.
+fn equivalence_archive(sessions: usize) -> WriterArchive {
+    equivalence_archive_with(sessions, |n, sessions| {
+        if n % 10 == 0 {
+            0.7
+        } else if n % 7 == 0 {
+            0.5
+        } else {
+            0.2 + 0.6 * n as f32 / sessions as f32
+        }
+    })
+}
+
+/// As [`equivalence_archive`], each answer's vector at `along(n, sessions)`
+/// along the query.
+fn equivalence_archive_with(
+    sessions: usize,
+    along_query: fn(usize, usize) -> f32,
+) -> WriterArchive {
+    use crate::fixture::writer::{message, sid};
+    use polylogue_model::{Block, Role, Session, SessionKind};
+    let last = 1_800_000_000_000_i64;
+    let mut w = WriterArchive::new();
+    w.write_many(
+        (0..sessions)
+            .map(|n| {
+                let native = format!("many-{n}");
+                let session = Session::new(sid(&native), SessionKind::Main);
+                let started = last - 60_000 * (sessions - n) as i64;
+                let text = |text: String| vec![Block::Text { text }];
+                let answer = if n % 10 == 0 {
+                    "A shared answer.".to_owned()
+                } else {
+                    format!("Answer {n}.")
+                };
+                let messages = vec![
+                    message("0", &native, Role::Assistant, started, Vec::new()),
+                    message(
+                        "1",
+                        &native,
+                        Role::User,
+                        started + 1,
+                        text(format!("Prompt {n}.")),
+                    ),
+                    message("2", &native, Role::Assistant, started + 2, text(answer)),
+                ];
+                (session, messages)
+            })
+            .collect(),
+    );
+    let pool = crate::ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let texts = reader
+        .query(
+            "SELECT hex(t.hash) AS hash, min(s.native_id) AS native FROM text t
+             JOIN block b ON b.text_id = t.id JOIN message m ON m.pk = b.message_pk
+             JOIN session s ON s.pk = b.session_pk WHERE m.role = 'assistant' GROUP BY t.hash",
+            &[],
+        )
+        .unwrap();
+    let along = |x: f32| vec![x, (1.0 - x * x).sqrt()];
+    let vectors: Vec<Vector> = texts
+        .iter()
+        .map(|row| {
+            let hash = row["hash"].as_str().unwrap();
+            let n: usize = row["native"].as_str().unwrap()["many-".len()..]
+                .parse()
+                .unwrap();
+            Vector {
+                text_hash: (0..hash.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&hash[at..at + 2], 16).unwrap())
+                    .collect(),
+                chunk: 0,
+                values: along(along_query(n, sessions)),
+            }
+        })
+        .collect();
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            "local/test/2/document/unit",
+            &vectors,
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    drop(reader);
+    drop(pool);
+    w
+}
+
+/// Every row of `text` page by page, each page its own request with its
+/// own similarity, and whether the first page was read from the best texts.
+fn every_page(f: &WriterArchive, text: &str, best_texts_from: usize) -> (Vec<String>, bool) {
+    pages(f, text, best_texts_from, usize::MAX)
+}
+
+/// As [`every_page`], the first `limit` pages.
+fn pages(
+    f: &WriterArchive,
+    text: &str,
+    best_texts_from: usize,
+    limit: usize,
+) -> (Vec<String>, bool) {
+    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(best_texts_from));
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = ranked_options();
+    options.page_size = Some(7);
+    let program = crate::query::compile(text, &options).unwrap();
+    let mut rows = Vec::new();
+    let mut after: Option<Vec<serde_json::Value>> = None;
+    let mut driven = None;
+    for _ in 0..limit {
+        let similarity = loaded_similarity(f, &[1.0, 0.0]);
+        let near = |_: &str| Ok(Arc::clone(&similarity));
+        let page = reader
+            .with_query_context(&program, Some(&near), || {
+                reader.query_page(&program, after.as_deref())
+            })
+            .unwrap();
+        driven.get_or_insert(similarity.driven_from().is_some());
+        rows.extend(page.rows.iter().map(|row| match row["id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => format!("{}#{}", row["message"].as_str().unwrap(), row["idx"]),
+        }));
+        if !page.more {
+            break;
+        }
+        let last = page.rows.last().unwrap();
+        after = Some(
+            program
+                .order
+                .iter()
+                .map(|key| last[key.column.as_str()].clone())
+                .collect(),
+        );
+    }
+    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+    (rows, driven.unwrap_or(false))
+}
+
+/// Reading a page from the best texts and scoring the whole selection
+/// answer with the same rows in the same order, page after page: with
+/// ties, a text several messages share, rows without a vector, a filter,
+/// blocks, and a selection just above and just at the size where the
+/// plan changes.
+#[test]
+fn both_plans_of_a_ranked_selection_give_the_same_pages() {
+    let f = equivalence_archive(60);
+    for (text, selected, driven) in [
+        ("messages where similar:\"near\"", 180, true),
+        ("messages where similar:\"near\" role:assistant", 120, true),
+        ("blocks where similar:\"near\"", 120, true),
+        // No prompt has a vector: every row follows the ranked ones, which
+        // the keys read once the best texts are all taken.
+        ("messages where similar:\"near\" role:user", 60, true),
+    ] {
+        let (whole, scored) = every_page(&f, text, 1 << 40);
+        assert!(!scored, "{text}");
+        assert_eq!(whole.len(), selected, "{text}");
+        let unique: std::collections::BTreeSet<_> = whole.iter().collect();
+        assert_eq!(unique.len(), selected, "{text}: {whole:?}");
+        for from in [0, selected - 1] {
+            let (best, by_texts) = every_page(&f, text, from);
+            assert_eq!(by_texts, driven, "{text} from {from}");
+            assert_eq!(best, whole, "{text} from {from}");
+        }
+        // At exactly its size the selection scores its own texts.
+        let (at_size, by_texts) = every_page(&f, text, selected);
+        assert!(!by_texts, "{text}");
+        assert_eq!(at_size, whole, "{text}");
+    }
+}
+
+/// A page read from the best texts answers only once its last row ranks
+/// above every text not taken: here the texts it took first, re-scored in
+/// f32, rank below texts it left out.
+#[test]
+fn a_page_read_from_the_best_texts_proves_its_boundary() {
+    // 900 answers have one vector, more than the first texts taken. Its
+    // compact copy scores 0.6115 against the query, above the 0.61 that
+    // the f32 re-score gives the best 200: the texts left out rank first.
+    let f = equivalence_archive_with(1_000, |n, _| if n < 900 { 0.61 } else { 0.2 });
+    let text = "messages where similar:\"near\" role:assistant";
+    let (whole, scored) = pages(&f, text, 1 << 40, 3);
+    assert!(!scored);
+    let (best, by_texts) = pages(&f, text, 0, 3);
+    assert!(by_texts);
+    assert_eq!(best, whole);
+}

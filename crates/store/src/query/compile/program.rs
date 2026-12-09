@@ -37,7 +37,7 @@ struct RowStatements {
     members: Option<String>,
     keyed: Option<(String, String)>,
     search: Option<TextSearch>,
-    similar: Option<SimilarSearch>,
+    similar: Option<Box<SimilarSearch>>,
 }
 
 impl RowStatements {
@@ -531,7 +531,7 @@ impl<'a> Compiler<'a> {
                     let wh = format!("{wh} AND {}", prefix.holds.replace("{texts}", &texts));
                     let mut hidden = hidden.clone();
                     hidden.push(format!("{next} AS _next_rank"));
-                    SimilarSearch {
+                    Box::new(SimilarSearch {
                         by_texts: self.keys_statement(
                             &super::search::with(&listed),
                             (&from, &wh),
@@ -545,7 +545,7 @@ impl<'a> Compiler<'a> {
                             prefix.selected_texts.replace("{texts}", &texts)
                         ),
                         selected: format!("{}{}", super::search::with(&self.ctes), prefix.selected),
-                    }
+                    })
                 })
             }
             _ => None,

@@ -269,6 +269,7 @@ impl LoadedVectors {
                 .collect(),
             leading_scale: scale,
             scores: (0..self.len).map(|_| AtomicU32::new(UNSCORED)).collect(),
+            asked: (0..self.len).map(|_| AtomicBool::new(false)).collect(),
             exact: Mutex::default(),
             vectors_scored: AtomicUsize::new(0),
             rescored: AtomicBool::new(false),
@@ -386,8 +387,10 @@ pub struct Similarity {
     /// scaled by.
     leading: Vec<i16>,
     leading_scale: f32,
-    /// Each record's score as f32 bits, [`UNSCORED`] until asked for.
+    /// Each record's score as f32 bits, [`UNSCORED`] until computed.
     scores: Vec<AtomicU32>,
+    /// Whether a query asked for each record's text's similarity.
+    asked: Vec<AtomicBool>,
     /// Texts re-scored from their stored vectors.
     exact: Mutex<HashMap<Box<[u8]>, f32>>,
     vectors_scored: AtomicUsize,
@@ -405,11 +408,46 @@ pub struct Similarity {
 /// chunk's score.
 #[derive(Default)]
 struct Ranked {
+    scored: bool,
     order: Vec<(f32, usize)>,
     sorted: usize,
     texts: Vec<(Box<[u8]>, f32)>,
     seen: std::collections::HashSet<Box<[u8]>>,
 }
+
+/// The best texts by compact score: each text's hash and score, best
+/// first, and the score of the next best text, `None` when every text is
+/// among them.
+pub struct BestTexts {
+    pub texts: Vec<(Box<[u8]>, f32)>,
+    pub next: Option<f32>,
+}
+
+/// A selection holding fewer than one in this many of the best texts is
+/// ranked by scoring its own texts, as a word search's scope drives when
+/// its texts are this rare among the word's (docs/search.md).
+pub const SPARSE: usize = 64;
+
+/// The text IDs of the best texts taken so far, each with its place among
+/// them, and how many texts were mapped.
+#[derive(Default)]
+pub(crate) struct TextIds {
+    pub ids: Vec<(i64, usize)>,
+    mapped: usize,
+}
+
+impl TextIds {
+    /// The IDs as the JSON array the statements bind.
+    pub fn json(&self) -> crate::SqlValue {
+        crate::SqlValue::Text(
+            serde_json::Value::from(self.ids.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+                .to_string(),
+        )
+    }
+}
+
+/// Records scored between two deadline checks: a few milliseconds' work.
+const SCORED_BETWEEN_CHECKS: usize = 65_536;
 
 /// Best score first, then the record's number, so equal scores have one
 /// order in every plan.
@@ -441,6 +479,7 @@ impl Similarity {
             leading: Vec::new(),
             leading_scale: 1.0,
             scores: Vec::new(),
+            asked: Vec::new(),
             exact: Mutex::default(),
             vectors_scored: AtomicUsize::new(0),
             rescored: AtomicBool::new(false),
@@ -484,7 +523,10 @@ impl Similarity {
         }
         self.loaded
             .records_of(hash)
-            .map(|record| self.score(record))
+            .map(|record| {
+                self.asked[record].store(true, Ordering::Relaxed);
+                self.score(record)
+            })
             .reduce(f32::max)
     }
 
@@ -499,14 +541,14 @@ impl Similarity {
         if self.is_rescored() || self.loaded.vectors() == 0 {
             return Ok(());
         }
+        // The texts the query asked for, not every text a page driven by
+        // the best texts scored.
         let mut scored: Vec<(f32, usize)> = self
-            .scores
+            .asked
             .iter()
             .enumerate()
-            .filter_map(|(record, score)| {
-                let score = score.load(Ordering::Relaxed);
-                (score != UNSCORED).then(|| (f32::from_bits(score), record))
-            })
+            .filter(|(_, asked)| asked.load(Ordering::Relaxed))
+            .map(|(record, _)| (self.score(record), record))
             .collect();
         // A text's chunks are records of their own: its best one places it.
         // The best records are taken a few times RESCORED at a time, until
@@ -553,21 +595,29 @@ impl Similarity {
     }
 
     /// The `n` best texts of every loaded vector by compact score, best
-    /// first, and the compact score of the next best text, `None` when
-    /// there is none. Every record is scored once, the first time; only
-    /// as much of the order as asked for is sorted.
-    pub fn best_texts(&self, n: usize) -> (Vec<(Box<[u8]>, f32)>, Option<f32>) {
+    /// first, and the compact score of the next best text. Every record is
+    /// scored once, the first time, calling `check` between blocks of
+    /// records so a read past its deadline stops; only as much of the order
+    /// as asked for is sorted.
+    pub fn best_texts(&self, n: usize, check: &dyn Fn() -> Result<()>) -> Result<BestTexts> {
         let mut ranked = self.ranked.locked();
-        if ranked.order.is_empty() && ranked.sorted == 0 {
-            ranked.order = (0..self.loaded.vectors())
-                .map(|record| (self.score(record), record))
-                .collect();
+        if !ranked.scored {
+            let records = self.loaded.vectors();
+            let mut order = Vec::with_capacity(records);
+            for start in (0..records).step_by(SCORED_BETWEEN_CHECKS) {
+                check()?;
+                let end = (start + SCORED_BETWEEN_CHECKS).min(records);
+                order.extend((start..end).map(|record| (self.score(record), record)));
+            }
+            ranked.order = order;
+            ranked.scored = true;
         }
         let Ranked {
             order,
             sorted,
             texts,
             seen,
+            ..
         } = &mut *ranked;
         while texts.len() <= n && *sorted < order.len() {
             let more = (*sorted + (4 * (n + 1 - texts.len())).max(1024)).min(order.len());
@@ -584,8 +634,31 @@ impl Similarity {
             }
             *sorted = more;
         }
-        let best = texts[..n.min(texts.len())].to_vec();
-        (best, texts.get(n).map(|(_, score)| *score))
+        Ok(BestTexts {
+            texts: texts[..n.min(texts.len())].to_vec(),
+            next: texts.get(n).map(|(_, score)| *score),
+        })
+    }
+
+    /// How many texts have a compact score of at least `score`: where a
+    /// continuation's rows begin among the best texts.
+    pub fn texts_scoring_at_least(
+        &self,
+        score: f32,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<usize> {
+        let mut n = RESCORED;
+        loop {
+            let best = self.best_texts(n, check)?;
+            match best.next {
+                Some(next) if next >= score => n = n.saturating_mul(2),
+                _ => {
+                    return Ok(best
+                        .texts
+                        .partition_point(|(_, text_score)| *text_score >= score));
+                }
+            }
+        }
     }
 
     /// The number of best texts a page driven by them starts from, once
@@ -623,22 +696,23 @@ impl Reader<'_> {
         similarity.rescore(&*self.vectors()?)
     }
 
-    /// The text IDs of `texts`, in their order; a text the index no longer
-    /// holds has none.
-    pub(crate) fn text_ids(&self, texts: &[(Box<[u8]>, f32)]) -> Result<Vec<(i64, usize)>> {
-        let wanted: Vec<&[u8]> = texts.iter().map(|(hash, _)| &**hash).collect();
+    /// Extends `ids` with the text IDs of `texts` it has not mapped yet, in
+    /// their order; a text the index no longer holds has none.
+    pub(crate) fn extend_text_ids(
+        &self,
+        texts: &[(Box<[u8]>, f32)],
+        ids: &mut TextIds,
+    ) -> Result<()> {
+        let new = &texts[ids.mapped.min(texts.len())..];
+        let wanted: Vec<&[u8]> = new.iter().map(|(hash, _)| &**hash).collect();
         let found = crate::row_keys::read(self.conn()?, crate::row_keys::Keyed::Text, &wanted)?;
-        Ok(texts
-            .iter()
-            .enumerate()
-            .flat_map(|(place, (hash, _))| {
-                found
-                    .get(&**hash)
-                    .into_iter()
-                    .flatten()
-                    .map(move |id| (*id, place))
-            })
-            .collect())
+        for (offset, (hash, _)) in new.iter().enumerate() {
+            for id in found.get(&**hash).into_iter().flatten() {
+                ids.ids.push((*id, ids.mapped + offset));
+            }
+        }
+        ids.mapped = texts.len().max(ids.mapped);
+        Ok(())
     }
 
     /// Prepares a page driven by the best texts: finds, best first, the
@@ -646,26 +720,30 @@ impl Reader<'_> {
     /// names them among given text IDs) and re-scores them, as
     /// [`Self::rank_selection`] re-scores the best of the selection's
     /// texts, so either plan ranks every row by the same scores. A page
-    /// then starts from as many best texts as held those.
+    /// then starts from as many best texts as held those. `false` when the
+    /// selection holds fewer than one in [`SPARSE`] of the best texts: it
+    /// then scores its own texts, which costs less.
     pub(crate) fn prepare_best_texts(
         &self,
         similarity: &Arc<Similarity>,
         selected_texts: &str,
         params: &[crate::SqlValue],
-    ) -> Result<()> {
-        if similarity.loaded().vectors() == 0 || similarity.driven_from().is_some() {
-            return Ok(());
+    ) -> Result<bool> {
+        if similarity.loaded().vectors() == 0 {
+            return Ok(false);
         }
+        if similarity.driven_from().is_some() {
+            return Ok(true);
+        }
+        let check = || self.check();
+        let mut ids = TextIds::default();
         let mut n = RESCORED * 4;
         loop {
             self.check()?;
-            let (texts, next) = similarity.best_texts(n);
-            let ids = self.text_ids(&texts)?;
+            let best = similarity.best_texts(n, &check)?;
+            self.extend_text_ids(&best.texts, &mut ids)?;
             let mut bound = params.to_vec();
-            bound.push(crate::SqlValue::Text(
-                serde_json::Value::from(ids.iter().map(|(id, _)| *id).collect::<Vec<_>>())
-                    .to_string(),
-            ));
+            bound.push(ids.json());
             let mut held = std::collections::HashSet::new();
             self.query_each(selected_texts, &bound, |row| {
                 if let Some(id) = row.get("text_id").and_then(serde_json::Value::as_i64) {
@@ -674,22 +752,26 @@ impl Reader<'_> {
                 Ok::<_, StoreError>(())
             })?;
             let mut places: Vec<usize> = ids
+                .ids
                 .iter()
                 .filter(|(id, _)| held.contains(id))
                 .map(|(_, place)| *place)
                 .collect();
             places.sort_unstable();
             places.dedup();
-            if places.len() >= RESCORED || next.is_none() {
-                let best: Vec<&[u8]> = places
+            if places.len() >= RESCORED || best.next.is_none() {
+                let rescored: Vec<&[u8]> = places
                     .iter()
                     .take(RESCORED)
-                    .map(|place| &*texts[*place].0)
+                    .map(|place| &*best.texts[*place].0)
                     .collect();
-                similarity.rescore_texts(&*self.vectors()?, &best)?;
+                similarity.rescore_texts(&*self.vectors()?, &rescored)?;
                 let from = places.get(RESCORED - 1).map_or(n, |place| place + 1);
                 similarity.driven_from.store(from.max(1), Ordering::Release);
-                return Ok(());
+                return Ok(true);
+            }
+            if places.len().saturating_mul(SPARSE) < n {
+                return Ok(false);
             }
             n = n.saturating_mul(2);
         }

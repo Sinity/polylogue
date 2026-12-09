@@ -32,7 +32,7 @@ pub struct KeyedRows {
     pub search: Option<TextSearch>,
     /// The best texts by similarity can drive the page instead.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub similar: Option<SimilarSearch>,
+    pub similar: Option<Box<SimilarSearch>>,
 }
 
 /// The statements a `similar:` ranking is read by from its best texts
