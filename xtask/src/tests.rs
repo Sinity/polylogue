@@ -293,11 +293,7 @@ fn selections_build_their_packages_with_their_test_features() {
             "[features]\nfixture=[]\n",
             "pub fn assert_fixture() { assert!(cfg!(feature=\"fixture\")); }\n",
         ),
-        (
-            "polylogue-sources",
-            "[features]\nfixture=[]\n",
-            "#[test] fn sources_fixture() { assert!(cfg!(feature=\"fixture\")); }\n",
-        ),
+        ("polylogue-sources", "", "#[test] fn sources_test() {}\n"),
         (
             "polylogue-store",
             "[features]\nfaults=[]\nfixture=[]\n[dependencies]\nhelper={path='../helper'}\npolylogue-model={path='../polylogue-model'}\npolylogue-query={path='../polylogue-query'}\n",
@@ -305,8 +301,8 @@ fn selections_build_their_packages_with_their_test_features() {
         ),
         (
             "polylogue-engine",
-            "[features]\nfaults=[]\n[dev-dependencies]\nhelper={path='../helper'}\n",
-            "#[test] fn engine_test() { assert!(cfg!(feature=\"faults\")); }\n",
+            "[features]\nfaults=[]\nfixture=[]\n[dev-dependencies]\nhelper={path='../helper'}\n",
+            "#[test] fn engine_test() { assert!(cfg!(feature=\"faults\")); assert!(cfg!(feature=\"fixture\")); }\n",
         ),
         (
             "polylogue-sinex",
@@ -405,7 +401,7 @@ fn selections_build_their_packages_with_their_test_features() {
         ("engine_test", "passed"),
         ("helper_test", "passed"),
         ("sinex_kinds", "passed"),
-        ("sources_fixture", "passed"),
+        ("sources_test", "passed"),
     ]));
     all.sort();
     assert_eq!(unfiltered(&run), all);
