@@ -45,6 +45,36 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
+/// The protocols a `polylogue internal host` relays over the agent's
+/// standard input and output; Codex's app-server is reached directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioProtocol {
+    ClaudeStreamJson,
+    Acp,
+}
+
+impl StdioProtocol {
+    /// The stdio protocol `protocol` is, if it is one.
+    pub fn of(protocol: HostProtocol) -> Option<Self> {
+        match protocol {
+            HostProtocol::ClaudeStreamJson => Some(Self::ClaudeStreamJson),
+            HostProtocol::Acp => Some(Self::Acp),
+            HostProtocol::CodexAppServer => None,
+        }
+    }
+
+    pub fn host(self) -> HostProtocol {
+        match self {
+            Self::ClaudeStreamJson => HostProtocol::ClaudeStreamJson,
+            Self::Acp => HostProtocol::Acp,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.host().as_str()
+    }
+}
+
 /// How long the daemon waits on a hosted session's host: for its socket to
 /// appear after spawning, for its hello line on connecting, and for the
 /// answer to one protocol call.
@@ -218,7 +248,7 @@ pub fn agent_command(harness: &str, session_id: Option<&str>) -> Option<Vec<Stri
 /// `blocked`), and the agent's requests nobody has answered yet.
 #[derive(Debug, Clone)]
 pub(crate) struct Tracker {
-    protocol: HostProtocol,
+    protocol: StdioProtocol,
     word: &'static str,
     /// Turns in flight: ACP prompt request IDs, or one placeholder per Claude
     /// user message awaiting its result.
@@ -231,7 +261,7 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    pub(crate) fn new(protocol: HostProtocol) -> Self {
+    pub(crate) fn new(protocol: StdioProtocol) -> Self {
         Self {
             protocol,
             word: "idle",
@@ -264,7 +294,7 @@ impl Tracker {
     /// A line the daemon sent the agent; the new status word if it changed.
     pub(crate) fn client_sent(&mut self, message: &Value) -> Option<&'static str> {
         match self.protocol {
-            HostProtocol::ClaudeStreamJson => match message["type"].as_str() {
+            StdioProtocol::ClaudeStreamJson => match message["type"].as_str() {
                 Some("user") => {
                     self.turns.push(Value::Bool(true));
                     self.submitted += 1;
@@ -275,7 +305,7 @@ impl Tracker {
                 }
                 _ => {}
             },
-            _ => {
+            StdioProtocol::Acp => {
                 if message["method"] == "session/prompt" {
                     self.turns.push(message["id"].clone());
                     self.submitted += 1;
@@ -291,7 +321,7 @@ impl Tracker {
     /// A line the agent sent; the new status word if it changed.
     pub(crate) fn agent_sent(&mut self, message: &Value) -> Option<&'static str> {
         match self.protocol {
-            HostProtocol::ClaudeStreamJson => match message["type"].as_str() {
+            StdioProtocol::ClaudeStreamJson => match message["type"].as_str() {
                 Some("control_request") => {
                     self.open.push(message.clone());
                 }
@@ -309,7 +339,7 @@ impl Tracker {
                 }
                 _ => {}
             },
-            _ => {
+            StdioProtocol::Acp => {
                 if message.get("method").is_some() {
                     if message.get("id").is_some() {
                         self.open.push(message.clone());
@@ -333,7 +363,7 @@ impl Tracker {
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub harness: String,
-    pub protocol: HostProtocol,
+    pub protocol: StdioProtocol,
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub socket: PathBuf,
@@ -412,8 +442,8 @@ fn retry_status(relay: &mut Relay, config: &HostConfig) {
 /// The session a protocol line names, once the agent has said it.
 fn session_named(config: &HostConfig, message: &Value) -> Option<SessionId> {
     let native = match config.protocol {
-        HostProtocol::ClaudeStreamJson => message["session_id"].as_str(),
-        _ => message["result"]["sessionId"].as_str(),
+        StdioProtocol::ClaudeStreamJson => message["session_id"].as_str(),
+        StdioProtocol::Acp => message["result"]["sessionId"].as_str(),
     }?;
     SessionId::parse(&format!("{}:{native}", config.harness)).ok()
 }
@@ -820,7 +850,7 @@ pub(crate) type QueueChanged = Arc<dyn Fn(usize) + Send + Sync>;
 /// The daemon's state of one stdio-hosted session, updated by its reader
 /// thread as lines arrive.
 struct StdioState {
-    protocol: HostProtocol,
+    protocol: StdioProtocol,
     writer: UnixStream,
     /// The agent's requests awaiting an answer, oldest first.
     requests: VecDeque<Value>,
@@ -887,8 +917,8 @@ impl StdioState {
     /// Claude Code user messages the agent has not started.
     fn waiting(&self) -> usize {
         match self.protocol {
-            HostProtocol::ClaudeStreamJson => self.turns.saturating_sub(1),
-            _ => self.queued.len(),
+            StdioProtocol::ClaudeStreamJson => self.turns.saturating_sub(1),
+            StdioProtocol::Acp => self.queued.len(),
         }
     }
 
@@ -937,7 +967,7 @@ impl StdioState {
         if self.first_prompt && self.first_reply.is_none() {
             self.first_reply = match self.protocol {
                 // A failed turn result answers the turn with its failure.
-                HostProtocol::ClaudeStreamJson
+                StdioProtocol::ClaudeStreamJson
                     if self.turns > 0
                         && message["type"] == "result"
                         && message["is_error"] == true =>
@@ -948,16 +978,18 @@ impl StdioState {
                         .unwrap_or("the harness answered its first turn with an error")
                         .to_owned()))
                 }
-                HostProtocol::ClaudeStreamJson if self.turns > 0 && message["type"].is_string() => {
+                StdioProtocol::ClaudeStreamJson
+                    if self.turns > 0 && message["type"].is_string() =>
+                {
                     Some(Ok(()))
                 }
-                HostProtocol::Acp if self.prompts.contains(&message["id"]) => {
+                StdioProtocol::Acp if self.prompts.contains(&message["id"]) => {
                     Some(match message.get("error") {
                         Some(error) => Err(error.to_string()),
                         None => Ok(()),
                     })
                 }
-                HostProtocol::Acp
+                StdioProtocol::Acp
                     if matches!(
                         message["method"].as_str(),
                         Some("session/update" | "session/request_permission")
@@ -974,7 +1006,7 @@ impl StdioState {
 
     fn absorb_line(&mut self, message: Value) {
         match self.protocol {
-            HostProtocol::ClaudeStreamJson => match message["type"].as_str() {
+            StdioProtocol::ClaudeStreamJson => match message["type"].as_str() {
                 Some("control_request") => {
                     if message["request"]["subtype"] == "can_use_tool" {
                         self.requests.push_back(message);
@@ -991,7 +1023,7 @@ impl StdioState {
                 }
                 _ => {}
             },
-            _ => {
+            StdioProtocol::Acp => {
                 let request = message.get("method").is_some() && message.get("id").is_some();
                 if request {
                     if message["method"] == "session/request_permission" {
@@ -1057,7 +1089,7 @@ pub(crate) struct HostedStdio {
 impl HostedStdio {
     fn connected(
         stream: UnixStream,
-        protocol: HostProtocol,
+        protocol: StdioProtocol,
         protocol_session: String,
     ) -> std::io::Result<(Self, HostHello)> {
         let mut reader = BufReader::new(stream.try_clone()?);
@@ -1070,8 +1102,8 @@ impl HostedStdio {
             .as_array()
             .ok_or_else(|| std::io::Error::other("the host did not send its current turns"))?;
         let (turns, prompts) = match protocol {
-            HostProtocol::ClaudeStreamJson => (turns.len(), Vec::new()),
-            _ => (0, turns.clone()),
+            StdioProtocol::ClaudeStreamJson => (turns.len(), Vec::new()),
+            StdioProtocol::Acp => (0, turns.clone()),
         };
         let hello_facts = HostHello {
             active: prompts
@@ -1181,7 +1213,7 @@ impl HostedStdio {
     /// so no turn is ever submitted without its record.
     pub(crate) fn create(
         harness: &str,
-        protocol: HostProtocol,
+        protocol: StdioProtocol,
         dir: &Path,
         cwd: &Path,
         spool: &Path,
@@ -1191,7 +1223,7 @@ impl HostedStdio {
         let key = format!("{harness}-{}", uuid::Uuid::now_v7());
         let socket = socket_path(dir, &key);
         let claude_id =
-            (protocol == HostProtocol::ClaudeStreamJson).then(|| uuid::Uuid::new_v4().to_string());
+            (protocol == StdioProtocol::ClaudeStreamJson).then(|| uuid::Uuid::new_v4().to_string());
         let (host, stream) = spawn_host(harness, &socket, cwd, spool, claude_id.as_deref())?;
         match Self::begin(
             harness,
@@ -1228,7 +1260,7 @@ impl HostedStdio {
     #[allow(clippy::too_many_arguments)]
     fn begin(
         harness: &str,
-        protocol: HostProtocol,
+        protocol: StdioProtocol,
         dir: &Path,
         key: &str,
         cwd: &Path,
@@ -1239,8 +1271,8 @@ impl HostedStdio {
     ) -> std::io::Result<(Self, SessionId)> {
         let (hosted, _) = Self::connected(stream, protocol, String::new())?;
         let native = match protocol {
-            HostProtocol::ClaudeStreamJson => claude_id.unwrap_or_default(),
-            _ => {
+            StdioProtocol::ClaudeStreamJson => claude_id.unwrap_or_default(),
+            StdioProtocol::Acp => {
                 hosted.call(
                     "initialize",
                     json!({"protocolVersion": 1, "clientCapabilities": {
@@ -1262,8 +1294,8 @@ impl HostedStdio {
             key,
             &Record {
                 session: session.to_string(),
-                protocol,
-                protocol_session: (protocol == HostProtocol::Acp).then_some(native),
+                protocol: protocol.host(),
+                protocol_session: (protocol == StdioProtocol::Acp).then_some(native),
                 started_by: started_by.clone(),
                 start_request: Some(start_request.to_owned()),
             },
@@ -1275,9 +1307,15 @@ impl HostedStdio {
     /// the delivery IDs whose ACP prompts were active at reattachment, and
     /// how many turns it was ever given.
     pub(crate) fn reattach(socket: &Path, record: &Record) -> std::io::Result<(Self, HostHello)> {
+        let protocol = StdioProtocol::of(record.protocol).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "{} is not a protocol a host relays",
+                record.protocol.as_str()
+            ))
+        })?;
         Self::connected(
             crate::socket::connect(socket)?,
-            record.protocol,
+            protocol,
             record.protocol_session.clone().unwrap_or_default(),
         )
     }
@@ -1328,7 +1366,7 @@ impl HostedStdio {
             ));
         }
         let written = match state.protocol {
-            HostProtocol::ClaudeStreamJson => state
+            StdioProtocol::ClaudeStreamJson => state
                 .write(&json!({
                     "type": "user",
                     "message": {"role": "user", "content": [{"type": "text", "text": text}]},
@@ -1339,13 +1377,13 @@ impl HostedStdio {
                     state.turns += 1;
                     true
                 }),
-            _ if !state.prompts.is_empty() => {
+            StdioProtocol::Acp if !state.prompts.is_empty() => {
                 state
                     .queued
                     .push_back((text.to_owned(), delivery.map(str::to_owned)));
                 Ok(false)
             }
-            _ => state.prompt(text, delivery).map(|()| true),
+            StdioProtocol::Acp => state.prompt(text, delivery).map(|()| true),
         };
         state.queue_changed();
         written.map_err(|error| SendFailure::Unknown(error.to_string()))
@@ -1365,8 +1403,8 @@ impl HostedStdio {
         let state = self.state.0.locked();
         let request = state.requests.front()?;
         let id = match state.protocol {
-            HostProtocol::ClaudeStreamJson => &request["request_id"],
-            _ => &request["id"],
+            StdioProtocol::ClaudeStreamJson => &request["request_id"],
+            StdioProtocol::Acp => &request["id"],
         };
         Some(id.as_str().map_or_else(|| id.to_string(), str::to_owned))
     }
@@ -1401,12 +1439,12 @@ impl HostedStdio {
     pub(crate) fn interrupt(&self) -> std::io::Result<()> {
         let mut state = self.state.0.locked();
         match state.protocol {
-            HostProtocol::ClaudeStreamJson => {
+            StdioProtocol::ClaudeStreamJson => {
                 let id = state.id();
                 state.write(&json!({"type": "control_request", "request_id": id,
                     "request": {"subtype": "interrupt"}}))
             }
-            _ => {
+            StdioProtocol::Acp => {
                 if state.prompts.is_empty() {
                     return Err(std::io::Error::other("no prompt is running"));
                 }
@@ -1457,13 +1495,13 @@ impl Drop for HostedStdio {
 /// or `allow_always` to approve, `reject_once` or `reject_always` to deny;
 /// with none of that kind, the request is cancelled).
 pub(crate) fn answer_message(
-    protocol: HostProtocol,
+    protocol: StdioProtocol,
     request: &Value,
     approve: bool,
     text: Option<&str>,
 ) -> Value {
     match protocol {
-        HostProtocol::ClaudeStreamJson => {
+        StdioProtocol::ClaudeStreamJson => {
             let response = if approve {
                 json!({"behavior": "allow", "updatedInput": request["request"]["input"]})
             } else {
@@ -1472,7 +1510,7 @@ pub(crate) fn answer_message(
             json!({"type": "control_response", "response": {"subtype": "success",
                 "request_id": request["request_id"], "response": response}})
         }
-        _ => {
+        StdioProtocol::Acp => {
             let kinds: &[&str] = if approve {
                 &["allow_once", "allow_always"]
             } else {

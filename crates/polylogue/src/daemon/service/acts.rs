@@ -1276,8 +1276,7 @@ pub(crate) fn send(
         // until the channel takes the delivery.
         let hosted = matches!(chosen, Some(Ok(Channel::Protocol | Channel::Inbox)));
         if !hosted {
-            let _claims = d.acts.claim_lock();
-            d.acts.take(vec![(delivery.clone(), ())]);
+            d.acts.claims().take(vec![(delivery.clone(), ())]);
         }
         let prepared = author(
             d,
@@ -1441,7 +1440,7 @@ fn claim(
     invocation: &Invocation,
     session: &SessionId,
 ) -> Result<Answer<ClaimedDeliveries>, Failure> {
-    let _claims = d.acts.claim_lock();
+    let mut claims = d.acts.claims();
     // The flag is lowered before the pending list is read: a delivery handed
     // to the hook after that read raises it again, whereas lowering after
     // the read would clear a flag raised in between and strand that delivery.
@@ -1459,7 +1458,7 @@ fn claim(
             return Err(failure);
         }
     };
-    let taken = d.acts.take(
+    let taken = claims.take(
         pending
             .into_iter()
             .map(polylogue_store::PendingAct::into_parts)
@@ -1469,7 +1468,7 @@ fn claim(
     if let Err(failure) = record_claims(d, invocation, &ids) {
         // Nothing reaches the hook; the claims go back for the next one.
         for id in &ids {
-            d.acts.release(id);
+            claims.release(id);
         }
         crate::mailbox::raise(d.acts.mail(), session).map_err(Failure::io)?;
         d.acts
@@ -1587,7 +1586,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
         };
         let pending: Vec<(String, ())> = pending
             .iter()
-            .filter(|item| !d.acts.handed_out(item.id()))
+            .filter(|item| !d.acts.claims().handed_out(item.id()))
             .map(|item| (item.id().to_owned(), ()))
             .collect();
         // A session the caught-up index does not know is missing; one it
@@ -1612,10 +1611,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     }
     drop(reader);
     for (session, state, pending) in stopped {
-        let taken = {
-            let _claims = d.acts.claim_lock();
-            d.acts.take(pending)
-        };
+        let taken = d.acts.claims().take(pending);
         let reason = format!("session_{}", state.map_or("missing", |s| s.as_str()));
         for (id, ()) in taken {
             if let Err(error) = outcome_event(
@@ -1923,7 +1919,7 @@ pub(crate) fn answer(
              or answer ahead with --standing for the same tool and input next time",
         ));
     }
-    let _claims = d.acts.claim_lock();
+    let _claims = d.acts.claims();
     let reader = d.reads.reader()?;
     // An answer known not to have been sent lets the next one through; a
     // delivered or unresolved one counts.
@@ -2140,12 +2136,12 @@ fn permission(
     // Concurrent permission hooks: only the first applies it, and its claim
     // is committed before the hook writes the decision.
     {
-        let _claims = d.acts.claim_lock();
-        if d.acts.take(vec![(id.clone(), ())]).is_empty() {
+        let mut claims = d.acts.claims();
+        if claims.take(vec![(id.clone(), ())]).is_empty() {
             return Ok(none());
         }
         if let Err(failure) = record_claims(d, invocation, std::slice::from_ref(&id)) {
-            d.acts.release(&id);
+            claims.release(&id);
             return Err(failure);
         }
     }
@@ -2556,7 +2552,7 @@ fn start_session(
     invocation: &Invocation,
     new: NewSession<'_>,
 ) -> Result<Result<FirstTurn, Failure>, Failure> {
-    use polylogue_model::live::channel::{HostProtocol, host_protocol};
+    use polylogue_model::live::channel::host_protocol;
     let protocol = match host_protocol(new.harness) {
         Ok(protocol) => protocol,
         Err(refusal) => {
@@ -2572,8 +2568,8 @@ fn start_session(
         })));
     }
     let failed = |e: std::io::Error| Failure::io(format!("{}: {e}", protocol.as_str()));
-    let (created, session) = match protocol {
-        HostProtocol::CodexAppServer => {
+    let (created, session) = match crate::hosting::StdioProtocol::of(protocol) {
+        None => {
             let hosted = d
                 .acts
                 .codex_for_act()
@@ -2594,10 +2590,10 @@ fn start_session(
                 };
             (Created::Codex(hosted), session)
         }
-        _ => {
+        Some(stdio) => {
             let (created, session) = crate::hosting::HostedStdio::create(
                 new.harness,
-                protocol,
+                stdio,
                 &d.acts.hosts,
                 new.cwd,
                 &d.acts.spool,

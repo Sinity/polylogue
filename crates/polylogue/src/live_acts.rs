@@ -455,6 +455,29 @@ pub(crate) struct Reattached {
     pub submitted: Option<u64>,
 }
 
+/// The set of deliveries handed out, held: one claim decides at a time.
+pub(crate) struct Claims<'a>(MutexGuard<'a, std::collections::BTreeSet<String>>);
+
+impl Claims<'_> {
+    /// Marks deliveries handed out; returns those not handed out before.
+    pub(crate) fn take<T>(&mut self, pending: Vec<(String, T)>) -> Vec<(String, T)> {
+        pending
+            .into_iter()
+            .filter(|(id, _)| self.0.insert(id.clone()))
+            .collect()
+    }
+
+    /// Gives a delivery back to the mailbox.
+    pub(crate) fn release(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    /// Whether a delivery was handed out.
+    pub(crate) fn handed_out(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+}
+
 /// Holds one request ID's act while it runs: a second call with the same
 /// request ID waits, then repeats what the first accepted.
 pub(crate) struct ActLock<'a> {
@@ -479,9 +502,8 @@ pub(crate) const INBOX_SEEN_WAIT: std::time::Duration = std::time::Duration::fro
 
 pub(crate) struct LiveActs {
     mail: PathBuf,
-    claims: Mutex<()>,
     /// Deliveries handed to a hook or a resumed run and not yet recorded:
-    /// never handed out again while the daemon runs.
+    /// never handed out again while the daemon runs ([`Claims`]).
     claimed: Mutex<std::collections::BTreeSet<String>>,
     /// Sessions with a resumed run in progress, each with the runs queued
     /// behind it: one resumed run per session at a time, in order.
@@ -492,7 +514,7 @@ pub(crate) struct LiveActs {
     acted: std::sync::Condvar,
     permission_hook: OnceLock<()>,
     /// Codex's app-server control socket.
-    codex: Mutex<PathBuf>,
+    codex: PathBuf,
     /// Whether it answers, as the status reader last found it.
     codex_reach: crate::live_events::CodexReach,
     /// The hosted sessions' records and host sockets.
@@ -506,7 +528,7 @@ pub(crate) struct LiveActs {
     inbox_seen_wait: Mutex<std::time::Duration>,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
-    reports: Mutex<std::sync::mpsc::Sender<Report>>,
+    reports: std::sync::mpsc::Sender<Report>,
     pub(crate) delivery_write_failures: AtomicU64,
     pub(crate) mailbox_failures: AtomicU64,
     pub(crate) host_reattachment_failures: AtomicU64,
@@ -531,16 +553,15 @@ impl LiveActs {
             hosts,
             spool,
             mail,
-            claims: Mutex::new(()),
             claimed: Mutex::new(std::collections::BTreeSet::new()),
             resuming: Mutex::new(BTreeMap::new()),
             hosted: Mutex::new(BTreeMap::new()),
             acting: Mutex::new(std::collections::BTreeSet::new()),
             acted: std::sync::Condvar::new(),
             permission_hook: OnceLock::new(),
-            codex: Mutex::new(codex_socket),
+            codex: codex_socket,
             codex_reach: crate::live_events::CodexReach::default(),
-            reports: Mutex::new(reports),
+            reports,
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
             host_reattachment_failures: AtomicU64::new(0),
@@ -550,7 +571,7 @@ impl LiveActs {
 
     /// Codex's app-server control socket.
     pub(crate) fn codex(&self) -> PathBuf {
-        self.codex.locked().clone()
+        self.codex.clone()
     }
 
     /// Claude Code's per-process registry directory.
@@ -601,14 +622,8 @@ impl LiveActs {
         }
     }
 
-    /// Points the Codex client at a fixture app-server.
-    #[cfg(test)]
-    pub(crate) fn set_codex(&self, socket: PathBuf) {
-        *self.codex.locked() = socket;
-    }
-
     fn report(&self, report: Report) -> bool {
-        self.reports.locked().send(report).is_ok()
+        self.reports.send(report).is_ok()
     }
 
     /// Ends the acts worker.
@@ -620,8 +635,10 @@ impl LiveActs {
         &self.mail
     }
 
-    pub(crate) fn claim_lock(&self) -> MutexGuard<'_, ()> {
-        self.claims.locked()
+    /// The deliveries handed out, held while a claim decides what to hand
+    /// out, so concurrent claims never take the same delivery.
+    pub(crate) fn claims(&self) -> Claims<'_> {
+        Claims(self.claimed.locked())
     }
 
     /// Waits until no act of `request` runs, then holds it.
@@ -637,33 +654,13 @@ impl LiveActs {
         }
     }
 
-    /// Marks deliveries handed out; returns those not handed out before.
-    /// Callers hold the claim lock.
-    pub(crate) fn take<T>(&self, pending: Vec<(String, T)>) -> Vec<(String, T)> {
-        let mut claimed = self.claimed.locked();
-        pending
-            .into_iter()
-            .filter(|(id, _)| claimed.insert(id.clone()))
-            .collect()
-    }
-
-    /// Gives a delivery back to the mailbox.
-    pub(crate) fn release(&self, id: &str) {
-        self.claimed.locked().remove(id);
-    }
-
     /// Makes a delivery claimable and tells the session's hook. It is
     /// released first: a claim running in between then takes it, and the
     /// flag raised after is harmless, whereas the other order lets that
     /// claim lower the flag and leaves the delivery pending with no flag.
     pub(crate) fn hand_to_hook(&self, id: &str, session: &SessionId) -> std::io::Result<()> {
-        self.release(id);
+        self.claims().release(id);
         crate::mailbox::raise(&self.mail, session)
-    }
-
-    /// Whether a delivery was handed out.
-    pub(crate) fn handed_out(&self, id: &str) -> bool {
-        self.claimed.locked().contains(id)
     }
 
     /// The oldest request a hosted session waits on, by its protocol's
@@ -758,21 +755,21 @@ impl LiveActs {
         if let HostedSession::Stdio(stdio) = &hosted {
             // A message that waited for the running prompt is recorded
             // when it is written, or `not_sent` when it is dropped.
-            let reports = self.reports.locked().clone();
+            let reports = self.reports.clone();
             stdio.on_sent(Arc::new(move |delivery: &str, sent| {
                 let _ = reports.send(Report::Sent {
                     delivery: delivery.to_owned(),
                     sent,
                 });
             }));
-            let reports = self.reports.locked().clone();
+            let reports = self.reports.clone();
             stdio.on_failed(Arc::new(move |delivery: &str, detail| {
                 let _ = reports.send(Report::Failed {
                     delivery: delivery.to_owned(),
                     detail,
                 });
             }));
-            let reports = self.reports.locked().clone();
+            let reports = self.reports.clone();
             let session = session.clone();
             stdio.on_queue(Arc::new(move |queued| {
                 let _ = reports.send(Report::Queued {
@@ -862,11 +859,13 @@ impl LiveActs {
                             crate::hosting::HostHello::default(),
                         )
                     }),
-                _ => crate::hosting::HostedStdio::reattach(
-                    &crate::hosting::socket_path(&self.hosts, &key),
-                    &record,
-                )
-                .map(|(hosted, hello)| (HostedSession::Stdio(hosted), hello)),
+                HostProtocol::ClaudeStreamJson | HostProtocol::Acp => {
+                    crate::hosting::HostedStdio::reattach(
+                        &crate::hosting::socket_path(&self.hosts, &key),
+                        &record,
+                    )
+                    .map(|(hosted, hello)| (HostedSession::Stdio(hosted), hello))
+                }
             };
             match hosted {
                 Ok((hosted, hello)) => {
@@ -998,9 +997,9 @@ impl LiveActs {
         if !self.report(Report::Resume(run, started)) {
             // Nothing runs: the messages go back to the mailbox, where they
             // are handled like any other.
-            self.release(&delivery);
+            self.claims().release(&delivery);
             while let Some(queued) = self.resume_finished(&session) {
-                self.release(&queued.delivery);
+                self.claims().release(&queued.delivery);
             }
             return Err("the daemon's resume worker is unavailable".into());
         }

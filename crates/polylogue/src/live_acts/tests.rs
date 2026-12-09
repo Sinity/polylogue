@@ -250,13 +250,13 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
         reports,
     );
     let session = SessionId::parse("claude-code:s1").unwrap();
-    acts.take(vec![("ping".to_owned(), ())]);
-    assert!(acts.handed_out("ping"));
+    acts.claims().take(vec![("ping".to_owned(), ())]);
+    assert!(acts.claims().handed_out("ping"));
     assert_eq!(
         acts.hand_to_hook("ping", &session).unwrap_err().kind(),
         std::io::ErrorKind::NotADirectory
     );
-    assert!(!acts.handed_out("ping"));
+    assert!(!acts.claims().handed_out("ping"));
     std::fs::remove_file(&mail).unwrap();
     acts.hand_to_hook("ping", &session).unwrap();
     assert!(crate::mailbox::raised(&mail, &session));
