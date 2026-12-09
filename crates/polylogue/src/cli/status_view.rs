@@ -10,7 +10,7 @@ use crate::protocol::status::{Answer, Notices, RunningSessions};
 use command_surface::TextStyle;
 use polylogue_model::missing::{stages, time_left};
 use polylogue_render::terminal::escape as clean;
-use polylogue_render::{count_words, short_duration};
+use polylogue_render::{count_words, duration};
 use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Priority;
 use polylogue_store::read::FileState;
@@ -54,7 +54,11 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
             " ".repeat(LABEL)
         };
         out.push_str(&label);
-        out.push_str(&view.cut_to(line, view.width.saturating_sub(LABEL)));
+        out.push_str(&polylogue_render::cut(
+            line,
+            view.width.saturating_sub(LABEL),
+            true,
+        ));
         out.push('\n');
     }
     let sections = [
@@ -146,7 +150,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
             let value = if (label == "RECENT" || label == "SLOW SQL") && view.whole_log {
                 line.clone()
             } else {
-                view.cut_to(line, view.width.saturating_sub(LABEL))
+                polylogue_render::cut(line, view.width.saturating_sub(LABEL), true)
             };
             out.push_str(&view.label(&padded));
             out.push_str(&value);
@@ -194,7 +198,10 @@ fn header(status: &Answer, view: &View<'_>) -> Vec<String> {
         format!("daemon {}", status.pid),
         format!(
             "up {}",
-            short_duration(i64::try_from(status.uptime_seconds).unwrap_or(i64::MAX) * 1000)
+            duration(
+                status.uptime_seconds.saturating_mul(1000),
+                polylogue_render::DurationUnit::Minute
+            )
         ),
         version,
         format!(
@@ -284,7 +291,13 @@ fn finished(stage: &Stage) -> String {
         (Some(started), Some(ended)) => ended.unix_ms().saturating_sub(started.unix_ms()),
         _ => 0,
     };
-    let mut words = format!("in {}", short_duration(seconds));
+    let mut words = format!(
+        "in {}",
+        duration(
+            u64::try_from(seconds).unwrap_or_default(),
+            polylogue_render::DurationUnit::Minute
+        )
+    );
     if let Some(unit) = stage.unit
         && stage.done > 0
     {
@@ -312,7 +325,10 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
     if let Some(seconds) = stalled {
         parts.push(view.warning_text(&format!(
             "no progress for {}",
-            short_duration((seconds * 1000.) as i64)
+            duration(
+                (seconds * 1000.) as u64,
+                polylogue_render::DurationUnit::Minute
+            )
         )));
     } else {
         if let Some(rate) = stage.per_second.filter(|rate| *rate > 0.) {
@@ -328,7 +344,13 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
                 let started = stage
                     .started
                     .map_or(0, |at| view.now_ms.saturating_sub(at.unix_ms()));
-                format!("no estimate yet (started {} ago)", short_duration(started))
+                format!(
+                    "no estimate yet (started {} ago)",
+                    duration(
+                        u64::try_from(started).unwrap_or_default(),
+                        polylogue_render::DurationUnit::Minute
+                    )
+                )
             }
             (None, _) => "rate varying, no estimate".into(),
         });
@@ -387,7 +409,16 @@ fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
             lines.push(format!(
                 "{} {}",
                 view.paint("1;36", "▸"),
-                view.bold(format!("{name}  {:>6}  {progress}", short_duration(since)).trim_end())
+                view.bold(
+                    format!(
+                        "{name}  {:>6}  {progress}",
+                        duration(
+                            u64::try_from(since).unwrap_or_default(),
+                            polylogue_render::DurationUnit::Minute
+                        )
+                    )
+                    .trim_end()
+                )
             ));
         }
     }
@@ -746,7 +777,12 @@ fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
                 };
                 let age = session
                     .since
-                    .map(|since| short_duration(view.now_ms.saturating_sub(since)))
+                    .map(|since| {
+                        duration(
+                            u64::try_from(view.now_ms.saturating_sub(since)).unwrap_or_default(),
+                            polylogue_render::DurationUnit::Minute,
+                        )
+                    })
                     .unwrap_or_default();
                 let mut detail = Vec::new();
                 if let Some(on) = session.waiting_on {
@@ -830,7 +866,11 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
                 |at| {
                     format!(
                         "last fired {} ago",
-                        short_duration(view.now_ms.saturating_sub(at.unix_ms()))
+                        duration(
+                            u64::try_from(view.now_ms.saturating_sub(at.unix_ms()))
+                                .unwrap_or_default(),
+                            polylogue_render::DurationUnit::Minute
+                        )
                     )
                 },
             );
@@ -1121,7 +1161,12 @@ fn unused(status: &Answer) -> Vec<String> {
 /// (stalled, marked, after [`STALLED_AFTER`]); under it the statements it
 /// has run for a few seconds, running time first since the SQL is cut.
 fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
-    let seconds = |seconds: f64| short_duration((seconds * 1000.) as i64);
+    let seconds = |seconds: f64| {
+        duration(
+            (seconds * 1000.) as u64,
+            polylogue_render::DurationUnit::Minute,
+        )
+    };
     let mut lines = Vec::new();
     // By default only the threads worth a look: no progress for a while, or
     // a long statement; `--details` lists every busy thread.
@@ -1321,56 +1366,6 @@ impl View<'_> {
             at.strftime("%-d %b %Y").to_string()
         }
     }
-
-    /// `line` cut to `columns` visible characters, color sequences kept;
-    /// the last column of a cut line holds `…`.
-    fn cut_to(&self, line: &str, columns: usize) -> String {
-        if strip(line).chars().count() <= columns {
-            return line.to_owned();
-        }
-        let mut visible = 0;
-        let mut out = String::new();
-        let mut chars = line.chars();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' {
-                out.push(c);
-                for c in chars.by_ref() {
-                    out.push(c);
-                    if c == 'm' {
-                        break;
-                    }
-                }
-            } else if visible + 1 < columns {
-                out.push(c);
-                visible += 1;
-            } else {
-                break;
-            }
-        }
-        out.push('…');
-        if self.style == TextStyle::Ansi {
-            out.push_str("\x1b[0m");
-        }
-        out
-    }
-}
-
-/// `text` without color sequences.
-fn strip(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c in chars.by_ref() {
-                if c == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Bytes in binary units.

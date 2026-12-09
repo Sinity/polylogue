@@ -69,7 +69,10 @@ pub(crate) fn render(detail: &LiveDetail, now: i64, zone: &jiff::tz::TimeZone) -
         if let Some(since) = view.since {
             state.push_str(&format!(
                 " for {}",
-                polylogue_render::short_duration(now - since)
+                polylogue_render::duration(
+                    u64::try_from(now - since).unwrap_or_default(),
+                    polylogue_render::DurationUnit::Minute
+                )
             ));
         }
         if view.process_alive == Some(false) {
@@ -89,7 +92,10 @@ pub(crate) fn render(detail: &LiveDetail, now: i64, zone: &jiff::tz::TimeZone) -
             format!(
                 "{} for {}",
                 c.tool,
-                polylogue_render::short_duration(now - c.at)
+                polylogue_render::duration(
+                    u64::try_from(now - c.at).unwrap_or_default(),
+                    polylogue_render::DurationUnit::Minute
+                )
             )
         }),
         "no tool call open",
@@ -120,11 +126,17 @@ fn process(p: &ProcessRow, now: i64) -> Process {
     let mut state = match (p.started_at, p.ended_at) {
         (_, Some(ended)) => format!(
             "ended {} ago",
-            polylogue_render::short_duration(now - ended)
+            polylogue_render::duration(
+                u64::try_from(now - ended).unwrap_or_default(),
+                polylogue_render::DurationUnit::Minute
+            )
         ),
         (Some(started), None) => format!(
             "running for {}",
-            polylogue_render::short_duration(now - started)
+            polylogue_render::duration(
+                u64::try_from(now - started).unwrap_or_default(),
+                polylogue_render::DurationUnit::Minute
+            )
         ),
         (None, None) => "running".to_owned(),
     };

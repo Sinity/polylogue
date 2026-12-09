@@ -309,7 +309,7 @@ fn caught_up_and_idle() {
         plain(&status, &[]),
         "\
 polylogue  ✓ up to date · checked 13:58, nothing new
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
+           daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
            search ready
@@ -435,7 +435,7 @@ fn a_group_recomputed_after_an_upgrade() {
         plain(&status, &[]),
         "\
 polylogue  ◐ computing titles, counts and transcript lines after the upgrade · about 12 min left
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
+           daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        computing titles, counts and transcript lines: their rules changed in this version
            #########.....................  30%  5,640 of 18,204 sessions · 18 sessions/s · about 12 min left
@@ -464,7 +464,7 @@ fn search_still_filling() {
         plain(&status, &[]),
         "\
 polylogue  ◐ search is filling: 210,000 texts not searchable yet · about 25 min left
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
+           daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
@@ -482,7 +482,7 @@ fn a_failing_source() {
         plain(&status, &[problem]),
         "\
 polylogue  ⚠ /home/op/.codex/sessions: cannot be read
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
+           daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
 "
@@ -513,7 +513,7 @@ fn a_stalled_stage() {
         plain(&status, &["parsing stored files: no progress for 14 min"]),
         "\
 polylogue  ⚠ parsing stored files: no progress for 14 min
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
+           daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        parsing stored files
            ############..................  40%  60,400 of 147,392 files · no progress for 14m
@@ -554,7 +554,7 @@ fn a_reply_without_figures_and_stages_to_come() {
         plain(&status, &["figures not read yet since the daemon started"]),
         "\
 polylogue  ◐ figures not read yet since the daemon started
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
+           daemon 4479 · up 17h 35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        opening
            ✓ opening the index    in 2s
@@ -576,16 +576,6 @@ fn numbers_and_bytes_read_as_words() {
     assert_eq!(percent(1000, 1000), "100%");
     assert_eq!(rate_words(0.5, Unit::Sessions), "0.5 sessions/s");
     assert_eq!(rate_words(2_400_000., Unit::Bytes), "2.4 MB/s");
-}
-
-#[test]
-fn a_long_line_is_cut_to_the_width_with_a_mark() {
-    let view = View {
-        width: 10,
-        ..view(TextStyle::Plain)
-    };
-    assert_eq!(view.cut_to("0123456789", 10), "0123456789");
-    assert_eq!(view.cut_to("0123456789abc", 10), "012345678…");
 }
 
 /// Archived text reaches the view escaped: a rule named with terminal

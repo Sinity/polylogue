@@ -67,15 +67,93 @@ use layout::visit_record;
 pub use layout::{layout_record, visit_document_root, visit_source_block};
 pub use polylogue_model::read::{Format, ReadError};
 
-/// `45s`, `7m`, `3h12m`, `2d4h`.
-pub fn short_duration(ms: i64) -> String {
-    let s = ms.max(0) / 1000;
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m", s / 60),
-        3600..86400 => format!("{}h{}m", s / 3600, s % 3600 / 60),
-        _ => format!("{}d{}h", s / 86400, s % 86400 / 3600),
+/// The finest unit a duration is shown in ([`duration`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationUnit {
+    /// Ages and waits in status and live listings: `45s`, `7m`, `3h 12m`.
+    Minute,
+    /// What a call or a run took: `850ms`, `12s`, `3m 43s`.
+    Second,
+}
+
+/// A duration as a person reads it: its largest unit and, when it is not
+/// zero, the next one, down to `finest` (`2d 4h`, `3h 12m`, `3m 43s`). A
+/// duration shorter than `finest` is shown in the next finer unit alone
+/// (`45s` at minutes, `850ms` at seconds). Every unit is floored, so a
+/// duration is never overstated.
+pub fn duration(ms: u64, finest: DurationUnit) -> String {
+    const UNITS: [(u64, &str); 5] = [
+        (86_400_000, "d"),
+        (3_600_000, "h"),
+        (60_000, "m"),
+        (1_000, "s"),
+        (1, "ms"),
+    ];
+    let finest = match finest {
+        DurationUnit::Minute => 2,
+        DurationUnit::Second => 3,
+    };
+    let major = UNITS[..=finest]
+        .iter()
+        .position(|(size, _)| ms >= *size)
+        .unwrap_or(finest + 1);
+    let (size, name) = UNITS[major];
+    let count = ms / size;
+    match UNITS.get(major + 1).filter(|_| major < finest) {
+        Some((minor_size, minor_name)) if ms % size / minor_size > 0 => {
+            format!("{count}{name} {}{minor_name}", ms % size / minor_size)
+        }
+        _ => format!("{count}{name}"),
     }
+}
+
+/// `text` cut to `cells` display cells. Colour sequences are kept and take
+/// no cells. With `ellipsis`, a cut text ends in `…` inside the width; a
+/// cut text that held colours ends by resetting them.
+pub fn cut(text: &str, cells: usize, ellipsis: bool) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut visible = 0;
+    let mut in_sequence = false;
+    for c in text.chars() {
+        match (in_sequence, c) {
+            (false, '\x1b') => in_sequence = true,
+            (true, 'm') => in_sequence = false,
+            (true, _) => {}
+            (false, c) => visible += c.width().unwrap_or(0),
+        }
+    }
+    if visible <= cells {
+        return text.to_owned();
+    }
+    let room = cells.saturating_sub(usize::from(ellipsis));
+    let (mut out, mut used, mut coloured) = (String::new(), 0, false);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            coloured = true;
+            out.push(c);
+            for c in chars.by_ref() {
+                out.push(c);
+                if c == 'm' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let width = c.width().unwrap_or(0);
+        if used + width > room {
+            break;
+        }
+        out.push(c);
+        used += width;
+    }
+    if ellipsis && cells > 0 {
+        out.push('…');
+    }
+    if coloured {
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 
 /// A count as a person reads it: every digit with thousands separators

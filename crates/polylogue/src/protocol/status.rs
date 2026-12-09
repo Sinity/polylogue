@@ -1,6 +1,6 @@
 //! Status answer types shared by discovery, transports and rendering.
 use command_surface::JsonSchema;
-use polylogue_render::short_duration;
+use polylogue_render::duration;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -473,7 +473,10 @@ impl RunningSessions {
                 .min();
             if let Some(since) = longest {
                 line.push(' ');
-                line.push_str(&short_duration(now_ms.saturating_sub(since)));
+                line.push_str(&duration(
+                    u64::try_from(now_ms.saturating_sub(since)).unwrap_or_default(),
+                    polylogue_render::DurationUnit::Minute,
+                ));
             }
         }
         line

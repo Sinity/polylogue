@@ -95,7 +95,7 @@ fn figure_value(figure: &Figure) -> Markup {
     };
     match (figure.value.value(), unit) {
         (Some(Value::Number(ms)), Some("ms")) if ms.is_u64() => {
-            html! { (crate::encode::duration_text(ms.as_u64().unwrap_or_default())) }
+            html! { (crate::duration(ms.as_u64().unwrap_or_default(), crate::DurationUnit::Second)) }
         }
         (Some(Value::Number(usd)), Some("USD")) => {
             match polylogue_model::money::nusd_from_usd(&usd.to_string()) {
@@ -443,12 +443,12 @@ fn item_markup(
                 None => { details { summary { (type_name) } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
             } },
             ItemKind::Indicator { indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, commands)?) } } },
-            ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { "… " (value(count)) " " (unit) ": " (why) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
+            ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { (crate::encode::omission(&crate::encode::value_text(count), unit, why)) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
             ItemKind::Card { card:c } => { (card(c, rendering)?) },
             ItemKind::Slot { slot } => { (page::slot(item, slot, rendering)?) },
             ItemKind::Raw { record } => { p { (&record.reference) " · " (&record.input) " · " (&record.media_type) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
             // A piece that starts inside a code fence or a table is read after the lines that opened it.
-            ItemKind::TextPiece { text,position,until,total,opens_inside } => { @if position.character > 0 { p class="fragment-position" { "… " (position.character) " characters of this text came before" } } div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } @if until < total { p class="fragment-position" { "… " (total - until) " more characters of this text follow" } } },
+            ItemKind::TextPiece { text,position,until,total,opens_inside } => { @if position.character > 0 { p class="fragment-position" { (crate::encode::text_came_before(position.character)) } } div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } @if until < total { p class="fragment-position" { (crate::encode::text_follows(total - until)) } } },
             ItemKind::Fragment { text,position,until,total } => { p class="fragment-position" { (crate::encode::fragment_heading(position, *until, *total)) } pre class="archived-text" { (crate::encode::fragment_text(text, position.character == 0)) } },
         } } },
     )
