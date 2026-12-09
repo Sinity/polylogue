@@ -206,9 +206,10 @@ fn malformed_and_unknown_fields_are_not_read_and_invent_no_facts() {
                 "response: Grok message is not a supplied string".to_owned(),
                 2
             ),
+            ("response: unknown role not-a-known-author".to_owned(), 1),
         ])
     );
-    assert_eq!(parsed.counts.skipped.values().sum::<u64>(), 1);
+    assert_eq!(parsed.counts.skipped.values().sum::<u64>(), 0);
     assert_eq!(
         parsed.output.events[0].event.data["warnings"],
         json!([

@@ -6,7 +6,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 2);
 
 mod identity;
 
@@ -267,19 +267,19 @@ impl Export {
                 );
                 continue;
             };
-            let role = match fields
+            let sender = fields
                 .str("sender")
-                .map(|sender| sender.trim().to_ascii_lowercase())
-                .as_deref()
-            {
+                .map(|sender| sender.trim().to_ascii_lowercase());
+            let role = match sender.as_deref() {
                 Some("human" | "user") => Role::User,
                 Some("assistant" | "grok") => Role::Assistant,
-                _ => {
+                other => {
                     sink.records.record(
                         "response",
-                        &RecordOutcome::skipped(
-                            "unrecognized Grok sender; authorship was not assigned",
-                        ),
+                        &RecordOutcome::unreadable(match other {
+                            Some(other) => format!("unknown role {other}"),
+                            None => "no sender".to_owned(),
+                        }),
                     );
                     continue;
                 }

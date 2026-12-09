@@ -232,9 +232,16 @@ fn messages_with_rfc3339_times_sort_by_those_times() {
 fn empty_objects_and_broken_items_are_accounted_for() {
     let mut no_role = msg("x", "user", 1.0, text(&["x"]));
     no_role["author"] = json!({});
-    let c = conv("c4", "n-x", vec![node("n-x", None, no_role)]);
+    let critic = msg("y", "critic", 2.0, text(&["y"]));
+    let c = conv(
+        "c4",
+        "n-y",
+        vec![node("n-x", None, no_role), node("n-y", Some("n-x"), critic)],
+    );
     let step = export(&[json!({}), json!({"id": "c5"}), c]);
-    assert_eq!(step.counts.records, 4);
+    assert_eq!(step.counts.records, 5);
+    // docs/capture.md: a role the reader does not know is an unreadable record.
+    assert_eq!(step.counts.unreadable["text: unknown role critic"], 1);
     assert_eq!(
         step.counts.skipped["conversation: empty object in the export"],
         1

@@ -4,7 +4,7 @@
     "66d53ea11ece4726957b8ffb192884469782398213fa0e7d1723558bf3eaf652"
   ],
   "aider": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,aider=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,aider=2",
     "d45d8b9e745b127f491ccc90d1ab03c74be904ed7a96684cf16436958c2f6bc7"
   ],
   "antigravity": [
@@ -20,15 +20,15 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=3,chatgpt=4,claude-ai=1,codex-cloud=1,gemini-app=1,grok=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=4,chatgpt=5,claude-ai=2,codex-cloud=1,gemini-app=1,grok=2,inline-bytes=1",
     "43ddbc62b95620f0bedef233ec0ffd44667946a6798a046e6f159a384bceb151"
   ],
   "chatgpt": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=4",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=5",
     "dbd313f396deeca36becede56cb1d4db8aa00b208538fafc34262ceea94b6403"
   ],
   "claude-ai": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=2,inline-bytes=1",
     "f4877d5e80658a6721269caf97696afefb0da091bc35830fe471af1a4b8bd87f"
   ],
   "claude-code": [
@@ -44,7 +44,7 @@
     "27ae0456023092a3d499b9990d3a91a86704b81e3cd6d9ba14a3a572bb2167a8"
   ],
   "claude-design": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=2,inline-bytes=1",
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
@@ -72,7 +72,7 @@
     "76a94ef6f23d015d8610c65383f273be5eac30b716ffc0dadacfc681bb8db7b5"
   ],
   "grok": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok=2",
     "9ba0a160492e0e98758a0fe848bce9558c789798c2e4adb1a4f2edc85b75c764"
   ],
   "grok-cli": [
@@ -80,11 +80,11 @@
     "3ce041d6cd908e0218919f480574b878589344270fab2f4ce36d6ed419278b0f"
   ],
   "hermes": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=1,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=2,row-dump=1",
     "a9ccd659130f9b2b17263e4c033a742b8eef034dee76ae846b16ccff19428865"
   ],
   "hermes-snapshot": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=1,hermes=1,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=2,row-dump=1",
     "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
   ],
   "hook-spool": [

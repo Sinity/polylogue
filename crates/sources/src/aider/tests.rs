@@ -1,4 +1,25 @@
 use super::*;
+
+/// docs/capture.md: a role the reader does not know makes its element
+/// unreadable; the other invocations are still read.
+#[test]
+fn an_unknown_role_makes_its_invocation_unreadable() {
+    let bytes = b"TO LLM 2026-01-01T10:00:00\n-------\nNARRATOR aside\nLLM RESPONSE 2026-01-01T10:00:01\nASSISTANT answer\nTO LLM 2026-01-01T10:00:02\n-------\nUSER first\nLLM RESPONSE 2026-01-01T10:00:03\nASSISTANT more\n";
+    let step =
+        crate::export::fixture::parse(&mut open(Path::new(HISTORY)).unwrap(), bytes).unwrap();
+    assert_eq!(
+        step.counts.unreadable,
+        std::collections::BTreeMap::from([("export item: unknown role NARRATOR".to_owned(), 1)])
+    );
+    assert_eq!(
+        step.output
+            .messages
+            .iter()
+            .map(|row| row.message.text())
+            .collect::<Vec<_>>(),
+        ["first", "more"]
+    );
+}
 #[test]
 fn request_snapshots_keep_new_messages_and_repeat_a_shared_prefix_once() {
     let bytes=b"TO LLM 2026-01-01T10:00:00\n-------\nSYSTEM instruction\n-------\nUSER first\nLLM RESPONSE 2026-01-01T10:00:01\nASSISTANT answer\nTO LLM 2026-01-01T10:00:02\n-------\nSYSTEM instruction\n-------\nUSER first\n-------\nASSISTANT answer\n-------\nUSER continue\nUSER second line\nLLM RESPONSE 2026-01-01T10:00:03\nASSISTANT more\n";

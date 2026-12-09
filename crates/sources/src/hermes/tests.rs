@@ -401,7 +401,10 @@ fn unknown_authorship_and_unreadable_times_remain_explicit_without_guesses() {
     assert!(parsed.output.messages[0].message.model.is_none());
     assert!(parsed.output.messages[0].message.at.is_none());
     assert!(parsed.output.sessions[0].started.is_none());
-    assert!(!parsed.counts.skipped.is_empty());
+    assert_eq!(
+        parsed.counts.unreadable.get("messages: unknown role alien"),
+        Some(&1)
+    );
     assert!(
         parsed
             .output

@@ -12,7 +12,7 @@ use std::path::Path;
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("aider", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("aider", 2);
 
 pub const ORIGIN: &str = "aider";
 pub const HISTORY: &str = ".aider.llm.history";
@@ -273,7 +273,7 @@ fn parse_messages(text: &str) -> Result<Vec<(LogRole, String)>, String> {
             "USER" => LogRole::User,
             "ASSISTANT" => LogRole::Assistant,
             "TOOL" | "FUNCTION" => LogRole::Tool,
-            _ => return Err(format!("unrecognized Aider role {name}")),
+            _ => return Err(format!("unknown role {name}")),
         };
         if current
             .as_ref()

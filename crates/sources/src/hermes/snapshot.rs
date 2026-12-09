@@ -2,7 +2,7 @@
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes-snapshot", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes-snapshot", 2);
 
 use crate::document::{Sink, message_id, time_of};
 use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
@@ -227,7 +227,7 @@ impl ExportParser for Snapshot {
                 Ok(result) => result,
                 Err(reason) => {
                     sink.records
-                        .record("messages", &RecordOutcome::skipped(reason));
+                        .record("messages", &RecordOutcome::unreadable(reason));
                     return Ok(());
                 }
             };

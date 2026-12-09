@@ -42,11 +42,20 @@ pub(super) fn active(row: &Json) -> Option<bool> {
     }
 }
 
-pub(super) fn seed(row: &Json) -> Option<String> {
-    match row.str("role")? {
-        "user" | "assistant" | "tool" | "system" => {}
-        _ => return None,
+/// A message row's role; a role this reader does not know makes the row
+/// unreadable.
+pub(super) fn role(row: &Json) -> Result<Role, String> {
+    match row.str("role") {
+        Some("user") => Ok(Role::User),
+        Some("assistant") => Ok(Role::Assistant),
+        Some("tool" | "system") => Ok(Role::System),
+        Some(other) => Err(format!("unknown role {other}")),
+        None => Err("no role".to_owned()),
     }
+}
+
+pub(super) fn seed(row: &Json) -> Option<String> {
+    role(row).ok()?;
     if let Some(seed) = native_seed(row) {
         return Some(seed);
     }
@@ -118,13 +127,8 @@ pub(super) fn parse(
     id: MessageId,
     session: SessionId,
     model: Option<String>,
-) -> Result<(Message, Diagnostics), &'static str> {
-    let role = match row.str("role") {
-        Some("user") => Role::User,
-        Some("assistant") => Role::Assistant,
-        Some("tool" | "system") => Role::System,
-        _ => return Err("unrecognized Hermes role; authorship was not assigned"),
-    };
+) -> Result<(Message, Diagnostics), String> {
+    let role = role(row)?;
     let mut diagnostics = Vec::new();
     let mut blocks = Vec::new();
     for field in ["content", "reasoning", "reasoning_content", "finish_reason"] {
