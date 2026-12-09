@@ -31,7 +31,7 @@ pub(crate) fn read_source_range(
     end: u64,
     expected: Option<FileFacts>,
 ) -> io::Result<(Vec<u8>, polylogue_store::source_read::FileSnapshot)> {
-    let mut file = File::open(path)?;
+    let mut file = open_source(path)?;
     let metadata = file.metadata()?;
     let facts = FileFacts::of(&metadata);
     if expected.is_some_and(|expected| facts != expected) {
@@ -63,6 +63,19 @@ pub(crate) fn check_source(file: &File, path: &Path, expected: FileFacts) -> io:
 
 fn source_changed(reason: &'static str) -> io::Error {
     io::Error::other(polylogue_store::StoreError::SourceChanged(reason))
+}
+
+/// Opens a source file that was found or compared earlier. One gone since
+/// (removed, or removed and being written again) is a changed source,
+/// looked at again, not a failure to read it.
+pub(crate) fn open_source(path: &Path) -> io::Result<File> {
+    File::open(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            source_changed("source file disappeared before reading")
+        } else {
+            error
+        }
+    })
 }
 
 /// Compare the opened file with exactly the archived prefix of `length`

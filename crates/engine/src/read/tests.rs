@@ -190,6 +190,20 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     assert!(read_source_range(&path, 0, facts.size, Some(facts)).is_err());
 }
 
+/// A file removed after it was compared, or removed and not yet written
+/// again, is a changed source to look at again, not a read failure.
+#[test]
+fn source_range_of_a_file_gone_since_planning_is_a_changed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native");
+    std::fs::write(&path, b"stored line\n").unwrap();
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let refused = read_source_range(&path, 0, facts.size, Some(facts))
+        .expect_err("a file gone since planning cannot be read");
+    assert!(crate::EngineError::from(refused).source_changed());
+}
+
 #[test]
 fn source_range_refuses_a_file_changed_since_planning() {
     let dir = tempfile::tempdir().unwrap();

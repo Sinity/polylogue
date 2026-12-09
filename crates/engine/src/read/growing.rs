@@ -21,7 +21,7 @@ impl FrozenFile {
         expected: FileFacts,
         staging: &Path,
     ) -> io::Result<Option<Self>> {
-        let source = File::open(path)?;
+        let source = super::open_source(path)?;
         let metadata = source.metadata()?;
         if FileFacts::of(&metadata) != expected {
             return Ok(None);
