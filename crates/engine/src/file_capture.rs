@@ -286,7 +286,7 @@ impl FileCapture {
             let (blob, files, record) = if matches!(self.framing, Framing::Export) {
                 let mut file = match &self.frozen {
                     Some(snapshot) => snapshot.open()?,
-                    None => std::fs::File::open(&self.path)?,
+                    None => read::open_source(&self.path)?,
                 };
                 if self.frozen.is_none() {
                     read::check_source(&file, &self.path, self.facts)?;
