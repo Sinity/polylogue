@@ -24,7 +24,7 @@ GitHub runs these jobs in parallel. On a pull request it runs `lint`, `nix` and 
 
 | Job | Command |
 |---|---|
-| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. |
+| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. On a pull request and a staging commit, `cargo xtask schema-history --base REV` checks that the recorded schema does not go back from master ([archive](archive.md#how-the-stored-layout-changes)). |
 | `test-build` | `cargo xtask test-archive FILE` builds the suite once. The checkout launcher test runs on this runner because it invokes Cargo. |
 | `test` | Nextest runs four hash partitions from that archive. |
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |

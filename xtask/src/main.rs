@@ -3,6 +3,7 @@ mod common_link;
 mod development;
 mod nix;
 mod prune;
+mod schema_history;
 mod selection;
 
 use clap::Parser;
@@ -91,6 +92,14 @@ enum Cli {
     /// build and xtask's own build do not use:
     /// master's saved build, before it is saved.
     PruneBuild,
+    /// Whether HEAD's recorded schema goes back from `--base`: the newest
+    /// recorded snapshot, or an archive file's format number or an index
+    /// group's rule version, lower than the base's. Retiring an old snapshot
+    /// does not.
+    SchemaHistory {
+        #[arg(long)]
+        base: String,
+    },
     /// Representative measurements of the shipped binary: population
     /// inventory, nested samples, workloads, paired comparison, profiles.
     Bench(Box<bench::Bench>),
@@ -469,6 +478,13 @@ fn main() -> ExitCode {
         Cli::Nix { base } => run("nix", &base.arguments(), |run| {
             nix_checks(run, base.reference()).map(drop)
         }),
+        Cli::SchemaHistory { base } => match schema_history::check(&base) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
         Cli::PruneBuild => run("prune-build", &[], |run| {
             let target = run.target_dir()?;
             run.step("prune", |run| {
