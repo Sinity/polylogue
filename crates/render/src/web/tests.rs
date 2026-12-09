@@ -436,9 +436,13 @@ fn a_reading_of_a_query_is_headed_by_the_question_as_asked() {
     let mut page = page();
     page.document.header.target = reference.clone();
     page.document.header.title = ValueState::NotApplicable;
+    page.document.header.kind = HeaderKind::Query {
+        query: "messages where \"rate limit\"".into(),
+    };
+    // The header names the question however the page was asked for.
     let request = RunnableRequest::new(
         "read",
-        json!({"selection": "messages where \"rate limit\"", "view": "transcript"}),
+        json!({"selection": reference, "view": "transcript"}),
         "synthetic",
     );
     let output = read(&page, &read_table(), &request, |_| Ok("/rows".into()))
@@ -459,19 +463,6 @@ fn a_reading_of_a_query_is_headed_by_the_question_as_asked() {
     );
     assert!(
         output.contains("<a href=\"/search\" data-go=\"s\" aria-current=\"page\">Search</a>"),
-        "{output}"
-    );
-    // Asked by its reference, the reading has no other words for it.
-    let request = RunnableRequest::new(
-        "read",
-        json!({"selection": reference, "view": "transcript"}),
-        "synthetic",
-    );
-    let output = read(&page, &read_table(), &request, |_| Ok("/rows".into()))
-        .unwrap()
-        .render(&maud::html! {});
-    assert!(
-        output.contains(&format!("<h1>{reference}</h1>")),
         "{output}"
     );
 }

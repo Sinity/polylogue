@@ -243,12 +243,29 @@ fn every_relationship_is_reachable_and_search_pages_keep_the_query() {
         )
         .await;
         let next = link(&body, "Next").expect("search continuation");
-        assert!(next.starts_with("/search?q=messages&cursor="));
+        // The link carries the columns the search asked for.
+        assert!(
+            next.starts_with("/search?q=messages&fields=%2Bmessages&fields=%2Bcost&cursor="),
+            "{next}"
+        );
         assert!(!body.contains("more: --cursor"));
         let (status, _, body) = send(&r, authed(get(&next)).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        // The page's line is the request it ran, from the cursor.
-        assert!(body.contains("polylogue --cursor "), "{body}");
+        // The page's line is the request it ran: the columns the search
+        // asked for, from the cursor.
+        let line = body
+            .split_once("<code id=\"page-command\">")
+            .unwrap()
+            .1
+            .split_once("</code>")
+            .unwrap()
+            .0;
+        assert!(line.starts_with("polylogue "), "{line}");
+        assert!(line.contains(" --cursor "), "{line}");
+        assert!(
+            line.contains("--fields '+messages' --fields '+cost'"),
+            "{line}"
+        );
         assert!(body.contains(" -- messages"), "{body}");
     });
 }

@@ -173,10 +173,7 @@ fn readme_examples_run_against_morrow() {
     // Only session #5 is in the repository the morrow remote names and
     // started on or after 2026-10-05 (expected.json examples 5 and 26).
     let recent = terminal.run(&env, &examples[3]);
-    assert_eq!(
-        listed_ids(&recent),
-        ["codex:01a20000-0005-7000-8000-000000000005"]
-    );
+    assert_eq!(listed_ids(&recent), ["codex:01a20000-0005"]);
     assert!(recent.contains("Review parser"), "{recent}");
 
     // The word "chrono" occurs in the sessions of README wording (#8), Date
@@ -184,18 +181,15 @@ fn readme_examples_run_against_morrow() {
     // match is the README question that is only about chrono.
     let hits = terminal.run(&env, &examples[4]);
     let mut ids = listed_ids(&hits);
-    assert_eq!(
-        ids[0], "claude-ai:0b9d4e6c-0008-4000-8000-000000000008",
-        "{hits}"
-    );
+    assert_eq!(ids[0], "claude-ai:0b9d4e6c", "{hits}");
     ids.sort();
     assert_eq!(
         ids,
         [
-            "chatgpt:68f0a1b2-0007-8000-8000-000000000007",
-            "claude-ai:0b9d4e6c-0008-4000-8000-000000000008",
-            "claude-code:7f3a2c10-0002-4000-8000-000000000002",
-            "claude-code:7f3a2c10-0004-4000-8000-000000000004",
+            "chatgpt:68f0a1b2",
+            "claude-ai:0b9d4e6c",
+            "claude-code:7f3a2c10-0002",
+            "claude-code:7f3a2c10-0004",
         ]
     );
 
