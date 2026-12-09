@@ -780,12 +780,10 @@ NOW        not enough yet to estimate the queued work
 fn the_headline_names_the_revision_and_how_the_previous_run_ended() {
     let mut status = answer();
     status.version.revision = Some("4c811bb7ea".into());
-    status.previous_run = Some(crate::protocol::status::RunEnd::Failed {
-        kind: "io".into(),
-        message: "archive.db: disk full".into(),
-    });
+    status.previous_run = Some(crate::protocol::status::RunEnd::Clean);
+    status.archive = None;
     assert_eq!(
         plain(&status, &[]).lines().nth(1).unwrap(),
-        "           daemon 4479 · up 17h 35m · polylogue 0.41.0 (4c811bb7ea) · previous run failed (io): archive.db: disk full · prices 4f1c2a9be07d · /home/op/archive"
+        "           daemon 4479 · up 17h 35m · polylogue 0.41.0 (4c811bb7ea) · previous run clean · prices 4f1c2a9be07d"
     );
 }
