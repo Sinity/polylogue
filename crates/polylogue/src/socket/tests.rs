@@ -94,6 +94,7 @@ fn an_already_published_socket_connects_on_the_first_attempt() {
     crate::client::wait_for_socket(
         &address(dir.path(), &path),
         Some(Instant::now() + Duration::from_secs(2)),
+        None,
     )
     .unwrap();
 }
@@ -106,7 +107,7 @@ fn waiting(
     let (done, result) = std::sync::mpsc::channel();
     let daemon = address(dir, path);
     std::thread::spawn(move || {
-        let _ = done.send(crate::client::wait_for_socket(&daemon, None));
+        let _ = done.send(crate::client::wait_for_socket(&daemon, None, None));
     });
     assert!(
         matches!(
@@ -150,10 +151,12 @@ fn socket_wait_times_out_at_its_deadline_and_returns_a_startup_failure_at_once()
     let dir = tempfile::tempdir().unwrap();
     let (_archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let path = dir.path().join("daemon.sock");
-    let error = crate::client::wait_for_socket(&address(dir.path(), &path), Some(Instant::now()))
-        .unwrap_err();
+    let error =
+        crate::client::wait_for_socket(&address(dir.path(), &path), Some(Instant::now()), None)
+            .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     drop(lock);
-    let error = crate::client::wait_for_socket(&address(dir.path(), &path), None).unwrap_err();
+    let error =
+        crate::client::wait_for_socket(&address(dir.path(), &path), None, None).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }

@@ -55,6 +55,7 @@ impl Address {
 fn when_ready<T>(
     daemon: &Address,
     deadline_ms: Option<i64>,
+    hang_up: Option<&HangUp>,
     mut call: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
     let mut told = false;
@@ -67,7 +68,7 @@ fn when_ready<T>(
                     eprintln!("polylogue: waiting for the daemon to finish opening the archive");
                     told = true;
                 }
-                wait_for_socket(daemon, until)?;
+                wait_for_socket(daemon, until, hang_up)?;
             }
             other => return other,
         }
@@ -78,8 +79,15 @@ fn when_ready<T>(
 /// The watches (the socket's runtime directory, and the archive's lock,
 /// whose closing wakes a client of a daemon that failed before it could
 /// publish its socket) are registered before connecting, so publication
-/// between the first failed connection and this wait cannot be lost.
-pub(crate) fn wait_for_socket(daemon: &Address, until: Option<Instant>) -> io::Result<()> {
+/// between the first failed connection and this wait cannot be lost. A
+/// caller that hangs up (`hang_up`) ends the wait at once with
+/// `Interrupted`, so a withdrawn request never reaches the daemon that
+/// starts later.
+pub(crate) fn wait_for_socket(
+    daemon: &Address,
+    until: Option<Instant>,
+    hang_up: Option<&HangUp>,
+) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let path = daemon.socket.as_path();
     if let Some(directory) = path.parent() {
@@ -87,7 +95,19 @@ pub(crate) fn wait_for_socket(daemon: &Address, until: Option<Instant>) -> io::R
     }
     let watch = crate::socket::Watch::new(path)?;
     watch.add_lock(&daemon.archive.root)?;
+    // Taken before the first look at whether the caller hung up, so a hang-up
+    // after that look wakes the poll.
+    let woken = hang_up.map(HangUp::wake).transpose()?;
+    let withdrawn = || {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the caller withdrew the request while the daemon was starting",
+        )
+    };
     loop {
+        if hang_up.is_some_and(HangUp::hung_up) {
+            return Err(withdrawn());
+        }
         let last_error = match crate::socket::connect(path) {
             Ok(_) => return Ok(()),
             Err(error) if is_down(&error) && daemon.archive.lock_held() => error.kind(),
@@ -110,10 +130,14 @@ pub(crate) fn wait_for_socket(daemon: &Address, until: Option<Instant>) -> io::R
                 }
                 None => None,
             };
-            let mut events = [PollFd::new(&watch, PollFlags::IN)];
+            let mut events = vec![PollFd::new(&watch, PollFlags::IN)];
+            events.extend(woken.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN)));
             match poll(&mut events, timeout.as_ref()) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
+            }
+            if hang_up.is_some_and(HangUp::hung_up) {
+                return Err(withdrawn());
             }
             if watch.changed()? {
                 break;
@@ -196,18 +220,36 @@ pub(crate) fn connection_deadline(
 pub(crate) struct HangUp {
     connection: Mutex<Option<UnixStream>>,
     done: std::sync::atomic::AtomicBool,
+    /// Signalled on hang-up, for a call still waiting for the daemon's socket.
+    woken: OnceLock<std::os::fd::OwnedFd>,
 }
 
 impl HangUp {
     pub(crate) fn hang_up(&self) {
-        self.done.store(true, std::sync::atomic::Ordering::Release);
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(woken) = self.woken.get() {
+            let _ = rustix::io::write(woken, &1u64.to_ne_bytes());
+        }
         if let Some(connection) = &*self.connection.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
     }
 
     fn hung_up(&self) -> bool {
-        self.done.load(std::sync::atomic::Ordering::Acquire)
+        self.done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The descriptor a hang-up makes readable.
+    fn wake(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd as _;
+        if self.woken.get().is_none() {
+            let fd = rustix::event::eventfd(
+                0,
+                rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+            )?;
+            let _ = self.woken.set(fd);
+        }
+        Ok(self.woken.get().expect("set above").as_fd())
     }
 
     fn watch(&self, connection: &UnixStream) -> io::Result<()> {
@@ -308,7 +350,9 @@ impl<'a> Exchange<'a> {
     /// opening the archive within the budget.
     pub(crate) fn connect(&self, daemon: &Address) -> io::Result<UnixStream> {
         let deadline = self.budget.map(crate::daemon::execution::deadline);
-        when_ready(daemon, deadline, || crate::socket::connect(&daemon.socket))
+        when_ready(daemon, deadline, self.hang_up, || {
+            crate::socket::connect(&daemon.socket)
+        })
     }
 
     /// [`Exchange::connect`], then the one answer; a deadline that passes,
@@ -318,7 +362,10 @@ impl<'a> Exchange<'a> {
             self.on(connection, refuse_events)
                 .map(|answer| answer.expect("a call without events runs to its answer"))
         });
-        answer_with_deadline(answer)
+        match answer {
+            Err(_) if self.hang_up.is_some_and(HangUp::hung_up) => Ok(cancelled()),
+            answer => answer_with_deadline(answer),
+        }
     }
 }
 
