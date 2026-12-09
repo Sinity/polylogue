@@ -88,6 +88,23 @@ struct Database {
 }
 
 impl ExportParser for Database {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let value: Json = serde_json::from_slice(raw).ok()?;
+            match Line::of(&value).ok()? {
+                // Only a response row states a time: its assistant message's.
+                Line::Row {
+                    table: "responses",
+                    row,
+                } => row
+                    .get("datetime_utc")
+                    .and_then(time::rfc3339)
+                    .map(crate::time::SourceTime::unix_ms),
+                _ => None,
+            }
+        }
+    }
+
     fn scan(
         &mut self,
         _input: &str,

@@ -288,3 +288,16 @@ fn listed_items_are_the_message_text_and_reasoning() {
         );
     }
 }
+
+#[test]
+fn a_message_states_its_creation_time_as_the_newest_time() {
+    let newest = OpenRouter::default().newest_time();
+    let message =
+        json!({"id": "msg-1-aaa", "type": "user", "createdAt": "2025-08-04T20:01:00.000Z"});
+    assert_eq!(
+        newest(&serde_json::to_vec(&message).unwrap()),
+        Some(1_754_337_660_000)
+    );
+    let untimed = json!({"id": "msg-2-bbb", "type": "user"});
+    assert_eq!(newest(&serde_json::to_vec(&untimed).unwrap()), None);
+}

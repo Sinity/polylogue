@@ -1871,8 +1871,10 @@ impl<'c> CompositionWork<'_, 'c> {
                         Ok(false)
                     },
                     |n, main| {
-                        Ok(text_sequence(tx, &standing[members[n]])?
-                            == text_sequence(tx, &standing[members[main]])?)
+                        // Two statements without text say nothing alike.
+                        let texts = text_sequence(tx, &standing[members[n]])?;
+                        Ok(!texts.is_empty()
+                            && texts == text_sequence(tx, &standing[members[main]])?)
                     },
                 )?
                 .expect("statements are not empty")

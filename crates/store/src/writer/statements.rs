@@ -218,14 +218,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
         false,
     ),
     statements(
-        "markup_annotation_link",
-        // The markup annotation that makes the reference.
-        PartOf,
-        &[],
-        None,
-        false,
-    ),
-    statements(
         "message_alias",
         // Names its own chain's later records resolve.
         ReadAsStated,
@@ -236,14 +228,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
     statements(
         "complete_export",
         // The newest message time a complete export holds.
-        ReadAsStated,
-        &[],
-        None,
-        true,
-    ),
-    statements(
-        "text_fragment_source",
-        // Where a text fragment was read.
         ReadAsStated,
         &[],
         None,
@@ -265,25 +249,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
         None,
         false,
     ),
-    statements(
-        "markup_annotation",
-        // Markup annotations; no parser states them yet.
-        ReadAsStated,
-        &[],
-        None,
-        false,
-    ),
-    ChainTable {
-        table: "attachment_binding",
-        input: "input",
-        input_by_id: true,
-        chain: "chain",
-        // Attachment bindings; nothing writes them yet.
-        kind: ReadAsStated,
-        sessions: &[],
-        item: None,
-        replaced_whole: true,
-    },
     statements(
         "chain_session_end",
         // Where a chain's messages of a session end.
@@ -349,7 +314,7 @@ impl ChainTable {
     /// The condition, over the table as `t`, that finds its rows in a
     /// scope: `?1` is the input's row and `?2` the chain, or null for
     /// every chain of the input.
-    fn in_scope(&self) -> String {
+    pub(crate) fn in_scope(&self) -> String {
         let input = if self.input_by_id {
             format!(
                 "t.{} = (SELECT id FROM input_key WHERE pk = ?1)",

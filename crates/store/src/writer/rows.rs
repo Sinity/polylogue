@@ -134,38 +134,25 @@ pub(crate) fn write_append(
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
-    // An export's activity time is the newest message time its deliveries
-    // state, its file's time until then; never later than when the export
-    // was read. The time is kept with the chain's parse, so the catch-up
-    // order can be computed again from the parses present. A step that
-    // starts the chain's parse over starts the time over too, whatever it
-    // delivers.
-    // An export whose scan found its newest time states that on every
-    // delivery; one whose records state none takes the newest message time
-    // its deliveries have stated so far.
-    let latest = p.delivery.and(
-        p.export_newest_at
-            .or_else(|| {
-                p.output
-                    .messages
-                    .iter()
-                    .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
-                    .max()
-            })
-            .map(|latest| {
-                source_commit
-                    .observed_at_ms
-                    .map_or(latest, |read| latest.min(read))
-            }),
-    );
-    if p.reset || latest.is_some() {
+    // An export's activity time is the newest time its whole scan found
+    // (its records' headers, else the messages it states), never later than
+    // when the export was read; its file's time until its first delivery.
+    // Every delivery carries the same time, so it is settled before any of
+    // the export's conversations is composed and ranks two exports of one
+    // conversation the same however their deliveries interleave. It is kept
+    // with the chain's parse, so the catch-up order can be computed again
+    // from the parses present.
+    if p.delivery.is_some() {
+        let stated = p.export_newest_at.map(|newest| {
+            source_commit
+                .observed_at_ms
+                .map_or(newest, |read| newest.min(read))
+        });
         tx.prepare_cached(
-            "UPDATE parse_state SET stated_activity_at =
-                 CASE WHEN ?4 THEN ?3 ELSE max(coalesce(stated_activity_at, ?3), ?3) END
-             WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT
-                 CASE WHEN ?4 THEN ?3 ELSE max(coalesce(stated_activity_at, ?3), ?3) END",
+            "UPDATE parse_state SET stated_activity_at = ?3
+             WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT ?3",
         )?
-        .execute(params![input_pk, chain, latest, p.reset])?;
+        .execute(params![input_pk, chain, stated])?;
         super::capture::take_in_stated_activity(tx, &b.input.id)?;
     }
     let mut attachment_faults = std::collections::BTreeMap::new();

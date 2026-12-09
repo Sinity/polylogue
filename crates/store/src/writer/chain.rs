@@ -179,7 +179,6 @@ fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result
             step,
             &step.prepared.messages,
             &step.prepared.documents,
-            &step.prepared.fragments,
             &step.prepared.events,
             &step.prepared.texts,
             &step.prepared.content,
@@ -205,12 +204,11 @@ fn read_append(reader: &mut BufReader<std::fs::File>) -> Result<Option<ParsePart
     let mut decoder = zstd::stream::read::Decoder::new(reader.take(size))?;
     let mut bytes = Vec::new();
     decoder.read_to_end(&mut bytes)?;
-    let StoredAppend(mut step, messages, documents, fragments, events, texts, content, released) =
+    let StoredAppend(mut step, messages, documents, events, texts, content, released) =
         crate::encoding::read_json(&bytes)?;
     step.prepared = batch::PreparedRows {
         messages,
         documents,
-        fragments,
         events,
         texts,
         content,
@@ -224,7 +222,6 @@ struct StoredAppend(
     ParsePart,
     Vec<PreparedMessage>,
     Vec<PreparedDocument>,
-    crate::writer::fragment::PreparedFragments,
     Vec<crate::encoding::PreparedEvent>,
     crate::text_rows::PreparedTexts,
     crate::content::Groups,

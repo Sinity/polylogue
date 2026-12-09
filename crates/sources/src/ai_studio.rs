@@ -289,6 +289,16 @@ static CHUNK_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for AiStudio {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let chunk: Json = serde_json::from_slice(raw).ok()?;
+            chunk
+                .get("createTime")
+                .and_then(time_of)
+                .map(crate::time::SourceTime::unix_ms)
+        }
+    }
+
     fn message_range(&self, message: &Message) -> Option<std::ops::Range<u64>> {
         (message.role == Role::System).then_some(0..self.state.length)
     }
@@ -968,6 +978,12 @@ static LISTING_FIELDS: Fields = Fields::new(
 );
 
 impl ExportParser for Listing {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // A listing entry states its file's creation time, not activity; it
+        // carries no messages.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         _input: &str,

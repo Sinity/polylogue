@@ -141,7 +141,8 @@ pub(super) fn message(
     // The single exception to "other groups come from a parse of the same
     // content": the model and the stop reason may come from a finished parse
     // of the same message in the same session whose text blocks are the
-    // content parse's text blocks, whatever its other blocks (a claude.ai
+    // content parse's text blocks, and there is text, whatever its other
+    // blocks (a claude.ai
     // export and the browser capture of the same response render tool and
     // file blocks differently, the text alike). A parse whose text is
     // shorter or other never gives a stop reason, so truncated text never

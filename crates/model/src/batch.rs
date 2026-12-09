@@ -169,9 +169,6 @@ pub struct MessageAttributes {
     /// Imported hook evidence remains declared, independent of local capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_injections: Vec<crate::injection::InjectionEvidence>,
-    /// Portable attachment claims are independent of receiving membership proof.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub declared_attachment_bindings: Vec<crate::attachment_binding::AttachmentBinding>,
     /// An explicit place in its session's reading order; byte ranges stay local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u64>,

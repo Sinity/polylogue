@@ -329,57 +329,86 @@ pub(crate) trait OrderedSummary {
     fn rest(_state: &mut Self::State) {}
 }
 
-/// Every fold's state, stored together: one read serves them all.
-#[derive(Default, Serialize, Deserialize)]
-pub(crate) struct States {
-    counts: <super::counts::Counts as OrderedSummary>::State,
-    inputs: <super::session::Inputs as OrderedSummary>::State,
-    span: <super::span::SessionSpan as OrderedSummary>::State,
-    values: <super::values::Values as OrderedSummary>::State,
-    title: <super::title::Title as OrderedSummary>::State,
-    links: <super::links::Links as OrderedSummary>::State,
-    live: <super::live::Live as OrderedSummary>::State,
+/// What a pass does with each ordered summary: [`States::each`] calls it
+/// once per summary, in the declared order.
+trait Visit {
+    fn visit<F: OrderedSummary>(&mut self, state: &mut F::State) -> Result<()>;
 }
 
-/// Each fold, applied to its part of [`States`].
-macro_rules! each_fold {
-    ($states:ident, $f:ident, $body:expr) => {{
-        {
-            type F = super::counts::Counts;
-            let $f = &mut $states.counts;
-            $body
+/// Declares the ordered summaries once: from this list follow their states
+/// stored together ([`States`], one read serves them all), the pass over
+/// them ([`States::each`]) and their declarations in [`super::ALL`]
+/// ([`DECLARED`]).
+macro_rules! ordered_summaries {
+    ($($field:ident: $summary:ty),* $(,)?) => {
+        /// Every ordered summary's state, stored together.
+        #[derive(Default, Serialize, Deserialize)]
+        pub(crate) struct States {
+            $($field: <$summary as OrderedSummary>::State,)*
         }
-        {
-            type F = super::session::Inputs;
-            let $f = &mut $states.inputs;
-            $body
+
+        impl States {
+            fn each(&mut self, visit: &mut impl Visit) -> Result<()> {
+                $(visit.visit::<$summary>(&mut self.$field)?;)*
+                Ok(())
+            }
         }
-        {
-            type F = super::span::SessionSpan;
-            let $f = &mut $states.span;
-            $body
+
+        /// The name and rule version of every ordered summary.
+        pub(super) const DECLARED: &[(&str, i64)] = &[
+            $((<$summary as OrderedSummary>::NAME, <$summary as OrderedSummary>::VERSION),)*
+        ];
+    };
+}
+
+ordered_summaries! {
+    counts: super::counts::Counts,
+    inputs: super::session::Inputs,
+    span: super::span::SessionSpan,
+    values: super::values::Values,
+    title: super::title::Title,
+    links: super::links::Links,
+    live: super::live::Live,
+}
+
+/// Steps every ordered summary over one row, noting the first that has to
+/// start the session again.
+struct Step<'r, 'c, 'o> {
+    row: &'r SessionRow,
+    cx: &'r Context<'c>,
+    out: &'o mut super::Output,
+    restart: Option<&'static str>,
+}
+
+impl Visit for Step<'_, '_, '_> {
+    fn visit<F: OrderedSummary>(&mut self, state: &mut F::State) -> Result<()> {
+        if let ResumeCheck::Restart = F::step(state, self.row, self.cx, self.out)? {
+            self.restart = self.restart.or(Some(F::NAME));
         }
-        {
-            type F = super::values::Values;
-            let $f = &mut $states.values;
-            $body
-        }
-        {
-            type F = super::title::Title;
-            let $f = &mut $states.title;
-            $body
-        }
-        {
-            type F = super::links::Links;
-            let $f = &mut $states.links;
-            $body
-        }
-        {
-            type F = super::live::Live;
-            let $f = &mut $states.live;
-            $body
-        }
-    }};
+        Ok(())
+    }
+}
+
+/// Settles every ordered summary's state before it is stored.
+struct Rest;
+
+impl Visit for Rest {
+    fn visit<F: OrderedSummary>(&mut self, state: &mut F::State) -> Result<()> {
+        F::rest(state);
+        Ok(())
+    }
+}
+
+/// Ends every ordered summary after the last row.
+struct End<'c, 'o> {
+    cx: &'c Context<'c>,
+    out: &'o mut super::Output,
+}
+
+impl Visit for End<'_, '_> {
+    fn visit<F: OrderedSummary>(&mut self, state: &mut F::State) -> Result<()> {
+        F::end(state, self.cx, self.out)
+    }
 }
 
 /// A state to store: the folds after the row `after`, the `rows`th of the
@@ -568,13 +597,14 @@ impl OrderedSummaryDriver<'_> {
                     state: settled_copy(&states)?,
                 });
             }
-            let mut restart = None;
-            each_fold!(states, state, {
-                if let ResumeCheck::Restart = F::step(state, &row, &cx, &mut output)? {
-                    restart = restart.or(Some(F::NAME));
-                }
-            });
-            if let Some(run_ordered_summaries) = restart {
+            let mut step = Step {
+                row: &row,
+                cx: &cx,
+                out: &mut output,
+                restart: None,
+            };
+            states.each(&mut step)?;
+            if let Some(run_ordered_summaries) = step.restart {
                 return Ok(Err(run_ordered_summaries));
             }
             rows += 1;
@@ -582,7 +612,7 @@ impl OrderedSummaryDriver<'_> {
             #[cfg(any(test, feature = "fixture"))]
             ROWS_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if sparse && rows % EVERY == 0 {
-                each_fold!(states, state, F::rest(state));
+                states.each(&mut Rest)?;
                 let keep = if (rows / EVERY).is_power_of_two() {
                     true
                 } else {
@@ -644,7 +674,10 @@ impl OrderedSummaryDriver<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .forget_after(session_pk, &after);
         }
-        each_fold!(states, state, F::end(state, &cx, &mut output)?);
+        states.each(&mut End {
+            cx: &cx,
+            out: &mut output,
+        })?;
         Ok(Ok(OrderedSummaryRun {
             after,
             output,
@@ -657,7 +690,7 @@ impl OrderedSummaryDriver<'_> {
 }
 
 fn rest(states: &mut States) -> Result<Vec<u8>> {
-    each_fold!(states, state, F::rest(state));
+    states.each(&mut Rest)?;
     Ok(serde_json::to_vec(states)?)
 }
 

@@ -173,3 +173,24 @@ fn a_bundle_must_start_with_its_manifest() {
     assert_eq!(manifest(first_message.as_slice()).unwrap_err(), REFUSAL);
     assert_eq!(manifest(&b""[..]).unwrap_err(), REFUSAL);
 }
+
+/// A message record states its message's time as the newest time; a record
+/// without a time, and one of another kind, state none.
+#[test]
+fn a_message_record_states_its_time_as_the_newest_time() {
+    let newest = Bundle.newest_time();
+    let mut record = message_record("timed", 1);
+    assert_eq!(
+        newest(&serde_json::to_vec(&Record::Message(Box::new(record.clone()))).unwrap()),
+        None
+    );
+    record.message.at = Some(polylogue_model::Timestamp::from_unix_ms(1_754_337_660_000).unwrap());
+    assert_eq!(
+        newest(&serde_json::to_vec(&Record::Message(Box::new(record))).unwrap()),
+        Some(1_754_337_660_000)
+    );
+    assert_eq!(
+        newest(&serde_json::to_vec(&Record::TextFragment(Box::new(fragment_record()))).unwrap()),
+        None
+    );
+}

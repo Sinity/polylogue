@@ -107,6 +107,16 @@ static MESSAGE: Fields = Fields::new(
 );
 
 impl ExportParser for Snapshot {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let message: Json = serde_json::from_slice(raw).ok()?;
+            message
+                .get("timestamp")
+                .and_then(crate::time::epoch_seconds)
+                .map(crate::time::SourceTime::unix_ms)
+        }
+    }
+
     fn scan(
         &mut self,
         _: &str,

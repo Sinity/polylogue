@@ -72,6 +72,11 @@ fn push_element(
 }
 
 impl ExportParser for History {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        // The history states no time per message; the parser sets none.
+        |_| None
+    }
+
     fn scan(
         &mut self,
         _input: &str,

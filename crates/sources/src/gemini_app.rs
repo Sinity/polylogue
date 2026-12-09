@@ -81,6 +81,13 @@ impl GeminiApp {
 }
 
 impl ExportParser for GeminiApp {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let cell = String::from_utf8_lossy(raw);
+            entry(&cell)?.at.map(crate::time::SourceTime::unix_ms)
+        }
+    }
+
     fn scan(
         &mut self,
         _input: &str,

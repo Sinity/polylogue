@@ -102,10 +102,22 @@ impl crate::export::ExportParser for Export {
 
     fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
         |raw| {
+            // The conversation's update or create time, else the newest
+            // time of a message in its mapping, as the messages read it.
+            #[derive(serde::Deserialize)]
+            struct Timed {
+                create_time: Option<Json>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Node {
+                message: Option<Timed>,
+            }
             #[derive(serde::Deserialize)]
             struct Header {
                 update_time: Option<Json>,
                 create_time: Option<Json>,
+                #[serde(default)]
+                mapping: std::collections::HashMap<String, Node>,
             }
             let header = serde_json::from_slice::<Header>(raw).ok()?;
             let at = header
@@ -119,6 +131,15 @@ impl crate::export::ExportParser for Export {
                     .and_then(crate::time::epoch_seconds)
             })
             .map(crate::time::SourceTime::unix_ms)
+            .or_else(|| {
+                header
+                    .mapping
+                    .values()
+                    .filter_map(|node| node.message.as_ref()?.create_time.as_ref())
+                    .filter_map(time_of)
+                    .map(crate::time::SourceTime::unix_ms)
+                    .max()
+            })
         }
     }
     fn order_key(&self, raw: &serde_json::value::RawValue) -> Vec<u8> {

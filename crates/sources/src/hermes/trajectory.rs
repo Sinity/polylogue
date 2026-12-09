@@ -114,6 +114,15 @@ fn descriptors(value: &Json) -> Json {
 }
 
 impl ExportParser for Trajectory {
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |raw| {
+            let step: Json = serde_json::from_slice(raw).ok()?;
+            step.get("timestamp")
+                .and_then(crate::time::rfc3339)
+                .map(crate::time::SourceTime::unix_ms)
+        }
+    }
+
     fn scan(
         &mut self,
         input: &str,

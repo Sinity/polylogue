@@ -116,14 +116,29 @@ impl crate::export::ExportParser for Export {
 
     fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
         |raw| {
+            // The conversation's update or create time, else the newest
+            // time of one of its messages.
+            #[derive(serde::Deserialize)]
+            struct Timed {
+                created_at: Option<Json>,
+            }
             #[derive(serde::Deserialize)]
             struct Header {
                 updated_at: Option<Json>,
                 created_at: Option<Json>,
+                #[serde(default)]
+                chat_messages: Vec<Timed>,
             }
             let header = serde_json::from_slice::<Header>(raw).ok()?;
             let at = header.updated_at.as_ref().and_then(time_of);
             at.or_else(|| header.created_at.as_ref().and_then(time_of))
+                .or_else(|| {
+                    header
+                        .chat_messages
+                        .iter()
+                        .filter_map(|m| m.created_at.as_ref().and_then(time_of))
+                        .max_by_key(|at| at.unix_ms())
+                })
                 .map(crate::time::SourceTime::unix_ms)
         }
     }

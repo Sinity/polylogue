@@ -6,7 +6,6 @@ use super::*;
 pub(crate) struct PreparedRows {
     pub(crate) messages: Vec<PreparedMessage>,
     pub(in crate::writer) documents: Vec<PreparedDocument>,
-    pub(in crate::writer) fragments: crate::writer::fragment::PreparedFragments,
     pub(in crate::writer) texts: crate::text_rows::PreparedTexts,
     pub(in crate::writer) events: Vec<crate::encoding::PreparedEvent>,
     /// The groups holding the messages' and events' content.
@@ -53,7 +52,7 @@ impl PreparedRows {
 
 impl PreparedRows {
     pub(in crate::writer) fn validate(&self, output: &Output) -> Result<()> {
-        self.fragments.validate(output)?;
+        crate::writer::fragment::validate(output)?;
         if !self.released {
             return Err(StoreError::Invalid("parse rows were not prepared".into()));
         }
@@ -196,10 +195,6 @@ impl ParsePart {
         let Ok(content) = content.finish() else {
             return;
         };
-        let Ok(fragments) = crate::writer::fragment::PreparedFragments::prepare(&self.output)
-        else {
-            return;
-        };
         let Ok(texts) = crate::text_rows::PreparedTexts::pack(
             self.output
                 .messages
@@ -219,7 +214,6 @@ impl ParsePart {
         self.prepared = PreparedRows {
             messages,
             documents,
-            fragments,
             texts,
             events,
             content,
