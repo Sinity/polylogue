@@ -105,9 +105,9 @@ enum IndexWriterMessage {
     /// The writer's senders have nothing more on the way
     /// ([`WriterSender::nothing_coming`]).
     NothingComing,
-    /// The copy of the index log into the index ended, having copied this
-    /// many frames in this time ([`log_copy`]).
-    LogCopied(u64, std::time::Duration),
+    /// The copy of the index log into the index ended, with what it did,
+    /// in this time ([`log_copy`]).
+    LogCopied(log_copy::Copied, std::time::Duration),
     /// Parsed rows of stored bytes, answered once committed when a caller
     /// waits for them.
     Batch(capture::ParsedGroup),
@@ -290,11 +290,21 @@ const REPLAY_GROUP_WAIT: std::time::Duration = std::time::Duration::from_millis(
 /// groups, their input bytes, and how long its first group has waited. A
 /// batch is one index transaction and, past
 /// [`crate::archive::LOG_RESTART_BYTES`] of log, one copy of that log into
-/// the index ([`crate::archive::restart_log`]), so a page many groups write is
+/// the index ([`crate::archive::copy_and_truncate_log`]), so a page many groups write is
 /// written to the log once per batch and copied once per batch.
 const BATCH_ROWS: usize = 200_000;
 const BATCH_BYTES: u64 = 512 << 20;
 const BATCH_AGE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The log a batch is expected to write before it commits, from its rows
+/// and the pages per row the batch before it wrote. A commit writes every
+/// page the batch changed that is still in the writer's cache, so without
+/// this a batch's log is the writer's page cache (a quarter of the memory
+/// budget, gigabytes on a large host): its commit then holds the writer for
+/// as long as writing that takes on a busy drive, and the copy after it
+/// copies as much. Rows of a large index touch more pages each (its keyed
+/// indexes are wide), so the bound is in pages, not rows.
+const BATCH_LOG_BYTES: u64 = 256 << 20;
 
 /// How long an open batch waits for the next message before it commits:
 /// with nothing arriving, nothing is gained by holding it.
@@ -548,6 +558,7 @@ impl IndexWriter {
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
+            log_per_row: 0.0,
             lost: (0, None),
             follow,
             published: Arc::clone(&queue.published),
@@ -945,6 +956,9 @@ struct IndexWriterThread {
     /// When the copy in progress was asked for. Until it ends, work nobody
     /// waits for is held back, so the log is not written while it is copied.
     copying: Option<std::time::Instant>,
+    /// The bytes of log per row the last batch with rows wrote
+    /// ([`BATCH_LOG_BYTES`]).
+    log_per_row: f64,
     /// Batches lost without a commit, and why the last one was.
     lost: (u64, Option<polylogue_model::Failure>),
 }
@@ -1014,9 +1028,13 @@ struct OpenBatch {
 }
 
 impl OpenBatch {
-    /// Whether it covers enough to commit.
-    fn full(&self) -> bool {
-        self.rows >= BATCH_ROWS || self.bytes >= BATCH_BYTES || self.started.elapsed() >= BATCH_AGE
+    /// Whether it covers enough to commit, with each of its rows expected
+    /// to write `log_per_row` bytes of log.
+    fn full(&self, log_per_row: f64) -> bool {
+        self.rows >= BATCH_ROWS
+            || self.bytes >= BATCH_BYTES
+            || self.rows as f64 * log_per_row >= BATCH_LOG_BYTES as f64
+            || self.started.elapsed() >= BATCH_AGE
     }
 
     /// Whether no group has come for [`BATCH_IDLE`]: messages that bring no
@@ -1081,7 +1099,7 @@ impl IndexWriterThread {
         });
         match committed {
             Ok(()) => {
-                record::committed(
+                let pages = record::committed(
                     &self.index,
                     started.elapsed(),
                     if batch.rows > 0 {
@@ -1091,6 +1109,7 @@ impl IndexWriterThread {
                     },
                 );
                 if batch.rows > 0 {
+                    self.log_per_row = (pages * self.page_bytes) as f64 / batch.rows as f64;
                     record::batch_ended(ended);
                 }
                 // The archive is followed between batches, in a transaction
@@ -1319,6 +1338,17 @@ impl IndexWriterThread {
             let mut rows = 0;
             let mut bytes = 0;
             let copying = self.copying.is_some();
+            // The rows this turn may take before the open batch's expected
+            // log reaches [`BATCH_LOG_BYTES`]; the first group is taken all
+            // the same.
+            let turn_rows = if self.log_per_row > 0.0 {
+                let batch_rows = self.batch.as_ref().map_or(0, |batch| batch.rows);
+                ((BATCH_LOG_BYTES as f64 / self.log_per_row) as usize)
+                    .saturating_sub(batch_rows)
+                    .min(ROWS_PER_TRANSACTION)
+            } else {
+                ROWS_PER_TRANSACTION
+            };
             let mut copied = None;
             // Nothing more was waiting when the turn's messages were taken.
             let mut drained = false;
@@ -1338,8 +1368,8 @@ impl IndexWriterThread {
                     held_back.push_back(m);
                     false
                 }
-                IndexWriterMessage::LogCopied(frames, time) => {
-                    copied = Some((frames, time));
+                IndexWriterMessage::LogCopied(done, time) => {
+                    copied = Some((done, time));
                     false
                 }
                 IndexWriterMessage::Assets(staged, reply) => {
@@ -1442,7 +1472,7 @@ impl IndexWriterThread {
             };
             if push(first, &mut held_back, &mut group, &mut rows, &mut bytes) {
                 let mut replay_deadline = None;
-                while rows < ROWS_PER_TRANSACTION && bytes < BYTES_PER_TRANSACTION {
+                while rows < turn_rows && bytes < BYTES_PER_TRANSACTION {
                     let replay = group
                         .iter()
                         .all(|part| part.replay && part.held && !part.sender_waits);
@@ -1483,9 +1513,20 @@ impl IndexWriterThread {
                     }
                 }
             }
-            if let Some((frames, time)) = copied {
+            if let Some((done, time)) = copied {
                 self.copying = None;
-                record::checkpointed(frames, time);
+                record::checkpointed(done.frames, time);
+                // Before the next write starts the wholly copied log over in
+                // place, it is truncated, unless a reader is still on it;
+                // with nothing committed since the copy, only the truncation
+                // is left to do ([`log_copy`]).
+                if done.whole()
+                    && self.index.is_autocommit()
+                    && crate::archive::log_bytes(1) == done.log
+                    && let Err(error) = log_copy::truncate_copied(&self.index)
+                {
+                    crate::log!(warning, "writer: truncating the index log: {error}");
+                }
             }
             if !group.is_empty() {
                 crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));
@@ -1582,7 +1623,7 @@ impl IndexWriterThread {
                     Some(Ended::Sender)
                 } else if batch.idle() {
                     Some(Ended::Idle)
-                } else if batch.full() {
+                } else if batch.full(self.log_per_row) {
                     Some(Ended::Full)
                 } else {
                     None

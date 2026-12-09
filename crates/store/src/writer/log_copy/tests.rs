@@ -29,22 +29,30 @@ fn write(writer: &Connection, rows: usize) {
         .unwrap();
 }
 
+fn log_size(dir: &tempfile::TempDir) -> u64 {
+    std::fs::metadata(dir.path().join("index.db-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
 /// The present contract of the index log's copy: with no reader it copies
-/// the whole log and the next commit starts the log over; a reader on an
-/// earlier state of the log stops it at what that reader sees, whether or
-/// not the copy waits, and the writer is never held: the log grows by every
-/// later commit until the reader ends, and is then copied whole and started
-/// over (docs/architecture.md, index commits).
+/// the whole log, which the writer then truncates, so the next commit
+/// appends to an empty file; a reader on an earlier state of the log stops it at what that
+/// reader sees, whether or not the copy waits, and the writer is never
+/// held: the log grows by every later commit until the reader ends, and is
+/// then copied whole and truncated (docs/architecture.md, index commits).
 #[test]
 fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
-    let (_dir, writer, reader, copier) = connections();
+    let (dir, writer, reader, copier) = connections();
     write(&writer, 50);
     let whole = copy(&copier, Duration::ZERO).unwrap();
     assert!(!whole.busy);
     assert!(whole.log > 0);
-    assert_eq!(whole.frames, whole.log);
+    assert!(whole.whole());
+    assert!(super::truncate_copied(&writer).unwrap());
+    assert_eq!(log_size(&dir), 0);
 
-    // The next commit writes the log from its start.
+    // The next commit appends to the empty log.
     write(&writer, 10);
     let restarted = copy(&copier, Duration::ZERO).unwrap();
     assert!(restarted.log < whole.log, "{restarted:?} after {whole:?}");
@@ -59,6 +67,7 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     let held = copy(&copier, Duration::ZERO).unwrap();
     assert!(held.busy);
     assert!(held.frames < held.log, "{held:?}");
+    assert!(!held.whole());
     // A copy that waits gives up when the wait ends, with the same result.
     let waited = copy(&copier, Duration::from_millis(50)).unwrap();
     assert_eq!(waited, held);
@@ -73,7 +82,87 @@ fn the_copy_takes_what_no_reader_holds_and_never_holds_the_writer() {
     let after = copy(&copier, Duration::ZERO).unwrap();
     assert!(!after.busy);
     assert_eq!((after.log, after.frames), (grown.log, grown.log));
-    write(&writer, 10);
-    let started_over = copy(&copier, Duration::ZERO).unwrap();
-    assert!(started_over.log < after.log, "{started_over:?}");
+    assert!(super::truncate_copied(&writer).unwrap());
+    assert_eq!(log_size(&dir), 0);
+}
+
+/// A reader on the latest state of the log lets the copy take the whole log
+/// but keeps the writer from truncating it; the log stays in place,
+/// readable, and is truncated once that reader has gone.
+#[test]
+fn a_wholly_copied_log_a_reader_is_on_is_truncated_once_it_has_gone() {
+    let (dir, writer, reader, copier) = connections();
+    write(&writer, 50);
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    let copied = copy(&copier, Duration::ZERO).unwrap();
+    assert!(!copied.busy);
+    assert_eq!(copied.frames, copied.log);
+    assert!(copied.whole(), "{copied:?}");
+    let size = log_size(&dir);
+    assert!(size > 0);
+    // While the reader stays, the writer's attempt leaves the log.
+    assert!(!super::truncate_copied(&writer).unwrap());
+    assert_eq!(log_size(&dir), size);
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 50);
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(super::truncate_copied(&writer).unwrap());
+    assert_eq!(log_size(&dir), 0);
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 50);
+}
+
+/// Pages the connection read from its files since the last call.
+#[allow(unsafe_code)]
+fn cache_misses(conn: &Connection) -> i32 {
+    let (mut current, mut highest) = (0, 0);
+    // SAFETY: the handle is the live connection's, borrowed for the call;
+    // SQLite writes two live int outputs.
+    let status = unsafe {
+        rusqlite::ffi::sqlite3_db_status(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+            &mut current,
+            &mut highest,
+            1,
+        )
+    };
+    assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+    current
+}
+
+/// The writer truncates the copied log on its own connection and keeps its
+/// page cache: a truncation by the copy's connection would rewrite the log's
+/// header under the writer, which then drops every page it holds.
+#[test]
+fn the_writer_keeps_its_page_cache_across_the_truncation() {
+    let (_dir, writer, _reader, copier) = connections();
+    writer.execute_batch("PRAGMA cache_size = -65536").unwrap();
+    write(&writer, 200);
+    let scan = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT sum(length(v)) FROM t", [], |r| r.get(0))
+            .unwrap()
+    };
+    scan(&writer);
+    cache_misses(&writer);
+    assert!(copy(&copier, Duration::ZERO).unwrap().whole());
+    assert!(super::truncate_copied(&writer).unwrap());
+    scan(&writer);
+    assert_eq!(cache_misses(&writer), 0);
+
+    // Truncated from the copy's connection instead, the writer reads the
+    // pages again.
+    write(&writer, 1);
+    scan(&writer);
+    cache_misses(&writer);
+    assert!(copy(&copier, Duration::ZERO).unwrap().whole());
+    assert!(super::truncate_copied(&copier).unwrap());
+    scan(&writer);
+    assert!(cache_misses(&writer) > 100);
 }

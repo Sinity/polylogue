@@ -246,8 +246,9 @@ impl TransactionMeter {
 
 /// An index transaction of the writer committed after `commit` of commit
 /// time: the pages it wrote to the log since the commit before it, whatever
-/// wrote them (parsed rows, summaries, search settles), are counted here.
-pub(super) fn committed(conn: &Connection, commit: Duration, wrote: Wrote) {
+/// wrote them (parsed rows, summaries, search settles), are counted here and
+/// returned.
+pub(super) fn committed(conn: &Connection, commit: Duration, wrote: Wrote) -> u64 {
     let pages = cache_writes(conn, true).unwrap_or(0);
     let mut record = RECORD.locked();
     record.transactions += 1;
@@ -256,6 +257,7 @@ pub(super) fn committed(conn: &Connection, commit: Duration, wrote: Wrote) {
     record.commits_by[wrote as usize] += 1;
     record.pages_written += pages;
     record.commit += commit;
+    pages
 }
 
 /// Records one content group decompression, when it runs on the writer or
