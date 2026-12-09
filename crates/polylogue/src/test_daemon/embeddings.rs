@@ -82,7 +82,10 @@ impl SyntheticProvider {
                 match listener.accept() {
                     Ok((peer, _)) => {
                         peer.set_nonblocking(false).unwrap();
-                        let request = serve_answer(peer, |request| {
+                        serve_answer(peer, |request| {
+                            // Kept before the answer is written: a caller
+                            // that has its answer finds its request here.
+                            kept.lock().unwrap().push(request.clone());
                             let inputs = request["input"].as_array().unwrap();
                             let texts: Vec<&str> =
                                 inputs.iter().map(|input| input.as_str().unwrap()).collect();
@@ -110,7 +113,6 @@ impl SyntheticProvider {
                                     .to_string(),
                             )
                         });
-                        kept.lock().unwrap().push(request);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(1))
