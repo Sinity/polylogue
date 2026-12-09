@@ -13,7 +13,7 @@ pub fn with_catalog(
     text: &str,
     catalog: &query_language::catalog::Catalog,
 ) -> Result<Query, QueryError> {
-    let parsed = query_language::parse::parse(text, catalog);
+    let parsed = crate::reads::parse(text, catalog);
     let mut query = parsed.map_err(|mut error| {
         if error.kind == query_language::ErrorKind::UnknownField
             && text

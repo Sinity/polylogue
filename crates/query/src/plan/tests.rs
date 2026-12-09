@@ -669,3 +669,61 @@ fn annotation_history_roots_bind_natural_references_to_the_stored_family_identit
         );
     }
 }
+
+/// How often preparing a query parses, binds and formats it: an ordinary
+/// query, one that splices a saved body, and a re-run of a stored object.
+#[test]
+fn preparing_a_query_reads_it_this_often() {
+    use crate::reads::counted;
+    let bindings = bindings();
+    let (ordinary, ordinary_reads) = counted(|| {
+        prepare("sessions where repo:morrow origin:codex", &bindings, |_| {
+            Ok(())
+        })
+        .unwrap()
+    });
+    let (_, spliced_reads) =
+        counted(|| prepare("query:project | group by origin", &bindings, |_| Ok(())).unwrap());
+    // A saved query named as a condition is bound in place from its body,
+    // which its definition parsed once; only the caller's text is parsed.
+    let clock = crate::time::Clock::new(
+        jiff::Timestamp::from_millisecond(1_790_000_000_000).unwrap(),
+        crate::time::DaySetting::new(
+            jiff::tz::TimeZone::UTC,
+            jiff::civil::Time::constant(4, 0, 0, 0),
+        )
+        .unwrap(),
+    );
+    let (_, relation_reads) = counted(|| {
+        prepare(
+            "sessions where query:project origin:codex",
+            &bindings,
+            |_| Ok(()),
+        )
+        .unwrap()
+        .bound(&crate::Options::fixture(clock, vec!["codex".into()]))
+        .unwrap()
+    });
+    assert_eq!(
+        relation_reads.parses, 1,
+        "saved condition: {relation_reads:?}"
+    );
+    let object = ordinary.query_object().unwrap();
+    let (_, rerun_reads) = counted(|| objects::rerun(&object).unwrap());
+    // An ordinary query is parsed once, bound before and after its values
+    // are resolved, and never formatted: its spans are the caller's. A
+    // spliced saved body comes parsed with its definition and the expanded
+    // tree is spelled once; a re-run parses its object's canonical text.
+    // Each format also parses inside the formatter. Upper bounds, so a
+    // change elsewhere that reads less does not fail this.
+    for (reads, most, what) in [
+        (ordinary_reads, (1, 2, 0), "ordinary"),
+        (spliced_reads, (3, 7, 2), "spliced"),
+        (rerun_reads, (2, 6, 2), "re-run"),
+    ] {
+        assert!(
+            reads.parses <= most.0 && reads.binds <= most.1 && reads.formats <= most.2,
+            "{what}: {reads:?}, at most {most:?}"
+        );
+    }
+}

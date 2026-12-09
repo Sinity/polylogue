@@ -137,7 +137,9 @@ impl Plan {
     pub fn expanded_query(&self) -> &BoundQuery {
         &self.expanded
     }
-    /// The canonical text addressed by the expanded tree.
+    /// The text the expanded tree's spans address: the caller's own, or,
+    /// when a saved source is spliced in, the expanded tree's canonical
+    /// text, which the parser spans.
     pub fn expanded_text(&self) -> &str {
         &self.expanded_text
     }
@@ -220,7 +222,7 @@ fn prepare_inner(
                     if let Source::Saved { condition, .. } = &mut source.source {
                         *condition = None;
                     }
-                    let source_text = query_language::format::format_query(&source, &catalog)
+                    let source_text = crate::reads::format(&source, &catalog)
                         .map_err(|e| QueryError::language(e, text))?;
                     let (_, schema) = options.output_metadata(&source_text)?;
                     let source = OutputSource::Saved {
@@ -239,22 +241,23 @@ fn prepare_inner(
         )?;
         normalize_references(&mut query, &options.origins)?;
 
-        let bound = query_language::bind::bind(&query, &catalog)
-            .map_err(|e| QueryError::language(e, text))?;
+        let bound =
+            crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
         let (mut query, typing) = bound.into_parts();
         values::normalize(&mut query, &typing)?;
         walk(&mut query, &mut |_| Ok(()), &mut |condition| {
             resolve(&mut condition.kind)
         })?;
         normalize_references(&mut query, &options.origins)?;
-        let resolved = query_language::bind::bind(&query, &catalog)
+        // Every AND, OR and set in the order the canonical text parses to,
+        // so every spelling of a query is one tree. The nodes keep the
+        // spans of the text the caller wrote, where refusals are placed.
+        query_language::format::canonicalize(&mut query, &catalog)
             .map_err(|e| QueryError::language(e, text))?;
-        let (mut resolved, typing) = resolved.into_parts();
-        values::check(&mut resolved, &typing)?;
-        // The immutable executable syntax keeps its own spans for later
-        // saved reads. Its spelling is independent of the live invocation.
-        let (original, original_text) =
-            spell_bound(&resolved, &catalog).map_err(|e| QueryError::language(e, text))?;
+        let original =
+            crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
+        values::check(&mut original.query().clone(), original.typing())?;
+        let original_text = text.to_owned();
         let mut identity = original.query().clone();
         for name in referenced_saved_names(&identity) {
             if identities.contains_key(&name) {
@@ -400,17 +403,10 @@ pub(crate) fn bind_spelled(
     expanded: &Query,
     catalog: &Catalog,
 ) -> Result<(BoundQuery, String), query_language::Error> {
-    let elaborated = query_language::bind::bind(expanded, catalog)?;
-    spell_bound(elaborated.query(), catalog)
-}
-
-fn spell_bound(
-    bound: &Query,
-    catalog: &Catalog,
-) -> Result<(BoundQuery, String), query_language::Error> {
-    let text = query_language::format::format_query(bound, catalog)?;
-    let parsed = query_language::parse::parse(&text, catalog)?;
-    Ok((query_language::bind::bind(&parsed, catalog)?, text))
+    let elaborated = crate::reads::bind(expanded, catalog)?;
+    let text = crate::reads::format(elaborated.query(), catalog)?;
+    let parsed = crate::reads::parse(&text, catalog)?;
+    Ok((crate::reads::bind(&parsed, catalog)?, text))
 }
 
 pub(crate) fn walk(

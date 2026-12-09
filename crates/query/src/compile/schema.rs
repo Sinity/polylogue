@@ -79,8 +79,8 @@ pub(crate) fn output_metadata(
     query: &Query,
     catalog: &Catalog,
 ) -> Result<(OutputSchema, OutputSchema), QueryError> {
-    let bound = query_language::bind::bind(query, catalog)
-        .map_err(|error| QueryError::language(error, ""))?;
+    let bound =
+        crate::reads::bind(query, catalog).map_err(|error| QueryError::language(error, ""))?;
     bound_output_metadata(&bound, catalog)
 }
 pub(crate) fn bound_output_metadata(

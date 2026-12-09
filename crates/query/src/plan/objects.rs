@@ -336,12 +336,14 @@ pub fn saved_query_bindings(
     let catalog = runtime_catalog(object)?;
     let mut saved = rerun_bindings(object, &catalog)?.saved;
     let id = object.id.to_string();
-    let syntax = query_language::format::format_query(&object.query, &catalog).map_err(language)?;
+    let syntax = crate::reads::format(&object.query, &catalog).map_err(language)?;
+    let parsed = crate::reads::parse(&syntax, &catalog).map_err(language)?;
     let (text, body) = (
         syntax.clone(),
         crate::SavedQueryBody::Available {
             object: Some(std::sync::Arc::new(object.clone())),
             syntax,
+            parsed: Some(std::sync::Arc::new(parsed)),
         },
     );
     saved.insert(
@@ -413,13 +415,14 @@ fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, Q
     let captured = std::sync::Arc::new(object.clone());
     for node in &object.definitions {
         let id = node.query_id.to_string();
-        let syntax =
-            query_language::format::format_query(&node.query, catalog).map_err(language)?;
+        let syntax = crate::reads::format(&node.query, catalog).map_err(language)?;
+        let parsed = crate::reads::parse(&syntax, catalog).map_err(language)?;
         let (text, body) = (
             syntax.clone(),
             crate::SavedQueryBody::Available {
                 object: Some(captured.clone()),
                 syntax,
+                parsed: Some(std::sync::Arc::new(parsed)),
             },
         );
         bindings.saved.insert(
@@ -509,7 +512,7 @@ fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, Q
 }
 fn expand(query: &Query, catalog: &Catalog, bindings: &Bindings) -> Result<Query, QueryError> {
     let (query, _) = crate::compile::source::expand_ast(query.clone(), bindings)?;
-    Ok(query_language::bind::bind(&query, catalog)
+    Ok(crate::reads::bind(&query, catalog)
         .map_err(language)?
         .into_query())
 }
@@ -533,7 +536,7 @@ fn check_node(
             "question identity, normal form and typed syntax disagree",
         ));
     }
-    let bound = query_language::bind::bind(query, &catalog).map_err(language)?;
+    let bound = crate::reads::bind(query, &catalog).map_err(language)?;
     let rebound = identity::normal_form(bound.query(), &catalog).map_err(language)?;
     let agrees = json::equal(&rebound, form);
     json::drop(rebound);
@@ -719,13 +722,15 @@ pub fn rerun_binding(
 pub fn rerun(object: &QueryObject) -> Result<Plan, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
-    let original = query_language::bind::bind(&object.query, &catalog).map_err(language)?;
+    // Read from its canonical text, so the parser spans the tree a re-run
+    // places refusals in; the stored tree's own spans are not read.
+    let text = crate::reads::format(&object.query, &catalog).map_err(language)?;
+    let parsed = crate::reads::parse(&text, &catalog).map_err(language)?;
+    let original = crate::reads::bind(&parsed, &catalog).map_err(language)?;
     let bindings = rerun_bindings(object, &catalog)?;
     let expanded = expand(original.query(), &catalog, &bindings)?;
 
     let (expanded, expanded_text) = bind_spelled(&expanded, &catalog).map_err(language)?;
-    let text =
-        query_language::format::format_query(original.query(), &catalog).map_err(language)?;
     Ok(Plan {
         saved_object: Some(object.clone()),
         original,
