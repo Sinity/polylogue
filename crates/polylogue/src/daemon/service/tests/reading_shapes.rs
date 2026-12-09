@@ -1243,6 +1243,161 @@ fn a_page_of_a_queried_session_costs_the_same_at_any_depth() {
     );
 }
 
+/// [`session_with_calls`] with every response priced: its cost and whether
+/// that cost is complete read every response of the session.
+fn priced_session_with_calls(dir: &std::path::Path, id: &str, calls: usize) {
+    let path = dir.join(format!("{id}.jsonl"));
+    session_with_calls(dir, id, calls);
+    let lines: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|text| {
+            let mut record: serde_json::Value = serde_json::from_str(text).unwrap();
+            if record["type"] == "assistant" {
+                record["message"]["model"] = "claude-opus-4-1".into();
+                record["message"]["usage"] = json!({
+                    "input_tokens": 1000, "output_tokens": 10,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                });
+            }
+            line(record)
+        })
+        .collect();
+    std::fs::write(path, lines).unwrap();
+}
+
+/// The first page of a session reading costs what the page holds, header
+/// included: figures that read every response of the session (its model,
+/// its cost, whether the cost is complete, the cost below it) are computed within the header's step
+/// allowance or deferred with the command that computes them, as a listing
+/// defers its count (docs/transcripts.md, the header). The first page of a
+/// session of 8,001 priced messages costs what the first page of one of 81
+/// costs and one deferred figure's allowance; with the deadline
+/// lifted every figure is computed.
+#[test]
+fn a_session_page_header_costs_the_same_at_any_length() {
+    const SHORT: &str = "1a1b2c3d-0000-4000-8000-000000000001";
+    const LONG: &str = "1e5f6a7b-0000-4000-8000-000000000008";
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            let dir = home.join(".claude/projects/-p");
+            priced_session_with_calls(&dir, SHORT, 40);
+            priced_session_with_calls(&dir, LONG, 4_000);
+        },
+        8_082,
+        2,
+    );
+    let read = |id: &str, limit: &polylogue_store::read::limit::ReadLimit| {
+        crate::test_answers::read(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"selection":format!("session:claude-code:{id}"),
+                       "steps":[{"verb":"read","budget":2000}]}),
+            )
+            .within(limit)
+            .answer(&d.daemon),
+        )
+    };
+    let figure = |page: &ReadPage, name: &str| {
+        page.document
+            .header
+            .figures
+            .iter()
+            .find(|figure| figure.name == name)
+            .cloned()
+            .unwrap()
+    };
+    let deferred = |page: &ReadPage| -> Vec<String> {
+        page.document
+            .header
+            .figures
+            .iter()
+            .filter(|figure| figure.is_deferred())
+            .map(|figure| figure.name.clone())
+            .collect()
+    };
+    let with_deadline = || {
+        polylogue_store::read::limit::ReadLimit::new(
+            std::time::Duration::from_secs(60),
+            Default::default(),
+        )
+    };
+
+    let short_limit = with_deadline();
+    let short = read(SHORT, &short_limit);
+    let long_limit = with_deadline();
+    let long = read(LONG, &long_limit);
+    assert_eq!(deferred(&short), Vec::<String>::new());
+    assert_eq!(
+        figure(&short, "cost_complete").value.value(),
+        Some(&json!(true))
+    );
+    // `model` and `subagent_cost` read every response too: the latter is
+    // zero for a session that spawned nothing only when its own cost is
+    // known.
+    assert_eq!(
+        deferred(&long),
+        ["model", "cost", "cost_complete", "subagent_cost"].map(str::to_owned)
+    );
+    // The summary's figures are never deferred.
+    assert_eq!(figure(&long, "messages").value.value(), Some(&json!(8001)));
+    assert_eq!(
+        figure(&long, "cost").value,
+        polylogue_model::read::ValueState::Unknown {
+            reason: Some(format!(
+                "deferred; compute it without a deadline: polylogue session:claude-code:{LONG} --fields cost --deadline none"
+            )),
+        }
+    );
+    // The terminal says what was deferred, as a listing says `count
+    // deferred`, and gives the command that computes it.
+    let mut bytes = Vec::new();
+    polylogue_render::encode_document(
+        &long.document,
+        polylogue_render::Format::Terminal,
+        polylogue_render::EncodeOptions {
+            commands: Some(crate::commands::declarations().as_ref()),
+            ..Default::default()
+        },
+        &mut bytes,
+    )
+    .unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = text.lines().skip(3).take(2).collect();
+    assert_eq!(
+        lines,
+        [
+            "8001 messages · 1 prompt · 4000 tool calls · cost deferred (subagent cost deferred)",
+            &format!(
+                "deferred: polylogue session:claude-code:{LONG} --fields model,cost,cost_complete,subagent_cost --deadline none"
+            ),
+        ],
+        "{text}"
+    );
+    // The first deferred figure spends its allowance and the rest nothing,
+    // whatever the session's length.
+    let (short_steps, long_steps) = (short_limit.sqlite_steps(), long_limit.sqlite_steps());
+    let allowances = 4 * polylogue_reading::FIGURE_STEPS;
+    assert!(
+        long_steps < 2 * short_steps + polylogue_reading::FIGURE_STEPS,
+        "the first page of 8,001 messages took {long_steps} SQLite steps, of 81 took {short_steps}"
+    );
+
+    let lifted = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
+    let whole = read(LONG, &lifted);
+    assert_eq!(deferred(&whole), Vec::<String>::new());
+    assert!(
+        lifted.sqlite_steps() > long_steps + allowances,
+        "computing every figure took {} SQLite steps, the bounded page {long_steps}",
+        lifted.sqlite_steps()
+    );
+    assert_eq!(
+        figure(&whole, "cost_complete").value.value(),
+        Some(&json!(true))
+    );
+}
+
 /// A query's reading heads itself with the question: the query's text in
 /// the header, and how many rows it has once a listing has counted them.
 /// Opened by the query's reference alone, the header still holds the text.

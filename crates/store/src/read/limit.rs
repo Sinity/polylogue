@@ -127,6 +127,9 @@ pub struct ReadLimit {
     /// When work the answer can go without must end: see [`Self::optional_until`].
     optional_until: Option<Instant>,
     steps: Arc<AtomicU64>,
+    /// The step count at which work run by [`Self::within_steps`] stops;
+    /// `u64::MAX` while none runs.
+    step_stop: Arc<AtomicU64>,
     stages: Arc<Mutex<ReadStages>>,
     statements: Arc<Mutex<Vec<StatementCost>>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
@@ -155,6 +158,7 @@ impl ReadLimit {
             optional_until: None,
             cancellation,
             steps: Arc::new(AtomicU64::new(0)),
+            step_stop: Arc::new(AtomicU64::new(u64::MAX)),
             stages: Default::default(),
             statements: Default::default(),
             scopes: Default::default(),
@@ -306,8 +310,42 @@ impl ReadLimit {
     /// [`Self::check`] from a progress handler, which runs every thousand
     /// SQLite steps.
     pub(crate) fn count_and_check(&self) -> Result<()> {
-        self.steps.fetch_add(1000, Ordering::Relaxed);
+        let steps = self.steps.fetch_add(1000, Ordering::Relaxed) + 1000;
+        if steps > self.step_stop.load(Ordering::Relaxed) {
+            return Err(StoreError::ReadDeadlineExceeded);
+        }
         self.check()
+    }
+
+    /// Runs work the answer can go without within `steps` more SQLite
+    /// steps of this request: `None` when it needed more, so that the
+    /// answer says it was deferred. With no deadline (the caller lifted
+    /// it) the work runs to its end. A deadline or cancellation reached
+    /// meanwhile is still the request's error.
+    pub fn within_steps<T, E>(
+        &self,
+        steps: u64,
+        work: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E>
+    where
+        E: From<StoreError>,
+    {
+        if self.deadline().is_none() {
+            return work().map(Some);
+        }
+        let stop = self.steps.load(Ordering::Relaxed).saturating_add(steps);
+        let outer = self.step_stop.fetch_min(stop, Ordering::Relaxed);
+        let result = work();
+        self.step_stop.store(outer, Ordering::Relaxed);
+        match result {
+            Ok(value) => Ok(Some(value)),
+            // This allowance, not an enclosing one, stopped the work.
+            Err(_) if stop < outer && self.steps.load(Ordering::Relaxed) > stop => {
+                self.check()?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Synchronous application work may open several readers sequentially.

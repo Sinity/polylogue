@@ -69,6 +69,41 @@ pub struct Figure {
     pub unit: Option<String>,
 }
 
+/// How a deferred figure's reason begins, as a listing says `count deferred`.
+const DEFERRED: &str = "deferred";
+
+impl Figure {
+    /// A figure of `session` left out because computing it reads more than
+    /// one page of a reading holds: unknown, with the command that computes
+    /// it without a deadline.
+    pub fn deferred(name: &str, session: &SessionId) -> Self {
+        Self {
+            name: name.to_owned(),
+            value: ValueState::Unknown {
+                reason: Some(format!(
+                    "{DEFERRED}; compute it without a deadline: {}",
+                    deferred_figures_command(session, &[name])
+                )),
+            },
+            unit: None,
+        }
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        matches!(&self.value, ValueState::Unknown { reason: Some(reason) } if reason.starts_with(DEFERRED))
+    }
+}
+
+/// The command that computes the named figures of `session` without a
+/// deadline.
+pub fn deferred_figures_command(session: &SessionId, fields: &[&str]) -> String {
+    format!(
+        "polylogue {} --fields {} --deadline none",
+        crate::command::shell_quote(&format!("session:{session}")),
+        fields.join(",")
+    )
+}
+
 /// One admitted invocation. Transports derive their forms when presenting it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
