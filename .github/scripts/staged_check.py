@@ -58,9 +58,11 @@ def checked_run(repository, master_sha, master_tree):
 
     # Only look back far enough to find a recent queue run. A missing run,
     # commit, or attempt is always safe to handle by checking master again.
+    # GitHub's status=success filter leaves out some successful runs, so the
+    # conclusion is checked here, on the run and on its attempt.
     runs = api(
         f"{root}/actions/workflows/check.yml/runs",
-        "event=workflow_dispatch", "status=success", "per_page=12",
+        "event=workflow_dispatch", "per_page=30",
     )
     for run in runs["workflow_runs"]:
         identity = staging_identity(run, repository)
