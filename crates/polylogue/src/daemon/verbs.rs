@@ -97,28 +97,32 @@ macro_rules! verbs {
             }
         }
 
-        /// The verbs an MCP tool offers, in the order of the verb table,
-        /// each with the smallest tool that may run it.
-        pub fn offered_over_mcp() -> Vec<(&'static str, ToolAccess)> {
-            [$((<$verb as Verb>::NAME, <$verb as Verb>::ACCESS, <$verb as Verb>::NEEDS_A_PERSON),)+]
-                .into_iter()
-                .filter(|(_, _, person)| !person)
-                .map(|(name, access, _)| (name, access))
-                .collect()
-        }
-
-        /// Every verb's declaration, in the order of the verb table.
+        /// Every verb's declaration, in the order of the verb table: its
+        /// fields, the access a line holding it needs, and whether an
+        /// agent's tool offers it.
         pub fn declarations() -> StepDeclarations {
-            fn declare<A: DeserializeOwned + JsonSchema>(steps: &mut StepDeclarations, verb: &str) {
+            fn declare<A: DeserializeOwned + JsonSchema>(
+                steps: &mut StepDeclarations,
+                verb: &str,
+                access: ToolAccess,
+                needs_a_person: bool,
+            ) {
                 steps
                     .declare::<A>(
                         verb,
+                        access.surface(),
                         crate::commands::arguments::from_schema(&schemars::schema_for!(A), false),
                     )
+                    .and_then(|()| if needs_a_person { steps.person_only(verb) } else { Ok(()) })
                     .unwrap_or_else(|failure| panic!("{verb}: {}", failure.message));
             }
             let mut steps = StepDeclarations::default();
-            $(declare::<$step>(&mut steps, <$verb as Verb>::NAME);)+
+            $(declare::<$step>(
+                &mut steps,
+                <$verb as Verb>::NAME,
+                <$verb as Verb>::ACCESS,
+                <$verb as Verb>::NEEDS_A_PERSON,
+            );)+
             steps.cli_selection("selection", "references")
         }
     };

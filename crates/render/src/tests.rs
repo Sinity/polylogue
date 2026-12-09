@@ -13,9 +13,11 @@ pub(crate) fn read_commands() -> &'static OperationDeclarations {
         builder
             .declare_tool(ToolFamily {
                 name: "read".into(),
+                access: command_surface::Access::Read,
                 description: "Read a synthetic record".into(),
                 open_world: false,
                 idempotent: true,
+                destructive: true,
             })
             .unwrap();
         let mut spec =

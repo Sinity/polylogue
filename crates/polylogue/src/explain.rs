@@ -152,19 +152,12 @@ fn summary() -> String {
     // The cheatsheet of docs/terminal.md#help: one screen, the verbs grouped
     // by what they do (a verb only a person runs, `pick`, looks), the
     // commands and built-in saved queries from their tables.
-    let offered = crate::daemon::verbs::offered_over_mcp();
     let verbs = crate::daemon::verbs::declarations();
     let group = |access: ToolAccess| {
         verbs
             .verbs()
             .iter()
-            .filter(|verb| {
-                offered
-                    .iter()
-                    .find(|(name, _)| *name == verb.verb())
-                    .map_or(ToolAccess::Read, |(_, needed)| *needed)
-                    == access
-            })
+            .filter(|verb| verb.access() == access.surface())
             .map(typed_form)
             .collect::<Vec<_>>()
             .join("   ")

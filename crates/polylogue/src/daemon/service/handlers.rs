@@ -8,7 +8,6 @@ use super::{
 };
 use crate::brief::BriefRequest;
 use crate::cli::print;
-use crate::commands::ToolAccess;
 use crate::daemon::handler::{
     Call, ConnectionClass, DeadlineAnswer, Operation, Policy, ReadTimeLimit,
 };
@@ -35,7 +34,7 @@ impl Operation for RebuildIndex {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
             lane: ConnectionClass::Background,
-            ..Policy::write(ToolAccess::Write)
+            ..Policy::WRITE
         })
     }
 
@@ -417,11 +416,11 @@ impl Operation for Import {
     /// started, shown or awaited like any other request.
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(if arguments.provider().is_some() {
-            Policy::write(ToolAccess::Act)
+            Policy::WRITE
         } else {
             Policy {
                 lane: ConnectionClass::Background,
-                ..Policy::write(ToolAccess::Write)
+                ..Policy::WRITE
             }
         })
     }
@@ -625,7 +624,7 @@ impl Operation for Setting {
     type Reply = protocol::setting::Answer;
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(if setting_writes(arguments) {
-            Policy::write(ToolAccess::Write)
+            Policy::WRITE
         } else {
             Policy::READ
         })
@@ -696,15 +695,12 @@ pub(crate) struct Embed;
 impl Operation for Embed {
     type Arguments = protocol::embed::Arguments;
     type Reply = crate::embeddings::Answer;
-    /// The act tool runs it: a confirmed build spends on a paid provider.
+    /// A confirmed build writes vectors; a preview reads.
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(if arguments.yes {
-            Policy::write(ToolAccess::Act)
+            Policy::WRITE
         } else {
-            Policy {
-                access: ToolAccess::Act,
-                ..Policy::READ
-            }
+            Policy::READ
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
@@ -818,7 +814,7 @@ impl Operation for DeliveryEvent {
     type Arguments = DeliveryEventArguments;
     type Reply = Value;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
-        Ok(Policy::write(ToolAccess::Write))
+        Ok(Policy::WRITE)
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
         Ok(delivery_event(
@@ -841,7 +837,7 @@ impl Operation for SelectionNote {
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
             bound: ReadTimeLimit::Whole,
-            ..Policy::write(ToolAccess::Write)
+            ..Policy::WRITE
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
@@ -968,7 +964,7 @@ impl Operation for Recompute {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
             lane: ConnectionClass::Background,
-            ..Policy::write(ToolAccess::Write)
+            ..Policy::WRITE
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {
@@ -1017,7 +1013,7 @@ impl Operation for Reparse {
         Ok(Policy {
             bound: ReadTimeLimit::CallerOnly,
             lane: ConnectionClass::Background,
-            ..Policy::write(ToolAccess::Write)
+            ..Policy::WRITE
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {

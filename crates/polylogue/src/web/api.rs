@@ -130,8 +130,8 @@ fn body_request(
     Ok((request, caller))
 }
 
-/// A GET runs only what reads and leaves the archive unchanged, as its
-/// policy says.
+/// A GET runs only what needs read access, as the declarations say, and
+/// leaves the archive unchanged, as its policy says.
 pub(super) fn get_request(
     c: &Command,
     pairs: &[(String, String)],
@@ -150,7 +150,9 @@ pub(super) fn get_request(
         polylogue_model::authorship::Channel::Web,
     )
     .map_err(|failure| failure.error)?;
-    if !policy.takes_get() {
+    let reads = crate::commands::declarations().request_access(&request)
+        == Some(command_surface::Access::Read);
+    if !reads || policy.changes_archive {
         return Err(Failure::new(
             FailureKind::BadRequest,
             format!("use POST /api/v1{}", c.http_path()),

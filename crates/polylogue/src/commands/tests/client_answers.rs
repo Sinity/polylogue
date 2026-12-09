@@ -164,17 +164,16 @@ fn http_answer(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let arguments = Value::Object(arguments);
-    // A request the daemon refuses off the command line still goes as a read.
-    let access =
-        crate::daemon::handler::policy(c, &arguments, polylogue_model::authorship::Channel::Mcp)
-            .map_or(crate::commands::ToolAccess::Read, |policy| policy.access);
+    let reads = crate::commands::declarations().request_access(
+        &command_surface::RunnableRequest::new(c.name, arguments.clone(), request_id),
+    ) == Some(command_surface::Access::Read);
     let pairs = [
         format!("operation={}", encoded(c.name)),
         format!("arguments={}", encoded(&arguments.to_string())),
         format!("request_id={}", encoded(request_id)),
     ];
     let uri = format!("/api/v1{}?{}", c.http_path(), pairs.join("&"));
-    let (request, body) = if access > crate::commands::ToolAccess::Read {
+    let (request, body) = if !reads {
         let body =
             serde_json::json!({"operation":c.name,"arguments":arguments,"request_id":request_id});
         (
@@ -504,14 +503,8 @@ fn every_client_answers_the_same_request_identically() {
         let (c, values) = parse_line(&argv).unwrap();
         let cli_position = read_position(&w);
         let (cli, cli_exit) = cli_answer(&w, &argv, &request_id);
-        let owned = crate::daemon::handler::policy(
-            c,
-            &values.request.arguments,
-            polylogue_model::authorship::Channel::Mcp,
-        )
-        .unwrap()
-        .access
-            > crate::commands::ToolAccess::Read;
+        let owned = crate::commands::declarations().request_access(&values.request)
+            > Some(command_surface::Access::Read);
         let stored = |id: &str| w.daemon.reads.reader().unwrap().user_request(id).unwrap();
         let original =
             owned.then(|| stored(&request_id).expect("the owned line retains its accepted intent"));

@@ -162,7 +162,11 @@ fn needs_all_next_call_adds_all() {
     assert_eq!(next.arguments, expected);
     assert_eq!(next.request_id, "all-required");
     assert_eq!(next.deadline, command_surface::Deadline::None);
-    let (text, answer, failed) = invoke(&daemon.daemon.archive, Tool::Write, arguments_for(next));
+    let (text, answer, failed) = invoke(
+        &daemon.daemon.archive,
+        Tool::Write,
+        crate::commands::declarations().mcp_call(next).unwrap()["arguments"].clone(),
+    );
     assert!(!failed, "{text}");
     assert_eq!(
         answer.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["reply"]["targets"],
@@ -237,7 +241,11 @@ fn mcp_follow_returns_paged_call() {
             "steps":[{"verb":"read","view":"dialogue","budget":128}]
         })
     );
-    let (text, read, failed) = invoke(&daemon.daemon.archive, Tool::Read, arguments_for(next));
+    let (text, read, failed) = invoke(
+        &daemon.daemon.archive,
+        Tool::Read,
+        crate::commands::declarations().mcp_call(next).unwrap()["arguments"].clone(),
+    );
     assert!(!failed, "{read:?}");
     assert_eq!(
         read.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["kind"],
@@ -325,6 +333,19 @@ fn import_provider_is_act_access() {
         );
         assert!(failed, "{provider}: {text}");
         assert_eq!(path.failure().unwrap().code.as_deref(), Some("not_running"));
+
+        let named = json!({"operation":"import","arguments":{"provider":provider}});
+        let (text, refused, failed) = invoke(&archive, Tool::Write, named.clone());
+        assert!(failed, "{provider}: {text}");
+        assert_eq!(
+            refused.failure().unwrap().message,
+            "import with these arguments needs polylogue_act",
+            "{provider}"
+        );
+        assert_eq!(
+            refused.envelope.next[0].request.arguments,
+            named["arguments"]
+        );
     }
 }
 
