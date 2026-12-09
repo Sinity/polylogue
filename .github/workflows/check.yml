@@ -243,6 +243,9 @@ jobs:
     needs: [verified, lint, test, nix, browser]
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - name: Require what this event runs
         env:
@@ -264,3 +267,18 @@ jobs:
             echo "Rust tests, Nix, and browser checks already passed on this tree. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           test "$LINT" = "$lint" && test "$TEST" = "$tests" && test "$NIX" = "$other" && test "$BROWSER" = "$other"
+      # The staging run marks its members' heads with `check`, with this
+      # run's token, using the landing script at the revision the lock pins.
+      - name: Mark the members' heads
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status }}
+        run: |
+          rev=$(gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.lock?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' |
+            sed -n 's|^source = "git+https://github.com/Sinity/polylogue-sinex-common?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' | sort -u)
+          test "$(wc -w <<<"$rev")" = 1
+          state=success
+          [ "$RESULT" = success ] || state=failure
+          curl -fsSL "https://raw.githubusercontent.com/Sinity/polylogue-sinex-common/$rev/crates/devkit/src/land.sh" |
+            bash -s -- --mark "$state"
