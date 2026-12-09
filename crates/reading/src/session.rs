@@ -169,28 +169,91 @@ const HEADER_FIELDS: &[&str] = &[
     "live",
 ];
 
+/// The header fields read from the session's stored summary, which cost
+/// the same for a session of any length while it is current.
+const SUMMARY_FIELDS: &[&str] = &[
+    "started",
+    "last_active",
+    "wall_span",
+    "clustered_time",
+    "messages",
+    "human_prompts",
+    "tool_calls",
+    "errors",
+    "live",
+];
+
+/// The SQLite steps one header statement may spend before its figures are
+/// deferred: a page of a reading costs what the page holds, not what the
+/// session or its subagent tree holds. The summary's fields of a current
+/// session stay far below it at any length; a field that reads every
+/// response passes it at a few thousand messages.
+pub const FIGURE_STEPS: u64 = 25_000;
+
 /// The session's figures for a reading's header: its summary as the
 /// sessions unit computes it, each figure under its field's name with its
 /// column's unit, then its current tags and its provider page. A value the
 /// summary does not hold is unknown, never zero. Every surface shows these,
 /// so none computes a session's counts or cost for itself.
+///
+/// The summary fields are read in one statement and each field that reads
+/// the session's rows (`model` and the costs) in its own, each within
+/// [`FIGURE_STEPS`]. A field that needs more is unknown, `deferred` with
+/// the command that computes it without a deadline; a read whose deadline
+/// was lifted computes every field.
 pub(super) fn figures(
     reader: &Reader<'_>,
     session: &SessionId,
     options: &ReadOptions,
     operation: &crate::operation::Context,
 ) -> Result<Vec<Figure>, Error> {
-    let mut figures: Vec<Figure> = reader
-        .session_fields(session, HEADER_FIELDS, &operation.clock)?
-        .into_iter()
-        .map(|field| Figure {
-            name: field.name,
-            value: if field.value.is_null() {
-                ValueState::Unknown { reason: None }
-            } else {
-                ValueState::known(field.value)
-            },
-            unit: field.unit.map(str::to_owned),
+    let mut read: Vec<Option<polylogue_store::selection::SessionField>> =
+        HEADER_FIELDS.iter().map(|_| None).collect();
+    let mut deferred = vec![false; HEADER_FIELDS.len()];
+    let groups = std::iter::once(SUMMARY_FIELDS.to_vec()).chain(
+        HEADER_FIELDS
+            .iter()
+            .filter(|field| !SUMMARY_FIELDS.contains(field))
+            .map(|field| vec![*field]),
+    );
+    for group in groups {
+        let fields = match polylogue_store::read::limit::ReadLimit::current() {
+            Some(limit) => limit.within_steps(FIGURE_STEPS, || {
+                reader.session_fields(session, &group, &operation.clock)
+            })?,
+            None => Some(reader.session_fields(session, &group, &operation.clock)?),
+        };
+        for name in &group {
+            let at = HEADER_FIELDS
+                .iter()
+                .position(|field| field == name)
+                .expect("a header field");
+            match &fields {
+                Some(fields) => {
+                    read[at] = fields.iter().find(|field| field.name == *name).cloned();
+                }
+                None => deferred[at] = true,
+            }
+        }
+    }
+    let mut figures: Vec<Figure> = HEADER_FIELDS
+        .iter()
+        .zip(read)
+        .zip(deferred)
+        .filter_map(|((name, field), deferred)| {
+            if deferred {
+                return Some(Figure::deferred(name, session));
+            }
+            let field = field?;
+            Some(Figure {
+                name: field.name,
+                value: if field.value.is_null() {
+                    ValueState::Unknown { reason: None }
+                } else {
+                    ValueState::known(field.value)
+                },
+                unit: field.unit.map(str::to_owned),
+            })
         })
         .collect();
     let tags: Vec<String> = super::layout_facts::annotations(

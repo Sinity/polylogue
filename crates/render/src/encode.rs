@@ -1407,6 +1407,13 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
             .find(|figure| figure.name == name)
             .and_then(|figure| figure.value.value())
     };
+    let deferred: Vec<&str> = header
+        .figures
+        .iter()
+        .filter(|figure| figure.is_deferred())
+        .map(|figure| figure.name.as_str())
+        .collect();
+    let is_deferred = |name: &str| deferred.contains(&name);
     let zone = header_zone(header);
     let time = |name: &str| {
         known(name)
@@ -1418,6 +1425,7 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
         |name: &str, one: &str, many: &str| match known(name).and_then(serde_json::Value::as_u64) {
             Some(1) => format!("1 {one}"),
             Some(n) => format!("{n} {many}"),
+            None if is_deferred(name) => format!("{many} deferred"),
             None => format!("{many} unknown"),
         };
     let money = |name: &str| {
@@ -1480,7 +1488,9 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
         Some(own) if known("cost_complete") == Some(&serde_json::Value::Bool(false)) => {
             format!("at least {own}")
         }
+        Some(own) if is_deferred("cost_complete") => format!("{own} (completeness deferred)"),
         Some(own) => own,
+        None if is_deferred("cost") => "cost deferred".into(),
         None => "cost unknown".into(),
     };
     match (
@@ -1490,6 +1500,7 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
         (Some(amount), Some(below)) if amount > 0.0 => {
             cost.push_str(&format!(" (+ {below} in subagents)"));
         }
+        (None, _) if is_deferred("subagent_cost") => cost.push_str(" (subagent cost deferred)"),
         (None, _) if money("cost").is_some() => cost.push_str(" (subagent cost unknown)"),
         _ => {}
     }
@@ -1501,6 +1512,14 @@ pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
     }
 
     let mut lines = vec![place.join(" · "), counts.join(" · ")];
+    // As a listing's `count deferred`: what was left out, and the command
+    // that computes it.
+    if !deferred.is_empty() {
+        lines.push(format!(
+            "deferred: {}",
+            polylogue_model::read::deferred_figures_command(&session.id, &deferred)
+        ));
+    }
     if let Some(tags) = known("tags").and_then(serde_json::Value::as_array)
         && !tags.is_empty()
     {

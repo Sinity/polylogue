@@ -328,3 +328,36 @@ fn the_archive_stop_ends_running_and_waiting_reads() {
         1
     );
 }
+
+/// Work given a step allowance stops when it has spent it and reports
+/// that it was deferred; the reader goes on answering, and the same work
+/// with the deadline lifted runs to its end.
+#[test]
+fn work_within_steps_is_deferred_past_its_allowance_and_whole_without_a_deadline() {
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
+    const COUNTED: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<200000) SELECT count(*) AS n FROM n";
+    let limit = ReadLimit::new(Duration::from_secs(60), Default::default());
+    let (deferred, cheap) = limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let deferred = limit
+            .within_steps(10_000, || reader.query(COUNTED, &[]))
+            .unwrap();
+        let cheap = limit
+            .within_steps(10_000, || reader.query("SELECT 1 AS n", &[]))
+            .unwrap();
+        (deferred, cheap)
+    });
+    assert!(deferred.is_none());
+    assert_eq!(cheap.unwrap()[0]["n"], 1);
+    assert!(limit.check().is_ok());
+
+    let lifted = ReadLimit::without_deadline(Default::default());
+    let whole = lifted.scope(|| {
+        let reader = pool.reader().unwrap();
+        lifted
+            .within_steps(10_000, || reader.query(COUNTED, &[]))
+            .unwrap()
+    });
+    assert_eq!(whole.unwrap()[0]["n"], 200000);
+}

@@ -12,6 +12,7 @@ use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{selection::PreparedSelection, writer::HistorySlot};
 use query_language::cursor::OrderPosition;
+pub use session::FIGURE_STEPS;
 use std::{collections::BTreeMap, io::Write, ops::ControlFlow, sync::Arc};
 
 mod attachment_facts;
