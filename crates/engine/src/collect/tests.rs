@@ -60,12 +60,19 @@ fn read_access_does_not_wake_collection_but_changes_and_unknown_events_do() {
 
 #[test]
 fn a_path_ends_in_a_layout() {
+    use polylogue_sources::locations::ends_in;
     let grok = Path::new("/x/.grok/sessions/%2Fhome/01a0/chat_history.jsonl");
-    assert!(ends_in(grok, ".grok/sessions/*/*/chat_history.jsonl"));
-    assert!(!ends_in(grok, ".claude/projects/*/*.jsonl"));
-    let deep = Path::new("/c/.codex/sessions/2026/09/01/r.jsonl");
-    assert!(ends_in(deep, "sessions/**/*.jsonl"));
-    assert!(!ends_in(Path::new("/x/r.jsonl"), "sessions/**/*.jsonl"));
+    assert!(ends_in(grok, "", ".grok/sessions/*/*/chat_history.jsonl"));
+    assert!(!ends_in(grok, ".claude", "projects/*/*.jsonl"));
+    let deep = Path::new("/c/.codex/sessions/2026/09/01/rollout-1.jsonl");
+    assert!(ends_in(deep, "", "sessions/**/rollout-*.jsonl"));
+    assert!(ends_in(deep, ".codex", "sessions/**/rollout-*.jsonl"));
+    assert!(!ends_in(deep, ".claude", "sessions/**/rollout-*.jsonl"));
+    assert!(!ends_in(
+        Path::new("/x/rollout-1.jsonl"),
+        "",
+        "sessions/**/rollout-*.jsonl"
+    ));
 }
 
 #[test]
@@ -486,15 +493,162 @@ fn transcripts_inside_a_git_repository_are_collected() {
 
 #[test]
 fn hidden_directories_need_a_named_location() {
-    assert!(!matches_location(
-        Path::new("brain/one/.private/entry.jsonl"),
-        "brain/**"
+    let location = |path: &str, pattern: &str| Matched::of(Path::new(path)).location(pattern);
+    assert!(!location("brain/one/.private/entry.jsonl", "brain/**"));
+    assert!(location("brain/one/.private", "brain/**"));
+    assert!(location(
+        "brain/one/.system_generated/logs/chunks/transcript/00000000.jsonl",
+        "brain/*/.system_generated/**"
     ));
-    assert!(matches_location(
-        Path::new("brain/one/.system_generated/logs/entry.jsonl"),
-        "brain/*/.system_generated/logs/*.jsonl"
+    assert!(!location(
+        "brain/one/.system_generated/.cache/entry.jsonl",
+        "brain/*/.system_generated/**"
     ));
-    assert!(matches_path(Path::new("cache/.nested/file"), "cache/**"));
+    assert!(!location("projects/.hidden/s.jsonl", "projects/*/*.jsonl"));
+    // An ignored entry matches whatever hidden directories the path holds.
+    assert!(Matched::of(Path::new("cache/.nested/file")).path("cache/**"));
+}
+
+/// Locations reach files nested below them: a team's inboxes, the chunked
+/// transcripts under an Antigravity conversation's generated directory. A
+/// temporary directory is ignored whether or not its name is hidden.
+#[test]
+fn nested_side_files_are_collected_and_both_temporary_directories_ignored() {
+    let home = tempfile::tempdir().unwrap();
+    let conversation = "0b9d4e6c-0000-4000-8000-000000000001";
+    for file in [
+        ".claude/teams/alpha/config.json".to_owned(),
+        ".claude/teams/alpha/inboxes/agent-a.json".to_owned(),
+        format!(
+            ".gemini/antigravity/brain/{conversation}/.system_generated/logs/chunks/transcript/00000000.jsonl"
+        ),
+        format!(".gemini/antigravity/brain/{conversation}/.system_generated/messages/0001.json"),
+        ".codex/tmp/arg0/file".to_owned(),
+        ".codex/.tmp/plugins/plugin.json".to_owned(),
+        ".codex/.tmp/plugins.sha".to_owned(),
+    ] {
+        let path = home.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{}\n").unwrap();
+    }
+    let scan = scan_with_file_counts(&config(home.path()));
+    let mut rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .map(|row| {
+            let root = row.root.strip_prefix(home.path()).unwrap().to_owned();
+            (root, row.class, row.pattern, row.reason, row.files)
+        })
+        .collect();
+    rows.sort();
+    let row = |root: &str, class, pattern: &str, reason: Option<&str>, files| {
+        (
+            PathBuf::from(root),
+            class,
+            pattern.to_owned(),
+            reason.map(str::to_owned),
+            files,
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row(".claude", Class::Collected, "teams/**/*.json", None, 2),
+            row(".codex", Class::Ignored, ".tmp/**", Some("cache"), 2),
+            row(".codex", Class::Ignored, "tmp/**", Some("cache"), 1),
+            row(
+                ".gemini/antigravity",
+                Class::Collected,
+                "brain/*/.system_generated/**",
+                None,
+                2
+            ),
+        ]
+    );
+    let side = |file: &str| {
+        polylogue_sources::locations::tool_side_file(&home.path().join(file)).map(|side| {
+            (
+                side.tool,
+                side.kind,
+                side.session.map(|session| session.to_string()),
+            )
+        })
+    };
+    assert_eq!(
+        side(&format!(
+            ".gemini/antigravity/brain/{conversation}/.system_generated/messages/0001.json"
+        )),
+        Some((
+            "antigravity",
+            polylogue_sources::locations::SideKind::SessionFile,
+            Some(format!("antigravity:{conversation}"))
+        ))
+    );
+}
+
+/// Discovery of the Morrow home finds each file the example lays out where
+/// its tool writes it, under the origin that reads it.
+#[test]
+fn discovery_of_the_morrow_home_finds_every_laid_out_file() {
+    let morrow = polylogue_testkit::Morrow::lay_out(polylogue_testkit::MorrowSet::Main);
+    let mut found: Vec<_> = discover(&config(&morrow.home))
+        .into_iter()
+        .map(|file| {
+            let path = file.path.strip_prefix(&morrow.home).unwrap();
+            (path.to_str().unwrap().to_owned(), file.origin, file.kind)
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let projects = ".claude/projects/-home-op-morrow";
+    let subagents = format!("{projects}/7f3a2c10-0002-4000-8000-000000000002/subagents");
+    let mut expected = [
+        (
+            format!("{projects}/7f3a2c10-0001-4000-8000-000000000001.jsonl"),
+            "claude-code",
+            FileKind::Watched,
+        ),
+        (
+            format!("{subagents}/agent-a7f3a2c1000000003.jsonl"),
+            "claude-code",
+            FileKind::Watched,
+        ),
+        (
+            format!("{subagents}/agent-a7f3a2c1000000003.meta.json"),
+            "claude-code-side",
+            FileKind::Watched,
+        ),
+        (
+            format!("{projects}/7f3a2c10-0002-4000-8000-000000000002.jsonl"),
+            "claude-code",
+            FileKind::Watched,
+        ),
+        (
+            format!("{projects}/7f3a2c10-0004-4000-8000-000000000004.jsonl"),
+            "claude-code",
+            FileKind::Watched,
+        ),
+        (
+            ".codex/sessions/2026/10/05/rollout-2026-10-05T16-00-00-01a20000-0005-7000-8000-000000000005.jsonl".to_owned(),
+            "codex",
+            FileKind::Watched,
+        ),
+        (
+            ".codex/sessions/2026/10/06/rollout-2026-10-06T09-30-00-01a20000-0006-7000-8000-000000000006.jsonl".to_owned(),
+            "codex",
+            FileKind::Watched,
+        ),
+        (
+            ".codex/state_5.sqlite".to_owned(),
+            "codex-database",
+            FileKind::ToolDatabase,
+        ),
+        (
+            ".local/state/polylogue/hooks/4104.ndjson".to_owned(),
+            "hook-spool",
+            FileKind::Watched,
+        ),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, expected);
 }
 
 #[test]

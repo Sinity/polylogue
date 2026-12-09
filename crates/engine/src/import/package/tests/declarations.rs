@@ -82,9 +82,12 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
                 ),
                 StandaloneRule::Layout | StandaloneRule::LayoutOrRecordedId(_) => {
                     let at_root = Path::new(origin.root.default).join(recorded);
-                    let kept = [recorded.to_path_buf(), at_root]
-                        .into_iter()
-                        .find(|path| origin.locations.iter().any(|p| collect::ends_in(path, p)));
+                    let kept = [recorded.to_path_buf(), at_root].into_iter().find(|path| {
+                        origin
+                            .locations
+                            .iter()
+                            .any(|p| polylogue_sources::locations::ends_in(path, "", p))
+                    });
                     match kept {
                         Some(path) => (file(&path), path, None, Some(origin.name)),
                         None => (file(recorded), recorded.to_path_buf(), None, None),

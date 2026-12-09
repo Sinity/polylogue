@@ -2,7 +2,7 @@
 //! state or program data. Paths are relative to the tool's own home.
 use crate::Root;
 use polylogue_model::SessionId;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub struct Tool {
     pub name: &'static str,
@@ -218,13 +218,14 @@ pub fn tool_side_file(path: &Path) -> Option<SideFile> {
         })
         .collect();
     let mut best: Option<((bool, isize), &Tool, &Location, usize)> = None;
-    for tool in TOOLS {
-        for start in 0..names.len() {
-            let relative = &names[start..];
+    for start in 0..names.len() {
+        let relative: PathBuf = names[start..].iter().collect();
+        let matched = Matched::of(&relative);
+        for tool in TOOLS {
             let Some(location) = tool
                 .locations
                 .iter()
-                .find(|location| matches(relative, location.pattern))
+                .find(|location| matched.location(location.pattern))
             else {
                 continue;
             };
@@ -284,19 +285,104 @@ impl Tool {
     }
 }
 
-/// Whether the components `names` match `pattern` whole.
-fn matches(names: &[&str], pattern: &str) -> bool {
-    fn components(names: &[&str], segs: &[&str]) -> bool {
-        match segs.split_first() {
-            None => names.is_empty(),
-            Some((&"**", rest)) => (0..=names.len()).any(|n| components(&names[n..], rest)),
-            Some((seg, rest)) => names.split_first().is_some_and(|(name, tail)| {
-                query_language::glob::matches(name, seg) && components(tail, rest)
-            }),
+/// Every declared path pattern (the origins' locations and the tools'
+/// locations and ignored lists), compiled once into one set. A pattern is a
+/// glob over the whole path below its root: `*` within one component, `**`
+/// across any number of them.
+struct Declared {
+    set: globset::GlobSet,
+    index: std::collections::HashMap<&'static str, usize>,
+}
+
+static DECLARED: std::sync::LazyLock<Declared> = std::sync::LazyLock::new(|| {
+    let tools = TOOLS.iter().flat_map(|tool| {
+        tool.locations
+            .iter()
+            .map(|location| location.pattern)
+            .chain(tool.ignored.iter().map(|(pattern, _)| *pattern))
+    });
+    let mut index = std::collections::HashMap::new();
+    let mut set = globset::GlobSetBuilder::new();
+    for pattern in crate::ORIGINS
+        .iter()
+        .flat_map(|origin| origin.locations.iter().copied())
+        .chain(tools)
+    {
+        let next = index.len();
+        if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(pattern) {
+            set.add(
+                globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .unwrap_or_else(|error| panic!("declared pattern {pattern}: {error}")),
+            );
+            slot.insert(next);
         }
     }
-    let segs: Vec<&str> = pattern.split('/').filter(|seg| !seg.is_empty()).collect();
-    components(names, &segs)
+    Declared {
+        set: set.build().expect("declared patterns"),
+        index,
+    }
+});
+
+/// The declared patterns one path matches, the path taken below a root.
+pub struct Matched<'p> {
+    relative: &'p Path,
+    patterns: Vec<usize>,
+}
+
+impl<'p> Matched<'p> {
+    pub fn of(relative: &'p Path) -> Self {
+        Self {
+            relative,
+            patterns: DECLARED.set.matches(relative),
+        }
+    }
+
+    /// The path, below its root.
+    pub fn relative(&self) -> &'p Path {
+        self.relative
+    }
+
+    /// Whether the declared `pattern` matches the whole path, never a
+    /// suffix guessed from another tool's directory.
+    pub fn path(&self, pattern: &str) -> bool {
+        let id = DECLARED
+            .index
+            .get(pattern)
+            .unwrap_or_else(|| panic!("{pattern} is not a declared pattern"));
+        self.patterns.binary_search(id).is_ok()
+    }
+
+    /// Whether the declared location `pattern` matches the path. A
+    /// location enters a hidden directory only where it names it: a `*` or
+    /// `**` does not reach into `.cache/`, `.system_generated/` names it.
+    pub fn location(&self, pattern: &str) -> bool {
+        self.path(pattern) && names_its_hidden_directories(self.relative, pattern)
+    }
+}
+
+/// Whether every hidden directory on `relative` (a component starting with
+/// `.` above the file) is a component `pattern` writes out.
+fn names_its_hidden_directories(relative: &Path, pattern: &str) -> bool {
+    let mut directories = relative.components().rev().skip(1);
+    directories.all(|directory| {
+        let name = directory.as_os_str().as_encoded_bytes();
+        !name.starts_with(b".") || pattern.split('/').any(|segment| segment.as_bytes() == name)
+    })
+}
+
+/// Whether `path` ends in the layout `pattern` (a declared pattern)
+/// describes below a directory that ends in `root` (components, possibly
+/// none): a pattern's own `**` matches any number of components.
+pub fn ends_in(path: &Path, root: &str, pattern: &str) -> bool {
+    let root = Path::new(root);
+    let components: Vec<_> = path.components().collect();
+    (0..components.len()).any(|start| {
+        let (above, below) = components.split_at(start);
+        let above: PathBuf = above.iter().collect();
+        above.ends_with(root) && Matched::of(&below.iter().collect::<PathBuf>()).path(pattern)
+    })
 }
 
 pub const HERMES_ROOT: Root = Root {
@@ -322,6 +408,7 @@ const ANTIGRAVITY_IGNORED: &[(&str, &str)] = &[
 /// What the Antigravity IDE keeps under its data folder.
 const ANTIGRAVITY_IDE_LOCATIONS: &[Location] = &[
     at("conversations/*.pb", SideKind::SessionFile),
+    at("brain/*/.system_generated/**", SideKind::SessionFile).session_directory("antigravity", 1),
     at("brain/**", SideKind::AgentArtifact).session_directory("antigravity", 1),
     at("annotations/*.pbtxt", SideKind::Annotation),
     at("implicit/**", SideKind::Memory),
@@ -359,7 +446,7 @@ pub static TOOLS: &[Tool] = &[
             )
             .session_directory("claude-code", 2),
             at("paste-cache/*.txt", SideKind::Paste),
-            at("teams/*.json", SideKind::Team),
+            at("teams/**/*.json", SideKind::Team),
             at("usage-data/**", SideKind::UsageData),
             at("history-summaries/*.md", SideKind::HistorySummary),
             at("shell-snapshots/*.sh", SideKind::ShellSnapshot),
@@ -423,6 +510,7 @@ pub static TOOLS: &[Tool] = &[
             ("skills/**", "program files"),
             ("cache/**", "cache"),
             ("tmp/**", "cache"),
+            (".tmp/**", "cache"),
             ("memories/.git/**", "git metadata"),
             ("config.toml", "configuration"),
             ("config.json", "configuration"),
@@ -513,11 +601,8 @@ pub static TOOLS: &[Tool] = &[
         locations: &[
             at("conversations/*.db", SideKind::SessionFile),
             at("history.jsonl", SideKind::PromptHistory),
-            at(
-                "brain/*/.system_generated/logs/*.jsonl",
-                SideKind::SessionFile,
-            )
-            .session_directory("antigravity", 1),
+            at("brain/*/.system_generated/**", SideKind::SessionFile)
+                .session_directory("antigravity", 1),
             at("brain/**", SideKind::AgentArtifact).session_directory("antigravity", 1),
             at("annotations/**", SideKind::Annotation),
             at("implicit/**", SideKind::Memory),

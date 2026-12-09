@@ -6,6 +6,7 @@
 //! empty backlog.
 
 use crate::Config;
+use polylogue_sources::locations::Matched;
 use polylogue_sources::{Arrival, ORIGINS, OriginSpec};
 use polylogue_store::activity;
 use std::fs;
@@ -161,7 +162,7 @@ pub fn scan_paths(
             for path in matched {
                 if path
                     .strip_prefix(&root)
-                    .is_ok_and(|relative| matches_location(relative, pattern))
+                    .is_ok_and(|relative| Matched::of(relative).location(pattern))
                 {
                     found.entry(path).or_insert(origin);
                 }
@@ -176,14 +177,15 @@ pub fn scan_paths(
                 walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
                 for path in matched {
                     let relative = path.strip_prefix(&root).expect("location under root");
-                    if !matches_location(relative, pattern) {
+                    let matched = Matched::of(relative);
+                    if !matched.location(pattern) {
                         continue;
                     }
-                    if git_metadata(relative, Some(tool))
+                    if git_metadata(&matched, Some(tool))
                         || tool
                             .ignored
                             .iter()
-                            .any(|(pattern, _)| matches_path(relative, pattern))
+                            .any(|(pattern, _)| matched.path(pattern))
                     {
                         continue;
                     }
@@ -311,7 +313,7 @@ pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
                 && origin
                     .locations
                     .iter()
-                    .any(|pattern| ends_in(relative, pattern)))
+                    .any(|pattern| polylogue_sources::locations::ends_in(relative, "", pattern)))
             .then(|| db.clone())
         })
 }
@@ -407,6 +409,7 @@ pub(crate) fn scan_with_known(
                 continue;
             }
             let relative = path.strip_prefix(&root).unwrap_or(&path);
+            let below_root = Matched::of(relative);
             let ignored = meta
                 .file_type()
                 .is_symlink()
@@ -414,30 +417,41 @@ pub(crate) fn scan_with_known(
                 .or_else(|| {
                     (!meta.is_file()).then_some(("**", "special filesystem entry is not read"))
                 })
-                .or_else(|| git_metadata(relative, tool).then_some((".git/**", "git metadata")))
+                .or_else(|| git_metadata(&below_root, tool).then_some((".git/**", "git metadata")))
                 .or_else(|| {
                     tool.and_then(|tool| {
                         tool.ignored
                             .iter()
-                            .find(|(p, _)| matches_path(relative, p))
+                            .find(|(p, _)| below_root.path(p))
                             .map(|(pattern, reason)| (*pattern, *reason))
                     })
                 });
             let matched = if ignored.is_none() {
+                // Origins share a few roots; the path is matched once below each.
+                let mut below_origin_roots: Vec<(PathBuf, Option<Matched<'_>>)> = Vec::new();
                 collected()
                     .find_map(|origin| {
-                        let relative = path.strip_prefix(config.root(origin.root)).ok()?;
+                        let base = config.root(origin.root);
+                        let at = match below_origin_roots.iter().position(|(r, _)| *r == base) {
+                            Some(at) => at,
+                            None => {
+                                let matched = path.strip_prefix(&base).ok().map(Matched::of);
+                                below_origin_roots.push((base, matched));
+                                below_origin_roots.len() - 1
+                            }
+                        };
+                        let matched = below_origin_roots[at].1.as_ref()?;
                         origin
                             .locations
                             .iter()
-                            .find(|p| matches_location(relative, p))
+                            .find(|p| matched.location(p))
                             .map(|pattern| (origin, *pattern))
                     })
                     .or_else(|| {
                         tool.and_then(|tool| {
                             tool.locations
                                 .iter()
-                                .find(|l| matches_location(relative, l.pattern))
+                                .find(|l| below_root.location(l.pattern))
                                 .map(|l| (context_origin(tool, &path), l.pattern))
                         })
                     })
@@ -564,12 +578,12 @@ fn user_project(root: &Path, path: &Path) -> bool {
         .any(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
 }
 
-fn git_metadata(relative: &Path, tool: Option<&polylogue_sources::locations::Tool>) -> bool {
-    relative.components().any(|p| p.as_os_str() == ".git")
+fn git_metadata(matched: &Matched<'_>, tool: Option<&polylogue_sources::locations::Tool>) -> bool {
+    matched.relative().components().any(|p| p.as_os_str() == ".git")
         // A location that names git data makes that data the tool's.
         && !tool.is_some_and(|tool| {
             tool.locations.iter().any(|location| {
-                location.pattern.contains(".git/") && matches_path(relative, location.pattern)
+                location.pattern.contains(".git/") && matched.path(location.pattern)
             })
         })
 }
@@ -666,45 +680,6 @@ fn all_files(
             );
         }
     }
-}
-
-/// A location matches the complete relative path, never a suffix guessed
-/// from another tool's directory.
-pub fn matches_path(path: &Path, pattern: &str) -> bool {
-    match_path(path, pattern, false)
-}
-fn matches_location(path: &Path, pattern: &str) -> bool {
-    match_path(path, pattern, true)
-}
-fn match_path(path: &Path, pattern: &str, explicit_hidden: bool) -> bool {
-    fn matches(names: &[&str], segs: &[&str], explicit_hidden: bool) -> bool {
-        match segs.split_first() {
-            None => names.is_empty(),
-            Some((&"**", rest)) => (0..=names.len())
-                .take_while(|count| {
-                    !explicit_hidden
-                        || !names[..*count]
-                            .iter()
-                            .enumerate()
-                            .any(|(index, name)| index + 1 < names.len() && name.starts_with('.'))
-                })
-                .any(|count| matches(&names[count..], rest, explicit_hidden)),
-            Some((seg, rest)) => names.split_first().is_some_and(|(name, tail)| {
-                (!explicit_hidden
-                    || names.len() == 1
-                    || !name.starts_with('.')
-                    || seg.starts_with('.'))
-                    && query_language::glob::matches(name, seg)
-                    && matches(tail, rest, explicit_hidden)
-            }),
-        }
-    }
-    let names: Vec<_> = path
-        .components()
-        .filter_map(|part| part.as_os_str().to_str())
-        .collect();
-    let segs: Vec<_> = pattern.split('/').filter(|part| !part.is_empty()).collect();
-    matches(&names, &segs, explicit_hidden)
 }
 
 /// Whether `found.origin` claims the file, from its path and first bytes.
@@ -827,37 +802,6 @@ fn entries(dir: &Path, unreadable: &mut Vec<PathBuf>) -> Vec<PathBuf> {
             unreadable.push(dir.to_path_buf());
             Vec::new()
         }
-    }
-}
-
-/// Whether `path` ends in the layout `pattern` describes: its last
-/// components match the pattern's segments, a `**` matching any number.
-pub fn ends_in(path: &Path, pattern: &str) -> bool {
-    let segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let names: Vec<&str> = path
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
-    ends_with(&names, &segs)
-}
-
-fn ends_with(names: &[&str], segs: &[&str]) -> bool {
-    let Some((last, rest)) = segs.split_last() else {
-        return true;
-    };
-    if *last == "**" {
-        return (0..=names.len()).any(|k| ends_with(&names[..names.len() - k], rest));
-    }
-    match names.split_last() {
-        Some((name, before)) => {
-            let matches = if last.contains('*') {
-                query_language::glob::matches(name, last)
-            } else {
-                last == name
-            };
-            matches && ends_with(before, rest)
-        }
-        None => false,
     }
 }
 

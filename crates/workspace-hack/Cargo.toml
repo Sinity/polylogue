@@ -39,6 +39,7 @@ query-language = { git = "https://github.com/Sinity/polylogue-sinex-common", bra
 quote = { version = "1" }
 rand = { version = "0.10" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
+regex-syntax = { version = "0.8" }
 rusqlite = { version = "0.40", features = ["backup", "blob", "bundled", "fallible_uint", "functions", "hooks", "trace"] }
 rustix = { version = "1", features = ["event", "net", "process", "pty"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
