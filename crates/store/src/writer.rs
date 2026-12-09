@@ -184,11 +184,6 @@ struct WriterQueue {
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<WriterPublication>,
-    /// The writer has settled search entries in its open batch: their
-    /// queue rows still read as queued on every other connection until the
-    /// batch commits, so a search thread does not start its queue again
-    /// from the first row before then.
-    settles_open: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(any(test, feature = "fixture"))]
     dispatch: crate::archive::writer::DispatchPauses,
 }
@@ -541,7 +536,6 @@ impl IndexWriter {
             files: Arc::downgrade(&files),
             commits: commits.clone(),
             published: Arc::default(),
-            settles_open: Arc::default(),
             #[cfg(any(test, feature = "fixture"))]
             dispatch: Default::default(),
         };
@@ -566,7 +560,6 @@ impl IndexWriter {
         let mut inner = IndexWriterThread {
             foreground_summaries: HashSet::new(),
             batch: None,
-            settles_open: Arc::clone(&queue.settles_open),
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
@@ -967,9 +960,6 @@ struct IndexWriterThread {
     foreground_summaries: HashSet<i64>,
     /// The index transaction the writer has open across turns.
     batch: Option<OpenBatch>,
-    /// Search entries are settled in the open batch
-    /// ([`WriterQueue::settles_open`]).
-    settles_open: Arc<std::sync::atomic::AtomicBool>,
     /// Copies the index log into the index between batches.
     log_copier: log_copy::LogCopier,
     /// The index's page size.
@@ -1221,8 +1211,6 @@ impl IndexWriterThread {
                 .locked()
                 .committed(crate::completion::CommittedParts::CONTENT);
         }
-        self.settles_open
-            .store(false, std::sync::atomic::Ordering::Release);
         // Readers find the rows this commit added by their keys in what
         // the process holds.
         if let Err(error) = crate::row_keys::take_in_written(&self.index) {
@@ -1449,6 +1437,7 @@ impl IndexWriterThread {
             let mut rows = 0;
             let mut bytes = 0;
             let copying = self.copying.is_some();
+            let search_waited = self.search.has_fences();
             // The rows this turn may take before the open batch's expected
             // log reaches [`BATCH_LOG_BYTES`]; the first group is taken all
             // the same.
@@ -1472,10 +1461,11 @@ impl IndexWriterThread {
                     held_back.push_back(IndexWriterMessage::Batch(parsed));
                     false
                 }
-                m @ (IndexWriterMessage::SummaryWrite(_, false, _)
-                | IndexWriterMessage::SearchSettle(..))
-                    if copying =>
-                {
+                m @ IndexWriterMessage::SummaryWrite(_, false, _) if copying => {
+                    held_back.push_back(m);
+                    false
+                }
+                m @ IndexWriterMessage::SearchSettle(..) if copying && !search_waited => {
                     held_back.push_back(m);
                     false
                 }
@@ -1611,12 +1601,12 @@ impl IndexWriterThread {
                     // Collect replay parts across them so their overlapping
                     // messages can be composed together.
                     let keep_collecting = replay
-                        && matches!(
+                        && (matches!(
                             &next,
                             IndexWriterMessage::Wake
                                 | IndexWriterMessage::SummaryWrite(_, false, _)
-                                | IndexWriterMessage::SearchSettle(..)
-                        );
+                        ) || (!search_waited
+                            && matches!(&next, IndexWriterMessage::SearchSettle(..))));
                     if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes)
                         && !keep_collecting
                     {
@@ -1672,6 +1662,31 @@ impl IndexWriterThread {
                     let _ = reply.send(result);
                 }
             }
+            let search_waited = search_waited
+                || !search_fences.is_empty()
+                || summarize_waits.iter().any(|(_, search)| search.is_some())
+                || flushes.iter().any(|(_, search, _)| search.is_some());
+            if search_waited {
+                // Earlier settles held back during a log copy must run before
+                // settles collected on this turn, keeping each thread's order.
+                let mut released = Vec::new();
+                let mut i = 0;
+                while i < held_back.len() {
+                    if matches!(held_back[i], IndexWriterMessage::SearchSettle(..)) {
+                        if let Some(IndexWriterMessage::SearchSettle(entries, reply)) =
+                            held_back.remove(i)
+                        {
+                            released.push((entries, reply));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !released.is_empty() {
+                    released.append(&mut search_writes);
+                    search_writes = released;
+                }
+            }
             for (entries, reply) in search_writes.drain(..) {
                 let _doing = crate::activity::doing("settling search entries");
                 let result = crate::text_rows::settle_entries(&self.index, &entries);
@@ -1679,10 +1694,6 @@ impl IndexWriterThread {
                 // stops saying search text is pending.
                 match &result {
                     Ok(applied) if *applied > 0 => {
-                        if self.batch.is_some() {
-                            self.settles_open
-                                .store(true, std::sync::atomic::Ordering::Release);
-                        }
                         self.after_commit(AfterCommit {
                             content: true,
                             wrote: record::Wrote::SearchSettles,
@@ -1692,7 +1703,13 @@ impl IndexWriterThread {
                     Ok(_) => {}
                     Err(error) => self.after_failed_unit(error),
                 }
-                let _ = reply.send(result);
+                if search_waited
+                    && result.is_ok()
+                    && let Some(batch) = &mut self.batch
+                {
+                    batch.waited_for = true;
+                }
+                search::answer_settle(result, reply, self.batch.as_mut().map(|b| &mut b.owed));
             }
             // The open batch stays open for more only while it holds
             // catch-up groups and nothing in this turn needs its commit:
