@@ -728,15 +728,18 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
             fault::wait_held_within(std::time::Duration::from_secs(60)),
             "the import never reached its hundredth attachment"
         );
-        let session = home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'");
+        // The conversation is parsed and committed beside the capture, not
+        // in step with it: it becomes readable while the import is held at
+        // the hundredth attachment, and a parse that waited for the
+        // attachments to end would never let this wait finish (the test
+        // runner's timeout ends it).
+        while home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'") != 1 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let attachments =
             home.count("SELECT count(*) AS n FROM inputs.input WHERE origin = 'export-file'");
         fault::release();
         let report = importing.join().unwrap().unwrap();
-        assert_eq!(
-            session, 1,
-            "the conversation is readable before the attachments end"
-        );
         assert!(
             attachments > 0 && (attachments as u64) < ATTACHMENTS,
             "{attachments} attachments stored while the archive was being read"
