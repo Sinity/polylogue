@@ -11,7 +11,7 @@
 use super::Failure;
 use super::output::{CollectedReply, Output};
 use super::service::Daemon;
-use crate::commands::{Command, ToolAccess};
+use crate::commands::Command;
 use crate::operation::Caller;
 use command_surface::{
     Answer, Deadline, DeclarationsBuilder, JsonSchema, Outcome, RunnableRequest, TextStyle,
@@ -60,8 +60,6 @@ pub(crate) type ModelText<Reply> = fn(&Reply) -> Result<String, String>;
 /// How one request is treated before and while it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
-    /// The smallest MCP tool that may run it.
-    pub access: ToolAccess,
     /// Refused while writes are blocked; over HTTP only by POST.
     pub changes_archive: bool,
     pub bound: ReadTimeLimit,
@@ -99,9 +97,8 @@ pub(crate) enum DeadlineAnswer {
 }
 
 impl Policy {
-    /// A read the read tool runs.
+    /// A read.
     pub(crate) const READ: Policy = Policy {
-        access: ToolAccess::Read,
         changes_archive: false,
         bound: ReadTimeLimit::Whole,
         pin_scope: true,
@@ -111,20 +108,12 @@ impl Policy {
         budgeted: false,
     };
 
-    /// A write that the tool of `access` runs.
-    pub(crate) const fn write(access: ToolAccess) -> Policy {
-        Policy {
-            access,
-            changes_archive: true,
-            bound: ReadTimeLimit::None,
-            ..Self::READ
-        }
-    }
-
-    /// Whether an HTTP GET may carry the request: it only reads.
-    pub(crate) fn takes_get(&self) -> bool {
-        self.access == ToolAccess::Read && !self.changes_archive
-    }
+    /// A write.
+    pub(crate) const WRITE: Policy = Policy {
+        changes_archive: true,
+        bound: ReadTimeLimit::None,
+        ..Self::READ
+    };
 }
 
 /// What an operation works with beside its typed arguments.

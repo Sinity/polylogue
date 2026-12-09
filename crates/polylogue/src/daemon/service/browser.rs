@@ -8,7 +8,6 @@
 use super::{Daemon, browser_refusal, store_error};
 use crate::browser::{actions, import_job};
 use crate::cli::print;
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::{Call, Operation, Policy};
 use crate::protocol::browser as protocol;
@@ -284,7 +283,7 @@ browser!(
     protocol::ChatClaim,
     protocol::ChatAnswer,
     print::json,
-    Policy::write(ToolAccess::Write),
+    Policy::WRITE,
     |a, call| {
         let reader = call.reader()?;
         let on = enabled(call.invocation, &reader)?;
@@ -305,7 +304,7 @@ browser!(
     protocol::ChatReport,
     protocol::ChatAnswer,
     print::json,
-    Policy::write(ToolAccess::Write),
+    Policy::WRITE,
     |a, call| {
         let update = a.update;
         chat_then_view(
@@ -330,7 +329,7 @@ browser!(
     protocol::HeldTurnAnswer,
     protocol::ChatAnswer,
     print::json,
-    Policy::write(ToolAccess::Write),
+    Policy::WRITE,
     |a, call| super::acts::web_chat::answer_action(call, &a.id, &a.value, a.reason)?
 );
 
@@ -357,7 +356,7 @@ browser!(
     protocol::ImportJobClaim,
     protocol::ImportJobAnswer,
     print::json,
-    Policy::write(ToolAccess::Write),
+    Policy::WRITE,
     |a, call| {
         import_job_then_view(
             call.daemon,
@@ -372,7 +371,7 @@ browser!(
     protocol::ImportJobReport,
     protocol::ImportJobAnswer,
     print::json,
-    Policy::write(ToolAccess::Write),
+    Policy::WRITE,
     |a, call| {
         import_job_then_view(
             call.daemon,

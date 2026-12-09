@@ -9,7 +9,6 @@
 //! starts on the protocol [`polylogue_model::live::channel::host_protocol`]
 //! names.
 use super::{Daemon, Failure, authored_preparation, error};
-use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy};
 use crate::hosting::SendFailure;
 use crate::live_acts::{ResumeRun, probe};
@@ -38,7 +37,7 @@ impl Operation for MailClaim {
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::claimed;
     fn policy(_: &Claim, channel: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         hook_only("internal mail-claim", channel)?;
-        Ok(Policy::write(ToolAccess::Write))
+        Ok(Policy::WRITE)
     }
     fn run(arguments: Claim, call: &Call<'_>) -> Result<Answer<ClaimedDeliveries>, Failure> {
         claim(call.daemon, call.invocation, &arguments.session)
@@ -57,7 +56,7 @@ impl Operation for StandingPermission {
         channel: polylogue_model::authorship::Channel,
     ) -> Result<Policy, Failure> {
         hook_only("internal permission", channel)?;
-        Ok(Policy::write(ToolAccess::Write))
+        Ok(Policy::WRITE)
     }
     fn run(a: Permission, call: &Call<'_>) -> Result<Answer<PermissionDecision>, Failure> {
         permission(call.daemon, call.invocation, &a.session, &a.tool, &a.input)
@@ -86,7 +85,7 @@ impl Operation for StartSession {
     type Reply = StartReply;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::start;
     fn policy(_: &Start, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
-        Ok(Policy::write(ToolAccess::Act))
+        Ok(Policy::WRITE)
     }
     fn run(a: Start, call: &Call<'_>) -> Result<Answer<StartReply>, Failure> {
         if let Some(provider) = a

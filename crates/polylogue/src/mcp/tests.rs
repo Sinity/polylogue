@@ -5,26 +5,10 @@ use crate::test_daemon;
 use serde_json::json;
 
 /// The `tools/call` parameters that run `operation` (a command name) with
-/// these arguments through its tool.
+/// these arguments through the smallest tool that can.
 pub(crate) fn tool_call(operation: &str, arguments: Value, request_id: &str) -> Value {
-    let command = crate::commands::command(operation).expect("a declared command");
-    let home = command.tool.expect("an MCP operation");
-    let access = crate::daemon::handler::policy(
-        command,
-        &arguments,
-        polylogue_model::authorship::Channel::Mcp,
-    )
-    .map(|policy| policy.access)
-    // The daemon still owns the refusal of malformed arguments.
-    .unwrap_or_else(|_| home.access());
-    let tool = Tool::ALL
-        .into_iter()
-        .find(|tool| tool.access() == access)
-        .unwrap();
     let request = command_surface::RunnableRequest::new(operation, arguments, request_id);
-    let mut call = crate::commands::declarations().mcp_call(&request).unwrap();
-    call["name"] = json!(tool.name());
-    call
+    crate::commands::declarations().mcp_call(&request).unwrap()
 }
 
 /// Runs `operation` through its tool; a name that is no command is called
@@ -562,16 +546,30 @@ fn a_tool_call_names_one_of_its_operations() {
             },
         )
     };
+    let not_text = run("polylogue_read", json!({"operation":7,"arguments":{}}));
     assert!(
-        run("polylogue_read", json!({"operation":7,"arguments":{}}))
-            .contains("operation must be text")
+        not_text.contains("invalid type: number, expected a string"),
+        "{not_text}"
     );
-    let wrong_tool = run(
+    // A step above the tool is refused, naming the tool that takes it, with
+    // that call ready in `next`.
+    let (wrong_tool, refused, failed) = call_with_limit(
+        &archive,
         "polylogue_read",
-        json!({"arguments": {"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"a decision"}]}, "request_id": "wrong-tool"}),
+        json!({"arguments": {"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"a decision"}]}, "request_id": "wrong-tool"}).as_object().unwrap().clone(),
+        None,
+        &CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    assert!(failed, "{refused}");
+    assert_eq!(refused["error"]["kind"], "refused", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "rows with these arguments needs polylogue_write"
     );
     assert!(
-        wrong_tool.contains("rows with these arguments needs polylogue_write"),
+        wrong_tool.contains("\nnext: polylogue_write {"),
         "{wrong_tool}"
     );
     let inside = run(
@@ -861,8 +859,14 @@ fn tool_descriptions_name_only_built_options() {
         .iter()
         .map(|tool| tool["description"].as_str().unwrap().to_owned())
         .collect();
-    for (verb, _) in crate::daemon::verbs::offered_over_mcp() {
-        assert!(all.contains(&format!("  {verb}(")), "{verb}");
+    for verb in crate::daemon::verbs::declarations().verbs() {
+        if verb.offered_to_agents() {
+            assert!(
+                all.contains(&format!("  {}(", verb.verb())),
+                "{}",
+                verb.verb()
+            );
+        }
     }
     assert!(!all.contains("  pick("));
 }

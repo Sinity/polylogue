@@ -17,12 +17,11 @@ pub fn text() -> String {
         card(),
         include_str!("../../../docs/agent-guide.md")
     );
-    let offered = crate::daemon::verbs::offered_over_mcp();
     let verbs = crate::daemon::verbs::declarations();
     for tool in crate::commands::Tool::ALL {
         let _ = writeln!(text, "\n## `{}`\n", tool.name());
         for verb in verbs.verbs() {
-            if offered.contains(&(verb.verb(), tool.access())) {
+            if verb.offered_to_agents() && verb.access() == tool.access().surface() {
                 let _ = writeln!(
                     text,
                     "- step `{}`: {}",

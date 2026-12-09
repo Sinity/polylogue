@@ -33,20 +33,6 @@ pub enum Tool {
 impl Tool {
     pub const ALL: [Tool; 3] = [Tool::Read, Tool::Write, Tool::Act];
 
-    /// The tool called `name`.
-    pub fn named(name: &str) -> Option<Tool> {
-        Self::ALL.into_iter().find(|tool| tool.name() == name)
-    }
-
-    /// The tool whose access is exactly `access`.
-    pub fn with_access(access: ToolAccess) -> Tool {
-        match access {
-            ToolAccess::Read => Tool::Read,
-            ToolAccess::Write => Tool::Write,
-            ToolAccess::Act => Tool::Act,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Tool::Read => "polylogue_read",
@@ -87,28 +73,40 @@ impl Tool {
             ),
         };
         let mut text = format!("{opening}\n");
-        let offered = crate::daemon::verbs::offered_over_mcp();
+        let access = self.access().surface();
         for verb in steps.verbs() {
-            if offered.contains(&(verb.verb(), self.access())) {
+            if verb.offered_to_agents() && verb.access() == access {
                 text.push_str(&format!("  {} {}\n", verb.signature(), verb_sentence(verb)));
             }
         }
-        let mut operations: Vec<String> = COMMANDS
+        // Its own rows, and a larger tool's row it offers without the
+        // arguments that need more than this tool.
+        let operations: Vec<String> = COMMANDS
             .iter()
-            .filter(|command| command.tool == Some(self) && command.operation().is_some())
-            .map(|command| signature(command, None))
+            .filter(|command| command.operation().is_some())
+            .filter_map(|command| match command.tool {
+                Some(home) if home == self => Some(signature(command, None)),
+                Some(home)
+                    if home.access() > self.access() && command.offered_below_its_tool(self) =>
+                {
+                    Some(signature(command, Some(self.access())))
+                }
+                _ => None,
+            })
             .collect();
-        if self == Tool::Read
-            && let Some(set) = command("set")
-        {
-            operations.push(signature(set, Some(SETTING_READ)));
-        }
         text.push_str(&format!("Operations: {}\n", operations.join(" | ")));
         if !closing.is_empty() {
             text.push_str(&format!("{closing}\n"));
         }
         text.push_str(&format!("Example: {example}"));
         text
+    }
+
+    /// A call may delete or overwrite what is there. The act tool's acts
+    /// add (a message, a started session) even where they cannot be taken
+    /// back.
+    pub fn destructive(self) -> bool {
+        !matches!(self, Tool::Act)
     }
 
     /// Writes with the same request ID are applied once.
@@ -122,13 +120,9 @@ impl Tool {
     }
 }
 
-/// The arguments of `set` that list settings or show one, which the read
-/// tool offers; writing a value is the write tool's.
-pub const SETTING_READ: &[&str] = &["key", "machine"];
-
 /// `name(argument, optional?)`: the arguments of a row's request type that
-/// the tool list offers, or only `only` of them.
-fn signature(command: &Command, only: Option<&[&str]>) -> String {
+/// the tool list offers, or only those a tool of `within` may give.
+fn signature(command: &Command, within: Option<ToolAccess>) -> String {
     let Some(row) = command.operation() else {
         return format!("{}()", command.name);
     };
@@ -140,7 +134,9 @@ fn signature(command: &Command, only: Option<&[&str]>) -> String {
     let arguments: Vec<String> = arguments::from_schema(&schema, false)
         .into_iter()
         .filter(|argument| argument.listed)
-        .filter(|argument| only.is_none_or(|only| only.contains(&argument.name.as_str())))
+        .filter(|argument| {
+            within.is_none_or(|within| command.argument_access(&argument.name) <= within)
+        })
         .map(|argument| {
             let optional = !required.contains(&Value::from(argument.name.as_str()));
             format!("{}{}", argument.name, if optional { "?" } else { "" })
@@ -171,6 +167,18 @@ polylogue_model::stored_names! {
         Read => "read",
         Write => "write",
         Act => "act",
+    }
+}
+
+impl ToolAccess {
+    /// The shared access level: acting outside the archive cannot be taken
+    /// back, so the act tool holds permanent access.
+    pub fn surface(self) -> command_surface::Access {
+        match self {
+            ToolAccess::Read => command_surface::Access::Read,
+            ToolAccess::Write => command_surface::Access::Write,
+            ToolAccess::Act => command_surface::Access::Permanent,
+        }
     }
 }
 
@@ -300,6 +308,23 @@ fn declare_local<A: command_surface::JsonSchema>(
         .expect("local arguments match their declaration");
 }
 
+/// An argument, the larger tool it may need, and when it needs it.
+pub type ArgumentAccess = (&'static str, ToolAccess, fn(&Value) -> bool);
+
+/// The call gives the argument.
+fn given(value: &Value) -> bool {
+    !value.is_null()
+}
+
+/// The paths are one web chat's name, so the browser extension imports
+/// that chat's history (`protocol::import::Arguments::provider`).
+fn names_a_web_chat(value: &Value) -> bool {
+    match value.as_array().map(Vec::as_slice) {
+        Some([Value::String(name)]) => polylogue_sources::origin::web_chat_name(name).is_some(),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Command {
     pub reason: &'static str,
@@ -321,6 +346,11 @@ pub struct Command {
     pub http: bool,
     /// Mutates state: POST over HTTP, where the origin is checked.
     pub writes: bool,
+    /// Arguments that need a larger tool than the row's own: a call whose
+    /// argument passes the test (it sees null when the argument is left out)
+    /// needs that tool. When one of them needs only the write tool, it is
+    /// what writes, and the row without them reads.
+    pub argument_access: &'static [ArgumentAccess],
     /// What the command line does with the answer in place of printing it
     /// (`dev schema` writes its result where `--to` names, `status` prints
     /// its own view).
@@ -338,6 +368,38 @@ pub struct Command {
 pub type AnswerHere = fn(&Value, Option<&str>) -> Result<Value, crate::daemon::Failure>;
 
 impl Command {
+    /// The access the row needs without its larger arguments: a row of the
+    /// read tool reads, a writing row writes unless the arguments that write
+    /// are declared apart, and any other row reads.
+    pub fn access(&self) -> ToolAccess {
+        let writing_arguments = self
+            .argument_access
+            .iter()
+            .any(|(_, access, _)| *access == ToolAccess::Write);
+        if self.tool == Some(Tool::Read) || !self.writes || writing_arguments {
+            ToolAccess::Read
+        } else {
+            ToolAccess::Write
+        }
+    }
+
+    /// The access a call giving `argument` needs.
+    pub fn argument_access(&self, argument: &str) -> ToolAccess {
+        self.argument_access
+            .iter()
+            .find(|(name, _, _)| *name == argument)
+            .map_or_else(
+                || self.access(),
+                |(_, access, _)| (*access).max(self.access()),
+            )
+    }
+
+    /// A tool smaller than the row's own offers it, without the arguments
+    /// that need more than that tool.
+    pub fn offered_below_its_tool(&self, tool: Tool) -> bool {
+        !self.argument_access.is_empty() && self.access() <= tool.access()
+    }
+
     /// The operation of a row the daemon answers.
     pub(crate) fn operation(&self) -> Option<&'static dyn Row> {
         match self.run {
@@ -376,6 +438,7 @@ const CLI: Command = Command {
     tool: None,
     http: false,
     writes: false,
+    argument_access: &[],
     output: None,
     deliver: None,
     answer_here: None,
@@ -547,6 +610,10 @@ pub static COMMANDS: &[Command] = &[
         tool: Some(Tool::Write),
         http: true,
         writes: true,
+        argument_access: &[
+            ("provider", ToolAccess::Act, given),
+            ("paths", ToolAccess::Act, names_a_web_chat),
+        ],
         ..CLI
     },
     Command {
@@ -570,6 +637,7 @@ pub static COMMANDS: &[Command] = &[
         tool: Some(Tool::Write),
         http: true,
         writes: true,
+        argument_access: &[("value", ToolAccess::Write, given)],
         ..CLI
     },
     Command {
@@ -864,16 +932,7 @@ pub(crate) fn specification<A: command_surface::JsonSchema>(
             .then(|| format!("/api/v1{}", command.http_path())),
         latency: command.latency,
         failures: command.failures.to_vec(),
-        access: if command
-            .tool
-            .is_some_and(|tool| tool.access() == ToolAccess::Read)
-        {
-            command_surface::Access::Read
-        } else if command.writes {
-            command_surface::Access::Write
-        } else {
-            command_surface::Access::Read
-        },
+        access: command.access().surface(),
         arguments,
         listed: !command.cli.hidden(),
     }
@@ -903,9 +962,11 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                     declarations
                         .declare_tool(command_surface::ToolFamily {
                             name: tool.access().as_str().into(),
+                            access: tool.access().surface(),
                             description: tool.description(&steps),
                             open_world: tool.open_world(),
                             idempotent: tool.idempotent(),
+                            destructive: tool.destructive(),
                         })
                         .expect("declared tool is unique");
                 }
@@ -921,6 +982,13 @@ pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDecla
                     declarations
                         .declare_steps(command.name, "steps", steps.clone())
                         .expect("the line's steps are declared once");
+                }
+                for (argument, access, needs) in command.argument_access {
+                    declarations
+                        .declare_argument_access(command.name, argument, access.surface(), *needs)
+                        .unwrap_or_else(|failure| {
+                            panic!("{} {argument}: {}", command.name, failure.message)
+                        });
                 }
             }
             declarations

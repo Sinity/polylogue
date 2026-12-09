@@ -409,8 +409,8 @@ fn mixed_setting_reads_use_scope_fences_from_the_decoded_request() {
     .unwrap();
     // A read takes a read scope and keeps the caller's read deadline; a
     // write keeps its result instead of inheriting one.
-    assert!(!read.changes_archive && read.bound == ReadTimeLimit::Whole && read.takes_get());
-    assert!(write.changes_archive && write.bound == ReadTimeLimit::None && !write.takes_get());
+    assert!(!read.changes_archive && read.bound == ReadTimeLimit::Whole);
+    assert!(write.changes_archive && write.bound == ReadTimeLimit::None);
 }
 
 #[test]
