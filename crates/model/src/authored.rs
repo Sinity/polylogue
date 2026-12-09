@@ -69,9 +69,11 @@ pub struct DeliveryEvent {
     pub facts: DeliveryFacts,
 }
 /// What one event says happened to a delivery: its outcome, the channel
-/// that handed it over (none for evidence such as `in_conversation`), why
-/// it was not sent (with `not_sent`, and only then), and a note for people
-/// that nothing reads back.
+/// that handed it over (none for evidence such as `in_conversation`, and
+/// where an event recorded before channels were typed did not say), why it
+/// was not sent (only with `not_sent`; none where an event recorded before
+/// reasons were typed did not say), and a note for people that nothing
+/// reads back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryFacts {
     pub outcome: DeliveryOutcome,

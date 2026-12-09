@@ -2580,3 +2580,76 @@ fn a_sweep_keeps_mail_of_a_session_its_live_record_says_runs() {
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, "queued-by-hand"), ["not_sent"]);
 }
+
+/// An act recorded before its facts were typed, where the converted record
+/// names no channel or no reason, is repeated saying so; nothing is
+/// guessed (agent-context.md, Deliveries).
+#[test]
+fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
+    let at = polylogue_model::Timestamp::from_unix_ms(1_790_000_000_000).unwrap();
+    let record = |control: Option<Control>| DeliveryRecord {
+        signal: None,
+        id: "old-act".into(),
+        prepared: Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("claude-code:s1".into()),
+            sender: DeliverySender::Act,
+            event: DeliveryEvent::Control,
+            cwd: None,
+            text: String::new(),
+            refs: Vec::new(),
+            left_out: Vec::new(),
+            read_position: None,
+            channel: None,
+            control,
+        },
+        at,
+        events: vec![polylogue_model::authored::DeliveryEvent {
+            request: "old-act-event-0".into(),
+            at,
+            facts: DeliveryFacts {
+                outcome: DeliveryOutcome::NotSent,
+                channel: None,
+                reason: None,
+                detail: Some("something no reason names".into()),
+            },
+        }],
+    };
+    let answer = record(Some(Control::Answer {
+        request: "request:claude-code:s1#5".into(),
+        approve: true,
+        text: None,
+        standing: false,
+        tool: None,
+        input: Value::Null,
+    }));
+    let reply =
+        serde_json::to_value(answer_reply(&answer, Waiting::Nowhere, false).unwrap()).unwrap();
+    assert_eq!(
+        reply["value"],
+        json!({
+            "delivery": "old-act",
+            "request": "request:claude-code:s1#5",
+            "outcome": "not_sent",
+            "note": "its channel is not recorded; why it was not sent is not recorded; its note says: something no reason names",
+            "undo": "none: an answer cannot be taken back",
+        })
+    );
+    let interrupt = record(Some(Control::Interrupt));
+    let reply = serde_json::to_value(interrupt_reply(&s1(), &interrupt, false).unwrap()).unwrap();
+    assert_eq!(reply["error"]["kind"], "refused");
+    assert_eq!(
+        reply["error"]["message"],
+        "not_sent: why it was not sent is not recorded; its note says: something no reason names"
+    );
+    let row = delivered_session(&s1(), &record(None), Waiting::Nowhere).unwrap();
+    assert_eq!(
+        (row.channel, row.outcome, row.reason, row.note.as_deref()),
+        (
+            None,
+            ActOutcome::NotSent,
+            None,
+            Some("why it was not sent is not recorded; its note says: something no reason names")
+        )
+    );
+}

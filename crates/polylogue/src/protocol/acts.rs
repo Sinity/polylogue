@@ -161,7 +161,10 @@ pub struct AnswerReply {
     pub delivery: String,
     /// The request answered, `request:SESSION#AT`
     pub request: String,
-    pub channel: Channel,
+    /// The channel the answer took; absent for one recorded before channels
+    /// were typed whose record did not say
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
     pub outcome: ActOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation: Option<AnswerCancellation>,

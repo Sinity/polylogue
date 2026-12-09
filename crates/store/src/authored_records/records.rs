@@ -386,9 +386,10 @@ pub(crate) fn insert_delivery_event(
     counter: i64,
 ) -> Result<()> {
     let facts = &event.facts;
-    if facts.reason.is_some() != (facts.outcome == polylogue_model::DeliveryOutcome::NotSent) {
+    // A `not_sent` recorded before reasons were typed has none.
+    if facts.reason.is_some() && facts.outcome != polylogue_model::DeliveryOutcome::NotSent {
         return Err(StoreError::Invalid(format!(
-            "delivery {delivery}: a reason goes with `not_sent` and only with it, not with `{}`",
+            "delivery {delivery}: a reason goes only with `not_sent`, not with `{}`",
             facts.outcome.as_str()
         )));
     }

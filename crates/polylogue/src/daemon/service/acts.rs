@@ -726,6 +726,9 @@ fn inbox_send(
 /// settles the sessions' hand-over notes as the daemon's settle pass does
 /// ([`settle_handed_over`]), under each note's lock, so a delivery seen is
 /// recorded `in_conversation` once, by whichever gets to the note first.
+/// Under the lock it only queues each event, as the session's hook does;
+/// it waits for their commits after releasing it, so the hook never waits
+/// on this send's commits.
 /// Answers the watched deliveries not seen by the bound
 /// ([`crate::live_acts::INBOX_SEEN_WAIT`], ended earlier by the request's
 /// own deadline or cancellation); they stay `unknown`, and the session's
@@ -749,9 +752,10 @@ fn await_inbox_seen(
                 .unwrap_or(start),
         );
     }
-    let mut failure = None;
+    let mut failure: Option<Failure> = None;
     while !watches.is_empty() {
         let mut recorded = Vec::new();
+        let mut queued = Vec::new();
         let sessions: std::collections::BTreeSet<SessionId> =
             watches.iter().map(|(session, _)| session.clone()).collect();
         for session in sessions {
@@ -760,14 +764,18 @@ fn await_inbox_seen(
                     let settled = crate::hook::handed_over::settle(
                         entries,
                         crate::hook::handed_over::transcript_after,
-                        |id| match record_outcome(d, invocation, id, in_conversation()) {
-                            Ok(()) => {
-                                recorded.push(id.to_owned());
-                                true
-                            }
-                            Err(error) => {
-                                failure.get_or_insert(error);
-                                false
+                        |id| {
+                            let request = outcome_request(invocation, id, in_conversation());
+                            match d.writer().archive().accept_delivery(request) {
+                                Ok(written) => {
+                                    recorded.push(id.to_owned());
+                                    queued.push(written);
+                                    true
+                                }
+                                Err(error) => {
+                                    failure.get_or_insert(error.into());
+                                    false
+                                }
                             }
                         },
                     );
@@ -776,6 +784,15 @@ fn await_inbox_seen(
             if let Err(error) = settled {
                 d.acts
                     .mailbox_failed(&format!("settle handed-over messages of {session}"), error);
+            }
+        }
+        for written in queued {
+            if let Err(error) = written
+                .recv()
+                .map_err(|_| polylogue_store::StoreError::WriterGone)
+                .and_then(|outcome| outcome)
+            {
+                failure.get_or_insert(error.into());
             }
         }
         if let Some(failure) = failure {
@@ -1934,17 +1951,22 @@ fn answer_reply(
     if let Some(NotSentReason::AlreadyAnswered { delivery }) = &state.reason {
         return Ok(already_answered(request, delivery));
     }
-    let note = state
+    let mut note = state
         .reason
         .as_ref()
         .map(ToString::to_string)
         .or(state.note);
+    // An answer recorded before channels were typed, whose text names none.
+    if state.channel.is_none() {
+        note = Some(match note {
+            Some(note) => format!("its channel is not recorded; {note}"),
+            None => "its channel is not recorded".into(),
+        });
+    }
     Ok(Answer::ok(AnswerReply {
         delivery: record.id.clone(),
         request: request.clone(),
-        channel: state
-            .channel
-            .ok_or_else(|| Failure::internal(format!("{} records no channel", record.id)))?,
+        channel: state.channel,
         outcome: state.outcome,
         cancellation: state.cancellation,
         note: if repeated {
@@ -2093,10 +2115,15 @@ fn interrupt_reply(
     repeated: bool,
 ) -> Result<Answer<InterruptReply>, Failure> {
     let state = act_state(record, Waiting::Nowhere)?;
-    if let Some(reason) = state.reason {
+    if state.outcome == ActOutcome::NotSent {
+        let why = match (&state.reason, &state.note) {
+            (Some(reason), _) => reason.to_string(),
+            (None, Some(note)) => note.clone(),
+            (None, None) => "why it was not sent is not recorded".into(),
+        };
         return Ok(error(
             polylogue_model::Code::Refused,
-            format!("not_sent: {reason}"),
+            format!("not_sent: {why}"),
         ));
     }
     Ok(Answer::ok(InterruptReply {
@@ -2783,19 +2810,25 @@ fn act_state(record: &DeliveryRecord, waiting: Waiting) -> Result<ActState, Fail
             ));
         }
         Some(DeliveryOutcome::NotSent) => {
-            let reason = deciding
-                .and_then(|event| event.facts.reason.clone())
-                .ok_or_else(|| {
-                    Failure::internal(format!("{} is not_sent with no reason", record.id))
-                })?;
-            match reason {
-                NotSentReason::Cancelled { options } => {
+            match deciding.and_then(|event| event.facts.reason.clone()) {
+                Some(NotSentReason::Cancelled { options }) => {
                     out.outcome = ActOutcome::Cancelled;
                     out.cancellation = Some(AnswerCancellation { options });
                 }
-                reason => {
+                Some(reason) => {
                     out.outcome = ActOutcome::NotSent;
                     out.reason = Some(reason);
+                }
+                // Recorded before reasons were typed, with text that names
+                // none exactly.
+                None => {
+                    out.outcome = ActOutcome::NotSent;
+                    out.note = Some(match detail {
+                        Some(detail) => {
+                            format!("why it was not sent is not recorded; its note says: {detail}")
+                        }
+                        None => "why it was not sent is not recorded".into(),
+                    });
                 }
             }
         }

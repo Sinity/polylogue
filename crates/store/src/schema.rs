@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 
 pub mod archive_file;
+mod delivery_facts;
 pub mod groups;
 
 pub use groups::{
@@ -41,6 +42,21 @@ pub struct ArchiveFile {
     pub schema: ArchiveSchema,
     pub base: &'static str,
     pub additions: &'static [&'static str],
+    /// Steps in Rust that finish an addition on a file that already holds
+    /// rows, where SQL cannot read what is converted.
+    pub conversions: &'static [Conversion],
+}
+
+/// A step that runs, in the opening transaction, right after the addition
+/// that brings a file holding rows to `format`. It may set the columns that
+/// addition added and rewrite the stored copies of the same facts (a
+/// request's own write and its effect), so the file holds the one shape
+/// this build writes; it refuses a row it cannot convert, naming it, and
+/// the whole open rolls back. `run` gets the connection and the file's
+/// schema name.
+pub struct Conversion {
+    pub format: u32,
+    pub run: fn(&Connection, &str) -> Result<()>,
 }
 
 impl ArchiveFile {
@@ -63,6 +79,7 @@ pub const INPUTS: ArchiveFile = ArchiveFile {
         "ALTER TABLE observation ADD COLUMN host TEXT;
 UPDATE observation SET host = (SELECT m.host FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) WHERE (SELECT count(*) FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) = 1;",
     ],
+    conversions: &[],
 };
 pub const AUTHORED: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Authored,
@@ -78,51 +95,23 @@ UPDATE delivery SET execution = 'live';",
         // chose (`delivery.channel`), its control act as JSON
         // (`delivery.control`), the channel that handed an event over
         // (`delivery_event.channel`) and why a `not_sent` event was not sent,
-        // as JSON (`delivery_event.reason`). Earlier rows held these only in
-        // the event's text, which this sets them from once; `detail` keeps
-        // that text. A control delivery's act was inside its compressed body,
-        // which the statements cannot read, so a file holding one is refused
-        // here (the first statement breaks `meta.value NOT NULL`) rather than
-        // left without its act.
-        r#"INSERT INTO meta(key, value) SELECT 'control_delivery_without_typed_control', NULL FROM delivery WHERE event = 'control' LIMIT 1;
-ALTER TABLE delivery ADD COLUMN channel TEXT;
+        // as JSON (`delivery_event.reason`). Earlier rows held these only as
+        // text; `delivery_facts::convert` sets them once.
+        "ALTER TABLE delivery ADD COLUMN channel TEXT;
 ALTER TABLE delivery ADD COLUMN control TEXT;
 ALTER TABLE delivery_event ADD COLUMN channel TEXT;
-ALTER TABLE delivery_event ADD COLUMN reason TEXT;
-UPDATE delivery_event SET channel = CASE
-  WHEN detail LIKE 'inbox: %' THEN 'inbox'
-  WHEN detail LIKE 'resumed headlessly%' THEN 'resume'
-  WHEN detail LIKE 'claimed by the session''s hook%' OR detail = 'written to the harness hook output' THEN 'hook'
-  WHEN detail LIKE '%over the hosted connection%' OR detail LIKE 'the first turn of a session hosted over %' OR detail LIKE 'accepted by the hosted relay%' THEN 'protocol'
-END;
-UPDATE delivery_event SET reason = (SELECT CASE
-  WHEN d IN ('session_missing', 'session_unsettled', 'directory_unknown') THEN json_object('kind', d)
-  WHEN d LIKE 'directory\_missing(%)' ESCAPE '\' THEN json_object('kind', 'directory_missing', 'path', substr(d, 19, length(d) - 19))
-  WHEN d LIKE 'failed(%)' THEN json_object('kind', 'failed', 'message', substr(d, 8, length(d) - 8))
-  WHEN d LIKE 'unsupported: %' THEN json_object('kind', 'unsupported', 'message', substr(d, 14))
-  WHEN d LIKE 'session\_not\_live: the session is %' ESCAPE '\' THEN json_object('kind', 'session_not_live', 'state', substr(d, 34))
-  WHEN d IN ('session_working', 'session_waiting', 'session_idle', 'session_unknown', 'session_stale', 'session_ended') THEN json_object('kind', 'session_not_live', 'state', substr(d, 9))
-  WHEN d LIKE 'permission request cancelled: no matching option (offered: %)' THEN json_object('kind', 'cancelled', 'options', json(substr(d, 60, length(d) - 60)))
-  WHEN d LIKE 'already\_answered by delivery:%' ESCAPE '\' THEN json_object('kind', 'already_answered', 'delivery', substr(d, 30))
-  ELSE json_object('kind', 'failed', 'message', d)
-END FROM (SELECT CASE WHEN detail LIKE 'inbox: %' THEN substr(detail, 8) ELSE coalesce(detail, '') END AS d))
-WHERE outcome = 'not_sent';
-UPDATE delivery SET channel = CASE
-  WHEN event = 'first_turn' THEN 'protocol'
-  WHEN sender = 'act' AND event = 'message' THEN (SELECT e.channel FROM delivery_event e WHERE e.delivery = delivery.id AND e.channel IN ('inbox', 'protocol') ORDER BY e.at, e.request LIMIT 1)
-  WHEN sender IN ('send', 'notice') AND event IN ('message', 'notice') THEN CASE
-    WHEN EXISTS (SELECT 1 FROM delivery_event e WHERE e.delivery = delivery.id AND (e.channel = 'resume' OR json_extract(e.reason, '$.kind') IN ('directory_unknown', 'directory_missing') OR (json_extract(e.reason, '$.kind') = 'unsupported' AND json_extract(e.reason, '$.message') LIKE '% has no headless resume'))) THEN 'resume'
-    WHEN EXISTS (SELECT 1 FROM delivery_event e WHERE e.delivery = delivery.id AND json_extract(e.reason, '$.kind') IN ('session_missing', 'session_unsettled', 'unsupported') AND e.channel IS NULL) THEN NULL
-    WHEN EXISTS (SELECT 1 FROM delivery_event e WHERE e.delivery = delivery.id AND json_extract(e.reason, '$.kind') = 'session_not_live' AND e.detail LIKE 'session_not_live:%') THEN NULL
-    ELSE 'hook'
-  END
-END;"#,
+ALTER TABLE delivery_event ADD COLUMN reason TEXT;",
     ],
+    conversions: &[Conversion {
+        format: 3,
+        run: delivery_facts::convert,
+    }],
 };
 pub const QUERIES: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Queries,
     base: include_str!("schema/queries.sql"),
     additions: &[],
+    conversions: &[],
 };
 pub const VECTORS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Vectors,
@@ -148,6 +137,7 @@ pub const VECTORS: ArchiveFile = ArchiveFile {
   cost_nusd     INTEGER NOT NULL
 ) STRICT;",
     ],
+    conversions: &[],
 };
 pub const ARCHIVE_FILES: [&ArchiveFile; 4] = [&INPUTS, &AUTHORED, &QUERIES, &VECTORS];
 
