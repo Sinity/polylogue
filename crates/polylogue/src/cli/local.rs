@@ -861,9 +861,11 @@ pub fn host(
         .map(str::to_owned)
         .unwrap_or_default();
     let session_id = v.request.arguments.str("session_id").map(str::to_owned);
-    let (Some(argv), Ok(protocol)) = (
+    let (Some(argv), Some(protocol)) = (
         crate::hosting::agent_command(&harness, session_id.as_deref()),
-        polylogue_model::live::channel::host_protocol(&harness),
+        polylogue_model::live::channel::host_protocol(&harness)
+            .ok()
+            .and_then(crate::hosting::StdioProtocol::of),
     ) else {
         return fail(
             output,

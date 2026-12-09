@@ -251,39 +251,38 @@ impl CodexFixture {
     }
 }
 
-fn fake_codex() -> CodexFixture {
+/// A fixture app-server listening on `socket`, logging the turns and
+/// archived threads it was sent into its own directory.
+fn fake_codex(socket: &std::path::Path) -> CodexFixture {
     use crate::live_events::fake_codex::FakeCodex;
     use std::io::Write as _;
     let dir = tempfile::tempdir().unwrap();
     let files = dir.path().to_owned();
     let threads = std::sync::atomic::AtomicU64::new(0);
-    let server = FakeCodex::start(
-        &dir.path().join("app-server-control.sock"),
-        Vec::new(),
-        move |request| {
-            match request["method"].as_str() {
-                Some("thread/start") => {
-                    let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    return json!({"thread": {"id": format!("t{n}")}});
-                }
-                Some(method @ ("turn/start" | "thread/archive")) => {
-                    let log = if method == "turn/start" {
-                        "turns"
-                    } else {
-                        "archived"
-                    };
-                    let mut lines = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(files.join(log))
-                        .unwrap();
-                    writeln!(lines, "{request}").unwrap();
-                }
-                _ => {}
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let server = FakeCodex::start(socket, Vec::new(), move |request| {
+        match request["method"].as_str() {
+            Some("thread/start") => {
+                let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                return json!({"thread": {"id": format!("t{n}")}});
             }
-            json!({})
-        },
-    );
+            Some(method @ ("turn/start" | "thread/archive")) => {
+                let log = if method == "turn/start" {
+                    "turns"
+                } else {
+                    "archived"
+                };
+                let mut lines = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(files.join(log))
+                    .unwrap();
+                writeln!(lines, "{request}").unwrap();
+            }
+            _ => {}
+        }
+        json!({})
+    });
     CodexFixture {
         dir,
         _server: server,
@@ -302,12 +301,9 @@ fn turns(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// A fixture app-server where the daemon finds Codex's.
 fn hosted_codex(d: &test_daemon::TestDaemon) -> CodexFixture {
-    let fixture = fake_codex();
-    d.daemon
-        .acts
-        .set_codex(fixture.path().join("app-server-control.sock"));
-    fixture
+    fake_codex(&d.daemon.acts.codex())
 }
 
 /// `resume --in` starts a new hosted session in another harness, never a
@@ -1384,8 +1380,7 @@ fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
 /// A message to `s1` claimed for a headless resume, as `send` leaves one.
 fn claimed_for_resume(d: &test_daemon::TestDaemon, id: &str) {
     {
-        let _claims = d.daemon.acts.claim_lock();
-        d.daemon.acts.take(vec![(id.to_owned(), ())]);
+        d.daemon.acts.claims().take(vec![(id.to_owned(), ())]);
     }
     prepared(d, id, id);
 }
@@ -1515,7 +1510,7 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
     assert_eq!(
         (
             outcomes(&d, "message-b"),
-            d.daemon.acts.handed_out("message-b"),
+            d.daemon.acts.claims().handed_out("message-b"),
             work.path().join("resumed-b").exists(),
         ),
         (Vec::<String>::new(), false, false),

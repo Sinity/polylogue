@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 impl HostedStdio {
     fn connect(
         socket: &Path,
-        protocol: HostProtocol,
+        protocol: StdioProtocol,
         protocol_session: String,
     ) -> std::io::Result<Self> {
         Self::connected(crate::socket::connect(socket)?, protocol, protocol_session)
@@ -65,14 +65,14 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn hosted_statuses_survive_a_failed_spool_and_are_written_once_after_recovery() {
     let mut hosting = Hosting::start(
         "claude-code",
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         CLAUDE_AGENT,
         Some("s1"),
     );
     std::fs::write(&hosting.config.spool, b"blocked").unwrap();
     let client = HostedStdio::connect(
         &hosting.config.socket,
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         String::new(),
     )
     .unwrap();
@@ -108,14 +108,14 @@ fn hosted_statuses_survive_a_failed_spool_and_are_written_once_after_recovery() 
 fn a_host_reports_a_failed_final_spool_flush_after_stopping_its_producers() {
     let mut hosting = Hosting::start(
         "claude-code",
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         CLAUDE_AGENT,
         Some("s1"),
     );
     std::fs::write(&hosting.config.spool, b"blocked").unwrap();
     let client = HostedStdio::connect(
         &hosting.config.socket,
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         String::new(),
     )
     .unwrap();
@@ -152,7 +152,7 @@ fn an_agent_descendant_holding_stdin_does_not_delay_the_hosts_final_status() {
     }
     let mut hosting = Hosting::start(
         "claude-code",
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         r#"#!/bin/sh
 sleep 60 <&0 >/dev/null 2>&1 &
 echo "$!" > "$1.holder"
@@ -175,7 +175,7 @@ while [ ! -f "$1.exit" ]; do sleep 0.01; done
     );
     let client = HostedStdio::connect(
         &hosting.config.socket,
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         String::new(),
     )
     .unwrap();
@@ -217,7 +217,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
     let directory = tempfile::tempdir().unwrap();
     let config = HostConfig {
         harness: "claude-code".into(),
-        protocol: HostProtocol::ClaudeStreamJson,
+        protocol: StdioProtocol::ClaudeStreamJson,
         argv: vec![],
         cwd: directory.path().into(),
         socket: directory.path().join("host.sock"),
@@ -420,7 +420,7 @@ struct Hosting {
 }
 
 impl Hosting {
-    fn start(harness: &str, protocol: HostProtocol, agent: &str, session: Option<&str>) -> Self {
+    fn start(harness: &str, protocol: StdioProtocol, agent: &str, session: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "agent", agent);
         let config = HostConfig {
@@ -497,9 +497,9 @@ fn an_attached_acp_session_accepts_the_next_prompt_after_a_result_or_error() {
 }
 
 fn finish_prompt(first_succeeds: bool, reattach: bool) {
-    let mut hosting = Hosting::start("gemini-cli", HostProtocol::Acp, ACP_AGENT, None);
+    let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
     let first =
-        HostedStdio::connect(&hosting.config.socket, HostProtocol::Acp, String::new()).unwrap();
+        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, String::new()).unwrap();
     first
         .call("initialize", json!({"protocolVersion": 1}))
         .unwrap();
@@ -574,9 +574,9 @@ fn finish_prompt(first_succeeds: bool, reattach: bool) {
 /// written keeps its outcome and is never resent.
 #[test]
 fn acp_eof_reports_unsent_queued_deliveries_once() {
-    let mut hosting = Hosting::start("gemini-cli", HostProtocol::Acp, ACP_AGENT, None);
+    let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
     let client =
-        HostedStdio::connect(&hosting.config.socket, HostProtocol::Acp, "s1".into()).unwrap();
+        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, "s1".into()).unwrap();
     let (sent, outcomes) = std::sync::mpsc::channel();
     client.on_sent(Arc::new(move |delivery, result| {
         // A failed test may already have dropped its observer during unwind.
@@ -634,9 +634,9 @@ fn acp_eof_reports_unsent_queued_deliveries_once() {
 /// them.
 #[test]
 fn the_waiting_messages_are_reported_each_time_their_number_changes() {
-    let mut hosting = Hosting::start("gemini-cli", HostProtocol::Acp, ACP_AGENT, None);
+    let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
     let client =
-        HostedStdio::connect(&hosting.config.socket, HostProtocol::Acp, "s1".into()).unwrap();
+        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, "s1".into()).unwrap();
     let (changes, counts) = std::sync::mpsc::channel();
     client.on_queue(Arc::new(move |waiting| {
         let _ = changes.send(waiting);
@@ -653,9 +653,9 @@ fn the_waiting_messages_are_reported_each_time_their_number_changes() {
 /// running prompt, and a denial selects the reject option.
 #[test]
 fn acp_prompts_cancels_and_answers_through_the_protocol() {
-    let mut hosting = Hosting::start("gemini-cli", HostProtocol::Acp, ACP_AGENT, None);
+    let mut hosting = Hosting::start("gemini-cli", StdioProtocol::Acp, ACP_AGENT, None);
     let client =
-        HostedStdio::connect(&hosting.config.socket, HostProtocol::Acp, "s1".into()).unwrap();
+        HostedStdio::connect(&hosting.config.socket, StdioProtocol::Acp, "s1".into()).unwrap();
     assert_eq!(
         client.interrupt().unwrap_err().to_string(),
         "no prompt is running"
@@ -677,12 +677,12 @@ fn acp_prompts_cancels_and_answers_through_the_protocol() {
         {"optionId": "always", "kind": "allow_always"},
         {"optionId": "never", "kind": "reject_once"}]}});
     assert_eq!(
-        answer_message(HostProtocol::Acp, &request, false, None),
+        answer_message(StdioProtocol::Acp, &request, false, None),
         json!({"jsonrpc": "2.0", "id": 7, "result": {"outcome": {"outcome": "selected", "optionId": "never"}}})
     );
     assert_eq!(
         answer_message(
-            HostProtocol::Acp,
+            StdioProtocol::Acp,
             &json!({"id": 8, "params": {"options": []}}),
             true,
             None
@@ -701,13 +701,13 @@ fn claude_stream_json_steers_answers_and_interrupts() {
     let id = "0199a1b2-3c4d-7e8f-9012-345678901234";
     let mut hosting = Hosting::start(
         "claude-code",
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         CLAUDE_AGENT,
         Some(id),
     );
     let client = HostedStdio::connect(
         &hosting.config.socket,
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         String::new(),
     )
     .unwrap();
@@ -786,13 +786,13 @@ done
 "#;
     let mut hosting = Hosting::start(
         "claude-code",
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         agent,
         Some(id),
     );
     let first = HostedStdio::connect(
         &hosting.config.socket,
-        HostProtocol::ClaudeStreamJson,
+        StdioProtocol::ClaudeStreamJson,
         String::new(),
     )
     .unwrap();
@@ -835,7 +835,7 @@ done
 /// unanswered request is what a new connection gets again.
 #[test]
 fn the_tracker_follows_turns_and_unanswered_requests() {
-    let mut acp = Tracker::new(HostProtocol::Acp);
+    let mut acp = Tracker::new(StdioProtocol::Acp);
     assert_eq!(
         acp.client_sent(&json!({"id": "a", "method": "session/prompt"})),
         Some("busy")
@@ -853,7 +853,7 @@ fn the_tracker_follows_turns_and_unanswered_requests() {
         acp.agent_sent(&json!({"id": "a", "result": {"stopReason": "end_turn"}})),
         Some("idle")
     );
-    let mut claude = Tracker::new(HostProtocol::ClaudeStreamJson);
+    let mut claude = Tracker::new(StdioProtocol::ClaudeStreamJson);
     assert_eq!(claude.client_sent(&json!({"type": "user"})), Some("busy"));
     assert_eq!(claude.client_sent(&json!({"type": "user"})), None);
     assert_eq!(
@@ -942,7 +942,7 @@ fn a_delivered_prompt_answered_with_an_error_is_reported_failed() {
     )
     .unwrap();
     let (hosted, hello) =
-        HostedStdio::connected(daemon_side, HostProtocol::Acp, "s1".into()).unwrap();
+        HostedStdio::connected(daemon_side, StdioProtocol::Acp, "s1".into()).unwrap();
     assert_eq!(hello.active, ["d1", "d2"]);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while hosted.request().is_none() {
