@@ -478,7 +478,7 @@ impl Binder<'_> {
         if let Some(typing) = self.typing.and_then(|typing| typing.at(at)) {
             return QueryBinding::of(query, Some(typing), self);
         }
-        let bound = query_language::bind::bind(&query, self.catalog)
+        let bound = crate::reads::bind(&query, self.catalog)
             .map_err(|error| QueryError::language(error, self.text))?;
         let typing = crate::bound::TypingAt {
             typing: bound.typing(),
@@ -863,13 +863,6 @@ impl Binder<'_> {
             (_, Match(Value::Any)) => Test::Any,
             (_, Match(Value::Unknown)) => Test::Unknown,
             (_, Match(Value::Known)) => Test::Known,
-            (
-                _,
-                Match(Value::Scalar {
-                    text,
-                    quoted: false,
-                }),
-            ) if text.eq_ignore_ascii_case("unknown") => Test::Unknown,
             (Kind::Match, Match(value)) => {
                 let mut values = alternatives(value);
                 if let Some(set) = def.values {

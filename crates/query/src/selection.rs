@@ -322,7 +322,7 @@ fn clause_text(
         transforms: vec![],
         attach: vec![],
     };
-    let text = query_language::format::format_query(&query, binder.catalog)
+    let text = crate::reads::format(&query, binder.catalog)
         .map_err(|error| QueryError::language(error, binder.text))?;
     let prefix = format!("{} where ", unit.name());
     Ok(text.strip_prefix(&prefix).unwrap_or(&text).to_owned())

@@ -104,6 +104,7 @@ fn saved_bindings(
                 body: polylogue_query::SavedQueryBody::Available {
                     object: None,
                     syntax: (*text).into(),
+                    parsed: None,
                 },
             }],
         );
@@ -865,6 +866,7 @@ mod stage_filters;
 
 mod extension_units;
 
+mod one_tree;
 mod phrasings;
 
 #[test]

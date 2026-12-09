@@ -38,6 +38,8 @@ pub struct QueryObject {
     pub id: QueryId,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
+    /// The canonical tree. Its text is formatted from it and parsed again
+    /// wherever positions in it are needed; its own spans are never read.
     pub query: Query,
     pub source_outputs: Vec<SourceOutput>,
     pub definitions: Vec<SavedQueryDefinition>,
@@ -52,6 +54,7 @@ pub struct SavedQueryDefinition {
     pub query_id: QueryId,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
+    /// The canonical tree, as in [`QueryObject::query`].
     pub query: Query,
     pub source_outputs: Vec<SourceOutput>,
 }

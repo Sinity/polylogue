@@ -64,6 +64,10 @@ pub enum SavedQueryBody {
             serialize_with = "serialize_saved_object"
         )]
         object: Option<std::sync::Arc<polylogue_model::query_objects::QueryObject>>,
+        /// `syntax` parsed once, under the stored object's catalog, so its
+        /// spans are positions in `syntax`; `None` without an object.
+        #[serde(skip)]
+        parsed: Option<std::sync::Arc<query_language::ast::Query>>,
     },
     Unavailable {
         reason: String,
