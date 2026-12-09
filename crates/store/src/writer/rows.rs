@@ -140,12 +140,18 @@ pub(crate) fn write_append(
     // order can be computed again from the parses present. A step that
     // starts the chain's parse over starts the time over too, whatever it
     // delivers.
+    // An export whose scan found its newest time states that on every
+    // delivery; one whose records state none takes the newest message time
+    // its deliveries have stated so far.
     let latest = p.delivery.and(
-        p.output
-            .messages
-            .iter()
-            .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
-            .max()
+        p.export_newest_at
+            .or_else(|| {
+                p.output
+                    .messages
+                    .iter()
+                    .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
+                    .max()
+            })
             .map(|latest| {
                 source_commit
                     .observed_at_ms

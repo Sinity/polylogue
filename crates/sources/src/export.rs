@@ -476,6 +476,13 @@ pub trait ExportParser: Send {
     ) -> Result<Option<crate::parse::ParseStep>, String> {
         Ok(None)
     }
+    /// How to read the newest activity time (Unix ms) a record states from
+    /// its header alone, such as a conversation's update time, so the scan
+    /// knows the export's newest time before its first delivery; `None`
+    /// where the format states none.
+    fn newest_time(&self) -> fn(&[u8]) -> Option<i64> {
+        |_| None
+    }
     /// File order unless the format defines another ordering.
     fn order_key(&self, _raw: &RawValue) -> Vec<u8> {
         Vec::new()

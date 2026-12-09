@@ -14,6 +14,12 @@ pub(super) struct ComposeMessageParse<'a> {
     pub route: Route,
     /// The parse's session is a main session, not a sidechain's copy of it.
     pub main: bool,
+    /// The session the parse states the message in, its aliases resolved.
+    pub session: &'a str,
+    /// For an export's parse, the newest message time its export states:
+    /// between two parses of equal rank the later export is the newer
+    /// reading of the conversation. `None` for other routes.
+    pub observed: Option<i64>,
     pub completion: FinishState,
     pub hash: &'a [u8],
     /// The hash of the blocks it holds; `None` when it holds none.
@@ -47,16 +53,20 @@ type FieldOrder<'a> = (
     Reverse<bool>,
     bool,
     u8,
-    FinishState,
+    Reverse<Option<i64>>,
     &'a [u8],
     &'a str,
 );
 
 /// Source precedence after the content's explicit-session preference.
-/// Content known to be in progress ranks after content that is not, ahead
-/// of the route: an origin that records no stop reason gives each of its
-/// parses the state unknown, so ranking finished ahead of unknown there
-/// would make every export outrank its capture.
+/// A parse known to be in progress ranks after one that is not, ahead of
+/// the route, for every group: a record written while the response streamed
+/// holds its early usage and no stop reason, and the finished record of the
+/// same blocks holds the final ones. Finished and unknown rank alike: a route that records no
+/// stop reason says nothing of the finish, so it neither outranks nor
+/// yields to one that does. Between parses of equal rank the later export
+/// wins (a newer export of the conversation over an older one), and only
+/// then the content hash, so the result never depends on arrival order.
 fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldOrder<'a> {
     let present = match group {
         FieldGroup::Content => parse.has_content,
@@ -65,9 +75,9 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
     (
         !present,
         Reverse(parse.main),
-        group == FieldGroup::Content && parse.completion == FinishState::InProgress,
+        parse.completion == FinishState::InProgress,
         group.rank(parse.route),
-        parse.completion,
+        Reverse(parse.observed),
         parse.hash,
         parse.input,
     )
@@ -75,14 +85,20 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 
 /// Content comes from an explicitly recorded work session. Otherwise it
 /// prefers a parse that has content, then a main session's parse, then one
-/// not known to be in progress, then the route precedence, then finished
-/// before unknown before in-progress, and last the content hash, so the
-/// result never depends on arrival order. Each other field group comes from
-/// a parse that states the same content ([`ComposeMessageParse::agrees_with`]),
-/// by the same order without the in-progress rank. `None` without parses.
+/// not known to be in progress, then the route precedence, then the later
+/// observed input, and last the content hash. Each other field group comes
+/// from a parse that states the same content
+/// ([`ComposeMessageParse::agrees_with`]), by the same order; the parent
+/// also from any parse of the shown session,
+/// whatever its blocks, and from another session's parse of the same
+/// content only when its parent resolves in a session that states the
+/// message (`parent_resolves(n)`: parse `n`'s own session states that
+/// parent). `None` without parses.
 pub(super) fn message(
     parses: &[ComposeMessageParse<'_>],
     mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
+    mut parent_resolves: impl FnMut(usize) -> crate::Result<bool>,
+    mut same_texts: impl FnMut(usize, usize) -> crate::Result<bool>,
 ) -> crate::Result<Option<Composition>> {
     // Build in linear time, then inspect possible explicit winners only
     // until the first one is confirmed. The input index preserves stable ties.
@@ -105,10 +121,61 @@ pub(super) fn message(
             }
         }
     }
+    let shown = &parses[main];
+    let mut eligible = Vec::with_capacity(parses.len());
+    let mut parent_eligible = Vec::with_capacity(parses.len());
+    for (n, parse) in parses.iter().enumerate() {
+        let agrees = parse.agrees_with(shown);
+        eligible.push(agrees);
+        // A parent names a message of the conversation the parse states:
+        // within the shown session any parse's parent is a parent there.
+        // Another session's parse lends it with the same content, and only
+        // when the parent resolves in a session that states the message, so
+        // a path that runs through this row from that session finds it.
+        parent_eligible.push(
+            n == main
+                || parse.session == shown.session
+                || (agrees && FieldGroup::Parent.present(parse.message) && parent_resolves(n)?),
+        );
+    }
+    // The single exception to "other groups come from a parse of the same
+    // content": the model and the stop reason may come from a finished parse
+    // of the same message in the same session whose text blocks are the
+    // content parse's text blocks, whatever its other blocks (a claude.ai
+    // export and the browser capture of the same response render tool and
+    // file blocks differently, the text alike). A parse whose text is
+    // shorter or other never gives a stop reason, so truncated text never
+    // reads finished through it.
+    let mut text_twin = vec![false; parses.len()];
+    if !FieldGroup::Model.present(shown.message) || !FieldGroup::Stop.present(shown.message) {
+        for (n, twin) in text_twin.iter_mut().enumerate() {
+            *twin = n != main
+                && !eligible[n]
+                && parses[n].session == shown.session
+                && parses[n].completion == FinishState::Finished
+                && same_texts(n, main)?;
+        }
+    }
     let best = |group: FieldGroup| {
-        (0..parses.len())
-            .filter(|&n| parses[n].agrees_with(&parses[main]))
-            .min_by_key(|&n| field_order(&parses[n], group))
+        let candidates = (0..parses.len()).filter(|&n| match group {
+            FieldGroup::Parent => parent_eligible[n],
+            FieldGroup::Model | FieldGroup::Stop => eligible[n] || text_twin[n],
+            _ => eligible[n],
+        });
+        if group == FieldGroup::Parent {
+            // The shown session's own statement of the parent first: a
+            // forked or resumed copy stating the same blocks under another
+            // parent never wins over it by route, recency or hash.
+            candidates.min_by_key(|&n| {
+                (
+                    !group.present(parses[n].message),
+                    parses[n].session != shown.session,
+                    field_order(&parses[n], group),
+                )
+            })
+        } else {
+            candidates.min_by_key(|&n| field_order(&parses[n], group))
+        }
     };
     let mut message = parses[main].message.clone();
     let mut groups = Vec::new();
@@ -116,7 +183,7 @@ pub(super) fn message(
         if group == FieldGroup::Content {
             continue;
         }
-        let winner = best(group).expect("the main parse agrees with itself");
+        let winner = best(group).expect("the main parse is always allowed");
         if winner != main && group.present(parses[winner].message) {
             group.take(&mut message, parses[winner].message);
             groups.push((group, winner));

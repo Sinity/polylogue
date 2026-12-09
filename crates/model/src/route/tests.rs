@@ -83,6 +83,11 @@ fn completion_has_three_values() {
         FinishState::of(&answer, Route::PageText),
         FinishState::Unknown
     );
+    // An export of an origin that records stop reasons carries none.
+    assert_eq!(
+        FinishState::of(&answer, Route::Export),
+        FinishState::Unknown
+    );
     answer.stop_reason = Some("end_turn".into());
     assert_eq!(FinishState::of(&answer, Route::Live), FinishState::Finished);
     let mut export = message(Role::Assistant);

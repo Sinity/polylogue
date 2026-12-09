@@ -318,22 +318,27 @@ impl Generated {
 }
 
 /// The shown message by docs/sessions.md: the content from the reading not
-/// known to be in progress (no stop reason, and not page text, whose
-/// finish is unknown), then by route precedence; each other field group from
-/// the highest-precedence reading of the same text that has it. The classes
+/// known to be in progress (no stop reason, and not page text or an export,
+/// whose finish is unknown), then by route precedence; each other field group
+/// from the reading of the same text that has it, one not in progress first,
+/// then by route precedence. The classes
 /// of one case are distinct, so the same-route and content-hash tie-breaks
 /// never apply. Returns the message and the class that supplied its content.
 fn precedence_model(inputs: &[Generated]) -> (Message, Class) {
-    let in_progress = |r: &Generated| !r.stop && !r.class.page_text;
+    // Exports and page text record no stop reason: their finish is unknown.
+    let in_progress =
+        |r: &Generated| !r.stop && !r.class.page_text && r.class.route != Route::Export;
     let content = inputs
         .iter()
         .min_by_key(|r| (in_progress(r), precedence(r.class)))
         .unwrap();
+    // The generated readings hold one text block each, so a reading of the
+    // same text holds the same blocks.
     let supplier = |has: fn(&Message) -> bool| {
         inputs
             .iter()
             .filter(|r| r.text == content.text && has(&r.message()))
-            .min_by_key(|r| precedence(r.class))
+            .min_by_key(|r| (in_progress(r), precedence(r.class)))
     };
     let mut shown = content.message();
     if let Some(r) = supplier(|m| m.at.is_some()) {
@@ -424,5 +429,53 @@ proptest! {
             let rows = composed_rows(&w);
             prop_assert_eq!(first_rows.get_or_insert_with(|| rows.clone()), &rows);
         }
+    }
+}
+
+/// A claude.ai export records no model or stop reason; its browser capture
+/// of the same response does, with the same text and another block beside
+/// it (the page renders a file the export lists apart). In either arrival
+/// order the export's content is shown with the capture's model and stop
+/// reason: the capture states the same text and is finished.
+#[test]
+fn an_exports_message_shows_the_model_and_stop_reason_of_a_capture_of_the_same_text() {
+    let exported = timed(answer("the whole answer"), 5_000);
+    let mut captured = answer("the whole answer");
+    captured.blocks.push(polylogue_model::Block::Other {
+        type_name: "rendered_file".into(),
+        data: serde_json::json!({"name": "a.png"}),
+    });
+    captured.model = Some("model-x".into());
+    captured.stop_reason = Some("end_turn".into());
+    let inputs = [
+        route_input("export", Route::Export, exported.clone(), false),
+        route_input("capture", Route::Copy, captured, false),
+    ];
+    let mut expected = exported;
+    expected.model = Some("model-x".into());
+    expected.stop_reason = Some("end_turn".into());
+    for order in [[0, 1], [1, 0]] {
+        let w = store(&inputs, &order);
+        assert_eq!(shown(&w), expected, "order {order:?}");
+    }
+}
+
+/// An export taken while the response was still being written holds
+/// shorter text; a finished capture of the whole response, outranked by the
+/// export's route, has other text and gives it no stop reason, so the
+/// truncated text never reads finished.
+#[test]
+fn a_finished_statement_of_other_text_gives_no_stop_reason() {
+    let exported = timed(answer("the answer cut sh"), 5_000);
+    let mut captured = answer("the answer cut short by the export");
+    captured.model = Some("model-x".into());
+    captured.stop_reason = Some("end_turn".into());
+    let inputs = [
+        route_input("export", Route::Export, exported.clone(), false),
+        route_input("capture", Route::Copy, captured, false),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let w = store(&inputs, &order);
+        assert_eq!(shown(&w), exported, "order {order:?}");
     }
 }

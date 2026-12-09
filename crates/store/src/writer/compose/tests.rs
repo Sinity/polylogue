@@ -30,6 +30,8 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             input: "capture",
             route: Route::Capture,
             main: true,
+            session: "claude-code:session",
+            observed: None,
             completion: FinishState::Finished,
             hash: &[0; 32],
             blocks: Some(&[10; 32]),
@@ -40,6 +42,8 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             input: "live",
             route: Route::Live,
             main: true,
+            session: "claude-code:session",
+            observed: None,
             completion: FinishState::Finished,
             hash: &[1; 32],
             blocks: Some(&[11; 32]),
@@ -50,6 +54,8 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             input: "sparse",
             route: Route::Live,
             main: false,
+            session: "claude-code:session",
+            observed: None,
             completion: FinishState::InProgress,
             hash: &[2; 32],
             blocks: None,
@@ -74,10 +80,15 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
     let winners = [1, 0, 1, 1, 2, 0, 1, 1];
     for (mask, expected) in winners.into_iter().enumerate() {
         let mut inspected = Vec::new();
-        let result = message(&parses, |n| {
-            inspected.push(n);
-            Ok(mask & (1 << n) != 0)
-        })
+        let result = message(
+            &parses,
+            |n| {
+                inspected.push(n);
+                Ok(mask & (1 << n) != 0)
+            },
+            |_| unreachable!("every parse states the shown session"),
+            |_, _| Ok(false),
+        )
         .unwrap()
         .unwrap();
         assert_eq!(result.main, expected);
@@ -90,9 +101,14 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             result.message.at,
             Timestamp::from_unix_ms(if expected == 1 { 30 } else { 20 })
         );
-        let from_headers = message(&headers, |n| Ok(mask & (1 << n) != 0))
-            .unwrap()
-            .unwrap();
+        let from_headers = message(
+            &headers,
+            |n| Ok(mask & (1 << n) != 0),
+            |_| unreachable!(),
+            |_, _| Ok(false),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(from_headers.main, result.main);
         assert_eq!(from_headers.groups, result.groups);
         let expected_reads = if mask & 2 != 0 {
@@ -122,6 +138,8 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             input: "first",
             route: Route::Live,
             main: true,
+            session: "claude-code:session",
+            observed: None,
             completion: FinishState::Finished,
             hash: &[0; 32],
             blocks: Some(&[10; 32]),
@@ -132,6 +150,8 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             input: "second",
             route: Route::Live,
             main: true,
+            session: "claude-code:session",
+            observed: None,
             completion: FinishState::Finished,
             hash: &[0; 32],
             blocks: Some(&[10; 32]),
@@ -139,28 +159,358 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             message: &body,
         },
     ];
-    let result = message(&parses, |n| {
-        if n == 0 {
-            Ok(true)
-        } else {
-            Err(crate::StoreError::Invalid("unneeded fact".into()))
-        }
-    })
+    let result = message(
+        &parses,
+        |n| {
+            if n == 0 {
+                Ok(true)
+            } else {
+                Err(crate::StoreError::Invalid("unneeded fact".into()))
+            }
+        },
+        |_| unreachable!(),
+        |_, _| Ok(false),
+    )
     .unwrap()
     .unwrap();
     assert_eq!(result.main, 0);
     assert!(matches!(
-        message(&parses, |_| Err(crate::StoreError::Invalid(
-            "needed fact".into()
-        ))),
+        message(
+            &parses,
+            |_| Err(crate::StoreError::Invalid("needed fact".into())),
+            |_| unreachable!(), |_, _| Ok(false)),
         Err(crate::StoreError::Invalid(reason)) if reason == "needed fact"
     ));
-    assert!(message(&[], |_| unreachable!()).unwrap().is_none());
+    assert!(
+        message(
+            &[],
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_, _| Ok(false)
+        )
+        .unwrap()
+        .is_none()
+    );
     assert_eq!(
-        message(std::slice::from_ref(&parses[0]), |_| unreachable!())
-            .unwrap()
-            .unwrap()
-            .main,
+        message(
+            std::slice::from_ref(&parses[0]),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_, _| Ok(false)
+        )
+        .unwrap()
+        .unwrap()
+        .main,
         0
     );
+}
+
+fn parse<'a>(
+    input: &'a str,
+    route: Route,
+    session: &'a str,
+    observed: Option<i64>,
+    completion: FinishState,
+    blocks: Option<&'a [u8]>,
+    message: &'a polylogue_model::Message,
+) -> ComposeMessageParse<'a> {
+    ComposeMessageParse {
+        input,
+        route,
+        main: true,
+        session,
+        observed,
+        completion,
+        hash: input.as_bytes(),
+        blocks,
+        has_content: blocks.is_some(),
+        message,
+    }
+}
+
+/// A parent is a fact of the conversation, not of one statement's blocks:
+/// another export of the same session lends it whatever its blocks (an
+/// export format that added keys changes the blocks, not the turn).
+/// Another session's statement lends it only with the same blocks and only
+/// when the parent resolves in a session that states the message.
+#[test]
+fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
+    let mut shown = source_message("m", "s", Role::User, 0, vec![]);
+    shown.parent = None;
+    let mut sibling = shown.clone();
+    sibling.parent = Some(polylogue_model::MessageId::parse("claude-code:p").unwrap());
+    let a: &[u8] = &[1; 32];
+    let b: &[u8] = &[2; 32];
+    // The same session, other blocks: the parent is taken.
+    let same_session = [
+        parse(
+            "old",
+            Route::Export,
+            "claude-ai:s",
+            Some(2),
+            FinishState::Unknown,
+            Some(a),
+            &shown,
+        ),
+        parse(
+            "new",
+            Route::Export,
+            "claude-ai:s",
+            Some(1),
+            FinishState::Unknown,
+            Some(b),
+            &sibling,
+        ),
+    ];
+    let composed = message(
+        &same_session,
+        |_| Ok(false),
+        |_| unreachable!(),
+        |_, _| Ok(false),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        composed.main, 0,
+        "the later observed export supplies the content"
+    );
+    assert_eq!(composed.message.parent, sibling.parent);
+    // Another session: other blocks lend nothing; the same blocks lend the
+    // parent only when the shown session states it.
+    for (blocks, stated, lent) in [(b, true, false), (a, false, false), (a, true, true)] {
+        let parses = [
+            parse(
+                "shown",
+                Route::Export,
+                "chatgpt:s",
+                Some(2),
+                FinishState::Unknown,
+                Some(a),
+                &shown,
+            ),
+            parse(
+                "other",
+                Route::Copy,
+                "chatgpt:t",
+                Some(1),
+                FinishState::Unknown,
+                Some(blocks),
+                &sibling,
+            ),
+        ];
+        let composed = message(
+            &parses,
+            |_| Ok(false),
+            |n| {
+                assert_eq!(n, 1);
+                Ok(stated)
+            },
+            |_, _| Ok(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(composed.main, 0);
+        assert_eq!(
+            composed.message.parent.is_some(),
+            lent,
+            "{blocks:?} {stated}"
+        );
+    }
+}
+
+/// A route that records no stop reason says nothing of the finish: an
+/// export's unknown ranks with a capture's finished, by route, and between
+/// two of equal rank the later observed one wins before the hash.
+#[test]
+fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
+    let text = source_message("m", "s", Role::Assistant, 0, vec![]);
+    let a: &[u8] = &[1; 32];
+    let b: &[u8] = &[2; 32];
+    let parses = [
+        parse(
+            "export",
+            Route::Export,
+            "claude-ai:s",
+            None,
+            FinishState::Unknown,
+            Some(a),
+            &text,
+        ),
+        parse(
+            "capture",
+            Route::Capture,
+            "claude-ai:s",
+            None,
+            FinishState::Finished,
+            Some(b),
+            &text,
+        ),
+    ];
+    let by_route = message(&parses, |_| Ok(false), |_| unreachable!(), |_, _| Ok(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        by_route.main, 1,
+        "capture ranks ahead of export by route alone"
+    );
+    let exports = [
+        parse(
+            "zz-older",
+            Route::Export,
+            "claude-ai:s",
+            Some(1),
+            FinishState::Unknown,
+            Some(a),
+            &text,
+        ),
+        parse(
+            "aa-newer",
+            Route::Export,
+            "claude-ai:s",
+            Some(2),
+            FinishState::Unknown,
+            Some(b),
+            &text,
+        ),
+    ];
+    let newer = message(
+        &exports,
+        |_| Ok(false),
+        |_| unreachable!(),
+        |_, _| Ok(false),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(newer.main, 1);
+}
+
+/// A route that never records a model or a stop reason (a claude.ai export)
+/// takes them from a finished statement of the same message in the same
+/// session, whatever its blocks (the browser capture of the conversation).
+#[test]
+fn an_export_shows_the_model_and_stop_reason_its_capture_recorded() {
+    let exported = source_message("m", "s", Role::Assistant, 0, vec![]);
+    let mut captured = exported.clone();
+    captured.model = Some("a-model".into());
+    captured.stop_reason = Some("end_turn".into());
+    let a: &[u8] = &[1; 32];
+    let b: &[u8] = &[2; 32];
+    let parses = [
+        parse(
+            "export",
+            Route::Export,
+            "claude-ai:s",
+            Some(1),
+            FinishState::Unknown,
+            Some(a),
+            &exported,
+        ),
+        parse(
+            "capture",
+            Route::Copy,
+            "claude-ai:s",
+            None,
+            FinishState::Finished,
+            Some(b),
+            &captured,
+        ),
+    ];
+    let composed = message(&parses, |_| Ok(false), |_| unreachable!(), |_, _| Ok(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(composed.main, 0, "the export outranks the copy by route");
+    assert_eq!(composed.message.model.as_deref(), Some("a-model"));
+    assert_eq!(composed.message.stop_reason.as_deref(), Some("end_turn"));
+}
+
+/// The case the same-content rule was written for: content from a route
+/// that records stop reasons, written while the response streamed (partial
+/// text, no stop reason), beside a finished statement of other blocks. The
+/// streaming content takes no stop reason from it, so the partial text never
+/// reads finished through a lent reason.
+#[test]
+fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blocks() {
+    let streaming = source_message("m", "s", Role::Assistant, 0, vec![]);
+    let mut finished = streaming.clone();
+    finished.stop_reason = Some("end_turn".into());
+    finished.model = Some("a-model".into());
+    let a: &[u8] = &[1; 32];
+    let b: &[u8] = &[2; 32];
+    let mut parses = [
+        parse(
+            "live",
+            Route::Live,
+            "claude-code:s",
+            None,
+            FinishState::InProgress,
+            Some(a),
+            &streaming,
+        ),
+        parse(
+            "copy",
+            Route::Copy,
+            "claude-code:s",
+            None,
+            FinishState::Finished,
+            Some(b),
+            &finished,
+        ),
+    ];
+    // The streaming record is the main session's, the finished one a
+    // sidechain's copy: the main session's content is shown.
+    parses[1].main = false;
+    let composed = message(&parses, |_| Ok(false), |_| unreachable!(), |_, _| Ok(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(composed.main, 0);
+    assert_eq!(composed.message.stop_reason, None);
+    assert_eq!(composed.message.model, None);
+}
+
+/// Two statements of the same blocks give different parents (a forked or
+/// resumed copy in another session restates the message under its own
+/// parent): the shown session's statement gives the parent, though the
+/// copy's route ranks higher.
+#[test]
+fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
+    let content = source_message("m", "s", Role::User, 0, vec![]);
+    let mut own = content.clone();
+    own.parent = Some(polylogue_model::MessageId::parse("claude-code:own-parent").unwrap());
+    let mut copy = content.clone();
+    copy.parent = Some(polylogue_model::MessageId::parse("claude-code:copy-parent").unwrap());
+    let a: &[u8] = &[1; 32];
+    let parses = [
+        parse(
+            "capture",
+            Route::Capture,
+            "claude-code:s",
+            None,
+            FinishState::Finished,
+            Some(a),
+            &content,
+        ),
+        parse(
+            "export",
+            Route::Export,
+            "claude-code:s",
+            None,
+            FinishState::Finished,
+            Some(a),
+            &own,
+        ),
+        parse(
+            "recorded",
+            Route::Recorded,
+            "claude-code:fork",
+            None,
+            FinishState::Finished,
+            Some(a),
+            &copy,
+        ),
+    ];
+    let composed = message(&parses, |_| Ok(false), |_| Ok(true), |_, _| Ok(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(composed.main, 0);
+    assert_eq!(composed.message.parent, own.parent);
 }

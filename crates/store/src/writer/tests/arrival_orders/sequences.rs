@@ -1285,12 +1285,16 @@ fn the_active_path_runs_through_messages_another_session_shows() {
                     "b",
                     Route::Live,
                     vec![stating(vec![
+                        // Finished, as a live file records its answers: the live
+                        // route then outranks the export, whose finish is unknown.
                         Turn {
                             id_elsewhere: true,
+                            stop: true,
                             ..turn("t1", Some(2_000), Body::Text(0))
                         },
                         Turn {
                             id_elsewhere: true,
+                            stop: true,
                             ..turn("t3", Some(4_000), Body::Text(0))
                         },
                     ])],
@@ -1355,6 +1359,7 @@ fn a_parent_changed_in_another_session_walks_the_path_again() {
                     Turn {
                         id_elsewhere: true,
                         parent: Some(true),
+                        stop: true,
                         ..turn("t1", Some(2_000), Body::Text(0))
                     },
                 ])]),
@@ -1363,6 +1368,7 @@ fn a_parent_changed_in_another_session_walks_the_path_again() {
                     Route::Live,
                     vec![stating(vec![Turn {
                         id_elsewhere: true,
+                        stop: true,
                         ..turn("t1", Some(2_000), Body::Text(0))
                     }])],
                 )

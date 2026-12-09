@@ -520,3 +520,61 @@ mod input_events;
 mod delivery;
 
 mod batches;
+
+/// Between two exports of one conversation the newer export supplies the
+/// message, by the newest time its whole scan found; the conversation that
+/// makes it newer sits last in each file, after the shared one, so a time
+/// learnt only as deliveries arrive would rank the exports by parse timing.
+/// Whichever export is imported first, the July export is shown.
+#[test]
+fn the_newer_export_supplies_a_shared_message_in_either_import_order() {
+    let export = |newest: &str| {
+        json!([
+            {"uuid": "shared", "name": "Shared", "updated_at": "2026-06-01T00:00:00Z",
+             "chat_messages": [
+                {"uuid": "question", "sender": "human", "text": "A question", "created_at": "2026-06-01T00:00:00Z"},
+                {"uuid": "answer", "sender": "assistant", "text": "An answer", "created_at": "2026-06-01T00:01:00Z"}]},
+            {"uuid": format!("later-{newest}"), "name": "Later", "updated_at": newest,
+             "chat_messages": [
+                {"uuid": format!("late-{newest}"), "sender": "human", "text": "Later", "created_at": newest}]}
+        ])
+    };
+    let june = serde_json::to_vec_pretty(&export("2026-06-30T00:00:00Z")).unwrap();
+    let july = serde_json::to_vec_pretty(&export("2026-07-31T00:00:00Z")).unwrap();
+    let july_input = polylogue_model::BlobHash::of(&july).to_string();
+    for first_july in [false, true] {
+        let w = ClaudeHome::new();
+        let mut paths = Vec::new();
+        for (name, bytes) in [("june", &june), ("july", &july)] {
+            let dir = w.dir.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("conversations.json");
+            fs::write(&path, bytes).unwrap();
+            paths.push(path);
+        }
+        if first_july {
+            paths.reverse();
+        }
+        let (mut e, _lock) = engine(&w, 8);
+        for path in &paths {
+            let report = e.import(std::slice::from_ref(path)).unwrap();
+            assert!(report.refused.is_empty(), "{report:?}");
+        }
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        let shown = w
+            .reads()
+            .reader()
+            .unwrap()
+            .query(
+                "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
+                 WHERE m.id = 'claude-ai:answer'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            shown,
+            [json!({"input": july_input})],
+            "July first: {first_july}"
+        );
+    }
+}

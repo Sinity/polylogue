@@ -161,16 +161,20 @@ stored_names! {
     }
 }
 
-/// Origins whose finished assistant messages always carry a stop reason.
+/// Origins whose own records give each finished assistant message a stop
+/// reason when the response ends.
 const RECORDS_STOP_REASON: &[&str] = &["claude-code", "claude-ai", "ai-studio", "hermes"];
 
 impl FinishState {
-    /// A message's completion as its route read it. Page text records no
-    /// stop reasons.
+    /// A message's completion as its route read it. A message is in progress
+    /// only where its route can say so and says so: the origin records a
+    /// stop reason when a response ends, and the route carries it. Page text
+    /// records none, and neither do exports (a claude.ai export gives no
+    /// assistant message a stop reason), so both read unknown.
     pub fn of(message: &Message, route: Route) -> Self {
         if message.role != Role::Assistant || message.stop_reason.is_some() {
             Self::Finished
-        } else if route != Route::PageText
+        } else if !matches!(route, Route::PageText | Route::Export)
             && RECORDS_STOP_REASON.contains(&message.id.origin().as_str())
         {
             Self::InProgress

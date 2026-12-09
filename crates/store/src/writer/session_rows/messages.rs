@@ -479,6 +479,41 @@ pub(crate) fn one(
     Ok(stated(conn, id)?.of(input_pk, chain).cloned())
 }
 
+/// The texts a statement's text blocks hold, in block order, whatever its
+/// other blocks: two statements with the same sequence state the same text.
+fn text_sequence(tx: &Connection, held: &MessageStatement) -> Result<Vec<i64>> {
+    let map: BTreeMap<String, i64> = serde_json::from_str(&held.texts(tx)?)?;
+    let mut ordered: Vec<(i64, i64)> = map
+        .into_iter()
+        .map(|(position, text)| Ok((position.parse::<i64>().map_err(StoreError::invalid)?, text)))
+        .collect::<Result<_>>()?;
+    ordered.sort_unstable();
+    Ok(ordered.into_iter().map(|(_, text)| text).collect())
+}
+
+/// For a statement of an export, the newest message time its export
+/// states (`parse_state.stated_activity_at`): two exports of one
+/// conversation are two readings of it, and the later one holds what the
+/// provider added since. An export delivers its conversations newest
+/// first, so the time is final from its first delivery on, before any
+/// conversation that could tie with another export's is composed. Other
+/// routes give none: two live files stating one message are an original
+/// and a copy, which recency does not rank.
+fn export_activity_at(tx: &Connection, held: &MessageStatement) -> Result<Option<i64>> {
+    if held.route != polylogue_model::Route::Export {
+        return Ok(None);
+    }
+    Ok(tx
+        .prepare_cached(
+            "SELECT stated_activity_at FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
+        )?
+        .query_row(params![held.input_pk, held.chain], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .optional()?
+        .flatten())
+}
+
 /// Puts a statement beside the row `message_pk` of the message it states.
 pub(super) fn put_beside(
     tx: &Connection,
@@ -1772,6 +1807,12 @@ impl<'c> CompositionWork<'_, 'c> {
             for &i in members {
                 kinds.push(self.facts.kind(tx, &standing[i])?);
             }
+            let mut sessions = Vec::with_capacity(members.len());
+            let mut observed = Vec::with_capacity(members.len());
+            for &i in members {
+                sessions.push(self.ids.session(&standing[i].session)?);
+                observed.push(export_activity_at(tx, &standing[i])?);
+            }
             let mut candidates = Vec::with_capacity(members.len());
             for &i in members {
                 let held = &standing[i];
@@ -1790,7 +1831,8 @@ impl<'c> CompositionWork<'_, 'c> {
                     .iter()
                     .zip(&candidates)
                     .zip(&kinds)
-                    .map(|((&i, candidate), kind)| {
+                    .zip(sessions.iter().zip(&observed))
+                    .map(|(((&i, candidate), kind), (session, observed))| {
                         let (message, has_content) = match candidate {
                             MessageCandidate::Fields(message, has_content) => {
                                 (message, *has_content)
@@ -1803,6 +1845,8 @@ impl<'c> CompositionWork<'_, 'c> {
                             input: &standing[i].input,
                             route: standing[i].route,
                             main: kind.is_none_or(|kind| kind == SessionKind::Main),
+                            session,
+                            observed: *observed,
                             completion: standing[i].completion,
                             hash: &standing[i].hash,
                             blocks: standing[i].blocks_hash.as_deref(),
@@ -1811,9 +1855,26 @@ impl<'c> CompositionWork<'_, 'c> {
                         }
                     })
                     .collect();
-                compose::message(&inputs, |n| {
-                    Ok(kinds[n].is_some_and(|kind| kind != SessionKind::Compaction))
-                })?
+                let ids = &mut self.ids;
+                compose::message(
+                    &inputs,
+                    |n| Ok(kinds[n].is_some_and(|kind| kind != SessionKind::Compaction)),
+                    |n| {
+                        let Some(parent) = &inputs[n].message.parent else {
+                            return Ok(false);
+                        };
+                        for held in &stated(tx, &parent.to_string())?.statements {
+                            if ids.session(&held.session)? == sessions[n] {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    },
+                    |n, main| {
+                        Ok(text_sequence(tx, &standing[members[n]])?
+                            == text_sequence(tx, &standing[members[main]])?)
+                    },
+                )?
                 .expect("statements are not empty")
             };
             // The content and its word count are the main statement's.
@@ -1843,8 +1904,14 @@ impl<'c> CompositionWork<'_, 'c> {
             let renamed = self.ids.named_in(&session, &parent.to_string())?;
             value.message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::invalid)?);
         }
+        // In progress only while no statement of the message says it
+        // finished: a finished statement whose blocks differ (a compaction
+        // copy holding the whole message beside a partial record) lends no
+        // stop reason, but the message did finish.
         let in_progress = held.completion == FinishState::InProgress
-            && !groups.iter().any(|(group, _)| *group == FieldGroup::Stop);
+            && members
+                .iter()
+                .all(|&i| standing[i].completion != FinishState::Finished);
         // The earliest place among the statements that know an order time,
         // so the message stays before what follows it in each input; one
         // that knows none never pulls it to the session's start.
