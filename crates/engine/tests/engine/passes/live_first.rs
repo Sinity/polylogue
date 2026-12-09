@@ -69,22 +69,23 @@ fn a_spool_file_arriving_mid_pass_is_stored_before_the_backlog_ends() {
     )
     .unwrap();
     fault::release();
-    let live = |w: &ClaudeHome| {
-        w.count("SELECT count(*) AS n FROM session WHERE id = 'claude-code:live1'")
-    };
-    while live(&w) == 0 {
-        assert!(
-            !pass.is_finished(),
-            "the pass ended before the hook event was stored"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let parsed_sessions = sessions(&w);
-    assert!(
-        parsed_sessions <= i64::from(HELD_AT) + POOL + GROUP,
-        "the hook event waited behind {parsed_sessions} of {BACKLOG} backlog sessions"
-    );
     let done = pass.join().unwrap().unwrap();
     assert!(done.errors.is_empty(), "{:?}", done.errors);
+    // How many backlog sessions were stored before the hook event's, read
+    // from the order rows were inserted in (the session key is never
+    // reused and one writer inserts), not from when this thread looked.
+    let ahead = w.count(
+        "SELECT count(*) AS n FROM session WHERE id LIKE 'claude-code:b%' \
+         AND pk < (SELECT pk FROM session WHERE id = 'claude-code:live1')",
+    );
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM session WHERE id = 'claude-code:live1'"),
+        1,
+        "the hook event was stored"
+    );
+    assert!(
+        ahead <= i64::from(HELD_AT) + POOL + GROUP,
+        "the hook event waited behind {ahead} of {BACKLOG} backlog sessions"
+    );
     assert_eq!(sessions(&w), BACKLOG);
 }
