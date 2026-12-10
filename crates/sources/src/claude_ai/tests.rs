@@ -198,15 +198,21 @@ fn uploads_keep_name_size_and_extracted_text() {
         "2026-01-01T00:00:00Z",
         json!([{"type": "text", "text": "read this"}]),
     );
-    u["attachments"] = json!([{"file_name": "a.txt", "file_size": 5, "file_type": "text/plain",
+    u["attachments"] = json!([{"id": "file-text", "file_name": "a.txt", "file_size": 5, "file_type": "text/plain",
                                "extracted_content": "hello"}]);
     u["files"] = json!([{"file_uuid": "f-1", "file_name": "pic.png", "file_kind": "image"}]);
+    u["files_v2"] = json!([{"uuid": "file-pdf", "file_name": "sheet.pdf", "size_bytes": 128}]);
     let step = run(vec![conv(vec![u])]);
     let blocks = &step.output.messages[0].message.blocks;
     assert!(
-        matches!(&blocks[1], Block::File(a) if a.name.as_deref() == Some("a.txt") && a.size == Some(5))
+        matches!(&blocks[1], Block::File(a) if a.name.as_deref() == Some("a.txt") && a.size == Some(5)
+            && a.source_id.as_deref() == Some("file-text") && a.blob.is_none())
     );
     assert!(matches!(&blocks[2], Block::Image(a) if a.source_id.as_deref() == Some("f-1")));
+    assert!(
+        matches!(&blocks[3], Block::File(a) if a.source_id.as_deref() == Some("file-pdf")
+            && a.size == Some(128) && a.blob.is_none())
+    );
     let [row] = step.output.documents.as_slice() else {
         panic!("the uploaded file has one supplied extraction");
     };
