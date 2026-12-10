@@ -10,11 +10,10 @@
 -- `commit_number` in every table is the value of meta `commit_number` in the
 -- transaction that inserted the row; it orders this file's commits.
 
--- The keys of this file include `archive_id` (32 hex digits, random, written when the
+-- One key of this file: `archive_id` (32 hex digits, random, written when the
 -- archive is created; every index records it), `commit_number` (incremented
 -- once per committed transaction), `capture_commit` (the commit number of the
--- last transaction that stored input bytes), and `cursor_key` (the archive's
--- cursor signing secret, outside the index rebuild lifecycle).
+-- last transaction that stored input bytes).
 CREATE TABLE meta (
   key           TEXT PRIMARY KEY,
   value         TEXT NOT NULL
