@@ -9,7 +9,6 @@
 const DATABASE = "polylogue";
 const STORE = "outbox";
 const REFUSED = "refused";
-const IMPORTS = "import checkpoints";
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -26,10 +25,9 @@ export class Outbox {
 
   database() {
     if (!this.opening) {
-      const request = this.indexedDB.open(DATABASE, 3);
+      const request = this.indexedDB.open(DATABASE, 2);
       request.onupgradeneeded = () => {
         const db = request.result;
-        if (!db.objectStoreNames.contains(IMPORTS)) db.createObjectStore(IMPORTS);
         for (const name of [STORE, REFUSED]) {
           if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: "key", autoIncrement: true });
         }
@@ -50,23 +48,6 @@ export class Outbox {
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
-  }
-
-  /** The browser's resume position and observed identities for its current job. */
-  async importCheckpoint(provider) {
-    let value;
-    await this.run("readonly", (store) => {
-      const request = store.get(provider);
-      request.onsuccess = () => { value = request.result; };
-    }, [IMPORTS]);
-    return value;
-  }
-
-  async saveImportCheckpoint(provider, value) {
-    await this.run("readwrite", (store) => {
-      if (value) store.put(value, provider);
-      else store.delete(provider);
-    }, [IMPORTS]);
   }
 
   /** Keeps `capture` ({provider, conversation, body: Blob}); its key. */

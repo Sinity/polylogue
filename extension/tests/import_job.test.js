@@ -69,7 +69,7 @@ function setup({
   const chrome = fakeChrome({ operations, pages, tabs: [{ id: 7, url: "https://chatgpt.com/" }] });
   const host = new Host(chrome.runtime);
   const capturer = new Capturer({ chrome, host, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
-  const importJob = new ImportJob({ chrome, host, capturer, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
+  const importJob = new ImportJob({ chrome, host, capturer, indexedDB: database, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
   return { importJob, reports, stored, lists, chrome, capturer, problems, database, archived };
 }
 

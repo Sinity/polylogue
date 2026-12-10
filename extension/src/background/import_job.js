@@ -2,6 +2,7 @@
 // provider traversal for the accepted job, keyed by job ID, alongside its
 // outbox. A replacement browser can safely start the census again.
 import "../capture_state.js";
+import { ImportCheckpoint } from "./import_checkpoint.js";
 import { ProviderDeferred } from "./provider.js";
 import { askPage, workTab } from "./tabs.js";
 
@@ -24,11 +25,12 @@ function progress(job) {
 }
 
 export class ImportJob {
-  constructor({ chrome, host, capturer, instance, log = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  constructor({ chrome, host, capturer, instance, indexedDB = globalThis.indexedDB, log = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
     this.chrome = chrome;
     this.host = host;
     this.capturer = capturer;
     this.instance = instance;
+    this.checkpoints = new ImportCheckpoint(indexedDB);
     this.log = log;
     this.sleep = sleep;
     this.running = null;
@@ -51,9 +53,9 @@ export class ImportJob {
 
   async run(job) {
     const by = await this.instance();
-    const checkpoint = await this.capturer.outbox.importCheckpoint(job.provider);
+    const checkpoint = await this.checkpoints.read(job.provider);
     const state = checkpoint?.id === job.id ? checkpoint : progress(job);
-    const save = () => this.capturer.outbox.saveImportCheckpoint(job.provider, state);
+    const save = (listingChanged = false) => this.checkpoints.save(job.provider, state, listingChanged);
     const report = async (kind, detail = null) => {
       try {
         const answer = await this.host.call("internal import report", {
@@ -65,7 +67,8 @@ export class ImportJob {
       }
     };
     const before = () => report("progress");
-    const signIn = "Sign in to " + job.provider + " in this browser, then run `polylogue import " + job.provider + "` to resume.";
+    const signIn = `Sign in to ${job.provider} in this browser, then run \`polylogue import ${job.provider}\` to resume.`;
+    const wrongScope = "Select the account or workspace this import began in and start the import again.";
     const { tab, opened } = await workTab(this.chrome, job.provider);
     const scheduler = this.capturer.scheduler;
     try {
@@ -82,16 +85,16 @@ export class ImportJob {
         }
         if (signInRefused(page.status)) throw new ImportPaused(signIn);
         if (page.status === 409 && page.error === "list_position_of_another_workspace") {
-          throw new ImportPaused("Select the workspace this import began in and start the import again.");
+          throw new ImportPaused(wrongScope);
         }
         if (page.status !== 200) {
           await report("failed", `The provider's conversation list could not be read (${page.error || page.status}).`);
-          await this.capturer.outbox.saveImportCheckpoint(job.provider, null);
+          await this.checkpoints.clear(job.provider);
           return;
         }
         const { conversations, scope, offset_listing, done, next, next_partition, newest_first } = page.info;
         if (state.scope && scope !== state.scope) {
-          throw new ImportPaused("Select the account or workspace this import began in and start the import again.");
+          throw new ImportPaused(wrongScope);
         }
         state.scope ||= scope;
         const since = job.since ? Date.parse(job.since) : null;
@@ -134,7 +137,7 @@ export class ImportJob {
           state.observed.clear();
           state.positions.clear();
         }
-        await save();
+        await save(true);
       }
 
       while (state.next < state.pending.length || state.retry.length) {
@@ -161,7 +164,7 @@ export class ImportJob {
               if (error instanceof ClaimLost || error instanceof ProviderDeferred) throw error;
               if (signInRefused(error.status)) throw new ImportPaused(signIn);
               if (error.code === "provider_scope_changed") {
-                throw new ImportPaused("Select the account or workspace this import began in and start the import again.");
+                throw new ImportPaused(wrongScope);
               }
               if (retryable(error) && primary) {
                 // Defer this identity until after the others, respecting the
@@ -196,7 +199,7 @@ export class ImportJob {
       if (state.listingIncomplete) limitations.push("The provider's listing did not settle across passes.");
       if (state.counts.failed) limitations.push(`${state.counts.failed} listed conversations or their files could not be stored.`);
       await report(incomplete ? "incomplete" : "finished", limitations.join(" ") || null);
-      await this.capturer.outbox.saveImportCheckpoint(job.provider, null);
+      await this.checkpoints.clear(job.provider);
     } catch (error) {
       if (error instanceof ClaimLost) {
         this.log(`Import of ${job.provider} stopped: ${error.message}`);

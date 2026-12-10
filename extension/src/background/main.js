@@ -57,7 +57,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   }
 
   const capturer = new Capturer({ chrome, host, outbox, seen: local, scheduler: new ProviderScheduler({ storage: local }), log });
-  const importJob = new ImportJob({ chrome, host, capturer, instance, log });
+  const importJob = new ImportJob({ chrome, host, capturer, instance, indexedDB, log });
   const chatActions = new ChatActions({
     chrome, host, instance, log, scheduler: capturer.scheduler,
     capture: (tabId, confirm) => capturer.capture(tabId, "chatgpt", { reason: "chat action", force: true, confirm }),

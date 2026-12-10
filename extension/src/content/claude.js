@@ -91,10 +91,10 @@
     return { status: 200, info: { conversations, next: done ? null : `${org}:${offset + rows.length}`, done, newest_first: false, offset_listing: true, scope: org } };
   }
 
-  // Files in a claude.ai conversation arrive inside its JSON; there is no
-  // separate download to make.
+  // The conversation can carry inline bytes and separate preview assets.
+  // A preview or thumbnail does not name the original upload.
   async function fetchFile() {
-    return { status: 404, error: "no_download_for_file" };
+    return { status: 422, error: "original_download_not_exposed" };
   }
 
   function generating() {

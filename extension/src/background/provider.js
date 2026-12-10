@@ -1,4 +1,5 @@
 // One request lane per provider. Stored bytes stay only in the outbox.
+import { PROVIDERS } from "./providers.js";
 export class ProviderDeferred extends Error {
   constructor(until, reason = "the daily provider import budget is spent; continuing tomorrow") {
     super(reason);
@@ -41,9 +42,8 @@ export class ProviderScheduler {
   }
 
   async deferredProviders() {
-    const saved = await this.storage?.get(null) || {};
-    const eligible = new Set([...this.providers.keys(), ...Object.keys(saved)
-      .filter((key) => key.startsWith(pacingKey(""))).map((key) => key.slice(pacingKey("").length))]);
+    const eligible = new Set([...this.providers.keys(), ...Object.keys(PROVIDERS)]);
+    const saved = await this.storage?.get([...eligible].map(pacingKey)) || {};
     return [...eligible].filter((provider) => {
       const state = this.providers.get(provider);
       const pacing = state?.loaded ? state : saved[pacingKey(provider)];
