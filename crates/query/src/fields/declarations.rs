@@ -1,0 +1,1572 @@
+//! The published field and its Store rule are paired in each row.
+//! Each consumer expands only its own expressions.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! polylogue_field_declarations {
+    ($declare:ident) => {
+        $declare! {
+            SessionsEndsOpen = f(Sessions,"ends_open",Bool,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::ends_open(&a.s)),
+            SessionsTriageScore = f(Sessions,"triage_score",Number,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::triage_score(&a.s)),
+            SessionsUnrecoveredFailures = f(Sessions,"unrecovered_failures",Number,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::unrecovered_failures(&a.s)),
+            SessionsFailureStreak = f(Sessions,"failure_streak",Number,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::failure_streak(&a.s)),
+            SessionsOutlier = f(Sessions,"outlier",Bool,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::outlier(&a.s)),
+            SessionsCorrections = f(Sessions,"corrections",Number,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::corrections(&a.s)),
+            SessionsOpenItems = f(Sessions,"open_items",Number,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::open_items(&a.s)),
+            SessionsSubagentCost = f(Sessions,"subagent_cost",Money,"Cost of descendant sessions")
+                => Rule::NONE.sql_fn(subagent_cost),
+            SessionsCostComplete = f(Sessions,"cost_complete",Bool,"Every own model response has a known cost")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::cost_complete(&a.s)),
+            SessionsCostWithParents = f(Sessions,"cost_with_parents",Money,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::cost_with_parents(&a.s)),
+            MessagesLang = sp(Messages,"lang","A current alternate in this language")
+                => Rule::NONE.custom(custom::alternate_lang),
+            MessagesAlternate = f(Messages,"alternate",Bool,"A current alternate holds text for this message")
+                => Rule::NONE.sql_fn(message_alternate),
+            AnnotationsAt = f(Annotations,"at",Time,"When this annotation was authored")
+                => Rule::NONE.sql("{r}.created_at"),
+            AnnotationsRequest = f(Annotations,"request",Prefix,"")
+                => Rule::NONE.sql("{r}.id").custom(custom::request),
+            AnnotationsLinksTo = f(Annotations,"links_to",Special,"").reference_argument()
+                => Rule::NONE.custom(custom::links_to),
+            AnnotationsAnswered = f(Annotations,"answered",Bool,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::answered(&a.row)),
+            AnnotationsOpen = f(Annotations,"open",Bool,"")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::open_annotation(&a.row)),
+            SessionsMonthDay = f(Sessions,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({s}.last_active_at)"),
+            DocumentsMonthDay = f(Documents,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.at)"),
+            MessagesMonthDay = f(Messages,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({m}.at)"),
+            BlocksMonthDay = f(Blocks,"month_day",Match,MONTH_DAY_HELP) => Rule::NONE.sql("pl_month_day({m}.at)"),
+            ToolCallsMonthDay = f(ToolCalls,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({m}.at)"),
+            EventsMonthDay = f(Events,"month_day",Match,MONTH_DAY_HELP) => Rule::NONE.sql("pl_month_day({r}.at)"),
+            AnnotationsMonthDay = f(Annotations,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.created_at)"),
+            DeliveriesMonthDay = f(Deliveries,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.at)"),
+            TurnsMonthDay = f(Turns,"month_day",Match,MONTH_DAY_HELP) => Rule::NONE.sql("pl_month_day({r}.start)"),
+            LiveIntervalsMonthDay = f(LiveIntervals,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.started_at)"),
+            ProcessesMonthDay = f(Processes,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.started_at)"),
+            AlternatesMonthDay = f(Alternates,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.created_at)"),
+            QueriesMonthDay = f(Queries,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.saved_at)"),
+            RunsMonthDay = f(Runs,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.started_at)"),
+            ResultsMonthDay = f(Results,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.ran_at)"),
+            AlternatesId = f(Alternates,"id",Prefix,"") => Rule::NONE.sql("{r}.id"),
+            AlternatesRoot = f(Alternates,"root",Prefix,"") => Rule::NONE.sql("{r}.root"),
+            AlternatesBase = f(Alternates,"base",Prefix,"") => Rule::NONE.sql("{r}.base"),
+            AlternatesSource = f(Alternates,"source",Match,"").reference_argument()
+                => Rule::NONE.sql("{r}.source"),
+            AlternatesKind = v(Alternates, "kind", AlternateKind::NAMES, "the kind of alternate")
+                => Rule::NONE.sql("{r}.kind"),
+            AlternatesFromLang = f(Alternates,"from_lang",Match,"") => Rule::NONE.sql("{r}.from_lang"),
+            AlternatesToLang = f(Alternates,"to_lang",Match,"") => Rule::NONE.sql("{r}.to_lang"),
+            AlternatesLang = f(Alternates,"lang",Match,"") => Rule::NONE.sql("{r}.to_lang"),
+            AlternatesAuthor = f(Alternates,"author",Match,"") => Rule::NONE.sql("{r}.author"),
+            AlternatesVia = f(Alternates,"via",Match,"") => Rule::NONE.sql("{r}.via"),
+            AlternatesMethod = f(Alternates,"method",Match,"") => Rule::NONE.sql("{r}.method"),
+            AlternatesCreatedAt = f(Alternates,"created_at",Time,"") => Rule::NONE.sql("{r}.created_at"),
+            AlternatesCurrent = f(Alternates,"current",Bool,"")
+                => Rule::NONE.sql_fn(|a| crate::alternates::current_sql(&a.row)),
+            AlternatesWithdrawn = f(Alternates,"withdrawn",Bool,"")
+                => Rule::NONE.sql_fn(|a| crate::alternates::withdrawn_sql(&a.row)),
+            AlternatesSince = sp(Alternates,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            AlternatesUntil = sp(Alternates,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            QueriesQuery = f(Queries,"query",Prefix,"") => Rule::NONE.sql("'query:'||{r}.hash"),
+            QueriesName = f(Queries,"name",Match,"") => Rule::NONE.sql("{r}.name"),
+            QueriesRevision = f(Queries,"revision",Prefix,"") => Rule::NONE.sql("{r}.revision"),
+            QueriesText = f(Queries,"text",Substring,"") => Rule::NONE.sql("{r}.text"),
+            QueriesSavedAt = f(Queries,"saved_at",Time,"") => Rule::NONE.sql("{r}.saved_at"),
+            QueriesSavedResult = f(Queries,"saved_result",Match,"")
+                => Rule::NONE.sql("(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)"),
+            QueriesWatched = f(Queries,"watched",Bool,"")
+                => Rule::NONE.sql("EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)"),
+            QueriesSince = sp(Queries,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            QueriesUntil = sp(Queries,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            RunsId = f(Runs,"id",Prefix,"") => Rule::NONE.sql("'run:'||{r}.id"),
+            RunsQuery = f(Runs,"query",Match,"") => Rule::NONE.sql("'query:'||{r}.query"),
+            RunsStartedAt = f(Runs,"started_at",Time,"when the run began") => Rule::NONE.sql("{r}.started_at"),
+            RunsFinishedAt = f(Runs,"finished_at",Time,"when the run ended; empty while it runs or when only its begin is stored")
+                => Rule::NONE.sql("{r}.finished_at"),
+            RunsReadPosition = f(Runs,"read_position",Match,"the read position the run answered from: INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES")
+                => Rule::NONE.sql("{r}.read_position"),
+            RunsAuthor = f(Runs,"author",Match,"") => Rule::NONE.sql("json_extract({r}.author,'$')"),
+            RunsVia = f(Runs,"via",Match,"") => Rule::NONE.sql("{r}.via"),
+            RunsCount = f(Runs,"count",Number,"") => Rule::NONE.sql("CAST({r}.count AS INTEGER)"),
+            RunsExact = f(Runs,"exact",Bool,"") => Rule::NONE.sql("{r}.exact"),
+            RunsOutcome = sp(Runs,"outcome","The run outcome state").json()
+                => Rule::NONE.sql("{r}.outcome").custom(custom::run_outcome),
+            RunsSince = sp(Runs,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            RunsUntil = sp(Runs,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            ResultsId = f(Results,"id",Prefix,"") => Rule::NONE.sql("'result:'||{r}.id"),
+            ResultsName = f(Results,"name",Match,"") => Rule::NONE.sql("{r}.name"),
+            ResultsQuery = f(Results,"query",Match,"") => Rule::NONE.sql("{r}.query"),
+            ResultsRanAt = f(Results,"ran_at",Time,"") => Rule::NONE.sql("{r}.ran_at"),
+            ResultsRows = f(Results,"rows",Number,"") => Rule::NONE.sql("{r}.row_count"),
+            ResultsSince = sp(Results,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            ResultsUntil = sp(Results,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            PagesName = f(Pages,"name",Match,"the page's name") => Rule::NONE.sql("{r}.key"),
+            PagesReference = f(Pages,"reference",Match,"the page as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('page',{r}.key)"),
+            PagesTitle = f(Pages,"title",Substring,"the title readers see")
+                => Rule::NONE.sql("json_extract({r}.value,'$.title')"),
+            PagesLayout = v(Pages,"layout",Layout::NAMES,"how the page's slots are laid out")
+                => Rule::NONE.sql("json_extract({r}.value,'$.layout')"),
+            PagesBrief = v(Pages,"brief",Brief::NAMES,"how the page enters briefs for its scope")
+                => Rule::NONE.sql("json_extract({r}.value,'$.brief')"),
+            PagesTemplate = f(Pages,"template",Match,"the template revision the page was made from").reference_argument()
+                => Rule::NONE.sql("json_extract({r}.value,'$.template')"),
+            PagesSlots = f(Pages,"slots",Number,"how many slots the page places")
+                => Rule::NONE.sql(super::units::PAGE_SLOT_COUNT),
+            PagesLastChange = f(Pages,"last_change",Time,"when the page record or one of its slots was last written")
+                => Rule::NONE.sql(super::units::PAGE_LAST_CHANGE),
+            PagesRoot = f(Pages,"root",Prefix,"the first revision of the page record, which stored references hold")
+                => Rule::NONE.sql("{r}.root"),
+            PagesAuthor = f(Pages,"author",Match,"who wrote the current page record")
+                => Rule::NONE.sql("{r}.author"),
+            PagesShows = sp(Pages,"shows","a reference one of the page's slots shows").reference_argument()
+                => Rule::NONE.custom(custom::pages::shows),
+            PagesSince = sp(Pages,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            PagesUntil = sp(Pages,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            PagesMonthDay = f(Pages,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql_fn(|a| {
+                        format!("pl_month_day({})", a.expand(super::units::PAGE_LAST_CHANGE))
+                    }),
+            SlotsId = f(Slots,"id",Prefix,"slot revision ID or a unique prefix") => Rule::NONE.sql("{r}.id"),
+            SlotsReference = f(Slots,"reference",Match,"the slot's annotation reference, which withdraw takes").reference(Annotations).reference_argument()
+                => Rule::NONE.sql("pl_reference('annotation',{r}.root,{r}.id)"),
+            SlotsRoot = f(Slots,"root",Prefix,"the slot's first revision") => Rule::NONE.sql("{r}.root"),
+            SlotsPage = f(Slots,"page",Match,"the name of the page the slot is on")
+                => Rule::NONE.sql_fn(super::units::slot_page),
+            SlotsParent = f(Slots,"parent",Match,"the heading slot it sits under").reference_argument()
+                => Rule::NONE.sql("json_extract({r}.value,'$.parent')"),
+            SlotsPos = f(Slots,"pos",Match,"its order key among the slots under the same heading")
+                => Rule::NONE.sql("json_extract({r}.value,'$.position')"),
+            SlotsMode = v(Slots,"mode",SlotMode::NAMES,"current follows what it shows; fixed shows one revision")
+                => Rule::NONE.sql("json_extract({r}.value,'$.mode')"),
+            SlotsForm = v(Slots,"form",SlotForm::NAMES,"how it shows what it holds, when not the default")
+                => Rule::NONE.sql("json_extract({r}.value,'$.form')"),
+            SlotsShows = f(Slots,"shows",Match,"the reference it shows").reference_argument()
+                => Rule::NONE.sql_fn(super::units::slot_shows),
+            SlotsShowsKind = f(Slots,"shows_kind",Match,"the kind of reference it shows: session, message, annotation, page, …")
+                => Rule::NONE.sql_fn(super::units::slot_shows_kind),
+            SlotsHeading = f(Slots,"heading",Substring,"a heading slot's title")
+                => Rule::NONE.sql("json_extract({r}.value,'$.heading.text')"),
+            SlotsIsQuery = f(Slots,"is_query",Bool,"it holds a query")
+                => Rule::NONE.sql("(json_extract({r}.value,'$.query') IS NOT NULL)"),
+            SlotsQuery = f(Slots,"query",Substring,"the query it holds")
+                => Rule::NONE.sql("json_extract({r}.value,'$.query')"),
+            SlotsAuthor = f(Slots,"author",Match,"who placed it") => Rule::NONE.sql("{r}.author"),
+            SlotsCreatedAt = f(Slots,"created_at",Time,"when its current revision was written")
+                => Rule::NONE.sql("{r}.created_at"),
+            SlotsSince = sp(Slots,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            SlotsUntil = sp(Slots,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            SlotsMonthDay = f(Slots,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.created_at)"),
+            LinksRecord = f(Links,"record",Match,"the annotation revision that makes the link").reference(Annotations).reference_argument()
+                => Rule::NONE.sql("pl_reference('annotation',{r}a.root,{r}a.id)"),
+            LinksRecordKind = f(Links,"record_kind",Match,"the kind of that annotation")
+                => Rule::NONE.sql("{r}a.kind"),
+            LinksRole = v(Links,"role",LinkRole::NAMES,"what the link says: about, evidence, mentions, cites, embeds, slot_of, …")
+                => Rule::NONE.sql("{r}.role"),
+            LinksTarget = f(Links,"target",Match,"the reference linked to").reference_argument()
+                => Rule::NONE.sql_fn(super::units::link_target),
+            LinksTargetKind = f(Links,"target_kind",Match,"the kind of reference linked to")
+                => Rule::NONE.sql_fn(super::units::link_target_kind),
+            LinksPage = sp(Links,"page","the name of a page that places the record")
+                => Rule::NONE.sql_fn(super::units::link_page).custom(custom::pages::link_page),
+            LinksAuthor = f(Links,"author",Match,"who wrote the record") => Rule::NONE.sql("{r}a.author"),
+            LinksAt = f(Links,"at",Time,"when the record was written") => Rule::NONE.sql("{r}a.created_at"),
+            LinksSince = sp(Links,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            LinksUntil = sp(Links,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            LinksMonthDay = f(Links,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}a.created_at)"),
+            ImportJobsId = f(ImportJobs,"id",Prefix,"import job ID") => Rule::NONE.sql("{r}.id"),
+            ImportJobsProvider = f(ImportJobs,"provider",Match,"the web chat, by the extension's name for it")
+                => Rule::NONE.sql("{r}.provider"),
+            ImportJobsChangedSince = f(ImportJobs,"changed_since",Time,"only conversations the provider changed at or after this time")
+                => Rule::NONE.sql("{r}.since"),
+            ImportJobsState = v(ImportJobs,"state",ImportJobStatus::NAMES,"where the job stands now; a claim held past its lifetime reads as waiting")
+                => Rule::NONE.sql_clock(super::units::import_job_state),
+            ImportJobsListed = f(ImportJobs,"listed",Number,"conversations the provider listed")
+                => Rule::NONE.sql(super::units::import_job_count!("listed")),
+            ImportJobsCaptured = f(ImportJobs,"captured",Number,"conversations captured and stored")
+                => Rule::NONE.sql(super::units::import_job_count!("captured")),
+            ImportJobsUnchanged = f(ImportJobs,"unchanged",Number,"conversations already in the archive as the provider has them")
+                => Rule::NONE.sql(super::units::import_job_count!("unchanged")),
+            ImportJobsFailed = f(ImportJobs,"failed",Number,"conversations that could not be captured")
+                => Rule::NONE.sql(super::units::import_job_count!("failed")),
+            ImportJobsPosition = f(ImportJobs,"position",Match,"where in the provider's list the next claim continues")
+                => Rule::NONE.sql(super::units::IMPORT_JOB_POSITION),
+            ImportJobsDetail = f(ImportJobs,"detail",Substring,"the latest event's detail")
+                => Rule::NONE.sql(super::units::import_job_count!("detail")),
+            ImportJobsCreatedAt = f(ImportJobs,"created_at",Time,"when the job was started")
+                => Rule::NONE.sql("{r}.created_at"),
+            ImportJobsUpdatedAt = f(ImportJobs,"updated_at",Time,"when its latest event was recorded")
+                => Rule::NONE.sql(super::units::IMPORT_JOB_UPDATED),
+            ImportJobsClaimedBy = f(ImportJobs,"claimed_by",Match,"the extension instance holding an unexpired claim")
+                => Rule::NONE.sql_clock(super::units::import_job_holder),
+            ImportJobsSince = sp(ImportJobs,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            ImportJobsUntil = sp(ImportJobs,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            ImportJobsMonthDay = f(ImportJobs,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.created_at)"),
+            ChatActionsId = f(ChatActions,"id",Prefix,"chat action ID") => Rule::NONE.sql("{r}.id"),
+            ChatActionsProvider = f(ChatActions,"provider",Match,"the web chat, by the extension's name for it")
+                => Rule::NONE.sql("json_extract({r}.request_json,'$.provider')"),
+            ChatActionsConversation = f(ChatActions,"conversation",Match,"the provider's conversation it replies in; unknown for a new one")
+                => Rule::NONE.sql("json_extract({r}.request_json,'$.conversation')"),
+            ChatActionsModel = f(ChatActions,"model",Match,"the model as the provider's menu names it")
+                => Rule::NONE.sql("json_extract({r}.request_json,'$.model')"),
+            ChatActionsText = f(ChatActions,"text",Substring,"the turn's text")
+                => Rule::NONE.sql("json_extract({r}.request_json,'$.text')"),
+            ChatActionsKind = v(ChatActions,"kind",&["draft","submit"],"draft fills the composer and stops; submit sends the turn")
+                => Rule::NONE.sql(super::units::CHAT_ACTION_KIND),
+            ChatActionsState = v(ChatActions,"state",ChatStatus::NAMES,"where the action stands now; a claim held past its lifetime reads as queued, or outcome_unknown once sending began")
+                => Rule::NONE.sql_clock(super::units::chat_action_state),
+            ChatActionsPhase = f(ChatActions,"phase",Match,"the extension's latest reported step")
+                => Rule::NONE.sql(super::units::CHAT_ACTION_PHASE),
+            ChatActionsNeedsApproval = f(ChatActions,"needs_approval",Bool,"a submit into an existing conversation, which waits for the operator")
+                => Rule::NONE.sql("{r}.needs_approval"),
+            ChatActionsCreatedAt = f(ChatActions,"created_at",Time,"when the action was queued")
+                => Rule::NONE.sql("{r}.created_at"),
+            ChatActionsUpdatedAt = f(ChatActions,"updated_at",Time,"when its latest event was recorded")
+                => Rule::NONE.sql(super::units::CHAT_ACTION_UPDATED),
+            ChatActionsClaimedBy = f(ChatActions,"claimed_by",Match,"the extension instance holding an unexpired claim")
+                => Rule::NONE.sql_clock(super::units::chat_action_holder),
+            ChatActionsDetail = f(ChatActions,"detail",Substring,"the latest event's detail")
+                => Rule::NONE.sql(super::units::CHAT_ACTION_DETAIL),
+            ChatActionsAttachments = f(ChatActions,"attachments",Substring,"the files the turn sends before its text: name, media type and size of each").json()
+                => Rule::NONE.sql(super::units::CHAT_ACTION_ATTACHMENTS),
+            ChatActionsSince = sp(ChatActions,"since","Time of this row") => Rule::NONE.custom(custom::since),
+            ChatActionsUntil = sp(ChatActions,"until","Time of this row") => Rule::NONE.custom(custom::until),
+            ChatActionsMonthDay = f(ChatActions,"month_day",Match,MONTH_DAY_HELP)
+                => Rule::NONE.sql("pl_month_day({r}.created_at)"),
+            MessagesAtTimeQuality = v(
+                    Messages,
+                    "at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Messages, "at",TimeAttribute::Quality),
+            MessagesAtPrecision = v(
+                    Messages,
+                    "at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Messages, "at",TimeAttribute::Precision),
+            BlocksAtTimeQuality = v(
+                    Blocks,
+                    "at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Blocks, "at",TimeAttribute::Quality),
+            BlocksAtPrecision = v(
+                    Blocks,
+                    "at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Blocks, "at",TimeAttribute::Precision),
+            ToolCallsAtTimeQuality = v(
+                    ToolCalls,
+                    "at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(ToolCalls, "at",TimeAttribute::Quality),
+            ToolCallsAtPrecision = v(
+                    ToolCalls,
+                    "at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(ToolCalls, "at",TimeAttribute::Precision),
+            EventsAtTimeQuality = v(
+                    Events,
+                    "at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Events, "at",TimeAttribute::Quality),
+            EventsAtPrecision = v(
+                    Events,
+                    "at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Events, "at",TimeAttribute::Precision),
+            DeliveriesAtTimeQuality = v(
+                    Deliveries,
+                    "at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Deliveries, "at",TimeAttribute::Quality),
+            DeliveriesAtPrecision = v(
+                    Deliveries,
+                    "at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Deliveries, "at",TimeAttribute::Precision),
+            SessionsStartedAtTimeQuality = v(
+                    Sessions,
+                    "started_at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Sessions, "started",TimeAttribute::Quality),
+            SessionsStartedAtPrecision = v(
+                    Sessions,
+                    "started_at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Sessions, "started",TimeAttribute::Precision),
+            DocumentsSourceTimeTimeQuality = v(
+                    Documents,
+                    "source_time.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Documents, "source_time",TimeAttribute::Quality),
+            DocumentsSourceTimePrecision = v(
+                    Documents,
+                    "source_time.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Documents, "source_time",TimeAttribute::Precision),
+            SessionsLastActiveTimeQuality = v(
+                    Sessions,
+                    "last_active.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Sessions, "last_active",TimeAttribute::Quality),
+            SessionsLastActivePrecision = v(
+                    Sessions,
+                    "last_active.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Sessions, "last_active",TimeAttribute::Precision),
+            ToolCallsResultAtTimeQuality = v(
+                    ToolCalls,
+                    "result_at.time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(ToolCalls, "result_at",TimeAttribute::Quality),
+            ToolCallsResultAtPrecision = v(
+                    ToolCalls,
+                    "result_at.precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(ToolCalls, "result_at",TimeAttribute::Precision),
+            DocumentsTimeQuality = v(
+                    Documents,
+                    "time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Documents, "source_time",TimeAttribute::Quality),
+            DocumentsPrecision = v(
+                    Documents,
+                    "precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Documents, "source_time",TimeAttribute::Precision),
+            MessagesTimeQuality = v(
+                    Messages,
+                    "time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Messages, "at",TimeAttribute::Quality),
+            MessagesPrecision = v(
+                    Messages,
+                    "precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Messages, "at",TimeAttribute::Precision),
+            BlocksTimeQuality = v(
+                    Blocks,
+                    "time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Blocks, "at",TimeAttribute::Quality),
+            BlocksPrecision = v(
+                    Blocks,
+                    "precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Blocks, "at",TimeAttribute::Precision),
+            ToolCallsTimeQuality = v(
+                    ToolCalls,
+                    "time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(ToolCalls, "at",TimeAttribute::Quality),
+            ToolCallsPrecision = v(
+                    ToolCalls,
+                    "precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(ToolCalls, "at",TimeAttribute::Precision),
+            EventsTimeQuality = v(
+                    Events,
+                    "time_quality",
+                    &TIME_QUALITIES,
+                    SOURCE_TIME_QUALITY_HELP,
+                )
+                => Rule::NONE.time_attribute(Events, "at",TimeAttribute::Quality),
+            EventsPrecision = v(
+                    Events,
+                    "precision",
+                    &TIME_PRECISIONS,
+                    SOURCE_TIME_PRECISION_HELP,
+                )
+                => Rule::NONE.time_attribute(Events, "at",TimeAttribute::Precision),
+            DocumentsId = f(Documents, "id", Prefix, "document ID or a unique prefix").reference(Documents)
+                => Rule::NONE.sql("{r}.id"),
+            DocumentsOrigin = f(Documents, "origin", Match, "the provider export family").origins()
+                => Rule::NONE.sql("{r}.origin"),
+            DocumentsPurpose = v(
+                    Documents,
+                    "purpose",
+                    DocumentPurpose::NAMES,
+                    "instruction, context, memory or transcript",
+                )
+                => Rule::NONE.sql("{r}.purpose"),
+            DocumentsAuthorship = v(
+                    Documents,
+                    "authorship",
+                    DocumentAuthorship::NAMES,
+                    "who wrote the text; unknown when the source does not say",
+                )
+                .stored_unknown("unknown")
+                => Rule::NONE.sql("{r}.authorship"),
+            DocumentsTitle = f(Documents, "title", Substring, "the supplied source title")
+                => Rule::NONE.sql("{r}.title"),
+            DocumentsSince = sp(
+                    Documents,
+                    "since",
+                    "source-record time on or after the time",
+                )
+                => Rule::NONE.custom(custom::since),
+            DocumentsUntil = sp(
+                    Documents,
+                    "until",
+                    "source-record time before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            DocumentsSourceTime = f(
+                    Documents,
+                    "source_time",
+                    Time,
+                    "the provider's source-record time",
+                )
+                => Rule::NONE.sql("{r}.at"),
+            DocumentsVersions = f(
+                    Documents,
+                    "versions",
+                    Number,
+                    "the number of distinct versions its sources hold",
+                )
+                => Rule::NONE.sql("(SELECT count(DISTINCT ds.hash) FROM document_parse ds WHERE ds.document_id={r}.id)"),
+            SessionsId = f(Sessions, "id", Prefix, "session ID or a unique prefix").reference(Sessions)
+                => Rule::NONE.sql("{s}.id"),
+            SessionsOrigin = f(Sessions, "origin", Match, "the origins declared by the daemon").origins()
+                => Rule::NONE.sql("{s}.origin"),
+            SessionsPhysical = f(
+                    Sessions,
+                    "physical",
+                    Bool,
+                    "list physical sessions one by one instead of logical sessions",
+                )
+                => Rule::NONE.sql("1").custom(custom::physical),
+            SessionsKind = v(
+                    Sessions,
+                    "kind",
+                    SessionKind::NAMES,
+                    "who started the session: main, or one another session spawned",
+                )
+                => Rule::NONE.sql("{s}.kind"),
+            SessionsTitle = f(Sessions, "title", Substring, "the displayed title")
+                => Rule::NONE.sql_fn(sessions_title),
+            SessionsRepo = sp(Sessions, "repo", "the repository: name, owner/name or URL")
+                => Rule::NONE.custom(custom::repo).sql("{s}.repo"),
+            SessionsBranch = f(Sessions, "branch", Match, "the git branch, as recorded")
+                => Rule::NONE.sql("{s}.branch"),
+            SessionsCommit = sp(
+                    Sessions,
+                    "commit",
+                    "a commit recorded or linked (prefix, 7+ hex digits)",
+                )
+                => Rule::NONE.custom(custom::commit),
+            SessionsPr = sp(Sessions, "pr", "a pull request linked to the session")
+                => Rule::NONE.custom(custom::pr),
+            SessionsOutcome = v(
+                    Sessions,
+                    "outcome",
+                    SESSION_OUTCOMES,
+                    "the session's outcome note",
+                )
+                => Rule::NONE.sql_fn(sessions_outcome),
+            SessionsHidden = f(Sessions, "hidden", Bool, "has a hidden note")
+                => Rule::NONE.sql_fn(sessions_hidden),
+            SessionsCwd = sp(
+                    Sessions,
+                    "cwd",
+                    "working directory, and the directories below it",
+                )
+                => Rule::NONE.custom(custom::cwd).sql("{s}.cwd"),
+            // Gone: an export that lists every conversation of the session's account
+            // (one input, or every input of its import) holds messages newer than the
+            // session's last activity and does not hold the session; or the newest
+            // chain of an input that states the session states it gone (the Drive
+            // collector's listing of a removed prompt).
+            SessionsSource = v(
+                    Sessions,
+                    "source",
+                    &["present", "missing", "gone"],
+                    "whether a transcript was stored, and whether its source (a newer export of its account, the Drive folder) still holds it",
+                )
+                => Rule::NONE.sql("CASE WHEN {s}.has_transcript = 0 THEN 'missing' WHEN EXISTS(SELECT 1 FROM session_parse {s}_g WHERE {s}_g.session_id={s}.id AND json_extract({s}_g.session_json,'$.gone')=1 AND {s}_g.chain=(SELECT max({s}_n.chain) FROM session_parse {s}_n WHERE {s}_n.input_pk={s}_g.input_pk AND {s}_n.session_id={s}_g.session_id)) THEN 'gone' WHEN EXISTS(SELECT 1 FROM complete_export {s}_e JOIN input_key {s}_ei ON {s}_ei.pk={s}_e.input_pk WHERE {s}_e.origin={s}.origin AND {s}_e.latest_at>{s}.last_active_at AND NOT EXISTS(SELECT 1 FROM session_parse {s}_p JOIN input_key {s}_pi ON {s}_pi.pk={s}_p.input_pk WHERE {s}_p.session_id={s}.id AND ({s}_pi.pk={s}_e.input_pk OR {s}_pi.id IN (SELECT {s}_m.input FROM import_member {s}_m JOIN import_member {s}_x ON {s}_x.import_id={s}_m.import_id WHERE {s}_x.input={s}_ei.id)))) THEN 'gone' ELSE 'present' END"),
+            SessionsLive = sv(
+                    Sessions,
+                    "live",
+                    LIVE_STATES,
+                    "the live state now, from hook events, processes and the registry",
+                )
+                => Rule::NONE.custom(custom::live).sql_clock(sessions_live),
+            SessionsWaiting = sp(Sessions, "waiting", "the live state is waiting").boolean()
+                => Rule::NONE.custom(custom::waiting).sql_clock(sessions_waiting),
+            SessionsRunning = sp(
+                    Sessions,
+                    "running",
+                    "the live state is working, waiting, idle or unknown",
+                )
+                .boolean()
+                => Rule::NONE.custom(custom::running).sql_clock(sessions_running),
+            SessionsWaitingOn = v(
+                    Sessions,
+                    "waiting_on",
+                    polylogue_model::live::WaitingOn::NAMES,
+                    "what a waiting session waits for from the operator",
+                )
+                => Rule::NONE.sql_clock(sessions_waiting_on),
+            SessionsStall = v(
+                    Sessions,
+                    "stall",
+                    polylogue_model::live::Stall::NAMES,
+                    "what a stalled session waits for that is not the operator",
+                )
+                => Rule::NONE.sql_clock(sessions_stall),
+            SessionsProcessAlive = f(
+                    Sessions,
+                    "process_alive",
+                    Bool,
+                    "whether the session's harness process is alive; empty when no process was observed",
+                )
+                => Rule::NONE.sql_clock(sessions_process_alive),
+            SessionsHarnessStatus = f(
+                    Sessions,
+                    "harness_status",
+                    Match,
+                    "the harness registry's own word for the session's status",
+                )
+                => Rule::NONE.sql("json_extract({s}.live_facts, '$.harness_status.word')"),
+            SessionsOpenTool = f(
+                    Sessions,
+                    "open_tool",
+                    Match,
+                    "the tool of the call running now",
+                )
+                => Rule::NONE.sql("json_extract({s}.live_facts, '$.open_call.tool')"),
+            SessionsEditedFiles = f(
+                    Sessions,
+                    "edited_files",
+                    Substring,
+                    "files the live session changed through edit tools and has not committed",
+                )
+                => Rule::NONE.sql("(SELECT group_concat(fp.value, char(10)) FROM json_each({s}.live_facts, '$.edited_files') fp)"),
+            SessionsTask = f(
+                    Sessions,
+                    "task",
+                    Match,
+                    "the live task, when a task is stated explicitly",
+                )
+                => Rule::NONE.sql("json_extract({s}.live_facts, '$.task')"),
+            SessionsLiveUntil = f(
+                    Sessions,
+                    "live_until",
+                    Time,
+                    "when the live state or stall changes with no new events; empty when only new events can change it",
+                )
+                => Rule::NONE.sql_clock(sessions_live_until),
+            SessionsLiveSince = f(
+                    Sessions,
+                    "live_since",
+                    Time,
+                    "when the current live activity began",
+                )
+                => Rule::NONE.sql_clock(sessions_live_since),
+            SessionsLastEventAt = f(
+                    Sessions,
+                    "last_event_at",
+                    Time,
+                    "when the latest live events happened",
+                )
+                => Rule::NONE.sql("{s}.live_last_at"),
+            SessionsTodo = f(
+                    Sessions,
+                    "todo",
+                    Substring,
+                    "the harness's in-progress todo item, as recorded",
+                )
+                => Rule::NONE.sql("json_extract({s}.live_facts, '$.todo')"),
+            SessionsLiveRank = f(
+                    Sessions,
+                    "live_rank",
+                    Number,
+                    "0 waiting, 1 working, 2 idle, 3 unknown, 4 stale, 5 ended: the order the running list uses",
+                )
+                => Rule::NONE.sql_clock(sessions_live_rank),
+            SessionsPeers = f(
+                    Sessions,
+                    "peers",
+                    Substring,
+                    "other working, waiting or idle sessions in the same repository, or the same working directory without one",
+                )
+                => Rule::NONE.sql_clock(sessions_peers),
+            SessionsRepoRoot = f(
+                    Sessions,
+                    "repo_root",
+                    Prefix,
+                    "the repository's identity: its root commit hash, when found",
+                )
+                => Rule::NONE.sql("{s}.repo_root"),
+            SessionsHarness = f(
+                    Sessions,
+                    "harness",
+                    Match,
+                    "claude-code, codex-tui, codex-exec, …",
+                )
+                => Rule::NONE.sql("{s}.harness"),
+            SessionsModel = sp(Sessions, "model", "a model that wrote at least one message")
+                => Rule::NONE.custom(custom::model).sql(
+                        "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
+                    ),
+            SessionsTag = sp(
+                    Sessions,
+                    "tag",
+                    "a tag note; tag:key:value for key:value tags",
+                )
+                => Rule::NONE.custom(custom::tag),
+            SessionsHas = sv(
+                    Sessions,
+                    "has",
+                    &SESSION_HAS_NAMES,
+                    "the session has thinking, tool calls, errors, …",
+                )
+                => Rule::NONE.custom(custom::has),
+            SessionsParent = sp(Sessions, "parent", "sessions linked from the given session")
+                => Rule::NONE.custom(custom::parent),
+            SessionsRoot = sp(
+                    Sessions,
+                    "root",
+                    "sessions whose explicit ancestry has the given root",
+                ).reference(Sessions)
+                => Rule::NONE.custom(custom::root).sql_fn(sessions_root),
+            SessionsDepth = f(Sessions, "depth", Number, "depth in the explicit provider lineage")
+                => Rule::NONE.sql_fn(sessions_depth),
+            SessionsLink = sp(
+                    Sessions,
+                    "link",
+                    "the kind of an incoming link; link:fork, link:resume",
+                )
+                => Rule::NONE.custom(custom::link),
+            SessionsContinues = sp(
+                    Sessions,
+                    "continues",
+                    "sessions continuing the given session",
+                )
+                => Rule::NONE.custom(custom::continues),
+            SessionsContinuedBy = sp(
+                    Sessions,
+                    "continued_by",
+                    "sessions the given session continues",
+                )
+                => Rule::NONE.custom(custom::continued_by),
+            SessionsConnected = sp(
+                    Sessions,
+                    "connected",
+                    "every session connected to the given one through links",
+                )
+                => Rule::NONE.custom(custom::connected),
+            SessionsFamily = sp(
+                    Sessions,
+                    "family",
+                    "the given session's parent and the parent's other children",
+                )
+                => Rule::NONE.custom(custom::family),
+            SessionsPath = sp(
+                    Sessions,
+                    "path",
+                    "a file path the session read, wrote or edited",
+                )
+                => Rule::NONE.custom(custom::session_tool_call),
+            SessionsTool = sp(Sessions, "tool", "the session made such a tool call")
+                => Rule::NONE.custom(custom::session_tool_call),
+            SessionsAction = sp(Sessions, "action", "the session made such a tool call")
+                => Rule::NONE.custom(custom::session_tool_call),
+            SessionsStarted = f(Sessions, "started", Time, "first own message or event")
+                => Rule::NONE.sql("{s}.started_at"),
+            SessionsFirstSeen = f(
+                    Sessions,
+                    "first_seen",
+                    Time,
+                    "when Polylogue first had any of its messages",
+                )
+                => Rule::NONE.sql_fn(session_first_seen),
+            SessionsSeenBy = sp(
+                    Sessions,
+                    "seen_by",
+                    "what Polylogue had seen by the time (asked of messages, blocks, tool calls, events and notes)",
+                )
+                => Rule::NONE.custom(custom::seen_by),
+            SessionsLastActive = f(Sessions, "last_active", Time, "last own message or event")
+                => Rule::NONE.sql("{s}.last_active_at"),
+            SessionsSince = sp(Sessions, "since", "active on or after the time")
+                => Rule::NONE.custom(custom::since),
+            SessionsUntil = sp(
+                    Sessions,
+                    "until",
+                    "begun before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            SessionsMessages = f(Sessions, "messages", Number, "own messages")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"message_count")),
+            SessionsHumanPrompts = f(Sessions, "human_prompts", Number, "own prose prompts")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_prompt_count")),
+            SessionsHumanCommands = f(Sessions, "human_commands", Number, "own typed commands")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_command_count")),
+            SessionsWords = f(Sessions, "words", Number, "words in own prose")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"word_count")),
+            SessionsToolCalls = f(Sessions, "tool_calls", Number, "own tool calls")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"tool_call_count")),
+            SessionsErrors = f(
+                    Sessions,
+                    "errors",
+                    Number,
+                    "own tool calls with outcome error",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"error_count")),
+            SessionsInputTokens = f(Sessions, "input_tokens", Number, "summed over own model responses; unknown when none reports it")
+                => Rule::NONE.sql_fn(sessions_input_tokens),
+            SessionsOutputTokens = f(
+                    Sessions,
+                    "output_tokens",
+                    Number,
+                    "summed over own model responses; unknown when none reports it",
+                )
+                => Rule::NONE.sql_fn(sessions_output_tokens),
+            SessionsCacheReadTokens = f(
+                    Sessions,
+                    "cache_read_tokens",
+                    Number,
+                    "summed over own model responses; unknown when none reports it",
+                )
+                => Rule::NONE.sql_fn(sessions_cache_read_tokens),
+            SessionsCacheWriteTokens = f(
+                    Sessions,
+                    "cache_write_tokens",
+                    Number,
+                    "summed over own model responses; unknown when none reports it",
+                )
+                => Rule::NONE.sql_fn(sessions_cache_write_tokens),
+            SessionsCost = f(
+                    Sessions,
+                    "cost",
+                    Money,
+                    "own cost; unknown when nothing is priced",
+                )
+                => Rule::NONE.sql_fn(sessions_cost),
+            SessionsTreeCost = f(
+                    Sessions,
+                    "tree_cost",
+                    Money,
+                    "own cost plus every session below in the subagent tree",
+                )
+                => Rule::NONE.sql_fn(sessions_tree_cost),
+            SessionsWallSpan = f(
+                    Sessions,
+                    "wall_span",
+                    Duration,
+                    "Elapsed time between first and last own recorded time",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"wall_ms")),
+            SessionsClusteredTime = f(
+                    Sessions,
+                    "clustered_time",
+                    Duration,
+                    "Union of consecutive message gaps at most 5 minutes, extended across paired tools",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"clustered_ms")),
+            SessionsToolTime = f(
+                    Sessions,
+                    "tool_time",
+                    Duration,
+                    "Sum of strictly positive paired tool intervals; untimed calls counted separately",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"tool_sum_ms")),
+            SessionsToolTimeUnion = f(
+                    Sessions,
+                    "tool_time_union",
+                    Duration,
+                    "Union of strictly positive paired tool intervals",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"tool_union_ms")),
+            SessionsToolUntimed = f(
+                    Sessions,
+                    "tool_untimed",
+                    Number,
+                    "Own tool calls whose durations are unknown; shown beside tool-time sums",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"tool_untimed")),
+            SessionsEndsWith = f(
+                    Sessions,
+                    "ends_with",
+                    Match,
+                    "Kind of the last recorded own item",
+                )
+                .stored_unknown("unknown")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"ends_with")),
+            SessionsLastStopReason = f(
+                    Sessions,
+                    "last_stop_reason",
+                    Match,
+                    "Last model stop reason as recorded",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"last_stop_reason")),
+            SessionsTimeSource = f(
+                    Sessions,
+                    "time_source",
+                    Match,
+                    "Messages, or events when there are no messages",
+                )
+                .stored_unknown("absent")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"time_source")),
+            SessionsWaitingModel = f(
+                    Sessions,
+                    "waiting_model",
+                    Duration,
+                    "Wall time waiting for the model",
+                )
+                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='model' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
+            SessionsWaitingHuman = f(
+                    Sessions,
+                    "waiting_human",
+                    Duration,
+                    "Wall time waiting for the human",
+                )
+                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='human' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
+            SessionsHumanWords = f(Sessions, "human_words", Number, "Own human words")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_word_count")),
+            SessionsModelWords = f(Sessions, "model_words", Number, "Own model words")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"model_word_count")),
+            SessionsThinkingMessages = f(
+                    Sessions,
+                    "thinking_messages",
+                    Number,
+                    "Own thinking messages",
+                )
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"thinking_count")),
+            SessionsCompactions = f(Sessions, "compactions", Number, "Own compactions")
+                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"compaction_count")),
+            SessionsSimilar = sp(Sessions, "similar", "semantic similarity (a ranking)")
+                => Rule::NONE.custom(custom::near),
+            SessionsOutput = sp(Sessions, "output", "words in tool output") => Rule::NONE.custom(custom::output),
+            SessionsThinking = sp(Sessions, "thinking", "words in thinking")
+                => Rule::NONE.custom(custom::thinking),
+            MessagesId = f(Messages, "id", Prefix, "message ID").reference(Messages) => Rule::NONE.sql("{m}.id"),
+            MessagesRole = v(Messages, "role", Role::NAMES, "who the source says spoke")
+                => Rule::NONE.sql("{m}.role"),
+            MessagesWrittenBy = v(Messages, "written_by", WrittenBy::NAMES, "who wrote it").stored_unknown("unknown")
+                => Rule::NONE.sql("{m}.written_by"),
+            MessagesPromptKind = v(
+                    Messages,
+                    "prompt_kind",
+                    PromptKind::NAMES,
+                    "for user messages: prose, command, or text the harness or another model wrote",
+                )
+                => Rule::NONE.sql("{m}.prompt_kind"),
+            MessagesModel = f(Messages, "model", Match, "the model that wrote it") => Rule::NONE.sql("{m}.model"),
+            MessagesAt = f(Messages, "at", Time, "provider time") => Rule::NONE.sql("{m}.at"),
+            MessagesFirstSeen = f(
+                    Messages,
+                    "first_seen",
+                    Time,
+                    "when Polylogue first had its bytes",
+                )
+                => Rule::NONE.sql_fn(message_first_seen),
+            MessagesSeenBy = sp(
+                    Messages,
+                    "seen_by",
+                    "first seen by the time: what Polylogue had seen then",
+                )
+                => Rule::NONE.custom(custom::seen_by),
+            MessagesDuplicate = f(
+                    Messages,
+                    "duplicate",
+                    Bool,
+                    "a turn another input of the session also holds, shown from that input",
+                )
+                => Rule::NONE.sql("({m}.duplicate_of IS NOT NULL)"),
+            MessagesActive = f(Messages, "active", Bool, "on the active path")
+                => Rule::NONE.sql("{m}.on_active_path"),
+            MessagesHas = sv(
+                    Messages,
+                    "has",
+                    &MESSAGE_HAS_NAMES,
+                    "the message has thinking, tool calls, attachments or code",
+                )
+                => Rule::NONE.custom(custom::has),
+            MessagesWords = f(Messages, "words", Number, "words in its text") => Rule::NONE.sql("{m}.words"),
+            MessagesInputTokens = f(Messages, "input_tokens", Number, "") => Rule::NONE.sql("{m}.input_tokens"),
+            MessagesOutputTokens = f(Messages, "output_tokens", Number, "") => Rule::NONE.sql("{m}.output_tokens"),
+            MessagesCacheReadTokens = f(Messages, "cache_read_tokens", Number, "")
+                => Rule::NONE.sql("{m}.cache_read_tokens"),
+            MessagesCacheWriteTokens = f(Messages, "cache_write_tokens", Number, "")
+                => Rule::NONE.sql("{m}.cache_write_tokens"),
+            MessagesCost = f(
+                    Messages,
+                    "cost",
+                    Money,
+                    "per message; unknown when unpriced",
+                )
+                => Rule::NONE.sql("{m}.cost_nusd"),
+            MessagesStopReason = f(Messages, "stop_reason", Match, "") => Rule::NONE.sql("{m}.stop_reason"),
+            MessagesSince = sp(Messages, "since", "at or after the time") => Rule::NONE.custom(custom::since),
+            MessagesUntil = sp(
+                    Messages,
+                    "until",
+                    "before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            MessagesSimilar = sp(Messages, "similar", "semantic similarity (a ranking)")
+                => Rule::NONE.custom(custom::near),
+            MessagesOutput = sp(Messages, "output", "words in tool output") => Rule::NONE.custom(custom::output),
+            MessagesThinking = sp(Messages, "thinking", "words in thinking")
+                => Rule::NONE.custom(custom::thinking),
+            BlocksMessage = f(
+                    Blocks,
+                    "message",
+                    Prefix,
+                    "the message containing the block",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql("{m}.id"),
+            BlocksKind = v(Blocks, "kind", BlockKind::NAMES, "the block kind") => Rule::NONE.sql("{b}.kind"),
+            BlocksMediaType = f(Blocks, "media_type", Match, "") => Rule::NONE.sql("{b}.media_type"),
+            BlocksFileName = f(Blocks, "file_name", Substring, "") => Rule::NONE.sql("{b}.file_name"),
+            BlocksAt = f(Blocks, "at", Time, "the message's time") => Rule::NONE.sql("{m}.at"),
+            BlocksFirstSeen = f(
+                    Blocks,
+                    "first_seen",
+                    Time,
+                    "when Polylogue first had its message's bytes",
+                )
+                => Rule::NONE.sql_fn(message_first_seen),
+            BlocksSeenBy = sp(
+                    Blocks,
+                    "seen_by",
+                    "its message first seen by the time",
+                )
+                => Rule::NONE.custom(custom::seen_by),
+            BlocksSince = sp(Blocks, "since", "at or after the time") => Rule::NONE.custom(custom::since),
+            BlocksUntil = sp(
+                    Blocks,
+                    "until",
+                    "before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            ToolCallsMessage = f(
+                    ToolCalls,
+                    "message",
+                    Prefix,
+                    "the message containing the call",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql("{m}.id"),
+            ToolCallsTool = f(ToolCalls, "tool", Match, "the tool name as written") => Rule::NONE.sql("{t}.tool"),
+            ToolCallsMcpServer = sp(
+                    ToolCalls,
+                    "mcp_server",
+                    "for MCP tools, the server part of the name",
+                )
+                => Rule::NONE.custom(custom::mcp_server).sql(
+                        "CASE WHEN {t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 THEN substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1) END",
+                    ),
+            ToolCallsAction = v(
+                    ToolCalls,
+                    "action",
+                    polylogue_model::ToolAction::NAMES,
+                    "shell, file_read, file_write, file_edit, search, web, …",
+                )
+                => Rule::NONE.sql("{t}.action"),
+            ToolCallsCommand = sp(ToolCalls, "command", "the shell command (substring)")
+                => Rule::NONE.custom(custom::tool_call_text).sql("{t}.command"),
+            ToolCallsCommandNorm = f(
+                    ToolCalls,
+                    "command_norm",
+                    Match,
+                    "the normalized command: cargo test, git commit",
+                )
+                => Rule::NONE.sql("{t}.command_norm"),
+            ToolCallsInput = sp(ToolCalls, "input", "text inside the arguments (substring)")
+                => Rule::NONE.custom(custom::input),
+            ToolCallsOutput = sp(ToolCalls, "output", "words in the result") => Rule::NONE.custom(custom::output),
+            ToolCallsPath = sp(
+                    ToolCalls,
+                    "path",
+                    "a file path in the arguments (substring)",
+                )
+                => Rule::NONE.custom(custom::tool_call_text).sql("{t}.path"),
+            ToolCallsOutcome = v(
+                    ToolCalls,
+                    "outcome",
+                    CallOutcome::NAMES,
+                    "ok, error, pending or unknown",
+                )
+                .stored_unknown("unknown")
+                => Rule::NONE.custom(custom::tool_call_outcome).sql_fn(call_outcome),
+            ToolCallsIdx = f(
+                    ToolCalls,
+                    "idx",
+                    Number,
+                    "the call block position in its message",
+                )
+                => Rule::NONE.sql("{cb}.position"),
+            ToolCallsPosition = f(
+                    ToolCalls,
+                    "position",
+                    Number,
+                    "the call position in the complete session call order",
+                )
+                => Rule::NONE.sql_fn(super::units::call_position),
+            ToolCallsExitCode = f(ToolCalls, "exit_code", Number, "") => Rule::NONE.sql("{t}.exit_code"),
+            ToolCallsAt = f(ToolCalls, "at", Time, "") => Rule::NONE.sql("{t}.at"),
+            ToolCallsResultAt = f(
+                    ToolCalls,
+                    "result_at",
+                    Time,
+                    "source time of the message or notification reporting the result",
+                )
+                => Rule::NONE.sql("{t}.result_at"),
+            ToolCallsReportedDuration = f(
+                    ToolCalls,
+                    "reported_duration",
+                    Duration,
+                    "provider-reported tool duration in milliseconds; unknown when absent",
+                )
+                => Rule::NONE.sql("{t}.reported_duration_ms"),
+            ToolCallsFirstSeen = f(
+                    ToolCalls,
+                    "first_seen",
+                    Time,
+                    "when Polylogue first had the bytes of the message that made the call",
+                )
+                => Rule::NONE.sql_fn(message_first_seen),
+            ToolCallsSeenBy = sp(
+                    ToolCalls,
+                    "seen_by",
+                    "its call first seen by the time",
+                )
+                => Rule::NONE.custom(custom::seen_by),
+            ToolCallsSince = sp(
+                    ToolCalls,
+                    "since",
+                    "ended at or after the time, or still open",
+                )
+                => Rule::NONE.custom(custom::since),
+            ToolCallsUntil = sp(
+                    ToolCalls,
+                    "until",
+                    "started before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            ToolCallsChild = sp(ToolCalls, "child", "for subagent calls: the child session")
+                => Rule::NONE.custom(custom::spawned_child),
+            ToolCallsNext = sp(ToolCalls, "next", "the session's next tool call")
+                => Rule::NONE.custom(custom::adjacent_call),
+            ToolCallsPrevious = sp(ToolCalls, "previous", "the session's previous tool call")
+                => Rule::NONE.custom(custom::adjacent_call),
+            FilesPath = f(Files, "path", Substring, "the file path") => Rule::NONE.sql("{r}.path"),
+            FilesReads = f(Files, "reads", Number, "") => Rule::NONE.sql("{r}.reads"),
+            FilesWrites = f(Files, "writes", Number, "") => Rule::NONE.sql("{r}.writes"),
+            FilesEdits = f(Files, "edits", Number, "") => Rule::NONE.sql("{r}.edits"),
+            FilesFirstAt = f(Files, "first_at", Time, "") => Rule::NONE.sql("{r}.first_at"),
+            FilesLastAt = f(Files, "last_at", Time, "") => Rule::NONE.sql("{r}.last_at"),
+            EventsId = f(Events, "id", Prefix, "the observation ID or its prefix").reference(Events)
+                => Rule::NONE.sql("{r}.id"),
+            EventsText = sp(
+                    Events,
+                    "text",
+                    "a substring in one textual observation value",
+                )
+                => Rule::NONE.custom(custom::event_text),
+            EventsInput = f(
+                    Events,
+                    "input",
+                    Match,
+                    "the input this observation came from",
+                )
+                => Rule::NONE.sql("{r}i.id"),
+            EventsSource = f(Events, "source", Match, "the input's source parser")
+                => Rule::NONE.sql("{r}i.origin"),
+            EventsOrigin = f(
+                    Events,
+                    "origin",
+                    Match,
+                    "conversation origin, or source format when unbound",
+                ).origins()
+                => Rule::NONE.sql("COALESCE({s}.origin,{r}i.origin)"),
+            EventsData = f(Events, "data", Substring, "the observation payload").json()
+                => Rule::NONE.sql(crate::content::DATA_SQL),
+            EventsSourceChain = f(Events, "source_chain", Number, "the source revision chain")
+                => Rule::NONE.sql("{r}.source_chain"),
+            EventsSourceStart = f(Events, "source_start", Number, "record byte start")
+                => Rule::NONE.sql("{r}.source_start"),
+            EventsSourceEnd = f(Events, "source_end", Number, "record byte end")
+                => Rule::NONE.sql("({r}.source_start + {r}.source_length)"),
+            EventsKind = f(
+                    Events,
+                    "kind",
+                    Match,
+                    "compaction, model_switch, permission, …",
+                )
+                => Rule::NONE.sql("{r}.kind"),
+            EventsAt = f(Events, "at", Time, "") => Rule::NONE.sql("{r}.at"),
+            EventsFirstSeen = f(
+                    Events,
+                    "first_seen",
+                    Time,
+                    "when Polylogue first had its bytes",
+                )
+                => Rule::NONE.sql_fn(event_first_seen),
+            EventsSeenBy = sp(Events, "seen_by", "first seen by the time") => Rule::NONE.custom(custom::seen_by),
+            EventsSince = sp(Events, "since", "at or after the time") => Rule::NONE.custom(custom::since),
+            EventsUntil = sp(
+                    Events,
+                    "until",
+                    "before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            SessionLinksKind = v(
+                    SessionLinks,
+                    "kind",
+                    LINK_KIND_NAMES,
+                    "the recorded session relationship",
+                )
+                => Rule::NONE.sql("{r}.kind"),
+            SessionLinksReason = v(SessionLinks, "reason", LINK_REASON_NAMES, "why the sessions reference each other")
+                => Rule::NONE.sql("{r}.reason"),
+            SessionLinksCopiesPrefix = f(SessionLinks, "copies_prefix", Bool, "the child holds a copy of the parent's prefix")
+                => Rule::NONE.sql("({r}.copies_prefix OR EXISTS(SELECT 1 FROM shared_prefix {r}x WHERE {r}x.parent_id = {r}.parent_id AND {r}x.child_id = {r}.child_id))"),
+            SessionLinksParent = sp(SessionLinks, "parent", "the parent session").reference(Sessions)
+                => Rule::NONE.custom(custom::link_parent).sql("{r}.parent_id"),
+            SessionLinksChild = sp(SessionLinks, "child", "the child session").reference(Sessions)
+                => Rule::NONE.custom(custom::link_child).sql("{r}.child_id"),
+            SessionLinksPending = f(SessionLinks, "pending", Bool, "the parent is not in the archive")
+                => Rule::NONE.sql("(NOT EXISTS (SELECT 1 FROM session lp WHERE lp.id = {r}.parent_id))"),
+            SessionLinksEvidence = f(
+                    SessionLinks,
+                    "evidence",
+                    Match,
+                    "the input field that established it",
+                )
+                => Rule::NONE.sql("{r}.evidence"),
+            SessionLinksBranchPoint = f(
+                    SessionLinks,
+                    "branch_point",
+                    Prefix,
+                    "the message where the child branched off",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql("{r}.branch_point"),
+            AnnotationsId = f(
+                    Annotations,
+                    "id",
+                    Prefix,
+                    "annotation revision ID or a unique prefix",
+                )
+                => Rule::NONE.sql("{r}.id"),
+            AnnotationsReference = f(
+                    Annotations,
+                    "reference",
+                    Match,
+                    "the natural reference",
+                )
+                .reference(Annotations).reference_argument()
+                => Rule::NONE.sql("pl_reference('annotation',{r}.root,{r}.id)"),
+            AnnotationsKind = f(
+                    Annotations,
+                    "kind",
+                    Match,
+                    "tag, note, title, decision, claim, …",
+                )
+                => Rule::NONE.sql("{r}.kind"),
+            AnnotationsKey = f(Annotations, "key", Match, "") => Rule::NONE.sql("{r}.key"),
+            AnnotationsValue = f(Annotations, "value", Substring, "").json() => Rule::NONE.sql("{r}.value"),
+            AnnotationsAuthor = f(
+                    Annotations,
+                    "author",
+                    Match,
+                    "operator, a session ID, agent or script",
+                )
+                => Rule::NONE.sql("{r}.author"),
+            AnnotationsAgent = f(Annotations, "agent", Bool, "an agent wrote it")
+                => Rule::NONE.sql("({r}.author = 'agent' OR {r}.author LIKE 'agent:%')"),
+            AnnotationsVia = f(Annotations, "via", Match, "the channel it was written through")
+                => Rule::NONE.sql("{r}.via"),
+            AnnotationsJudged = f(
+                    Annotations,
+                    "judged",
+                    Match,
+                    "the operator's judgment of this revision: accepted, rejected, deferred or conflict",
+                ).stored_unknown("unknown")
+                => Rule::NONE.sql_fn(notes_judged),
+            AnnotationsAbout = sp(
+                    Annotations,
+                    "about",
+                    "a reference it is about: session:ID, repo:NAME, cwd:PATH, …",
+                ).reference_argument()
+                => Rule::NONE.custom(custom::annotation_about).sql("(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM authored.annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'about' ORDER BY nt.ref))"),
+            AnnotationsWriteCounter = f(
+                    Annotations,
+                    "write_counter",
+                    Number,
+                    "the archive's write counter when it was written",
+                )
+                => Rule::NONE.sql("{r}.commit_number"),
+            AnnotationsCreatedAt = f(Annotations, "created_at", Time, "") => Rule::NONE.sql("{r}.created_at"),
+            AnnotationsRoot = f(
+                    Annotations,
+                    "root",
+                    Prefix,
+                    "the first note of its revisions",
+                ).reference_argument()
+                => Rule::NONE.sql("{r}.root"),
+            AnnotationsCurrent = f(
+                    Annotations,
+                    "current",
+                    Bool,
+                    "a current head of the revision graph",
+                )
+                => Rule::NONE.sql_fn(notes_current),
+            AnnotationsConflict = f(
+                    Annotations,
+                    "conflict",
+                    Bool,
+                    "the family has multiple current heads",
+                )
+                => Rule::NONE.sql_fn(|a| crate::annotations::sql::in_conflict(&a.row)),
+            AnnotationsWithdrawn = f(Annotations, "withdrawn", Bool, "a withdrawal names it")
+                => Rule::NONE.sql_fn(notes_withdrawn),
+            AnnotationsSince = sp(Annotations, "since", "created at or after the time")
+                => Rule::NONE.custom(custom::since),
+            AnnotationsSeenBy = sp(
+                    Annotations,
+                    "seen_by",
+                    "the notes stored by the time, each family at its revision then",
+                )
+                => Rule::NONE.custom(custom::seen_by),
+            AnnotationsUntil = sp(
+                    Annotations,
+                    "until",
+                    "created before the instant or through the logical day",
+                )
+                => Rule::NONE.custom(custom::until),
+            DeliveriesId = f(Deliveries, "id", Prefix, "").reference(Deliveries) => Rule::NONE.sql("{r}.id"),
+            DeliveriesRecipient = sp(Deliveries, "recipient", "the receiving session").reference(Sessions)
+                => Rule::NONE.custom(custom::recipient).sql("{r}.recipient_id"),
+            DeliveriesEvent = v(
+                    Deliveries,
+                    "event",
+                    DeliveryEvent::NAMES,
+                    "what the delivery answered",
+                )
+                => Rule::NONE.sql("{r}.event"),
+            DeliveriesSender = v(
+                    Deliveries,
+                    "sender",
+                    DeliverySender::NAMES,
+                    "what prepared it; signal notices have sender signal",
+                )
+                => Rule::NONE.sql("{r}.sender"),
+            DeliveriesOutcome = v(
+                    Deliveries,
+                    "outcome",
+                    DELIVERY_STATES,
+                    "what last happened to it; prepared until a delivery event says more",
+                )
+                => Rule::NONE.sql_fn(deliveries_outcome),
+            DeliveriesDetail = f(
+                    Deliveries,
+                    "detail",
+                    Substring,
+                    "the latest event's detail: a failure's reason, or what used it",
+                )
+                => Rule::NONE.sql_fn(deliveries_detail),
+            DeliveriesText = f(Deliveries, "text", Substring, "the delivered text")
+                => Rule::NONE.sql("pl_text({r}.body)"),
+            DeliveriesRefs = sp(Deliveries, "refs", "a reference the delivery included").reference_argument()
+                => Rule::NONE.custom(custom::refs),
+            DeliveriesLeftOut = sp(Deliveries, "left_out", "a reference left out for budget").reference_argument()
+                => Rule::NONE.custom(custom::left_out),
+            DeliveriesAt = f(Deliveries, "at", Time, "") => Rule::NONE.sql("{r}.at"),
+            DeliveriesBytes = f(Deliveries, "bytes", Number, "") => Rule::NONE.sql("{r}.bytes"),
+            LiveIntervalsSession = sp(
+                    LiveIntervals,
+                    "session",
+                    "the session the interval belongs to",
+                )
+                => Rule::NONE.custom(custom::live_session).sql("{s}.id"),
+            LiveIntervalsAspect = v(
+                    LiveIntervals,
+                    "aspect",
+                    polylogue_model::live::Aspect::NAMES,
+                    "what the interval measures: activity, waiting_on or stall",
+                )
+                => Rule::NONE.sql("{r}.aspect"),
+            LiveIntervalsValue = f(
+                    LiveIntervals,
+                    "value",
+                    Match,
+                    "the activity, wait or stall during the interval",
+                )
+                => Rule::NONE.sql("{r}.value"),
+            LiveIntervalsStart = f(LiveIntervals, "start", Time, "when the interval began")
+                => Rule::NONE.sql("{r}.started_at"),
+            LiveIntervalsEnd = f(LiveIntervals, "end", Time, "when an event closed it")
+                => Rule::NONE.sql("{r}.ended_at"),
+            LiveIntervalsDurationMs = f(
+                    LiveIntervals,
+                    "duration_ms",
+                    Number,
+                    "its length in milliseconds",
+                )
+                => Rule::NONE.sql("({r}.ended_at - {r}.started_at)"),
+            LiveIntervalsClosedBy = f(
+                    LiveIntervals,
+                    "closed_by",
+                    Match,
+                    "the kind of event that closed it",
+                )
+                => Rule::NONE.sql("{r}.closed_by"),
+            ProcessesSession = sp(
+                    Processes,
+                    "session",
+                    "the session whose process tree it is in",
+                )
+                => Rule::NONE.custom(custom::live_session).sql("{s}.id"),
+            ProcessesBootId = f(Processes, "boot_id", Match, "the boot it ran in")
+                => Rule::NONE.sql("{r}.boot_id"),
+            ProcessesPid = f(Processes, "pid", Number, "") => Rule::NONE.sql("{r}.pid"),
+            ProcessesStart = f(
+                    Processes,
+                    "start",
+                    Number,
+                    "its start time in clock ticks after boot",
+                )
+                => Rule::NONE.sql("{r}.start"),
+            ProcessesParentPid = f(Processes, "parent_pid", Number, "") => Rule::NONE.sql("{r}.parent_pid"),
+            ProcessesComm = f(
+                    Processes,
+                    "comm",
+                    Match,
+                    "the kernel's name for its command",
+                )
+                => Rule::NONE.sql("{r}.comm"),
+            ProcessesArgv = f(
+                    Processes,
+                    "argv",
+                    Substring,
+                    "its arguments, as a JSON array",
+                )
+                => Rule::NONE.sql("{r}.argv"),
+            ProcessesCwd = f(
+                    Processes,
+                    "cwd",
+                    Subtree,
+                    "its working directory, and the directories below it",
+                )
+                => Rule::NONE.sql("{r}.cwd"),
+            ProcessesStartedAt = f(
+                    Processes,
+                    "started_at",
+                    Time,
+                    "when the watcher first saw it",
+                )
+                => Rule::NONE.sql("{r}.started_at"),
+            ProcessesEndedAt = f(Processes, "ended_at", Time, "when the watcher saw it exit")
+                => Rule::NONE.sql("{r}.ended_at"),
+            ProcessesRole = v(
+                    Processes,
+                    "role",
+                    &["harness", "child"],
+                    "the harness root or one of its descendants",
+                )
+                => Rule::NONE.sql("{r}.role"),
+            ProcessesToolCall = f(
+                    Processes,
+                    "tool_call",
+                    Prefix,
+                    "the tool call it started during: between that call's start and its result",
+                )
+                => Rule::NONE.sql_fn(processes_tool_call),
+            FeedKind = v(
+                    Feed,
+                    "kind",
+                    &["session", "removed", "annotation", "delivery"],
+                    "what changed",
+                )
+                => Rule::NONE.sql("{r}.kind"),
+            FeedRef = f(Feed, "ref", Prefix, "the session, annotation or delivery ID").reference_argument()
+                => Rule::NONE.sql("{r}.ref"),
+            FeedSeq = f(
+                    Feed,
+                    "seq",
+                    Number,
+                    "the write counter of the change: index.db's for sessions, authored.db's for annotations and deliveries",
+                )
+                => Rule::NONE.sql("{r}.seq"),
+            FeedAnnotationKind = f(Feed, "annotation_kind", Match, "an annotation's kind")
+                => Rule::NONE.sql("{r}.annotation_kind"),
+            FeedSince = sv(Feed, "since", &["seen"], "since:seen shows changes after the caller's marks")
+                => Rule::NONE.custom(custom::since),
+            FeedAfter = sp(
+                    Feed,
+                    "after",
+                    "changes after a feed position `INDEX_INSTANCE:INDEX:ARCHIVE`: the `view` of an earlier answer",
+                )
+                => Rule::NONE.custom(custom::changes_after),
+            FeedSessions = sp(
+                    Feed,
+                    "sessions",
+                    "selection array, available as output only",
+                )
+                .ids()
+                .reference(Sessions)
+                => Rule::NONE.custom(custom::selection),
+            FeedMessages = sp(
+                    Feed,
+                    "messages",
+                    "selection array, available as output only",
+                )
+                .ids()
+                .reference(Messages)
+                => Rule::NONE.custom(custom::selection),
+            TurnsId = f(Turns, "id", Prefix, "its first prompt's message ID").reference(Messages)
+                => Rule::NONE.sql("{r}.id"),
+            TurnsStart = f(Turns, "start", Time, "the first message's time") => Rule::NONE.sql("{r}.start"),
+            TurnsEnd = f(
+                    Turns,
+                    "end",
+                    Time,
+                    "the latest time of any message in the turn",
+                )
+                => Rule::NONE.sql("{r}.end"),
+            TurnsBurst = f(Turns, "burst", Number, "how many prompts it has") => Rule::NONE.sql("{r}.burst"),
+            TurnsPrompts = f(
+                    Turns,
+                    "prompts",
+                    Substring,
+                    "the human prompt messages of the turn, in order (`prompts:ID` holds that message)",
+                )
+                => Rule::NONE.sql("{r}.prompts"),
+            TurnsSlashCommand = f(Turns, "slash_command", Bool, "starts with a typed command")
+                => Rule::NONE.sql("{r}.slash_command"),
+            TurnsAnswer = f(
+                    Turns,
+                    "answer",
+                    Prefix,
+                    "the model's final message in the turn",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql("{r}.answer"),
+            TurnsAttempts = f(
+                    Turns,
+                    "attempts",
+                    Number,
+                    "replies under the turn's last prompt, abandoned branches included",
+                )
+                => Rule::NONE.sql("{r}.attempts"),
+            TurnsPath = v(
+                    Turns,
+                    "path",
+                    &["active", "unknown"],
+                    "unknown when the session's active path is unknown",
+                )
+                .stored_unknown("unknown")
+                => Rule::NONE.sql("{r}.path"),
+            TurnsLatency = f(
+                    Turns,
+                    "latency",
+                    Duration,
+                    "from the last prompt to the first model message",
+                )
+                => Rule::NONE.sql("{r}.latency"),
+            TurnsToolCalls = f(Turns, "tool_calls", Number, "") => Rule::NONE.sql("{r}.tool_calls"),
+            TurnsErrors = f(Turns, "errors", Number, "tool calls with outcome error")
+                => Rule::NONE.sql("{r}.errors"),
+            TurnsInputTokens = f(Turns, "input_tokens", Number, "") => Rule::NONE.sql("{r}.input_tokens"),
+            TurnsOutputTokens = f(Turns, "output_tokens", Number, "") => Rule::NONE.sql("{r}.output_tokens"),
+            TurnsCost = f(Turns, "cost", Money, "") => Rule::NONE.sql("{r}.cost_nusd"),
+            TurnsCostComplete = f(Turns, "cost_complete", Bool, "Every own model response in the turn has a known cost")
+                => Rule::NONE.sql("{r}.cost_complete"),
+            TurnsUnpricedResponses = f(Turns, "unpriced_responses", Number, "Own responses in the turn without a price")
+                => Rule::NONE.sql("{r}.unpriced_responses"),
+            TurnsAbandoned = f(
+                    Turns,
+                    "abandoned",
+                    Bool,
+                    "the turn ended the session with no answer",
+                )
+                => Rule::NONE.sql("{r}.abandoned"),
+            TurnsCorrected = f(
+                    Turns,
+                    "corrected",
+                    Bool,
+                    "a current correction note targets the turn's answer",
+                )
+                => Rule::NONE.sql_fn(turns_corrected),
+        }
+    };
+}
