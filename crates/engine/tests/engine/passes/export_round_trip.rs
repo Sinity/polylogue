@@ -378,6 +378,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     }));
     let job = write(UserWrite::ImportJobClaim {
         by: "extension-1".into(),
+        deferred: Vec::new(),
     });
     write(UserWrite::ImportJobReport {
         job,

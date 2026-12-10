@@ -195,6 +195,8 @@ pub enum UserWrite {
     /// waiting one; `NotFound` when there is none.
     ImportJobClaim {
         by: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deferred: Vec<String>,
     },
     /// What the instance holding an import job's claim reports.
     ImportJobReport {
@@ -413,7 +415,7 @@ pub struct ImportJobCounts {
 /// What the extension instance holding a job reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImportJobReport {
-    /// `progress`, `finished` or `failed`.
+    /// `progress`, `paused`, `finished`, `incomplete` or `failed`.
     pub kind: String,
     /// Where in the provider's conversation list to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,6 +623,7 @@ crate::stored_names! {
         /// its saved position.
         Paused => "paused",
         Finished => "finished",
+        Incomplete => "incomplete",
         Failed => "failed",
         Cancelled => "cancelled",
     }
@@ -628,7 +631,10 @@ crate::stored_names! {
 
 impl ImportJobStatus {
     pub fn ended(self) -> bool {
-        matches!(self, Self::Finished | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Finished | Self::Incomplete | Self::Failed | Self::Cancelled
+        )
     }
 }
 
@@ -639,6 +645,7 @@ pub fn import_job_report_status(kind: &str) -> Option<ImportJobStatus> {
         "progress" => ImportJobStatus::Running,
         "paused" => ImportJobStatus::Paused,
         "finished" => ImportJobStatus::Finished,
+        "incomplete" => ImportJobStatus::Incomplete,
         "failed" => ImportJobStatus::Failed,
         _ => return None,
     })
@@ -661,48 +668,39 @@ impl ImportJob {
         import_job_status(&self.events, now)
     }
 
-    /// The totals of the latest event, and the latest reported list position: a
-    /// later event without a position keeps the earlier one, which is where a
-    /// later claim resumes.
+    /// The totals and position reported together in the latest event.
     pub fn progress(&self) -> (ImportJobCounts, Option<&str>) {
-        let counts = self.events.last().map(|e| e.counts).unwrap_or_default();
-        let position = self.events.iter().rev().find_map(|e| e.position.as_deref());
-        (counts, position)
+        self.events
+            .last()
+            .map(|event| (event.counts, event.position.as_deref()))
+            .unwrap_or_default()
     }
 }
 
 /// The state at `now` that `events` leave an import job in, and the
 /// instance holding an unexpired claim.
 pub fn import_job_status(events: &[ImportJobEvent], now: i64) -> (ImportJobStatus, Option<&str>) {
-    let mut status = ImportJobStatus::Waiting;
-    let mut claim: Option<(&str, i64)> = None;
-    for e in events {
-        match e.kind.as_str() {
+    for event in events.iter().rev() {
+        match event.kind.as_str() {
             "claimed" | "progress" => {
-                status = ImportJobStatus::Running;
-                claim = e.by.as_deref().map(|by| (by, e.at + IMPORT_JOB_CLAIM_MS));
+                let holder = event
+                    .by
+                    .as_deref()
+                    .filter(|_| event.at + IMPORT_JOB_CLAIM_MS >= now);
+                return holder.map_or((ImportJobStatus::Waiting, None), |by| {
+                    (ImportJobStatus::Running, Some(by))
+                });
             }
-            "cancelled" => {
-                status = ImportJobStatus::Cancelled;
-                claim = None;
-            }
-            "resumed" => {
-                status = ImportJobStatus::Waiting;
-                claim = None;
-            }
+            "cancelled" => return (ImportJobStatus::Cancelled, None),
+            "resumed" | "started" => return (ImportJobStatus::Waiting, None),
             kind => {
-                if let Some(next) = import_job_report_status(kind) {
-                    status = next;
-                    claim = None;
+                if let Some(status) = import_job_report_status(kind) {
+                    return (status, None);
                 }
             }
         }
     }
-    match (status, claim) {
-        (ImportJobStatus::Running, Some((by, until))) if until >= now => (status, Some(by)),
-        (ImportJobStatus::Running, _) => (ImportJobStatus::Waiting, None),
-        _ => (status, None),
-    }
+    (ImportJobStatus::Waiting, None)
 }
 
 #[cfg(test)]

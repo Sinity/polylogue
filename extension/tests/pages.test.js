@@ -200,7 +200,7 @@ describe("the Claude page script", () => {
 
   it("refuses a list reply that is not a list", async () => {
     const provider = open({ [`${list}?limit=100&offset=0`]: [200, { error: "x" }] });
-    expect(await provider.list(null)).toEqual({ status: 502, error: "claude_list_unreadable" });
+    expect(await provider.list(null)).toEqual({ status: 422, error: "claude_list_unreadable" });
   });
 });
 

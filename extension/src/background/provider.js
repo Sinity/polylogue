@@ -40,6 +40,18 @@ export class ProviderScheduler {
     } finally { state.running = false; }
   }
 
+  async deferredProviders() {
+    const saved = await this.storage?.get(null) || {};
+    const eligible = new Set([...this.providers.keys(), ...Object.keys(saved)
+      .filter((key) => key.startsWith(pacingKey(""))).map((key) => key.slice(pacingKey("").length))]);
+    return [...eligible].filter((provider) => {
+      const state = this.providers.get(provider);
+      const pacing = state?.loaded ? state : saved[pacingKey(provider)];
+      return pacing && (pacing.until > this.now()
+        || (pacing.count >= this.dailyBudget && pacing.day === Math.floor(this.now() / 86400000)));
+    });
+  }
+
   async save(provider, state) {
     await this.storage?.set({ [pacingKey(provider)]: {
       until: state.until, failures: state.failures, day: state.day, count: state.count,
@@ -51,6 +63,7 @@ export class ProviderScheduler {
   async authorize(provider, owner = null) {
     const state = this.providers.get(provider);
     if (!state?.active || state.owner !== owner) throw new Error("provider request has no active owner");
+    if (state.before) await state.before();
     if (!state.background) return;
     const day = Math.floor(this.now() / 86400000);
     if (day !== state.day) { state.day = day; state.count = 0; }
@@ -70,6 +83,7 @@ export class ProviderScheduler {
     if (before) await before();
     state.background = background;
     state.owner = owner;
+    state.before = before;
     state.active = true;
     try {
       const answer = await request();
@@ -80,7 +94,7 @@ export class ProviderScheduler {
       this.observe(state, error);
       await this.save(provider, state);
       throw error;
-    } finally { state.active = false; }
+    } finally { state.active = false; state.before = null; }
   }
 
   observe(state, answer) {

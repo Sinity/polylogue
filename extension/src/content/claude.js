@@ -39,11 +39,12 @@
     return { response };
   }
 
-  async function fetchConversation(id) {
+  async function fetchConversation(id, scope) {
     const conversation = id || conversationId(location.href);
     if (!conversation) return { status: 404, error: "no_conversation_on_page" };
     const org = organization();
     if (!org) return { status: 401, error: "signed_out" };
+    if (scope && org !== scope) return { status: 409, error: "provider_scope_changed" };
     const query = new URLSearchParams({
       tree: "True", rendering_mode: "messages", render_all_tools: "true", consistency: "strong",
     });
@@ -77,15 +78,17 @@
     );
     if (failed) return failed;
     const rows = await response.json().catch(() => null);
-    if (!Array.isArray(rows)) return { status: 502, error: "claude_list_unreadable" };
-    const conversations = rows.filter((item) => typeof item.uuid === "string").map((item) => ({
+    if (!Array.isArray(rows) || rows.some((item) => typeof item?.uuid !== "string" || !item.uuid)) {
+      return { status: 422, error: "claude_list_unreadable" };
+    }
+    const conversations = rows.map((item) => ({
       id: item.uuid,
       title: typeof item.name === "string" ? item.name : null,
       updated_at: typeof item.updated_at === "string" ? item.updated_at : null,
     }));
     // The server may return fewer rows than asked; only an empty page ends the list.
     const done = rows.length === 0;
-    return { status: 200, info: { conversations, next: done ? null : `${org}:${offset + rows.length}`, done, newest_first: false } };
+    return { status: 200, info: { conversations, next: done ? null : `${org}:${offset + rows.length}`, done, newest_first: false, offset_listing: true, scope: org } };
   }
 
   // Files in a claude.ai conversation arrive inside its JSON; there is no

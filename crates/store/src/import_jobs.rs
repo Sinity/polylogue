@@ -58,6 +58,9 @@ row! {
     statements {
         const OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event WHERE job = ?1 ORDER BY at, request";
+        const LATEST_OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
+            FROM authored.import_job_event WHERE job = ?1 ORDER BY at DESC, request DESC LIMIT 1";
+
     }
 }
 
@@ -77,15 +80,31 @@ impl Reader<'_> {
     pub fn import_job(&self, id: &str) -> Result<Option<ImportJob>> {
         read(self.conn()?, id)
     }
+
+    pub fn current_import_job(&self, id: &str) -> Result<Option<ImportJob>> {
+        current(self.conn()?, id)
+    }
 }
 
 /// One import job and its events in order.
 pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ImportJob>> {
+    read_events(conn, id, &ImportJobEventRow::OF_JOB)
+}
+
+fn current(conn: &Connection, id: &str) -> Result<Option<ImportJob>> {
+    read_events(conn, id, &ImportJobEventRow::LATEST_OF_JOB)
+}
+
+fn read_events(
+    conn: &Connection,
+    id: &str,
+    event_rows: &crate::row::Statement<ImportJobEventRow>,
+) -> Result<Option<ImportJob>> {
     let Some(row) = conn.maybe(&ImportJobRow::OF_ID, [id])? else {
         return Ok(None);
     };
     let events = conn
-        .all(&ImportJobEventRow::OF_JOB, [id])?
+        .all(event_rows, [id])?
         .into_iter()
         .map(|event| ImportJobEvent {
             request: event.request,
@@ -130,10 +149,14 @@ pub(crate) fn start(
 ) -> Result<String> {
     let ids = tx.all(&ImportJobIdRow::LIVE_OF_PROVIDER, [&new.provider])?;
     for ImportJobIdRow { id } in ids {
-        let Some(job) = read(tx, &id)? else {
+        let Some(job) = current(tx, &id)? else {
             continue;
         };
-        match job.status(at).0 {
+        let status = job.status(at).0;
+        if !status.ended() && new.since.is_some() && job.since != new.since {
+            return Err(refused("scope_changed"));
+        }
+        match status {
             status if status.ended() => {}
             ImportJobStatus::Paused => {
                 let (counts, position) = job.progress();
@@ -178,13 +201,23 @@ pub(crate) fn start(
 }
 
 /// Hands `by` the job it already holds, or the oldest waiting one.
-pub(crate) fn claim(tx: &Connection, by: &str, at: i64, seq: i64, request: &str) -> Result<String> {
+pub(crate) fn claim(
+    tx: &Connection,
+    by: &str,
+    deferred: &[String],
+    at: i64,
+    seq: i64,
+    request: &str,
+) -> Result<String> {
     let ids = tx.all(&ImportJobIdRow::LIVE, [])?;
     let mut next = None;
     for ImportJobIdRow { id } in ids {
-        let Some(job) = read(tx, &id)? else {
+        let Some(job) = current(tx, &id)? else {
             continue;
         };
+        if deferred.contains(&job.provider) {
+            continue;
+        }
         match job.status(at) {
             (ImportJobStatus::Running, Some(holder)) if holder == by => return Ok(id),
             (ImportJobStatus::Waiting, _) if next.is_none() => next = Some(job),
@@ -216,7 +249,10 @@ pub(crate) fn report(
     seq: i64,
     request: &str,
 ) -> Result<()> {
-    let job = read(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let job = current(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    if job.execution != polylogue_model::authored::RunsHere::Live {
+        return Err(refused("unknown_import_job"));
+    }
     if import_job_report_status(&report.kind).is_none() {
         return Err(refused("unknown_report"));
     }
@@ -241,7 +277,10 @@ pub(crate) fn report(
 
 /// The operator stops a job.
 pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str) -> Result<()> {
-    let job = read(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let job = current(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    if job.execution != polylogue_model::authored::RunsHere::Live {
+        return Err(refused("unknown_import_job"));
+    }
     if job.status(at).0.ended() {
         return Err(refused("job_ended"));
     }

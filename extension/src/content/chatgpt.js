@@ -77,23 +77,24 @@
     }
     const found = { Authorization: `Bearer ${token}` };
     if (session.account?.id) found["ChatGPT-Account-Id"] = session.account.id;
-    auth = { headers: found, until: Date.now() + 60_000 };
+    auth = { headers: found, scope: [session.user?.id, session.account?.id].filter(Boolean).join("/") || null, until: Date.now() + 60_000 };
     return { headers: found };
   }
 
-  async function api(path) {
+  async function api(path, scope) {
     const { headers, failed: unsigned } = await signIn();
     if (unsigned) return { failed: unsigned };
+    if (scope && auth?.scope !== scope) return { failed: { status: 409, error: "provider_scope_changed" } };
     const response = await request(path, { credentials: "include", cache: "no-store", headers });
     if (response.status === 429 || response.status >= 500) return { failed: retryLater(response) };
     if (!response.ok) return { failed: { status: response.status, error: `chatgpt_http_${response.status}` } };
     return { response };
   }
 
-  async function fetchConversation(id) {
+  async function fetchConversation(id, scope) {
     const current = id ? { id, temporary: false } : await currentConversation();
     if (!current.id) return { status: 404, error: "no_conversation_on_page" };
-    const { response, failed } = await api(`/backend-api/conversation/${encodeURIComponent(current.id)}`);
+    const { response, failed } = await api(`/backend-api/conversation/${encodeURIComponent(current.id)}`, scope);
     if (failed) return failed;
     return {
       status: 200,
@@ -113,8 +114,9 @@
     const { response, failed } = await api(`/backend-api/conversations?${query}`);
     if (failed) return failed;
     const page = await response.json();
-    const items = Array.isArray(page.items) ? page.items : [];
-    const conversations = items.filter((item) => typeof item.id === "string").map((item) => ({
+    if (!Array.isArray(page?.items) || page.items.some((item) => typeof item?.id !== "string" || !item.id)) return { status: 422, error: "chatgpt_bad_conversation_list" };
+    const items = page.items;
+    const conversations = items.map((item) => ({
       id: item.id,
       title: typeof item.title === "string" ? item.title : null,
       updated_at: time(item.update_time),
@@ -129,7 +131,7 @@
     return {
       status: 200,
       // Each partition is listed newest change first.
-      info: { conversations, next_partition: following, next: partitionDone ? following : `${partition}:${next}`, done, newest_first: true },
+      info: { conversations, next_partition: following, next: partitionDone ? following : `${partition}:${next}`, done, newest_first: true, offset_listing: true, scope: auth?.scope },
     };
   }
 
@@ -141,7 +143,7 @@
   // A file is reached through a download link the API hands out: for
   // files the code interpreter wrote (`sandbox:` paths), or for uploaded
   // and generated files by their ID.
-  async function fetchFile(file, conversation) {
+  async function fetchFile(file, conversation, scope) {
     let path;
     if (file.url?.startsWith("sandbox:")) {
       const query = new URLSearchParams({ message_id: file.message, sandbox_path: file.url.slice("sandbox:".length) });
@@ -151,7 +153,7 @@
     } else {
       return { status: 404, error: "no_download_for_file" };
     }
-    const { response, failed } = await api(path);
+    const { response, failed } = await api(path, scope);
     if (failed) return failed;
     const link = await response.json().catch(() => null);
     const href = link?.download_url || link?.url;

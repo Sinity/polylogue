@@ -463,6 +463,7 @@ fn import_files(
         (arguments.since.is_some(), "--since"),
         (arguments.cancel, "--cancel"),
         (arguments.wait.is_some(), "--wait"),
+        (arguments.job.is_some(), "--job"),
     ]
     .into_iter()
     .find(|(used, _)| *used)

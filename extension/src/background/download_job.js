@@ -64,6 +64,7 @@ export class DownloadJob {
    */
   replace(work) {
     this.replaced = true;
+    this.next?.finish?.({ failed: true });
     this.next = work;
   }
 

@@ -22,7 +22,7 @@ const SWEEP = "polylogue.sweep";
 const SPACING_MS = 10_000;
 const PROBLEMS_KEPT = 20;
 // ImportJob job states that are over.
-const JOB_ENDED = ["finished", "failed", "cancelled"];
+const JOB_ENDED = ["finished", "incomplete", "failed", "cancelled"];
 const JOBS_ENDED_SHOWN = 3;
 const DEFAULT_SETTINGS = { automatic: true, panel: true, hidden_sites: [] };
 

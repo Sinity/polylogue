@@ -64,6 +64,9 @@ pub struct ReaderAddress {
 pub struct ImportJobClaim {
     /// The extension instance taking the job
     pub by: String,
+    /// Providers whose request budget or cooldown prevents a request now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -178,6 +181,8 @@ pub struct ConversationState {
     /// Its latest capture said files were still downloading; none when no
     /// stored session can name the conversation.
     pub downloading: Option<bool>,
+    /// Its latest capture reports missing attachment bytes, including refusals.
+    pub files_missing: Option<bool>,
     /// When the latest stored capture of it was taken (ms).
     pub last_captured_at: Option<i64>,
 }
