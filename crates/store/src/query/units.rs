@@ -432,8 +432,6 @@ macro_rules! unit_specs {
     };
 }
 
-polylogue_query::polylogue_unit_declarations!(unit_specs);
-
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     &UNITS[unit as usize]
 }
@@ -653,6 +651,8 @@ pub fn turns() -> String {
         unknown_cost = crate::session_sql::response_cost_unknown(),
     )
 }
+
+polylogue_query::polylogue_unit_declarations!(unit_specs);
 
 #[cfg(test)]
 mod tests;
