@@ -7,8 +7,10 @@ use query_language::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
+mod diagnostics;
 mod objects;
 mod values;
+pub(crate) use diagnostics::Diagnostics;
 pub use objects::{
     catalog_fingerprint, query_id_from_reference, referenced_query_ids, referenced_saved_names,
     referenced_saved_results, rerun, rerun_binding, saved_query_bindings, validate_object,
@@ -27,8 +29,8 @@ pub struct Plan {
     saved_object: Option<polylogue_model::query_objects::QueryObject>,
     original: BoundQuery,
     expanded: BoundQuery,
-    /// The text addressed by the expanded query's spans.
     expanded_text: String,
+    diagnostics: Diagnostics,
     text: String,
     identity: Query,
     catalog: Arc<Catalog>,
@@ -112,9 +114,8 @@ impl Plan {
         &self,
         options: &crate::Options,
     ) -> Result<crate::bound::QueryBinding, QueryError> {
-        let typing = crate::bound::QueryTyping::new(self.expanded.query(), self.expanded.typing());
         let binder = crate::filter::Binder {
-            text: &self.expanded_text,
+            text: self.diagnostic_text(),
             origins: &options.origins,
             clock: &options.clock,
             provider_catalog: options.provider_catalog.as_deref(),
@@ -123,7 +124,6 @@ impl Plan {
             expanding: &[],
             fields: &options.fields,
             saved_results: &self.bindings.saved_results,
-            typing: Some(&typing),
         };
         crate::bound::QueryBinding::of(
             self.expanded.query().clone(),
@@ -133,15 +133,22 @@ impl Plan {
             }),
             &binder,
         )
+        .map_err(|error| self.locate_diagnostic(error))
     }
     pub fn expanded_query(&self) -> &BoundQuery {
         &self.expanded
     }
-    /// The text the expanded tree's spans address: the caller's own, or,
-    /// when a saved source is spliced in, the expanded tree's canonical
-    /// text, which the parser spans.
+    /// Display the expanded query without changing its execution or source locations.
     pub fn expanded_text(&self) -> &str {
         &self.expanded_text
+    }
+    /// Positions in the execution tree address the caller's text and any
+    /// saved bodies that supplied its nodes.
+    pub fn diagnostic_text(&self) -> &str {
+        &self.diagnostics.text
+    }
+    pub fn locate_diagnostic(&self, error: QueryError) -> QueryError {
+        self.diagnostics.locate(error)
     }
     pub fn text(&self) -> &str {
         &self.text
@@ -222,9 +229,8 @@ fn prepare_inner(
                     if let Source::Saved { condition, .. } = &mut source.source {
                         *condition = None;
                     }
-                    let source_text = crate::reads::format(&source, &catalog)
-                        .map_err(|e| QueryError::language(e, text))?;
-                    let (_, schema) = options.output_metadata(&source_text)?;
+                    let source = crate::compile::source::expand_ast(source, options, None)?;
+                    let (_, schema) = crate::compile::schema::output_metadata(&source, &catalog)?;
                     let source = OutputSource::Saved {
                         name: name.clone(),
                         arguments: arguments.clone(),
@@ -358,17 +364,20 @@ fn prepare_inner(
         let query_id =
             query_language::identity::query_id(&identity, &identity_catalog, &BTreeMap::new())
                 .map_err(|e| QueryError::language(e, text))?;
+        let mut diagnostics = Diagnostics::new(text);
         let (expanded, expanded_text) = if splices_saved_source {
-            let (expanded, _) =
-                crate::compile::source::expand_ast(original.query().clone(), options)?;
-            bind_spelled(&expanded, &catalog).map_err(|e| QueryError::language(e, text))?
+            let expanded = expand_bound(original.query(), &catalog, options, &mut diagnostics)?;
+            let presentation = crate::reads::render_bound(&expanded, &catalog)
+                .map_err(|error| QueryError::language(error, text))?;
+            (expanded, presentation)
         } else {
             (original.clone(), original_text)
         };
         crate::transform_spans::check_measure_last(
             &expanded.query().transforms,
             &written.transforms,
-        )?;
+        )
+        .map_err(|error| diagnostics.locate(error))?;
         let mut bindings = options.clone();
         // Names are presentation bindings, never additional stored results.
         // Every source in this plan now names the resolved immutable ID.
@@ -380,6 +389,7 @@ fn prepare_inner(
             saved_object: None,
             expanded,
             expanded_text,
+            diagnostics,
             text: text.to_owned(),
             original,
             identity,
@@ -393,20 +403,18 @@ fn prepare_inner(
     })
 }
 
-/// A query bound from its own canonical text, and that text. A plan pairs
-/// each tree it keeps with its spelling: the binder and compiler place
-/// refusals and search terms in the expanded text, and a saved query's
-/// body is placed in its stored syntax, by the tree's spans. Binding first
-/// gives the nodes substituted parameter values read as, which the text
-/// then spells.
-pub(crate) fn bind_spelled(
-    expanded: &Query,
+/// Splice and bind saved sources as syntax with their own diagnostic text.
+fn expand_bound(
+    query: &Query,
     catalog: &Catalog,
-) -> Result<(BoundQuery, String), query_language::Error> {
-    let elaborated = crate::reads::bind(expanded, catalog)?;
-    let text = crate::reads::format(elaborated.query(), catalog)?;
-    let parsed = crate::reads::parse(&text, catalog)?;
-    Ok((crate::reads::bind(&parsed, catalog)?, text))
+    bindings: &Bindings,
+    diagnostics: &mut Diagnostics,
+) -> Result<BoundQuery, QueryError> {
+    let mut query = crate::compile::source::expand_ast(query.clone(), bindings, Some(diagnostics))
+        .map_err(|error| diagnostics.locate(error))?;
+    query_language::format::canonicalize(&mut query, catalog)
+        .and_then(|()| crate::reads::bind(&query, catalog))
+        .map_err(|error| diagnostics.locate(QueryError::language(error, &diagnostics.text)))
 }
 
 pub(crate) fn walk(

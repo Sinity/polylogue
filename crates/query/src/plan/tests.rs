@@ -711,15 +711,14 @@ fn preparing_a_query_reads_it_this_often() {
     let object = ordinary.query_object().unwrap();
     let (_, rerun_reads) = counted(|| objects::rerun(&object).unwrap());
     // An ordinary query is parsed once, bound before and after its values
-    // are resolved, and never formatted: its spans are the caller's. A
-    // spliced saved body comes parsed with its definition and the expanded
-    // tree is spelled once; a re-run parses its object's canonical text.
-    // Each format also parses inside the formatter. Upper bounds, so a
-    // change elsewhere that reads less does not fail this.
+    // are resolved, and never formatted. A spliced source parses only
+    // the caller's line, and a frozen object needs no parser. Displaying
+    // those trees only renders their syntax. Upper bounds let preparation
+    // get cheaper without changing this test.
     for (reads, most, what) in [
         (ordinary_reads, (1, 2, 0), "ordinary"),
-        (spliced_reads, (3, 7, 2), "spliced"),
-        (rerun_reads, (2, 6, 2), "re-run"),
+        (spliced_reads, (1, 7, 1), "spliced"),
+        (rerun_reads, (0, 6, 2), "re-run"),
     ] {
         assert!(
             reads.parses <= most.0 && reads.binds <= most.1 && reads.formats <= most.2,

@@ -1,9 +1,6 @@
 //! A query runs as one tree whichever way it is prepared: its live run, the
 //! re-run of the object stored for it and a splice of it as a saved query
-//! answer with the same identity and the same rows. A splice still formats
-//! the expanded tree, parses that text and binds it again, which is how
-//! every query was prepared before an ordinary one stopped being re-read,
-//! so live against splice is the new preparation against the old one.
+//! answer with the same identity and the same rows.
 use super::*;
 use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Title, TitleSource};
@@ -220,4 +217,65 @@ fn a_saved_parameter_answers_alike_live_and_rerun() {
         let live = alike(&fixture, text, &plan, &program, &options);
         assert_eq!(sessions(text, &live), [expected], "{text}");
     }
+}
+
+#[test]
+fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
+    let mut fixture = WriterArchive::new();
+    let session = "claude-code:shared";
+    fixture.write_session(
+        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
+        [("user", Role::User), ("assistant", Role::Assistant)]
+            .into_iter()
+            .map(|(id, role)| {
+                message_in(
+                    session,
+                    &format!("claude-code:{id}"),
+                    role,
+                    1_000,
+                    vec![Block::Text {
+                        text: "a reply".into(),
+                    }],
+                )
+            })
+            .collect(),
+    );
+    // The saved phrase and the caller's role filter are both bytes 15..24
+    // of their own source. Only the ranked term leaves the scope.
+    let options = opts(&[("by-reply", r#"messages where "a reply""#)]);
+    let plan = polylogue_query::compile("query:by-reply role:user", &options).unwrap();
+    let object = plan.query_object().unwrap();
+    let frozen = polylogue_query::plan::rerun(&object).unwrap();
+    for plan in [plan, frozen] {
+        let mut program = lower(&plan, &options).unwrap();
+        let Statements::Keyed(rows) = &mut program.statements else {
+            panic!("ranked search should page by key");
+        };
+        rows.keys = rows
+            .search
+            .as_ref()
+            .unwrap()
+            .scope
+            .as_ref()
+            .unwrap()
+            .by_scope
+            .clone();
+        let rows = answer(&fixture, &program);
+        let ids: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
+        assert_eq!(ids, [&serde_json::json!("claude-code:user")]);
+    }
+}
+
+#[test]
+fn a_spliced_body_error_keeps_its_own_unicode_source() {
+    let options = opts(&[("by-repo", r#"sessions where repo:"é" "-""#)]);
+    let text = r#"query:by-repo title:"猫""#;
+    let error = compile(text, &options).unwrap_err();
+    let QueryError::Invalid { message, position } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(position, 0);
+    assert!(message.contains("in query:by-repo"), "{message}");
+    assert!(message.contains("repo"), "{message}");
+    assert!(message.contains("no letter or digit"), "{message}");
 }

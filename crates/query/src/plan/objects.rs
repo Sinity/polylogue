@@ -334,7 +334,7 @@ pub fn saved_query_bindings(
 ) -> Result<BTreeMap<String, Vec<crate::SavedQuery>>, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
-    let mut saved = rerun_bindings(object, &catalog)?.saved;
+    let mut saved = rerun_bindings(object, &catalog, true)?.saved;
     let id = object.id.to_string();
     let syntax = crate::reads::format(&object.query, &catalog).map_err(language)?;
     let parsed = crate::reads::parse(&syntax, &catalog).map_err(language)?;
@@ -410,13 +410,26 @@ pub(super) fn definition_with_dependencies(
 fn runtime_catalog(object: &QueryObject) -> Result<Arc<Catalog>, QueryError> {
     Ok(catalog(&all_outputs(object)?))
 }
-fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, QueryError> {
+fn rerun_bindings(
+    object: &QueryObject,
+    catalog: &Catalog,
+    source_positions: bool,
+) -> Result<Bindings, QueryError> {
     let mut bindings = Bindings::default();
     let captured = std::sync::Arc::new(object.clone());
     for node in &object.definitions {
         let id = node.query_id.to_string();
-        let syntax = crate::reads::format(&node.query, catalog).map_err(language)?;
-        let parsed = crate::reads::parse(&syntax, catalog).map_err(language)?;
+        let mut query = node.query.clone();
+        diagnostics::clear_spans(&mut query);
+        let bound = crate::reads::bind(&query, catalog).map_err(language)?;
+        let syntax = crate::reads::render_bound(&bound, catalog).map_err(language)?;
+        // A live definition can show precise positions in its displayed
+        // source. Frozen executions use the validated tree without that pass.
+        let parsed = if source_positions {
+            crate::reads::parse(&syntax, catalog).map_err(language)?
+        } else {
+            bound.into_query()
+        };
         let (text, body) = (
             syntax.clone(),
             crate::SavedQueryBody::Available {
@@ -511,7 +524,7 @@ fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, Q
     Ok(bindings)
 }
 fn expand(query: &Query, catalog: &Catalog, bindings: &Bindings) -> Result<Query, QueryError> {
-    let (query, _) = crate::compile::source::expand_ast(query.clone(), bindings)?;
+    let query = crate::compile::source::expand_ast(query.clone(), bindings, None)?;
     Ok(crate::reads::bind(&query, catalog)
         .map_err(language)?
         .into_query())
@@ -617,7 +630,7 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
             "question contains an unrelated saved definition",
         ));
     }
-    let bindings = rerun_bindings(object, &catalog)?;
+    let bindings = rerun_bindings(object, &catalog, false)?;
     // A supplied schema cannot add a field outside the relation its saved
     // definition declares. Saved outputs remain identified immutable inputs.
     for output in &catalog.source_outputs {
@@ -722,20 +735,21 @@ pub fn rerun_binding(
 pub fn rerun(object: &QueryObject) -> Result<Plan, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
-    // Read from its canonical text, so the parser spans the tree a re-run
-    // places refusals in; the stored tree's own spans are not read.
-    let text = crate::reads::format(&object.query, &catalog).map_err(language)?;
-    let parsed = crate::reads::parse(&text, &catalog).map_err(language)?;
-    let original = crate::reads::bind(&parsed, &catalog).map_err(language)?;
-    let bindings = rerun_bindings(object, &catalog)?;
-    let expanded = expand(original.query(), &catalog, &bindings)?;
-
-    let (expanded, expanded_text) = bind_spelled(&expanded, &catalog).map_err(language)?;
+    let mut query = object.query.clone();
+    diagnostics::clear_spans(&mut query);
+    query_language::format::canonicalize(&mut query, &catalog).map_err(language)?;
+    let original = crate::reads::bind(&query, &catalog).map_err(language)?;
+    let text = crate::reads::render_bound(&original, &catalog).map_err(language)?;
+    let bindings = rerun_bindings(object, &catalog, false)?;
+    let mut diagnostics = Diagnostics::new(&text);
+    let expanded = expand_bound(original.query(), &catalog, &bindings, &mut diagnostics)?;
+    let expanded_text = crate::reads::render_bound(&expanded, &catalog).map_err(language)?;
     Ok(Plan {
         saved_object: Some(object.clone()),
         original,
         expanded,
         expanded_text,
+        diagnostics,
         text,
         identity: object.query.clone(),
         bindings,

@@ -21,6 +21,14 @@ pub(crate) fn format(query: &Query, catalog: &Catalog) -> Result<String, query_l
     query_language::format::format_query(query, catalog)
 }
 
+pub(crate) fn render_bound(
+    query: &BoundQuery,
+    catalog: &Catalog,
+) -> Result<String, query_language::Error> {
+    count(|counts| counts.formats += 1);
+    query_language::format::render_bound_query(query, catalog)
+}
+
 /// Calls made on one thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]

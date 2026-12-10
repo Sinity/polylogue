@@ -239,22 +239,15 @@ impl<'a> Compiler<'a> {
                     continue;
                 }
             }
-            match x {
-                Filter::Word(word) if polylogue_query::units::spec(scope.unit).words.plain() => {
-                    words.push((word.text.clone(), word.phrase, word.span));
-                }
-                Filter::Field(FieldTest {
-                    field,
-                    test: Test::Special(SpecialCondition::One { text, quoted }),
-                    span,
-                }) if words_index(*field).is_some() => {
-                    let terms = match words_index(*field) {
-                        Some(Index::Output) => &mut output,
-                        _ => &mut thinking,
-                    };
-                    terms.push((text.clone(), *quoted, *span));
-                }
-                _ => parts.push(self.lower(x, scope, cx)?),
+            if let Some((index, (text, quoted, span))) = search_term(x, scope.unit) {
+                let terms = match index {
+                    Index::Prose => &mut words,
+                    Index::Output => &mut output,
+                    Index::Thinking => &mut thinking,
+                };
+                terms.push((text.to_owned(), quoted, span));
+            } else {
+                parts.push(self.lower(x, scope, cx)?);
             }
         }
         if let Some(stored) = time_bounds.filter(|_| combine_bounds) {
@@ -331,11 +324,7 @@ impl<'a> Compiler<'a> {
         } else {
             phrases.join(" AND ")
         };
-        let snippet_index = match index {
-            Index::Prose => Some(polylogue_query::search::SnippetIndex::Prose),
-            Index::Output => Some(polylogue_query::search::SnippetIndex::Output),
-            Index::Thinking => None,
-        };
+        let snippet_index = snippet_index(index);
         // The first top-level term over the search leg's index ranks.
         let top = cx.answer().filter(|top| {
             snippet_index.is_some() && snippet_index == top.index && top.ranking.borrow().is_none()
@@ -400,7 +389,6 @@ impl<'a> Compiler<'a> {
             name: cte,
             ctes: start..start,
             scoped: scoped_ctes,
-            spans: words.iter().map(|word| word.2).collect(),
         };
         self.ctes.push(leg.indexed(None));
         self.ctes.extend(hits_relation.ctes);
@@ -1134,6 +1122,30 @@ impl<'a> Compiler<'a> {
 }
 
 pub(super) use polylogue_query::filter::unknown_field;
+
+/// The terms that join a top-level conjunction's search on this index.
+pub(super) fn search_term(filter: &Filter, unit: Unit) -> Option<(Index, (&str, bool, Span))> {
+    match filter {
+        Filter::Word(word) if polylogue_query::units::spec(unit).words.plain() => {
+            Some((Index::Prose, (&word.text, word.phrase, word.span)))
+        }
+        Filter::Field(FieldTest {
+            field,
+            test: Test::Special(SpecialCondition::One { text, quoted }),
+            span,
+        }) => words_index(*field).map(|index| (index, (text.as_str(), *quoted, *span))),
+        _ => None,
+    }
+}
+
+pub(super) fn snippet_index(index: Index) -> Option<polylogue_query::search::SnippetIndex> {
+    use polylogue_query::search::SnippetIndex;
+    match index {
+        Index::Prose => Some(SnippetIndex::Prose),
+        Index::Output => Some(SnippetIndex::Output),
+        Index::Thinking => None,
+    }
+}
 
 /// The full-text index an `output:` or `thinking:` field searches.
 fn words_index(field: polylogue_query::fields::FieldId) -> Option<Index> {

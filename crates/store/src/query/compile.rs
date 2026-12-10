@@ -399,8 +399,10 @@ pub fn lower_bound(
             &owned
         }
     };
-    let compiler = Compiler::new(plan.expanded_text(), opts);
-    let mut program = compiler.program(bound, RowPurpose::answer())?;
+    let compiler = Compiler::new(plan.diagnostic_text(), opts);
+    let mut program = compiler
+        .program(bound, RowPurpose::answer())
+        .map_err(|error| plan.locate_diagnostic(error))?;
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()

@@ -136,8 +136,6 @@ pub(crate) struct FullTextPart {
     /// The hit CTEs reading the scope's candidate blocks, when the scope
     /// may drive.
     pub scoped: Option<Vec<String>>,
-    /// The words this term searches, removed from the scope's conditions.
-    pub spans: Vec<Span>,
 }
 
 impl FullTextPart {
