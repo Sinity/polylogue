@@ -130,6 +130,12 @@ fn import_provider_wait_leaves_the_claim_on_deadline_and_disconnect() {
     };
     let deadline = ReadLimit::new(Duration::from_millis(600), Cancellation::default());
     let answer = wait().within(&deadline).answer(&d.daemon);
+    assert!(
+        deadline
+            .stage_timings()
+            .iter()
+            .any(|(stage, _)| *stage == "import wait")
+    );
     assert_eq!(
         crate::test_answers::empty(answer)["job"]["claimed_by"],
         "ext-1"
@@ -144,7 +150,8 @@ fn import_provider_wait_leaves_the_claim_on_deadline_and_disconnect() {
         }
         let was_waiting = disconnected.stage() == Some("import wait");
         disconnected.cancellation.cancel();
-        assert!(waiting.join().unwrap().failure().is_some());
+        let reply = crate::test_answers::refusal(waiting.join().unwrap());
+        assert_eq!(reply.code.as_deref(), Some("cancelled"));
         assert!(was_waiting);
     });
     let jobs = d.daemon.reads.reader().unwrap().import_jobs().unwrap();
