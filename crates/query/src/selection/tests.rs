@@ -159,7 +159,10 @@ fn similar_is_the_semantic_leg() {
     assert_eq!(calls.filter, None);
     // A second similar: stays in the filter for lowering to refuse.
     let twice = selection("sessions where similar:deploy similar:retry");
-    assert_eq!(twice.semantic.map(|s| s.text), Some("deploy".to_owned()));
+    assert_eq!(
+        twice.semantic.as_ref().map(|s| s.text.as_str()),
+        Some("deploy")
+    );
     assert_eq!(twice.written.len(), 1);
     assert!(matches!(
         twice.conjuncts().as_slice(),
