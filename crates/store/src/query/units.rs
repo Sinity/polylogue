@@ -10,6 +10,7 @@
 //! `{from}` and the condition on it as `{cond}`.
 
 use super::fields::STRUCTURAL_KINDS;
+use crate::content::DATA_SQL;
 use crate::query::compile::ColKind;
 use crate::query::fields::{self, Aliases, Expr};
 pub use polylogue_query::defaults::DefaultId;

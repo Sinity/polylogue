@@ -6,25 +6,25 @@ macro_rules! polylogue_field_declarations {
     ($declare:ident) => {
         $declare! {
             SessionsEndsOpen = f(Sessions,"ends_open",Bool,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::ends_open(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::ends_open(&a.s)),
             SessionsTriageScore = f(Sessions,"triage_score",Number,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::triage_score(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::triage_score(&a.s)),
             SessionsUnrecoveredFailures = f(Sessions,"unrecovered_failures",Number,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::unrecovered_failures(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::unrecovered_failures(&a.s)),
             SessionsFailureStreak = f(Sessions,"failure_streak",Number,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::failure_streak(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::failure_streak(&a.s)),
             SessionsOutlier = f(Sessions,"outlier",Bool,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::outlier(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::outlier(&a.s)),
             SessionsCorrections = f(Sessions,"corrections",Number,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::corrections(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::corrections(&a.s)),
             SessionsOpenItems = f(Sessions,"open_items",Number,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::open_items(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::open_items(&a.s)),
             SessionsSubagentCost = f(Sessions,"subagent_cost",Money,"Cost of descendant sessions")
                 => Rule::NONE.sql_fn(subagent_cost),
             SessionsCostComplete = f(Sessions,"cost_complete",Bool,"Every own model response has a known cost")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::cost_complete(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::cost_complete(&a.s)),
             SessionsCostWithParents = f(Sessions,"cost_with_parents",Money,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::cost_with_parents(&a.s)),
+                => Rule::NONE.sql_fn(|a| session_sql::cost_with_parents(&a.s)),
             MessagesLang = sp(Messages,"lang","A current alternate in this language")
                 => Rule::NONE.custom(custom::alternate_lang),
             MessagesAlternate = f(Messages,"alternate",Bool,"A current alternate holds text for this message")
@@ -36,9 +36,9 @@ macro_rules! polylogue_field_declarations {
             AnnotationsLinksTo = f(Annotations,"links_to",Special,"").reference_argument()
                 => Rule::NONE.custom(custom::links_to),
             AnnotationsAnswered = f(Annotations,"answered",Bool,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::answered(&a.row)),
+                => Rule::NONE.sql_fn(|a| session_sql::answered(&a.row)),
             AnnotationsOpen = f(Annotations,"open",Bool,"")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::open_annotation(&a.row)),
+                => Rule::NONE.sql_fn(|a| session_sql::open_annotation(&a.row)),
             SessionsMonthDay = f(Sessions,"month_day",Match,MONTH_DAY_HELP)
                 => Rule::NONE.sql("pl_month_day({s}.last_active_at)"),
             DocumentsMonthDay = f(Documents,"month_day",Match,MONTH_DAY_HELP)
@@ -81,9 +81,9 @@ macro_rules! polylogue_field_declarations {
             AlternatesMethod = f(Alternates,"method",Match,"") => Rule::NONE.sql("{r}.method"),
             AlternatesCreatedAt = f(Alternates,"created_at",Time,"") => Rule::NONE.sql("{r}.created_at"),
             AlternatesCurrent = f(Alternates,"current",Bool,"")
-                => Rule::NONE.sql_fn(|a| crate::alternates::current_sql(&a.row)),
+                => Rule::NONE.sql_fn(|a| alternates::current_sql(&a.row)),
             AlternatesWithdrawn = f(Alternates,"withdrawn",Bool,"")
-                => Rule::NONE.sql_fn(|a| crate::alternates::withdrawn_sql(&a.row)),
+                => Rule::NONE.sql_fn(|a| alternates::withdrawn_sql(&a.row)),
             AlternatesSince = sp(Alternates,"since","Time of this row") => Rule::NONE.custom(custom::since),
             AlternatesUntil = sp(Alternates,"until","Time of this row") => Rule::NONE.custom(custom::until),
             QueriesQuery = f(Queries,"query",Prefix,"") => Rule::NONE.sql("'query:'||{r}.hash"),
@@ -771,22 +771,22 @@ macro_rules! polylogue_field_declarations {
                 )
                 => Rule::NONE.custom(custom::until),
             SessionsMessages = f(Sessions, "messages", Number, "own messages")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"message_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"message_count")),
             SessionsHumanPrompts = f(Sessions, "human_prompts", Number, "own prose prompts")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_prompt_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"human_prompt_count")),
             SessionsHumanCommands = f(Sessions, "human_commands", Number, "own typed commands")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_command_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"human_command_count")),
             SessionsWords = f(Sessions, "words", Number, "words in own prose")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"word_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"word_count")),
             SessionsToolCalls = f(Sessions, "tool_calls", Number, "own tool calls")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"tool_call_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"tool_call_count")),
             SessionsErrors = f(
                     Sessions,
                     "errors",
                     Number,
                     "own tool calls with outcome error",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"error_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"error_count")),
             SessionsInputTokens = f(Sessions, "input_tokens", Number, "summed over own model responses; unknown when none reports it")
                 => Rule::NONE.sql_fn(sessions_input_tokens),
             SessionsOutputTokens = f(
@@ -830,35 +830,35 @@ macro_rules! polylogue_field_declarations {
                     Duration,
                     "Elapsed time between first and last own recorded time",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"wall_ms")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"wall_ms")),
             SessionsClusteredTime = f(
                     Sessions,
                     "clustered_time",
                     Duration,
                     "Union of consecutive message gaps at most 5 minutes, extended across paired tools",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"clustered_ms")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"clustered_ms")),
             SessionsToolTime = f(
                     Sessions,
                     "tool_time",
                     Duration,
                     "Sum of strictly positive paired tool intervals; untimed calls counted separately",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"tool_sum_ms")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"tool_sum_ms")),
             SessionsToolTimeUnion = f(
                     Sessions,
                     "tool_time_union",
                     Duration,
                     "Union of strictly positive paired tool intervals",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"tool_union_ms")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"tool_union_ms")),
             SessionsToolUntimed = f(
                     Sessions,
                     "tool_untimed",
                     Number,
                     "Own tool calls whose durations are unknown; shown beside tool-time sums",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"tool_untimed")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"tool_untimed")),
             SessionsEndsWith = f(
                     Sessions,
                     "ends_with",
@@ -866,14 +866,14 @@ macro_rules! polylogue_field_declarations {
                     "Kind of the last recorded own item",
                 )
                 .stored_unknown("unknown")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"ends_with")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"ends_with")),
             SessionsLastStopReason = f(
                     Sessions,
                     "last_stop_reason",
                     Match,
                     "Last model stop reason as recorded",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"last_stop_reason")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"last_stop_reason")),
             SessionsTimeSource = f(
                     Sessions,
                     "time_source",
@@ -881,34 +881,34 @@ macro_rules! polylogue_field_declarations {
                     "Messages, or events when there are no messages",
                 )
                 .stored_unknown("absent")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::span(&a.s,"time_source")),
+                => Rule::NONE.sql_fn(|a| session_sql::span(&a.s,"time_source")),
             SessionsWaitingModel = f(
                     Sessions,
                     "waiting_model",
                     Duration,
                     "Wall time waiting for the model",
                 )
-                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='model' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
+                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='model' AND st.key='' AND {})",session_sql::current(&a.s,"session_span"),s=a.s)),
             SessionsWaitingHuman = f(
                     Sessions,
                     "waiting_human",
                     Duration,
                     "Wall time waiting for the human",
                 )
-                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='human' AND st.key='' AND {})",crate::session_sql::current(&a.s,"session_span"),s=a.s)),
+                => Rule::NONE.sql_fn(|a| format!("(SELECT ms FROM session_party_time st WHERE st.session_pk={s}.pk AND st.party='human' AND st.key='' AND {})",session_sql::current(&a.s,"session_span"),s=a.s)),
             SessionsHumanWords = f(Sessions, "human_words", Number, "Own human words")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"human_word_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"human_word_count")),
             SessionsModelWords = f(Sessions, "model_words", Number, "Own model words")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"model_word_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"model_word_count")),
             SessionsThinkingMessages = f(
                     Sessions,
                     "thinking_messages",
                     Number,
                     "Own thinking messages",
                 )
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"thinking_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"thinking_count")),
             SessionsCompactions = f(Sessions, "compactions", Number, "Own compactions")
-                => Rule::NONE.sql_fn(|a| crate::session_sql::count(&a.s,"compaction_count")),
+                => Rule::NONE.sql_fn(|a| session_sql::count(&a.s,"compaction_count")),
             SessionsSimilar = sp(Sessions, "similar", "semantic similarity (a ranking)")
                 => Rule::NONE.custom(custom::near),
             SessionsOutput = sp(Sessions, "output", "words in tool output") => Rule::NONE.custom(custom::output),
@@ -1158,7 +1158,7 @@ macro_rules! polylogue_field_declarations {
                 ).origins()
                 => Rule::NONE.sql("COALESCE({s}.origin,{r}i.origin)"),
             EventsData = f(Events, "data", Substring, "the observation payload").json()
-                => Rule::NONE.sql(crate::content::DATA_SQL),
+                => Rule::NONE.sql(DATA_SQL),
             EventsSourceChain = f(Events, "source_chain", Number, "the source revision chain")
                 => Rule::NONE.sql("{r}.source_chain"),
             EventsSourceStart = f(Events, "source_start", Number, "record byte start")
@@ -1296,7 +1296,7 @@ macro_rules! polylogue_field_declarations {
                     Bool,
                     "the family has multiple current heads",
                 )
-                => Rule::NONE.sql_fn(|a| crate::annotations::sql::in_conflict(&a.row)),
+                => Rule::NONE.sql_fn(|a| annotation_sql::in_conflict(&a.row)),
             AnnotationsWithdrawn = f(Annotations, "withdrawn", Bool, "a withdrawal names it")
                 => Rule::NONE.sql_fn(notes_withdrawn),
             AnnotationsSince = sp(Annotations, "since", "created at or after the time")

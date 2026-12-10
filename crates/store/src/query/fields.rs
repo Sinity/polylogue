@@ -1,6 +1,9 @@
 //! Field expressions and product-specific predicate rules.
 use super::ast::Unit;
 use super::compile::custom_fields::{self as custom, CustomFieldRule};
+use crate::annotations::sql as annotation_sql;
+use crate::content::DATA_SQL;
+use crate::{alternates, session_sql};
 use Unit::*;
 
 /// Link kinds that join a logical session; `reference` never does.

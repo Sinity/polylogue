@@ -260,7 +260,7 @@ macro_rules! polylogue_unit_declarations {
                     ("source", Text, T("{r}i.origin")),
                     ("kind", Text, T("{r}.kind")),
                     ("at", Time, T("{r}.at")),
-                    ("data", Json, T(crate::content::DATA_SQL)),
+                    ("data", Json, T(DATA_SQL)),
                 ],
                 words: none,
                 relations: [
@@ -425,7 +425,7 @@ macro_rules! polylogue_unit_declarations {
                     ("id", Text, T("{r}.id")),
                     ("recipient", Text, T("{r}.recipient_id")),
                     ("event", Text, T("{r}.event")),
-                    ("outcome", Text, Expr::Fn(crate::query::fields::deliveries_outcome)),
+                    ("outcome", Text, Expr::Fn(fields::deliveries_outcome)),
                     ("at", Time, T("{r}.at")),
                     ("bytes", Number, T("{r}.bytes")),
                 ],
@@ -508,7 +508,7 @@ macro_rules! polylogue_unit_declarations {
                     ("started_at", Time, T("{r}.started_at")),
                     ("ended_at", Time, T("{r}.ended_at")),
                     ("role", Text, T("{r}.role")),
-                    ("tool_call", Text, Expr::Fn(crate::query::fields::processes_tool_call)),
+                    ("tool_call", Text, Expr::Fn(fields::processes_tool_call)),
                 ],
                 words: none,
                 relations: [
