@@ -138,6 +138,8 @@ pub struct SavedRelation {
     pub name: String,
     /// The saved annotation revision the name resolved to.
     pub revision: String,
+    /// Source text addressed by the spans of this relation's local conditions.
+    pub text: String,
     pub selection: crate::selection::Selection,
     pub span: Span,
 }
@@ -617,6 +619,7 @@ impl Binder<'_> {
         Ok(Filter::Saved(Box::new(SavedRelation {
             name: name.to_owned(),
             revision: definition.revision.clone(),
+            text: syntax.to_owned(),
             selection,
             span,
         })))

@@ -33,10 +33,13 @@ fn definition(id: &str, name: &str, text: &str, hash: QueryId) -> AnnotationFact
 fn accepting_preparation_uses_original_rows() {
     let mut fixture = WriterArchive::new();
     fixture.write_session(
-        polylogue_model::Session::new(
-            polylogue_model::SessionId::parse("test:latest").unwrap(),
-            polylogue_model::SessionKind::Main,
-        ),
+        polylogue_model::Session {
+            repo: Some("unnamed".into()),
+            ..polylogue_model::Session::new(
+                polylogue_model::SessionId::parse("test:latest").unwrap(),
+                polylogue_model::SessionKind::Main,
+            )
+        },
         vec![message_in(
             "test:latest",
             "test:latest:p",
@@ -99,10 +102,17 @@ fn accepting_preparation_uses_original_rows() {
     .unwrap();
     assert_eq!(by_hash.definitions()[0].query_id, unnamed.id);
     let restored = polylogue_query::plan::rerun(&unnamed).unwrap();
-    assert_eq!(
-        by_hash.expanded_query().query(),
-        restored.expanded_query().query()
-    );
+    // Source spans now address their own text or are absent for a stored
+    // object. Both routes must recover the exact stored syntax and rows.
+    for plan in [&by_hash, &restored] {
+        assert_eq!(plan.expanded_text(), r#"sessions where repo:"unnamed""#);
+        let options = super::super::tests::options();
+        let program = crate::query::lower(plan, &options).unwrap();
+        let mut rows = reader.query_rows(&program).unwrap();
+        assert_eq!(rows.len(), 1);
+        crate::query::execute::present(&program, &mut rows[0]).unwrap();
+        assert_eq!(rows[0]["id"], "test:latest");
+    }
     let missing = format!("query:{}", "00".repeat(32));
     assert_eq!(
         prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None)

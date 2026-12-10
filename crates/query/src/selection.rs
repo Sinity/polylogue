@@ -188,7 +188,7 @@ impl Selection {
                 &mut top,
             );
         }
-        let semantic = lift_similar(&mut top, unit, origins)?;
+        let (semantic, removed) = lift_similar(&mut top, unit, origins)?;
         for (index, stage) in query.transforms[..stage_start].iter().enumerate() {
             if let TransformKind::Where { condition } = &stage.kind {
                 conjuncts_at(
@@ -198,11 +198,7 @@ impl Selection {
                 );
             }
         }
-        let written: Vec<Condition> = top
-            .iter()
-            .map(|(condition, _)| (*condition).clone())
-            .collect();
-        let has_order = written.iter().any(contains_order);
+        let has_order = top.iter().any(|(condition, _)| contains_order(condition));
         let relations_from = if has_order {
             Some(0)
         } else {
@@ -242,10 +238,26 @@ impl Selection {
                 filters.push(filter);
             }
         }
+        // Restore the source and where-stage groupings used by snippet
+        // terms, keeping the bound leaves in the order they were visited.
+        let mut leaves = filters.into_iter();
+        let (written, mut filters): (Vec<_>, Vec<_>) =
+            condition
+                .iter()
+                .chain(query.transforms[..stage_start].iter().filter_map(
+                    |stage| match &stage.kind {
+                        TransformKind::Where { condition } => Some(condition),
+                        _ => None,
+                    },
+                ))
+                .filter_map(|condition| group_conjuncts(condition, removed, &mut leaves))
+                .unzip();
+        debug_assert!(leaves.next().is_none());
         let filter = match filters.len() {
             0 => None,
-            1 => filters.pop(),
-            _ => Some(Filter::All(filters)),
+            1 => filters.pop().flatten(),
+            _ if has_order => None,
+            _ => Some(Filter::All(filters.into_iter().flatten().collect())),
         };
         let search = Search::of(filter.as_ref(), unit);
         let order = if !order_read(&query.transforms[stage_start..]) {
@@ -291,7 +303,7 @@ impl Selection {
     /// The written conditions at the top level, parenthesized ANDs
     /// flattened.
     pub fn top_level(&self) -> Vec<Condition> {
-        self.written.clone()
+        self.written.iter().flat_map(top_level).collect()
     }
 
     /// The bound conditions joined to the whole filter by AND.
@@ -481,13 +493,13 @@ fn relational(kind: &TransformKind) -> bool {
 /// second one, or one under OR or NOT, stays in the condition, where
 /// lowering refuses it. A field the unit does not have stays too, for the
 /// unknown-field answer.
-fn lift_similar(
-    conditions: &mut Vec<(&Condition, Option<TypingAt<'_>>)>,
+fn lift_similar<'a>(
+    conditions: &mut Vec<(&'a Condition, Option<TypingAt<'_>>)>,
     unit: Unit,
     origins: &[String],
-) -> Result<Option<Semantic>, QueryError> {
+) -> Result<(Option<Semantic>, Option<&'a Condition>), QueryError> {
     let Some(unit) = similar_unit(unit) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Some((index, (condition, value))) =
         conditions
@@ -501,7 +513,7 @@ fn lift_similar(
                 _ => None,
             })
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let semantic = Semantic {
         text: similar_text(value, origins, condition.span)?,
@@ -509,7 +521,7 @@ fn lift_similar(
         span: condition.span,
     };
     conditions.remove(index);
-    Ok(Some(semantic))
+    Ok((Some(semantic), Some(condition)))
 }
 
 /// The unit whose similarity ranks `unit`'s rows (docs/search.md, Forms
@@ -589,6 +601,41 @@ fn conjuncts_at<'a, 't>(
         }
         _ => into.push((condition, typing)),
     });
+}
+
+/// Rebuild the original conjunctions from the bound leaves. Diagnostic
+/// locations play no part in choosing a leaf or its group.
+fn group_conjuncts(
+    condition: &Condition,
+    removed: Option<&Condition>,
+    leaves: &mut impl Iterator<Item = Filter>,
+) -> Option<(Condition, Option<Filter>)> {
+    if removed.is_some_and(|rank| std::ptr::eq(rank, condition)) {
+        return None;
+    }
+    query_language::depth::deeper(|| {
+        if let ConditionKind::And { conditions } = &condition.kind {
+            let (written, filters): (Vec<_>, Vec<_>) = conditions
+                .iter()
+                .filter_map(|condition| group_conjuncts(condition, removed, leaves))
+                .unzip();
+            if written.is_empty() {
+                return None;
+            }
+            let filters: Vec<_> = filters.into_iter().flatten().collect();
+            Some((
+                Condition {
+                    span: condition.span,
+                    kind: ConditionKind::And {
+                        conditions: written,
+                    },
+                },
+                (!filters.is_empty()).then_some(Filter::All(filters)),
+            ))
+        } else {
+            Some((condition.clone(), leaves.next()))
+        }
+    })
 }
 
 /// An order condition anywhere outside a nested query: its matching row makes
