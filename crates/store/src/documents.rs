@@ -4,7 +4,6 @@ use crate::ConnExt as _;
 use crate::encoding::{restore_text, unpack_block, unpack_json};
 use crate::row::{Rows as _, Statement, row};
 use crate::{Reader, Result};
-use polylogue_model::hex;
 use polylogue_model::{Block, Document, DocumentId, Json};
 use rusqlite::params;
 use serde::Serialize;
@@ -110,7 +109,7 @@ impl DocumentRead<'_, '_> {
         self.fields.purpose
     }
     pub fn version(&self) -> String {
-        hex(&self.hash)
+        hex::encode(&self.hash)
     }
     pub fn document(&self) -> Result<Document> {
         let mut document = self.fields.clone();
@@ -177,7 +176,7 @@ impl DocumentRead<'_, '_> {
                 chain: parse.chain,
                 start: parse.source_start,
                 end: parse.source_end,
-                version: hex(&parse.hash),
+                version: hex::encode(&parse.hash),
                 shown: parse.shown,
                 locations,
             });

@@ -90,16 +90,19 @@ pub enum BriefRequest {
         cwd: PathBuf,
         session: SessionId,
     },
-    /// Taking over from another session named by its ID or a pasted session link.
-    Session {
-        session: SessionId,
-        for_session: Option<SessionId>,
-    },
-    /// Three or more sessions named together: one line each, never a
-    /// brief of each.
+    /// One or two named sessions get takeovers. Larger selections get an index.
     Sessions {
         sessions: Vec<SessionId>,
         for_session: Option<SessionId>,
+        follow_continuations: bool,
+        unresolved: Vec<LeftOut>,
+    },
+    /// The selected archive rows, with their associated findings and open ends.
+    Rows {
+        references: Vec<Reference>,
+        for_session: Option<SessionId>,
+        cwd: Option<PathBuf>,
+        continuation: Option<(String, String)>,
     },
     /// Past work relevant to a text, with a summary of how it was found.
     /// `cursor` continues from a previous page's `next`.
@@ -126,17 +129,17 @@ impl BriefRequest {
         match self {
             Self::SessionStart { session, .. } => session.as_ref(),
             Self::Advisory { session, .. } => Some(session),
-            Self::Session { for_session, .. }
-            | Self::Sessions { for_session, .. }
-            | Self::Words { for_session, .. } => for_session.as_ref(),
+            Self::Sessions { for_session, .. }
+            | Self::Words { for_session, .. }
+            | Self::Rows { for_session, .. } => for_session.as_ref(),
         }
     }
 
     pub fn cwd(&self) -> Option<&Path> {
         match self {
             Self::SessionStart { cwd, .. } | Self::Advisory { cwd, .. } => Some(cwd),
-            Self::Words { cwd, .. } => cwd.as_deref(),
-            Self::Session { .. } | Self::Sessions { .. } => None,
+            Self::Words { cwd, .. } | Self::Rows { cwd, .. } => cwd.as_deref(),
+            Self::Sessions { .. } => None,
         }
     }
 }
@@ -320,15 +323,98 @@ pub fn prepare(
             pending_advice,
             context,
         ),
-        BriefRequest::Session { session, .. } => {
-            session_brief(reader, session, budget, delivery_id, context)
+        BriefRequest::Sessions {
+            sessions,
+            follow_continuations,
+            unresolved,
+            ..
+        } => {
+            let mut prepared = match sessions.as_slice() {
+                [] => Ok(PreparedBrief {
+                    event: DeliveryEvent::SessionBrief,
+                    text: "No matching sessions to brief.".into(),
+                    refs: Vec::new(),
+                    left_out: Vec::new(),
+                    search_summary: None,
+                    empty: true,
+                    next: None,
+                }),
+                [session] => session_brief(
+                    reader,
+                    session,
+                    *follow_continuations,
+                    budget,
+                    delivery_id,
+                    context,
+                ),
+                [first, second] => {
+                    let remaining = budget.saturating_sub(1);
+                    let mut prepared = session_brief(
+                        reader,
+                        first,
+                        *follow_continuations,
+                        remaining / 2,
+                        delivery_id,
+                        context,
+                    )?;
+                    let other = session_brief(
+                        reader,
+                        second,
+                        *follow_continuations,
+                        remaining - remaining / 2,
+                        delivery_id,
+                        context,
+                    )?;
+                    prepared.text.push_str("\n\n");
+                    let text = other
+                        .text
+                        .strip_prefix("[polylogue takeover ")
+                        .and_then(|header| header.split_once('\n'))
+                        .map_or(other.text.as_str(), |(_, body)| body);
+                    prepared.text.push_str(text);
+                    prepared.refs.extend(other.refs);
+                    prepared.left_out.extend(other.left_out);
+                    Ok(prepared)
+                }
+                _ => session_index(reader, sessions, budget, delivery_id, context),
+            }?;
+            if !unresolved.is_empty() {
+                prepared.left_out.extend(unresolved.iter().cloned());
+                if prepared.empty {
+                    prepared.text =
+                        "The pasted references did not name a unique session in the archive."
+                            .into();
+                    prepared.empty = false;
+                }
+            }
+            Ok(prepared)
         }
-        BriefRequest::Sessions { sessions, .. } => {
-            session_index(reader, sessions, budget, delivery_id, context)
-        }
+        BriefRequest::Rows {
+            references,
+            cwd,
+            for_session,
+            continuation,
+        } => rows_brief(
+            &brief,
+            references,
+            cwd.as_deref(),
+            for_session.as_ref(),
+            continuation.as_ref(),
+            budget,
+        ),
         BriefRequest::Words {
-            text, cwd, cursor, ..
-        } => search_brief(&brief, text, cwd.as_deref(), cursor.as_deref(), budget),
+            text,
+            cwd,
+            for_session,
+            cursor,
+        } => search_brief(
+            &brief,
+            text,
+            cwd.as_deref(),
+            for_session.as_ref(),
+            cursor.as_deref(),
+            budget,
+        ),
     }
 }
 /// Notes a brief carries: the operator's, and agents' the operator
@@ -1117,7 +1203,10 @@ fn session_item(
     if !open.is_empty() {
         let _ = write!(text, "\n    open: {}", open.join("; "));
     }
-    if let Some(answer) = summary.and_then(|w| w.last_answer.as_deref()) {
+    if let Some(answer) = summary
+        .and_then(|w| w.last_answer.as_ref())
+        .map(|answer| answer.text.as_str())
+    {
         let _ = write!(text, "\n    last answer: \"{}\"", answer);
     }
     BriefItem {
@@ -1149,7 +1238,7 @@ fn last_brief(
         .find(|delivery| {
             BRIEF_EVENTS.contains(&delivery.event)
                 && delivery
-                    .outcome()
+                    .outcome
                     .is_some_and(polylogue_model::DeliveryOutcome::handed_over)
         })
         .map(|delivery| LastBrief {
@@ -1520,7 +1609,7 @@ fn session_start(
         reader.check()?;
         let mut expanded = session_item(
             session,
-            reader.session_summary(session.pk)?.as_ref(),
+            reader.session_summary(&session.session.id)?.as_ref(),
             context.clock.now.as_millisecond(),
             context.clock.day.zone(),
         );
@@ -1644,6 +1733,127 @@ fn session_index(
     })
 }
 
+fn rows_brief(
+    brief: &BriefContext<'_, '_>,
+    references: &[Reference],
+    cwd: Option<&Path>,
+    recipient: Option<&SessionId>,
+    continuation: Option<&(String, String)>,
+    budget: u64,
+) -> Result<PreparedBrief, StoreError> {
+    let reader = brief.reader;
+    let context = brief.context;
+    let mut fitter = Fitter::new(
+        budget,
+        format!(
+            "[polylogue rows brief delivery:{}: refs in entry map]\n",
+            brief.delivery_id
+        ),
+    )?;
+    let mut rows = Vec::new();
+    for reference in references {
+        let line = format!(
+            "polylogue {} read",
+            polylogue_render::shell_quote(&reference.to_string())
+        );
+        let text = match reference {
+            Reference::Message(message) => reader
+                .passage(&message.to_string())?
+                .map(|passage| passage.text),
+            Reference::Session(session) => reader
+                .session(session)?
+                .and_then(|s| s.title.map(|t| t.text)),
+            Reference::Document(document) => reader.document(document)?.map(|document| {
+                document
+                    .blocks
+                    .iter()
+                    .filter_map(polylogue_model::Block::text)
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }),
+            _ => None,
+        };
+        rows.push(BriefItem {
+            expansion: None,
+            attribution: Some(format!("{}; read: {line}", reference.kind().as_str())),
+            text: text
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| reference.to_string()),
+            refs: vec![reference.to_string()],
+        });
+    }
+    let mut notes = Vec::new();
+    if !references.is_empty() {
+        for annotation in operator_notes(reader, references.to_vec(), None, context)? {
+            notes.push(annotation_item(reader, &annotation, context)?);
+        }
+    }
+    fitter.section("Selected rows", rows, "rows", "polylogue REF read");
+    fitter.section(
+        "Decisions, findings and open ends",
+        notes,
+        "annotations",
+        "polylogue annotation:ID read",
+    );
+    let unjudged = if references.is_empty() {
+        0
+    } else {
+        unjudged_other_annotations(reader, references, context)?
+    };
+    let mut closing = format!(
+        "{} rows; {unjudged} agent annotations without operator judgment.",
+        references.len()
+    );
+    if let Some((query, cursor)) = continuation {
+        let command = brief_command(query, cwd, recipient);
+        let budget = budget_arg(budget);
+        let _ = writeln!(
+            closing,
+            "\nMore rows: `{command} --cursor {cursor} --budget {budget}`"
+        );
+    }
+    let (text, refs, left_out) = fitter.finish(&closing, |_| Ok(None))?;
+    Ok(PreparedBrief {
+        event: DeliveryEvent::SessionBrief,
+        text,
+        refs,
+        left_out,
+        search_summary: None,
+        empty: references.is_empty(),
+        next: continuation.map(|(_, cursor)| cursor.clone()),
+    })
+}
+
+fn brief_command(selection: &str, cwd: Option<&Path>, recipient: Option<&SessionId>) -> String {
+    let mut command = format!(
+        "polylogue {} brief",
+        polylogue_render::shell_quote(selection)
+    );
+    if let Some(cwd) = cwd {
+        let _ = write!(
+            command,
+            " --cwd {}",
+            polylogue_render::shell_quote(&cwd.to_string_lossy())
+        );
+    }
+    if let Some(session) = recipient {
+        let _ = write!(
+            command,
+            " --for {}",
+            polylogue_render::shell_quote(&session.to_string())
+        );
+    }
+    command
+}
+
+fn budget_arg(budget: u64) -> String {
+    if budget == u64::MAX {
+        "none".to_owned()
+    } else {
+        budget.to_string()
+    }
+}
+
 fn missing_session(session: &SessionId) -> String {
     let mut text = format!("session {session} is not in the archive (yet)");
     if let Some(origin) = polylogue_sources::origin::by_name(session.origin().as_str())
@@ -1657,10 +1867,18 @@ fn missing_session(session: &SessionId) -> String {
 fn session_brief(
     reader: &Reader<'_>,
     session: &SessionId,
+    follow_continuations: bool,
     budget: u64,
     delivery_id: &str,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<PreparedBrief, StoreError> {
+    let asked = session;
+    let successor = if follow_continuations {
+        reader.latest_continuation(asked)?
+    } else {
+        None
+    };
+    let session = successor.as_ref().unwrap_or(asked);
     let id = session.to_string();
     let Some(s) = reader.session(session)? else {
         return Ok(PreparedBrief {
@@ -1683,17 +1901,21 @@ fn session_brief(
             Ok((selected.len()?, selected.parents().issues.clone()))
         })
         .unwrap_or_default();
-    let last_answer = deadline
-        .section(reader, "last answer", || reader.last_answer(session))
+    let summary = deadline
+        .section(reader, "last exchange and files", || {
+            reader.session_summary(session)
+        })
         .flatten();
+    let ancestors = deadline
+        .section(reader, "recorded ancestry", || {
+            reader.session_ancestors(session)
+        })
+        .unwrap_or_default();
+    let mut note_targets: Vec<_> = ancestors.into_iter().map(Reference::Session).collect();
+    note_targets.push(Reference::Session(session.clone()));
     let notes = deadline
         .section(reader, "operator notes", || {
-            operator_notes(
-                reader,
-                vec![Reference::Session(session.clone())],
-                None,
-                context,
-            )
+            operator_notes(reader, note_targets, None, context)
         })
         .unwrap_or_default();
     let session_reference = Reference::Session(session.clone());
@@ -1706,6 +1928,11 @@ fn session_brief(
         .section(reader, "open items", || reader.open_items(&id))
         .flatten()
         .unwrap_or_default();
+    let state = deadline
+        .section(reader, "session state", || {
+            reader.live_state(&id, context.clock.now.as_millisecond())
+        })
+        .flatten();
 
     let mut text = format!("[polylogue takeover delivery:{delivery_id}: refs in entry map]\n");
     let mut refs = vec![format!("session:{id}")];
@@ -1713,17 +1940,25 @@ fn session_brief(
         text,
         "Polylogue takeover of session {id} (delivery {delivery_id})"
     );
+    if session != asked {
+        let _ = writeln!(text, "Continuation of session {asked}.");
+        refs.push(format!("session:{asked}"));
+    }
     if let Some(title) = s.title.as_ref() {
         let _ = writeln!(text, "Title: {}", title.text);
     }
     if let Some(cwd) = s.cwd.last() {
         let _ = writeln!(text, "Working directory: {cwd}");
     }
+    let shown_state = state
+        .as_ref()
+        .map_or("unknown", |live| live.view.state.as_str());
+    let _ = writeln!(text, "Session state: {shown_state}");
+    if let Some(url) = polylogue_sources::origin::conversation_url(session) {
+        let _ = writeln!(text, "Provider conversation: {url}");
+    }
     let _ = writeln!(text, "Messages available: {message_count}");
-    let mut left_out = vec![LeftOut {
-        item: "tool calls and their output".into(),
-        reason: "a session brief carries prompts, notes and the last answer".into(),
-    }];
+    let mut left_out = Vec::new();
     if other_annotations > 0 {
         let _ = writeln!(
             text,
@@ -1749,12 +1984,23 @@ fn session_brief(
     if open_items.any() {
         let _ = writeln!(text, "Left open: {}.", open_items.phrases().join("; "));
     }
-    let note_items = deadline
+    let (goals, note_items) = deadline
         .section(reader, "operator note text", || {
             notes
                 .iter()
-                .map(|note| annotation_item(reader, note, context))
+                .map(|note| {
+                    annotation_item(reader, note, context)
+                        .map(|item| (note.fact.kind == AnnotationKind::Goal, item))
+                })
                 .collect::<Result<Vec<_>, StoreError>>()
+                .map(|items| {
+                    let (goals, notes): (Vec<_>, Vec<_>) =
+                        items.into_iter().partition(|(goal, _)| *goal);
+                    (
+                        goals.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
+                        notes.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
+                    )
+                })
         })
         .unwrap_or_default();
     let mut fit = Fitter::new(budget, text)?;
@@ -1770,6 +2016,24 @@ fn session_brief(
     fit.refs.append(&mut refs);
     fit.left_out.append(&mut left_out);
     let pull = format!("polylogue {id} read");
+    if goals.is_empty() {
+        fit.pointers
+            .push("Goal: no eligible authored goal is recorded".into());
+    }
+    fit.section("Recorded goal:", goals, "goal", &pull);
+    if let Some(instructions) = &s.instructions {
+        fit.section(
+            "Recorded instructions:",
+            vec![BriefItem {
+                expansion: None,
+                attribution: Some("session start record".into()),
+                refs: vec![session_reference.to_string()],
+                text: instructions.clone(),
+            }],
+            "effective context",
+            &pull,
+        );
+    }
     fit.section(
         "Notes from the operator on it:",
         note_items,
@@ -1798,19 +2062,55 @@ fn session_brief(
         &pull,
     );
     fit.section(
-        "Its last answer:",
-        last_answer
-            .into_iter()
-            .map(|text| BriefItem {
+        "The latest model answer:",
+        summary
+            .as_ref()
+            .and_then(|s| s.last_answer.as_ref())
+            .map(|answer| BriefItem {
                 expansion: None,
                 attribution: Some("written_by:model; last answer".into()),
-                text,
-                refs: Vec::new(),
+                text: answer.text.clone(),
+                refs: vec![Reference::Message(answer.message.clone()).to_string()],
             })
+            .into_iter()
             .collect(),
         "last answer",
         &pull,
     );
+    if let Some(summary) = summary {
+        if summary.files_changed > 0 {
+            fit.section(
+                &format!("Recent changed files ({} total):", summary.files_changed),
+                summary
+                    .recent_files
+                    .into_iter()
+                    .map(|file| BriefItem {
+                        expansion: None,
+                        attribution: Some("successful file operation in the session".into()),
+                        text: file,
+                        refs: vec![session_reference.to_string()],
+                    })
+                    .collect(),
+                "changed files",
+                &pull,
+            );
+        }
+        fit.section(
+            "Failed calls in the latest exchange:",
+            summary
+                .failed_calls
+                .into_iter()
+                .map(|(reference, text)| BriefItem {
+                    expansion: None,
+                    attribution: Some("recorded tool outcome".into()),
+                    text,
+                    refs: vec![reference.to_string()],
+                })
+                .collect(),
+            "failed tool calls",
+            &pull,
+        );
+    }
     let (text, refs, left_out) = fit.finish(
         &format!("\nThe full session: `{pull}`; its dialogue: `{pull} --view dialogue`; its changes: `{pull} --view changes`."),
         |_| Ok(None),
@@ -1854,6 +2154,7 @@ fn search_query(
     text: &str,
     similarity: bool,
     directory: Option<&str>,
+    excluded_sessions: &[SessionId],
 ) -> Option<(String, Vec<&'static str>)> {
     let quoted = |prefix: &str, words: &mut dyn Iterator<Item = &String>| {
         words
@@ -1861,12 +2162,20 @@ fn search_query(
             .collect::<Vec<_>>()
             .join(" ")
     };
+    let mut excluded = String::from("NOT written_by:harness");
+    for session in excluded_sessions {
+        let _ = write!(
+            excluded,
+            " NOT session:{}",
+            annotations::quoted(&session.to_string())
+        );
+    }
     let mut lists: Vec<(&'static str, String)> = Vec::new();
     let mut word_terms = Vec::new();
     if !words.is_empty() {
         for (name, prefix) in [("prose", ""), ("output", "output:")] {
             let terms = quoted(prefix, &mut words.iter());
-            lists.push((name, format!("messages where {terms}")));
+            lists.push((name, format!("messages where {excluded} {terms}")));
             word_terms.push(terms);
         }
     }
@@ -1878,7 +2187,7 @@ fn search_query(
         lists.push((
             PEOPLE,
             format!(
-                "messages where written_by:human {}",
+                "messages where {excluded} written_by:human {}",
                 quoted("", &mut words.iter())
             ),
         ));
@@ -1892,13 +2201,13 @@ fn search_query(
             };
             lists.push((
                 ONE_WORD_SHORT,
-                format!("messages where {}", quoted("", &mut rest())),
+                format!("messages where {excluded} {}", quoted("", &mut rest())),
             ));
             if words.len() >= 4 {
                 lists.push((
                     PEOPLE_ONE_WORD_SHORT,
                     format!(
-                        "messages where written_by:human {}",
+                        "messages where {excluded} written_by:human {}",
                         quoted("", &mut rest())
                     ),
                 ));
@@ -1908,7 +2217,10 @@ fn search_query(
     if similarity {
         lists.push((
             "semantic",
-            format!("messages where similar:{}", annotations::quoted(text)),
+            format!(
+                "messages where {excluded} similar:{}",
+                annotations::quoted(text)
+            ),
         ));
     }
     let ((_, first), rest) = lists.split_first()?;
@@ -1919,7 +2231,7 @@ fn search_query(
     if let Some(dir) = directory {
         for terms in &word_terms {
             query.push_str(&format!(
-                " | fuse (messages where cwd:{} {terms})",
+                " | fuse (messages where {excluded} cwd:{} {terms})",
                 annotations::quoted(dir)
             ));
         }
@@ -1950,6 +2262,7 @@ fn search_brief(
     brief: &BriefContext<'_, '_>,
     text_in: &str,
     cwd: Option<&Path>,
+    for_session: Option<&SessionId>,
     cursor: Option<&str>,
     budget: u64,
 ) -> Result<PreparedBrief, StoreError> {
@@ -1967,11 +2280,24 @@ fn search_brief(
     words.retain(|word| seen_words.insert(word.clone()));
     let text = text_in.trim();
     let directory = cwd.and_then(|c| scope_dirs(c).pop());
+    let caller = context
+        .calling_session()
+        .and_then(|id| SessionId::parse(id).ok());
+    let recipient = for_session.or(caller.as_ref());
+    let excluded_sessions = recipient
+        .map(|session| reader.logical_sessions(session))
+        .transpose()?
+        .unwrap_or_default();
     let mut similarity = near.is_some() && !text.is_empty();
     let mut similarity_failed = None;
     let found = loop {
-        let Some((query, indexes)) = search_query(&words, text, similarity, directory.as_deref())
-        else {
+        let Some((query, indexes)) = search_query(
+            &words,
+            text,
+            similarity,
+            directory.as_deref(),
+            &excluded_sessions,
+        ) else {
             break None;
         };
         let answer = crate::daemon::query::page(
@@ -2168,6 +2494,8 @@ fn search_brief(
         sessions: sessions.len(),
         more: next.is_some(),
     };
+    let brief_command = brief_command(text, cwd, recipient);
+    let budget_arg = budget_arg(budget);
     let mut closing = String::new();
     if search_summary.indexes.is_empty() {
         let _ = writeln!(
@@ -2202,10 +2530,7 @@ fn search_brief(
             search_summary.hits,
             search_summary.sessions,
             match &next {
-                Some(c) => format!(
-                    "; more: `polylogue {} brief --cursor {c}`",
-                    polylogue_render::shell_quote(text_in.trim())
-                ),
+                Some(c) => format!("; more: `{brief_command} --cursor {c} --budget {budget_arg}`"),
                 None => String::new(),
             }
         );
@@ -2270,10 +2595,20 @@ fn search_brief(
             note_refs.extend(note.refs);
         }
     }
-    let pull = format!(
-        "polylogue {} brief --budget none",
-        polylogue_render::shell_quote(text_in.trim())
-    );
+    if !noted.is_empty() {
+        let targets = noted
+            .iter()
+            .filter_map(|id| SessionId::parse(id).ok().map(Reference::Session))
+            .collect::<Vec<_>>();
+        let unjudged = unjudged_other_annotations(reader, &targets, context)?;
+        if unjudged != 0 {
+            let _ = writeln!(
+                closing,
+                "{unjudged} agent annotations on these sessions have no operator judgment."
+            );
+        }
+    }
+    let pull = format!("{brief_command} --budget none");
     let Some(fitted) = recall::fit(
         &entries,
         &notes,

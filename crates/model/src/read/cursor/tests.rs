@@ -1,5 +1,4 @@
 use super::*;
-use crate::{hex, unhex};
 
 fn cursor() -> PageCursor {
     PageCursor {
@@ -33,13 +32,13 @@ fn seal(key: u8, index_instance: &str) -> CursorSeal {
 /// The sealed text with one letter of the target changed inside the payload
 /// and the original MAC kept, so the payload still decodes.
 fn with_changed_target(sealed: &str) -> String {
-    let mut payload = unhex(sealed).unwrap();
+    let mut payload = hex::decode(sealed).unwrap();
     let at = payload
         .windows(b"session:test:one".len())
         .position(|window| window == b"session:test:one")
         .unwrap();
     payload[at + "session:test:on".len()] = b'f';
-    hex(&payload)
+    hex::encode(&payload)
 }
 
 #[test]
@@ -196,14 +195,14 @@ fn a_session_lower_bound_round_trips_and_an_ordinary_cursor_stores_none() {
     assert_eq!(PageCursor::open(&bound.seal(&key), &key).unwrap(), bound);
     // The lower bound is inside the sealed payload: changing it is refused.
     let sealed = bound.seal(&key);
-    let mut payload = unhex(&sealed).unwrap();
+    let mut payload = hex::decode(&sealed).unwrap();
     let at = payload
         .windows(b"block:test:one:m1#0".len())
         .position(|window| window == b"block:test:one:m1#0")
         .unwrap();
     payload[at + "block:test:one:m".len()] = b'2';
     assert_eq!(
-        PageCursor::open(&hex(&payload), &key),
+        PageCursor::open(&hex::encode(&payload), &key),
         Err(CursorError::Invalid)
     );
 }

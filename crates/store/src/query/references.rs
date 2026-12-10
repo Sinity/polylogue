@@ -112,6 +112,24 @@ pub(crate) fn membership(
                 .unwrap_or_default();
             format!("SELECT n.rowid AS pk FROM authored.annotation n WHERE n.root={root}{exact}")
         }
+        Unit::Alternates => {
+            let Reference::Alternate { revision, part } = reference else {
+                return None;
+            };
+            let root = bind(revision.root.clone());
+            let mut filter = format!("v.root={root}");
+            if let Some(id) = &revision.revision {
+                let id = bind(id.clone());
+                filter.push_str(&format!(" AND v.id={id}"));
+            }
+            if let Some(part) = part {
+                let part = i64::try_from(*part).ok()?;
+                filter.push_str(&format!(
+                    " AND EXISTS(SELECT 1 FROM authored.alternate_part p WHERE p.alternate=v.id AND p.position={part})"
+                ));
+            }
+            format!("SELECT v.rowid AS pk FROM authored.alternate v WHERE {filter}")
+        }
         Unit::Deliveries => {
             let Reference::Delivery(id) = reference else {
                 return None;

@@ -210,7 +210,12 @@ pub fn reference_url(reference: &str) -> Option<String> {
             encode_url_component(reference)
         ),
         // A saved result is its rows: it lists, and has no reading of its own.
-        Reference::Result { .. } => format!("/search?q={}", encode_url_component(reference)),
+        result @ Reference::Result { .. } => {
+            format!(
+                "/search?q={}",
+                encode_url_component(&result.selection_text())
+            )
+        }
         _ => return None,
     })
 }

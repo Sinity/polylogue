@@ -407,6 +407,73 @@ pub(crate) fn compute_lineage(
 }
 
 impl crate::read::Reader<'_> {
+    /// The recorded ancestors of a session, including all branches of an ambiguous ancestry.
+    pub fn session_ancestors(&self, session: &SessionId) -> Result<Vec<SessionId>> {
+        let query = format!(
+            "WITH RECURSIVE ancestors(id) AS (
+                 SELECT ?1 UNION
+                 SELECT link.parent_id FROM ancestors
+                 JOIN session_link link ON link.child_id = ancestors.id
+                 WHERE link.kind IN ({STRUCTURAL_KINDS})
+             )
+             SELECT id FROM ancestors WHERE id != ?1 ORDER BY id"
+        );
+        let ids: Vec<String> = self.conn()?.values(&query, [session.to_string()])?;
+        ids.into_iter()
+            .map(|id| {
+                SessionId::parse(&id)
+                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))
+            })
+            .collect()
+    }
+
+    /// The recorded session and the resumptions of that same work, in either direction.
+    pub fn logical_sessions(&self, session: &SessionId) -> Result<Vec<SessionId>> {
+        let ids: Vec<String> = self.conn()?.values(
+            "WITH RECURSIVE logical(id) AS (
+                SELECT ?1
+                UNION
+                SELECT CASE WHEN link.parent_id = logical.id THEN link.child_id ELSE link.parent_id END
+                FROM logical JOIN session_link link
+                    ON link.parent_id = logical.id OR link.child_id = logical.id
+                WHERE link.kind IN ('continuation', 'resume')
+             )
+             SELECT id FROM logical ORDER BY id",
+            [session.to_string()],
+        )?;
+        ids.into_iter()
+            .map(|id| {
+                SessionId::parse(&id)
+                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))
+            })
+            .collect()
+    }
+
+    /// The newest recorded continuation, following only resume and continuation links.
+    pub fn latest_continuation(&self, id: &SessionId) -> Result<Option<SessionId>> {
+        let id = id.to_string();
+        let successor: Option<String> = self.conn()?.value(
+            "WITH RECURSIVE continued(id) AS (
+               SELECT ?1
+               UNION
+               SELECT link.child_id FROM continued
+               JOIN session_link link ON link.parent_id = continued.id
+               WHERE link.kind IN ('continuation', 'resume')
+             )
+             SELECT session.id FROM continued JOIN session USING(id)
+             WHERE session.id != ?1 AND session.has_transcript
+             ORDER BY session.started_at DESC NULLS LAST,
+                      session.last_active_at DESC NULLS LAST, session.id DESC LIMIT 1",
+            [&id],
+        )?;
+        successor
+            .map(|row| {
+                SessionId::parse(&row)
+                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))
+            })
+            .transpose()
+    }
+
     /// Links cursors bind the relationship graph, independently of body appends.
     pub fn lineage_version(&self) -> Result<polylogue_model::BlobHash> {
         let revision: String = self

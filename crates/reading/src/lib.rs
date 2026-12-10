@@ -392,11 +392,7 @@ fn prepared<T>(
             Some(target) => (
                 ValueState::NotApplicable,
                 HeaderKind::Record {
-                    record_type: target
-                        .to_string()
-                        .split_once(':')
-                        .map_or("record", |(kind, _)| kind)
-                        .into(),
+                    record_type: target.reference().kind().as_str().into(),
                 },
             ),
             // The question in words: as written, or for a reading opened by
@@ -404,16 +400,15 @@ fn prepared<T>(
             None => (
                 ValueState::NotApplicable,
                 HeaderKind::Query {
-                    query: match polylogue_model::Reference::parse(reading.target.trim()) {
-                        Ok(polylogue_model::Reference::Query { .. }) => {
-                            selection.plan().expanded_text().to_owned()
-                        }
-                        _ => reading.target.clone(),
+                    query: if selection.plan().saved_source().is_some() {
+                        selection.plan().expanded_text().to_owned()
+                    } else {
+                        reading.target.clone()
                     },
                 },
             ),
         };
-        let history = saved_query::prepare(reader, &reading.target, &selection, operation)?;
+        let history = saved_query::prepare(reader, &selection, operation)?;
         if let Some(saved) = &history {
             kind = HeaderKind::SavedQuery(Box::new(saved.header.clone()));
         }

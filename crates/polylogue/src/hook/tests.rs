@@ -390,26 +390,26 @@ fn context_uses_the_configured_archive_socket_and_clock() {
 fn pasted_session_briefs_use_rows() {
     use std::io::{BufRead, BufReader};
     let recipient = SessionId::parse("codex:receiving-session").unwrap();
-    for (ask, expected) in [
+    for (mentions, expected) in [
         (
-            BriefAsk::Session {
-                session: SessionId::parse("claude-code:parser-session").unwrap(),
-                for_session: Some(recipient.clone()),
-            },
-            json!({"selection":"session:claude-code:parser-session", "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
+            vec!["session:claude-code:parser-session".into()],
+            json!({"steps":[{"verb":"brief", "mentions":["session:claude-code:parser-session"], "for":"codex:receiving-session"}]}),
         ),
         (
-            BriefAsk::Sessions {
-                sessions: vec![
-                    SessionId::parse("claude-code:first").unwrap(),
-                    SessionId::parse("claude-code:second").unwrap(),
-                    SessionId::parse("claude-code:third").unwrap(),
-                ],
-                for_session: Some(recipient.clone()),
-            },
-            json!({"references":["session:claude-code:first", "session:claude-code:second", "session:claude-code:third"], "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
+            vec!["session:claude-code:first".into(), "f00ba123".into()],
+            json!({"steps":[{"verb":"brief", "mentions":["session:claude-code:first","f00ba123"], "for":"codex:receiving-session"}]}),
+        ),
+        (
+            ["first", "second", "third"]
+                .map(|id| format!("session:claude-code:{id}"))
+                .to_vec(),
+            json!({"steps":[{"verb":"brief", "mentions":["session:claude-code:first","session:claude-code:second","session:claude-code:third"], "for":"codex:receiving-session"}]}),
         ),
     ] {
+        let ask = BriefAsk::Mentions {
+            sessions: mentions,
+            for_session: Some(recipient.clone()),
+        };
         let dir = tempfile::tempdir().unwrap();
         let startup = Startup::for_test(startup().engine, dir.path());
         let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
@@ -500,20 +500,18 @@ fn hooks_fail_open_without_a_daemon() {
 
 #[test]
 fn pasted_ids_are_found_in_prose() {
-    let ids = pasted_session_ids(
+    let ids = pasted_sessions(
         "pick up from claude-code:7f3e9a1c-0000-4000-8000-000000000001, and see \
          `0199a1b2-3c4d-7e8f-9012-345678901234`.",
     );
-    let texts: Vec<String> = ids.iter().map(ToString::to_string).collect();
     assert_eq!(
-        texts,
+        ids,
         [
-            "claude-code:7f3e9a1c-0000-4000-8000-000000000001",
-            "claude-code:0199a1b2-3c4d-7e8f-9012-345678901234",
-            "codex:0199a1b2-3c4d-7e8f-9012-345678901234",
+            "session:claude-code:7f3e9a1c-0000-4000-8000-000000000001",
+            "0199a1b2-3c4d-7e8f-9012-345678901234",
         ]
     );
-    assert!(pasted_session_ids("no ids here: http://x").is_empty());
+    assert!(pasted_sessions("no ids here: http://x").is_empty());
 }
 
 #[test]
@@ -702,8 +700,8 @@ fn web_links_resolve_to_the_same_sessions_as_captures() {
     ];
     for (url, expected) in links {
         assert_eq!(
-            pasted_session_ids(&format!("continue [{url}]({url}).")),
-            vec![SessionId::parse(expected).unwrap()]
+            pasted_sessions(&format!("continue [{url}]({url}).")),
+            vec![format!("session:{expected}")]
         );
     }
     for url in [
@@ -718,7 +716,7 @@ fn web_links_resolve_to_the_same_sessions_as_captures() {
         "https://aistudio.google.com/g/project/prompts/demo",
         "https://chatgpt.com/u/0/c/demo",
     ] {
-        assert!(pasted_session_ids(url).is_empty(), "{url}");
+        assert!(pasted_sessions(url).is_empty(), "{url}");
     }
 }
 
@@ -1214,8 +1212,11 @@ fn three_pasted_sessions_give_one_index() {
         assert_eq!(
             request["arguments"],
             json!({
-                "references": ["session:claude-code:s1", "session:claude-code:s2", "session:claude-code:s3"],
-                "steps": [{"verb": "brief", "for": "codex:receiving"}],
+                "steps": [{
+                    "verb": "brief",
+                    "for": "codex:receiving",
+                    "mentions": ["session:claude-code:s1", "session:claude-code:s2", "session:claude-code:s3"],
+                }],
             })
         );
         let response = command_surface::Answer::ok(json!({
@@ -1236,7 +1237,7 @@ fn three_pasted_sessions_give_one_index() {
         let mut rest = String::new();
         assert_eq!(BufReader::new(&stream).read_line(&mut rest).unwrap_or(0), 0);
     });
-    let reply = pasted_sessions(
+    let reply = prompt_context(
         Harness::Codex,
         &json!({"session_id": "receiving"}),
         "compare claude-code:s1, claude-code:s2 and claude-code:s3",

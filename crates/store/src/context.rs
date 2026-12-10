@@ -38,7 +38,7 @@ fn message_text_parts(
 const ACCEPTED_HERE: &str = "(SELECT * FROM authored.delivery WHERE execution = 'live')";
 
 /// `col` of the event that decides delivery `r`'s state
-/// ([`polylogue_model::delivery::state`]): highest precedence, then the
+/// ([`polylogue_model::authored::DeliveryRecord::deciding_event`]): highest precedence, then the
 /// latest and the last request, so equal times still give one row.
 pub(crate) fn deciding_delivery_event(r: &str, col: &str) -> String {
     use polylogue_model::DeliveryOutcome;
@@ -116,20 +116,10 @@ pub struct DeliveryRow {
     /// The read position its content was read at, when the sender
     /// recorded one.
     pub read_position: Option<polylogue_model::ReadPosition>,
-    /// What happened to it, in time order: the outcome names of its events.
+    /// Observed event names, in chronological order, for the notice history.
     pub events: Vec<String>,
-}
-
-impl DeliveryRow {
-    /// Its state: the deciding event's outcome
-    /// ([`polylogue_model::delivery::state`]), `None` while it is prepared.
-    pub fn outcome(&self) -> Option<polylogue_model::DeliveryOutcome> {
-        polylogue_model::delivery::state(
-            self.events
-                .iter()
-                .filter_map(|name| polylogue_model::DeliveryOutcome::from_name(name)),
-        )
-    }
+    /// The deciding event's outcome, absent while the delivery is prepared.
+    pub outcome: Option<polylogue_model::DeliveryOutcome>,
 }
 
 /// What a session left open: what a resumable session is ranked
@@ -216,8 +206,8 @@ const RECENT_FILES: usize = 4;
 /// its title. Composed when read, from the session's rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
-    /// The text of its last model message that has text.
-    pub last_answer: Option<String>,
+    /// The last model message with nonblank text, and its citation.
+    pub last_answer: Option<LastAnswer>,
     /// How many files it wrote or edited successfully.
     pub files_changed: u64,
     /// The most recently changed of them, newest first.
@@ -229,18 +219,27 @@ pub struct SessionSummary {
     pub unanswered_prompt: bool,
     /// Its newest tool call has no result.
     pub unfinished_tool_call: bool,
+    /// Failures in the most recent exchange on the shown path.
+    pub failed_calls: Vec<(polylogue_model::Reference, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LastAnswer {
+    pub message: polylogue_model::MessageId,
+    pub text: String,
 }
 
 impl Reader<'_> {
-    /// What the session with row `pk` did; `None` for no such session.
-    pub fn session_summary(&self, pk: i64) -> Result<Option<SessionSummary>> {
-        let conn = self.conn()?;
-        let exists: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM session WHERE pk = ?1)")?
-            .query_row([pk], |r| r.get(0))?;
-        if !exists {
+    /// What the recorded session did; `None` for no such session.
+    pub fn session_summary(
+        &self,
+        id: &polylogue_model::SessionId,
+    ) -> Result<Option<SessionSummary>> {
+        let Some(pk) = self.session_pk(id)? else {
             return Ok(None);
-        }
+        };
+        let pk = pk.0;
+        let conn = self.conn()?;
         let last_answer = self.last_answer_of(pk)?;
         let files: Vec<String> = conn
             .prepare_cached(
@@ -279,6 +278,43 @@ impl Reader<'_> {
             [pk],
             |r| r.get(0),
         )?;
+        let failures = crate::session_sql::failed_calls("t", "m");
+        let own_prompts = crate::session_sql::own_messages("u", Some("= ?1"));
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT t.call_id, m.id, coalesce(t.tool, t.action, 'unnamed tool'), t.exit_code
+               FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
+               JOIN message m ON m.pk=b.message_pk
+              WHERE t.session_pk = ?1 AND {failures}
+                AND m.session_order >= coalesce((
+                    SELECT u.session_order FROM message u WHERE {own_prompts}
+                      AND u.written_by='human' AND coalesce(u.prompt_kind,'prose') <> 'command'
+                     ORDER BY u.session_order DESC LIMIT 1
+                ), X'')
+              ORDER BY m.session_order, b.position"
+        ))?;
+        let mut failed_calls = Vec::new();
+        for row in statement.query_map([pk], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })? {
+            let (call, message, tool, exit) = row?;
+            let reference = match call {
+                Some(call) => polylogue_model::Reference::ToolCall(id.clone(), call),
+                None => polylogue_model::Reference::Message(
+                    polylogue_model::MessageId::parse(&message)
+                        .map_err(|error| crate::StoreError::stored_data(error.to_string()))?,
+                ),
+            };
+            let description = exit.map_or_else(
+                || format!("{tool} failed"),
+                |code| format!("{tool} exited with status {code}"),
+            );
+            failed_calls.push((reference, description));
+        }
         Ok(Some(SessionSummary {
             last_answer,
             files_changed: files.len() as u64,
@@ -287,6 +323,7 @@ impl Reader<'_> {
             pull_requests,
             unanswered_prompt,
             unfinished_tool_call,
+            failed_calls,
         }))
     }
 
@@ -294,19 +331,12 @@ impl Reader<'_> {
     /// blank. Messages are read newest first, through the session's order
     /// index, until that one: the work grows with how far back it is, not
     /// with the session.
-    pub fn last_answer(&self, session: &polylogue_model::SessionId) -> Result<Option<String>> {
-        match self.session_pk(session)? {
-            Some(pk) => self.last_answer_of(pk.0),
-            None => Ok(None),
-        }
-    }
-
-    fn last_answer_of(&self, pk: i64) -> Result<Option<String>> {
+    fn last_answer_of(&self, pk: i64) -> Result<Option<LastAnswer>> {
         let conn = self.conn()?;
         // The answer the session's conversation ends with: on its active
         // path, as its last prompt is, not one on an abandoned branch.
         let mut candidates = conn.prepare_cached(&format!(
-            "SELECT m.pk FROM message m INDEXED BY message_session
+            "SELECT m.pk, m.id FROM message m INDEXED BY message_session
               WHERE m.session_pk = ?1 AND m.written_by = 'model' AND {}
                 AND EXISTS (SELECT 1 FROM block b WHERE b.message_pk = m.pk AND b.kind = 'text')
               ORDER BY m.session_order DESC, m.id DESC",
@@ -316,7 +346,10 @@ impl Reader<'_> {
         while let Some(row) = rows.next()? {
             let text = message_text_parts(conn, row.get(0)?, || self.check())?.join("\n");
             if !text.trim().is_empty() {
-                return Ok(Some(text));
+                let id: String = row.get(1)?;
+                let message = polylogue_model::MessageId::parse(&id)
+                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))?;
+                return Ok(Some(LastAnswer { message, text }));
             }
         }
         Ok(None)
@@ -466,11 +499,12 @@ impl Reader<'_> {
 
     fn deliveries_from(&self, source: &str, filter: &str, arg: &str) -> Result<Vec<DeliveryRow>> {
         let conn = self.conn()?;
+        let outcome = deciding_delivery_event("d", "outcome");
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.id, d.event, d.sender, d.recipient_id, d.at, d.bytes, d.commit_number,
                     (SELECT group_concat(e.outcome, ',') FROM
                         (SELECT outcome FROM authored.delivery_event e WHERE e.delivery = d.id ORDER BY at, request) e),
-                    d.read_position
+                    d.read_position, {outcome}
                FROM {source} d {filter}
               ORDER BY d.commit_number DESC"
         ))?;
@@ -485,8 +519,9 @@ impl Reader<'_> {
                 seq: r.get(6)?,
                 events: r
                     .get::<_, Option<String>>(7)?
-                    .map(|s| s.split(',').map(str::to_owned).collect())
+                    .map(|list| list.split(',').map(str::to_owned).collect())
                     .unwrap_or_default(),
+                outcome: r.optional_name(9)?,
                 read_position: r
                     .get::<_, Option<String>>(8)?
                     .map(|text| {

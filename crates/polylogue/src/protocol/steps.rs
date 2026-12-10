@@ -76,6 +76,10 @@ pub struct BriefStep {
     /// Continue from a previous page's cursor
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Session references or name prefixes pasted into a hook prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("unlisted" = true))]
+    pub mentions: Vec<String>,
     /// Why the session starts, as the session-start hook reports it
     #[serde(default)]
     #[schemars(extend("unlisted" = true))]
@@ -284,9 +288,18 @@ pub struct ResumeStep {
     /// With in: the message to continue from (default the latest)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
-    /// With in: the directory, when not the session's own
+    /// The candidate directory, or with in the new session's directory
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// With no selection: leave out this session and its continuations
+    #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
+    pub for_session: Option<String>,
+    /// With no selection: how many candidates to show at once
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<std::num::NonZeroUsize>,
+    /// With no selection: continue from the previous candidate page
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     /// With in: interrupt the session once the new one runs
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_source: bool,

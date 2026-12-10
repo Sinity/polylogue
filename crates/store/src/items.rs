@@ -396,15 +396,6 @@ fn counter(value: i64) -> Result<u64> {
         .map_err(|_| crate::StoreError::stored(0, "negative transcript line counter"))
 }
 
-/// Recorded parent history: a branch from a branch point, or messages
-/// copied into the child's input. Copying bytes does not create a provider relationship.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InheritedPrefix {
-    pub parent: String,
-    pub copies_prefix: bool,
-    pub branch_point: Option<String>,
-}
-
 /// The rows whose source record a raw reading shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordTable {
@@ -505,20 +496,6 @@ impl Reader<'_> {
         };
         let bytes = self.stored_range(&input, chain, start, end, &self.blob_reader()?)?;
         Ok(Some(StoredRecord { input, bytes }))
-    }
-
-    /// The recorded prefixes that a physical reading of `id` inherits.
-    pub fn inherited_prefixes(&self, id: &SessionId) -> Result<Vec<InheritedPrefix>> {
-        Ok(
-            crate::lineage::inherited_prefixes(self.conn()?, &id.to_string())?
-                .into_iter()
-                .map(|(parent, branch_point, copies_prefix)| InheritedPrefix {
-                    parent,
-                    copies_prefix,
-                    branch_point,
-                })
-                .collect(),
-        )
     }
 
     /// A session's lines, or `None` when the session is not stored. One

@@ -360,7 +360,7 @@ pub(crate) fn role_instance(
         // known to have reached it is no instance to send to.
         let instructed = reader
             .delivery(&started.first_turn)?
-            .and_then(|(row, _)| row.outcome())
+            .and_then(|(row, _)| row.outcome)
             .is_some_and(|outcome| {
                 matches!(
                     outcome,
@@ -987,7 +987,7 @@ pub(super) fn recover_host_submissions(d: &Daemon) {
         "hosted",
     ));
     for reattached in d.acts.reattach() {
-        for delivery in &reattached.active {
+        for delivery in &reattached.accepted {
             if let Err(error) =
                 recover_host_submission(d, &invocation, &reattached.session, delivery)
             {
@@ -1017,11 +1017,11 @@ fn settle_start(
         );
         return Ok(());
     };
-    let unresolved = accepted.delivery.is_some_and(|record| {
-        polylogue_model::delivery::state(record.events.iter().map(|e| e.facts.outcome)).is_none()
-    });
+    let unresolved = accepted
+        .delivery
+        .is_some_and(|record| record.outcome().is_none());
     if unresolved
-        && !reattached.active.iter().any(|id| id == start)
+        && !reattached.accepted.iter().any(|id| id == start)
         && reattached.submitted == Some(0)
     {
         record_outcome(
@@ -1068,7 +1068,7 @@ fn recover_host_submission(
         // The relay's record is the acknowledgement an unconfirmed
         // submission lacked.
         && matches!(
-            polylogue_model::delivery::state(prepared.events.iter().map(|e| e.facts.outcome)),
+            prepared.outcome(),
             None | Some(DeliveryOutcome::Unknown)
         )
     {
@@ -1078,8 +1078,8 @@ fn recover_host_submission(
             delivery,
             DeliveryFacts::new(
                 DeliveryOutcome::Delivered,
-                Some(Channel::Protocol),
-                "accepted by the hosted relay before reattachment",
+                prepared.prepared.channel.or(Some(Channel::Protocol)),
+                "the reattached host identified the accepted delivery",
             ),
         )?;
     }
@@ -2926,8 +2926,8 @@ struct ActState {
 
 fn act_state(record: &DeliveryRecord, waiting: Waiting) -> Result<ActState, Failure> {
     let events = &record.events;
-    let state = polylogue_model::delivery::state(events.iter().map(|event| event.facts.outcome));
-    let deciding = state.and_then(|state| events.iter().rev().find(|e| e.facts.outcome == state));
+    let deciding = record.deciding_event();
+    let state = deciding.map(|event| event.facts.outcome);
     let detail = deciding.and_then(|event| event.facts.detail.clone());
     // The channel that last handed it over, else the one it was accepted
     // for; one still pending in the mailbox waits for the session's hook.
@@ -3290,8 +3290,10 @@ pub(crate) fn briefing(
         },
         &d.scope,
         &[],
-        &crate::brief::BriefRequest::Session {
-            session: c.source.clone(),
+        &crate::brief::BriefRequest::Sessions {
+            sessions: vec![c.source.clone()],
+            follow_continuations: false,
+            unresolved: Vec::new(),
             for_session: None,
         },
         Default::default(),

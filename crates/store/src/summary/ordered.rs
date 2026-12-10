@@ -185,7 +185,7 @@ impl Key {
         }
         let order = self.order();
         let rest = &self.0[order.len()..];
-        let order = polylogue_model::hex(order);
+        let order = hex::encode(order);
         match rest.split_first() {
             Some((kind, id)) => format!(
                 "{} {} at {order}",

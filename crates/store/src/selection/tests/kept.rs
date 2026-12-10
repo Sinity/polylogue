@@ -54,6 +54,8 @@ fn kept_stages_use_captured_values_after_rows_change() {
         )],
     );
     assert_eq!(answer(&f, "result:snapshot"), captured);
+    assert_eq!(answer(&f, "result:snapshot#1"), [captured[1].clone()]);
+    assert!(answer(&f, "result:snapshot#3").is_empty());
     assert_ne!(answer(&f, "sessions | fields id, last_active"), captured);
     assert_eq!(
         answer(

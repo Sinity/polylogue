@@ -177,8 +177,8 @@ fn references_and_words_bind_apart_from_fields() {
         Filter::Session { id, .. } if id == "codex:abc"
     ));
     assert!(matches!(
-        filter("messages where block:codex:abc/1").unwrap(),
-        Filter::Rows { reference, .. } if reference == "block:codex:abc/1"
+        filter("messages where block:codex:abc#1").unwrap(),
+        Filter::Rows { reference, .. } if matches!(*reference, polylogue_model::Reference::Block { n: 1, .. })
     ));
     let Filter::All(parts) = filter("sessions where latest retr*").unwrap() else {
         panic!("not a conjunction");

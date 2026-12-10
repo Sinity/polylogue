@@ -186,6 +186,36 @@ fn a_pipe_in_a_quoted_value_keeps_the_match_rows() {
 }
 
 #[test]
+fn bare_result_matches_and_quoted_literal_ids_select_the_same_kept_population() {
+    let d = test_daemon::start("synthetic prompt");
+    let kept = report(
+        save(
+            "kept#source.matches",
+            None,
+            r#"sessions where exists messages("synthetic prompt")"#,
+        )
+        .answer(&d.daemon),
+    )
+    .saved_rows;
+    assert!(kept.result.contains("%23source.matches"));
+    let polylogue_model::Reference::Result { id, row: None } =
+        polylogue_model::Reference::parse(&kept.result).unwrap()
+    else {
+        panic!("expected a kept result")
+    };
+    assert_eq!(id, "kept#source.matches-1");
+    let rows = crate::test_answers::ok(query(&d, r#"result:"kept#source.matches-1""#));
+    for selection in [
+        format!("{}.matches", kept.result),
+        r#"result:"kept#source.matches-1".matches"#.into(),
+    ] {
+        let matches = crate::test_answers::ok(query(&d, &selection));
+        assert_eq!(matches["count"], 1, "{selection}: {matches}");
+        assert_ne!(matches["rows"], rows["rows"], "{selection}");
+    }
+}
+
+#[test]
 fn accepting_caller_is_preserved_on_retry_and_another_actor_cannot_reuse_the_id() {
     use polylogue_model::{
         Author,

@@ -9,13 +9,14 @@
 //!   without a revision holds; NULL otherwise;
 //! - `pl_reference_message(reference)`: the message a reference names or
 //!   holds the block, attachment or span it names; NULL otherwise;
+//! - `pl_reference_kind(reference)`: the kind of a valid reference;
 //! - `pl_reference_session(reference)`: the session a reference names or
 //!   holds the tool call it names or spans; NULL otherwise.
 //!
-//! Text that is no reference reads as NULL in the last two.
+//! Text that has no valid reference reads as NULL in the extractors.
 
 use super::FLAGS;
-use polylogue_model::{Reference, RevisionReference};
+use polylogue_model::{Reference, ReferenceKind, RevisionReference};
 use rusqlite::Connection;
 use rusqlite::functions::Context;
 
@@ -26,21 +27,28 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
             return Ok(None);
         };
         let revision = if ctx.len() > 2 { ctx.get(2)? } else { None };
-        let reference = match kind.as_str() {
-            "message" => return Ok(Some(polylogue_model::message_reference(&id))),
-            "annotation" => Reference::Annotation(RevisionReference { root: id, revision }),
-            "page" => Reference::Page(RevisionReference { root: id, revision }),
-            "alternate" => Reference::Alternate {
+        let reference = match ReferenceKind::from_name(&kind) {
+            Some(ReferenceKind::Message) => {
+                return Ok(Some(polylogue_model::message_reference(&id)));
+            }
+            Some(ReferenceKind::Annotation) => {
+                Reference::Annotation(RevisionReference { root: id, revision })
+            }
+            Some(ReferenceKind::Page) => Reference::Page(RevisionReference { root: id, revision }),
+            Some(ReferenceKind::Alternate) => Reference::Alternate {
                 revision: RevisionReference { root: id, revision },
                 part: None,
             },
-            other => {
+            _ => {
                 return Err(rusqlite::Error::UserFunctionError(
-                    format!("pl_reference has no kind {other:?}").into(),
+                    format!("pl_reference has no kind {kind:?}").into(),
                 ));
             }
         };
         Ok(Some(reference.to_string()))
+    })?;
+    conn.create_scalar_function("pl_reference_kind", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.map(|reference| reference.kind().as_str()))
     })?;
     conn.create_scalar_function("pl_reference_message", 1, FLAGS, |ctx| {
         Ok(parsed(ctx)?.and_then(|reference| reference.message().map(ToString::to_string)))

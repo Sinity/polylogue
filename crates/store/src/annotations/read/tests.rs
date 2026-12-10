@@ -298,7 +298,7 @@ fn query_annotation_retries_and_replay_keep_the_original_resolved_targets() {
 fn kept_result_retries_ignore_resolved_rows_and_time_but_preserve_intent() {
     let (_dir, _archive, _lock, writer, reads) = setup();
     let request = crate::fixture::authored::operator_request(
-        "kept".into(),
+        "kept#source.matches".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
             name: Some("before".into()),
             query: "annotations".into(),
@@ -330,9 +330,14 @@ fn kept_result_retries_ignore_resolved_rows_and_time_but_preserve_intent() {
     let stored = reads
         .reader()
         .unwrap()
-        .user_request("kept")
+        .user_request("kept#source.matches")
         .unwrap()
         .expect("the kept request is stored");
+    let recorded_intent = br#"["synthetic-machine",{"author":"operator","via":"cli"},{"denominator":null,"name":"before","outcomes":null,"query":"annotations","read_position":"","rows_json":"","watch":null,"write":"save"}]"#;
+    assert_eq!(
+        crate::authored_records::request_hash(&stored).unwrap(),
+        *blake3::hash(recorded_intent).as_bytes()
+    );
     let UserWrite::Save(stored) = stored.write else {
         panic!("the stored request is not a save");
     };
@@ -340,6 +345,19 @@ fn kept_result_retries_ignore_resolved_rows_and_time_but_preserve_intent() {
         stored.rows_json,
         "{\"unit\":\"annotations\",\"columns\":[],\"rows\":[]}"
     );
+    let result = &stored.outcomes.as_ref().unwrap().saved_rows.result;
+    assert_eq!(result, "result:kept%23source.matches");
+    let reference = Reference::parse(result).unwrap();
+    assert_eq!(reference.to_string(), *result);
+    assert!(
+        reads
+            .reader()
+            .unwrap()
+            .authored_record(&reference)
+            .unwrap()
+            .is_some()
+    );
+
     assert_eq!(stored.read_position, "{\"now\":1}");
     if let UserWrite::Save(save) = &mut changed.write {
         save.query = "sessions".into();

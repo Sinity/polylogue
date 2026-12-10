@@ -1056,10 +1056,10 @@ pub fn sql_value(value: &Value) -> SqlValue {
 }
 
 fn reference_atom(target: &ReadTarget) -> String {
-    let text = target.to_string();
-    let (kind, value) = text
-        .split_once(':')
-        .expect("a typed reference has a namespace");
+    let reference = target.reference();
+    let kind = reference.kind().as_str();
+    let written = reference.to_string();
+    let value = &written[kind.len() + 1..];
     format!("{kind}:{}", polylogue_query::quoted(value))
 }
 fn direct_reference(

@@ -7,17 +7,17 @@ use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::acts;
 use crate::protocol::acts::ActReply;
-use crate::protocol::line::StepAnswer;
+use crate::protocol::line::{Rows, Step, StepAnswer};
 use crate::protocol::resume;
 use crate::protocol::steps::ResumeStep;
-use command_surface::Answer;
-use polylogue_model::{Reason, SessionId};
+use command_surface::{Answer, RunnableRequest};
+use polylogue_model::{Reason, SessionId, read::ReadyCall};
 
 #[cfg(test)]
 mod tests;
 
 /// Sessions worth resuming that `resume` with no selection lists.
-const RESUMABLE: u64 = 10;
+const RESUMABLE: usize = 10;
 
 pub(crate) struct Resume;
 impl Verb for Resume {
@@ -28,7 +28,7 @@ impl Verb for Resume {
     fn run(step: ResumeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let session = session(&step, selection, call)?;
         match (&step.harness, session) {
-            (None, session) => Ok(resume(session, call)?
+            (None, session) => Ok(resume(session, &step, call)?
                 .map(|found| StepAnswer::Resume(Box::new(found)))
                 .into()),
             (Some(_), None) => Err(Reason::ResumeInNeedsSession {}.into()),
@@ -45,7 +45,7 @@ impl Verb for Resume {
         let session = session(step, selection, call)?;
         match (&step.harness, session) {
             (None, session) => {
-                let answer = resume(session, call)?;
+                let answer = resume(session, step, call)?;
                 let found = match answer.outcome {
                     command_surface::Outcome::Error(error)
                     | command_surface::Outcome::ErrorAfter { error, .. } => {
@@ -98,22 +98,103 @@ impl Verb for Resume {
 
 /// With a session, its resume commands; without, the sessions in the
 /// caller's directory worth resuming.
-fn resume(session: Option<SessionId>, call: &Call<'_>) -> Result<Answer<resume::Answer>, Failure> {
-    let reader = call.reader()?;
+fn resume(
+    session: Option<SessionId>,
+    step: &ResumeStep,
+    call: &Call<'_>,
+) -> Result<Answer<resume::Answer>, Failure> {
     if let Some(session) = session {
+        let reader = call.reader()?;
         return Ok(match crate::resume::plan(&reader, &session) {
-            Ok(plan) => Answer::ok(resume::Answer::Plan(plan)),
+            Ok(plan) => {
+                if let Some(cwd) = plan
+                    .harness_command
+                    .as_ref()
+                    .and_then(|command| command.cwd.as_deref())
+                    && !std::path::Path::new(cwd).is_dir()
+                {
+                    return Err(Failure::refused(format!(
+                        "{}; continue with context instead: {}",
+                        missing_directory(cwd).message,
+                        crate::cli::print::command_line(&plan.context_assisted),
+                    )));
+                }
+                Answer::ok(resume::Answer::Plan(plan))
+            }
             Err(e) => crate::daemon::service::store_error(&e),
         });
     }
-    let cwd = call.directory(None)?;
+    let cwd = call.directory(step.cwd.as_deref())?;
+    if !cwd.is_dir() {
+        return Err(missing_directory(&cwd.display().to_string()));
+    }
     let context = call.context()?;
-    let sessions = crate::resume::resumable(&reader, &cwd, RESUMABLE, &context)?;
-    Ok(if sessions.is_empty() {
-        Answer::empty(resume::Answer::Sessions(sessions))
+    let caller = step
+        .for_session
+        .as_deref()
+        .or_else(|| {
+            step.cursor
+                .is_none()
+                .then(|| context.calling_session())
+                .flatten()
+        })
+        .map(|text| {
+            SessionId::parse(text).map_err(|error| {
+                Failure::refusal(Reason::BadReference {
+                    text: text.into(),
+                    problem: error.to_string(),
+                })
+            })
+        })
+        .transpose()?;
+    let reader = call.reader()?;
+    let (sessions, cursor) = crate::resume::resumable(
+        &reader,
+        &cwd,
+        caller.as_ref(),
+        step.page_size
+            .map_or(RESUMABLE, std::num::NonZeroUsize::get),
+        step.cursor.as_deref(),
+        &context,
+    )?;
+    let next = cursor
+        .map(|cursor| {
+            let arguments = serde_json::to_value(Rows {
+                steps: vec![Step::Resume(ResumeStep {
+                    cwd: Some(cwd),
+                    for_session: caller.map(|session| session.to_string()),
+                    cursor: Some(cursor),
+                    ..step.clone()
+                })],
+                ..Rows::default()
+            })
+            .map_err(Failure::internal)?;
+            let mut request = RunnableRequest::new(
+                "rows",
+                arguments,
+                polylogue_store::user_writes::new_request_id(),
+            );
+            if let Some(accepted) = context.accepted_request() {
+                request.deadline = accepted.deadline;
+                request.fresh = accepted.fresh;
+                request.format = accepted.format;
+            }
+            Ok::<_, Failure>(ReadyCall { request })
+        })
+        .transpose()?;
+    let empty = sessions.is_empty();
+    let page = resume::Answer::Sessions(crate::resume::CandidatePage { sessions, next });
+    Ok(if empty {
+        Answer::empty(page)
     } else {
-        Answer::ok(resume::Answer::Sessions(sessions))
+        Answer::ok(page)
     })
+}
+
+fn missing_directory(cwd: &str) -> Failure {
+    Failure::refused(format!(
+        "directory_missing: {cwd} does not exist here as a directory"
+    ))
 }
 
 /// The new session `resume --in HARNESS` starts for `session`.
@@ -139,11 +220,19 @@ fn session(
     selection: &Selection,
     call: &Call<'_>,
 ) -> Result<Option<SessionId>, Failure> {
+    if selection.given == LineSubject::None {
+        if step.harness.is_none() && (step.at.is_some() || step.stop_source) {
+            return Err(Reason::ResumeOptionsNeedIn {}.into());
+        }
+        return Ok(None);
+    }
+    if step.for_session.is_some() || step.cursor.is_some() || step.page_size.is_some() {
+        return Err(Failure::bad_request(
+            "resume --for, --cursor and --page-size apply only to candidates without a selection",
+        ));
+    }
     if step.harness.is_none() && (step.at.is_some() || step.cwd.is_some() || step.stop_source) {
         return Err(Reason::ResumeOptionsNeedIn {}.into());
-    }
-    if selection.given == LineSubject::None {
-        return Ok(None);
     }
     match sessions("resume", selection)?.as_slice() {
         [] => Err(Failure::not_found(

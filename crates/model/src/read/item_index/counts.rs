@@ -63,7 +63,7 @@ const BLOCK_KINDS: [ClassKind; 8] = [
 /// Who wrote an entry's message, as far as showing it depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum ClassAuthor {
+pub(super) enum ClassAuthor {
     /// The model or a person writing anything but a prompt, and every event.
     Other = 0,
     Harness = 1,
@@ -99,7 +99,7 @@ fn class_kind(entry: &IndexEntry) -> ClassKind {
 }
 
 impl EntryClass {
-    pub fn new(kind: ClassKind, author: ClassAuthor, off_path: bool, blocks: u8) -> Self {
+    pub(super) fn new(kind: ClassKind, author: ClassAuthor, off_path: bool, blocks: u8) -> Self {
         Self(kind as u16 | (author as u16) << 4 | u16::from(off_path) << 6 | u16::from(blocks) << 7)
     }
     /// The class as stored.
@@ -114,7 +114,7 @@ impl EntryClass {
     pub fn kind(self) -> ClassKind {
         KINDS[usize::from(self.0 & 0xF)]
     }
-    pub fn author(self) -> ClassAuthor {
+    fn author(self) -> ClassAuthor {
         match (self.0 >> 4) & 3 {
             1 => ClassAuthor::Harness,
             2 => ClassAuthor::Prompt,

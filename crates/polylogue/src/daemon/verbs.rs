@@ -232,7 +232,7 @@ impl Selection {
         match &self.given {
             LineSubject::None => None,
             LineSubject::Query(text) => Some(text.clone()),
-            LineSubject::Reference(reference) => Some(reference.to_string()),
+            LineSubject::Reference(reference) => Some(reference.selection_text()),
             LineSubject::References(references) => Some(joined(references)),
         }
     }

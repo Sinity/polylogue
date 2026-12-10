@@ -355,8 +355,9 @@ fn last_answer_skips_blank_model_text_and_reads_back_only_that_far() {
         )
         .unwrap();
         let answer = reader
-            .last_answer(&SessionId::parse(session).unwrap())
-            .unwrap();
+            .last_answer_of(reader.session_pk(&SessionId::parse(session).unwrap()).unwrap().unwrap().0)
+            .unwrap()
+            .map(|answer| answer.text);
         conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         (answer, counted.load(std::sync::atomic::Ordering::Relaxed))
     };
@@ -370,7 +371,7 @@ fn last_answer_skips_blank_model_text_and_reads_back_only_that_far() {
     );
     assert_eq!(
         reader
-            .last_answer(&SessionId::parse("claude-code:absent").unwrap())
+            .session_summary(&SessionId::parse("claude-code:absent").unwrap())
             .unwrap(),
         None
     );
@@ -607,8 +608,9 @@ fn the_last_answer_is_on_the_active_path() {
     let reader = pool.reader().unwrap();
     assert_eq!(
         reader
-            .last_answer(&SessionId::parse(session).unwrap())
+            .last_answer_of(reader.session_pk(&SessionId::parse(session).unwrap()).unwrap().unwrap().0)
             .unwrap()
+            .map(|answer| answer.text)
             .as_deref(),
         Some("the answer kept")
     );

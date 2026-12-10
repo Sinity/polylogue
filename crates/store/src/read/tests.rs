@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn archive_cursor_keys_require_exact_hex_bytes() {
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let input = rusqlite::Connection::open(fixture.archive.paths().inputs_db()).unwrap();
+    let pool = fixture.reads().unwrap();
+    let set_key = |key: &str| {
+        assert_eq!(
+            input
+                .execute("UPDATE meta SET value = ?1 WHERE key = 'cursor_key'", [key])
+                .unwrap(),
+            1
+        );
+    };
+    set_key(&"A5".repeat(32));
+    assert_eq!(pool.reader().unwrap().cursor_key().unwrap(), [0xa5; 32]);
+    for invalid in ["0".repeat(63), "00".repeat(31), "gg".repeat(32)] {
+        set_key(&invalid);
+        assert!(pool.reader().unwrap().cursor_key().is_err());
+    }
+}
+
+#[test]
 fn closed_pools_refuse_new_readers_and_let_started_reads_finish() {
     let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();

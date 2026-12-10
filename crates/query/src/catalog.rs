@@ -1,6 +1,6 @@
 //! The language vocabulary is projected from the product's execution registry.
 use crate::{ast::Unit, fields, units};
-use polylogue_model::LockExt;
+use polylogue_model::{LockExt, ReferenceKind};
 use query_language::catalog::{Catalog, Field, FieldKind, ReferenceForm, UnknownRule};
 use std::sync::{Arc, Mutex};
 
@@ -140,28 +140,32 @@ fn build(origins: &[String]) -> Catalog {
             }
         })
         .collect();
+    use ReferenceKind as Kind;
     catalog.references = [
-        ("@", None),
-        ("session:", Some(":")),
-        ("message:", Some(":")),
-        ("block:", None),
-        ("document:", Some(":")),
-        ("event:", None),
-        ("span:", Some("#")),
-        ("annotation:", None),
-        ("alternate:", None),
-        ("delivery:", None),
-        ("run:", None),
-        ("page:", None),
-        ("file:", Some("@")),
-        ("https://", None),
-        ("http://", None),
+        (Kind::Session, Some(":")),
+        (Kind::Message, Some(":")),
+        (Kind::Block, None),
+        (Kind::Tool, Some("#")),
+        (Kind::Document, Some(":")),
+        (Kind::Event, None),
+        (Kind::Span, Some("#")),
+        (Kind::Annotation, None),
+        (Kind::Alternate, None),
+        (Kind::Delivery, None),
+        (Kind::Run, None),
+        (Kind::Page, None),
+        (Kind::File, Some("@")),
     ]
     .into_iter()
-    .map(|(prefix, marker)| ReferenceForm::Prefix {
-        prefix: prefix.into(),
+    .map(|(kind, marker)| ReferenceForm::Prefix {
+        prefix: format!("{}:", kind.as_str()),
         marker: marker.map(str::to_owned),
     })
+    .chain(
+        ["@", "http://", "https://"]
+            .into_iter()
+            .map(ReferenceForm::prefix),
+    )
     .collect();
     catalog.references.extend(
         origins

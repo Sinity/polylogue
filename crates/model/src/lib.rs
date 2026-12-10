@@ -8,7 +8,7 @@ mod time;
 pub use stored_names::StoredName;
 
 mod helpers;
-pub use helpers::{JsonExt, LockExt, hex, observe_threads, spawn_named, unhex, unpoisoned};
+pub use helpers::{JsonExt, LockExt, observe_threads, spawn_named, unpoisoned};
 pub mod cause;
 pub use cause::{
     CaughtPanic, Cause, ChainFailure, ChainFailureKind, Failure, HasCause, caught,
@@ -50,9 +50,9 @@ mod quota;
 mod reference;
 pub mod saved_queries;
 pub use reference::{
-    Reference, ReferenceError, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds, SpanError,
-    SpanUnit, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, TextSpanPiece,
-    annotation_revisions, is_query_hash, message_reference, span_bodies, text_body,
+    Reference, ReferenceError, ReferenceKind, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds,
+    SpanError, SpanUnit, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, annotation_revisions,
+    is_query_hash, message_reference, text_body,
 };
 pub mod read;
 mod route;
@@ -99,7 +99,7 @@ pub use time::{
     local_minute, rfc3339_in,
 };
 pub mod text;
-pub use price::{Catalog, LongContext, Multiplier, Price, Rate};
+pub use price::{Catalog, Price, Rate};
 pub use quota::{FIVE_HOUR_MINUTES, QuotaLimit, QuotaSample, QuotaWindow, WEEK_MINUTES};
 pub use usage::Usage;
 

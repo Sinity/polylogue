@@ -384,6 +384,8 @@ fn provisional_prefix_shared_by_two_questions_is_ambiguous() {
 
 #[test]
 fn kept_result_ids_are_read_quoted_or_bare() {
+    let catalog = polylogue_query::catalog::catalog(&[]);
+    let spelled_saved_results = |text| query_language::parse::spelled_result_ids(text, &catalog);
     assert_eq!(
         spelled_saved_results(
             r#"join (result:"a:b.c") on id = id | join (result:plain-1) on id = id | result:"q\"x\\y""#

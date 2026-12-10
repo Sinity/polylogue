@@ -14,7 +14,12 @@ fn accepted(operation: &crate::operation::Context) -> Result<Option<serde_json::
 
 pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> {
     let target = &request.target;
-    (target.starts_with("request:") || target.starts_with("run:")).then(|| {
+    use polylogue_model::ReferenceKind as Kind;
+    matches!(
+        Reference::written_kind(target, |_| false),
+        Some(Kind::Request | Kind::Run)
+    )
+    .then(|| {
         Reference::parse(target).map_err(|error| {
             Error::from(Reason::BadReference {
                 text: target.clone(),
@@ -104,7 +109,7 @@ fn execute<T>(
         || {
             reader.check()?;
             scope.check()?;
-            let run_reference = format!("run:{id}");
+            let run_reference = Reference::Run(id.clone()).to_string();
             let snapshot = ReadSnapshot {
                 query: run_reference.clone(),
                 query_text: reference.to_string(),

@@ -46,8 +46,10 @@ fn resume_in_hands_off() {
         },
         &d.daemon.scope,
         &[],
-        &crate::brief::BriefRequest::Session {
-            session: source,
+        &crate::brief::BriefRequest::Sessions {
+            sessions: vec![source],
+            follow_continuations: false,
+            unresolved: Vec::new(),
             for_session: None,
         },
         command_surface::TokenBudget::Default,

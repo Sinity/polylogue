@@ -87,7 +87,7 @@ impl Drive {
     ) -> Result<(), DriveError> {
         let root = asset_prefix(&self.prompt_path(&prompt.id)?, prompt.hash, prompt.size, id)
             .ok_or_else(|| api.unreadable("/files", "invalid Drive attachment reference"))?
-            .join(polylogue_model::hex(prompt.revision.as_bytes()));
+            .join(hex::encode(prompt.revision.as_bytes()));
         let mut already_copied = false;
         visit_bodies(&root, &mut |_| {
             already_copied = true;

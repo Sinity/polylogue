@@ -173,7 +173,7 @@ fn a_resume_row_always_names_its_reason() {
             .unanswered_prompt
     );
     assert!(
-        !r.session_summary(f.session_pk("test:slash"))
+        !r.session_summary(&polylogue_model::SessionId::parse("test:slash").unwrap())
             .unwrap()
             .unwrap()
             .unanswered_prompt

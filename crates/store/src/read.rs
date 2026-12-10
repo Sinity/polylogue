@@ -1341,9 +1341,10 @@ impl Reader<'_> {
         let secret: String = self
             .conn()?
             .scalar("SELECT value FROM inputs.meta WHERE key = 'cursor_key'", [])?;
-        polylogue_model::unhex(&secret)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| StoreError::stored_data("the archive has an invalid cursor key"))
+        let mut key = [0; 32];
+        hex::decode_to_slice(secret, &mut key)
+            .map_err(|_| StoreError::stored_data("the archive has an invalid cursor key"))?;
+        Ok(key)
     }
 
     /// Opens a read cursor sealed with the archive's key; see

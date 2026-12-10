@@ -415,7 +415,7 @@ fn ensure_cursor_key(conn: &Connection) -> Result<()> {
         File::open("/dev/urandom")?.read_exact(&mut key)?;
         conn.execute(
             "INSERT INTO inputs.meta (key, value) VALUES ('cursor_key', ?1)",
-            [polylogue_model::hex(&key)],
+            [hex::encode(&key)],
         )?;
     }
     Ok(())

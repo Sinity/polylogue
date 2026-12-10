@@ -451,11 +451,9 @@ pub fn resume(answer: &protocol::resume::Answer, _style: TextStyle) -> String {
     })
 }
 
-fn resumable(sessions: &[crate::resume::ResumableSession]) -> String {
+fn resumable(page: &crate::resume::CandidatePage) -> String {
     let mut out = String::new();
-    for entry in sessions {
-        let mut why = entry.open.phrases();
-        why.extend(entry.follow_ups.iter().cloned());
+    for entry in &page.sessions {
         let _ = writeln!(
             out,
             "{}  {}  {}\n    {}",
@@ -466,8 +464,11 @@ fn resumable(sessions: &[crate::resume::ResumableSession]) -> String {
                 .unwrap_or_default(),
             entry.session.id,
             entry.session.title.as_deref().unwrap_or_default(),
-            why.join("; ")
+            entry.reasons.join("; ")
         );
+    }
+    if let Some(next) = &page.next {
+        let _ = writeln!(out, "next: {}", crate::protocol::person_line(&next.request));
     }
     out
 }

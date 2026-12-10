@@ -65,7 +65,7 @@ impl schemars::JsonSchema for Rate {
 /// A service-tier multiplier (`2`, `0.5`), held exactly in millionths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "serde_json::Number", into = "serde_json::Number")]
-pub struct Multiplier {
+struct Multiplier {
     millionths: i128,
 }
 
@@ -109,7 +109,7 @@ impl schemars::JsonSchema for Multiplier {
 /// milliseconds of that day's start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct Effective {
+struct Effective {
     from_ms: i64,
 }
 
@@ -154,7 +154,7 @@ pub struct Price {
     /// The day the row applies from; a row without one applies at every
     /// time, an untimed response included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective: Option<Effective>,
+    effective: Option<Effective>,
     pub input: Rate,
     #[serde(default)]
     pub cached_input: Option<Rate>,
@@ -168,18 +168,18 @@ pub struct Price {
     pub output: Rate,
     /// Rates for a response whose prompt is longer than `above` tokens.
     #[serde(default)]
-    pub long: Option<LongContext>,
+    long: Option<LongContext>,
     /// Multipliers for service tiers other than the standard one, by the
     /// name the tool records (`fast`, `flex`, `priority`, ...). A tier the
     /// model has no multiplier for leaves the cost unknown.
     #[serde(default)]
-    pub tiers: BTreeMap<String, Multiplier>,
+    tiers: BTreeMap<String, Multiplier>,
 }
 
 /// The long-context rates of a model whose price rises with prompt size.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct LongContext {
+struct LongContext {
     /// Prompt tokens (every kind of input together) above which these apply.
     pub above: u64,
     pub input: Rate,

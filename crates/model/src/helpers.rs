@@ -60,17 +60,6 @@ impl JsonExt for serde_json::Value {
     }
 }
 
-/// Lowercase hexadecimal without a separator.
-pub fn hex(bytes: &[u8]) -> String {
-    ::hex::encode(bytes)
-}
-
-/// The bytes of hexadecimal text, either case; `None` for an odd length or
-/// a character that is not a hex digit.
-pub fn unhex(text: &str) -> Option<Vec<u8>> {
-    ::hex::decode(text).ok()
-}
-
 /// What runs at the start of every thread [`spawn_named`] starts; what it
 /// returns is dropped when the thread ends.
 static THREAD_OBSERVER: std::sync::OnceLock<fn() -> Box<dyn std::any::Any>> =
