@@ -79,24 +79,42 @@ impl HostedCodex {
 
     /// Connects again to a thread the shared app-server kept, after a
     /// daemon restart: `thread/resume` subscribes this connection to it.
-    pub(crate) fn reattach(socket: &Path, thread: &str) -> std::io::Result<Self> {
+    pub(crate) fn reattach(socket: &Path, thread: &str) -> std::io::Result<(Self, Vec<String>)> {
         let mut connection = CodexConnection::open(socket)?;
         let resumed = connection.call("thread/resume", json!({"threadId": thread}))?;
-        let turn = resumed
+        let turns = resumed
             .pointer("/thread/turns")
             .and_then(Value::as_array)
-            .and_then(|turns| turns.last())
+            .map_or(&[][..], Vec::as_slice);
+        let turn = turns
+            .last()
             .filter(|turn| turn["status"] == "inProgress")
             .and_then(|turn| turn["id"].as_str())
             .map(str::to_owned);
-        Ok(Self {
-            connection,
-            connection_number: next_connection(),
-            socket: socket.to_owned(),
-            thread: thread.to_owned(),
-            turn,
-            requests: VecDeque::new(),
-        })
+        let accepted = resumed
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .filter(|id| *id == thread)
+            .map_or_else(Vec::new, |_| {
+                turns
+                    .iter()
+                    .filter_map(|turn| turn["items"].as_array())
+                    .flatten()
+                    .filter(|item| item["type"] == "userMessage")
+                    .filter_map(|item| item["clientId"].as_str().map(str::to_owned))
+                    .collect()
+            });
+        Ok((
+            Self {
+                connection,
+                connection_number: next_connection(),
+                socket: socket.to_owned(),
+                thread: thread.to_owned(),
+                turn,
+                requests: VecDeque::new(),
+            },
+            accepted,
+        ))
     }
 
     pub(crate) fn thread(&self) -> &str {
@@ -110,9 +128,10 @@ impl HostedCodex {
         if self.connection.abandoned() {
             // Nothing of the act was written yet, whatever the reconnection
             // met: its failure is never the act's `unknown`.
-            *self = Self::reattach(&self.socket, &self.thread).map_err(|error| {
+            let (hosted, _) = Self::reattach(&self.socket, &self.thread).map_err(|error| {
                 std::io::Error::new(error.kind(), format!("connecting again: {error}"))
             })?;
+            *self = hosted;
         }
         Ok(())
     }
@@ -448,8 +467,8 @@ pub(crate) struct Reattached {
     pub session: SessionId,
     /// The request ID of the start that created it, from its record.
     pub start_request: Option<String>,
-    /// Deliveries whose prompts its relay still runs.
-    pub active: Vec<String>,
+    /// Deliveries the host can identify as accepted.
+    pub accepted: Vec<String>,
     /// Turns its relay was ever given; `None` when the protocol does not say.
     pub submitted: Option<u64>,
 }
@@ -852,28 +871,27 @@ impl LiveActs {
                             record.protocol_session.as_deref().unwrap_or_default(),
                         )
                     })
-                    .map(|hosted| {
-                        (
-                            HostedSession::Codex(Box::new(hosted)),
-                            crate::hosting::HostHello::default(),
-                        )
+                    .map(|(hosted, accepted)| {
+                        (HostedSession::Codex(Box::new(hosted)), accepted, None)
                     }),
                 HostProtocol::ClaudeStreamJson | HostProtocol::Acp => {
                     crate::hosting::HostedStdio::reattach(
                         &crate::hosting::socket_path(&self.hosts, &key),
                         &record,
                     )
-                    .map(|(hosted, hello)| (HostedSession::Stdio(hosted), hello))
+                    .map(|(hosted, hello)| {
+                        (HostedSession::Stdio(hosted), hello.active, hello.submitted)
+                    })
                 }
             };
             match hosted {
-                Ok((hosted, hello)) => {
+                Ok((hosted, accepted, submitted)) => {
                     self.hold(&session, hosted);
                     reattached.push(Reattached {
                         session,
                         start_request: record.start_request,
-                        active: hello.active,
-                        submitted: hello.submitted,
+                        accepted,
+                        submitted,
                     });
                 }
                 // Only a host or thread that is gone loses its record; a

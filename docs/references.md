@@ -21,7 +21,7 @@ A reference names one thing in the archive, or one thing outside it, in a form e
 | `alternate:<root>[@<rev>][#<n>]` | an alternate, one revision of it, or one of its parts ([annotations.md](annotations.md#alternates)) |
 | `role:<name>`, `role:<root>[@<rev>]` | a role by name (resolved to its root), or by root, optionally at an exact revision ([session-control.md](session-control.md#roles)) |
 | `query:<hash>`, `query:<name>[(p=v,…)]`, `query:<name>@<n>` | a question, a saved query by name with parameters, or one revision of a saved query ([saved-queries.md](saved-queries.md#query-objects)) |
-| `result:<id>`, `result:<id>#<row>`, `result:<id>.matches` | a saved result, one of its rows, or its match rows |
+| `result:<id>`, `result:<id>#<row>`, `result:<id>.matches` | a saved result, one of its rows in stored order (counted from zero), or its match rows |
 | `result:<name>` | the newest saved result saved under that name ([saved-queries.md](saved-queries.md#save)) |
 | `run:<id>` | one run of a query, by the lowercase UUID the daemon gave it ([saved-queries.md](saved-queries.md#runs)) |
 | `page:<name>`, `page:<root>[@<rev>]`, `page:<name>@builtin` | a page by name (resolved to its root), by root, one revision of its page record, or the built-in page of that name ([pages.md](pages.md#the-model)); `page:template/<name>` is a template. A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
@@ -36,6 +36,22 @@ A reference names one thing in the archive, or one thing outside it, in a form e
 | `sinex:<kind>/<id>` | a Sinex object in the shared global form, for example `sinex:ev/<event id>`. Sinex owns its kinds and identities ([Sinex query](https://github.com/Sinity/sinex/blob/master/docs/query.md)); Polylogue resolves it through Sinex's API when Sinex is reachable and shows it `unavailable` otherwise |
 
 ### Escapes
+
+The shared `references::local` codec reads and writes these stored forms.
+Polylogue declares each kind's form and checks its domain, including typed
+provider IDs and run IDs, which kinds can hold a span, and which revisions
+and parts can be read. The shared global catalog retains its own web-route
+and locator normalization. In particular, a Polylogue `url:` retains the
+supplied link verbatim, and the tail of a Git `file:` reference keeps the
+commit and any line suffix spelling.
+
+A kept result's bare `.matches` suffix in a line selection asks for its match
+population. Inside a query, quote an opaque result ID when its characters
+would be read as syntax, as in `result:"worker#1.matches".matches`. The
+same ID in a stored address is `result:worker%231.matches`. A query invocation
+binds typed query arguments such as quoted text, lists and numbers. A stored
+`query:` address keeps its key and ordered parameter text under the escaping
+rules below.
 
 IDs are opaque and may hold any character, so a part of a reference that is followed by a separator escapes that separator; then every form splits at its first literal separator and `parse(print(r)) == r` for every ID. An escape is `%` and two uppercase hexadecimal digits of the character's UTF-8 byte, the convention of the shared references crate. A `%` followed by two hexadecimal digits is written `%25`; any other `%`, and every character not listed below, `:` and `~` included, is written as it is, so an ID with none of these characters prints unchanged. Reading decodes every `%XX` in an escaped part, in either case; the other parts are read as written.
 

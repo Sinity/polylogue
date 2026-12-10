@@ -4234,3 +4234,12 @@ fn an_encrypted_agent_message_body_says_it_is_encrypted() {
     );
     assert!(!text.contains("gAAAA"), "{text}");
 }
+
+#[test]
+fn a_saved_result_link_quotes_the_opaque_key_for_the_query_reader() {
+    let uri = crate::html::reference_url("result:kept%23source.matches#2").unwrap();
+    assert_eq!(
+        uri,
+        "/search?q=result%3A%22kept%23source.matches%22%20%7C%20offset%202%20%7C%20limit%201"
+    );
+}

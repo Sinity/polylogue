@@ -14,6 +14,19 @@ fn delivery_states_are_prepared_then_the_deciding_outcomes_by_precedence() {
     assert_eq!(names, DELIVERY_STATES);
 }
 
+fn state(outcomes: impl IntoIterator<Item = DeliveryOutcome>) -> Option<DeliveryOutcome> {
+    let events = outcomes
+        .into_iter()
+        .enumerate()
+        .map(|(at, outcome)| crate::authored::DeliveryEvent {
+            request: format!("request-{at}"),
+            at: crate::Timestamp::from_unix_ms(0).unwrap(),
+            facts: crate::authored::DeliveryFacts::new(outcome, None, "receipt"),
+        })
+        .collect::<Vec<_>>();
+    deciding_event(&events).map(|event| event.facts.outcome)
+}
+
 #[test]
 fn the_state_is_the_furthest_stage_of_the_hand_over_in_any_order() {
     assert_eq!(state([]), None);

@@ -651,10 +651,7 @@ pub(crate) fn install(
         }
     }
     for container in &changed_containers {
-        count_import_change(
-            &tx,
-            &format!("container:{}", polylogue_model::hex(container)),
-        )?;
+        count_import_change(&tx, &format!("container:{}", hex::encode(container)))?;
     }
     tx.commit()?;
     Ok(())

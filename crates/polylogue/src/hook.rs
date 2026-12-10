@@ -28,8 +28,8 @@ use base64::Engine as _;
 use polylogue_model::DeliveryOutcome;
 use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
+use polylogue_sources::Support;
 use polylogue_sources::origin::by_name;
-use polylogue_sources::{ORIGINS, Support};
 use polylogue_store::Archive;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -413,32 +413,26 @@ fn event_session(
     event_session::session_for(purpose, harness, root, payload["agent_id"].as_str())
 }
 
-/// Session IDs pasted into a prompt: `origin:native` forms Polylogue
-/// prints, and bare UUIDs, which name a session of each origin that takes
-/// them.
-fn pasted_session_ids(prompt: &str) -> Vec<SessionId> {
-    let mut out: Vec<SessionId> = Vec::new();
-    let mut push = |id: SessionId| {
-        if !out.contains(&id) {
-            out.push(id);
+/// Session references and prefixes pasted into a prompt, in given order.
+fn pasted_sessions(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |reference| {
+        if !out.contains(&reference) {
+            out.push(reference);
         }
     };
     for word in prompt.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c)) {
         let word = word.trim_end_matches(['.', ':']);
         if let Some(id) = session_link(word) {
-            push(id);
+            push(format!("session:{id}"));
         } else if let Some((origin, native)) = word.split_once(':')
             && by_name(origin).is_some_and(|o| o.support == Support::Parsed)
             && let Ok(id) = SessionId::parse(word)
             && !native.is_empty()
         {
-            push(id);
-        } else if polylogue_model::is_uuid(word) {
-            for origin in ORIGINS.iter().filter(|o| o.bare_uuid_ids) {
-                if let Ok(id) = SessionId::parse(&format!("{}:{word}", origin.name)) {
-                    push(id);
-                }
-            }
+            push(format!("session:{id}"));
+        } else if polylogue_query::defaults::id_shaped(word) {
+            push(word.to_owned());
         }
     }
     out
@@ -553,14 +547,9 @@ enum BriefAsk {
         session: Option<SessionId>,
         source: StartSource,
     },
-    /// The takeover of a session pasted into a prompt.
-    Session {
-        session: SessionId,
-        for_session: Option<SessionId>,
-    },
-    /// Three or more sessions pasted together: one index of them.
-    Sessions {
-        sessions: Vec<SessionId>,
+    /// The sessions named in one prompt.
+    Mentions {
+        sessions: Vec<String>,
         for_session: Option<SessionId>,
     },
 }
@@ -745,19 +734,11 @@ fn context(
             session,
             source,
         } => json!({"steps": [{"verb": "brief", "cwd": cwd, "for": session, "source": source}]}),
-        BriefAsk::Session {
-            session,
-            for_session,
-        } => json!({
-            "selection": format!("session:{session}"),
-            "steps": [{"verb": "brief", "for": for_session}],
-        }),
-        BriefAsk::Sessions {
+        BriefAsk::Mentions {
             sessions,
             for_session,
         } => json!({
-            "references": sessions.iter().map(|session| format!("session:{session}")).collect::<Vec<_>>(),
-            "steps": [{"verb": "brief", "for": for_session}],
+            "steps": [{"verb": "brief", "mentions": sessions, "for": for_session}],
         }),
     };
     let remaining = until.saturating_duration_since(Instant::now());
@@ -913,65 +894,6 @@ fn start(
     )
 }
 
-/// Context for the sessions pasted into a prompt, which share one budget:
-/// one or two each get their session brief, split evenly; three or more get one
-/// index of them (docs/agent-context.md).
-fn pasted_sessions(
-    harness: Harness,
-    payload: &Value,
-    prompt: &str,
-    startup: &Startup,
-    until: Instant,
-) -> Option<Context> {
-    let me = event_session(EventUse::Context, harness, payload, startup);
-    let sessions: Vec<_> = pasted_session_ids(prompt)
-        .into_iter()
-        .filter(|id| Some(id) != me.as_ref())
-        .collect();
-    if sessions.len() >= 3 {
-        return context(
-            startup,
-            BriefAsk::Sessions {
-                sessions,
-                for_session: me,
-            },
-            None,
-            until,
-        );
-    }
-    // Separators and every session share the named sessions' budget.
-    let separators = sessions
-        .len()
-        .saturating_sub(1)
-        .saturating_mul(2)
-        .div_ceil(4);
-    let available =
-        crate::brief::DEFAULT_BUDGET.saturating_sub(u32::try_from(separators).unwrap_or(u32::MAX));
-    let budget = available.checked_div(u32::try_from(sessions.len()).ok()?)?;
-    let mut joined: Option<Context> = None;
-    for id in sessions {
-        if let Some(found) = context(
-            startup,
-            BriefAsk::Session {
-                session: id,
-                for_session: me.clone(),
-            },
-            Some(budget),
-            until,
-        ) {
-            let timed_out = found.timed_out;
-            joined = Some(match joined {
-                Some(earlier) => earlier.join(found),
-                None => found,
-            });
-            if timed_out {
-                break;
-            }
-        }
-    }
-    joined
-}
-
 fn prompt_context(
     harness: Harness,
     payload: &Value,
@@ -979,8 +901,17 @@ fn prompt_context(
     startup: &Startup,
     until: Instant,
 ) -> Option<Context> {
-    if !pasted_session_ids(prompt).is_empty() {
-        return pasted_sessions(harness, payload, prompt, startup, until);
+    let sessions = pasted_sessions(prompt);
+    if !sessions.is_empty() {
+        return context(
+            startup,
+            BriefAsk::Mentions {
+                sessions,
+                for_session: event_session(EventUse::Context, harness, payload, startup),
+            },
+            None,
+            until,
+        );
     }
     if crate::advisory::paths(prompt).is_empty() {
         return None;

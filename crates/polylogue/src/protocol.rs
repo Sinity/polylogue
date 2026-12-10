@@ -166,7 +166,7 @@ pub mod resume {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(untagged)]
     pub enum Answer {
-        Sessions(Vec<crate::resume::ResumableSession>),
+        Sessions(crate::resume::CandidatePage),
         Plan(crate::resume::Plan),
     }
 }

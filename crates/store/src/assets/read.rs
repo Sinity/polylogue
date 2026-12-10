@@ -37,9 +37,17 @@ pub struct AttachmentResolution {
     pub block: usize,
     pub attachment_index: usize,
     pub source: Attachment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alternate_blob: Option<BlobHash>,
     pub state: AttachmentState,
     pub matches: Vec<AssetMatch>,
     pub binding: String,
+}
+
+impl AttachmentResolution {
+    pub fn inline_blob(&self) -> Option<BlobHash> {
+        self.source.blob.or(self.alternate_blob)
+    }
 }
 
 impl Reader<'_> {
@@ -150,14 +158,36 @@ impl Reader<'_> {
             unique(&mut asset.media_types);
             unique(&mut asset.declared_sizes);
         }
+        let captured_origin = match origin.as_str() {
+            "claude-design" => Some("claude-design"),
+            polylogue_sources::chatgpt::ORIGIN | polylogue_sources::browser_capture::ORIGIN
+                if message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN =>
+            {
+                Some(polylogue_sources::browser_capture::ORIGIN)
+            }
+            _ => None,
+        };
+        let alternate_blobs = match (identity, captured_origin) {
+            (Some(id), Some(capture)) if source.blob.is_none() && matches.is_empty() => {
+                captured_attachment_blobs(conn, message, capture, id, source.size)?
+            }
+            _ => BTreeSet::new(),
+        };
+        let alternate_blob = if alternate_blobs.len() == 1 {
+            alternate_blobs.first().copied()
+        } else {
+            None
+        };
         let state = match (candidate_count, matches.len()) {
+            _ if alternate_blobs.len() > 1 => AttachmentState::Ambiguous,
+            _ if alternate_blob.is_some() => AttachmentState::Available,
             (Some(2..), _) | (_, 2..) => AttachmentState::Ambiguous,
             (_, 1) => AttachmentState::Available,
             (Some(0), _) => AttachmentState::Unknown,
             (_, 0) if scopes.is_empty() || identity.is_none() => AttachmentState::Unknown,
             _ => AttachmentState::Unavailable,
         };
-        let binding = blake3::hash(&serde_json::to_vec(&(
+        let mut binding = serde_json::to_vec(&(
             message,
             block,
             attachment_index,
@@ -165,14 +195,17 @@ impl Reader<'_> {
             &source,
             &scopes,
             &matches,
-        ))?)
-        .to_hex()
-        .to_string();
+        ))?;
+        if !alternate_blobs.is_empty() {
+            binding.extend(serde_json::to_vec(&alternate_blobs)?);
+        }
+        let binding = blake3::hash(&binding).to_hex().to_string();
         Ok(AttachmentResolution {
             message: message.clone(),
             block,
             attachment_index,
             source,
+            alternate_blob,
             state,
             matches,
             binding,
@@ -199,6 +232,71 @@ impl Reader<'_> {
             )),
         }
     }
+}
+
+/// A current capture can preserve a body omitted by the displayed statement.
+/// Match the native file identity inside the same stated message and chat.
+/// Distinct bodies for that identity are ambiguous.
+fn captured_attachment_blobs(
+    conn: &Connection,
+    message: &MessageId,
+    captured_origin: &str,
+    source_id: &str,
+    size: Option<u64>,
+) -> Result<BTreeSet<BlobHash>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT other.input_pk, other.chain, other.message_id
+         FROM message shown JOIN session chat ON chat.pk = shown.session_pk
+         JOIN message_other_parse other ON other.message_pk = shown.pk
+         JOIN input_key source ON source.pk = other.input_pk
+         JOIN parse_state parsed ON parsed.input_pk = other.input_pk AND parsed.chain = other.chain
+         WHERE shown.id = ?1 AND chat.origin = ?2 AND source.origin = ?3
+           AND other.session_id = coalesce(shown.stated_session, chat.id)
+           AND other.message_id = coalesce(shown.stated_id, shown.id)
+           AND parsed.state = 'parsed'
+           AND other.chain = (SELECT revision.chain FROM inputs.revision revision
+                              WHERE revision.input = source.id ORDER BY revision.number DESC LIMIT 1)",
+    )?;
+    let versions = statement.query_map(
+        params![
+            message.to_string(),
+            message.origin().as_str(),
+            captured_origin
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let mut content = crate::content::Reader::default();
+    let mut blobs = BTreeSet::new();
+    for version in versions {
+        let (input, chain, id) = version?;
+        if let Some(parse) =
+            crate::writer::parses::read_parse(conn, &mut content, input, chain, &id)?
+        {
+            blobs.extend(
+                parse
+                    .message
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.attachments())
+                    .filter_map(|attachment| {
+                        if attachment.source_id.as_deref() == Some(source_id)
+                            && size.is_none_or(|size| attachment.size == Some(size))
+                        {
+                            attachment.blob
+                        } else {
+                            None
+                        }
+                    }),
+            );
+        }
+    }
+    Ok(blobs)
 }
 
 /// Another native export can supply the selected slot only when its current

@@ -14,6 +14,7 @@ publish.workspace = true
 "../../docs/agent-manual.md" = ["normal_cli_instructions_use_captured_harness_homes_and_remove_exactly"]
 
 [dependencies]
+hex.workspace = true
 crossbeam-channel.workspace = true
 command-surface = { workspace = true, features = ["runtime"] }
 schemars.workspace = true

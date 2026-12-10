@@ -66,7 +66,7 @@ pub enum Filter {
     },
     /// A reference to rows by their natural key (`block:…`, `message:a..b`).
     Rows {
-        reference: String,
+        reference: Box<polylogue_model::Reference>,
         span: Span,
     },
     /// A condition on a field of a related unit (`session.repo:x`).
@@ -655,22 +655,26 @@ impl Binder<'_> {
         }
     }
 
-    /// A reference where a condition stands. A `kind:value` reference goes
-    /// through [`Self::field`], which holds every reference form.
-    fn reference(&self, reference: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
-        // Membership in a saved result is designed and has no producer yet.
-        if reference.starts_with("in:result:") {
+    /// Bind a lexer-classified reference without treating its kind as a field.
+    fn reference(&self, text: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
+        if text.starts_with("in:result:") {
             return Err(not_built("in:result: conditions"));
         }
-        if reference.starts_with("http") {
+        if text.starts_with('@') {
+            return Err(QueryError::Invalid {
+                message: "@N requires an interactive listing context".into(),
+                position: span.start,
+            });
+        }
+        if text.starts_with("http://") || text.starts_with("https://") {
             let invalid = || QueryError::Invalid {
-                message: format!("{reference} is not a conversation URL Polylogue recognizes"),
+                message: format!("{text} is not a conversation URL Polylogue recognizes"),
                 position: span.start,
             };
             let parsed = self
                 .provider_catalog
                 .ok_or_else(invalid)?
-                .read_url(reference)
+                .read_url(text)
                 .map_err(|_| invalid())?;
             let references::Target::Object(object) = parsed.target() else {
                 return Err(invalid());
@@ -679,24 +683,55 @@ impl Binder<'_> {
                 return Err(invalid());
             }
             let session = polylogue_model::SessionId::parse(object.id()).map_err(|_| invalid())?;
-            // A conversation page fragment selects its browser view; other
-            // session selection keeps naming the complete physical session.
-            Ok(Filter::Session {
+            return Ok(Filter::Session {
                 id: session.to_string(),
                 span,
-            })
-        } else if reference.starts_with('@') {
-            Err(QueryError::Invalid {
-                message: "@N requires an interactive listing context".into(),
-                position: span.start,
-            })
-        } else if let Some((field, text)) = reference.split_once(':') {
-            self.field(unit, field, Comparison::Match(Value::scalar(text)), span)
-        } else {
-            Ok(Filter::SessionWord {
-                word: reference.into(),
+            });
+        }
+        let Some((prefix, body)) = references::local::split(text) else {
+            return Ok(Filter::SessionWord {
+                word: text.into(),
                 span,
-            })
+            });
+        };
+        if (prefix == "event" && unit == Unit::Deliveries)
+            || (prefix == "page" && fields::lookup(unit, prefix).is_some())
+        {
+            return self.field(unit, prefix, Comparison::Match(Value::scalar(body)), span);
+        }
+        let reference = polylogue_model::Reference::parse_with_origins(text, |prefix| {
+            self.origins.iter().any(|origin| origin == prefix)
+        })
+        .map_err(|error| QueryError::Invalid {
+            message: error.to_string(),
+            position: span.start,
+        })?;
+        self.address(reference, span)
+    }
+
+    fn address(
+        &self,
+        reference: polylogue_model::Reference,
+        span: Span,
+    ) -> Result<Filter, QueryError> {
+        use polylogue_model::Reference;
+        match reference {
+            Reference::Session(id) => Ok(Filter::Session { id: id.to_string(), span }),
+            Reference::Message(_) | Reference::MessageRange { .. } | Reference::Block { .. }
+            | Reference::Document(_) | Reference::Event(_) | Reference::Span { .. }
+            | Reference::Annotation(_) | Reference::Delivery(_) | Reference::ToolCall(..)
+            | Reference::Alternate { .. } => Ok(Filter::Rows { reference: Box::new(reference), span }),
+            Reference::Request(_) => Err(not_built("accepted request objects have no query row-domain producer")),
+            Reference::Run(_) => Err(not_built("run references require their acknowledged execution binding")),
+            Reference::Page(_) => Err(not_built(
+                "a page: reference as a condition (read the page with `page:NAME read`, or list it with `pages where name:NAME`)",
+            )),
+            Reference::File { .. } => Err(not_built("file:<path>@<commit> references (commits are not a unit yet)")),
+            Reference::Result { .. } => Err(QueryError::Invalid {
+                message: "result:<id> is a source: start the query with it (`result:<id> | count`); it cannot be a condition".into(),
+                position: span.start,
+            }),
+            _ => Err(not_built("this reference as a query condition")),
         }
     }
 
@@ -711,72 +746,47 @@ impl Binder<'_> {
     ) -> Result<Filter, QueryError> {
         let lower = field.to_ascii_lowercase();
         if let Comparison::Match(Value::Scalar { text, .. }) = &comparison {
-            let rows = |reference: String| Filter::Rows { reference, span };
-            // `tool:<session>#<call id>` names one call; a tool's name has no `#`.
-            if lower == "tool"
-                && matches!(
-                    polylogue_model::Reference::parse(&format!("tool:{text}")),
-                    Ok(polylogue_model::Reference::ToolCall(..))
-                )
-            {
-                return Ok(rows(format!("tool:{text}")));
-            }
-            if (lower == "event" && unit != Unit::Deliveries)
-                || matches!(
-                    lower.as_str(),
-                    "block" | "document" | "span" | "annotation" | "delivery"
-                )
-            {
-                return Ok(rows(format!("{lower}:{text}")));
-            }
-            let invalid = |error: String| QueryError::Invalid {
-                message: error,
-                position: span.start,
-            };
-            if lower == "request" && fields::lookup(unit, &lower).is_none() {
-                polylogue_model::Reference::parse(&format!("request:{text}"))
-                    .map_err(|error| invalid(error.to_string()))?;
-                return Err(not_built(
-                    "accepted request objects have no query row-domain producer",
-                ));
-            }
-            if lower == "run" {
-                polylogue_model::RunId::parse(text).map_err(|error| invalid(error.to_string()))?;
-                return Err(not_built(
-                    "run references require their acknowledged execution binding",
-                ));
-            }
+            use polylogue_model::ReferenceKind as Kind;
+            let kind = Kind::from_name(&lower);
             if self.origins.contains(&lower) {
-                return Ok(Filter::Session {
-                    id: format!("{lower}:{text}"),
-                    span,
-                });
+                return self.reference(&format!("{lower}:{text}"), unit, span);
             }
-            match lower.as_str() {
-                "session" => {
+            match kind {
+                // A session field can hold an unqualified ID or prefix.
+                Some(Kind::Session) => {
                     return Ok(Filter::Session {
                         id: text.clone(),
                         span,
                     });
                 }
-                "message" => return Ok(rows(format!("message:{text}"))),
-                "result" => {
-                    return Err(invalid(
-                        "result:<id> is a source: start the query with it \
-                         (`result:<id> | count`); it cannot be a condition"
-                            .into(),
-                    ));
-                }
-                // Slots and links have a field of this name.
-                "page" if fields::lookup(unit, &lower).is_none() => {
-                    return Err(not_built(
-                        "a page: reference as a condition (read the page with `page:NAME read`, or list it with `pages where name:NAME`)",
-                    ));
-                }
-                "file" => {
+                Some(Kind::Event) if unit == Unit::Deliveries => {}
+                Some(Kind::Alternate | Kind::Request | Kind::Page)
+                    if fields::lookup(unit, &lower).is_some() => {}
+                // Tool names are ordinary field values. A full call reference
+                // has a key after its session address.
+                Some(Kind::Tool) if !text.contains('#') => {}
+                Some(Kind::File) if !text.contains('@') => {
                     return Err(not_built(
                         "file:<path>@<commit> references (commits are not a unit yet)",
                     ));
+                }
+                Some(
+                    Kind::Message
+                    | Kind::Block
+                    | Kind::Document
+                    | Kind::Event
+                    | Kind::Span
+                    | Kind::Annotation
+                    | Kind::Alternate
+                    | Kind::Delivery
+                    | Kind::Request
+                    | Kind::Run
+                    | Kind::Result
+                    | Kind::Page
+                    | Kind::File
+                    | Kind::Tool,
+                ) => {
+                    return self.reference(&format!("{lower}:{text}"), unit, span);
                 }
                 _ => {}
             }

@@ -13,9 +13,13 @@ fn one(conn: &Connection, sql: &str, parameters: &[&str]) -> Option<String> {
 fn stored_references_are_read_by_the_one_parser() {
     let conn = Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
+    let kind = "SELECT pl_reference_kind(?1)";
     let message = "SELECT pl_reference_message(?1)";
     let session = "SELECT pl_reference_session(?1)";
     for (sql, reference, part) in [
+        (kind, "span:annotation:r%23@v%23#c=0-1", Some("span")),
+        (kind, "message:codex:a..codex:b", Some("message")),
+        (kind, "block:codex:m#bad", None),
         (message, "message:codex:a%2E.b", Some("codex:a..b")),
         (
             message,
@@ -29,6 +33,7 @@ fn stored_references_are_read_by_the_one_parser() {
             Some("openai-chat:conv#3"),
         ),
         (message, "session:codex:s", None),
+        (message, "span:span:message:codex:m#b=0-1#b=0-1", None),
         (message, "not a reference", None),
         (session, "session:ai-studio:a#b", Some("ai-studio:a#b")),
         (

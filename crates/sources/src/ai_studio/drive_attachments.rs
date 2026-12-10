@@ -105,9 +105,9 @@ impl AssetBody {
             .join(&self.prompt.id)
             .join(body_key(self.prompt.hash, self.prompt.size))
             .join(&self.id)
-            .join(polylogue_model::hex(self.prompt.revision.as_bytes()))
-            .join(polylogue_model::hex(self.version.as_bytes()))
-            .join(polylogue_model::hex(self.mime.as_bytes()))
+            .join(hex::encode(self.prompt.revision.as_bytes()))
+            .join(hex::encode(self.version.as_bytes()))
+            .join(hex::encode(self.mime.as_bytes()))
             .join(format!("{}.body", body_key(self.hash, self.size)))
     }
 }

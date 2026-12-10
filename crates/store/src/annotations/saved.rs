@@ -447,9 +447,15 @@ impl crate::Reader<'_> {
         let hashes = queries
             .iter()
             .map(|query| {
-                query.strip_prefix("query:").ok_or_else(|| {
-                    StoreError::stored_data(format!("dependent {query} is not a query identity"))
-                })
+                Reference::parse(query)
+                    .ok()
+                    .and_then(|reference| reference.query_id())
+                    .map(|id| id.to_string())
+                    .ok_or_else(|| {
+                        StoreError::stored_data(format!(
+                            "dependent {query} is not a query identity"
+                        ))
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
         let conn = self.conn()?;

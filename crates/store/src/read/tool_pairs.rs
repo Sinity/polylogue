@@ -41,7 +41,7 @@ pub(super) fn call_source(
             reference: Reference::ToolCall(session.clone(), call.into()).to_string(),
             candidates: rows
                 .into_iter()
-                .map(|row: CallSource| format!("message:{}", row.message))
+                .map(|row: CallSource| polylogue_model::message_reference(&row.message.to_string()))
                 .collect(),
         });
     }

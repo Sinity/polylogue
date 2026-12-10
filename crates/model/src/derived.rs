@@ -3,11 +3,9 @@ use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Validity {
+enum Validity {
     Exact,
     Parameterized,
-    Extracted,
-    Judged,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -27,7 +25,7 @@ pub struct Construct {
     pub denominator: Option<&'static str>,
     pub unknown: &'static str,
     pub parameters: &'static [Parameter],
-    pub validity: Validity,
+    validity: Validity,
     pub tests: &'static [&'static str],
     pub figures: &'static [&'static str],
 }

@@ -1,24 +1,71 @@
 //! Natural archive addresses. Parsing does not read an archive or resolve a
 //! shorthand; an address may name a target that has not arrived yet.
 pub mod annotation_revisions;
-mod escape;
 mod span;
 pub use span::{
-    SpanBounds, SpanError, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, TextSpanPiece,
-    span_bodies, text_body,
+    SpanBounds, SpanError, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, text_body,
 };
 
 use crate::{DocumentId, IdError, MessageId, RunId, SessionId};
-use escape::Part;
+use references::local::{self, Body, Form, KeySeparator};
+pub use references::selector::TextUnit as SpanUnit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::fmt;
 
 stored_names! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub enum SpanUnit {
-        Bytes => "b",
-        CodePoints => "c",
-        Utf16 => "u16",
+    /// Polylogue's reference vocabulary and the kinds visible to callers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ReferenceKind {
+        Session => "session",
+        Message => "message",
+        Block => "block",
+        Tool => "tool",
+        Document => "document",
+        Event => "event",
+        Run => "run",
+        Request => "request",
+        Attachment => "attachment",
+        Annotation => "annotation",
+        Alternate => "alternate",
+        Page => "page",
+        Role => "role",
+        Query => "query",
+        Result => "result",
+        Delivery => "delivery",
+        File => "file",
+        Repo => "repo",
+        Cwd => "cwd",
+        Url => "url",
+        Sinex => "sinex",
+        Span => "span",
+    }
+}
+
+impl ReferenceKind {
+    fn local_form(self) -> Option<Form> {
+        Some(match self {
+            Self::Session
+            | Self::Document
+            | Self::Event
+            | Self::Run
+            | Self::Request
+            | Self::Delivery
+            | Self::Repo
+            | Self::Cwd => Form::Literal,
+            Self::Message => Form::Range,
+            Self::Block => Form::Ordinal,
+            Self::Tool => Form::Key(KeySeparator::Hash),
+            Self::Attachment => Form::OrdinalPair,
+            Self::Annotation | Self::Page | Self::Role => Form::Revision,
+            Self::Alternate => Form::RevisionPart,
+            Self::Query => Form::Invocation,
+            Self::Result => Form::ResultRow,
+            Self::File => Form::Key(KeySeparator::At),
+            Self::Url => Form::AbsoluteUrl,
+            Self::Span => Form::Span,
+            Self::Sinex => return None,
+        })
     }
 }
 
@@ -37,12 +84,7 @@ impl RevisionReference {
 }
 impl fmt::Display for RevisionReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        escape::write(f, &self.root, Part::Root)?;
-        if let Some(revision) = &self.revision {
-            f.write_str("@")?;
-            escape::write(f, revision, Part::Revision)?;
-        }
-        Ok(())
+        self.body(None).fmt(f)
     }
 }
 
@@ -145,248 +187,258 @@ impl Reference {
             .ok()
             .map(|hash| query_language::identity::QueryId(hash.0))
     }
-    /// Parse a reference, as written by a person or an agent or as stored.
-    ///
-    /// A part followed by a separator escapes it (docs/references.md#escapes), so a form
-    /// splits at its first literal separator. `block:`, `attachment:` and
-    /// `span:` end in numbers after their last `#` and split there, so what
-    /// comes before needs no escape.
-    pub fn parse(text: &str) -> Result<Self, ReferenceError> {
-        let (kind, rest) = text
-            .split_once(':')
-            .ok_or_else(|| ReferenceError::NoKind(text.into()))?;
-        let invalid = |why| ReferenceError::Invalid(text.into(), why);
-        let nonempty = |value: &str| {
-            if value.is_empty() {
-                Err(ReferenceError::Incomplete(text.into()))
-            } else {
-                Ok(value.to_owned())
-            }
-        };
-        let id = |error| ReferenceError::Id(text.into(), error);
-        let number = |value: &str| -> Result<u64, ReferenceError> {
-            if value.is_empty()
-                || !value.bytes().all(|v| v.is_ascii_digit())
-                || (value.len() > 1 && value.starts_with('0'))
-            {
-                return Err(invalid("expected a nonnegative integer"));
-            }
-            value
-                .parse()
-                .map_err(|_| invalid("integer is out of range"))
-        };
-        // An escaped part, read; nonempty as written.
-        let part = |value: &str| -> Result<String, ReferenceError> {
-            nonempty(value)?;
-            escape::read(value)
-                .map(|value| value.into_owned())
-                .map_err(|_| invalid("escapes do not decode to UTF-8 text"))
-        };
-        let message = |value: &str| -> Result<MessageId, ReferenceError> {
-            MessageId::parse(&part(value)?).map_err(id)
-        };
-        let revision = |value: &str| -> Result<RevisionReference, ReferenceError> {
-            let (root, revision) = match value.split_once('@') {
-                Some((root, revision)) => (part(root)?, Some(part(revision)?)),
-                None => (part(value)?, None),
-            };
-            Ok(RevisionReference { root, revision })
-        };
-        Ok(match kind {
-            "session" => Self::Session(SessionId::parse(rest).map_err(id)?),
-            "message" => {
-                if let Some((first, last)) = rest.split_once("..") {
-                    Self::MessageRange {
-                        first: message(first)?,
-                        last: message(last)?,
-                    }
-                } else {
-                    Self::Message(message(rest)?)
-                }
-            }
-            "block" => {
-                let (message, n) = rest
-                    .rsplit_once('#')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                Self::Block {
-                    message: MessageId::parse(message).map_err(id)?,
-                    n: number(n)?,
-                }
-            }
-            "tool" => {
-                let (session, call) = rest
-                    .split_once('#')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                Self::ToolCall(
-                    SessionId::parse(&part(session)?).map_err(id)?,
-                    nonempty(call)?,
-                )
-            }
-            "document" => Self::Document(DocumentId::parse(rest).map_err(id)?),
-            "event" => Self::Event(nonempty(rest)?),
-            "run" => Self::Run(RunId::parse(rest).map_err(id)?),
-            "request" => Self::Request(nonempty(rest)?),
-            "attachment" => {
-                let (message, place) = rest
-                    .rsplit_once('#')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                let (block, attachment) = match place.split_once('.') {
-                    Some((block, attachment)) => (number(block)?, number(attachment)?),
-                    None => (number(place)?, 0),
-                };
-                Self::Attachment {
-                    message: MessageId::parse(message).map_err(id)?,
-                    block,
-                    attachment,
-                }
-            }
-            "annotation" => Self::Annotation(revision(rest)?),
-            "alternate" => {
-                let (reference, n) = match rest.split_once('#') {
-                    Some((reference, n)) => (reference, Some(number(n)?)),
-                    None => (rest, None),
-                };
-                Self::Alternate {
-                    revision: revision(reference)?,
-                    part: n,
-                }
-            }
-            "page" => Self::Page(revision(rest)?),
-            "role" => Self::Role(revision(rest)?),
-            "query" => {
-                let mut parameters = Vec::new();
-                let key = if let Some((key, args)) = rest.split_once('(') {
-                    let args = args
-                        .strip_suffix(')')
-                        .ok_or_else(|| invalid("query parameters need a closing parenthesis"))?;
-                    if args.is_empty() {
-                        return Err(invalid("query parameter list is empty"));
-                    }
-                    for arg in args.split(',') {
-                        let (name, value) = arg
-                            .split_once('=')
-                            .ok_or_else(|| invalid("query parameter needs a name and value"))?;
-                        let name = part(name)?;
-                        if parameters.iter().any(|(existing, _)| existing == &name) {
-                            return Err(invalid("query parameter is repeated"));
-                        }
-                        parameters.push((name, part(value)?));
-                    }
-                    part(key)?
-                } else {
-                    part(rest)?
-                };
-                Self::Query { key, parameters }
-            }
-            "result" => {
-                let (value, row) = match rest.split_once('#') {
-                    Some((value, row)) => (value, Some(number(row)?)),
-                    None => (rest, None),
-                };
-                Self::Result {
-                    id: part(value)?,
-                    row,
-                }
-            }
-            "delivery" => Self::Delivery(nonempty(rest)?),
-            "file" => {
-                let (path, commit) = rest
-                    .split_once('@')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                Self::File {
-                    path: part(path)?,
-                    commit: nonempty(commit)?,
-                }
-            }
-            "repo" => Self::Repo(nonempty(rest)?),
-            "cwd" => Self::Cwd(nonempty(rest)?),
-            "url" => {
-                let (scheme, _) = rest
-                    .split_once(':')
-                    .ok_or_else(|| invalid("URL must be absolute"))?;
-                if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                    || !scheme
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-                {
-                    return Err(invalid("URL scheme is invalid"));
-                }
-                Self::Url(rest.to_owned())
-            }
-            "sinex" => sinex_reference(text)?,
-            kind if SINEX_LOCAL_KINDS.contains(&kind) => {
-                return Err(ReferenceError::SinexLocal {
-                    text: text.into(),
-                    global: format!("sinex:{kind}/{rest}"),
-                });
-            }
-            "span" => {
-                let (container, range) = rest
-                    .rsplit_once('#')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                let (unit, range) = range
-                    .split_once('=')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                let unit = SpanUnit::from_name(unit).ok_or_else(|| invalid("unknown span unit"))?;
-                let (start, end) = range
-                    .split_once('-')
-                    .ok_or_else(|| ReferenceError::Incomplete(text.into()))?;
-                let (start, end) = (number(start)?, number(end)?);
-                if start > end {
-                    return Err(invalid("span end precedes its start"));
-                }
-                let container = Box::new(Self::parse(container)?);
-                if !matches!(
-                    container.as_ref(),
-                    Self::Message(_)
-                        | Self::Document(_)
-                        | Self::Block { .. }
-                        | Self::ToolCall(..)
-                        | Self::Annotation(RevisionReference {
-                            revision: Some(_),
-                            ..
-                        })
-                        | Self::Alternate {
-                            revision: RevisionReference {
-                                revision: Some(_),
-                                ..
-                            },
-                            part: Some(_),
-                            ..
-                        }
-                ) {
-                    return Err(invalid(
-                        "span container must be a message, document, block, tool call, exact annotation or exact alternate part",
-                    ));
-                }
-                Self::Span {
-                    container,
-                    unit,
-                    start,
-                    end,
-                }
-            }
-            _ => return Err(ReferenceError::UnknownKind(text.into())),
-        })
+    /// Classify a written prefix without resolving its body. Query fields
+    /// with the same name are disambiguated by the query catalog and row unit.
+    pub fn written_kind(
+        text: &str,
+        declared_origin: impl FnOnce(&str) -> bool,
+    ) -> Option<ReferenceKind> {
+        let (prefix, _) = local::split(text)?;
+        ReferenceKind::from_name(prefix)
+            .or_else(|| declared_origin(prefix).then_some(ReferenceKind::Session))
     }
-    /// Parse a reference as written, including session shorthand for a declared origin.
+
+    /// Parse a natural archive address without looking it up.
+    pub fn parse(text: &str) -> Result<Self, ReferenceError> {
+        Self::parse_with_origins(text, |_| false)
+    }
+
+    /// In selection contexts a declared origin also supplies a short session
+    /// form. An origin's native ID remains literal, including percent escapes.
     pub fn parse_with_origins(
         text: &str,
         declared_origin: impl FnOnce(&str) -> bool,
     ) -> Result<Self, ReferenceError> {
-        Self::parse(text).or_else(|error| {
-            if matches!(&error, ReferenceError::UnknownKind(_))
-                && text
-                    .split_once(':')
-                    .is_some_and(|(origin, _)| declared_origin(origin))
-            {
-                SessionId::parse(text)
-                    .map(Self::Session)
-                    .map_err(|error| ReferenceError::Id(text.into(), error))
-            } else {
-                Err(error)
+        let (prefix, tail) =
+            local::split(text).ok_or_else(|| ReferenceError::NoKind(text.into()))?;
+        if let Some(kind) = ReferenceKind::from_name(prefix) {
+            return Self::from_local(text, kind, tail);
+        }
+        if SINEX_LOCAL_KINDS.contains(&prefix) {
+            return Err(ReferenceError::SinexLocal {
+                text: text.into(),
+                global: format!("sinex:{prefix}/{tail}"),
+            });
+        }
+        if declared_origin(prefix) {
+            return SessionId::parse(text)
+                .map(Self::Session)
+                .map_err(|error| ReferenceError::Id(text.into(), error));
+        }
+        Err(ReferenceError::UnknownKind(text.into()))
+    }
+
+    fn from_local(text: &str, kind: ReferenceKind, tail: &str) -> Result<Self, ReferenceError> {
+        use ReferenceKind as Kind;
+        let Some(form) = kind.local_form() else {
+            return sinex_reference(text);
+        };
+        let syntax = |error| match error {
+            local::Error::Incomplete => ReferenceError::Incomplete(text.into()),
+            local::Error::Invalid(why) => ReferenceError::Invalid(text.into(), why),
+        };
+        let id_error = |error| ReferenceError::Id(text.into(), error);
+        let message = |id: &str| MessageId::parse(id).map_err(id_error);
+        let revision = |root: Cow<'_, str>, revision: Option<Cow<'_, str>>| RevisionReference {
+            root: root.into_owned(),
+            revision: revision.map(Cow::into_owned),
+        };
+        Ok(match (kind, form.parse(tail).map_err(syntax)?) {
+            (Kind::Session, Body::Literal(id)) => {
+                Self::Session(SessionId::parse(&id).map_err(id_error)?)
             }
+            (Kind::Message, Body::Range { first, last: None }) => Self::Message(message(&first)?),
+            (
+                Kind::Message,
+                Body::Range {
+                    first,
+                    last: Some(last),
+                },
+            ) => Self::MessageRange {
+                first: message(&first)?,
+                last: message(&last)?,
+            },
+            (Kind::Block, Body::Ordinal { id, n }) => Self::Block {
+                message: message(&id)?,
+                n,
+            },
+            (Kind::Tool, Body::Key { id, key, .. }) => {
+                Self::ToolCall(SessionId::parse(&id).map_err(id_error)?, key.into_owned())
+            }
+            (Kind::Document, Body::Literal(id)) => {
+                Self::Document(DocumentId::parse(&id).map_err(id_error)?)
+            }
+            (Kind::Run, Body::Literal(id)) => Self::Run(RunId::parse(&id).map_err(id_error)?),
+            (
+                Kind::Event | Kind::Request | Kind::Delivery | Kind::Repo | Kind::Cwd,
+                Body::Literal(id),
+            ) => {
+                local::nonempty(&id).map_err(syntax)?;
+                let id = id.into_owned();
+                match kind {
+                    Kind::Event => Self::Event(id),
+                    Kind::Request => Self::Request(id),
+                    Kind::Delivery => Self::Delivery(id),
+                    Kind::Repo => Self::Repo(id),
+                    Kind::Cwd => Self::Cwd(id),
+                    _ => unreachable!(),
+                }
+            }
+            (Kind::Attachment, Body::OrdinalPair { id, first, second }) => Self::Attachment {
+                message: message(&id)?,
+                block: first,
+                attachment: second,
+            },
+            (
+                Kind::Annotation,
+                Body::Revision {
+                    root,
+                    revision: version,
+                    ..
+                },
+            ) => Self::Annotation(revision(root, version)),
+            (
+                Kind::Alternate,
+                Body::Revision {
+                    root,
+                    revision: version,
+                    part,
+                },
+            ) => Self::Alternate {
+                revision: revision(root, version),
+                part,
+            },
+            (
+                Kind::Page,
+                Body::Revision {
+                    root,
+                    revision: version,
+                    ..
+                },
+            ) => Self::Page(revision(root, version)),
+            (
+                Kind::Role,
+                Body::Revision {
+                    root,
+                    revision: version,
+                    ..
+                },
+            ) => Self::Role(revision(root, version)),
+            (Kind::Query, Body::Invocation { key, parameters }) => Self::Query {
+                key: key.into_owned(),
+                parameters: parameters
+                    .into_iter()
+                    .map(|(name, value)| (name.into_owned(), value.into_owned()))
+                    .collect(),
+            },
+            (Kind::Result, Body::ResultRow { id, row }) => Self::Result {
+                id: id.into_owned(),
+                row,
+            },
+            (Kind::File, Body::Key { id, key, .. }) => Self::File {
+                path: id.into_owned(),
+                commit: key.into_owned(),
+            },
+            (Kind::Url, Body::Literal(url)) => Self::Url(url.into_owned()),
+            (
+                Kind::Span,
+                Body::Span {
+                    container,
+                    unit,
+                    start,
+                    end,
+                },
+            ) => Self::Span {
+                container: Box::new(Self::span_container(text, &container)?),
+                unit,
+                start,
+                end,
+            },
+            _ => unreachable!("local form for {}", kind.as_str()),
         })
+    }
+
+    fn span_container(text: &str, container: &str) -> Result<Self, ReferenceError> {
+        let invalid = || {
+            ReferenceError::Invalid(
+                text.into(),
+                "span container must be a message, document, block, tool call, exact annotation or exact alternate part",
+            )
+        };
+        let (prefix, tail) = local::split(container).ok_or_else(invalid)?;
+        // Decide which kinds can supply text before parsing the inner address.
+        let kind = ReferenceKind::from_name(prefix).ok_or_else(invalid)?;
+        if !matches!(
+            kind,
+            ReferenceKind::Message
+                | ReferenceKind::Document
+                | ReferenceKind::Block
+                | ReferenceKind::Tool
+                | ReferenceKind::Annotation
+                | ReferenceKind::Alternate
+        ) {
+            return Err(invalid());
+        }
+        let reference = Self::from_local(container, kind, tail)?;
+        match reference {
+            Self::Message(_)
+            | Self::Document(_)
+            | Self::Block { .. }
+            | Self::ToolCall(..)
+            | Self::Annotation(RevisionReference {
+                revision: Some(_), ..
+            })
+            | Self::Alternate {
+                revision:
+                    RevisionReference {
+                        revision: Some(_), ..
+                    },
+                part: Some(_),
+            } => Ok(reference),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub fn kind(&self) -> ReferenceKind {
+        use ReferenceKind as Kind;
+        match self {
+            Self::Session(_) => Kind::Session,
+            Self::Message(_) | Self::MessageRange { .. } => Kind::Message,
+            Self::Block { .. } => Kind::Block,
+            Self::ToolCall(..) => Kind::Tool,
+            Self::Document(_) => Kind::Document,
+            Self::Event(_) => Kind::Event,
+            Self::Run(_) => Kind::Run,
+            Self::Request(_) => Kind::Request,
+            Self::Attachment { .. } => Kind::Attachment,
+            Self::Annotation(_) => Kind::Annotation,
+            Self::Alternate { .. } => Kind::Alternate,
+            Self::Page(_) => Kind::Page,
+            Self::Role(_) => Kind::Role,
+            Self::Query { .. } => Kind::Query,
+            Self::Result { .. } => Kind::Result,
+            Self::Delivery(_) => Kind::Delivery,
+            Self::File { .. } => Kind::File,
+            Self::Repo(_) => Kind::Repo,
+            Self::Cwd(_) => Kind::Cwd,
+            Self::Url(_) => Kind::Url,
+            Self::Sinex(_) => Kind::Sinex,
+            Self::Span { .. } => Kind::Span,
+        }
+    }
+
+    /// Kept result selections use the query language's literal identity and
+    /// the immutable stored row order.
+    pub fn selection_text(&self) -> String {
+        if let Self::Result { id, row } = self {
+            let source =
+                query_language::format::result_source(id, query_language::ast::ResultPart::Rows);
+            return match row {
+                Some(row) => format!("{source} | offset {row} | limit 1"),
+                None => source,
+            };
+        }
+        self.to_string()
     }
 
     /// The direct container named by this address. Message/session membership
@@ -429,97 +481,103 @@ impl Reference {
         }
     }
 }
+impl RevisionReference {
+    fn body(&self, part: Option<u64>) -> Body<'_> {
+        Body::Revision {
+            root: self.root.as_str().into(),
+            revision: self.revision.as_deref().map(Cow::Borrowed),
+            part,
+        }
+    }
+}
+
 impl fmt::Display for Reference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Session(id) => write!(f, "session:{id}"),
-            Self::Message(id) => f.write_str(&message_reference(&id.to_string())),
-            Self::MessageRange { first, last } => {
-                f.write_str("message:")?;
-                escape::write(f, &first.to_string(), Part::Message)?;
-                f.write_str("..")?;
-                escape::write(f, &last.to_string(), Part::Message)
-            }
-            Self::Block { message, n } => write!(f, "block:{message}#{n}"),
-            Self::ToolCall(session, call) => {
-                f.write_str("tool:")?;
-                escape::write(f, &session.to_string(), Part::ToolSession)?;
-                write!(f, "#{call}")
-            }
-            Self::Document(id) => write!(f, "document:{id}"),
-            Self::Event(id) => write!(f, "event:{id}"),
-            Self::Run(id) => write!(f, "run:{id}"),
-            Self::Request(id) => write!(f, "request:{id}"),
-            Self::Attachment {
-                message,
-                block,
-                attachment: 0,
-            } => write!(f, "attachment:{message}#{block}"),
+        let body = match self {
+            Self::Session(id) => Body::Literal(id.to_string().into()),
+            Self::Message(id) => Body::Range {
+                first: id.to_string().into(),
+                last: None,
+            },
+            Self::MessageRange { first, last } => Body::Range {
+                first: first.to_string().into(),
+                last: Some(last.to_string().into()),
+            },
+            Self::Block { message, n } => Body::Ordinal {
+                id: message.to_string().into(),
+                n: *n,
+            },
+            Self::ToolCall(session, call) => Body::Key {
+                id: session.to_string().into(),
+                key: call.as_str().into(),
+                separator: KeySeparator::Hash,
+            },
+            Self::Document(id) => Body::Literal(id.to_string().into()),
+            Self::Run(id) => Body::Literal(id.as_str().into()),
+            Self::Event(id)
+            | Self::Request(id)
+            | Self::Delivery(id)
+            | Self::Repo(id)
+            | Self::Cwd(id)
+            | Self::Url(id) => Body::Literal(id.as_str().into()),
             Self::Attachment {
                 message,
                 block,
                 attachment,
-            } => write!(f, "attachment:{message}#{block}.{attachment}"),
-            Self::Annotation(revision) => write!(f, "annotation:{revision}"),
-            Self::Alternate { revision, part } => {
-                write!(f, "alternate:{revision}")?;
-                if let Some(n) = part {
-                    write!(f, "#{n}")?;
-                }
-                Ok(())
+            } => Body::OrdinalPair {
+                id: message.to_string().into(),
+                first: *block,
+                second: *attachment,
+            },
+            Self::Annotation(revision) | Self::Page(revision) | Self::Role(revision) => {
+                revision.body(None)
             }
-            Self::Page(revision) => write!(f, "page:{revision}"),
-            Self::Role(revision) => write!(f, "role:{revision}"),
-            Self::Query { key, parameters } => {
-                f.write_str("query:")?;
-                escape::write(f, key, Part::QueryKey)?;
-                if !parameters.is_empty() {
-                    f.write_str("(")?;
-                    for (n, (name, value)) in parameters.iter().enumerate() {
-                        if n > 0 {
-                            f.write_str(",")?;
-                        }
-                        escape::write(f, name, Part::ParameterName)?;
-                        f.write_str("=")?;
-                        escape::write(f, value, Part::ParameterValue)?;
-                    }
-                    f.write_str(")")?;
-                }
-                Ok(())
-            }
-            Self::Result { id, row } => {
-                f.write_str("result:")?;
-                escape::write(f, id, Part::Result)?;
-                if let Some(n) = row {
-                    write!(f, "#{n}")?;
-                }
-                Ok(())
-            }
-            Self::Delivery(id) => write!(f, "delivery:{id}"),
-            Self::File { path, commit } => {
-                f.write_str("file:")?;
-                escape::write(f, path, Part::FilePath)?;
-                write!(f, "@{commit}")
-            }
-            Self::Repo(value) => write!(f, "repo:{value}"),
-            Self::Cwd(value) => write!(f, "cwd:{value}"),
-            Self::Url(value) => write!(f, "url:{value}"),
-            Self::Sinex(object) => references::Reference::object(object.clone()).fmt(f),
+            Self::Alternate { revision, part } => revision.body(*part),
+            Self::Query { key, parameters } => Body::Invocation {
+                key: key.as_str().into(),
+                parameters: parameters
+                    .iter()
+                    .map(|(name, value)| (name.as_str().into(), value.as_str().into()))
+                    .collect(),
+            },
+            Self::Result { id, row } => Body::ResultRow {
+                id: id.as_str().into(),
+                row: *row,
+            },
+            Self::File { path, commit } => Body::Key {
+                id: path.as_str().into(),
+                key: commit.as_str().into(),
+                separator: KeySeparator::At,
+            },
+            Self::Sinex(object) => return references::Reference::object(object.clone()).fmt(f),
             Self::Span {
                 container,
                 unit,
                 start,
                 end,
-            } => write!(f, "span:{container}#{}={start}-{end}", unit.as_str()),
-        }
+            } => Body::Span {
+                container: container.to_string().into(),
+                unit: *unit,
+                start: *start,
+                end: *end,
+            },
+        };
+        local::written(self.kind().as_str(), body).fmt(f)
     }
 }
-/// `message:<id>` for a stored message ID, as [`Reference::Message`] prints it.
+
+/// Format a stored message ID from a raw column without resolving it.
 pub fn message_reference(id: &str) -> String {
-    let mut text = String::from("message:");
-    escape::write(&mut text, id, Part::Message).expect("writing to a String does not fail");
-    text
+    local::written(
+        ReferenceKind::Message.as_str(),
+        Body::Range {
+            first: id.into(),
+            last: None,
+        },
+    )
+    .to_string()
 }
+
 /// Whole objects leave revisions and positions for the Sinex reader to resolve.
 fn sinex_reference(text: &str) -> Result<Reference, ReferenceError> {
     let parsed = references::Reference::parse(text)

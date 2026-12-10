@@ -1980,6 +1980,155 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
 }
 
 #[test]
+fn resume_candidates_page_past_limit_at_family_tips() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let sources = home.join(".claude/projects/-resume");
+    let work = root.join("work with spaces");
+    let elsewhere = root.join("elsewhere");
+    for path in [&sources, &work, &elsewhere] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let write = |id: &str, cwd: &Path, minute: usize, predecessor: Option<&str>| {
+        let mut event: serde_json::Value =
+            serde_json::from_str(&line(id, id, "resume candidate")).unwrap();
+        event["cwd"] = serde_json::json!(cwd);
+        event["timestamp"] = serde_json::json!(format!("2026-03-01T10:{minute:02}:00Z"));
+        if let Some(parent) = predecessor {
+            event["resumeSessionId"] = serde_json::json!(parent);
+        }
+        std::fs::write(sources.join(format!("{id}.jsonl")), format!("{event}\n")).unwrap();
+    };
+    for index in 0..13 {
+        write(&format!("candidate-{index:02}"), &work, index, None);
+    }
+    write("original", &work, 20, None);
+    write("matching-branch", &work, 25, Some("original"));
+    write("tip", &elsewhere, 30, Some("original"));
+    write("caller-start", &work, 22, None);
+    write("caller-tip", &work, 31, Some("caller-start"));
+
+    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
+    let _daemon = start_daemon(&env);
+    wait_status(&env, |status| {
+        status["store"]["messages"] == 18 && status["caught_up"] == true
+    });
+    let mut output = command(&env)
+        .current_dir(&work)
+        .args(["--json", "resume", "--cwd"])
+        .arg(&work)
+        .args(["--for", "claude-code:caller-tip", "--page-size", "3"])
+        .output()
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut page_count = 0;
+    loop {
+        assert!(output.status.success(), "{output:?}");
+        let answer = json(&output);
+        let page = &answer["reply"]["steps"][0]["outcome"]["reply"]["reply"];
+        let rows = page["sessions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"));
+        assert!(!rows.is_empty() && rows.len() <= 3, "{page}");
+        for row in rows {
+            let id = row["session"]["id"].as_str().unwrap();
+            assert!(seen.insert(id.to_owned()), "{id} appeared on two pages");
+            let reason = row["reasons"][0].as_str().unwrap();
+            assert!(reason.contains("the last prompt has no answer"), "{row}");
+            if id == "claude-code:tip" {
+                let reasons = row["reasons"].to_string();
+                assert!(reasons.contains("claude-code:original"), "{row}");
+                assert!(reasons.contains("claude-code:matching-branch"), "{row}");
+            }
+        }
+        page_count += 1;
+        let Some(next) = page.get("next") else { break };
+        let call: polylogue_model::read::ReadyCall = serde_json::from_value(next.clone()).unwrap();
+        assert_eq!(
+            call.request.arguments["steps"][0]["cwd"],
+            serde_json::json!(work)
+        );
+        assert_eq!(
+            call.request.arguments["steps"][0]["for"],
+            "claude-code:caller-tip"
+        );
+        assert_eq!(call.request.arguments["steps"][0]["page_size"], 3);
+        let step = &call.request.arguments["steps"][0];
+        output = command(&env)
+            .current_dir(&elsewhere)
+            .args([
+                "--json",
+                "resume",
+                "--cwd",
+                step["cwd"].as_str().unwrap(),
+                "--for",
+                step["for"].as_str().unwrap(),
+                "--page-size",
+                &step["page_size"].to_string(),
+                "--cursor",
+                step["cursor"].as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+    }
+    assert_eq!(page_count, 5);
+    let expected = (0..13)
+        .map(|index| format!("claude-code:candidate-{index:02}"))
+        .chain(["claude-code:tip".to_owned()])
+        .collect();
+    assert_eq!(seen, expected);
+
+    let preview = command(&env)
+        .current_dir(&work)
+        .args([
+            "--dry-run",
+            "resume",
+            "--for",
+            "claude-code:caller-tip",
+            "--page-size",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    let next = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("next: "))
+        .unwrap_or_else(|| panic!("{text}"));
+    std::os::unix::fs::symlink(crate::BIN, env.tools().join("polylogue")).unwrap();
+    let mut shell = Command::new("sh");
+    env.environment(&mut shell);
+    let output = shell
+        .current_dir(&elsewhere)
+        .args(["-c", next])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{next}
+{output:?}"
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("the last prompt has no answer"), "{text}");
+
+    let absent = work.join("missing directory");
+    let output = command(&env)
+        .current_dir(&elsewhere)
+        .args(["--json", "resume", "--cwd"])
+        .arg(&absent)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("directory_missing") && text.contains(absent.to_str().unwrap()),
+        "{text}"
+    );
+}
+
+#[test]
 fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
     let (_dir, env, _daemon) = two_session_cli();
     let output = cli(&env, &["read", "claude-code:ID"]);

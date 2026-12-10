@@ -91,6 +91,80 @@ fn start_sources_parse_from_harness_names() {
 }
 
 #[test]
+fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
+    use polylogue_model::{LinkKind, PromptKind};
+    use polylogue_store::fixture::writer::link;
+
+    let mut archive = WriterArchive::new();
+    archive.write_session(
+        session_of("test:original", None, None, None),
+        vec![said(
+            "test:original",
+            "test:own",
+            Role::User,
+            None,
+            vec![text("quokka")],
+        )],
+    );
+    archive.links = vec![link(LinkKind::Resume, "test:original", "test:recipient")];
+    archive.write_session(
+        session_of("test:recipient", None, None, None),
+        vec![said(
+            "test:recipient",
+            "test:resumed",
+            Role::Assistant,
+            None,
+            vec![text("quokka")],
+        )],
+    );
+    let mut injected = said(
+        "test:other",
+        "test:injected",
+        Role::User,
+        None,
+        vec![text("quokka")],
+    );
+    injected.prompt_kind = Some(PromptKind::InjectedContext);
+    archive.write_session(
+        session_of("test:other", None, None, None),
+        vec![
+            injected,
+            said(
+                "test:other",
+                "test:independent",
+                Role::User,
+                None,
+                vec![text("quokka observation")],
+            ),
+        ],
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let ask = BriefRequest::Words {
+        text: "quokka".into(),
+        cwd: None,
+        for_session: Some(SessionId::parse("test:recipient").unwrap()),
+        cursor: None,
+    };
+    let brief = brief_of(
+        &reader,
+        &SharedSessionsByDirectory::default(),
+        &ask,
+        "d1",
+        &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        entries_of(&brief.text),
+        ["test:independent"],
+        "{}",
+        brief.text
+    );
+    assert!(!brief.refs.contains(&"message:test:injected".to_owned()));
+}
+
+#[test]
 fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
     let mut f = WriterArchive::new();
     // The call and its result are blocks of one untimed answer.
@@ -1204,8 +1278,10 @@ fn takeover_prompt_times_match_records() {
     let prepared = brief_of(
         &reader,
         &SharedSessionsByDirectory::default(),
-        &BriefRequest::Session {
-            session: SessionId::parse("codex:synthetic-takeover").unwrap(),
+        &BriefRequest::Sessions {
+            sessions: vec![SessionId::parse("codex:synthetic-takeover").unwrap()],
+            follow_continuations: false,
+            unresolved: Vec::new(),
             for_session: None,
         },
         "synthetic-takeover-times",
@@ -1261,8 +1337,10 @@ fn named_context_default_budgets_and_tight_budgets_fit() {
     };
     assert_eq!(ask.default_budget_tokens(), 4000);
     assert_eq!(
-        BriefRequest::Session {
-            session: polylogue_model::SessionId::parse("claude-code:s1").unwrap(),
+        BriefRequest::Sessions {
+            sessions: vec![polylogue_model::SessionId::parse("claude-code:s1").unwrap()],
+            follow_continuations: false,
+            unresolved: Vec::new(),
             for_session: None
         }
         .default_budget_tokens(),
@@ -1661,16 +1739,17 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
             request,
         ],
     );
-    let session = fixture.session_pk("test:corrected");
+    let session = SessionId::parse("test:corrected").unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
         reader
-            .session_summary(session)
+            .session_summary(&session)
             .unwrap()
             .unwrap()
             .last_answer
-            .as_deref(),
+            .as_ref()
+            .map(|answer| answer.text.as_str()),
         Some(stale)
     );
     let prepared = brief_of(

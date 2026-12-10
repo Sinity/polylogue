@@ -87,10 +87,23 @@ fn saved_loader_preserves_declared_hash_denominator_and_cross_name_family_confli
 #[test]
 fn saved_revision_numbers_follow_original_links_not_restore_order_or_time() {
     let conn = crate::authored_records::test_db::archive();
-    let mut first = fact("first", "focus", 1, None);
+    let mut first = fact("first#id", "focus", 1, None);
+    first.root = "family@#".into();
     first.created_at = None;
-    let second = fact("second", "focus", 2, Some("annotation:family@first"));
-    let third = fact("third", "focus", 3, Some("annotation:family@second"));
+    let mut second = fact(
+        "second@id",
+        "focus",
+        2,
+        Some("annotation:family%40%23@first%23id"),
+    );
+    second.root = first.root.clone();
+    let mut third = fact(
+        "third",
+        "focus",
+        3,
+        Some("annotation:family%40%23@second@id"),
+    );
+    third.root = first.root.clone();
     // Original effects may reach this host in the opposite order.
     for (counter, row) in [(1, third), (3, second), (20, first)] {
         super::super::apply(&conn, &[row], counter).unwrap();
@@ -101,13 +114,13 @@ fn saved_revision_numbers_follow_original_links_not_restore_order_or_time() {
             .iter()
             .map(|row| row.fact.id.as_str())
             .collect::<Vec<_>>(),
-        ["first", "second", "third"]
+        ["first#id", "second@id", "third"]
     );
-    for (number, id, hash) in [(1, "first", 1), (2, "second", 2), (3, "third", 3)] {
+    for (number, id, hash) in [(1, "first#id", 1), (2, "second@id", 2), (3, "third", 3)] {
         let definition = named_revision(&conn, "focus", number).unwrap();
         assert_eq!(
             definition.reference,
-            RevisionReference::exact("family".into(), id.into())
+            RevisionReference::exact("family@#".into(), id.into())
         );
         assert_eq!(definition.value.hash, BlobHash([hash; 32]));
         assert_eq!(

@@ -687,19 +687,19 @@ impl Drive {
                 modified: Some(modified),
             }) => format!(
                 "{}-{}-{}.json",
-                polylogue_model::hex(id.as_bytes()),
-                polylogue_model::hex(revision.as_bytes()),
-                polylogue_model::hex(modified.as_bytes())
+                hex::encode(id.as_bytes()),
+                hex::encode(revision.as_bytes()),
+                hex::encode(modified.as_bytes())
             ),
             Some(DriveRevision {
                 revision,
                 modified: None,
             }) => format!(
                 "{}-{}.json",
-                polylogue_model::hex(id.as_bytes()),
-                polylogue_model::hex(revision.as_bytes())
+                hex::encode(id.as_bytes()),
+                hex::encode(revision.as_bytes())
             ),
-            None => format!("{}.json", polylogue_model::hex(id.as_bytes())),
+            None => format!("{}.json", hex::encode(id.as_bytes())),
         };
         let pending = PendingRevision {
             file: id.to_owned(),

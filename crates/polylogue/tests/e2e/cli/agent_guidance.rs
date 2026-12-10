@@ -99,7 +99,7 @@ fn gemini_start_and_prompt_events_request_context_through_respond() {
             "BeforeAgent",
             json!({"session_id":"current","prompt":"Continue https://chatgpt.com/c/previous and inspect src/parser.rs"}),
             "session_brief",
-            json!({"selection":"session:chatgpt:previous", "steps":[{"verb":"brief", "for":"gemini-cli:current"}]}),
+            json!({"steps":[{"verb":"brief", "mentions":["session:chatgpt:previous"], "for":"gemini-cli:current"}]}),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();

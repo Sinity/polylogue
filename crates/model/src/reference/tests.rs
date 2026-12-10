@@ -71,6 +71,8 @@ fn reference_full_forms_round_trip_without_losing_source_names() {
         "result:opaque#0",
         "delivery:opaque:1",
         "file:src/file.rs@abc123",
+        "file:docs/%40types/a%23b.md@4e1d2c9#L4-L8",
+        "url:HTTPS://Example.test/%2f?a=b%25#Page",
         "repo:project",
         "cwd:/home/op/project",
         "url:https://example.test/a?q=1#part",
@@ -263,6 +265,35 @@ fn malformed_references_are_typed_errors() {
     ] {
         assert_eq!(Reference::parse(text), Err(expected), "{text}");
     }
+}
+
+#[test]
+fn nested_spans_are_refused_before_the_inner_address_is_read() {
+    let outer = format!(
+        "{}message:codex:m{}",
+        "span:".repeat(20_000),
+        "#b=0-1".repeat(20_000)
+    );
+    assert!(matches!(
+        Reference::parse(&outer),
+        Err(ReferenceError::Invalid(text, reason))
+            if text == outer && reason.starts_with("span container must be")
+    ));
+}
+
+#[test]
+fn a_stored_result_suffix_is_part_of_its_opaque_identity() {
+    let text = "result:kept%23id.matches";
+    let reference = Reference::parse(text).unwrap();
+    assert_eq!(
+        reference,
+        Reference::Result {
+            id: "kept#id.matches".into(),
+            row: None
+        }
+    );
+    assert_eq!(reference.to_string(), text);
+    assert_eq!(reference.selection_text(), r#"result:"kept#id.matches""#);
 }
 
 #[test]

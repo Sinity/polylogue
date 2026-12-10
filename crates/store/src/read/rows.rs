@@ -120,7 +120,7 @@ where
                 ValueRef::Integer(n) => n.into(),
                 ValueRef::Real(f) => serde_json::json!(f),
                 ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
-                ValueRef::Blob(b) => polylogue_model::hex(b).into(),
+                ValueRef::Blob(b) => hex::encode(b).into(),
             };
             obj.insert(name.clone(), v);
         }

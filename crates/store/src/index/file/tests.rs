@@ -114,6 +114,75 @@ fn generation_selection_recovers_at_both_sides_of_the_rename() {
 }
 
 #[test]
+fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
+    use crate::read::{FileCount, FileCounts, FileState};
+    use polylogue_model::capture::{Accessibility, FileWalk, RootFileCounts};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let stored = FileCounts {
+        counts: vec![FileCount {
+            origin: "claude-code".into(),
+            state: FileState::ALL[0],
+            count: 3,
+            bytes: 900,
+        }],
+        from_previous_run: false,
+    };
+    let walk = FileWalk {
+        version: 1,
+        machine: "synthetic".into(),
+        observed_at: polylogue_model::Timestamp::from_unix_ms(1_000).unwrap(),
+        roots: vec![RootFileCounts {
+            path_bytes: b"/work/morrow".to_vec(),
+            status: Accessibility::Accessible,
+            entries: Vec::new(),
+            unavailable_paths: Vec::new(),
+        }],
+    };
+    crate::run_state::record_census(&archive.paths.run_state(), &stored).unwrap();
+    crate::run_state::record_walk(&archive.paths.run_state(), &walk).unwrap();
+    let expected = FileCounts {
+        counts: vec![FileCount {
+            bytes: 0,
+            ..stored.counts[0].clone()
+        }],
+        from_previous_run: true,
+    };
+
+    let pool = crate::ReadPool::open(&archive).unwrap();
+    let serving = pool.reader().unwrap();
+    let original = serving.index_identity().unwrap();
+    assert_eq!(serving.stored_file_counts().unwrap(), expected);
+    assert_eq!(
+        serving.status(&[]).unwrap().file_walks,
+        std::slice::from_ref(&walk)
+    );
+
+    let replacement = archive.prepare_replacement().unwrap();
+    assert_eq!(pool.reader().unwrap().index_identity().unwrap(), original);
+    assert!(
+        archive
+            .publish_replacement(&replacement, Position::default(), || {})
+            .unwrap()
+    );
+
+    let selected = pool.reader().unwrap();
+    assert_ne!(selected.index_identity().unwrap(), original);
+    assert_eq!(selected.stored_file_counts().unwrap(), expected);
+    assert_eq!(selected.status(&[]).unwrap().file_walks, [walk]);
+    for reader in [&serving, &selected] {
+        assert_eq!(
+            reader.conn().unwrap().scalar::<u64>(
+                "SELECT count(*) FROM main.sqlite_schema WHERE name IN ('file_census', 'file_walk')",
+                [],
+            ).unwrap(),
+            0,
+        );
+    }
+}
+
+#[test]
 fn an_old_index_stays_on_disk_until_its_pool_releases_it() {
     let dir = tempfile::tempdir().unwrap();
     let paths = {

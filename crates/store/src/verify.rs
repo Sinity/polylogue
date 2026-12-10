@@ -15,7 +15,6 @@
 use crate::ConnExt as _;
 use crate::row::{Rows as _, Statement, row};
 use crate::{ReadPool, Result, StoreError};
-use polylogue_model::hex;
 use rusqlite::params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -601,7 +600,7 @@ fn blob_bytes(
                     found.blobs.mismatched += 1;
                     found.problem(
                         ProblemKind::BlobCatalog,
-                        hex(&hash),
+                        hex::encode(&hash),
                         format!("descriptor: {error}"),
                     );
                     continue;
@@ -616,7 +615,7 @@ fn blob_bytes(
                 found.blobs.mismatched += 1;
                 found.problem(
                     ProblemKind::BlobCatalog,
-                    hex(&hash),
+                    hex::encode(&hash),
                     format!(
                         "catalog size {size} stored {stored_size}; descriptor size {} stored {}",
                         extent.decoded_len, extent.len
@@ -641,7 +640,7 @@ fn blob_bytes(
             found.blobs.mismatched += 1;
             found.problem(
                 ProblemKind::BlobBytes,
-                hex(&mismatch.extent.hash.0),
+                hex::encode(mismatch.extent.hash.0),
                 mismatch.error,
             );
         }

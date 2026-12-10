@@ -64,7 +64,7 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
         panic!("one continued event read")
     };
     let token = read.cursor.as_deref().unwrap();
-    let encoded = polylogue_model::unhex(token).expect("the shared cursor encoding is hex");
+    let encoded = hex::decode(token).expect("the shared cursor encoding is hex");
     let secret = b"synthetic-later-value";
     assert!(!encoded.windows(secret.len()).any(|bytes| bytes == secret));
     let mut wrong = next.clone();

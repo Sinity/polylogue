@@ -208,7 +208,9 @@ fn saved_word(rows: &Rows, call: &Call<'_>) -> Result<Option<String>, Failure> {
 fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str> {
     match (&rows.selection, rows.references.is_empty()) {
         (Some(_), true) if saved.is_some() => saved,
-        (Some(text), true) if named(text).is_none() => Some(text),
+        (Some(text), true) if result_population(text).is_some() || named(text).is_none() => {
+            Some(text)
+        }
         _ => None,
     }
 }
@@ -217,6 +219,28 @@ fn parse_selection_reference(text: &str) -> Result<Reference, polylogue_model::R
     Reference::parse_with_origins(text.trim(), |kind| {
         polylogue_sources::origin::by_name(kind).is_some()
     })
+}
+
+/// A kept result's population is query syntax. The unquoted match form can
+/// follow a printed result reference, whose ID may have reference escapes.
+fn result_population(text: &str) -> Option<String> {
+    use polylogue_model::ReferenceKind;
+    if Reference::written_kind(text.trim(), |_| false) != Some(ReferenceKind::Result) {
+        return None;
+    }
+    let source =
+        query_language::parse::sole_result_source(text, &polylogue_query::catalog::catalog(&[]))?;
+    if source.quoted {
+        return Some(text.to_owned());
+    }
+    if source.explicit_part {
+        let key = match Reference::parse(&format!("result:{}", source.id)) {
+            Ok(Reference::Result { id, row: None }) => id,
+            _ => source.id,
+        };
+        return Some(query_language::format::result_source(&key, source.part));
+    }
+    None
 }
 
 /// A reference that names rows one by one: a session, message, block,
@@ -229,11 +253,16 @@ fn named(text: &str) -> Option<Reference> {
         return Some(Reference::Session(session));
     }
     parse_selection_reference(text).ok().filter(|reference| {
+        if matches!(reference, Reference::Result { row: None, .. }) {
+            // A result source can have its own condition and pipeline.
+            // Only a sole source can also name a whole saved result.
+            return query_language::parse::sole_result_source(text, &polylogue_query::catalog::catalog(&[])).is_some();
+        }
         polylogue_query::catalog::reference_unit(reference).is_some()
             || matches!(reference, Reference::Span { container, .. } if matches!(container.as_ref(), Reference::ToolCall(..)))
             || matches!(
                 reference,
-                Reference::Result { .. }
+                Reference::Result { row: Some(_), .. }
                     | Reference::Cwd(_)
                     | Reference::Repo(_)
                     | Reference::File { .. }
@@ -310,27 +339,28 @@ fn given(rows: &Rows, saved: Option<&str>) -> Result<LineSubject, Failure> {
             .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
             .map(LineSubject::References),
-        (Some(text), []) => Ok(match (saved, named(text)) {
-            (Some(saved), _) => LineSubject::Query(saved.to_owned()),
-            (None, Some(reference)) => LineSubject::Reference(reference),
-            (None, None) => LineSubject::Query(text.clone()),
-        }),
+        (Some(text), []) => Ok(
+            if let Some(query) = saved.map(str::to_owned).or_else(|| result_population(text)) {
+                LineSubject::Query(query)
+            } else if let Some(reference) = named(text) {
+                LineSubject::Reference(reference)
+            } else {
+                LineSubject::Query(text.clone())
+            },
+        ),
     }
 }
 
 /// What the rows are, in the plural: the kind their references share
 /// (`sessions`, `messages`, `annotations`), else `rows`.
 fn plural_kind(references: &[Reference]) -> String {
-    let kind = |reference: &Reference| {
-        let text = reference.to_string();
-        text.split_once(':')
-            .map(|(kind, _)| kind.to_owned())
-            .unwrap_or_default()
+    let Some(first) = references.first().map(Reference::kind) else {
+        return "rows".into();
     };
-    let first = references.first().map(kind).unwrap_or_default();
-    if first.is_empty() || references.iter().any(|reference| kind(reference) != first) {
+    if references.iter().any(|reference| reference.kind() != first) {
         return "rows".into();
     }
+    let first = first.as_str();
     match first.strip_suffix('y') {
         Some(stem) => format!("{stem}ies"),
         None => format!("{first}s"),
@@ -629,7 +659,7 @@ fn resolve(
     if return_selection || result_rows || keeps_rows {
         let text = match &given {
             LineSubject::Query(text) => Some(text.clone()),
-            LineSubject::Reference(reference) => Some(reference.to_string()),
+            LineSubject::Reference(reference) => Some(reference.selection_text()),
             LineSubject::References(references) => Some(
                 references
                     .iter()
@@ -1093,7 +1123,7 @@ fn explain(
             if polylogue_query::catalog::reference_unit(reference).is_some()
                 || matches!(reference, Reference::Result { .. }) =>
         {
-            Some(plan(call, &reference.to_string())?)
+            Some(plan(call, &reference.selection_text())?)
         }
         _ => None,
     };

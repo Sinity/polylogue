@@ -694,25 +694,21 @@ fn whole(piece: ContentPiece) -> crate::content::ContentRange {
     }
 }
 
-/// Names an event for composition after a statement of it changed: by
-/// itself when the statement is its chain's appended one, no other chain
-/// states the event (`others`) and only its stated ID can name it; with
-/// its whole session otherwise.
+/// A changed event needs its own group of statements. Read the whole
+/// session's events only if an alias can give other stated IDs that same
+/// shown ID.
 fn touch(
     ids: &mut Identities<'_>,
     statement: &EventStatement,
-    others: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     touched.events.entry(statement.id.clone()).or_default();
     if let Some(session) = &statement.session {
         let shown = ids.session(session)?;
-        let renamed = shown != *session
-            || match &statement.after {
-                Some(after) => ids.named_in(&shown, after)? != *after,
-                None => false,
-            };
-        if others || renamed || !ids.copies(&shown)?.is_empty() {
+        let renamed = ids
+            .moved_event(session, statement.after.as_deref())?
+            .is_some();
+        if renamed || !ids.copies(&shown)?.is_empty() {
             touched.whole.insert(shown);
             touched.whole.insert(session.clone());
         }
@@ -897,12 +893,9 @@ pub(in crate::writer) fn write(
                     Some(row) => rows.show(Some(row.pk), &row.id, &statement, &time)?,
                     None => put_beside(tx, &statement)?,
                 }
-                let others = found
-                    .statements
-                    .iter()
-                    .any(|other| !other.of(chain.input_pk, chain.chain));
-                touch(rows.ids, own, others, touched)?;
-                touch(rows.ids, &statement, others, touched)?;
+                for affected in found.statements.iter().chain(std::iter::once(&statement)) {
+                    touch(rows.ids, affected, touched)?;
+                }
             }
             None => {
                 let shown = rows.shown_id(&statement, with_data)?;
@@ -913,7 +906,9 @@ pub(in crate::writer) fn write(
                 };
                 if taken || !found.statements.is_empty() {
                     put_beside(tx, &statement)?;
-                    touch(rows.ids, &statement, true, touched)?;
+                    for affected in found.statements.iter().chain(std::iter::once(&statement)) {
+                        touch(rows.ids, affected, touched)?;
+                    }
                 } else {
                     rows.show(None, &shown, &statement, &time)?;
                     touched.sessions.extend(statement.session.clone());
@@ -946,7 +941,9 @@ pub(in crate::writer) fn withdraw_unrestated(
         }
         differ = true;
         touched.released_groups.insert(statement.piece.group);
-        touch(&mut ids, &statement, true, touched)?;
+        for affected in stated(tx, &statement.id, true)?.statements {
+            touch(&mut ids, &affected, touched)?;
+        }
         if statement.row.is_some() {
             touched
                 .events

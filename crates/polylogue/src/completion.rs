@@ -327,17 +327,13 @@ fn saved_result_schema(
     reference: &str,
     part: ResultPart,
 ) -> Result<Option<OutputSchema>> {
-    let reference = if reference.starts_with("result:") {
-        reference.to_owned()
-    } else {
-        format!("result:{reference}")
-    };
-    // A saved result's columns are read the same way a query that reads
-    // it binds them; an unavailable or invalid body names no fields.
-    let Ok(bindings) = reader.selection_definitions(&reference, origins) else {
+    let key = reference.strip_prefix("result:").unwrap_or(reference);
+    let source = query_language::format::result_source(key, part);
+    // Completion receives the decoded ID from the query tree. Quote it
+    // before asking the normal binder for this population's columns.
+    let Ok(bindings) = reader.selection_definitions(&source, origins) else {
         return Ok(None);
     };
-    let key = reference.strip_prefix("result:").unwrap_or(&reference);
     let id = bindings
         .saved_result_names
         .get(key)

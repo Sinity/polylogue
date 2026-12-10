@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn codex_reattachment_identifies_only_the_threads_user_deliveries() {
+    use crate::live_events::fake_codex::FakeCodex;
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("app.sock");
+    let _server = FakeCodex::start(&socket, Vec::new(), |request| {
+        if request["method"] == "initialize" {
+            return json!({});
+        }
+        assert_eq!(request["method"], "thread/resume");
+        assert_eq!(request["params"]["threadId"], "t1");
+        json!({"thread":{"id":"t1","turns":[
+            {"id":"turn0","status":"completed","items":[
+                {"type":"userMessage","clientId":"delivery-received"},
+                {"type":"userMessage","id":"unlabelled"}
+            ]},
+            {"id":"turn1","status":"inProgress","items":[
+                {"type":"assistantMessage","clientId":"delivery-quoted"},
+                {"type":"userMessage","clientId":"delivery-active"}
+            ]}
+        ]}})
+    });
+    let (host, accepted) = HostedCodex::reattach(&socket, "t1").unwrap();
+    assert_eq!(host.turn.as_deref(), Some("turn1"));
+    assert_eq!(accepted, ["delivery-received", "delivery-active"]);
+}
+
 /// The headless resume runs the harness's own resume with the message as its
 /// prompt; a harness without one has none.
 #[test]

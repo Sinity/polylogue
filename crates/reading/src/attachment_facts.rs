@@ -35,7 +35,7 @@ fn resolve(
         }
         .into());
     }
-    if let Some(hash) = attachment.blob {
+    if let Some(hash) = resolution.inline_blob() {
         let extent = reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
         if let Some(recorded) = attachment.size.filter(|size| *size != extent.decoded_len) {
             return Ok(Availability::Unavailable(format!(

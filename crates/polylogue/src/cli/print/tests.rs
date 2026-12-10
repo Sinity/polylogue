@@ -1,6 +1,6 @@
 use super::*;
 use crate::browser::import_job::JobSummary;
-use crate::resume::{Command, Plan, ResumableSession};
+use crate::resume::{CandidatePage, Command, Plan, ResumableSession};
 use polylogue_model::SessionId;
 use serde_json::json;
 
@@ -92,23 +92,25 @@ fn terminal_printers_escape_archived_text() {
     });
     let page: polylogue_model::read::ReadPage = serde_json::from_value(page).unwrap();
     escaped(&read(&page, TextStyle::Plain));
-    let sessions = protocol::resume::Answer::Sessions(vec![ResumableSession {
-        session: polylogue_store::NearbySession {
-            id: session(),
-            kind: polylogue_model::SessionKind::Main,
-            title: Some(HOSTILE.into()),
-            started: None,
-            last_activity: None,
-            messages: None,
-            cwd: None,
-        },
-        open: polylogue_store::OpenItems {
-            todo: Some(HOSTILE.into()),
-            waiting_on: Some(HOSTILE.into()),
-            ..Default::default()
-        },
-        follow_ups: vec![HOSTILE.into()],
-    }]);
+    let sessions = protocol::resume::Answer::Sessions(CandidatePage {
+        sessions: vec![ResumableSession {
+            session: polylogue_store::NearbySession {
+                id: session(),
+                kind: polylogue_model::SessionKind::Main,
+                title: Some(HOSTILE.into()),
+                started: None,
+                last_activity: None,
+                messages: None,
+                cwd: None,
+            },
+            reasons: vec![
+                format!("todo in progress: {HOSTILE}"),
+                format!("waiting on {HOSTILE}"),
+                HOSTILE.into(),
+            ],
+        }],
+        next: None,
+    });
     assert_eq!(
         resume(&sessions, TextStyle::Plain),
         format!(

@@ -376,16 +376,16 @@ fn repairs_are_stable() {
 fn saved_arguments_are_values_and_literals_do_not_bind_namespaces() {
     let Source::Saved {
         name, arguments, ..
-    } = p("query:failing(repo=morrow, phrase=\"two words\")").source
+    } = p(r#"query:failing@2(repo=morrow, phrase="two words, with ) and #", cap=7)"#).source
     else {
         panic!()
     };
-    assert_eq!(name, "failing");
-    assert_eq!(arguments.len(), 2);
+    assert_eq!(name, "failing@2");
+    assert_eq!(arguments.len(), 3);
     assert_eq!(
         arguments[1].value,
         Value::Scalar {
-            text: "two words".into(),
+            text: "two words, with ) and #".into(),
             quoted: true
         }
     );

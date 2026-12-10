@@ -500,7 +500,7 @@ pub(crate) fn compare_session_messages(
         let id = crate::chain_names::resolved_message(conn, id)?.to_string();
         let place = conn
             .maybe(&MessagePlace::OF_MESSAGE, [&id])?
-            .ok_or_else(|| StoreError::NotFound(format!("message:{id}")))?;
+            .ok_or_else(|| StoreError::NotFound(polylogue_model::message_reference(&id)))?;
         Ok((id, place.session_pk, place.session_order))
     };
     let left = coordinate(left)?;
@@ -521,7 +521,7 @@ pub(crate) fn compare_session_messages(
             issues.first().map_or_else(
                 || {
                     StoreError::from(polylogue_model::Reason::NotInSession {
-                        item: format!("message:{id}"),
+                        item: polylogue_model::message_reference(id),
                         session: format!("session:{target}"),
                     })
                 },

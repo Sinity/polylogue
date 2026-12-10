@@ -160,6 +160,22 @@ impl Plan {
     pub fn identity_query(&self) -> &Query {
         &self.identity
     }
+    /// The saved query invoked as a whole, including typed arguments.
+    pub fn saved_source(&self) -> Option<&str> {
+        let query = self.original.query();
+        if query.transforms.is_empty()
+            && query.attach.is_empty()
+            && let Source::Saved {
+                name,
+                condition: None,
+                ..
+            } = &query.source
+        {
+            Some(name)
+        } else {
+            None
+        }
+    }
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
     }

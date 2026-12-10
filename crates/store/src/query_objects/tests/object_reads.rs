@@ -13,8 +13,23 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
-    let beginning = run(&object, "object-run", 1, position);
-    let target = Reference::Run(beginning.id.clone());
+    let mut recorded = serde_json::to_value(run(&object, "object-run", 1, position)).unwrap();
+    recorded["binding"]["execution"]["query_options"]["references"] = serde_json::json!([
+        "message:codex:a%2E..codex:b%2E.c",
+        "span:tool:ai-studio:head%23branch#call#part#u16=0-4",
+        "span:alternate:r%231@v%232#3#b=0-1",
+        "query:scope(repo=a%2Cb)",
+        "result:kept%23source.matches",
+    ]);
+    let recorded_run_hash =
+        canonical_json::canonical_hash("polylogue-query-run-begin-v1", &recorded).unwrap();
+    let recorded_binding_hash = canonical_json::canonical_hash(
+        "polylogue-execution-binding-v1",
+        &recorded["binding"]["execution"],
+    )
+    .unwrap();
+    let beginning: QueryRun = serde_json::from_value(recorded.clone()).unwrap();
+    let target = Reference::parse(&format!("run:{}", beginning.id)).unwrap();
     assert!(matches!(
         pool.reader().unwrap().prepare_object_read(&target),
         Err(StoreError::NotFound(_))
@@ -50,6 +65,15 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
         panic!("run object")
     };
     assert_eq!(record.run, beginning);
+    assert_eq!(serde_json::to_value(&record.run).unwrap(), recorded);
+    assert_eq!(
+        record.run.record_hash().unwrap().0,
+        *recorded_run_hash.as_bytes()
+    );
+    assert_eq!(
+        record.run.binding_hash().unwrap().0,
+        *recorded_binding_hash.as_bytes()
+    );
     assert_eq!(record.outcome, Some(completed));
 }
 

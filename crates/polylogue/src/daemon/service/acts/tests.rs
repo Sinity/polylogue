@@ -152,7 +152,7 @@ fn a_claimed_message_survives_a_restart_unresolved_and_is_not_offered_again() {
     let reader = d.daemon.reads.reader().unwrap();
     let (row, _) = reader.delivery("message-a").unwrap().unwrap();
     assert_eq!(row.events.len(), 2, "{:?}", row.events);
-    assert_eq!(row.outcome(), Some(DeliveryOutcome::Delivered));
+    assert_eq!(row.outcome, Some(DeliveryOutcome::Delivered));
 }
 
 /// A message is refused, and the refusal recorded, when no channel reaches

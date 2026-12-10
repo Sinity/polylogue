@@ -2,6 +2,7 @@
 //! bound from a source's own top-level conditions (docs/query.md, Defaults).
 //! The store lowers each identity to a predicate or a population fold.
 use crate::ast::{Condition, ConditionKind, Expression, TextMode, Unit};
+use polylogue_model::{Reference, ReferenceKind};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,10 +200,15 @@ fn named_fields(top: &[&Condition], unit: Unit) -> HashSet<String> {
     for c in top {
         let f = match &c.kind {
             ConditionKind::Match { field, .. } => field.as_str(),
-            ConditionKind::Reference { reference } => match reference.split_once(':') {
-                Some((field, _)) => field,
-                None => continue,
-            },
+            ConditionKind::Reference { reference } => {
+                match Reference::written_kind(reference, |_| false) {
+                    Some(ReferenceKind::Alternate) if matches!(Reference::parse(reference), Ok(Reference::Alternate { revision, .. }) if revision.revision.is_some()) => {
+                        "current"
+                    }
+                    Some(kind) => kind.as_str(),
+                    None => continue,
+                }
+            }
             ConditionKind::Since { field, .. } | ConditionKind::Until { field, .. } => field,
             ConditionKind::Compare { left, .. } | ConditionKind::Between { left, .. } => match left
             {
@@ -235,6 +241,14 @@ fn names_a_session(c: &Condition, unit: Unit, origins: &[String]) -> bool {
         ConditionKind::Match { field, .. } => {
             let f = field.to_ascii_lowercase();
             f == "session" || origins.contains(&f)
+        }
+        ConditionKind::Reference { reference } => {
+            Reference::written_kind(reference, |prefix| {
+                origins.iter().any(|origin| origin == prefix)
+            }) == Some(ReferenceKind::Session)
+                || matches!(reference.as_str(), "latest" | "self")
+                || reference.starts_with("http://")
+                || reference.starts_with("https://")
         }
         ConditionKind::Text {
             text,

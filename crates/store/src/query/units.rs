@@ -720,7 +720,7 @@ pub(crate) fn shown_reference(reference: &str) -> String {
 
 /// The kind word a stored reference starts with.
 fn reference_kind(reference: &str) -> String {
-    format!("substr({reference},1,instr({reference},':')-1)")
+    format!("pl_reference_kind({reference})")
 }
 
 /// The one link of a slot row in `role`.

@@ -29,10 +29,51 @@ fn brief_routes_by_selection_form() {
         "search_brief",
         "{words}"
     );
+    let selected = brief(Some("messages where clock"));
+    let reply = &selected["reply"]["steps"][0]["outcome"]["reply"]["reply"];
+    assert!(
+        reply["prepared"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rows brief")
+    );
+    assert!(
+        reply["prepared"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("a clock discussion")
+    );
+    assert!(reply["record"].is_null());
     let rows = brief(Some("sessions"));
     assert_eq!(
-        rows["reply"]["steps"][0]["outcome"]["error"]["code"], "not_built",
+        rows["reply"]["steps"][0]["outcome"]["reply"]["reply"]["prepared"]["event"],
+        "session_brief",
         "{rows}"
+    );
+}
+
+#[test]
+fn pasted_mentions_share_one_brief_and_report_unresolved_prefixes() {
+    let daemon = test_daemon::start("a clock discussion");
+    let rows = json!({"steps": [{"verb": "brief", "mentions": [
+        "session:claude-code:s1", "session:claude-code:s1", "badc0dea"
+    ]}]});
+    let answer = crate::test_answers::line(Call::new("rows", rows).answer(&daemon.daemon));
+    let prepared = &answer["reply"]["steps"][0]["outcome"]["reply"]["reply"]["prepared"];
+    assert_eq!(prepared["event"], "session_brief", "{answer}");
+    let text = prepared["text"].as_str().unwrap();
+    assert_eq!(
+        text.matches("Polylogue takeover of session claude-code:s1")
+            .count(),
+        1
+    );
+    assert!(
+        prepared["left_out"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["item"] == "badc0dea"),
+        "{answer}"
     );
 }
 

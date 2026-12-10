@@ -63,6 +63,37 @@ fn db(f: &WriterArchive) -> Connection {
 }
 
 #[test]
+fn newest_continuation_excludes_forks_and_spawned_sessions() {
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(session("test:source"), vec![said("test:source", 0)]);
+    for (link_kind, parent, child, time) in [
+        (LinkKind::Continuation, "test:source", "test:old", 1),
+        (LinkKind::Resume, "test:old", "test:latest", 4),
+        (LinkKind::Resume, "test:source", "test:older", 2),
+        (LinkKind::Fork, "test:source", "test:fork", 8),
+        (LinkKind::Spawn, "test:source", "test:worker", 9),
+        (LinkKind::Continuation, "test:fork", "test:fork-resumed", 10),
+    ] {
+        fixture.links = vec![link(link_kind, parent, child)];
+        fixture.write_session(session(child), vec![said(child, time)]);
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .latest_continuation(&SessionId::parse("test:source").unwrap())
+            .unwrap(),
+        Some(SessionId::parse("test:latest").unwrap())
+    );
+    assert_eq!(
+        reader
+            .latest_continuation(&SessionId::parse("test:latest").unwrap())
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn arrival_order_permutation_oracle() {
     for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
         let mut f = WriterArchive::new();

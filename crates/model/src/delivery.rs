@@ -88,15 +88,18 @@ impl DeliveryOutcome {
     }
 }
 
-/// A delivery's state from its events: the event of highest
-/// [`DeliveryOutcome::precedence`], or `None` (`prepared`, waiting to be
-/// handed over) when no event decides.
-pub fn state(outcomes: impl IntoIterator<Item = DeliveryOutcome>) -> Option<DeliveryOutcome> {
-    outcomes
-        .into_iter()
-        .filter_map(|outcome| Some((outcome.precedence()?, outcome)))
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, outcome)| outcome)
+/// The furthest acknowledged stage decides. Equal stages at the same
+/// timestamp are ordered by the request identity, as in the archive query.
+pub(crate) fn deciding_event(
+    events: &[crate::authored::DeliveryEvent],
+) -> Option<&crate::authored::DeliveryEvent> {
+    events
+        .iter()
+        .filter_map(|event| Some((event.facts.outcome.precedence()?, event)))
+        .max_by(|(rank_a, a), (rank_b, b)| {
+            (rank_a, a.at, &a.request).cmp(&(rank_b, b.at, &b.request))
+        })
+        .map(|(_, event)| event)
 }
 
 /// Why a delivery is known never to have reached its recipient: the typed

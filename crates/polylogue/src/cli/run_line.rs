@@ -370,11 +370,15 @@ fn choose_in_picker(
     use std::ops::ControlFlow::{Break, Continue};
     let json = parsed.line.json;
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
+    let resume_candidates = parsed.selection.is_none()
+        && parsed
+            .steps
+            .first()
+            .is_some_and(|step| step.verb == "resume");
     let needs_choice = parsed.selection.is_none()
-        && matches!(
-            parsed.steps.first().map(|step| step.verb),
-            Some("read" | "resume")
-        );
+        && parsed.steps.first().is_some_and(|step| {
+            step.verb == "read" || (resume_candidates && step.step["cursor"].is_null() && !json)
+        });
     let pick = parsed.steps.iter().position(|step| step.verb == "pick");
     if (needs_choice || pick.is_some()) && !parsed.line.explain && !parsed.line.dry_run {
         let split = pick.unwrap_or(0);
@@ -421,7 +425,7 @@ fn choose_in_picker(
         let failed = |error: &command_surface::Failure| {
             Break(super::fail_with(client.output, json, error, &[]))
         };
-        let mut choices = if frozen {
+        let (choices, resume_next) = if frozen {
             let streamed = parsed.steps[..split].iter().any(streams);
             let code = if streamed {
                 super::write_out::line_stream(client, &before, parsed, output_state)
@@ -463,7 +467,7 @@ fn choose_in_picker(
                 .ok_or_else(|| crate::protocol::protocol_mismatch("rows", "missing population"))
                 .and_then(query_candidates)
             {
-                Ok(page) => page,
+                Ok(page) => (page, None),
                 Err(error) => return failed(&error),
             }
         } else {
@@ -485,19 +489,33 @@ fn choose_in_picker(
             refusal.candidates = choices
                 .rows
                 .iter()
-                .take(5)
+                .take(if resume_candidates {
+                    choices.rows.len()
+                } else {
+                    5
+                })
                 .map(|row| {
-                    shell_line(&[
+                    let line = shell_line(&[
                         row.reference.clone(),
                         parsed
                             .steps
                             .get(split + usize::from(pick.is_some()))
                             .map_or("read", |s| s.verb)
                             .into(),
-                    ])
+                    ]);
+                    if resume_candidates {
+                        format!("{line}\n    {}", row.description)
+                    } else {
+                        line
+                    }
                 })
                 .collect();
-            if needs_choice {
+            if let Some(next) = &resume_next {
+                refusal
+                    .candidates
+                    .push(crate::protocol::person_line(&next.request));
+            }
+            if needs_choice && !resume_candidates {
                 refusal.candidates.extend([
                     "polylogue latest read".into(),
                     "polylogue SESSION read".into(),
@@ -508,6 +526,13 @@ fn choose_in_picker(
         let chosen = if one {
             vec![choices.rows[0].reference.clone()]
         } else {
+            if let Some(next) = resume_next {
+                before.arguments["steps"] = next.request.arguments["steps"].clone();
+                before.arguments["steps"][0]
+                    .as_object_mut()
+                    .expect("resume arguments")
+                    .remove("cursor");
+            }
             let source = Arc::new(Source {
                 archive: client.archive.clone(),
                 paths: client.paths.clone(),
@@ -516,10 +541,10 @@ fn choose_in_picker(
                 request: before.clone(),
                 frozen: frozen.then(|| choices.rows.clone()),
             });
-            let selection = if frozen || (needs_choice && parsed.steps[0].verb == "resume") {
+            let selection = if frozen {
                 picker::Selection::Ambiguous {
                     selection,
-                    candidates: std::mem::take(&mut choices.rows),
+                    candidates: choices.rows,
                 }
             } else {
                 picker::Selection::Query(selection)
@@ -559,6 +584,15 @@ fn choose_in_picker(
                 println!("{reference}");
             }
             return Break(ExitCode::SUCCESS);
+        }
+        if resume_candidates && after == 0 {
+            let step = parsed.steps[0]
+                .step
+                .as_object_mut()
+                .expect("resume arguments");
+            for option in ["cwd", "for", "page_size", "cursor"] {
+                step.remove(option);
+            }
         }
         request.arguments["selection"] = Value::Null;
         request.arguments["references"] = json!(chosen);
@@ -880,32 +914,49 @@ fn remember(client: &crate::config::Client, selection: &str, rows: &crate::proto
     };
     crate::row_numbers::remember_listing(&client.paths, &client.archive, &shown);
 }
-fn candidates(answer: &Answer<Value>) -> Result<picker::Page, command_surface::Failure> {
+fn candidates(
+    answer: &Answer<Value>,
+) -> Result<(picker::Page, Option<polylogue_model::read::ReadyCall>), command_surface::Failure> {
     let line = decoded(answer)?;
+    if let Some(error) = line.failed_step() {
+        return Err(error.clone());
+    }
     match line {
-        LineAnswer::Listing(found) => query_candidates(&found),
+        LineAnswer::Listing(found) => query_candidates(&found).map(|page| (page, None)),
         LineAnswer::Steps(steps) => {
+            if let Some(error) = answer.failure() {
+                return Err(error.clone());
+            }
             for report in steps.steps {
                 if let StepOutcome::Done {
                     reply: StepAnswer::Resume(resume),
                     ..
                 } = report.outcome
-                    && let crate::protocol::resume::Answer::Sessions(sessions) = *resume
+                    && let crate::protocol::resume::Answer::Sessions(page) = *resume
                 {
-                    return Ok(picker::Page {
-                        count: Some(sessions.len() as u64),
-                        next: None,
-                        rows: sessions
-                            .iter()
-                            .map(|value| picker::Candidate {
-                                reference: format!("session:{}", value.session.id),
-                                title: value.session.title.clone().unwrap_or_default(),
-                                first_prompt: String::new(),
-                                repository: String::new(),
-                                description: value.follow_ups.join("; "),
-                            })
-                            .collect(),
+                    let next = page.next.as_ref().and_then(|next| {
+                        next.request.arguments["steps"][0]["cursor"]
+                            .as_str()
+                            .map(str::to_owned)
                     });
+                    return Ok((
+                        picker::Page {
+                            count: None,
+                            next,
+                            rows: page
+                                .sessions
+                                .iter()
+                                .map(|value| picker::Candidate {
+                                    reference: format!("session:{}", value.session.id),
+                                    title: value.session.title.clone().unwrap_or_default(),
+                                    first_prompt: String::new(),
+                                    repository: String::new(),
+                                    description: value.reasons.join("; "),
+                                })
+                                .collect(),
+                        },
+                        page.next,
+                    ));
                 }
             }
             Err(crate::protocol::failure(
@@ -986,24 +1037,37 @@ impl picker::Source for Source {
         }
         let mut call = self.request.clone();
         call.request_id = polylogue_store::user_writes::new_request_id();
-        call.arguments["steps"] = json!([]);
+        let resume =
+            request.selection == self.selection && call.arguments["steps"][0]["verb"] == "resume";
+        if !resume {
+            call.arguments["steps"] = json!([]);
+        }
         if request.selection != self.selection {
             call.arguments["selection"] = json!(request.selection);
             call.arguments["references"] = json!([]);
         }
         let daemon = crate::client::Address::of(&self.paths, &self.archive);
-        if request.fuzzy.is_none() {
-            call.cursor = request.cursor;
+        if request.fuzzy.is_none() || (resume && request.fuzzy.as_deref() == Some("")) {
+            if resume {
+                call.arguments["steps"][0]["cursor"] = json!(request.cursor);
+            } else {
+                call.cursor = request.cursor;
+            }
             let answer = picker_call(&daemon, &call).await?;
-            return candidates(&answer).map_err(crate::daemon::Failure::from);
+            return candidates(&answer)
+                .map(|(page, _)| page)
+                .map_err(crate::daemon::Failure::from);
         }
         let mut matched = picker::FuzzyRows::new(&request, picker::CANDIDATE_PAGE)?;
         loop {
             let answer = picker_call(&daemon, &call).await?;
-            let page = candidates(&answer).map_err(crate::daemon::Failure::from)?;
+            let (page, next) = candidates(&answer).map_err(crate::daemon::Failure::from)?;
             matched.extend(page.rows);
-            call.cursor = page.next;
-            if call.cursor.is_none() {
+            if let Some(next) = next {
+                call = next.request;
+            } else if page.next.is_some() {
+                call.cursor = page.next;
+            } else {
                 break;
             }
         }

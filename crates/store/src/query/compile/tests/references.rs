@@ -19,7 +19,7 @@ fn a_tool_call_reference_selects_its_call() {
     let mut call_ids = vec![];
     let mut sessions = vec![];
     for (id, commands) in [
-        ("claude-code:a", ["first", "second"]),
+        ("claude-code:a#native", ["first", "second"]),
         ("claude-code:b", ["third", "fourth"]),
     ] {
         let message = format!("{id}-m");
@@ -31,7 +31,7 @@ fn a_tool_call_reference_selects_its_call() {
         rows(
             &fixture,
             &format!(
-                "tool_calls where tool:claude-code:a#{} | fields command",
+                "tool_calls where tool:claude-code:a%23native#{} | fields command",
                 call_ids[1]
             )
         ),
@@ -51,7 +51,10 @@ fn a_tool_call_reference_selects_its_call() {
     assert!(
         rows(
             &fixture,
-            &format!("tool_calls where tool:claude-code:a#{}", call_ids[2])
+            &format!(
+                "tool_calls where tool:claude-code:a%23native#{}",
+                call_ids[2]
+            )
         )
         .is_empty()
     );

@@ -32,14 +32,10 @@ fn seed(operation: &Context) -> Result<BlobHash, Error> {
 
 pub(super) fn prepare(
     reader: &Reader<'_>,
-    target: &str,
     selection: &PreparedSelection<'_>,
     operation: &Context,
 ) -> Result<Option<SavedQuery>, Error> {
-    let Ok(Reference::Query {
-        key: pinned_name, ..
-    }) = Reference::parse(target)
-    else {
+    let Some(pinned_name) = selection.plan().saved_source() else {
         return Ok(None);
     };
     let Some(definition) = selection
@@ -51,7 +47,7 @@ pub(super) fn prepare(
     };
     let bare_name = pinned_name
         .rsplit_once('@')
-        .map_or(pinned_name.as_str(), |(name, _)| name);
+        .map_or(pinned_name, |(name, _)| name);
     let Some(mut query) = reader.saved_query_record(bare_name)? else {
         return Ok(None);
     };

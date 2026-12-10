@@ -120,6 +120,17 @@ pub struct DeliveryRecord {
     pub at: Timestamp,
     pub events: Vec<DeliveryEvent>,
 }
+
+impl DeliveryRecord {
+    pub fn deciding_event(&self) -> Option<&DeliveryEvent> {
+        crate::delivery::deciding_event(&self.events)
+    }
+
+    pub fn outcome(&self) -> Option<DeliveryOutcome> {
+        self.deciding_event().map(|event| event.facts.outcome)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryChange {
     pub delivery: DeliveryRecord,

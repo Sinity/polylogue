@@ -13,7 +13,24 @@ pub fn with_catalog(
     text: &str,
     catalog: &query_language::catalog::Catalog,
 ) -> Result<Query, QueryError> {
-    let parsed = crate::reads::parse(text, catalog);
+    use polylogue_model::{Reference, ReferenceKind};
+    let result_row =
+        if Reference::written_kind(text.trim(), |_| false) == Some(ReferenceKind::Result) {
+            match Reference::parse(text.trim()) {
+                Ok(reference @ Reference::Result { row: Some(_), .. }) => {
+                    Some(reference.selection_text())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+    let syntax = result_row.as_deref().unwrap_or(text);
+    let parsed = crate::reads::parse(syntax, catalog);
+    if result_row.is_some() {
+        return parsed.map_err(|error| QueryError::language(error, syntax));
+    }
+
     let mut query = parsed.map_err(|mut error| {
         if error.kind == query_language::ErrorKind::UnknownField
             && text
@@ -51,7 +68,7 @@ pub fn with_catalog(
         QueryError::language(error, text)
     })?;
     refuse_unbuilt_unit(text, &query)?;
-    read_lone_revision_as_annotations(&mut query);
+    select_address_unit(&mut query);
     Ok(query)
 }
 
@@ -117,10 +134,8 @@ fn sinex_local_error(
     .err()
 }
 
-/// A query that is only an exact annotation revision (`annotation:R@X`) reads
-/// the annotations unit: the revision is one row whatever the default unit.
-/// Every other lone reference stays a condition on the default unit.
-fn read_lone_revision_as_annotations(query: &mut Query) {
+/// An authored revision or tool call names its own row in a lone selection.
+fn select_address_unit(query: &mut Query) {
     if !query.transforms.is_empty() || !query.attach.is_empty() {
         return;
     }
@@ -138,14 +153,18 @@ fn read_lone_revision_as_annotations(query: &mut Query) {
     let ConditionKind::Reference { reference: text } = &condition.kind else {
         return;
     };
-    if let Ok(polylogue_model::Reference::Annotation(revision)) =
-        polylogue_model::Reference::parse(text)
-        && revision.revision.is_some()
-    {
-        // Explicit, so the unit survives formatting the query back to text.
-        *unit = crate::units::Unit::Annotations.name().to_owned();
-        *implicit = false;
-    }
+    use polylogue_model::Reference;
+    let addressed_unit = match Reference::parse(text) {
+        Ok(Reference::Annotation(revision)) if revision.revision.is_some() => {
+            crate::units::Unit::Annotations
+        }
+        Ok(Reference::Alternate { .. }) => crate::units::Unit::Alternates,
+        Ok(Reference::ToolCall(..)) => crate::units::Unit::ToolCalls,
+        _ => return,
+    };
+    // The unit must survive formatting the query back to text.
+    *unit = addressed_unit.name().to_owned();
+    *implicit = false;
 }
 
 #[cfg(test)]
