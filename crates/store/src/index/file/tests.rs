@@ -154,7 +154,10 @@ fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
     let serving = pool.reader().unwrap();
     let original = serving.index_identity().unwrap();
     assert_eq!(serving.stored_file_counts().unwrap(), expected);
-    assert_eq!(serving.status(&[]).unwrap().file_walks, [walk.clone()]);
+    assert_eq!(
+        serving.status(&[]).unwrap().file_walks,
+        std::slice::from_ref(&walk)
+    );
 
     let replacement = archive.prepare_replacement().unwrap();
     assert_eq!(pool.reader().unwrap().index_identity().unwrap(), original);

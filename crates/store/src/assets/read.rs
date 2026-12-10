@@ -158,11 +158,18 @@ impl Reader<'_> {
             unique(&mut asset.media_types);
             unique(&mut asset.declared_sizes);
         }
-        let alternate_blobs = match identity {
-            Some(id)
-                if origin == "claude-design" && source.blob.is_none() && matches.is_empty() =>
+        let captured_origin = match origin.as_str() {
+            "claude-design" => Some("claude-design"),
+            polylogue_sources::chatgpt::ORIGIN | polylogue_sources::browser_capture::ORIGIN
+                if message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN =>
             {
-                design_attachment_blobs(conn, message, id, source.size)?
+                Some(polylogue_sources::browser_capture::ORIGIN)
+            }
+            _ => None,
+        };
+        let alternate_blobs = match (identity, captured_origin) {
+            (Some(id), Some(capture)) if source.blob.is_none() && matches.is_empty() => {
+                captured_attachment_blobs(conn, message, capture, id, source.size)?
             }
             _ => BTreeSet::new(),
         };
@@ -227,12 +234,13 @@ impl Reader<'_> {
     }
 }
 
-/// A current Claude Design project capture can preserve a body omitted from
-/// the account export. Match the native file identity inside the same stated
-/// message and chat. Distinct bodies for that identity are ambiguous.
-fn design_attachment_blobs(
+/// A current capture can preserve a body omitted by the displayed statement.
+/// Match the native file identity inside the same stated message and chat.
+/// Distinct bodies for that identity are ambiguous.
+fn captured_attachment_blobs(
     conn: &Connection,
     message: &MessageId,
+    captured_origin: &str,
     source_id: &str,
     size: Option<u64>,
 ) -> Result<BTreeSet<BlobHash>> {
@@ -242,20 +250,27 @@ fn design_attachment_blobs(
          JOIN message_other_parse other ON other.message_pk = shown.pk
          JOIN input_key source ON source.pk = other.input_pk
          JOIN parse_state parsed ON parsed.input_pk = other.input_pk AND parsed.chain = other.chain
-         WHERE shown.id = ?1 AND chat.origin = 'claude-design' AND source.origin = 'claude-design'
+         WHERE shown.id = ?1 AND chat.origin = ?2 AND source.origin = ?3
            AND other.session_id = coalesce(shown.stated_session, chat.id)
            AND other.message_id = coalesce(shown.stated_id, shown.id)
            AND parsed.state = 'parsed'
            AND other.chain = (SELECT revision.chain FROM inputs.revision revision
                               WHERE revision.input = source.id ORDER BY revision.number DESC LIMIT 1)",
     )?;
-    let versions = statement.query_map(params![message.to_string()], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
+    let versions = statement.query_map(
+        params![
+            message.to_string(),
+            message.origin().as_str(),
+            captured_origin
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
     let mut content = crate::content::Reader::default();
     let mut blobs = BTreeSet::new();
     for version in versions {

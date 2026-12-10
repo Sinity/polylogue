@@ -17,7 +17,7 @@ use std::path::Path;
 pub fn new_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(hex::encode(&bytes))
+    Ok(hex::encode(bytes))
 }
 
 /// Where a browser reaches the listener.
