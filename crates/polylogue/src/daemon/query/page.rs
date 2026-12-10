@@ -3,7 +3,7 @@ use super::{Failure, Options, Program};
 use polylogue_model::ReadPosition;
 use polylogue_store::vectors::Similarity;
 use query_language::cursor::{
-    Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
+    AuthenticatedCursor, Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
 };
 use query_language::identity::QueryId;
 use query_language::{Error, ErrorKind};
@@ -156,28 +156,41 @@ pub(super) fn open(
     index_file: (u64, u64),
     options: &Options,
 ) -> Result<Continuation, Failure> {
-    polylogue_store::read::open_cursor(
+    let authenticated = polylogue_store::read::authenticate_cursor(
         seal,
         &position.index_instance,
         &SealedCursor::from_wire(text),
-        query_id,
-        |name| {
-            if name == options.clock.day.zone_name() {
-                Ok(options.clock.day.zone().clone())
-            } else {
-                Err(Error::new(
-                    ErrorKind::StaleCursor,
-                    "the configured query zone changed",
-                    0,
-                ))
-            }
-        },
-        |context| {
-            context.clock.day == options.clock.day
-                && read_positions_unchanged(context, position, index_file)
-        },
-    )
-    .map_err(Failure::from)
+    )?;
+    bind(authenticated, query_id, position, index_file, options)
+}
+
+pub(super) fn bind(
+    authenticated: AuthenticatedCursor,
+    query_id: QueryId,
+    position: &ReadPosition,
+    index_file: (u64, u64),
+    options: &Options,
+) -> Result<Continuation, Failure> {
+    authenticated
+        .bind(
+            query_id,
+            |name| {
+                if name == options.clock.day.zone_name() {
+                    Ok(options.clock.day.zone().clone())
+                } else {
+                    Err(Error::new(
+                        ErrorKind::StaleCursor,
+                        "the configured query zone changed",
+                        0,
+                    ))
+                }
+            },
+            |context| {
+                context.clock.day == options.clock.day
+                    && read_positions_unchanged(context, position, index_file)
+            },
+        )
+        .map_err(Failure::from)
 }
 
 fn context_digest(domain: &str, value: &impl Serialize) -> Result<String, Failure> {

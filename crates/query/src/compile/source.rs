@@ -23,189 +23,196 @@ pub(crate) fn catalog(options: &Bindings) -> std::sync::Arc<Catalog> {
     shared
 }
 
-pub(crate) fn expand(
-    text: &str,
-    options: &Bindings,
-) -> Result<(Query, Vec<Definition>), QueryError> {
-    expand_ast(parse_query(text, options)?, options)
+pub(crate) fn expand(text: &str, options: &Bindings) -> Result<Query, QueryError> {
+    expand_ast(parse_query(text, options)?, options, None)
 }
 
 /// Expand the already parsed query.
 pub(crate) fn expand_ast(
     mut query: Query,
     options: &Bindings,
-) -> Result<(Query, Vec<Definition>), QueryError> {
-    let mut definitions = vec![];
-    expand_query(&mut query, options, &mut vec![], &mut definitions)?;
-    Ok((query, definitions))
+    diagnostics: Option<&mut crate::plan::Diagnostics>,
+) -> Result<Query, QueryError> {
+    Expansion {
+        options,
+        stack: vec![],
+        diagnostics,
+    }
+    .query(&mut query, 0)?;
+    Ok(query)
 }
 
-fn expand_query(
-    query: &mut Query,
-    options: &Bindings,
-    stack: &mut Vec<String>,
-    definitions: &mut Vec<Definition>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        if let Source::Saved {
-            name,
-            arguments,
-            condition,
-            ..
-        } = query.source.clone()
-        {
-            let (mut base, definition) =
-                saved_body(&name, &arguments, 0, options, &catalog(options), stack)?;
-            stack.push(name.clone());
-            expand_query(&mut base, options, stack, definitions)?;
-            stack.pop();
-            if let Some(condition) = condition {
-                if !base.transforms.is_empty() || !base.attach.is_empty() {
-                    return Err(QueryError::Invalid {
-                        message: format!(
-                            "query:{name} is a shaped result (it has transforms); read it as `query:{name} | where …`, it cannot take conditions"
-                        ),
-                        position: condition.span.start,
+struct Expansion<'a> {
+    options: &'a Bindings,
+    stack: Vec<String>,
+    diagnostics: Option<&'a mut crate::plan::Diagnostics>,
+}
+
+impl Expansion<'_> {
+    fn query(&mut self, query: &mut Query, position: usize) -> Result<(), QueryError> {
+        query_language::depth::deeper(|| {
+            if let Source::Saved {
+                name,
+                arguments,
+                condition,
+                ..
+            } = query.source.clone()
+            {
+                let (mut base, definition) = saved_body(
+                    &name,
+                    &arguments,
+                    position,
+                    self.options,
+                    &catalog(self.options),
+                    &self.stack,
+                )?;
+                let body_start = match &mut self.diagnostics {
+                    Some(diagnostics) => diagnostics.include(
+                        &mut base,
+                        &name,
+                        definition.executable_text()?,
+                        position,
+                    ),
+                    None => position,
+                };
+                self.stack.push(name.clone());
+                self.query(&mut base, body_start)?;
+                self.stack.pop();
+                if let Some(condition) = condition {
+                    if !base.transforms.is_empty() || !base.attach.is_empty() {
+                        return Err(QueryError::Invalid {
+                            message: format!(
+                                "query:{name} is a shaped result (it has transforms); read it as `query:{name} | where …`, it cannot take conditions"
+                            ),
+                            position: condition.span.start,
+                        });
+                    }
+                    let Source::Unit {
+                        condition: base_condition,
+                        ..
+                    } = &mut base.source
+                    else {
+                        return Err(not_built("inline conditions on this saved source"));
+                    };
+                    // The saved relation bound its own defaults, and the caller's
+                    // conditions only narrow it. Its text stays spliced in, so its
+                    // top-level `exists` or `seq` still feeds `| matches`; its
+                    // membership beside the caller's conditions keeps a top-level
+                    // condition such as `hidden:*` from lifting a default it bound.
+                    let saved = Condition {
+                        span: Span {
+                            start: position,
+                            end: position,
+                        },
+                        kind: ConditionKind::Saved {
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                        },
+                    };
+                    let mut conditions: Vec<Condition> =
+                        base_condition.take().into_iter().collect();
+                    conditions.push(saved);
+                    conditions.push(condition.clone());
+                    *base_condition = Some(Condition {
+                        span: condition.span,
+                        kind: ConditionKind::And { conditions },
                     });
                 }
-                let Source::Unit {
-                    condition: base_condition,
-                    ..
-                } = &mut base.source
-                else {
-                    return Err(not_built("inline conditions on this saved source"));
-                };
-                // The saved relation bound its own defaults, and the caller's
-                // conditions only narrow it. Its text stays spliced in, so its
-                // top-level `exists` or `seq` still feeds `| matches`; its
-                // membership beside the caller's conditions keeps a top-level
-                // condition such as `hidden:*` from lifting a default it bound.
-                let saved = Condition {
-                    span: Span::default(),
-                    kind: ConditionKind::Saved {
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    },
-                };
-                let mut conditions: Vec<Condition> = base_condition.take().into_iter().collect();
-                conditions.push(saved);
-                conditions.push(condition.clone());
-                *base_condition = Some(Condition {
-                    span: condition.span,
-                    kind: ConditionKind::And { conditions },
-                });
+                base.transforms.append(&mut query.transforms);
+                base.attach.append(&mut query.attach);
+                *query = base;
             }
-            base.transforms.append(&mut query.transforms);
-            base.attach.append(&mut query.attach);
-            *query = base;
-            let used = Definition {
-                name,
-                revision: definition.revision.clone(),
-            };
-            if !definitions.contains(&used) {
-                definitions.push(used);
-            }
-        }
-        match &mut query.source {
-            Source::Unit {
-                condition: Some(condition),
-                ..
-            }
-            | Source::Result {
-                condition: Some(condition),
-                ..
-            } => expand_condition(condition, options, stack, definitions)?,
-            _ => {}
-        }
-        for attachment in &mut query.attach {
-            for window in &mut attachment.windows {
-                if let Window::Where(condition) = window {
-                    expand_condition(condition, options, stack, definitions)?;
-                }
-            }
-        }
-        for stage in &mut query.transforms {
-            match &mut stage.kind {
-                TransformKind::Where { condition }
-                | TransformKind::Scope {
+            match &mut query.source {
+                Source::Unit {
                     condition: Some(condition),
                     ..
-                } => expand_condition(condition, options, stack, definitions)?,
-                TransformKind::Combine { query, .. }
-                | TransformKind::Join { query, .. }
-                | TransformKind::Diff { query } => {
-                    expand_query(query, options, stack, definitions)?
                 }
-                TransformKind::Extension { arguments, .. } => {
-                    expand_extensions(arguments, options, stack, definitions)?
-                }
+                | Source::Result {
+                    condition: Some(condition),
+                    ..
+                } => self.condition(condition)?,
                 _ => {}
             }
-        }
-        Ok(())
-    })
-}
+            for attachment in &mut query.attach {
+                for window in &mut attachment.windows {
+                    if let Window::Where(condition) = window {
+                        self.condition(condition)?;
+                    }
+                }
+            }
+            for stage in &mut query.transforms {
+                let position = stage.span.start;
+                match &mut stage.kind {
+                    TransformKind::Where { condition }
+                    | TransformKind::Scope {
+                        condition: Some(condition),
+                        ..
+                    } => self.condition(condition)?,
+                    TransformKind::Combine { query, .. }
+                    | TransformKind::Join { query, .. }
+                    | TransformKind::Diff { query } => self.query(query, position)?,
+                    TransformKind::Extension { arguments, .. } => {
+                        self.extensions(arguments, position)?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
 
-fn expand_condition(
-    condition: &mut Condition,
-    options: &Bindings,
-    stack: &mut Vec<String>,
-    definitions: &mut Vec<Definition>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        match &mut condition.kind {
-            ConditionKind::And { conditions }
-            | ConditionKind::Or { conditions }
-            | ConditionKind::Sequence {
-                steps: conditions, ..
-            } => {
-                for condition in conditions {
-                    expand_condition(condition, options, stack, definitions)?;
+    fn condition(&mut self, condition: &mut Condition) -> Result<(), QueryError> {
+        query_language::depth::deeper(|| {
+            let position = condition.span.start;
+            match &mut condition.kind {
+                ConditionKind::And { conditions }
+                | ConditionKind::Or { conditions }
+                | ConditionKind::Sequence {
+                    steps: conditions, ..
+                } => {
+                    for condition in conditions {
+                        self.condition(condition)?;
+                    }
                 }
-            }
-            ConditionKind::Not { condition }
-            | ConditionKind::Exists {
-                condition: Some(condition),
-                ..
-            }
-            | ConditionKind::Count {
-                condition: Some(condition),
-                ..
-            } => expand_condition(condition, options, stack, definitions)?,
-            ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
-                expand_query(query, options, stack, definitions)?
-            }
-            ConditionKind::Extension { arguments, .. } => {
-                expand_extensions(arguments, options, stack, definitions)?
-            }
-            _ => {}
-        }
-        Ok(())
-    })
-}
-fn expand_extensions(
-    arguments: &mut [ExtensionArgument],
-    options: &Bindings,
-    stack: &mut Vec<String>,
-    definitions: &mut Vec<Definition>,
-) -> Result<(), QueryError> {
-    query_language::depth::deeper(|| {
-        for argument in arguments {
-            match argument {
-                ExtensionArgument::Query(query) => {
-                    expand_query(query, options, stack, definitions)?
+                ConditionKind::Not { condition }
+                | ConditionKind::Exists {
+                    condition: Some(condition),
+                    ..
                 }
-                ExtensionArgument::Condition(condition) => {
-                    expand_condition(condition, options, stack, definitions)?
+                | ConditionKind::Count {
+                    condition: Some(condition),
+                    ..
+                } => self.condition(condition)?,
+                ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
+                    self.query(query, position)?
                 }
-                ExtensionArgument::Optional(arguments) | ExtensionArgument::List(arguments) => {
-                    expand_extensions(arguments, options, stack, definitions)?
+                ConditionKind::Extension { arguments, .. } => {
+                    self.extensions(arguments, position)?
                 }
                 _ => {}
             }
-        }
-        Ok(())
-    })
+            Ok(())
+        })
+    }
+    fn extensions(
+        &mut self,
+        arguments: &mut [ExtensionArgument],
+        position: usize,
+    ) -> Result<(), QueryError> {
+        query_language::depth::deeper(|| {
+            for argument in arguments {
+                match argument {
+                    ExtensionArgument::Query(query) => self.query(query, position)?,
+                    ExtensionArgument::Condition(condition) => self.condition(condition)?,
+                    ExtensionArgument::Optional(arguments) | ExtensionArgument::List(arguments) => {
+                        self.extensions(arguments, position)?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Refuses a saved query that names itself through the ones expanding

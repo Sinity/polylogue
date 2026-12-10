@@ -6,32 +6,14 @@ use rusqlite::Connection;
 pub(crate) fn create(index: &Connection) -> Result<()> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     index.execute(
-        "INSERT INTO meta(key,value) VALUES ('index_instance',?1),('boot_id',?2),('cursor_key',?3)",
-        [
-            uuid::Uuid::now_v7().to_string(),
-            boot.trim().to_owned(),
-            cursor_key()?,
-        ],
+        "INSERT INTO meta(key,value) VALUES ('index_instance',?1),('boot_id',?2)",
+        [uuid::Uuid::now_v7().to_string(), boot.trim().to_owned()],
     )?;
     Ok(())
 }
 
-/// A new secret for sealing read cursors: 32 random bytes, hex.
-fn cursor_key() -> Result<String> {
-    use std::io::Read;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(polylogue_model::hex(&bytes))
-}
-
 pub(crate) fn rotate(index: &Connection) -> Result<()> {
-    for (key, value) in [
-        ("index_instance", uuid::Uuid::now_v7().to_string()),
-        ("cursor_key", cursor_key()?),
-    ] {
-        crate::meta_set(index, key, value)?;
-    }
-    Ok(())
+    crate::meta_set(index, "index_instance", uuid::Uuid::now_v7().to_string())
 }
 
 pub(super) fn open(

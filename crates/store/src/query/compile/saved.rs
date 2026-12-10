@@ -18,7 +18,10 @@ impl Compiler<'_> {
         let defaults = selection.defaults.get(cx.measured);
         let mut parts = self.defaults(scope, defaults);
         if let Some(filter) = &selection.filter {
-            parts.push(self.lower(filter, scope, cx.inner())?);
+            let condition = self.lower(filter, scope, cx.inner()).map_err(|error| {
+                error.inside_saved(&relation.name, &relation.text, relation.span.start)
+            })?;
+            parts.push(condition);
         }
         self.sessions_within_bounds(scope, defaults, &mut parts, selection.filter.is_some());
         let used = Definition {

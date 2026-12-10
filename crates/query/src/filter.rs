@@ -13,12 +13,13 @@
 use crate::{
     QueryError,
     ast::*,
-    bound::QueryBinding,
+    bound::{QueryBinding, TypingAt},
     defaults::Defaults,
     fields::{self, Field, FieldId, Kind},
     selection::top_level_refs,
     time::{Clock, ResolvedTime},
 };
+use query_language::scope::NodePath;
 
 /// What binding needs from the query: its text (for diagnostics), the
 /// origin names a reference may start with, the clock times resolve
@@ -41,9 +42,6 @@ pub struct Binder<'a> {
     pub fields: &'a [String],
     /// Saved results by ID: the unit a saved result's rows are.
     pub saved_results: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
-    /// The shared binder's typing of the query whose text this binds,
-    /// which types the queries nested in it.
-    pub typing: Option<&'a crate::bound::QueryTyping<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +138,8 @@ pub struct SavedRelation {
     pub name: String,
     /// The saved annotation revision the name resolved to.
     pub revision: String,
+    /// Source text addressed by the spans of this relation's local conditions.
+    pub text: String,
     pub selection: crate::selection::Selection,
     pub span: Span,
 }
@@ -282,24 +282,39 @@ pub enum Comparison {
 
 impl Binder<'_> {
     /// `condition` over the rows of `unit`.
-    pub fn bind(&self, c: &Condition, unit: Unit) -> Result<Filter, QueryError> {
+    pub(crate) fn bind(
+        &self,
+        c: &Condition,
+        unit: Unit,
+        typing: Option<TypingAt<'_>>,
+    ) -> Result<Filter, QueryError> {
         query_language::depth::deeper(|| {
+            let kind = NodePath::default().field("kind");
+            let child = |path: NodePath| typing.as_ref().map(|typing| typing.at(&path));
             Ok(match &c.kind {
                 ConditionKind::And { conditions } => Filter::All(
                     conditions
                         .iter()
-                        .map(|c| self.bind(c, unit))
+                        .enumerate()
+                        .map(|(index, c)| {
+                            self.bind(c, unit, child(kind.field("conditions").index(index)))
+                        })
                         .collect::<Result<_, _>>()?,
                 ),
                 ConditionKind::Or { conditions } => Filter::Any(
                     conditions
                         .iter()
-                        .map(|c| self.bind(c, unit))
+                        .enumerate()
+                        .map(|(index, c)| {
+                            self.bind(c, unit, child(kind.field("conditions").index(index)))
+                        })
                         .collect::<Result<_, _>>()?,
                 ),
-                ConditionKind::Not { condition } => {
-                    Filter::Not(Box::new(self.bind(condition, unit)?))
-                }
+                ConditionKind::Not { condition } => Filter::Not(Box::new(self.bind(
+                    condition,
+                    unit,
+                    child(kind.field("condition")),
+                )?)),
                 ConditionKind::Text { text, mode } => {
                     if crate::defaults::is_reference(c, unit, self.origins) {
                         Filter::SessionWord {
@@ -364,7 +379,11 @@ impl Binder<'_> {
                     unit: rows,
                     condition,
                 } => Filter::Exists {
-                    rows: self.child_rows(rows, condition.as_deref())?,
+                    rows: self.child_rows(
+                        rows,
+                        condition.as_deref(),
+                        child(kind.field("condition")),
+                    )?,
                     span: c.span,
                 },
                 ConditionKind::Count {
@@ -373,7 +392,11 @@ impl Binder<'_> {
                     op,
                     count,
                 } => Filter::Count {
-                    rows: self.child_rows(rows, condition.as_deref())?,
+                    rows: self.child_rows(
+                        rows,
+                        condition.as_deref(),
+                        child(kind.field("condition")),
+                    )?,
                     op: *op,
                     count: *count,
                     span: c.span,
@@ -386,12 +409,21 @@ impl Binder<'_> {
                 } => Filter::Sequence {
                     steps: steps
                         .iter()
-                        .map(|step| self.bind(step, Unit::ToolCalls))
+                        .enumerate()
+                        .map(|(index, step)| {
+                            self.bind(
+                                step,
+                                Unit::ToolCalls,
+                                child(kind.field("steps").index(index)),
+                            )
+                        })
                         .collect::<Result<_, _>>()?,
                     gaps: gaps.clone(),
                     span: c.span,
                 },
-                ConditionKind::In { left, query } => self.membership(left, query, c.span)?,
+                ConditionKind::In { left, query } => {
+                    self.membership(left, query, c.span, child(kind.field("query")))?
+                }
                 ConditionKind::Compare { left, op, right } => Filter::Compare {
                     left: left.clone(),
                     op: *op,
@@ -416,10 +448,11 @@ impl Binder<'_> {
         &self,
         unit_name: &str,
         condition: Option<&Condition>,
+        typing: Option<TypingAt<'_>>,
     ) -> Result<ChildRows, QueryError> {
         let unit = bind_unit(unit_name)?;
         let filter = condition
-            .map(|condition| self.bind(condition, unit).map(Box::new))
+            .map(|condition| self.bind(condition, unit, typing).map(Box::new))
             .transpose()?;
         let top = condition.map(top_level_refs).unwrap_or_default();
         Ok(ChildRows {
@@ -436,6 +469,7 @@ impl Binder<'_> {
         left: &Expression,
         query: &Query,
         span: Span,
+        typing: Option<TypingAt<'_>>,
     ) -> Result<Filter, QueryError> {
         let Expression::Field { name: field } = left else {
             return Err(not_built("this computed field"));
@@ -455,9 +489,7 @@ impl Binder<'_> {
         }
         Ok(Filter::In {
             field: field.clone(),
-            query: std::sync::Arc::new(
-                self.nested_query(query, crate::bound::NestedQueryPlace::condition(span))?,
-            ),
+            query: std::sync::Arc::new(self.nested_query(query, typing)?),
             span,
         })
     }
@@ -469,13 +501,13 @@ impl Binder<'_> {
     pub fn nested_query(
         &self,
         query: &Query,
-        at: crate::bound::NestedQueryPlace,
+        typing: Option<TypingAt<'_>>,
     ) -> Result<QueryBinding, QueryError> {
         let mut query = query.clone();
         if let Source::Unit { implicit, .. } = &mut query.source {
             *implicit = false;
         }
-        if let Some(typing) = self.typing.and_then(|typing| typing.at(at)) {
+        if let Some(typing) = typing {
             return QueryBinding::of(query, Some(typing), self);
         }
         let bound = crate::reads::bind(&query, self.catalog)
@@ -484,14 +516,7 @@ impl Binder<'_> {
             typing: bound.typing(),
             base: Default::default(),
         };
-        QueryBinding::of(
-            bound.query().clone(),
-            Some(typing),
-            &Binder {
-                typing: None,
-                ..*self
-            },
-        )
+        QueryBinding::of(bound.query().clone(), Some(typing), self)
     }
 
     /// `query:NAME` over `unit`'s rows: a relation (a unit and conditions,
@@ -531,7 +556,6 @@ impl Binder<'_> {
             text: syntax,
             expanding: &expanding,
             fields: &[],
-            typing: None,
             ..*self
         };
         let (selected, condition) = match body.source {
@@ -586,7 +610,7 @@ impl Binder<'_> {
             transforms: vec![],
             attach: vec![],
         };
-        let selection = crate::selection::Selection::bind(&query, &inner, false)
+        let selection = crate::selection::Selection::bind(&query, &inner, false, None)
             .map_err(|error| error.inside_saved(name, syntax, span.start))?
             .expect("a unit source");
         if selection.semantic.is_some() {
@@ -595,6 +619,7 @@ impl Binder<'_> {
         Ok(Filter::Saved(Box::new(SavedRelation {
             name: name.to_owned(),
             revision: definition.revision.clone(),
+            text: syntax.to_owned(),
             selection,
             span,
         })))
@@ -1088,12 +1113,18 @@ pub fn unknown_field(text: &str, field: &str, unit: Unit, span: Span) -> QueryEr
         .map(|(_, n)| (*n).to_owned())
         .collect();
     let suggestion = match similar.as_slice() {
-        [one] => Some(format!(
-            "{}{}{}",
-            &text[..span.start],
-            one,
-            &text[span.start + field.len()..]
-        )),
+        [one] => text.get(span.start..).and_then(|source| {
+            let spelling = source.get(..field.len())?;
+            if !spelling.eq_ignore_ascii_case(field) {
+                return None;
+            }
+            Some(format!(
+                "{}{}{}",
+                &text[..span.start],
+                one,
+                &source[field.len()..]
+            ))
+        }),
         _ => None,
     };
     QueryError::UnknownField {

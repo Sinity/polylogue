@@ -146,161 +146,31 @@ struct RelationScope<'s> {
     typing: Option<&'s TypingAt<'s>>,
 }
 
-/// The shared binder's scopes and operand types for a whole query, and
-/// where in it each query nested in a condition or a stage sits, so a
-/// nested query is typed from them rather than bound again.
-pub struct QueryTyping<'t> {
-    typing: &'t Typing,
-    nested: std::collections::HashMap<NestedQueryPlace, NodePath>,
-}
-
-/// A query nested in the query, by the position of the condition or
-/// stage holding it: positions in one text tell its nodes apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NestedQueryPlace {
-    Condition(usize, usize),
-    Stage(usize, usize),
-}
-
-impl NestedQueryPlace {
-    pub fn condition(span: Span) -> Self {
-        Self::Condition(span.start, span.end)
-    }
-    fn stage(span: Span) -> Self {
-        Self::Stage(span.start, span.end)
-    }
-}
-
 /// The shared binder's typing for one query: the query's typing read
 /// under the path of the query's root.
+#[derive(Clone)]
 pub struct TypingAt<'t> {
     pub typing: &'t Typing,
     pub base: NodePath,
 }
 
-impl TypingAt<'_> {
+impl<'t> TypingAt<'t> {
+    pub(crate) fn at(&self, path: &NodePath) -> Self {
+        let mut base = self.base.clone();
+        base.0.extend(path.0.iter().cloned());
+        Self {
+            typing: self.typing,
+            base,
+        }
+    }
+
     fn query(&self) -> Option<&query_language::scope::QueryScope> {
         self.typing.query(&self.base)
     }
 
     fn operand(&self, path: &NodePath) -> Option<&query_language::scope::TypedOperand> {
-        let mut full = self.base.clone();
-        full.0.extend(path.0.iter().cloned());
-        self.typing.operand(&full)
+        self.typing.operand(&self.at(path).base)
     }
-}
-
-impl<'t> QueryTyping<'t> {
-    /// The typing of `query`, which the shared binder bound as `typing`.
-    pub fn new(query: &Query, typing: &'t Typing) -> Self {
-        let mut nested = std::collections::HashMap::new();
-        nested_queries(query, &NodePath::default(), &mut nested);
-        Self { typing, nested }
-    }
-
-    /// The typing of the query nested at `at`, if this query holds one.
-    pub fn at(&self, at: NestedQueryPlace) -> Option<TypingAt<'t>> {
-        self.nested.get(&at).map(|base| TypingAt {
-            typing: self.typing,
-            base: base.clone(),
-        })
-    }
-}
-
-/// Where each nested query sits, by the paths the shared binder's typing
-/// uses (query-language parse/typing.rs).
-fn nested_queries(
-    query: &Query,
-    path: &NodePath,
-    out: &mut std::collections::HashMap<NestedQueryPlace, NodePath>,
-) {
-    query_language::depth::deeper(|| {
-        match &query.source {
-            Source::Unit {
-                condition: Some(condition),
-                ..
-            }
-            | Source::Saved {
-                condition: Some(condition),
-                ..
-            }
-            | Source::Result {
-                condition: Some(condition),
-                ..
-            } => nested_in_condition(condition, &path.field("source").field("condition"), out),
-            _ => {}
-        }
-        for (index, attachment) in query.attach.iter().enumerate() {
-            for (window_index, window) in attachment.windows.iter().enumerate() {
-                if let Window::Where(condition) = window {
-                    let at = path
-                        .field("attach")
-                        .index(index)
-                        .field("windows")
-                        .index(window_index)
-                        .field("where");
-                    nested_in_condition(condition, &at, out);
-                }
-            }
-        }
-        for (index, transform) in query.transforms.iter().enumerate() {
-            let at = path.field("transforms").index(index).field("kind");
-            match &transform.kind {
-                TransformKind::Where { condition }
-                | TransformKind::Scope {
-                    condition: Some(condition),
-                    ..
-                } => nested_in_condition(condition, &at.field("condition"), out),
-                TransformKind::Combine { query, .. }
-                | TransformKind::Join { query, .. }
-                | TransformKind::Diff { query } => {
-                    let at = at.field("query");
-                    nested_queries(query, &at, out);
-                    out.insert(NestedQueryPlace::stage(transform.span), at);
-                }
-                _ => {}
-            }
-        }
-    })
-}
-
-fn nested_in_condition(
-    condition: &Condition,
-    path: &NodePath,
-    out: &mut std::collections::HashMap<NestedQueryPlace, NodePath>,
-) {
-    query_language::depth::deeper(|| {
-        let at = path.field("kind");
-        match &condition.kind {
-            ConditionKind::And { conditions } | ConditionKind::Or { conditions } => {
-                for (index, part) in conditions.iter().enumerate() {
-                    nested_in_condition(part, &at.field("conditions").index(index), out);
-                }
-            }
-            ConditionKind::Not { condition } => {
-                nested_in_condition(condition, &at.field("condition"), out)
-            }
-            ConditionKind::In { query, .. } | ConditionKind::Order { query, .. } => {
-                let at = at.field("query");
-                nested_queries(query, &at, out);
-                out.insert(NestedQueryPlace::condition(condition.span), at);
-            }
-            ConditionKind::Exists {
-                condition: Some(inner),
-                ..
-            }
-            | ConditionKind::Count {
-                condition: Some(inner),
-                ..
-            } => nested_in_condition(inner, &at.field("condition"), out),
-            ConditionKind::Sequence { steps, .. } => {
-                for (index, step) in steps.iter().enumerate() {
-                    nested_in_condition(step, &at.field("steps").index(index), out);
-                }
-            }
-            _ => {}
-        }
-    })
 }
 
 impl QueryBinding {
@@ -312,8 +182,8 @@ impl QueryBinding {
         typing: Option<TypingAt<'_>>,
         binder: &Binder<'_>,
     ) -> Result<QueryBinding, QueryError> {
-        let selection = Selection::of(&query, binder)?;
         let typing = typing.as_ref();
+        let selection = Selection::of(&query, binder, typing)?;
         let scope = typing.and_then(TypingAt::query);
         let (first, mut unit) = match (&selection, &query.source) {
             (Some(selection), _) => (selection.relations_from, Some(selection.unit)),
@@ -369,11 +239,7 @@ impl QueryBinding {
                                 .map(|transform| &transform.before),
                             typing,
                         },
-                        NodePath::default()
-                            .field("transforms")
-                            .index(index)
-                            .field("kind")
-                            .field("condition"),
+                        transform_path(index).field("condition"),
                         condition.exposed_order(),
                         binder,
                     )));
@@ -384,7 +250,10 @@ impl QueryBinding {
                 | TransformKind::Join { query, .. }
                 | TransformKind::Diff { query } => TransformBinding::Query(
                     binder
-                        .nested_query(query, NestedQueryPlace::stage(transform.span))
+                        .nested_query(
+                            query,
+                            typing.map(|typing| typing.at(&transform_path(index).field("query"))),
+                        )
                         .map(Box::new),
                 ),
                 TransformKind::Scope {
@@ -435,6 +304,13 @@ impl QueryBinding {
     }
 }
 
+pub(crate) fn transform_path(index: usize) -> NodePath {
+    NodePath::default()
+        .field("transforms")
+        .index(index)
+        .field("kind")
+}
+
 /// The selection a unit transform over a relation reads: the relation's
 /// unit under `patterns`, then the transform.
 fn unit_rows(
@@ -463,7 +339,7 @@ fn unit_rows(
         attach: vec![],
     };
     Ok(Box::new(
-        Selection::of(&query, binder)?.expect("a unit source"),
+        Selection::of(&query, binder, None)?.expect("a unit source"),
     ))
 }
 
@@ -491,7 +367,9 @@ fn relation_condition(
         let leaf = |leaf: RelationLeaf| RelationTest::Leaf {
             leaf,
             unit: match scope.unit {
-                Some(unit) => binder.bind(condition, unit),
+                Some(unit) => {
+                    binder.bind(condition, unit, scope.typing.map(|typing| typing.at(&path)))
+                }
                 None => Err(QueryError::NotBuilt {
                     what: "conditions on these rows".into(),
                 }),
@@ -527,7 +405,12 @@ fn relation_condition(
                 scope: order_scope.clone(),
                 pick: pick.clone(),
                 query: binder
-                    .nested_query(query, NestedQueryPlace::condition(condition.span))
+                    .nested_query(
+                        query,
+                        scope
+                            .typing
+                            .map(|typing| typing.at(&path.field("kind").field("query"))),
+                    )
                     .map(Box::new),
                 exposed: exposed.is_some_and(|exposed| std::ptr::eq(exposed, condition)),
             },

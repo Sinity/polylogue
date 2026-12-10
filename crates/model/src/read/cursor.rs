@@ -2,8 +2,8 @@
 //! key or a selected row's order values, never by a row number, and it binds
 //! the rewrite version of every session the reading composes. An append to a
 //! session never stales a cursor; a rewrite of anything already indexed does.
-use crate::{BlobHash, MessageId, SessionId, hex, unhex};
-use query_language::cursor::OrderPosition;
+use crate::{BlobHash, MessageId, SessionId};
+use query_language::cursor::{OrderPosition, SealedCursor};
 pub use query_language::identity::QueryId;
 use serde::{Deserialize, Serialize};
 
@@ -332,11 +332,9 @@ pub enum ReadDirection {
 
 const SEAL_CONTEXT: &[u8] = b"polylogue.page-cursor\0";
 
-/// What a cursor is sealed with: the index instance's key and the
-/// index instance itself. The index instance is written inside the sealed payload;
-/// read without the key it only tells a cursor of an earlier index instance
-/// (stale) from one that was never a cursor (invalid), as query cursors do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The archive's signing key and the index instance of this read.
+/// The generation is checked only after authentication.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CursorSeal {
     pub key: [u8; 32],
     pub index_instance: String,
@@ -350,55 +348,34 @@ struct SealedCursorBody<C> {
 }
 
 impl CursorSeal {
-    /// `PAYLOAD.MAC`: the hex of the index instance and the cursor as JSON, and
-    /// its keyed digest. `domain` names the kind of cursor, so a cursor of
-    /// one kind never opens as another.
-    pub fn seal(&self, domain: &[u8], cursor: &impl Serialize) -> String {
-        let payload = serde_json::to_vec(&SealedCursorBody {
-            index_instance: self.index_instance.clone(),
-            cursor,
-        })
-        .expect("a cursor always encodes");
-        let mut text = hex(&payload);
-        text.push('.');
-        text.push_str(&self.digest(domain, &payload).to_hex());
-        text
+    /// Seal this page under its reader's domain.
+    pub fn seal(&self, domain: &'static [u8], cursor: &impl Serialize) -> String {
+        query_language::cursor::CursorSeal::new(self.key)
+            .seal_in(
+                domain,
+                &SealedCursorBody {
+                    index_instance: self.index_instance.clone(),
+                    cursor,
+                },
+            )
+            .expect("a cursor always encodes")
+            .as_str()
+            .to_owned()
     }
 
-    /// Authenticate before decoding; a changed byte anywhere is refused. A
-    /// cursor that does not authenticate and names another index instance is
-    /// stale.
+    /// Decode an authenticated cursor and check its recorded generation.
     pub fn open<C: serde::de::DeserializeOwned>(
         &self,
-        domain: &[u8],
+        domain: &'static [u8],
         text: &str,
     ) -> Result<C, CursorError> {
-        let (payload, mac) = text.split_once('.').ok_or(CursorError::Invalid)?;
-        let payload = unhex(payload).ok_or(CursorError::Invalid)?;
-        let mac = blake3::Hash::from_hex(mac).map_err(|_| CursorError::Invalid)?;
-        if self.digest(domain, &payload) != mac {
-            let index_instance =
-                serde_json::from_slice::<SealedCursorBody<serde::de::IgnoredAny>>(&payload)
-                    .map(|sealed| sealed.index_instance);
-            return Err(match index_instance {
-                Ok(index_instance) if index_instance != self.index_instance => CursorError::Stale,
-                _ => CursorError::Invalid,
-            });
-        }
-        let sealed = serde_json::from_slice::<SealedCursorBody<C>>(&payload)
+        let sealed: SealedCursorBody<C> = query_language::cursor::CursorSeal::new(self.key)
+            .open_in(domain, &SealedCursor::from_wire(text))
             .map_err(|_| CursorError::Invalid)?;
-        // The key can outlive an index instance; the index instance it names decides.
         if sealed.index_instance != self.index_instance {
             return Err(CursorError::Stale);
         }
         Ok(sealed.cursor)
-    }
-
-    fn digest(&self, domain: &[u8], payload: &[u8]) -> blake3::Hash {
-        let mut digest = blake3::Hasher::new_keyed(&self.key);
-        digest.update(domain);
-        digest.update(payload);
-        digest.finalize()
     }
 }
 

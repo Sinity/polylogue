@@ -22,7 +22,7 @@ const SWEEP = "polylogue.sweep";
 const SPACING_MS = 10_000;
 const PROBLEMS_KEPT = 20;
 // ImportJob job states that are over.
-const JOB_ENDED = ["finished", "failed", "cancelled"];
+const JOB_ENDED = ["finished", "incomplete", "failed", "cancelled"];
 const JOBS_ENDED_SHOWN = 3;
 const DEFAULT_SETTINGS = { automatic: true, panel: true, hidden_sites: [] };
 
@@ -57,7 +57,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   }
 
   const capturer = new Capturer({ chrome, host, outbox, seen: local, scheduler: new ProviderScheduler({ storage: local }), log });
-  const importJob = new ImportJob({ chrome, host, capturer, instance, log });
+  const importJob = new ImportJob({ chrome, host, capturer, instance, indexedDB, log });
   const chatActions = new ChatActions({
     chrome, host, instance, log, scheduler: capturer.scheduler,
     capture: (tabId, confirm) => capturer.capture(tabId, "chatgpt", { reason: "chat action", force: true, confirm }),

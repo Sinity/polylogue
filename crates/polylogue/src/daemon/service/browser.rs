@@ -13,7 +13,8 @@ use crate::daemon::handler::{Call, Operation, Policy};
 use crate::protocol::browser as protocol;
 use base64::Engine as _;
 use command_surface::{Answer, TextStyle};
-use polylogue_model::user::{UserOutcome, UserWrite};
+use polylogue_model::authored::RunsHere;
+use polylogue_model::user::{ImportJobStatus, UserOutcome, UserWrite};
 use polylogue_model::{MessageId, Reference};
 use polylogue_reading::operation::Invocation;
 use polylogue_store::{Reader, StoreError, user_writes};
@@ -123,7 +124,7 @@ fn import_job_then_view(
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
     };
-    match reader.import_job(&outcome.id) {
+    match reader.current_import_job(&outcome.id) {
         Ok(Some(job)) => Answer::ok(protocol::ImportJobAnswer::Current(
             protocol::ImportJobCurrent {
                 job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
@@ -150,6 +151,26 @@ pub(super) fn import_provider(
             "--origin and --dry-run read files; a provider import takes --since, --cancel and --wait",
         ));
     }
+    if let Some(id) = &arguments.job {
+        if arguments.since.is_some() || (arguments.cancel && arguments.wait.is_some()) {
+            return Err(Failure::bad_request(
+                "--job observes or cancels an accepted import, without --since",
+            ));
+        }
+        let now = d.clock.now_ms();
+        let job = read_import_job(call, id, provider)?;
+        return if arguments.cancel {
+            Ok(import_job_then_view(
+                d,
+                invocation,
+                UserWrite::ImportJobCancel { job: job.id },
+            ))
+        } else if let Some(wait) = &arguments.wait {
+            wait_for_job(call, arguments, id, provider, wait)
+        } else {
+            Ok(Answer::ok(import_job_answer(&job, now)))
+        };
+    }
     if !arguments.cancel {
         let answer = match import_job::new_job(provider, arguments.since.as_deref()) {
             Ok(new) => import_job_then_view(d, invocation, UserWrite::ImportJobStart(new)),
@@ -162,17 +183,19 @@ pub(super) fn import_provider(
             _ => None,
         };
         return match (&arguments.wait, started) {
-            (Some(wait), Some(job)) => wait_for_job(call, arguments, &job, wait),
+            (Some(wait), Some(job)) => wait_for_job(call, arguments, &job, provider, wait),
             _ => Ok(answer),
         };
     }
+    if arguments.wait.is_some() || arguments.since.is_some() {
+        return Err(Failure::bad_request(
+            "--cancel takes neither --wait nor --since",
+        ));
+    }
     let now = invocation.at.unix_ms();
-    let running = call
-        .reader()?
-        .import_jobs()?
-        .into_iter()
-        .rev()
-        .find(|job| job.provider == provider && !job.status(now).0.ended());
+    let running = call.reader()?.import_jobs()?.into_iter().rev().find(|job| {
+        job.provider == provider && job.execution == RunsHere::Live && !job.status(now).0.ended()
+    });
     let Some(job) = running else {
         return Err(Failure::not_found(format!(
             "no import of {provider} is running; start one with `polylogue import {provider}`"
@@ -186,12 +209,13 @@ pub(super) fn import_provider(
 }
 
 /// Waits for an import job to stop running. A wait that runs out of time
-/// answers `empty` with the job as it stands and the same request as its
-/// next call.
+/// answers `empty` with the job as it stands and an exact-job observation
+/// as its next call.
 fn wait_for_job(
     call: &Call<'_>,
     arguments: &crate::protocol::import::Arguments,
     id: &str,
+    provider: &str,
     wait: &str,
 ) -> Result<Answer<protocol::ImportJobAnswer>, Failure> {
     let duration = super::line::listing_wait(wait, call.caller.channel())?;
@@ -200,25 +224,25 @@ fn wait_for_job(
     loop {
         commits.check(call.daemon)?;
         let now = call.daemon.clock.now_ms();
-        let job = call.reader()?.import_job(id)?.ok_or_else(|| {
-            Failure::new(
-                polylogue_model::Code::UnknownImportJob,
-                format!("no import job {id}"),
-            )
-        })?;
+        let job = read_import_job(call, id, provider)?;
         let status = job.status(now).0;
-        let current = protocol::ImportJobAnswer::Current(protocol::ImportJobCurrent {
-            job: Some(Box::new(import_job::view(&job, now))),
-        });
-        if status.ended() || status == polylogue_model::user::ImportJobStatus::Paused {
+        let current = import_job_answer(&job, now);
+        if status.ended() || status == ImportJobStatus::Paused {
             return Ok(Answer::ok(current));
         }
         if std::time::Instant::now() >= until {
+            let mut observation = arguments.clone();
+            observation.job = Some(id.into());
+            observation.since = None;
+            let arguments = serde_json::to_value(observation).map_err(Failure::internal)?;
             let again = match call.context()?.accepted_request() {
-                Some(request) => request.clone(),
+                Some(request) => command_surface::RunnableRequest {
+                    arguments,
+                    ..request.clone()
+                },
                 None => command_surface::RunnableRequest {
                     operation: "import".into(),
-                    arguments: serde_json::to_value(arguments).map_err(Failure::internal)?,
+                    arguments,
                     request_id: call.request_id.into(),
                     deadline: Default::default(),
                     budget_tokens: call.budget,
@@ -231,6 +255,31 @@ fn wait_for_job(
         }
         commits.next(Some(until), "import wait");
     }
+}
+
+fn read_import_job(
+    call: &Call<'_>,
+    id: &str,
+    provider: &str,
+) -> Result<polylogue_model::user::ImportJob, Failure> {
+    call.reader()?
+        .current_import_job(id)?
+        .filter(|job| job.provider == provider && job.execution == RunsHere::Live)
+        .ok_or_else(|| {
+            Failure::new(
+                polylogue_model::Code::UnknownImportJob,
+                format!("no local {provider} import job {id}"),
+            )
+        })
+}
+
+fn import_job_answer(
+    job: &polylogue_model::user::ImportJob,
+    now: i64,
+) -> protocol::ImportJobAnswer {
+    protocol::ImportJobAnswer::Current(protocol::ImportJobCurrent {
+        job: Some(Box::new(import_job::view(job, now))),
+    })
 }
 
 /// A stored chat action whose request is not a [`actions::ChatRequest`].
@@ -361,7 +410,10 @@ browser!(
         import_job_then_view(
             call.daemon,
             call.invocation,
-            UserWrite::ImportJobClaim { by: a.by },
+            UserWrite::ImportJobClaim {
+                by: a.by,
+                deferred: a.deferred,
+            },
         )
     }
 );
@@ -414,6 +466,7 @@ browser!(
                     session: session.as_ref().map(ToString::to_string),
                     messages: held.as_ref().map(|h| h.messages),
                     downloading: held.as_ref().map(|h| h.downloading),
+                    files_missing: held.as_ref().map(|h| h.files_missing),
                     last_captured_at: held.and_then(|h| h.last_captured_at),
                 }
             })

@@ -163,6 +163,7 @@ fn accepted() -> Vec<PreparedRequest> {
         }),
         UserWrite::ImportJobClaim {
             by: "extension".into(),
+            deferred: Vec::new(),
         },
         report(3, "page-1"),
         report(7, "page-2"),

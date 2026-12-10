@@ -72,35 +72,123 @@ fn import_dot_slash_name_reads_file() {
 }
 
 #[test]
-fn import_provider_wait_returns_when_the_job_finishes() {
-    let d = test_daemon::start("import provider wait");
-    // A wait that runs out answers empty with the job and the same line next.
-    let short = import(&d, json!({"paths": ["grok"], "wait": "1s"}));
-    let next = short.envelope.next.first().expect("a next call").clone();
-    let waited = crate::test_answers::empty(short);
-    assert_eq!(waited["job"]["status"], "waiting");
-    let id = waited["job"]["id"].as_str().unwrap().to_owned();
-    assert_eq!(next.request.operation, "import");
-    assert_eq!(next.request.arguments["paths"], json!(["grok"]));
-    assert_eq!(next.request.arguments["wait"], "1s");
+fn import_provider_wait_continuations_observe_the_same_finished_or_parked_job() {
+    for kind in ["finished", "paused"] {
+        let d = test_daemon::start("import provider wait");
+        let initial = import(
+            &d,
+            json!({"paths": ["grok"], "since": "2026-01-01", "wait": "1s"}),
+        );
+        let next = initial
+            .envelope
+            .next
+            .first()
+            .expect("a next call")
+            .request
+            .clone();
+        let waited = crate::test_answers::empty(initial);
+        let id = waited["job"]["id"].as_str().unwrap();
+        assert_eq!(waited["job"]["status"], "waiting");
+        assert_eq!(next.operation, "import");
+        assert_eq!(next.arguments["job"], id);
+        assert_eq!(next.arguments["since"], Value::Null);
+        assert_eq!(claim(&d, "ext-1")["job"]["id"], id);
+        crate::test_answers::ok(
+            Call::new(
+                "internal import report",
+                json!({
+                    "id": id, "by": "ext-1",
+                    "report": {"kind": kind, "position": "0:0",
+                        "counts": {"listed": 3, "captured": 1, "unchanged": 2, "failed": 0}},
+                }),
+            )
+            .answer(&d.daemon),
+        );
+        let done = crate::test_answers::ok(Call::from_request(&next).answer(&d.daemon));
+        assert_eq!(done["job"]["id"], id);
+        assert_eq!(done["job"]["status"], kind);
+        let jobs = d.daemon.reads.reader().unwrap().import_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].events.len(), 3);
+    }
+}
 
-    assert_eq!(claim(&d, "ext-1")["job"]["id"], id.as_str());
+#[test]
+fn import_provider_wait_leaves_the_claim_on_deadline_and_disconnect() {
+    use polylogue_store::{cancellation::Cancellation, read::limit::ReadLimit};
+    use std::time::{Duration, Instant};
+
+    let d = test_daemon::start("import provider deadline");
+    let started = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})));
+    let id = started["job"]["id"].as_str().unwrap();
+    assert_eq!(claim(&d, "ext-1")["job"]["id"], id);
+    let wait = || {
+        Call::new(
+            "import",
+            json!({"paths": ["grok"], "job": id, "wait": "1m"}),
+        )
+    };
+    let deadline = ReadLimit::new(Duration::from_millis(600), Cancellation::default());
+    let answer = wait().within(&deadline).answer(&d.daemon);
+    assert!(
+        deadline
+            .stage_timings()
+            .iter()
+            .any(|(stage, _)| *stage == "import wait")
+    );
+    assert_eq!(
+        crate::test_answers::empty(answer)["job"]["claimed_by"],
+        "ext-1"
+    );
+
+    let disconnected = ReadLimit::without_deadline(Cancellation::default());
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let finished = json!({"kind": "finished", "position": "0:0",
-                "counts": {"listed": 3, "captured": 1, "unchanged": 2, "failed": 0}});
-            crate::test_answers::ok(
-                Call::new(
-                    "internal import report",
-                    json!({"id": id, "by": "ext-1", "report": finished}),
-                )
-                .answer(&d.daemon),
-            );
-        });
-        let done = crate::test_answers::ok(import(&d, json!({"paths": ["grok"], "wait": "60s"})));
-        assert_eq!(done["job"]["id"], id.as_str());
-        assert_eq!(done["job"]["status"], "finished");
-        assert_eq!(done["job"]["captured"], 1);
+        let waiting = scope.spawn(|| wait().within(&disconnected).answer(&d.daemon));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while disconnected.stage() != Some("import wait") && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let was_waiting = disconnected.stage() == Some("import wait");
+        disconnected.cancellation.cancel();
+        let reply = crate::test_answers::refusal(waiting.join().unwrap());
+        assert_eq!(reply.code.as_deref(), Some("cancelled"));
+        assert!(was_waiting);
     });
+    let jobs = d.daemon.reads.reader().unwrap().import_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].events.len(), 2);
+    let current = crate::test_answers::ok(import(&d, json!({"paths": ["grok"], "job": id})));
+    assert_eq!(current["job"]["claimed_by"], "ext-1");
+}
+
+#[test]
+fn exact_cancellation_never_stops_a_new_import_using_the_same_provider() {
+    let d = test_daemon::start("import provider cancellation");
+    let cancelled = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})))["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::test_answers::ok(import(
+        &d,
+        json!({"paths": ["grok"], "job": cancelled, "cancel": true}),
+    ));
+    let new = crate::test_answers::ok(import(&d, json!({"paths": ["grok"]})))["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let refused = crate::test_answers::refusal(import(
+        &d,
+        json!({"paths": ["grok"], "job": cancelled, "cancel": true}),
+    ));
+    assert_eq!(refused.code.as_deref(), Some("job_ended"));
+    let refused = crate::test_answers::refusal(import(
+        &d,
+        json!({"paths": ["claude-ai"], "job": new, "cancel": true}),
+    ));
+    assert_eq!(refused.code.as_deref(), Some("unknown_import_job"));
+    let jobs = d.daemon.reads.reader().unwrap().import_jobs().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].events.len(), 2);
+    assert_eq!(jobs[1].events.len(), 1);
 }

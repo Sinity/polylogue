@@ -1,6 +1,7 @@
 use super::*;
 use crate::fixture::writer::{WriterArchive, prose, sid, step};
 use polylogue_model::missing::{Missing, MissingKind};
+use polylogue_sources::chain_names::EarlierRows;
 
 /// The private index follows the same committed inputs and authored rows as
 /// the serving writer. Its lifetime and flush are independent of capture.

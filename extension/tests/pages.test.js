@@ -198,9 +198,17 @@ describe("the Claude page script", () => {
     expect(await provider.list("100")).toEqual({ status: 400, error: "unknown_list_position" });
   });
 
+  it("accounts for a file reference whose original download is not exposed", async () => {
+    const provider = open({});
+    const file = { file_id: "f-1", preview_url: "https://claude.ai/preview/f-1" };
+    expect(await provider.fetchFile(file, "c-1")).toEqual({
+      status: 422, error: "original_download_not_exposed",
+    });
+  });
+
   it("refuses a list reply that is not a list", async () => {
     const provider = open({ [`${list}?limit=100&offset=0`]: [200, { error: "x" }] });
-    expect(await provider.list(null)).toEqual({ status: 502, error: "claude_list_unreadable" });
+    expect(await provider.list(null)).toEqual({ status: 422, error: "claude_list_unreadable" });
   });
 });
 

@@ -221,12 +221,13 @@ export class Capturer {
       && (held !== captureState.IN_ARCHIVE_FILES_DOWNLOADING || this.downloading.has(key));
   }
 
-  async fetchAndStore(tabId, provider, { id = null, reason = "changed", force = false, confirm = null, before = null } = {}) {
+  async fetchAndStore(tabId, provider, { id = null, reason = "changed", force = false, confirm = null, before = null, scope = null } = {}) {
     const capturedAt = new Date();
-    const page = await this.scheduler.run(provider, () => askPage(this.chrome, tabId, { type: "conversation", id }), { background: reason === "import_job", owner: tabId, before });
+    const page = await this.scheduler.run(provider, () => askPage(this.chrome, tabId, { type: "conversation", id, scope }), { background: reason === "import_job", owner: tabId, before });
     if (page.status !== 200) throw refused(page);
     const { info } = page;
     const conversation = info.id;
+    if (id && id !== conversation) throw new CaptureError("wrong_provider_conversation");
     if (!conversation) throw new CaptureError("no_conversation_on_page");
     const key = `${provider}:${conversation}`;
     this.tabConversations.set(tabId, key);
@@ -248,11 +249,12 @@ export class Capturer {
     const seenKey = `seen ${key}`;
     const known = await this.seen.get({ [seenKey]: null });
     let unchanged = !force && known[seenKey] === contentFingerprint;
+    let held;
     if (unchanged) {
-      const held = await this.held(provider, conversation);
+      held = await this.held(provider, conversation);
       if (!captureState.holdsCapture(held)) {
         unchanged = false;
-      } else if (this.heldWhole(key, held)) {
+      } else if (reason !== "import_job" && this.heldWhole(key, held)) {
         return { outcome: "unchanged", provider, conversation };
       }
     }
@@ -274,7 +276,7 @@ export class Capturer {
         if (!unchanged) this.downloading.get(key)?.replace(null);
         const outcome = unchanged ? "unchanged" : (await this.keep(base, [])) ? "stored" : "waiting";
         this.log(`Files of ${key} could not be listed: ${error.code || error.message}`);
-        return { outcome, provider, conversation, confirmedTurn };
+        return { outcome, provider, conversation, confirmedTurn, files: Promise.resolve({ failed: true }) };
       }
       for (const file of read.files || []) {
         if (file.inline) continue;
@@ -287,12 +289,14 @@ export class Capturer {
       }
     }
     let outcome = "unchanged";
-    if (!unchanged || (raw && missing.length === 0)) {
+    if (!unchanged || (raw && missing.length === 0 && files.length > 0
+      && (reason !== "import_job" || captureState.inArchive(held)))) {
       outcome = (await this.keep(base, files)) ? "stored" : "waiting";
       await this.seen.set({ [seenKey]: contentFingerprint });
     }
-    if (missing.length || this.downloading.has(key)) this.download(tabId, key, base, files, missing);
-    return { outcome, provider, conversation, confirmedTurn };
+    const download = missing.length || this.downloading.has(key)
+      ? this.download(tabId, key, base, files, missing, before, scope) : null;
+    return { outcome, provider, conversation, confirmedTurn, ...(reason === "import_job" && download && { files: download }) };
   }
 
   /** Puts one capture in the outbox and delivers; whether it was taken. */
@@ -310,46 +314,50 @@ export class Capturer {
    * for its files is not queued twice: the newer capture replaces the one
    * its job was downloading for.
    */
-  download(tabId, key, base, files, missing) {
-    const work = { tabId, base, files, missing };
+  download(tabId, key, base, files, missing, before, scope) {
+    let finish;
+    const result = new Promise((resolve) => { finish = resolve; });
+    const work = { tabId, base, files, missing, before, scope, finish };
     const running = this.downloading.get(key);
     if (running) {
       running.replace(work);
-      return;
+      return result;
     }
     const job = new DownloadJob(work);
     job.finished = this.lastDownload.then(() => this.runDownloads(key, job));
     this.downloading.set(key, job);
     this.lastDownload = job.finished;
+    return result;
   }
 
   async runDownloads(key, job) {
     try {
       for (let work = job.startNext(); work; work = job.startNext()) {
         try {
-          const fetched = await this.fetchFiles(work.tabId, work.base.conversation,
-            work.missing.filter((file) => !job.available.has(file.id)), work.base.provider, work.base.reason === "import_job");
+          const { files: fetched, stopped } = await this.fetchFiles(work,
+            work.missing.filter((file) => !job.available.has(file.id)));
           for (const file of fetched) if (file.body) job.available.set(file.id, file);
           const complete = work.files.map((file) => job.available.get(file.id)
             || fetched.find((f) => f.id === file.id) || file);
+          let stored = false;
           for (;;) {
             await job.capturesEnded();
-            // A newer capture was stored during the download. Its files can
-            // use the bytes just fetched, but its text must stay newest.
-            if (job.replaced || work.missing.length === 0) break;
+            // A newer capture can use the downloaded bytes. This one
+            // may no longer be the capture that describes them.
+            if (job.replaced || work.missing.length === 0 || !complete.some((file) => file.body || file.blob || file.error !== "downloading")) break;
             job.startStoring();
             let interrupted = false;
-            await this.keep({ ...work.base, reason: "files" }, complete, () => {
+            stored = await this.keep({ ...work.base, reason: "files" }, complete, () => {
               if (!job.mayStore()) interrupted = true;
               return !interrupted;
             });
-            // A capture that began before the bytes reached the outbox may
-            // end without storing anything; the bytes are then stored after it.
             if (!interrupted) break;
           }
+          work.finish({ stored, failed: job.replaced || (work.missing.length > 0
+            && (!stored || complete.some((file) => file.error))), stopped });
         } catch (error) {
-          // A newer capture already queued still runs if this one fails.
           this.log(`Files of ${key} were not stored: ${error.code || error.message}`);
+          work.finish({ failed: true, stopped: error });
         }
       }
     } finally {
@@ -363,13 +371,18 @@ export class Capturer {
     await Promise.all([...this.downloading.values()].map((job) => job.finished));
   }
 
-  /** The bytes of each listed file, or the reason it has none. */
-  async fetchFiles(tabId, conversation, listed, provider, background = false) {
+  /** The bytes obtained before a stop, and the reason work stopped. */
+  async fetchFiles({ tabId, base, before, scope }, listed) {
+    const { provider, conversation } = base;
+    const background = base.reason === "import_job";
     const files = [];
     for (const file of listed) {
       try {
-        const answer = await this.scheduler.run(provider, () => askPage(this.chrome, tabId, { type: "file", file, conversation }), { background, owner: tabId });
-        if (answer.status === 429 || answer.status >= 500) throw refused(answer);
+        const answer = await this.scheduler.run(provider, () => askPage(this.chrome, tabId, {
+          type: "file", file, conversation, scope,
+        }), { background, owner: tabId, before });
+        if (answer.status === 429 || answer.status >= 500
+          || (background && (answer.status === 401 || answer.status === 403 || answer.error === "provider_scope_changed"))) throw refused(answer);
         if (answer.status !== 200 || !answer.body) {
           files.push({ ...file, error: answer.error || `http_${answer.status}` });
           this.log(`File ${file.name || file.id} of ${conversation} could not be downloaded: ${answer.error || answer.status}`);
@@ -383,11 +396,12 @@ export class Capturer {
           body: answer.body,
         });
       } catch (error) {
-        if ((error instanceof PageError && error.code === "page_closed") || error.until || error.status === 429 || error.status >= 500) throw error;
+        if (before || (error instanceof PageError && error.code === "page_closed")
+          || error.until || error.status === 429 || error.status >= 500) return { files, stopped: error };
         files.push({ ...file, error: String(error.code || error.message || error) });
       }
     }
-    return files;
+    return { files, stopped: null };
   }
 
   /**

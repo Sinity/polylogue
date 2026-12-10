@@ -68,11 +68,11 @@
   async function answer(request) {
     switch (request.type) {
       case "conversation":
-        return provider.fetchConversation(request.id || null);
+        return provider.fetchConversation(request.id || null, request.scope);
       case "list":
         return provider.list(request.position || null);
       case "file":
-        return provider.fetchFile(request.file, request.conversation);
+        return provider.fetchFile(request.file, request.conversation, request.scope);
       case "page":
         // `shown` lets the background tell whether the page changed since it
         // last captured the conversation, without fetching it.

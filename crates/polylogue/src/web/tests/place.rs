@@ -10,20 +10,6 @@ fn link(html: &str, label: &str) -> Option<String> {
     Some(path.replace("&amp;", "&"))
 }
 
-fn percent_decoded(text: &str) -> String {
-    let mut bytes = vec![];
-    let mut input = text.bytes();
-    while let Some(byte) = input.next() {
-        if byte == b'%' {
-            let digits = [input.next().unwrap(), input.next().unwrap()];
-            bytes.push(u8::from_str_radix(std::str::from_utf8(&digits).unwrap(), 16).unwrap());
-        } else {
-            bytes.push(byte);
-        }
-    }
-    String::from_utf8(bytes).unwrap()
-}
-
 /// The rows of a listing: a table's, or the hits of rows found by their text.
 fn rows(html: &str) -> Vec<&str> {
     let hits = html_elements(html, "<li class=\"hit\"", "</li>");
@@ -205,8 +191,10 @@ fn another_view_of_a_continued_page_starts_at_the_same_message() {
                 .next()
                 .unwrap()
                 .to_owned();
-            let arguments: serde_json::Value =
-                serde_json::from_str(&percent_decoded(&arguments)).unwrap();
+            let arguments = percent_encoding::percent_decode_str(&arguments)
+                .decode_utf8()
+                .unwrap();
+            let arguments: serde_json::Value = serde_json::from_str(&arguments).unwrap();
             (href, arguments["steps"][0].clone())
         };
         let (dialogue, step) = view("dialogue");

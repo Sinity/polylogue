@@ -126,6 +126,8 @@ pub mod import {
         pub cancel: bool,
         /// Wait this long for a provider import
         pub wait: Option<String>,
+        /// Observe or cancel this accepted provider import by ID
+        pub job: Option<String>,
         /// Recognize and classify every member, storing nothing
         #[serde(default)]
         pub dry_run: bool,

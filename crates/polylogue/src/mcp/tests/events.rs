@@ -64,16 +64,9 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
         panic!("one continued event read")
     };
     let token = read.cursor.as_deref().unwrap();
-    let payload: Vec<u8> = token
-        .split('.')
-        .next()
-        .unwrap()
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect();
-    let payload = String::from_utf8(payload).expect("the sealed payload is JSON text");
-    assert!(!payload.contains("synthetic-later-value"), "{payload}");
+    let encoded = polylogue_model::unhex(token).expect("the shared cursor encoding is hex");
+    let secret = b"synthetic-later-value";
+    assert!(!encoded.windows(secret.len()).any(|bytes| bytes == secret));
     let mut wrong = next.clone();
     wrong.request.arguments["steps"][0]["view"] = json!("dialogue");
     let error = super::read_pages::execute_ready(&archive, &wrong).unwrap_err();

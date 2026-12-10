@@ -48,7 +48,10 @@ fn job(id: &str, provider: &str) -> UserWrite {
 }
 
 fn claim_job(by: &str) -> UserWrite {
-    UserWrite::ImportJobClaim { by: by.into() }
+    UserWrite::ImportJobClaim {
+        by: by.into(),
+        deferred: Vec::new(),
+    }
 }
 
 fn report_job(job: &str, by: &str, kind: &str, position: &str, captured: u64) -> UserWrite {

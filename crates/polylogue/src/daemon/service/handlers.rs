@@ -412,17 +412,27 @@ impl Operation for Import {
     type Arguments = protocol::import::Arguments;
     type Reply = protocol::import::Answer;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::import;
-    /// Files are imported at idle priority; a provider's import job is
-    /// started, shown or awaited like any other request.
+    /// Files are imported at idle priority. Waiting for a provider job is
+    /// bounded by the caller's deadline and cancellation after acceptance.
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
-        Ok(if arguments.provider().is_some() {
-            Policy::WRITE
-        } else {
-            Policy {
+        if arguments.provider().is_none() {
+            return Ok(Policy {
                 lane: ConnectionClass::Background,
                 ..Policy::WRITE
+            });
+        }
+        let mut policy = if arguments.job.is_some() && !arguments.cancel {
+            Policy {
+                pin_scope: false,
+                ..Policy::READ
             }
-        })
+        } else {
+            Policy::WRITE
+        };
+        if arguments.wait.is_some() {
+            policy.bound = ReadTimeLimit::CallerOnly;
+        }
+        Ok(policy)
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
         if let Some(named) = &arguments.provider {
@@ -463,6 +473,7 @@ fn import_files(
         (arguments.since.is_some(), "--since"),
         (arguments.cancel, "--cancel"),
         (arguments.wait.is_some(), "--wait"),
+        (arguments.job.is_some(), "--job"),
     ]
     .into_iter()
     .find(|(used, _)| *used)

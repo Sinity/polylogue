@@ -490,8 +490,8 @@ pub(crate) fn apply_resolving(
                 id,
             })
         }
-        UserWrite::ImportJobClaim { by } => Ok(UserOutcome {
-            id: crate::import_jobs::claim(tx, by, at, seq, &r.id)?,
+        UserWrite::ImportJobClaim { by, deferred } => Ok(UserOutcome {
+            id: crate::import_jobs::claim(tx, by, deferred, at, seq, &r.id)?,
             repeat: false,
         }),
         UserWrite::ImportJobReport { job, by, report } => {

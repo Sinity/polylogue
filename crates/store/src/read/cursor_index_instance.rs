@@ -1,26 +1,11 @@
-//! Opening a sealed read cursor, and the index instance a cursor names,
-//! read without its key.
-//!
-//! The wire form is the shared cursor library's: hex of one version byte, the
-//! JSON continuation, and a 32-byte keyed signature. An index instance read here is
-//! unauthenticated and only distinguishes a cursor sealed by an earlier index
-//! instance from one that was never a cursor.
-use polylogue_model::unhex;
+//! Authenticate a query cursor before using its index instance or run.
 use query_language::cursor::{
     AuthenticatedCursor, Continuation, CursorContext, CursorSeal, SealedCursor,
 };
 use query_language::identity::QueryId;
-use query_language::time::ClockWire;
 use query_language::{Error, ErrorKind};
 
-const VERSION: u8 = 1;
-const SIGNATURE_BYTES: usize = 32;
-
-/// Opens `cursor` with the seal of the index instance `current`. A cursor
-/// that does not authenticate is `stale_cursor` when its payload names
-/// another index instance (that instance's key went with it), and
-/// `invalid_query` otherwise (docs/query.md, Paging, Refusals). The
-/// unauthenticated index instance only chooses between the two refusals.
+/// Opens `cursor` against the current generation and the query's read authority.
 pub fn open_cursor(
     seal: &CursorSeal,
     current: &str,
@@ -38,31 +23,19 @@ pub fn authenticate(
     current: &str,
     cursor: &SealedCursor,
 ) -> Result<AuthenticatedCursor, Error> {
-    match seal.authenticate(cursor) {
-        Err(error) if error.kind == ErrorKind::InvalidQuery => match sealed_index_instance(cursor) {
-            Some(instance) if instance != current => Err(Error::new(
-                ErrorKind::StaleCursor,
-                "the index was rebuilt since this cursor was issued; run the query again without its cursor",
-                0,
-            )
-            .hint("run the query again without its cursor")),
-            _ => Err(error),
-        },
-        opened => opened,
+    let authenticated = seal.authenticate(cursor)?;
+    match authenticated.context().read_positions.get("index_instance") {
+        Some(instance) if instance == current => Ok(authenticated),
+        Some(_) => Err(Error::new(
+            ErrorKind::StaleCursor,
+            "the index changed since this cursor was issued",
+            0,
+        )
+        .hint("run the query again without its cursor")),
+        None => Err(Error::new(
+            ErrorKind::InvalidQuery,
+            "the cursor does not name an index instance",
+            0,
+        )),
     }
-}
-
-fn sealed_index_instance(cursor: &SealedCursor) -> Option<String> {
-    let bytes = unhex(cursor.as_str())?;
-    let payload = bytes.get(..bytes.len().checked_sub(SIGNATURE_BYTES)?)?;
-    let (&version, body) = payload.split_first()?;
-    if version != VERSION {
-        return None;
-    }
-    let continuation: Continuation<ClockWire> = serde_json::from_slice(body).ok()?;
-    continuation
-        .context
-        .read_positions
-        .get("index_instance")
-        .cloned()
 }

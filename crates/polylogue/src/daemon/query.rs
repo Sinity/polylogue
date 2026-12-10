@@ -950,14 +950,19 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         .as_deref()
         .and_then(Option::as_ref)
         .map(history::StartedQuery::run);
-    let plan = if let Some(cursor) = ask.cursor.filter(|_| call.is_some()) {
-        let authenticated = polylogue_store::read::authenticate_cursor(
-            &seal,
-            &position.index_instance,
-            &query_language::cursor::SealedCursor::from_wire(cursor),
-        )
-        .map_err(|failure| cursor_failure(failure.into(), ask.text))?;
-        let (plan, options, count) = history::rerun(reader, &authenticated, &ask, &opts)
+    let authenticated = ask
+        .cursor
+        .map(|cursor| {
+            polylogue_store::read::authenticate_cursor(
+                &seal,
+                &position.index_instance,
+                &query_language::cursor::SealedCursor::from_wire(cursor),
+            )
+            .map_err(|failure| cursor_failure(failure.into(), ask.text))
+        })
+        .transpose()?;
+    let plan = if let Some(cursor) = authenticated.as_ref().filter(|_| call.is_some()) {
+        let (plan, options, count) = history::rerun(reader, cursor, &ask, &opts)
             .map_err(|failure| cursor_failure(failure, ask.text))?;
         original_count = count;
         opts = options;
@@ -970,10 +975,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         reader.prepare_query_plan(ask.text, &opts)?
     };
     let query_id = plan.query_id();
-    let cursor = ask
-        .cursor
-        .map(|text| {
-            page::open(text, &seal, query_id, &position, index_file, &opts)
+    let cursor = authenticated
+        .map(|cursor| {
+            page::bind(cursor, query_id, &position, index_file, &opts)
                 .map_err(|failure| cursor_failure(failure, ask.text))
         })
         .transpose()?;

@@ -627,7 +627,7 @@ it.each([false, true])("starts another download after the loop exits (storage er
   const base = { conversation: "one", raw: new Blob(["first payload"]) };
   const newer = { conversation: "one", raw: new Blob(["new payload"]) };
   const file = { id: "file" };
-  capturer.fetchFiles = async () => [{ ...file, body: new Blob(["bytes"]) }];
+  capturer.fetchFiles = async () => ({ files: [{ ...file, body: new Blob(["bytes"]) }], stopped: null });
   capturer.keep = async (value) => {
     attempts.push(value.raw);
     if (attempts.length === 1) {
@@ -661,7 +661,7 @@ it("keeps the next capture when the old page closes during a download", async ()
   capturer.fetchFiles = async () => {
     calls += 1;
     if (calls === 1) { began(); return blocked; }
-    return [{ ...file, body: new Blob(["bytes"]) }];
+    return { files: [{ ...file, body: new Blob(["bytes"]) }], stopped: null };
   };
   const stored = [];
   capturer.keep = async (base) => { stored.push(base.raw); return true; };

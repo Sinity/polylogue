@@ -159,13 +159,13 @@ fn similar_is_the_semantic_leg() {
     assert_eq!(calls.filter, None);
     // A second similar: stays in the filter for lowering to refuse.
     let twice = selection("sessions where similar:deploy similar:retry");
-    assert_eq!(twice.semantic.map(|s| s.text), Some("deploy".to_owned()));
+    assert_eq!(
+        twice.semantic.as_ref().map(|s| s.text.as_str()),
+        Some("deploy")
+    );
     assert_eq!(twice.written.len(), 1);
-    let Some(crate::filter::Filter::All(kept)) = &twice.filter else {
-        panic!("{:?}", twice.filter);
-    };
     assert!(matches!(
-        kept.as_slice(),
+        twice.conjuncts().as_slice(),
         [crate::filter::Filter::Field(crate::filter::FieldTest {
             field: crate::fields::FieldId::SessionsSimilar,
             ..

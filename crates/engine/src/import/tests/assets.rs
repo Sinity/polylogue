@@ -101,6 +101,98 @@ fn identical_conversations_in_conflicting_imports_do_not_pick_an_asset() {
 }
 
 #[test]
+fn chatgpt_attachment_uses_only_compatible_current_export_sources() {
+    use polylogue_store::assets::AttachmentState;
+
+    let w = ClaudeHome::new();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let package = |name: &str, session: &str, updated: u64, body: Option<&[u8]>| {
+        let directory = w.dir.path().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&conversation_with(session, "asset-message", "file-Native"))
+                .unwrap();
+        data[0]["update_time"] = updated.into();
+        let raw = serde_json::to_vec(&data).unwrap();
+        std::fs::write(directory.join("conversations.json"), &raw).unwrap();
+        if let Some(body) = body {
+            std::fs::write(directory.join("file-Native.dat"), body).unwrap();
+        }
+        (directory, blake3::hash(&raw).to_hex().to_string())
+    };
+    let (chosen, chosen_input) = package("new", "asset-session", 1_700_000_300, None);
+    let (unrelated, _) = package(
+        "other-conversation",
+        "other-session",
+        1_700_000_100,
+        Some(b"must not be read"),
+    );
+    let report = engine.import(&[chosen, unrelated]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    assert_eq!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .attachment(&message_id(), 0, 0)
+            .unwrap()
+            .state,
+        AttachmentState::Unavailable
+    );
+
+    let bytes = b"earlier package bytes";
+    let (compatible, _) = package("old", "asset-session", 1_700_000_200, Some(bytes));
+    let report = engine.import(&[compatible]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    assert_eq!(
+        w.count(&format!(
+            "SELECT count(*) AS n FROM message m JOIN input_key i ON i.pk=m.input_pk
+             WHERE m.id='chatgpt:asset-message' AND i.id='{chosen_input}'"
+        )),
+        1,
+        "the newer statement still supplies the shown message"
+    );
+    {
+        let reader = engine.reads.reader().unwrap();
+        let resolution = reader.attachment(&message_id(), 0, 0).unwrap();
+        let [asset] = resolution.matches.as_slice() else {
+            panic!("expected one compatible asset: {resolution:?}");
+        };
+        assert_eq!(resolution.state, AttachmentState::Available);
+        assert_eq!(
+            reader.attachment_range(asset, 0..asset.size).unwrap(),
+            bytes
+        );
+    }
+
+    let (conflict, _) = package(
+        "conflicting-old",
+        "asset-session",
+        1_700_000_250,
+        Some(b"different archive bytes"),
+    );
+    let report = engine.import(&[conflict]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    let reader = engine.reads.reader().unwrap();
+    let resolution = reader.attachment(&message_id(), 0, 0).unwrap();
+    assert_eq!(resolution.state, AttachmentState::Ambiguous);
+    assert_eq!(
+        resolution
+            .matches
+            .iter()
+            .map(|asset| asset.blob.unwrap().to_string())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [bytes.as_slice(), b"different archive bytes"]
+            .into_iter()
+            .map(|body| polylogue_model::BlobHash::of(body).to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
+#[test]
 fn directory_import_keeps_attachment_bytes_after_the_source_file_is_removed() {
     let w = ClaudeHome::new();
     let directory = w.dir.path().join("account-export");

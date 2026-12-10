@@ -283,7 +283,7 @@ impl Bindings {
         ),
         QueryError,
     > {
-        let (query, _) = source::expand(text, self)?;
+        let query = source::expand(text, self)?;
         schema::output_metadata(&query, &self.catalog())
     }
     pub fn definition_parameters(&self, text: &str) -> Result<Vec<String>, QueryError> {

@@ -6,14 +6,17 @@ use super::*;
 use crate::query::fields::STRUCTURAL_KINDS;
 use polylogue_query::filter::Filter;
 
-/// The filter with the word and field terms at `spans` removed, keeping
-/// every other predicate; `None` when no predicate remains.
-fn without_terms(filter: &Filter, spans: &[Span]) -> Option<Filter> {
+/// Keep every predicate except the terms searched by the ranked leg.
+fn without_ranked_terms(
+    filter: &Filter,
+    unit: Unit,
+    ranked: polylogue_query::search::SnippetIndex,
+) -> Option<Filter> {
     match filter {
         Filter::All(all) => {
             let mut rest = all
                 .iter()
-                .filter_map(|part| without_terms(part, spans))
+                .filter_map(|part| without_ranked_terms(part, unit, ranked))
                 .collect::<Vec<_>>();
             match rest.len() {
                 0 => None,
@@ -21,8 +24,12 @@ fn without_terms(filter: &Filter, spans: &[Span]) -> Option<Filter> {
                 _ => Some(Filter::All(rest)),
             }
         }
-        Filter::Word(word) if spans.contains(&word.span) => None,
-        Filter::Field(field) if spans.contains(&field.span) => None,
+        term if conditions::search_term(term, unit)
+            .and_then(|(index, _)| conditions::snippet_index(index))
+            == Some(ranked) =>
+        {
+            None
+        }
         _ => Some(filter.clone()),
     }
 }
@@ -74,7 +81,7 @@ impl Compiler<'_> {
             .filter
             .as_ref()
             .filter(|_| selection.unit == scope.unit)
-            .and_then(|filter| without_terms(filter, &leg.spans));
+            .and_then(|filter| without_ranked_terms(filter, scope.unit, leg.index));
         if filter.is_none() && recent_order.is_none() {
             return Ok(None);
         }

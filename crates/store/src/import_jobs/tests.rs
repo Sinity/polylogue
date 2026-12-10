@@ -60,7 +60,14 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
     assert_eq!((again.id.as_str(), again.repeat), ("j1", true));
     start(&writer, "j2", "claude-ai");
 
-    let claimed = write(&writer, UserWrite::ImportJobClaim { by: "ext-1".into() }).unwrap();
+    let claimed = write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext-1".into(),
+            deferred: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(claimed.id, "j1");
     write(
         &writer,
@@ -84,7 +91,14 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
         Err(StoreError::ImportJob("not_the_claimant"))
     ));
     // The instance that holds a job gets the same job back after a restart.
-    let reclaimed = write(&writer, UserWrite::ImportJobClaim { by: "ext-1".into() }).unwrap();
+    let reclaimed = write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext-1".into(),
+            deferred: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(reclaimed.id, "j1");
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
     let (counts, position) = job.progress();
@@ -95,10 +109,17 @@ fn one_job_runs_per_provider_and_a_restarted_instance_continues_where_it_reporte
     );
 
     // A second instance takes the other provider's job.
-    let other = write(&writer, UserWrite::ImportJobClaim { by: "ext-2".into() }).unwrap();
+    let other = write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext-2".into(),
+            deferred: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(other.id, "j2");
     assert!(matches!(
-        write(&writer, UserWrite::ImportJobClaim { by: "ext-3".into() }),
+        write(&writer, UserWrite::ImportJobClaim { by: "ext-3".into() , deferred: Vec::new()}),
         Err(StoreError::NotFound(message)) if message == "a waiting import job"
     ));
 
@@ -167,7 +188,7 @@ fn an_expired_claim_lets_the_job_wait_and_the_operator_can_cancel_it() {
         Err(StoreError::ImportJob("job_ended"))
     ));
     assert!(matches!(
-        write(&writer, UserWrite::ImportJobClaim { by: "ext".into() }),
+        write(&writer, UserWrite::ImportJobClaim { by: "ext".into() , deferred: Vec::new()}),
         Err(StoreError::NotFound(message)) if message == "a waiting import job"
     ));
 }
@@ -177,7 +198,14 @@ fn a_paused_job_is_not_claimed_until_the_import_is_started_again_and_then_resume
 {
     let (_dir, _archive, _lock, writer, reads) = setup();
     start(&writer, "j1", "claude-ai");
-    write(&writer, UserWrite::ImportJobClaim { by: "ext-1".into() }).unwrap();
+    write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext-1".into(),
+            deferred: Vec::new(),
+        },
+    )
+    .unwrap();
     let mut paused = progress("200", 150);
     paused.kind = "paused".into();
     paused.detail = Some("Sign in to claude-ai in this browser".into());
@@ -193,7 +221,7 @@ fn a_paused_job_is_not_claimed_until_the_import_is_started_again_and_then_resume
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
     assert_eq!(job.status(i64::MAX), (ImportJobStatus::Paused, None));
     assert!(matches!(
-        write(&writer, UserWrite::ImportJobClaim { by: "ext-1".into() }),
+        write(&writer, UserWrite::ImportJobClaim { by: "ext-1".into() , deferred: Vec::new()}),
         Err(StoreError::NotFound(message)) if message == "a waiting import job"
     ));
 
@@ -202,7 +230,14 @@ fn a_paused_job_is_not_claimed_until_the_import_is_started_again_and_then_resume
     assert_eq!((again.id.as_str(), again.repeat), ("j1", true));
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
     assert_eq!(job.status(i64::MAX), (ImportJobStatus::Waiting, None));
-    let claimed = write(&writer, UserWrite::ImportJobClaim { by: "ext-2".into() }).unwrap();
+    let claimed = write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext-2".into(),
+            deferred: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(claimed.id, "j1");
     let job = reads.reader().unwrap().import_job("j1").unwrap().unwrap();
     let (counts, position) = job.progress();
@@ -210,4 +245,32 @@ fn a_paused_job_is_not_claimed_until_the_import_is_started_again_and_then_resume
         (counts.listed, counts.captured, counts.unchanged, position),
         (151, 150, 1, Some("200"))
     );
+}
+
+#[test]
+fn a_deferred_provider_does_not_claim_the_next_provider_slot() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    start(&writer, "j1", "chatgpt");
+    start(&writer, "j2", "claude-ai");
+    let held = write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext".into(),
+            deferred: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(held.id, "j1");
+    let other = write(
+        &writer,
+        UserWrite::ImportJobClaim {
+            by: "ext".into(),
+            deferred: vec!["chatgpt".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(other.id, "j2");
+    let jobs = reads.reader().unwrap().import_jobs().unwrap();
+    assert_eq!(jobs[0].events.len(), 2);
+    assert_eq!(jobs[1].events.len(), 2);
 }

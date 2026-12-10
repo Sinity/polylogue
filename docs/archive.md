@@ -10,7 +10,7 @@ The archive is the directory `archive/` of the archive home. Each file has one w
 
 **`segments/`** holds the input bytes: `00000001.seg`, `00000002.seg` and so on, each a sequence of seekable zstd frames holding blobs. New bytes are appended to the newest segment; after about 4 GiB the next blob group starts a new one, and a group is never split across segments. `committed-length` beside them records how far the newest segment was committed, for the open path ([architecture.md](architecture.md#durability)).
 
-**`inputs.db`**, the capture record. One row is:
+**`inputs.db`**, the capture record. Its metadata holds the cursor signing key across index rebuilds. One row is:
 
 | Table | One row is |
 |---|---|

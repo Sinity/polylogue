@@ -9,6 +9,7 @@ use super::*;
 pub struct CapturedSession {
     pub messages: u64,
     pub downloading: bool,
+    pub files_missing: bool,
     /// When the latest stored capture of it was taken (ms): the provider's
     /// conversation at that moment is in the archive.
     pub last_captured_at: Option<i64>,
@@ -53,9 +54,10 @@ impl Reader<'_> {
                         messages: state.messages,
                         last_captured_at: state.last_captured_at,
                         downloading: false,
+                        files_missing: false,
                     });
                 if let Some(held) = &mut held {
-                    held.downloading = self.downloading_files(id)?;
+                    (held.downloading, held.files_missing) = self.capture_file_state(id)?;
                 }
                 Ok(held)
             })
@@ -64,6 +66,12 @@ impl Reader<'_> {
 
     /// Whether the newest capture is still waiting for attachment bytes.
     pub fn downloading_files(&self, session: &polylogue_model::SessionId) -> Result<bool> {
+        self.capture_file_state(session)
+            .map(|(downloading, _)| downloading)
+    }
+
+    /// Whether a download was pending, and whether any file lacks bytes.
+    fn capture_file_state(&self, session: &polylogue_model::SessionId) -> Result<(bool, bool)> {
         let data: Option<Vec<u8>> = self.conn()?.scalar_optional(
             &format!(
                 "SELECT {} FROM event e JOIN session s ON s.pk = e.session_pk
@@ -74,14 +82,21 @@ impl Reader<'_> {
             [session.to_string()],
         )?;
         let Some(data) = data else {
-            return Ok(false);
+            return Ok((false, false));
         };
         let data: polylogue_model::Json = crate::encoding::read_json(&data)?;
-        Ok(data["attachments"]
+        let mut downloading = false;
+        let mut missing = false;
+        for reason in data["attachments"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|a| a["not_fetched"].as_str() == Some("downloading")))
+            .filter_map(|file| file["not_fetched"].as_str())
+        {
+            missing = true;
+            downloading |= reason == "downloading";
+        }
+        Ok((downloading, missing))
     }
 
     /// The files of `session` whose bytes are stored, by the provider's

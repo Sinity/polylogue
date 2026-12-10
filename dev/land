@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-# The landing script is devkit's, shared with Sinex: cargo xtask land.
-exec "$(dirname -- "$0")/shell" cargo run --locked --quiet -p xtask -- land "$@"
