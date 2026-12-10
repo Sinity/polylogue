@@ -260,6 +260,7 @@ fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
             .unwrap()
             .by_scope
             .clone();
+        rows.search = None;
         let rows = answer(&fixture, &program);
         let ids: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
         assert_eq!(ids, [&serde_json::json!("claude-code:user")]);
@@ -276,6 +277,6 @@ fn a_spliced_body_error_keeps_its_own_unicode_source() {
     };
     assert_eq!(position, 0);
     assert!(message.contains("in query:by-repo"), "{message}");
-    assert!(message.contains("repo"), "{message}");
+    assert!(message.contains("é"), "{message}");
     assert!(message.contains("no letter or digit"), "{message}");
 }
