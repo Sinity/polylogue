@@ -469,6 +469,92 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
     );
 }
 
+/// A previous answer whose send is uncertain prevents another send. A
+/// later answer known to have failed to reach the recipient does not, and
+/// restored history never supplies a live answer.
+#[test]
+fn earlier_answer_uses_the_deciding_outcome_of_live_deliveries() {
+    use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, delivery::Control};
+
+    let archive = WriterArchive::new();
+    let writer = archive.writer.archive();
+    let session = "claude-code:s1";
+    let request = "request:claude-code:s1#1";
+    let deliver = |id: &str, standing| {
+        writer
+            .user(operator_request(
+                id.into(),
+                UserWrite::Deliver(Delivery {
+                    recipient_kind: "session".into(),
+                    recipient_id: Some(session.into()),
+                    sender: DeliverySender::Act,
+                    event: DeliveryEvent::Control,
+                    cwd: None,
+                    text: String::new(),
+                    refs: vec![],
+                    left_out: vec![],
+                    read_position: None,
+                    channel: None,
+                    control: Some(Control::Answer {
+                        request: request.into(),
+                        approve: false,
+                        text: None,
+                        standing,
+                        tool: None,
+                        input: serde_json::Value::Null,
+                    }),
+                }),
+            ))
+            .unwrap();
+    };
+    let record = |id: &str, outcome| {
+        writer
+            .user(operator_request(
+                format!("{id}-outcome"),
+                UserWrite::DeliveryEvent {
+                    delivery: id.into(),
+                    outcome,
+                    channel: None,
+                    reason: None,
+                    detail: None,
+                },
+            ))
+            .unwrap();
+    };
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let winner = || {
+        pool.reader()
+            .unwrap()
+            .earlier_answer(session, request, false)
+            .unwrap()
+    };
+
+    deliver("uncertain", false);
+    record("uncertain", DeliveryOutcome::Unknown);
+    deliver("not-sent", false);
+    record("not-sent", DeliveryOutcome::NotSent);
+    deliver("standing", true);
+    assert_eq!(winner().as_deref(), Some("uncertain"));
+
+    deliver("prepared", false);
+    assert_eq!(winner().as_deref(), Some("prepared"));
+
+    let register = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &register,
+        &archive.archive.paths,
+        crate::source::ArchiveSchema::Authored,
+    )
+    .unwrap();
+    register
+        .execute(
+            "UPDATE authored.delivery SET execution='historical' WHERE id IN ('uncertain','prepared')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(winner(), None);
+}
+
 /// The last answer is the one the session's active path ends with, as the
 /// last prompt is: a later answer on an abandoned branch is not it. Before
 /// both read the shown-message rule, the answer read every branch.

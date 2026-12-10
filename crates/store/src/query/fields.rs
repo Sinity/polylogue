@@ -503,37 +503,15 @@ pub(crate) fn processes_tool_call(a: &Aliases) -> String {
     )
 }
 
-/// `col` of the event that decides delivery `r`'s state
-/// ([`polylogue_model::delivery::state`]): highest precedence, then the
-/// latest and the last request, so equal times still give one row.
-fn deciding_delivery_event(r: &str, col: &str) -> String {
-    use polylogue_model::DeliveryOutcome;
-    let rank: String = DeliveryOutcome::ALL
-        .iter()
-        .filter_map(|outcome| {
-            Some(format!(
-                " WHEN '{}' THEN {}",
-                outcome.as_str(),
-                outcome.precedence()?
-            ))
-        })
-        .collect();
-    format!(
-        "(SELECT e.{col} FROM authored.delivery_event e WHERE e.delivery = {r}.id \
-         AND (CASE e.outcome{rank} END) IS NOT NULL \
-         ORDER BY (CASE e.outcome{rank} END) DESC, e.at DESC, e.request DESC LIMIT 1)"
-    )
-}
-
 pub(crate) fn deliveries_outcome(a: &Aliases) -> String {
     format!(
         "COALESCE({}, 'prepared')",
-        deciding_delivery_event(&a.row, "outcome")
+        crate::context::deciding_delivery_event(&a.row, "outcome")
     )
 }
 
 fn deliveries_detail(a: &Aliases) -> String {
-    deciding_delivery_event(&a.row, "detail")
+    crate::context::deciding_delivery_event(&a.row, "detail")
 }
 
 fn turns_corrected(a: &Aliases) -> String {

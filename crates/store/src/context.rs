@@ -37,6 +37,28 @@ fn message_text_parts(
 /// restored is history and runs nowhere.
 const ACCEPTED_HERE: &str = "(SELECT * FROM authored.delivery WHERE execution = 'live')";
 
+/// `col` of the event that decides delivery `r`'s state
+/// ([`polylogue_model::delivery::state`]): highest precedence, then the
+/// latest and the last request, so equal times still give one row.
+pub(crate) fn deciding_delivery_event(r: &str, col: &str) -> String {
+    use polylogue_model::DeliveryOutcome;
+    let rank: String = DeliveryOutcome::ALL
+        .iter()
+        .filter_map(|outcome| {
+            Some(format!(
+                " WHEN '{}' THEN {}",
+                outcome.as_str(),
+                outcome.precedence()?
+            ))
+        })
+        .collect();
+    format!(
+        "(SELECT e.{col} FROM authored.delivery_event e WHERE e.delivery = {r}.id \
+         AND (CASE e.outcome{rank} END) IS NOT NULL \
+         ORDER BY (CASE e.outcome{rank} END) DESC, e.at DESC, e.request DESC LIMIT 1)"
+    )
+}
+
 /// An act accepted on this host that is still waiting for its channel: a
 /// message or notice for a session's mailbox, or an answer given ahead.
 /// Only the reads that select live, unresolved deliveries make one, so a
@@ -526,26 +548,24 @@ impl Reader<'_> {
         request: &str,
         standing: bool,
     ) -> Result<Option<String>> {
-        let ids: Vec<String> = self
-            .conn()?
-            .prepare_cached(
-                "SELECT id FROM authored.delivery
-                  WHERE recipient_id = ?1 AND event = 'control'
-                    AND json_extract(control, '$.act') = 'answer'
-                    AND json_extract(control, '$.request') = ?2
-                    AND json_extract(control, '$.standing') = ?3
-                  ORDER BY commit_number DESC",
-            )?
-            .query_map(rusqlite::params![session, request, standing], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for id in ids {
-            if let Some(row) = self.deliveries("WHERE d.id = ?1", &id)?.pop()
-                && row.outcome() != Some(polylogue_model::DeliveryOutcome::NotSent)
-            {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+        let outcome = deciding_delivery_event("d", "outcome");
+        self.conn()?.scalar_optional(
+            &format!(
+                "SELECT d.id FROM {ACCEPTED_HERE} d
+                  WHERE d.recipient_id = ?1 AND d.event = 'control'
+                    AND json_extract(d.control, '$.act') = 'answer'
+                    AND json_extract(d.control, '$.request') = ?2
+                    AND json_extract(d.control, '$.standing') = ?3
+                    AND {outcome} IS NOT ?4
+                  ORDER BY d.commit_number DESC LIMIT 1"
+            ),
+            rusqlite::params![
+                session,
+                request,
+                standing,
+                polylogue_model::DeliveryOutcome::NotSent.as_str(),
+            ],
+        )
     }
 
     /// Deliveries accepted here that `filter` selects, oldest first, with
