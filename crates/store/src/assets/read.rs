@@ -43,8 +43,8 @@ pub struct AttachmentResolution {
 }
 
 impl Reader<'_> {
-    /// Resolve a recorded attachment through only current sources of the shown
-    /// message version. Historical observations cannot authorize removed bytes.
+    /// Resolve a recorded attachment through current statements of the shown
+    /// content. Historical observations cannot authorize removed bytes.
     pub fn attachment(
         &self,
         message: &MessageId,
@@ -77,7 +77,7 @@ impl Reader<'_> {
             .into());
         };
         let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
-        let scopes = attachment_scopes(conn, &source_input, source_chain, is_ai_studio)?;
+        let mut scopes = attachment_scopes(conn, &source_input, source_chain, is_ai_studio)?;
         let mut matches = BTreeMap::new();
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
         let mut candidate_count = None;
@@ -117,6 +117,28 @@ impl Reader<'_> {
                         takeout_matches(conn, scope, &source_input, source_id, &mut matches)?;
                     } else {
                         scope_matches(conn, scope, source_id, &mut known, &mut matches)?;
+                    }
+                }
+                if matches.is_empty()
+                    && source.blob.is_none()
+                    && message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN
+                    && matches!(
+                        origin.as_str(),
+                        polylogue_sources::chatgpt::ORIGIN
+                            | polylogue_sources::browser_capture::ORIGIN
+                    )
+                {
+                    let alternatives = matching_chatgpt_export_scopes(conn, message)?;
+                    for scope in &alternatives {
+                        scope_matches(conn, scope, source_id, &mut known, &mut matches)?;
+                    }
+                    if let Some(size) = source.size {
+                        matches.retain(|_, asset| asset.size == size);
+                    }
+                    if !matches.is_empty() {
+                        scopes.extend(alternatives);
+                        scopes.sort_unstable();
+                        scopes.dedup();
                     }
                 }
             }
@@ -177,6 +199,38 @@ impl Reader<'_> {
             )),
         }
     }
+}
+
+/// Another native export can supply the selected slot only when its current
+/// message statement attests the same block contents and original ordinals.
+fn matching_chatgpt_export_scopes(
+    conn: &Connection,
+    message: &MessageId,
+) -> Result<BTreeSet<String>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT source.id, other.chain
+         FROM message shown JOIN session conversation ON conversation.pk = shown.session_pk
+         JOIN message_other_parse other ON other.message_pk = shown.pk
+         JOIN input_key source ON source.pk = other.input_pk
+         JOIN parse_state parsed ON parsed.input_pk = other.input_pk AND parsed.chain = other.chain
+         WHERE shown.id = ?1 AND conversation.origin = ?2 AND source.origin = ?2
+           AND other.session_id = coalesce(shown.stated_session, conversation.id)
+           AND other.blocks_hash = shown.blocks_hash AND other.block_shape = shown.block_shape
+           AND parsed.state = 'parsed'
+           AND other.chain = (SELECT revision.chain FROM inputs.revision revision
+                              WHERE revision.input = source.id ORDER BY revision.number DESC LIMIT 1)",
+    )?;
+    let sources = statement
+        .query_map(
+            params![message.to_string(), polylogue_sources::chatgpt::ORIGIN],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut scopes = BTreeSet::new();
+    for (input, chain) in sources {
+        scopes.extend(import_scopes(conn, &input, chain)?);
+    }
+    Ok(scopes)
 }
 
 fn binding_matches_slot(binding: &AttachmentBinding, slot: &AttachmentSlot) -> bool {
