@@ -334,6 +334,9 @@ impl Archive {
                 (recorded != 0).then_some(recorded),
                 &json.archive_id,
             )?;
+            if file.schema == crate::source::ArchiveSchema::Inputs {
+                ensure_cursor_key(&conn)?;
+            }
             if format != recorded {
                 json.formats.set(file.schema, format);
                 changed = true;
@@ -397,6 +400,25 @@ impl Archive {
     pub fn staging_dir(&self) -> PathBuf {
         self.paths.staging_dir()
     }
+}
+
+/// The signing secret belongs to the archive, so a replaced index can
+/// authenticate an older cursor before refusing its generation.
+fn ensure_cursor_key(conn: &Connection) -> Result<()> {
+    let exists: bool = conn.scalar(
+        "SELECT EXISTS (SELECT 1 FROM inputs.meta WHERE key = 'cursor_key')",
+        [],
+    )?;
+    if !exists {
+        use std::io::Read as _;
+        let mut key = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut key)?;
+        conn.execute(
+            "INSERT INTO inputs.meta (key, value) VALUES ('cursor_key', ?1)",
+            [polylogue_model::hex(&key)],
+        )?;
+    }
+    Ok(())
 }
 
 /// Deletes work files in `scratch/`. Only the archive lock holder writes

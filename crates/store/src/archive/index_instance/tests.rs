@@ -81,6 +81,7 @@ fn a_deliberately_replaced_index_establishes_its_boot_before_restart() {
     let conn = super::super::open_read(&archive.index_db()).unwrap();
     let before = value(&conn, "index_instance");
     drop(conn);
+    let old_key = cursor_key(&archive);
     // The installed index is removed by hand while the archive is held.
     std::fs::remove_dir_all(archive.paths.index_dir()).unwrap();
     super::super::index_build::prepare(&archive, |_| {}).unwrap();
@@ -99,6 +100,16 @@ fn a_deliberately_replaced_index_establishes_its_boot_before_restart() {
     let (archive, _lock) = crate::Archive::open_or_create(dir.path()).unwrap();
     let conn = super::super::open_read(&archive.index_db()).unwrap();
     assert_eq!(value(&conn, "index_instance"), rebuilt);
+    assert_eq!(cursor_key(&archive), old_key);
+}
+
+fn cursor_key(archive: &crate::Archive) -> [u8; 32] {
+    crate::ReadPool::open(archive)
+        .unwrap()
+        .reader()
+        .unwrap()
+        .cursor_key()
+        .unwrap()
 }
 
 #[test]

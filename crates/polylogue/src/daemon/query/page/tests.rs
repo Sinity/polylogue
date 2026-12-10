@@ -173,9 +173,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
             .code(),
         "stale_cursor"
     );
-    // A rebuilt index has a new sealing key, so the earlier generation's
-    // cursor no longer authenticates; it is still `stale_cursor`, not
-    // `invalid_query` (docs/query.md, Paging, Refusals).
+    // Generation only matters after authentication by this archive's key.
     let rebuilt_seal = CursorSeal::new([9; 32]);
     assert_eq!(
         open(
@@ -188,7 +186,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
         )
         .unwrap_err()
         .code(),
-        "stale_cursor"
+        "invalid_query"
     );
     assert_eq!(
         open(

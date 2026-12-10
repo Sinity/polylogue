@@ -1335,17 +1335,18 @@ impl Reader<'_> {
         Ok(&self.started.get().expect("a started reader").latest().files)
     }
 
-    /// The key read cursors are sealed with: a secret of this index
-    /// generation that no answer carries, so a cursor a client changed or
-    /// made up is refused.
+    /// The archive's signing secret. Index replacement changes the generation
+    /// recorded in a cursor, leaving the old cursor's integrity verifiable.
     pub fn cursor_key(&self) -> Result<[u8; 32]> {
         let secret: String = self
             .conn()?
-            .scalar("SELECT value FROM main.meta WHERE key = 'cursor_key'", [])?;
-        Ok(*blake3::hash(secret.as_bytes()).as_bytes())
+            .scalar("SELECT value FROM inputs.meta WHERE key = 'cursor_key'", [])?;
+        polylogue_model::unhex(&secret)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| StoreError::stored_data("the archive has an invalid cursor key"))
     }
 
-    /// Opens a read cursor sealed with this index instance's key; see
+    /// Opens a read cursor sealed with the archive's key; see
     /// [`open_cursor`] for how a cursor from an earlier generation is refused.
     pub fn open_cursor(
         &self,

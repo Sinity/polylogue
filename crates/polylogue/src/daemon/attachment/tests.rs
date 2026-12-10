@@ -202,15 +202,14 @@ fn a_forged_attachment_cursor_is_refused() {
         key: [9; 32],
         index_instance: seal.index_instance.clone(),
     };
-    let (payload, mac) = issued.split_once('.').unwrap();
-    let mut changed = payload.as_bytes().to_vec();
+    let mut changed = issued.as_bytes().to_vec();
     changed[2] = if changed[2] == b'0' { b'1' } else { b'0' };
     for forged in [
         other_key.seal(SEAL_DOMAIN, &moved),
         seal.seal(b"polylogue.page-cursor\0", &moved),
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&moved).unwrap()),
-        format!("{}.{mac}", String::from_utf8(changed.clone()).unwrap()),
+        String::from_utf8(changed).unwrap(),
     ] {
         refused_with(
             read(request(&message, None, Some(forged), 2), &daemon.daemon),

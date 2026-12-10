@@ -1,4 +1,5 @@
 use super::*;
+use crate::{hex, unhex};
 
 fn cursor() -> PageCursor {
     PageCursor {
@@ -32,14 +33,13 @@ fn seal(key: u8, index_instance: &str) -> CursorSeal {
 /// The sealed text with one letter of the target changed inside the payload
 /// and the original MAC kept, so the payload still decodes.
 fn with_changed_target(sealed: &str) -> String {
-    let (payload, mac) = sealed.split_once('.').unwrap();
-    let mut payload = unhex(payload).unwrap();
+    let mut payload = unhex(sealed).unwrap();
     let at = payload
         .windows(b"session:test:one".len())
         .position(|window| window == b"session:test:one")
         .unwrap();
     payload[at + "session:test:on".len()] = b'f';
-    format!("{}.{mac}", hex(&payload))
+    hex(&payload)
 }
 
 #[test]
@@ -138,11 +138,11 @@ fn entry_keys_name_their_reference() {
 }
 
 #[test]
-fn a_cursor_of_an_earlier_index_instance_is_stale_not_broken() {
+fn a_cursor_sealed_by_another_key_is_invalid_even_with_an_earlier_index_instance() {
     let sealed = cursor().seal(&seal(7, "g1"));
     assert_eq!(
         PageCursor::open(&sealed, &seal(9, "g2")),
-        Err(CursorError::Stale)
+        Err(CursorError::Invalid)
     );
 }
 
@@ -196,15 +196,14 @@ fn a_session_lower_bound_round_trips_and_an_ordinary_cursor_stores_none() {
     assert_eq!(PageCursor::open(&bound.seal(&key), &key).unwrap(), bound);
     // The lower bound is inside the sealed payload: changing it is refused.
     let sealed = bound.seal(&key);
-    let (payload, mac) = sealed.split_once('.').unwrap();
-    let mut payload = unhex(payload).unwrap();
+    let mut payload = unhex(&sealed).unwrap();
     let at = payload
         .windows(b"block:test:one:m1#0".len())
         .position(|window| window == b"block:test:one:m1#0")
         .unwrap();
     payload[at + "block:test:one:m".len()] = b'2';
     assert_eq!(
-        PageCursor::open(&format!("{}.{mac}", hex(&payload)), &key),
+        PageCursor::open(&hex(&payload), &key),
         Err(CursorError::Invalid)
     );
 }
