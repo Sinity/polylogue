@@ -324,6 +324,9 @@ enum Form {
 }
 
 fn form(selection: &Selection) -> Form {
+    if let (LineSubject::Query(_), Some(references)) = (&selection.given, &selection.resolved) {
+        return reference_form(references);
+    }
     match &selection.given {
         LineSubject::None => Form::Directory,
         LineSubject::Reference(Reference::Session(session)) => Form::Session(session.clone()),
@@ -339,20 +342,24 @@ fn form(selection: &Selection) -> Form {
                 Form::Query(text.to_owned())
             }
         }
-        LineSubject::References(references) => references
-            .iter()
-            .map(|reference| match reference {
-                Reference::Session(session) => Some(session.clone()),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .map_or_else(|| Form::Rows(references.clone()), Form::Sessions),
+        LineSubject::References(references) => reference_form(references),
         LineSubject::Reference(Reference::Page(_)) => Form::Other,
         LineSubject::Reference(reference) => Form::Rows(vec![reference.clone()]),
     }
 }
 
 /// Words and quoted phrases only: no condition, unit or stage.
+fn reference_form(references: &[Reference]) -> Form {
+    references
+        .iter()
+        .map(|reference| match reference {
+            Reference::Session(session) => Some(session.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or_else(|| Form::Rows(references.to_vec()), Form::Sessions)
+}
+
 fn search_words(text: &str) -> bool {
     let first = text.split_whitespace().next().unwrap_or_default();
     !text.is_empty()

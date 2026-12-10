@@ -640,7 +640,7 @@ fn blob_bytes(
             found.blobs.mismatched += 1;
             found.problem(
                 ProblemKind::BlobBytes,
-                hex::encode(&mismatch.extent.hash.0),
+                hex::encode(mismatch.extent.hash.0),
                 mismatch.error,
             );
         }
