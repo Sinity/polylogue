@@ -871,3 +871,21 @@ fn a_frame_larger_than_the_limit_is_refused_by_name() {
     assert!(error.to_string().contains("larger than"), "{error}");
     assert!(!connection.is_running());
 }
+
+/// The workstation's own Codex app-server answers this connection: run by
+/// hand with `--ignored` where one runs (read-only: `initialize`,
+/// `thread/loaded/list`).
+#[test]
+#[ignore = "needs a running Codex app-server at the user's control socket"]
+fn the_workstations_codex_app_server_answers() {
+    let home = std::env::var_os("HOME").unwrap();
+    let socket = Path::new(&home).join(".codex/app-server-control/app-server-control.sock");
+    let mut connection = CodexConnection::open(&socket).unwrap();
+    assert!(
+        connection.user_agent.contains("codex"),
+        "{}",
+        connection.user_agent
+    );
+    let loaded = connection.call("thread/loaded/list", json!({})).unwrap();
+    assert!(loaded["data"].is_array(), "{loaded}");
+}

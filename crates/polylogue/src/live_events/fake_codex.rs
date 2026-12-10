@@ -8,8 +8,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Answers a request with its result.
-type Handler = dyn Fn(&Value) -> Value + Send + Sync;
+/// What the server says to a request: its result or JSON-RPC error, then
+/// any notifications that follow it.
+pub(crate) struct Reply {
+    pub answer: Result<Value, Value>,
+    pub then: Vec<Value>,
+    /// The server closes the connection after these.
+    pub close: bool,
+}
+
+impl From<Value> for Reply {
+    fn from(result: Value) -> Self {
+        Self {
+            answer: Ok(result),
+            then: Vec::new(),
+            close: false,
+        }
+    }
+}
+
+type Handler = dyn Fn(&Value) -> Reply + Send + Sync;
 
 pub(crate) struct FakeCodex {
     pub(crate) socket: PathBuf,
@@ -21,15 +39,18 @@ impl FakeCodex {
     /// Listens at `socket`. `handler` gives each request's result;
     /// `notifications` are sent on each connection once its client says
     /// `initialized`.
-    pub(crate) fn start(
+    pub(crate) fn start<R>(
         socket: &Path,
         notifications: Vec<Value>,
-        handler: impl Fn(&Value) -> Value + Send + Sync + 'static,
-    ) -> Self {
+        handler: impl Fn(&Value) -> R + Send + Sync + 'static,
+    ) -> Self
+    where
+        R: Into<Reply>,
+    {
         let listener = UnixListener::bind(socket).expect("bind the fixture socket");
         let stopping = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(Mutex::new(Vec::new()));
-        let handler: Arc<Handler> = Arc::new(handler);
+        let handler: Arc<Handler> = Arc::new(move |request: &Value| handler(request).into());
         {
             let (stopping, streams) = (Arc::clone(&stopping), Arc::clone(&streams));
             std::thread::spawn(move || {
@@ -98,11 +119,21 @@ fn serve(stream: UnixStream, handler: &Handler, notifications: &[Value]) {
         if request.get("method").is_none() {
             continue;
         }
-        let answer = json!({"jsonrpc": "2.0", "id": id, "result": handler(&request)});
-        if websocket
-            .send(tungstenite::Message::text(answer.to_string()))
-            .is_err()
-        {
+        let reply = handler(&request);
+        let answer = match reply.answer {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+        };
+        for message in std::iter::once(answer).chain(reply.then) {
+            if websocket
+                .send(tungstenite::Message::text(message.to_string()))
+                .is_err()
+            {
+                return;
+            }
+        }
+        if reply.close {
+            let _ = websocket.get_mut().shutdown(std::net::Shutdown::Both);
             return;
         }
     }
@@ -205,7 +236,7 @@ impl ScriptedServer {
         use std::io::Write as _;
         let listener = UnixListener::bind(socket).expect("bind the fixture socket");
         let (seen, received) = std::sync::mpsc::channel();
-        let handler: Arc<Handler> = Arc::new(handler);
+        let handler: Arc<dyn Fn(&Value) -> Value + Send + Sync> = Arc::new(handler);
         std::thread::spawn(move || {
             for (number, script) in scripts.into_iter().enumerate() {
                 let Ok((stream, _)) = listener.accept() else {

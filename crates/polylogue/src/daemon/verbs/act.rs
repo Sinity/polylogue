@@ -72,7 +72,7 @@ impl Verb for Send {
                             (Channel::Inbox | Channel::Resume, Err(why)) => {
                                 format!("refused: unsupported: {why}")
                             }
-                            _ => channel_words(way).to_owned(),
+                            _ => channel_words(way, &session).to_owned(),
                         }
                     })?;
                 Ok(format!(
@@ -85,12 +85,15 @@ impl Verb for Send {
     }
 }
 
-/// How a dry run names the channel an act would take.
-fn channel_words(way: Channel) -> &'static str {
+/// How a dry run names the channel an act would take to `session`.
+fn channel_words(way: Channel, session: &SessionId) -> &'static str {
     match way {
         Channel::Protocol => "hosted",
         Channel::Hook => "mailbox",
         Channel::Resume => "resumed headlessly",
+        Channel::Inbox if session.origin().as_str() == "codex" => {
+            "the thread's queue on Codex's app-server, which starts a turn in an idle thread"
+        }
         Channel::Inbox => {
             "the session's inbox socket, which wakes an idle session and acknowledges nothing"
         }
@@ -364,7 +367,7 @@ impl Verb for Interrupt {
             .iter()
             .map(|session| {
                 let result = would_reach(call, session, SessionAct::Interrupt, false, |_, way| {
-                    channel_words(way).to_owned()
+                    channel_words(way, session).to_owned()
                 })?;
                 Ok(format!("would interrupt {session}: {result}"))
             })

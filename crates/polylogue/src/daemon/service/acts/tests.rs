@@ -2689,3 +2689,109 @@ fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
         )
     );
 }
+
+/// A message to a Codex thread goes into its queue on the shared app-server
+/// under its delivery ID, on a connection subscribed to the thread first.
+/// Queued is not delivered: the queue's answer is recorded `unknown`, and
+/// it is `delivered` only when the app-server reports the user message item
+/// with this delivery's client ID starting. Another notification naming the
+/// delivery in its text proves nothing, a connection that closes while
+/// waiting is `unknown`, a repeat reports what the first reply said, and a
+/// refusal is `not_sent`.
+#[test]
+fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
+    use crate::live_events::fake_codex::{FakeCodex, Reply};
+    let d = test_daemon::start_with_clock("codex queue", at("2026-03-01T10:05:00Z"));
+    let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::clone(&methods);
+    let socket = d.daemon.acts.codex();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _server = FakeCodex::start(&socket, Vec::new(), move |request| {
+        let method = request["method"].as_str().unwrap_or_default().to_owned();
+        seen.lock().unwrap().push(method.clone());
+        let text = request["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let client = request["params"]["clientUserMessageId"].clone();
+        let queued = |then: Vec<Value>, close: bool| Reply {
+            answer: Ok(json!({"queuedSubmission": {"id": "q1", "input": []}})),
+            then,
+            close,
+        };
+        match method.as_str() {
+            "thread/queue/add" if text.contains("refuse") => Reply {
+                answer: Err(json!({"code": -32600, "message": "thread not loaded"})),
+                then: Vec::new(),
+                close: false,
+            },
+            "thread/queue/add" if text.contains("chatter") => queued(
+                vec![
+                    json!({"method": "item/agentMessage/delta", "params": {"threadId": "t9",
+                    "delta": format!("looking at delivery:{}", client.as_str().unwrap())}}),
+                ],
+                false,
+            ),
+            "thread/queue/add" if text.contains("drop") => queued(Vec::new(), true),
+            "thread/queue/add" => queued(
+                vec![
+                    json!({"method": "item/started", "params": {"threadId": "t9", "turnId": "u1",
+                    "item": {"type": "userMessage", "id": "i1", "clientId": client,
+                        "content": [{"type": "text", "text": text}]}}}),
+                ],
+                false,
+            ),
+            _ => json!({}).into(),
+        }
+    });
+    let session = SessionId::parse("codex:t9").unwrap();
+    let send = |text: &str| {
+        let delivery = polylogue_store::user_writes::new_request_id();
+        let pack = format!("delivery:{delivery}\n{text}");
+        author(
+            &d.daemon,
+            &invocation(&d),
+            delivery.clone(),
+            UserWrite::Deliver(Delivery {
+                recipient_kind: "session".into(),
+                recipient_id: Some(session.to_string()),
+                sender: DeliverySender::Act,
+                event: DeliveryEvent::Message,
+                cwd: None,
+                text: pack.clone(),
+                refs: Vec::new(),
+                left_out: Vec::new(),
+                read_position: None,
+                channel: Some(Channel::Inbox),
+                control: None,
+            }),
+        )
+        .unwrap();
+        super::codex_queue_send(&d.daemon, &invocation(&d), &session, &delivery, &pack).unwrap();
+        let row = super::previous_send(&d.daemon, &invocation(&d), &delivery, &session)
+            .unwrap()
+            .unwrap();
+        (row, outcomes(&d, &delivery))
+    };
+    let (started, events) = send("check the parser");
+    assert_eq!(started.outcome, ActOutcome::Delivered);
+    assert_eq!(started.channel, Some(Channel::Inbox));
+    assert_eq!(events, ["unknown", "delivered"]);
+    assert_eq!(
+        methods.lock().unwrap()[..],
+        ["initialize", "thread/resume", "thread/queue/add"]
+    );
+    let (chatter, events) = send("chatter");
+    assert_eq!(chatter.outcome, ActOutcome::Unknown);
+    assert_eq!(events, ["unknown"]);
+    let (dropped, events) = send("drop");
+    assert_eq!(dropped.outcome, ActOutcome::Unknown);
+    assert!(
+        dropped.note.as_deref().unwrap().contains("closed"),
+        "{dropped:?}"
+    );
+    assert_eq!(events, ["unknown", "unknown"]);
+    let (refused, events) = send("refuse this");
+    assert_eq!(refused.outcome, ActOutcome::NotSent);
+    assert_eq!(events, ["not_sent"]);
+}

@@ -674,6 +674,16 @@ impl CodexConnection {
     /// session. A socket that refuses the WebSocket upgrade, or a peer that
     /// does not answer `initialize`, is refused with [`CodexTransport`].
     pub(crate) fn open(socket: &Path) -> std::io::Result<Self> {
+        Self::open_with(socket, Value::Null)
+    }
+
+    /// The same, opted into the app-server's experimental methods (its
+    /// thread queue, `thread/queue/*`).
+    pub(crate) fn open_experimental(socket: &Path) -> std::io::Result<Self> {
+        Self::open_with(socket, json!({"experimentalApi": true}))
+    }
+
+    fn open_with(socket: &Path, capabilities: Value) -> std::io::Result<Self> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         let refused = |cause: String| {
@@ -767,11 +777,13 @@ impl CodexConnection {
             pending: Vec::new(),
             user_agent: String::new(),
         };
+        let mut initialize =
+            json!({"clientInfo": {"name": "polylogue", "version": env!("CARGO_PKG_VERSION")}});
+        if !capabilities.is_null() {
+            initialize["capabilities"] = capabilities;
+        }
         let answer = connection
-            .call(
-                "initialize",
-                json!({"clientInfo": {"name": "polylogue", "version": env!("CARGO_PKG_VERSION")}}),
-            )
+            .call("initialize", initialize)
             .map_err(|error| refused(format!("initialize: {error}")))?;
         connection.user_agent = answer.str("userAgent").unwrap_or_default().to_owned();
         connection.notify("initialized", Value::Null)?;

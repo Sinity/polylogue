@@ -45,9 +45,9 @@ stored_names! {
         Hook => "hook",
         /// A headless run of the harness's own resume command.
         Resume => "resume",
-        /// The session's own inbox: Claude Code's messaging socket. It takes
-        /// a message between tool calls and starts a turn in an idle
-        /// session.
+        /// The session's own inbox: Claude Code's messaging socket, or the
+        /// thread queue of Codex's shared app-server. It takes a message
+        /// between turns and starts a turn in an idle session.
         Inbox => "inbox",
     }
 }
@@ -99,7 +99,7 @@ pub struct Harness {
     /// The protocol its hosted sessions run on.
     pub host: Option<HostProtocol>,
     /// Its running sessions have an inbox that takes a message and wakes an
-    /// idle session: Claude Code's messaging socket.
+    /// idle session: Claude Code's messaging socket, Codex's thread queue.
     pub inbox: bool,
     /// The arguments that run it under a `polylogue internal host` process,
     /// for a protocol that needs one; `{id}` stands for the session ID the
@@ -218,7 +218,7 @@ pub const HARNESSES: &[Harness] = &[
         resumes_alone: every_session,
         host: Some(HostProtocol::CodexAppServer),
         host_arguments: None,
-        inbox: false,
+        inbox: true,
     },
     Harness {
         name: "gemini-cli",
@@ -291,8 +291,8 @@ pub struct Probe {
     pub settled: bool,
     /// The session's inbox was found now, from the harness's own live
     /// record: a Claude Code process that runs and names its messaging
-    /// socket. The session runs, whatever the archive's lagging live state
-    /// says.
+    /// socket, or a Codex thread its app-server has loaded. The session
+    /// runs, whatever the archive's lagging live state says.
     pub inbox: bool,
     /// Whether the harness says now that the session is idle (`Some(true)`)
     /// or in a turn (`Some(false)`): its own live record, read when the act
