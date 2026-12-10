@@ -652,8 +652,6 @@ pub fn turns() -> String {
     )
 }
 
-polylogue_query::polylogue_unit_declarations!(unit_specs);
-
 #[cfg(test)]
 mod tests;
 
@@ -781,3 +779,5 @@ pub(crate) fn link_page(a: &Aliases) -> String {
 /// listing.
 
 pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.annotation_current sc ON sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
+
+polylogue_query::polylogue_unit_declarations!(unit_specs);
