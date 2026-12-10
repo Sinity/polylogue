@@ -242,7 +242,10 @@ fn help_capabilities_lists_unlisted_arguments() {
         entry("verb", "read")["unlisted"],
         json!(["displayed", "delivery"])
     );
-    assert_eq!(entry("verb", "brief")["unlisted"], json!(["source"]));
+    assert_eq!(
+        entry("verb", "brief")["unlisted"],
+        json!(["mentions", "source"])
+    );
     assert_eq!(entry("verb", "tag")["signature"], "tag(name)");
     let envelope = entries
         .iter()

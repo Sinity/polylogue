@@ -296,7 +296,7 @@ pub struct ResumeStep {
     pub for_session: Option<String>,
     /// With no selection: how many candidates to show at once
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page_size: Option<std::num::NonZeroUsize>,
+    pub page_size: Option<std::num::NonZeroU64>,
     /// With no selection: continue from the previous candidate page
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,

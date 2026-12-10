@@ -381,9 +381,11 @@ pub fn prepare(
             if !unresolved.is_empty() {
                 prepared.left_out.extend(unresolved.iter().cloned());
                 if prepared.empty {
-                    prepared.text =
-                        "The pasted references did not name a unique session in the archive."
-                            .into();
+                    prepared.text = match unresolved.as_slice() {
+                        [only] => only.reason.clone(),
+                        _ => "The pasted references did not name unique sessions in the archive."
+                            .into(),
+                    };
                     prepared.empty = false;
                 }
             }
@@ -1854,7 +1856,7 @@ fn budget_arg(budget: u64) -> String {
     }
 }
 
-fn missing_session(session: &SessionId) -> String {
+pub(crate) fn missing_session(session: &SessionId) -> String {
     let mut text = format!("session {session} is not in the archive (yet)");
     if let Some(origin) = polylogue_sources::origin::by_name(session.origin().as_str())
         && origin.web.is_some()

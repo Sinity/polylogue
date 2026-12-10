@@ -122,12 +122,16 @@ fn mentioned_sessions(
     let mut unresolved = Vec::new();
     for mention in mentions {
         let candidates = match Reference::parse(&mention) {
-            Ok(Reference::Session(session)) => reader
-                .session(&session)?
-                .is_some()
-                .then_some(session)
-                .into_iter()
-                .collect(),
+            Ok(Reference::Session(session)) => {
+                if reader.session(&session)?.is_none() {
+                    unresolved.push(LeftOut {
+                        item: mention,
+                        reason: crate::brief::missing_session(&session),
+                    });
+                    continue;
+                }
+                vec![session]
+            }
             _ if polylogue_query::defaults::id_shaped(&mention) => {
                 match session_words(&reader, &mention, &context) {
                     Ok(sessions) => sessions,

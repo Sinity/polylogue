@@ -332,7 +332,7 @@ fn a_saved_query_links_its_references_and_shows_a_resave_as_its_command() {
         sections[1],
         concat!(
             "<section class=\"read-card\"><p>Saved result: ",
-            "<a href=\"/search?q=result%3Ar1\">result:r1</a> · 3 rows · 2026-10-07 10:00 +00:00</p></section>"
+            "<a href=\"/search?q=result%3A%22r1%22\">result:r1</a> · 3 rows · 2026-10-07 10:00 +00:00</p></section>"
         )
     );
     // A step that writes is a command to run, never a link a GET would refuse.

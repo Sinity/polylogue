@@ -760,7 +760,8 @@ impl Binder<'_> {
                     });
                 }
                 Some(Kind::Event) if unit == Unit::Deliveries => {}
-                Some(Kind::Request | Kind::Page) if fields::lookup(unit, &lower).is_some() => {}
+                Some(Kind::Alternate | Kind::Request | Kind::Page)
+                    if fields::lookup(unit, &lower).is_some() => {}
                 // Tool names are ordinary field values. A full call reference
                 // has a key after its session address.
                 Some(Kind::Tool) if !text.contains('#') => {}

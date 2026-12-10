@@ -152,8 +152,9 @@ fn resume(
         &reader,
         &cwd,
         caller.as_ref(),
-        step.page_size
-            .map_or(RESUMABLE, std::num::NonZeroUsize::get),
+        step.page_size.map_or(RESUMABLE, |size| {
+            usize::try_from(size.get()).unwrap_or(usize::MAX)
+        }),
         step.cursor.as_deref(),
         &context,
     )?;
