@@ -1048,24 +1048,34 @@ pub(crate) fn probe(
     facts: &LiveFacts,
     subagent: bool,
     settled: bool,
+    may_run: bool,
 ) -> Probe {
     let harness = session.origin().as_str().to_owned();
     let hosted = acts.is_hosted(session);
     let declared_inbox = polylogue_model::live::channel::harness(&harness).is_some_and(|h| h.inbox);
     // The harness's own live record of the session's process, read now; a
     // hosted session or a subagent has its own routes.
-    let live = (declared_inbox && !subagent && !hosted)
+    let reachable = declared_inbox && !subagent && !hosted;
+    let live = (reachable && harness == "claude-code")
         .then(|| crate::inbox::find(&acts.claude_sessions(), session, &acts.inbox_host()))
         .flatten();
     let hooks = match &live {
         Some(inbox) => crate::hook::ran_in(&acts.spool, &inbox.process),
         None => facts.root.is_some() || facts.hook_activity.is_some(),
     };
+    // A Codex thread's state is its app-server's word, asked only for a
+    // session that may be running: an ended or stale one is resumed, not
+    // queued to.
+    let (inbox, idle) = match &live {
+        Some(found) => (true, found.idle),
+        None if reachable && harness == "codex" && may_run => codex_thread(acts, session),
+        None => (false, None),
+    };
     Probe {
         subagent,
         settled,
-        inbox: live.is_some(),
-        idle: live.and_then(|inbox| inbox.idle),
+        inbox,
+        idle,
         hosted,
         hooks,
         permission_hook: polylogue_model::live::channel::harness(&harness)
@@ -1074,6 +1084,32 @@ pub(crate) fn probe(
         headless_resume: polylogue_model::live::channel::harness(&harness)
             .is_some_and(|h| h.headless_resume.is_some()),
         harness,
+    }
+}
+
+/// Whether Codex's app-server has the thread loaded, and whether it says
+/// the thread is idle, asked now (`thread/read`); an app-server that does
+/// not answer has no inbox for it.
+fn codex_thread(acts: &LiveActs, session: &SessionId) -> (bool, Option<bool>) {
+    let status = acts
+        .codex_for_act()
+        .and_then(|socket| CodexConnection::open(&socket))
+        .and_then(|mut connection| {
+            connection.call(
+                "thread/read",
+                json!({"threadId": session.native().as_str()}),
+            )
+        })
+        .ok()
+        .and_then(|read| {
+            read.pointer("/thread/status/type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    match status.as_deref() {
+        None | Some("notLoaded") => (false, None),
+        Some("idle") => (true, Some(true)),
+        Some(_) => (true, Some(false)),
     }
 }
 
