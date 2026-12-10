@@ -212,7 +212,7 @@ fn host_forwards_an_operation_by_name() {
     assert_eq!(answer["outcome"], "ok");
     assert_eq!(
         answer["value"],
-        json!({"provider":"chatgpt","conversations":[{"id":"not-captured","session":"chatgpt:not-captured","messages":null,"downloading":null,"last_captured_at":null}]})
+        json!({"provider":"chatgpt","conversations":[{"id":"not-captured","session":"chatgpt:not-captured","messages":null,"downloading":null,"files_missing":null,"last_captured_at":null}]})
     );
     let refused = native(
         &environment,
@@ -242,7 +242,7 @@ fn a_large_daemon_answer_arrives_in_parts() {
         .iter()
         .map(|id| {
             json!({"id":id,"session":format!("chatgpt:{id}"),
-        "messages":null,"downloading":null,"last_captured_at":null})
+        "messages":null,"downloading":null,"files_missing":null,"last_captured_at":null})
         })
         .collect();
     assert_eq!(
