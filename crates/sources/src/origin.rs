@@ -1095,8 +1095,8 @@ pub static ORIGINS: &[OriginSpec] = &[
             }),
             holds_package: always,
         },
-        name: "claude-design",
-        parts: parts!(crate::claude_ai::PART, crate::inline_bytes::PART),
+        name: crate::claude_ai::DESIGN_ORIGIN,
+        parts: parts!(crate::claude_ai::DESIGN_PART, crate::inline_bytes::PART),
         recognize: crate::claude_ai::recognize_design,
         open: crate::claude_ai::open_design,
         ..IMPORTED

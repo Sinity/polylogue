@@ -12,6 +12,8 @@ use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 3);
+pub const DESIGN_PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("claude-design", 1);
 
 mod fields;
 mod sidecars;
@@ -1037,28 +1039,28 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
         }
         collect_inline(m, &mut sink.out.blobs);
         for a in body.array("attachments").into_iter().flatten() {
-            blocks.push(Block::File(Attachment {
-                name: a
-                    .str("name")
-                    .filter(|s| !s.is_empty())
+            let mut attachment = media_attachment(a, direction);
+            attachment.source_id = a.str("id").filter(|id| !id.is_empty()).map(str::to_owned);
+            attachment.name = attachment.name.or_else(|| {
+                a.str("file_name")
+                    .filter(|name| !name.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| {
-                        a.str("file_name")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    }),
-                media_type: a
-                    .str("type")
-                    .filter(|s| !s.is_empty())
+            });
+            attachment.media_type = attachment.media_type.or_else(|| {
+                a.str("type")
+                    .or_else(|| a.str("mime_type"))
+                    .filter(|kind| !kind.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| {
-                        a.str("mime_type")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    }),
-                direction,
-                ..Attachment::default()
-            }));
+            });
+            let image = attachment
+                .media_type
+                .as_deref()
+                .is_some_and(|kind| kind.starts_with("image/"));
+            blocks.push(if image {
+                Block::Image(attachment)
+            } else {
+                Block::File(attachment)
+            });
         }
         let message = {
             let (at, time_accuracy) = crate::time::parts(

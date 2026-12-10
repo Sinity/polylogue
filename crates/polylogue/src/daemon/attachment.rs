@@ -129,7 +129,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     if let Some(cursor) = &decoded
         && let CursorSource::Inline { .. } = &cursor.source
     {
-        if cursor.source != inline || resolution.source.blob != Some(cursor.blob) {
+        if cursor.source != inline || resolution.inline_blob() != Some(cursor.blob) {
             return error(
                 polylogue_model::Code::StaleCursor,
                 "the inline attachment source changed; read the attachment again from its start",
@@ -144,7 +144,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     }
     if input.is_none()
         && resolution.matches.is_empty()
-        && resolution.source.blob.is_some()
+        && resolution.inline_blob().is_some()
         && decoded
             .as_ref()
             .is_none_or(|cursor| cursor.source == inline)
@@ -256,7 +256,9 @@ fn inline_page(
     use std::io::{Read, Seek, SeekFrom};
     let result = (|| -> polylogue_store::Result<BytePage> {
         reader.check()?;
-        let hash = resolution.source.blob.expect("selected inline attachment");
+        let hash = resolution
+            .inline_blob()
+            .expect("selected inline attachment");
         let blobs = reader.blob_reader()?;
         let extent = blobs.extent(&hashed_blobs::Hash(hash.0))?;
         let size = extent.decoded_len;

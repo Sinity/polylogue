@@ -393,3 +393,96 @@ fn sidecar_parsing_is_scoped_to_its_declared_role_in_each_import() {
         );
     }
 }
+
+#[test]
+fn claude_design_recovers_only_matching_current_attachment_bodies() {
+    use polylogue_model::{BlobHash, MessageId};
+    use polylogue_store::assets::AttachmentState;
+    use serde_json::json;
+
+    let w = ClaudeHome::new();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let package = |name: &str, chat: &str, updated: &str, attachment| {
+        let directory = w.dir.path().join(name).join("design_chats");
+        std::fs::create_dir_all(&directory).unwrap();
+        let raw = serde_json::to_vec(&json!({
+            "uuid": chat,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": updated,
+            "messages": [{
+                "uuid": "message",
+                "role": "user",
+                "created_at": "2026-01-01T00:00:00Z",
+                "content": {"content": "prompt", "attachments": [attachment]}
+            }]
+        }))
+        .unwrap();
+        let path = directory.join("chat.json");
+        std::fs::write(&path, raw).unwrap();
+        path
+    };
+    let captured = |id: &str, data: &str| {
+        json!({"id": id, "name": "file.txt", "type": "document",
+               "source":{"type":"base64", "media_type":"text/plain", "data":data}})
+    };
+    let selected = package(
+        "selected",
+        "chat",
+        "2026-01-03T00:00:00Z",
+        json!({"id":"file-id", "name":"file.txt", "type":"file"}),
+    );
+    let other_file = package(
+        "other-file",
+        "chat",
+        "2026-01-02T00:00:00Z",
+        captured("other-id", "d3Jvbmc="),
+    );
+    let other_chat = package(
+        "other-chat",
+        "different-chat",
+        "2026-01-02T00:00:00Z",
+        captured("file-id", "d3Jvbmc="),
+    );
+    let recovered = package(
+        "recovered",
+        "chat",
+        "2026-01-02T00:00:00Z",
+        captured("file-id", "Ym9keQ=="),
+    );
+    let conflict = package(
+        "conflict",
+        "chat",
+        "2026-01-02T00:00:00Z",
+        captured("file-id", "b3RoZXI="),
+    );
+
+    let message = MessageId::parse("claude-design:message").unwrap();
+    let report = engine.import(&[selected, other_file, other_chat]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    let resolve = |engine: &crate::Engine| {
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .attachment(&message, 1, 0)
+            .unwrap()
+    };
+    let before = resolve(&engine);
+    assert_eq!(before.source.source_id.as_deref(), Some("file-id"));
+    assert_eq!(before.inline_blob(), None);
+    let report = engine.import(&[recovered]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    let after = resolve(&engine);
+    assert_eq!(after.source, before.source);
+    assert_eq!(after.inline_blob(), Some(BlobHash::of(b"body")));
+    assert_eq!(after.state, AttachmentState::Available);
+    assert_ne!(after.binding, before.binding);
+    let report = engine.import(&[conflict]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    let ambiguous = resolve(&engine);
+    assert_eq!(ambiguous.state, AttachmentState::Ambiguous);
+    assert_eq!(ambiguous.inline_blob(), None);
+}
