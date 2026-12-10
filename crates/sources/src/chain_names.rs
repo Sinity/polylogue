@@ -98,6 +98,38 @@ impl SettleError<std::convert::Infallible> {
 /// (a capture frame), has no earlier rows to name things by.
 pub struct NoEarlierRows;
 
+/// A continuation can start with no prior committed reading of its chain.
+impl<T: EarlierRows> EarlierRows for Option<T> {
+    type Error = T::Error;
+
+    fn response(
+        &mut self,
+        session: &SessionId,
+        key: &str,
+    ) -> Result<Option<MessageRow>, Self::Error> {
+        self.as_mut()
+            .map_or(Ok(None), |rows| rows.response(session, key))
+    }
+    fn alias(&mut self, name: &MessageId) -> Result<Option<Option<MessageId>>, Self::Error> {
+        self.as_mut().map_or(Ok(None), |rows| rows.alias(name))
+    }
+    fn content_count(&mut self, name: &str) -> Result<u64, Self::Error> {
+        self.as_mut().map_or(Ok(0), |rows| rows.content_count(name))
+    }
+    fn content_before(&mut self, name: &str, position: u64) -> Result<u64, Self::Error> {
+        self.as_mut()
+            .map_or(Ok(0), |rows| rows.content_before(name, position))
+    }
+    fn latest_opened(&mut self, session: &SessionId) -> Result<Option<MessageId>, Self::Error> {
+        self.as_mut()
+            .map_or(Ok(None), |rows| rows.latest_opened(session))
+    }
+    fn session_of(&mut self, message: &MessageId) -> Result<Option<SessionId>, Self::Error> {
+        self.as_mut()
+            .map_or(Ok(None), |rows| rows.session_of(message))
+    }
+}
+
 impl EarlierRows for NoEarlierRows {
     type Error = std::convert::Infallible;
     fn response(&mut self, _: &SessionId, _: &str) -> Result<Option<MessageRow>, Self::Error> {

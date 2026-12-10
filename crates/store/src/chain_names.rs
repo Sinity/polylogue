@@ -10,6 +10,7 @@ use crate::ConnExt as _;
 use crate::archive::index_build::IndexFiles;
 use crate::{Archive, Result, StoreError};
 use polylogue_model::{IdKind, MessageId, MessageRow, SessionId};
+use polylogue_sources::chain_names::EarlierRows;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
 
@@ -60,8 +61,26 @@ impl ChainRows {
         }))
     }
 
+    fn count(&self, name: &str, before: i64) -> Result<u64> {
+        let count: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*) FROM message_parse
+                 WHERE input_pk=?1 AND chain=?2 AND content_name=?3 AND source_start<?4",
+            )?
+            .query_row(
+                params![self.input_pk, self.chain, name, before.min(self.cursor)],
+                |row| row.get(0),
+            )?;
+        Ok(count as u64)
+    }
+}
+
+impl EarlierRows for ChainRows {
+    type Error = StoreError;
+
     /// The message the chain's rows of `session` with this response key form.
-    pub fn response(&mut self, session: &SessionId, key: &str) -> Result<Option<MessageRow>> {
+    fn response(&mut self, session: &SessionId, key: &str) -> Result<Option<MessageRow>> {
         let row = self
             .conn
             .prepare_cached(
@@ -95,7 +114,7 @@ impl ChainRows {
     }
 
     /// What an alias row of the chain says `name` stands for.
-    pub fn alias(&mut self, name: &MessageId) -> Result<Option<Option<MessageId>>> {
+    fn alias(&mut self, name: &MessageId) -> Result<Option<Option<MessageId>>> {
         let has_aliases = match self.has_aliases {
             Some(has) => has,
             None => {
@@ -129,18 +148,18 @@ impl ChainRows {
     }
 
     /// How many messages of the chain have this content name.
-    pub fn content_count(&mut self, name: &str) -> Result<u64> {
+    fn content_count(&mut self, name: &str) -> Result<u64> {
         self.count(name, i64::MAX)
     }
 
     /// How many messages of the chain have this content name and start
     /// before `position`.
-    pub fn content_before(&mut self, name: &str, position: u64) -> Result<u64> {
+    fn content_before(&mut self, name: &str, position: u64) -> Result<u64> {
         self.count(name, i64::try_from(position).unwrap_or(i64::MAX))
     }
 
     /// The message of `session` whose first record is the chain's latest.
-    pub fn latest_opened(&mut self, session: &SessionId) -> Result<Option<MessageId>> {
+    fn latest_opened(&mut self, session: &SessionId) -> Result<Option<MessageId>> {
         let id = self
             .conn
             .prepare_cached(
@@ -158,7 +177,7 @@ impl ChainRows {
     }
 
     /// The session of a message of the chain.
-    pub fn session_of(&mut self, message: &MessageId) -> Result<Option<SessionId>> {
+    fn session_of(&mut self, message: &MessageId) -> Result<Option<SessionId>> {
         let id = self
             .conn
             .prepare_cached(
@@ -172,20 +191,6 @@ impl ChainRows {
             .optional()?;
         id.map(|id| SessionId::parse(&id).map_err(StoreError::stored_data))
             .transpose()
-    }
-
-    fn count(&self, name: &str, before: i64) -> Result<u64> {
-        let count: i64 = self
-            .conn
-            .prepare_cached(
-                "SELECT count(*) FROM message_parse
-                 WHERE input_pk=?1 AND chain=?2 AND content_name=?3 AND source_start<?4",
-            )?
-            .query_row(
-                params![self.input_pk, self.chain, name, before.min(self.cursor)],
-                |row| row.get(0),
-            )?;
-        Ok(count as u64)
     }
 }
 
