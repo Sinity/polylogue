@@ -11,7 +11,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 3);
 
 mod fields;
 mod sidecars;
@@ -165,18 +165,23 @@ static MESSAGE_FIELDS: Fields = Fields::new(
         ("attachments[].file_size", Rule::Read(T::Number)),
         ("attachments[].extracted_content", Rule::Read(T::String)),
         ("attachments[].file_uuid", Rule::Read(T::String)),
+        ("attachments[].id", Rule::Read(T::String)),
         ("attachments[].file_kind", Rule::Read(T::String)),
         ("files[].file_name", Rule::Read(T::String)),
         ("files[].file_type", Rule::Read(T::String)),
         ("files[].file_size", Rule::Read(T::Number)),
+        ("files[].size_bytes", Rule::Read(T::Number)),
         ("files[].extracted_content", Rule::Read(T::String)),
         ("files[].file_uuid", Rule::Read(T::String)),
+        ("files[].uuid", Rule::Read(T::String)),
         ("files[].file_kind", Rule::Read(T::String)),
         ("files_v2[].file_name", Rule::Read(T::String)),
         ("files_v2[].file_type", Rule::Read(T::String)),
         ("files_v2[].file_size", Rule::Read(T::Number)),
+        ("files_v2[].size_bytes", Rule::Read(T::Number)),
         ("files_v2[].extracted_content", Rule::Read(T::String)),
         ("files_v2[].file_uuid", Rule::Read(T::String)),
+        ("files_v2[].uuid", Rule::Read(T::String)),
         ("files_v2[].file_kind", Rule::Read(T::String)),
         ("content[].type", Rule::Read(T::String)),
         ("content[].text", Rule::Read(T::String)),
@@ -873,6 +878,11 @@ fn attachments(m: &Json, direction: AttachmentDirection) -> Vec<Block> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             size: a.u64("file_size"),
+            source_id: a
+                .str("file_uuid")
+                .filter(|s| !s.is_empty())
+                .or_else(|| a.str("id").filter(|s| !s.is_empty()))
+                .map(str::to_owned),
             direction,
             ..Attachment::default()
         }));
@@ -906,7 +916,9 @@ fn attachments(m: &Json, direction: AttachmentDirection) -> Vec<Block> {
                 source_id: f
                     .str("file_uuid")
                     .filter(|s| !s.is_empty())
+                    .or_else(|| f.str("uuid").filter(|s| !s.is_empty()))
                     .map(str::to_owned),
+                size: f.u64("file_size").or_else(|| f.u64("size_bytes")),
                 direction,
                 ..Attachment::default()
             };
