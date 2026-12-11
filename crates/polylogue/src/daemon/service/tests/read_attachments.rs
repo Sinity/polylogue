@@ -99,7 +99,8 @@ fn a_displayed_attachment_action_refuses_a_changed_or_removed_slot() {
     let admit = |edition: u64, body: Option<&[u8]>| {
         let source = daemon.home.join(format!("attachment-edition-{edition}"));
         std::fs::create_dir_all(&source).unwrap();
-        let file = format!("file-edition-{edition}");
+        // The export uses hyphens after the alphanumeric ID as a filename separator.
+        let file = format!("file-Edition{edition}");
         let content = if let Some(bytes) = body {
             std::fs::write(source.join(format!("{file}.dat")), bytes).unwrap();
             serde_json::json!({"content_type":"multimodal_text","parts":[{
@@ -123,17 +124,25 @@ fn a_displayed_attachment_action_refuses_a_changed_or_removed_slot() {
             "import",
             serde_json::json!({"paths":[source]}),
         );
+        let imported = crate::test_answers::ok(imported);
         assert_eq!(
-            crate::test_answers::ok(imported)["work"]["errors"],
-            serde_json::json!([])
+            imported["work"]["errors"],
+            serde_json::json!([]),
+            "{imported}"
+        );
+        assert_eq!(
+            imported["packages"][0]["assets"],
+            usize::from(body.is_some()),
+            "{imported}"
         );
     };
     let open = || {
+        let shown = prepared(&daemon, &message);
         let ItemKind::Attachment {
             open: Some(open), ..
-        } = prepared(&daemon, &message).kind
+        } = shown.kind
         else {
-            panic!("the shown attachment has no action");
+            panic!("the shown attachment has no action: {shown:?}");
         };
         test_daemon::Call::from_request(&open.request)
     };
