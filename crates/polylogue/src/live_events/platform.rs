@@ -8,11 +8,13 @@ pub(super) fn process_start(pid: u32) -> Option<(u64, bool)> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub(super) fn process_start(pid: u32) -> Option<(u64, bool)> {
     let native_pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // PROC_PIDTBSDINFO fills one proc_bsdinfo on success.
+    // SAFETY: The output has the size and alignment of one proc_bsdinfo,
+    // as required by PROC_PIDTBSDINFO.
     let count = unsafe {
         libc::proc_pidinfo(
             native_pid,
@@ -25,7 +27,7 @@ pub(super) fn process_start(pid: u32) -> Option<(u64, bool)> {
     if count != size {
         return None;
     }
-    // An exact-size reply initialized the structure.
+    // SAFETY: An exact-size reply initialized the structure.
     let info = unsafe { info.assume_init() };
     if info.pbi_pid != pid || info.pbi_start_tvsec == 0 || info.pbi_start_tvusec >= 1_000_000 {
         return None;
@@ -43,13 +45,14 @@ pub(super) fn process_start(_pid: u32) -> Option<(u64, bool)> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 pub(super) fn root_running(pid: u32, start: u64) -> Option<bool> {
     if let Some((current, zombie)) = process_start(pid) {
         return Some(current == start && !zombie);
     }
     let pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
-    // Signal zero checks existence without delivering a signal. Permission
-    // errors provide no process-start evidence.
+    // SAFETY: A positive pid and signal zero check one process's existence
+    // without delivering a signal. Permission errors give no identity evidence.
     if unsafe { libc::kill(pid, 0) } == -1
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     {
