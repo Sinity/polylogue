@@ -193,7 +193,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     let Some(stored) = crate::meta_get(conn, GROUP_VERSIONS)? else {
         return Ok(GroupCheck::StartEmpty);
     };
-    let stored: BTreeMap<String, GroupIdentity> = serde_json::from_str(&stored)
+    let mut stored: BTreeMap<String, GroupIdentity> = serde_json::from_str(&stored)
         .map_err(|e| crate::StoreError::stored_data(format!("meta group_versions: {e}")))?;
     let base = &GROUPS[0];
     if stored.get(base.name) != Some(&identity(base)) {
