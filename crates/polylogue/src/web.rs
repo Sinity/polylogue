@@ -202,6 +202,7 @@ fn address_unavailable(error: &std::io::Error) -> bool {
 
 fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     use std::future::IntoFuture;
+    access::verify_platform()?;
     let key = crate::runtime_dir::archive_path_hash(&daemon.archive.root);
     let bind = daemon
         .config
