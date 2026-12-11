@@ -16,6 +16,11 @@ use super::*;
 use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+#[cfg(test)]
+mod tests;
 
 /// ChatGPT exports and capture streams can state one native node in
 /// several conversations in the same chain.
@@ -247,20 +252,12 @@ const ON_ROW: &str = concat!(row_columns!(), " FROM ", row_tables!());
 
 /// The statements beside message rows, in the columns of [`ON_ROW`]: a
 /// condition on `o` follows.
-macro_rules! beside_columns {
-    () => {
-        "o.input_pk,i.id,o.chain,o.message_id,o.session_id,o.position,o.record_position,
+const BESIDE: &str =
+    "o.input_pk,i.id,o.chain,o.message_id,o.session_id,o.position,o.record_position,
     o.order_time,o.at,o.route,o.finish_state,o.id_kind='content',o.hash,o.content_group,
     o.content_start,o.content_length,o.block_shape,o.text_keys,o.source_start,o.source_length,
-    o.response_key,o.content_name,NULL,NULL,NULL,NULL,NULL,NULL,o.message_pk,o.blocks_hash"
-    };
-}
-macro_rules! beside_tables {
-    () => {
-        "message_other_parse o JOIN input_key i ON i.pk=o.input_pk"
-    };
-}
-const BESIDE: &str = concat!(beside_columns!(), " FROM ", beside_tables!());
+    o.response_key,o.content_name,NULL,NULL,NULL,NULL,NULL,NULL,o.message_pk,o.blocks_hash
+ FROM message_other_parse o JOIN input_key i ON i.pk=o.input_pk";
 
 fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
     let kept = match r.get::<_, Option<i64>>(22)? {
@@ -342,40 +339,11 @@ impl Stated {
     }
 }
 
-// Direct seeks for one key. The row shown under the key may carry an
-// entirely different claim. Keep that row and read claims under both storage
-// forms with the same decoder as part-wide lookup.
-const STATED_ID: &str = concat!(
-    "SELECT ",
-    row_columns!(),
-    ", true, m.stated_id IS NULL FROM ",
-    row_tables!(),
-    " WHERE m.id=?1 UNION ALL SELECT ",
-    row_columns!(),
-    ", false, true FROM ",
-    row_tables!(),
-    " WHERE m.stated_id=?1 UNION ALL SELECT ",
-    beside_columns!(),
-    ", false, true FROM ",
-    beside_tables!(),
-    " WHERE o.message_id=?1"
-);
-
 /// Every statement of the stated ID `id`.
 pub(crate) fn stated(conn: &Connection, id: &str) -> Result<Stated> {
-    let mut found = Stated::default();
-    let mut query = conn.prepare_cached(STATED_ID)?;
-    let mut rows = query.query([id])?;
-    while let Some(row) = rows.next()? {
-        let held = statement(row)?;
-        if row.get::<_, bool>(30)? {
-            found.shown = held.row().cloned();
-        }
-        if row.get::<_, bool>(31)? {
-            found.statements.push(held);
-        }
-    }
-    Ok(found)
+    Ok(stated_each(conn, std::slice::from_ref(&id))?
+        .remove(id)
+        .unwrap_or_default())
 }
 
 /// Every statement of each of the stated IDs `ids`, read together: an ID
@@ -482,7 +450,6 @@ pub(crate) fn statement_reads() -> Vec<String> {
         .chain(beside)
         .chain(
             [
-                STATED_ID,
                 STATED_CARRIER_KEYS,
                 STATED_ALTERNATE_KEYS,
                 SHOWN_CARRIER_KEYS,
@@ -628,6 +595,7 @@ fn text_sequence(tx: &Connection, held: &MessageStatement) -> Result<Vec<i64>> {
 fn stated_parents(
     tx: &Connection,
     reader: &mut crate::content::Reader,
+    headers: &mut MessageHeaders,
     ids: &mut Identities<'_>,
     session: &str,
     id: &str,
@@ -639,8 +607,10 @@ fn stated_parents(
         if ids.session(&held.session)? != session || !read.insert(held.hash.clone()) {
             continue;
         }
-        let (message, _) = crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)?;
-        if let Some(parent) = message.parent.map(|parent| parent.to_string())
+        let header = headers.read(held.stored, || {
+            crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)
+        })?;
+        if let Some(parent) = header.message.parent.as_ref().map(ToString::to_string)
             && !parents.contains(&parent)
         {
             parents.push(parent);
@@ -1893,15 +1863,96 @@ pub(in crate::writer) fn write(
     Ok(())
 }
 
+struct MessageHeader {
+    message: Message,
+    blocks: usize,
+}
+
+type HeaderKey = (i64, i64, i64);
+
+/// Content ranges are immutable during one composition pass on one index
+/// transaction. Carrying rows may move, and another transaction or index
+/// may use the same numbers for different ranges.
+pub(super) struct MessageHeaders {
+    entries: HashMap<HeaderKey, (usize, Rc<MessageHeader>)>,
+    order: VecDeque<HeaderKey>,
+    charge: usize,
+    bytes: usize,
+    count: usize,
+    pub(super) work: super::super::record::MessageReadWork,
+}
+
+impl Default for MessageHeaders {
+    fn default() -> Self {
+        Self::new(8 * 1024 * 1024, 1024)
+    }
+}
+
+impl MessageHeaders {
+    fn new(bytes: usize, count: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            charge: 0,
+            bytes,
+            count,
+            work: Default::default(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        range: ContentRange,
+        load: impl FnOnce() -> Result<(Message, usize)>,
+    ) -> Result<Rc<MessageHeader>> {
+        let key = (range.group, range.start, range.length);
+        if let Some((_, header)) = self.entries.get(&key) {
+            self.work.header_hits += 1;
+            return Ok(Rc::clone(header));
+        }
+        self.work.header_decodes += 1;
+        let (message, blocks) = load()?;
+        let header = Rc::new(MessageHeader { message, blocks });
+        // Charge the full encoded range and an allowance for its decoded
+        // allocations. A large claim stays with just its consuming reduction.
+        let Ok(width) = usize::try_from(range.length) else {
+            return Ok(header);
+        };
+        if width > 64 * 1024 {
+            return Ok(header);
+        }
+        let charge = size_of::<MessageHeader>()
+            + size_of::<(HeaderKey, usize, Rc<MessageHeader>)>()
+            + 4 * width;
+        if charge > self.bytes || self.count == 0 {
+            return Ok(header);
+        }
+        while self.order.len() == self.count || self.charge + charge > self.bytes {
+            let oldest = self
+                .order
+                .pop_front()
+                .expect("over budget with a cached header");
+            let (old_charge, _) = self.entries.remove(&oldest).expect("cached header");
+            self.charge -= old_charge;
+            self.work.header_evictions += 1;
+        }
+        self.charge += charge;
+        self.work.peak_header_charge = self.work.peak_header_charge.max(self.charge as u64);
+        self.entries.insert(key, (charge, Rc::clone(&header)));
+        self.order.push_back(key);
+        Ok(header)
+    }
+}
+
 enum MessageCandidate {
-    Fields(Message, bool),
+    Fields(Rc<MessageHeader>),
     Sparse(ParsedMessage),
 }
 
 impl MessageCandidate {
     fn fields(&self) -> (&Message, bool) {
         match self {
-            Self::Fields(message, has_content) => (message, *has_content),
+            Self::Fields(header) => (&header.message, header.blocks > 0),
             Self::Sparse(value) => (&value.message, !value.message.blocks.is_empty()),
         }
     }
@@ -1958,6 +2009,7 @@ impl<'c> CompositionWork<'_, 'c> {
         standing: &[MessageStatement],
         all_keys: &[String],
     ) -> Result<ParsedMessage> {
+        self.headers.work.full_values += 1;
         let stored = parses::read_known_parse(
             self.context.tx,
             &mut self.reader,
@@ -2159,10 +2211,11 @@ impl<'c> CompositionWork<'_, 'c> {
             for &i in members {
                 let held = &standing[i];
                 let value = if held.layout.is_complete() {
-                    let (message, blocks) =
-                        crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)?;
-                    held.layout.check_count(blocks)?;
-                    MessageCandidate::Fields(message, blocks > 0)
+                    let header = self.headers.read(held.stored, || {
+                        crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)
+                    })?;
+                    held.layout.check_count(header.blocks)?;
+                    MessageCandidate::Fields(header)
                 } else {
                     MessageCandidate::Sparse(self.value(held, &keys[i], standing, keys)?)
                 };
@@ -2188,6 +2241,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
                 let reader = &mut self.reader;
+                let headers = &mut self.headers;
                 let known = &mut self.stated_parents;
                 compose::message::<StoreError>(
                     &inputs,
@@ -2219,8 +2273,14 @@ impl<'c> CompositionWork<'_, 'c> {
                         if let Some(parents) = known.get(&key) {
                             return Ok(parents.clone());
                         }
-                        let parents =
-                            stated_parents(tx, reader, &mut ids.borrow_mut(), session, id)?;
+                        let parents = stated_parents(
+                            tx,
+                            reader,
+                            headers,
+                            &mut ids.borrow_mut(),
+                            session,
+                            id,
+                        )?;
                         known.insert(key, parents.clone());
                         Ok(parents)
                     },

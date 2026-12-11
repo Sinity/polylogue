@@ -61,6 +61,7 @@ pub struct WriterRecord {
     /// the write path is to keep in its decoded form instead.
     pub writer_decodes: u64,
     pub summary_decodes: u64,
+    pub message_reads: MessageReadWork,
     /// Session summary runs (folds) and the session rows they read: a run
     /// resumes from the session's saved state, so the rows read follow what
     /// changed, not the session's length.
@@ -106,6 +107,13 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     inserted_messages: 0,
     writer_decodes: 0,
     summary_decodes: 0,
+    message_reads: MessageReadWork {
+        header_decodes: 0,
+        header_hits: 0,
+        header_evictions: 0,
+        peak_header_charge: 0,
+        full_values: 0,
+    },
     folds: 0,
     fold_rows: 0,
     borrowed_folds: 0,
@@ -124,6 +132,31 @@ pub fn record() -> WriterRecord {
     *RECORD.locked()
 }
 
+/// Message content work during statement reduction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct MessageReadWork {
+    /// Header decodes attempted, including uncached claims.
+    pub header_decodes: u64,
+    pub header_hits: u64,
+    pub header_evictions: u64,
+    /// Highest estimated retained header memory within one composition pass.
+    pub peak_header_charge: u64,
+    /// Preparations of a full message value, including sparse alternatives.
+    pub full_values: u64,
+}
+
+pub(super) fn message_reads(work: MessageReadWork) {
+    if work != MessageReadWork::default() {
+        let mut record = RECORD.locked();
+        let stored = &mut record.message_reads;
+        stored.header_decodes += work.header_decodes;
+        stored.header_hits += work.header_hits;
+        stored.header_evictions += work.header_evictions;
+        stored.peak_header_charge = stored.peak_header_charge.max(work.peak_header_charge);
+        stored.full_values += work.full_values;
+    }
+}
+
 impl WriterRecord {
     /// One line for the log: totals and the figures per message the write
     /// path design predicts (statements, steps and pages per message).
@@ -135,7 +168,8 @@ impl WriterRecord {
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message), {} sessions composed whole; parse rows {:.3} s, compose {:.3} s, \
              commit {:.3} s; content groups decoded on the writer {} ({:.2} per message), \
-             for summaries {}; {} folds read {} session rows; \
+             for summaries {}; message headers {} decoded, {} reused, {} evicted, peak charge {} bytes; \
+             {} full message values prepared; {} folds read {} session rows; \
              {} borrowed folds read {} rows; \
              {} checkpoints copied {} pages in {:.3} s, {} stopped short by a reader, \
              {} truncations refused by a reader, largest log {} bytes, work held {:.3} s for the log; \
@@ -165,6 +199,11 @@ impl WriterRecord {
             self.writer_decodes,
             per(self.writer_decodes),
             self.summary_decodes,
+            self.message_reads.header_decodes,
+            self.message_reads.header_hits,
+            self.message_reads.header_evictions,
+            self.message_reads.peak_header_charge,
+            self.message_reads.full_values,
             self.folds,
             self.fold_rows,
             self.borrowed_folds,

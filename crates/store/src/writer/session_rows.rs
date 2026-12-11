@@ -125,7 +125,9 @@ pub(crate) fn compose(
     waiting: impl Fn(&str) -> bool,
 ) -> Result<(u64, u64)> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
-    work.run(touched, waiting)?;
+    let result = work.run(touched, waiting);
+    super::record::message_reads(work.headers.work);
+    result?;
     Ok((work.composed, work.written))
 }
 
@@ -289,6 +291,7 @@ struct CompositionWork<'a, 'c> {
     /// The parents each message's statements state, by shown session and
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
+    headers: messages::MessageHeaders,
     composed: u64,
     written: u64,
     reader: crate::content::Reader,
@@ -398,6 +401,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
+            headers: messages::MessageHeaders::default(),
             composed: 0,
             written: 0,
             reader: crate::content::Reader::with_group_cache(),
