@@ -365,8 +365,13 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
             Reference::Session(bound.session.clone()).to_string()
         };
     }
-    let references = reference_names(request);
-    let fixed = !references.is_empty();
+    // A single resolved reference is still a direct selector.
+    let fixed = matches!(request.references.as_deref(), Some([_, _, ..]));
+    let references = if fixed {
+        reference_names(request)
+    } else {
+        Vec::new()
+    };
     // A restart begins at the original selection even if the cursor was
     // issued from a seen mark.
     let mut again = step_from(request, None);
