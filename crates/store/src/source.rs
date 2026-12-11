@@ -86,6 +86,12 @@ pub(crate) fn attach_unopened(
     paths: &HomePaths,
     schema: ArchiveSchema,
 ) -> Result<()> {
+    // Request a device-cache flush for durable commits and before SQLite
+    // recycles a durable WAL frame. NORMAL writers sync after publishing.
+    if cfg!(target_os = "macos") {
+        conn.pragma_update(None, "fullfsync", true)?;
+        conn.pragma_update(None, "checkpoint_fullfsync", true)?;
+    }
     let path = schema.path(paths);
     let path = path
         .to_str()
