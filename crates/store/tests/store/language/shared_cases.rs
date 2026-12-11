@@ -740,6 +740,7 @@ fn shared_language_laws_run_through_product_compilation_and_keyset_pages() {
         end: "output_tokens".into(),
     };
     let mut cases = compiler_cases::cases(&vocabulary);
+    cases.extend(compiler_cases::prefix_cases(&vocabulary));
     cases.extend(compiler_cases::path_prefix_cases(&vocabulary, "cwd"));
     let failures = compiler_cases::check(&Product, &mut Execution::default(), &cases);
     assert!(failures.is_empty(), "{failures:#?}");
