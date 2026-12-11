@@ -891,21 +891,8 @@ fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, ca
             .clone()
             .or_else(|| selection.query_text())
             .ok_or_else(|| Failure::bad_request("pick needs a selection"))?;
-        let daemon = call.daemon;
-        crate::daemon::query::with_ranking(
-            &reader,
-            &daemon.warm,
-            &daemon.config,
-            call.invocation.allows_model_calls(),
-            |ranking_identity, near| {
-                crate::daemon::query::accepted_population(
-                    &reader,
-                    crate::daemon::query::QueryRequest::new(&text, call.context()?)
-                        .ranked(ranking_identity, near),
-                    selection,
-                )
-            },
-        )
+        let context = call.context()?;
+        crate::daemon::query::accepted_population(&reader, &text, &context, selection)
     })()
     .unwrap_or_else(|error: Failure| error.answer());
     let steps = match &mut answer.outcome {
