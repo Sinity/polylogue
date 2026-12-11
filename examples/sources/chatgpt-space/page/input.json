@@ -1,0 +1,31 @@
+{
+  "provider": "chatgpt-space",
+  "version": 1,
+  "responses": [
+    {
+      "tool": "read_page",
+      "arguments": {"page_id":"page_notebook","view":"editing"},
+      "structured_content": {
+        "metadata": {
+          "page_id": "page_notebook",
+          "title": "Notebook",
+          "drive_scope": "space",
+          "parent": {"page_id":"page_root","title":"Workspace"},
+          "position": "opaque_order",
+          "updated_at": "2026-01-02T00:00:00Z",
+          "current_sequence": 2,
+          "projection_through_sequence": 2,
+          "url": "https://chatgpt.com/space/page_notebook"
+        },
+        "content": {
+          "page_id": "page_notebook",
+          "schema_version": 1,
+          "title": "Notebook",
+          "title_hash": "title_version",
+          "through_sequence": 2,
+          "blocks": [{"id":"block_note","hash":"block_version","kind":"markdown","markdown":"A note with an [ordinary link](https://example.test/)."}]
+        }
+      }
+    }
+  ]
+}

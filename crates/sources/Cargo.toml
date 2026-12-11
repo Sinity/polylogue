@@ -19,6 +19,7 @@ thiserror.workspace = true
 base64.workspace = true
 percent-encoding.workspace = true
 blake3.workspace = true
+sha2 = "0.10"
 globset.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 

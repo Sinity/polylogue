@@ -586,27 +586,29 @@ fn write_documents(
     for (row, prepared) in step.output.documents.iter().zip(&step.prepared.documents) {
         let id = row.document.id.to_string();
         let time = row.document.source_time;
-        let stored: Option<(Option<i64>, String, Vec<u8>, String)> = tx
+        let stored: Option<(String, Vec<u8>, String, Vec<u8>)> = tx
             .prepare_cached(
-                "SELECT at,route,hash,text_keys FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
+                "SELECT route,hash,text_keys,body FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
             )?
             .query_row(params![chain.input_pk, chain.chain, id], |r| <(_, _, _, _)>::try_from(r))
             .optional()?;
         // A chain that holds the document twice keeps the parse the
         // document choice prefers between them.
-        if let Some((stored_time, stored_route, stored_hash, _)) = &stored {
+        if let Some((stored_route, stored_hash, _, body)) = &stored {
             let stored_route = Route::from_name(stored_route)
                 .ok_or_else(|| StoreError::stored(0, "unknown stored route"))?;
-            let stored_time = stored_time.and_then(Timestamp::from_unix_ms);
+            let order = document_source_order(body)?;
             let parses = [
                 compose::DocumentParse {
                     input: chain.input,
-                    time: stored_time,
+                    source_sequence: order.source_sequence,
+                    time: order.source_time,
                     route: stored_route,
                     hash: stored_hash,
                 },
                 compose::DocumentParse {
                     input: chain.input,
+                    source_sequence: row.document.source_sequence,
                     time,
                     route: chain.route,
                     hash: &prepared.hash,
@@ -617,7 +619,7 @@ fn write_documents(
             }
         }
         let text_keys = resolve_text_keys(tx, &prepared.texts, &step.prepared.texts)?;
-        if let Some((_, _, _, old)) = &stored
+        if let Some((_, _, old, _)) = &stored
             && *old != text_keys
         {
             release_text_keys(touched, old)?;
@@ -782,6 +784,18 @@ pub(crate) fn placed(
             data_length: piece.data_length.map(|n| n as i64),
         })
         .collect()
+}
+
+/// The index columns store milliseconds. Version choice uses the exact
+/// source time and sequence carried in the packed document.
+#[derive(Default, serde::Deserialize)]
+pub(super) struct DocumentSourceOrder {
+    pub(super) source_time: Option<Timestamp>,
+    pub(super) source_sequence: Option<u64>,
+}
+
+pub(super) fn document_source_order(body: &[u8]) -> Result<DocumentSourceOrder> {
+    crate::encoding::unpack_json(body)
 }
 
 /// A document parse's body, with its texts restored.

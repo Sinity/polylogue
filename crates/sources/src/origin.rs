@@ -1058,6 +1058,18 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..IMPORTED
     },
     OriginSpec {
+        name: crate::chatgpt_space::ORIGIN,
+        parts: parts!(crate::chatgpt_space::PART, crate::inline_bytes::PART),
+        recognize: crate::chatgpt_space::recognize,
+        open: crate::chatgpt_space::open,
+        import: Import {
+            alone: StandaloneRule::Structure("ChatGPT Space evidence capture"),
+            member: None,
+            holds_package: |_| false,
+        },
+        ..IMPORTED
+    },
+    OriginSpec {
         import: Import {
             alone: StandaloneRule::Structure("claude.ai conversation"),
             member: Some(Member {

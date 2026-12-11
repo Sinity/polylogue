@@ -15,6 +15,7 @@ pub mod antigravity;
 pub mod browser_capture;
 pub mod chain_names;
 pub mod chatgpt;
+pub(crate) mod chatgpt_space;
 pub(crate) mod claude_ai;
 pub mod claude_code;
 pub mod codex;
