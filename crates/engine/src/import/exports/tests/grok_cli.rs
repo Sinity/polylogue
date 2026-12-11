@@ -56,9 +56,27 @@ fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
                     },
                 )
                 .unwrap();
-            assert_eq!(report.refused.len(), 1, "{report:?}");
-            assert_eq!(report.refused[0].path, paths[4]);
-            assert!(report.imported.contains(&paths[3]), "{report:?}");
+            let classification = |path: &std::path::Path| {
+                report
+                    .members
+                    .iter()
+                    .find(|member| member.path == path)
+                    .and_then(|member| member.origin.as_deref())
+            };
+            for path in &paths[..4] {
+                assert!(report.imported.contains(path), "{report:?}");
+                assert_eq!(classification(path), Some("grok-cli"), "{path:?}");
+            }
+            let foreign = &paths[4];
+            if named {
+                assert_eq!(report.refused.len(), 1, "{report:?}");
+                assert_eq!(&report.refused[0].path, foreign);
+                assert!(!report.imported.contains(foreign), "{report:?}");
+            } else {
+                assert!(report.refused.is_empty(), "{report:?}");
+                assert!(report.imported.contains(foreign), "{report:?}");
+                assert_eq!(classification(foreign), Some("pi"));
+            }
             assert!(report.work.errors.is_empty(), "{report:?}");
             assert_eq!(report.record_outcomes.len(), 2, "{report:?}");
             let outcome = |path: &std::path::Path| {
@@ -77,6 +95,8 @@ fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
         }
 
         let reader = e.reads.reader().unwrap();
+        let foreign = polylogue_model::SessionId::parse("grok-cli:foreign").unwrap();
+        assert!(reader.session(&foreign).unwrap().is_none());
         for (id, expected) in [
             ("damaged", "recovered question"),
             ("reordered", long_prompt.as_str()),
