@@ -89,10 +89,12 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
         archive.write(session, vec![message]);
     };
     write(&mut archive, FIRST);
-    let text = "sessions where id:7ea43";
+    let text = "sessions where id:claude-code:7ea43";
     let fields = ["id".to_owned()];
     let mut ask = ask(text);
     ask.fields = &fields;
+    let listed = run_q(&archive, ask.clone()).unwrap();
+    assert_eq!(listed["rows"], json!([{ "id": FIRST }]));
     let (retained, references) = {
         let pool = archive.reads().unwrap();
         let reader = pool.reader().unwrap();
