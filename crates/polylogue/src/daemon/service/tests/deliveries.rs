@@ -520,6 +520,7 @@ fn undelivered_brief_does_not_move_the_changes_since_point() {
 #[test]
 fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
+    use polylogue_store::fault::{self, Action};
     use polylogue_store::writer::{DispatchStage, SubmitOutcome};
     let d = daemon_with_a_project();
     let at = polylogue_model::Timestamp::from_unix_ms(1_800_000_000_000).unwrap();
@@ -570,21 +571,47 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
             .contains("the otter release needs release notes")
     );
     delivered(&d, &startup);
-    pause.release();
-    delivery_pause.wait().unwrap();
-    note.recv().unwrap().unwrap();
-    let resume = brief("brief-after-note-commit", StartSource::Resume);
-    delivered(&d, &resume);
-    let compact = brief("brief-after-delivered-resume", StartSource::Compact);
-    assert!(
-        compact["prepared"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Nothing changed.")
-    );
-    assert_eq!(compact["prepared"]["refs"], serde_json::json!([]));
+    // Hold the optional directory scope refresh as well. Neither this lock
+    // nor the held writer may hide the authored note or its queued receipt.
+    fault::arm("scope_index.apply", "", Action::Hold, 0, 1);
+    let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pause.release();
+        delivery_pause.wait().unwrap();
+        let note = note.recv().unwrap().unwrap();
+        fault::wait_held();
+        let resume = brief("brief-after-note-commit", StartSource::Resume);
+        delivered(&d, &resume);
+        let compact = brief("brief-after-delivered-resume", StartSource::Compact);
+        (note.position.authored, resume, compact)
+    }));
+    fault::release();
     delivery_pause.release();
     held.join().unwrap();
+    let (note_position, resume, compact) = observed.unwrap();
+    let recorded_through = |reply: &serde_json::Value| {
+        reply["record"]["read_position"]["authored"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(recorded_through(&startup) < note_position);
+    assert!(recorded_through(&resume) >= note_position);
+    let compact_text = compact["prepared"]["text"].as_str().unwrap();
+    assert!(
+        compact_text.contains("Changes since your last brief at"),
+        "{compact_text}"
+    );
+    assert!(
+        !compact_text.contains("the otter release needs release notes"),
+        "{compact_text}"
+    );
+    assert_eq!(compact["prepared"]["refs"], serde_json::json!([]));
+    assert_eq!(
+        compact["prepared"]["left_out"],
+        serde_json::json!([{
+            "item": "live sessions, open Beads, recent sessions",
+            "reason": "not available (scope index has not loaded); check `polylogue status`",
+        }])
+    );
     let text = resume["prepared"]["text"].as_str().unwrap();
     assert!(
         text.contains("the otter release needs release notes"),
