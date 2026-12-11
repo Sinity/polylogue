@@ -388,62 +388,120 @@ fn evidence(
         document.blocks.push(Block::Text { text: diff.into() });
     }
     if tool == "read_page_reference" && coverage != "provider_refusal" {
-        if !page.response.is_null()
-            && (page.requested_page().is_none()
-                || page.requested_page() != page.native_page()
-                || page.args.str("reference").is_none()
-                || page.args.str("reference") != page.response.str("reference"))
-        {
-            document.metadata["payload_coverage"] = "reference_identity_mismatch".into();
-        } else if let Some(text) = page.response.str("text") {
-            match page.response.str("text_representation") {
-                Some("source") => match source_attachment(page.response, text, sink) {
-                    Ok(attachment) => {
-                        document.metadata["payload_coverage"] =
-                            if page.response.str("sha256").is_some() {
-                                "verified_source_bytes"
-                            } else {
-                                "declared_source_bytes"
-                            }
-                            .into();
-                        document.blocks.push(Block::Other {
-                            type_name: "chatgpt_reference_source".into(),
-                            data: serde_json::json!({"text": text}),
-                        });
-                        document.blocks.push(Block::File(attachment));
-                    }
-                    Err(reason) => {
-                        document.metadata["payload_coverage"] = reason.into();
-                    }
-                },
-                _ => {
-                    document.metadata["payload_coverage"] = "supplied_text".into();
-                    document.blocks.push(Block::Text { text: text.into() });
-                }
-            }
-        } else {
-            let blocks = reference_blocks(record, sink);
-            if !blocks.is_empty() {
-                document.metadata["payload_coverage"] = "mcp_content".into();
-                document.blocks.extend(blocks);
-            }
-        }
+        let coverage = reference_evidence(record, page, &mut document.blocks, sink);
+        document.metadata["payload_coverage"] = coverage.into();
     }
     Ok(document)
 }
 
-fn source_attachment(
-    response: &Json,
-    text: &str,
+fn reference_evidence(
+    record: &Json,
+    page: &PageRead<'_>,
+    blocks: &mut Vec<Block>,
     sink: &mut Sink<'_>,
-) -> Result<Attachment, &'static str> {
-    let bytes = text.as_bytes();
+) -> &'static str {
+    let response = page.response;
+    if !response.is_null()
+        && (page.requested_page().is_none()
+            || page.requested_page() != page.native_page()
+            || page.args.str("reference").is_none()
+            || page.args.str("reference") != response.str("reference"))
+    {
+        return "reference_identity_mismatch";
+    }
+    let source_coverage = if response.str("sha256").is_some() {
+        "verified_source_bytes"
+    } else {
+        "declared_source_bytes"
+    };
+    if let Some(text) = response.str("text") {
+        if response.str("text_representation") != Some("source") {
+            blocks.push(Block::Text { text: text.into() });
+            return "supplied_text";
+        }
+        if let Err(reason) = verify_source_bytes(response, text.as_bytes(), true) {
+            return reason;
+        }
+        blocks.push(Block::Other {
+            type_name: "chatgpt_reference_source".into(),
+            data: serde_json::json!({"text": text}),
+        });
+        // The actual MIME type remains in the evidence. The captured HTML
+        // is a stored file and an inert source block.
+        let attachment = source_attachment(response, text.as_bytes().to_vec(), None, sink);
+        blocks.push(Block::File(attachment));
+        return source_coverage;
+    }
+    if response.str("kind") == Some("image") {
+        match image_source(record, response, sink) {
+            Ok(Some(block)) => {
+                blocks.push(block);
+                return source_coverage;
+            }
+            Err(reason) => return reason,
+            Ok(None) => {}
+        }
+    }
+    let observed = reference_blocks(record, sink);
+    if observed.is_empty() {
+        "metadata_only"
+    } else {
+        blocks.extend(observed);
+        "mcp_content"
+    }
+}
+
+fn image_source(
+    record: &Json,
+    response: &Json,
+    sink: &mut Sink<'_>,
+) -> Result<Option<Block>, &'static str> {
+    let mut images = record
+        .get("content")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.str("type") == Some("image"));
+    let Some(image) = images.next() else {
+        return Ok(None);
+    };
+    if images.next().is_some() {
+        return Err("ambiguous_source_image");
+    }
+    let mime = image.str("mimeType").ok_or("source_type_missing")?;
+    if response
+        .str("mime_type")
+        .is_some_and(|claimed| claimed != mime)
+    {
+        return Err("source_type_mismatch");
+    }
+    let bytes =
+        crate::inline_bytes::decode_bytes(image.str("data")).map_err(|_| "invalid_source_bytes")?;
+    verify_source_bytes(response, &bytes, false)?;
+    let inline = inline_image_type(mime).then_some(mime);
+    let attachment = source_attachment(response, bytes, inline, sink);
+    Ok(Some(if inline.is_some() {
+        Block::Image(attachment)
+    } else {
+        Block::File(attachment)
+    }))
+}
+
+fn inline_image_type(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/bmp"
+    )
+}
+
+fn verify_source_bytes(response: &Json, bytes: &[u8], text: bool) -> Result<(), &'static str> {
     let size = bytes.len() as u64;
-    if ["byte_size", "text_byte_size"].iter().any(|field| {
+    let wrong_size = |field| {
         response
-            .get(*field)
+            .get(field)
             .is_some_and(|value| !value.is_null() && value.as_u64() != Some(size))
-    }) {
+    };
+    if wrong_size("byte_size") || text && wrong_size("text_byte_size") {
         return Err("source_size_mismatch");
     }
     if let Some(digest) = response.get("sha256").filter(|value| !value.is_null())
@@ -453,12 +511,19 @@ fn source_attachment(
     {
         return Err("source_digest_mismatch");
     }
+    Ok(())
+}
+
+fn source_attachment(
+    response: &Json,
+    bytes: Vec<u8>,
+    inline_mime: Option<&str>,
+    sink: &mut Sink<'_>,
+) -> Attachment {
     let reference = response.str("reference").map(str::to_owned);
     let mut attachment = Attachment {
         name: reference.clone(),
-        // Keep the original MIME type in the evidence. A captured Page's
-        // HTML is a stored file and an inert source block.
-        media_type: Some("application/octet-stream".into()),
+        media_type: Some(inline_mime.unwrap_or("application/octet-stream").into()),
         size: None,
         blob: None,
         failure: None,
@@ -466,8 +531,8 @@ fn source_attachment(
         source_id: reference,
         direction: AttachmentDirection::Unknown,
     };
-    crate::inline_bytes::attach(&mut attachment, Ok(bytes.to_vec()), &mut sink.out.blobs);
-    Ok(attachment)
+    crate::inline_bytes::attach(&mut attachment, Ok(bytes), &mut sink.out.blobs);
+    attachment
 }
 
 fn reference_blocks(record: &Json, sink: &mut Sink<'_>) -> Vec<Block> {
@@ -489,10 +554,7 @@ fn reference_blocks(record: &Json, sink: &mut Sink<'_>) -> Vec<Block> {
                 _ => return None,
             };
             let data = body.str(field)?;
-            let inline_image = !resource
-                && body
-                    .str("mimeType")
-                    .is_some_and(|mime| mime.starts_with("image/") && mime != "image/svg+xml");
+            let inline_image = !resource && body.str("mimeType").is_some_and(inline_image_type);
             let mut attachment = Attachment {
                 name: None,
                 media_type: Some(if inline_image {

@@ -292,6 +292,8 @@ An extracted Office or PDF text response supplies text only. Retain the
 reference metadata and raw capture even if the provider withholds the
 original, or if the supplied bytes fail an integrity check. Captured MCP
 image and resource bodies can supply decoded bytes as distinct MCP evidence.
+The single image body in a native reference reply is checked against the
+same reference's reported integrity metadata before it becomes source bytes.
 Widget state and original native artifact files require their own returned
 evidence. A source HTML response alone does not establish them. Read the
 ordinary response document or use its raw record to recover the checked

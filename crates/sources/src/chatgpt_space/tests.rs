@@ -173,3 +173,47 @@ fn references_keep_verified_source_bytes_but_extracted_text_is_only_an_observati
     );
     assert!(rows[3].document.blocks.is_empty());
 }
+
+#[test]
+fn image_reference_requires_matching_mcp_bytes_and_native_integrity_evidence() {
+    let data = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAA",
+        "AAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    );
+    let bytes = crate::inline_bytes::decode_bytes(Some(data)).unwrap();
+    let matching = json!({
+        "tool": "read_page_reference",
+        "arguments": {"page_id":"page_neutral","reference":"file:pixel"},
+        "structured_content": {
+            "page_id":"page_neutral","reference":"file:pixel","mime_type":"image/png",
+            "kind":"image","text":null,"byte_size":bytes.len(),
+            "sha256":hex::encode(Sha256::digest(&bytes))
+        },
+        "content": [{"type":"image","mimeType":"image/png","data":data}]
+    });
+    let mut wrong_size = matching.clone();
+    wrong_size["structured_content"]["byte_size"] = (bytes.len() + 1).into();
+    let mut wrong_digest = matching.clone();
+    wrong_digest["structured_content"]["sha256"] = "not-a-digest".into();
+    let (_, step) = capture(&[matching, wrong_size, wrong_digest]);
+    assert_eq!(step.output.blobs.len(), 1);
+    assert_eq!(step.output.blobs[0].bytes, bytes);
+    let rows = &step.output.documents;
+    assert_eq!(
+        rows[0].document.metadata["payload_coverage"],
+        "verified_source_bytes"
+    );
+    assert!(
+        matches!(&rows[0].document.blocks[..], [Block::Image(attachment)]
+        if attachment.blob == Some(BlobHash::of(&bytes)))
+    );
+    assert_eq!(
+        rows[1].document.metadata["payload_coverage"],
+        "source_size_mismatch"
+    );
+    assert_eq!(
+        rows[2].document.metadata["payload_coverage"],
+        "source_digest_mismatch"
+    );
+    assert!(rows[1..].iter().all(|row| row.document.blocks.is_empty()));
+}
