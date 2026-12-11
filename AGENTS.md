@@ -21,6 +21,10 @@ every unimplemented design as a prerequisite or every discovery as a task.
   interruption. Do not add repair or reconciliation subsystems.
   `docs/archive.md` owns the actual storage contract. Existing file and
   transaction boundaries may be reconsidered on evidence, not by fiat.
+- Keep semantic rules and authority independent of physical execution.
+  Incremental updates and bulk construction use the same retained facts
+  and deterministic composition rules, with one native publication fence.
+  Prove the affected dependencies before reusing derived results.
 - Sessions and lineage use recorded relationships; compactions are context
   boundaries. Authorship follows actual source/channel evidence, not an
   arbitrary caller field. Keep missing, unknown, unavailable and encrypted
