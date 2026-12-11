@@ -489,6 +489,80 @@ struct Walk {
     lines: u64,
 }
 
+struct Fragment {
+    hash: String,
+    total: u64,
+    until: u64,
+    text: String,
+}
+
+/// Fragment text is an encoded item, so structured exclusions cannot reach
+/// its cursor and request ID until the complete item has been decoded.
+fn page_content(page: &Value, pending: &mut Option<Fragment>) -> Result<Value, String> {
+    let mut page = content(page);
+    let items = page["items"]
+        .as_array_mut()
+        .ok_or("reading page has no items")?;
+    for item in items {
+        let Some(part) = item
+            .get_mut("kind")
+            .filter(|kind| kind["kind"] == "fragment")
+        else {
+            if pending.is_some() {
+                return Err("reading fragment interrupted by a new item".into());
+            }
+            continue;
+        };
+        let hash = part["position"]["item_hash"]
+            .as_str()
+            .ok_or("reading fragment has no item hash")?;
+        let from = part["position"]["character"]
+            .as_u64()
+            .ok_or("reading fragment has no starting character")?;
+        let until = part["until"]
+            .as_u64()
+            .ok_or("reading fragment has no end")?;
+        let total = part["total"]
+            .as_u64()
+            .ok_or("reading fragment has no total")?;
+        let text = part["text"]
+            .as_str()
+            .ok_or("reading fragment has no text")?;
+        let fragment = pending.get_or_insert_with(|| Fragment {
+            hash: hash.to_owned(),
+            total,
+            until: 0,
+            text: String::new(),
+        });
+        if hash != fragment.hash
+            || total != fragment.total
+            || from != fragment.until
+            || until <= from
+            || until > total
+            || until - from != text.chars().count() as u64
+        {
+            return Err("reading fragments do not cover one item in order".into());
+        }
+        fragment.text.push_str(text);
+        fragment.until = until;
+
+        let normalized = if until == total {
+            let fragment = pending.take().expect("finished fragment");
+            if blake3::hash(fragment.text.as_bytes()).to_hex().as_str() != fragment.hash {
+                return Err("reading fragment bytes do not match the item hash".into());
+            }
+            let item = serde_json::from_str(&fragment.text)
+                .map_err(|error| format!("invalid reading fragment item: {error}"))?;
+            json!(digest(&content(&item)))
+        } else {
+            Value::Null
+        };
+        part["position"]["item_hash"] = Value::Null;
+        part["text"] = normalized;
+    }
+    Ok(page)
+}
+
 fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, String> {
     let mut walk = Walk {
         pages: Vec::new(),
@@ -497,6 +571,7 @@ fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, St
     };
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
+    let mut pending = None;
     loop {
         let mut args = vec![
             reference.to_owned(),
@@ -526,7 +601,9 @@ fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, St
             .pointer("/value/reply/steps/0/outcome/reply/reply/document")
             .ok_or_else(|| format!("reading {reference} returned no page: {envelope}"))?;
         walk.lines += page["footer"]["shown"].as_u64().unwrap_or(0);
-        walk.pages.push(digest(&content(page)));
+        let page_content = page_content(page, &mut pending)
+            .map_err(|error| format!("reading {reference}: {error}"))?;
+        walk.pages.push(digest(&page_content));
         walk.cursors.push(cursor.clone());
         cursor = match &page["footer"]["next"] {
             Value::Null => None,
@@ -538,6 +615,9 @@ fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, St
             ),
         };
         if cursor.is_none() {
+            if pending.is_some() {
+                return Err(format!("reading {reference} ended within a fragment"));
+            }
             return Ok(walk);
         }
     }
@@ -875,6 +955,9 @@ pub(super) fn run(
         Err(format!("{different} reader answers differ"))
     }
 }
+
+#[cfg(test)]
+mod fragment_tests;
 
 #[cfg(test)]
 mod tests {
