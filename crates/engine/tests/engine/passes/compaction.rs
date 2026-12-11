@@ -123,6 +123,7 @@ fn compaction_kept_ids_and_ranges_reach_context() {
             start: 0,
             end: entries.len(),
             inherited: false,
+            inherited_branch: None,
             joined_by: None,
         }];
         let context = context_at(

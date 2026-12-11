@@ -711,6 +711,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
         start: 0,
         end: index.entries.len(),
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     }];
     let mut meters = Vec::new();
