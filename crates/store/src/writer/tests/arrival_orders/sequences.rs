@@ -24,6 +24,63 @@ fn blocks(name: &str, ordinals: &[u64]) -> Turn {
     turn(name, None, Body::Blocks(ordinals.to_vec()))
 }
 
+#[test]
+fn a_late_ancestor_changes_the_credited_parent_of_an_existing_message() {
+    let in_copy = |name, route, turns| Input {
+        session: "c",
+        ..input(name, route, turns)
+    };
+    let world = World {
+        inputs: vec![
+            in_copy(
+                "a",
+                Route::Live,
+                vec![Part {
+                    turns: vec![Turn {
+                        parent: Some(false),
+                        ..turn("t1", None, Body::Text(0))
+                    }],
+                    ..Part::default()
+                }],
+            ),
+            in_copy(
+                "b",
+                Route::Capture,
+                vec![stating(vec![Turn {
+                    parent: Some(true),
+                    ..turn("t2", Some(1_000), Body::Text(0))
+                }])],
+            ),
+            in_copy(
+                "x",
+                Route::Export,
+                vec![Part {
+                    turns: vec![
+                        turn("t0", Some(2_000), Body::Text(1)),
+                        Turn {
+                            parent: Some(false),
+                            ..turn("t2", None, Body::Text(0))
+                        },
+                    ],
+                    ..Part::default()
+                }],
+            ),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(&world, &[vec![part(2, 0), part(1, 0), part(0, 0)]]);
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.parent_id, i.id AS content, p.route AS parent_route
+             FROM message m JOIN input_key i ON i.pk=m.input_pk
+             JOIN message_route r ON r.message_pk=m.pk AND r.field_group='parent'
+             JOIN input_key p ON p.pk=r.input_pk WHERE m.id='claude-code:c~t2'",
+        ),
+        [json!({"parent_id":"claude-code:c~t1","content":"b","parent_route":"export"})]
+    );
+}
+
 /// Two sources each hold one block of a message, and the blocks have no
 /// words: the union shows both blocks, in either order and whether or not
 /// the first was composed before the second arrived.

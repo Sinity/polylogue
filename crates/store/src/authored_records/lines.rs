@@ -69,21 +69,35 @@ pub(crate) fn require_independent(conn: &Connection, request: &UserRequest) -> R
         && let Some(parent) = stored_request(conn, &step.line)?
         && let Some(declared) = declared_step(&parent.request.write, step.ordinal)
     {
-        // Live controls have their own delivery receipt at the step ID.
-        use polylogue_model::delivery::Control;
-        let control = match &request.write {
-            UserWrite::Deliver(delivery) => delivery.control.as_ref(),
-            _ => None,
+        // A live act can own the step ID through its delivery or chat journal.
+        use polylogue_model::delivery::{Control, DeliveryEvent, DeliverySender};
+        let verb = declared["verb"].as_str();
+        let owns_effect = match &request.write {
+            UserWrite::Deliver(delivery) => {
+                delivery.sender == DeliverySender::Act
+                    && match (verb, delivery.event, delivery.control.as_ref()) {
+                        (Some("answer"), DeliveryEvent::Control, Some(Control::Answer { .. }))
+                        | (Some("interrupt"), DeliveryEvent::Control, Some(Control::Interrupt)) => {
+                            true
+                        }
+                        (Some("resume"), DeliveryEvent::FirstTurn, None) => {
+                            declared["in"].is_string()
+                        }
+                        (Some("send"), DeliveryEvent::FirstTurn, None) => delivery
+                            .refs
+                            .first()
+                            .is_some_and(|target| target.starts_with("role:")),
+                        _ => false,
+                    }
+            }
+            UserWrite::ChatDecideConversation { .. } => verb == Some("answer"),
+            _ => false,
         };
-        let owns_control = local
+        let owns_act = local
             && request.machine == parent.request.machine
             && request.authorship == parent.request.authorship
-            && matches!(
-                (declared["verb"].as_str(), control),
-                (Some("answer"), Some(Control::Answer { .. }))
-                    | (Some("interrupt"), Some(Control::Interrupt))
-            );
-        if !owns_control {
+            && owns_effect;
+        if !owns_act {
             return Err(StoreError::Conflict(request.id.clone()));
         }
     }
