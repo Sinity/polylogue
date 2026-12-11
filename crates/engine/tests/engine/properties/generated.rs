@@ -187,26 +187,65 @@ fn search_index(w: &ClaudeHome) -> Vec<serde_json::Value> {
     out
 }
 
-/// Row count of every archive.db table.
-fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
+struct ArchiveInventory {
+    commit: i64,
+    rows: Vec<(String, i64)>,
+}
+
+/// The input archive cut and row count of every table at that cut.
+fn archive_inventory(w: &ClaudeHome) -> ArchiveInventory {
     let pool = w.reads();
     let r = pool.reader().unwrap();
-    r.query(
-        "SELECT name FROM inputs.sqlite_master WHERE type = 'table' ORDER BY name",
-        &[],
-    )
-    .unwrap()
-    .iter()
-    .map(|row| {
-        let name = row["name"].as_str().unwrap().to_owned();
-        let n = r
-            .query(&format!("SELECT COUNT(*) AS n FROM inputs.\"{name}\""), &[])
-            .unwrap()[0]["n"]
-            .as_i64()
-            .unwrap();
-        (name, n)
-    })
-    .collect()
+    let commit = r
+        .query(
+            "SELECT CAST(value AS INTEGER) AS n FROM inputs.meta WHERE key = 'commit_number'",
+            &[],
+        )
+        .unwrap()[0]["n"]
+        .as_i64()
+        .unwrap();
+    let rows = r
+        .query(
+            "SELECT name FROM inputs.sqlite_master WHERE type = 'table' ORDER BY name",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let name = row["name"].as_str().unwrap().to_owned();
+            let n = r
+                .query(&format!("SELECT COUNT(*) AS n FROM inputs.\"{name}\""), &[])
+                .unwrap()[0]["n"]
+                .as_i64()
+                .unwrap();
+            (name, n)
+        })
+        .collect();
+    ArchiveInventory { commit, rows }
+}
+
+fn check_rebuild_archive(
+    before: ArchiveInventory,
+    after: ArchiveInventory,
+    removed: usize,
+) -> proptest::test_runner::TestCaseResult {
+    let removed = removed as i64;
+    let commits = after.commit - before.commit;
+    // File disappearance records one observation per file and a native
+    // identity for each committing group. A derived rebuild alone does
+    // not advance the archive.
+    prop_assert!((0..=removed).contains(&commits));
+    prop_assert_eq!(commits == 0, removed == 0);
+    let mut expected = before.rows;
+    for (table, count) in &mut expected {
+        *count += match table.as_str() {
+            "observation" => removed,
+            "commit_identity" => commits,
+            _ => 0,
+        };
+    }
+    prop_assert_eq!(after.rows, expected);
+    Ok(())
 }
 
 /// Marks the index as written by a build whose rule for `group` was
@@ -453,7 +492,7 @@ proptest! {
         let c = corpus(&s);
         let w = run_all_at_once(&c);
         let before = view(&w);
-        let archive_rows = archive_row_counts(&w);
+        let archive = archive_inventory(&w);
         if files_gone {
             for (name, _) in &c.files {
                 fs::remove_file(w.file(name)).unwrap();
@@ -464,16 +503,8 @@ proptest! {
         prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         drop((e, lock));
         prop_assert_eq!(&view(&w), &before);
-        // A deleted provider file is observed gone once; the rebuild itself
-        // adds nothing.
-        let expected: Vec<(String, i64)> = archive_rows
-            .into_iter()
-            .map(|(table, n)| {
-                let gone = if files_gone && table == "observation" { c.files.len() as i64 } else { 0 };
-                (table, n + gone)
-            })
-            .collect();
-        prop_assert_eq!(archive_row_counts(&w), expected);
+        let removed = if files_gone { c.files.len() } else { 0 };
+        check_rebuild_archive(archive, archive_inventory(&w), removed)?;
     }
 
     /// Every record is stored once however many files copy it; a resumed
