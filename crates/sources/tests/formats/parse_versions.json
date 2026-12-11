@@ -84,11 +84,11 @@
     "3ce041d6cd908e0218919f480574b878589344270fab2f4ce36d6ed419278b0f"
   ],
   "hermes": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=2,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=3,row-dump=1",
     "a9ccd659130f9b2b17263e4c033a742b8eef034dee76ae846b16ccff19428865"
   ],
   "hermes-snapshot": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=2,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=3,row-dump=1",
     "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
   ],
   "hook-spool": [
@@ -96,7 +96,7 @@
     "d82ab1c3251ced5009f805d099b484013baf2579e01074f99ed9f067471499c2"
   ],
   "llm": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,datasette-llm=1,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,datasette-llm=2,row-dump=1",
     "5c07416ff02e245ebeb5fa63f0e5d7ed1b970c923a2d21f2c2e40e68471d6ccb"
   ],
   "openai-chat": [
