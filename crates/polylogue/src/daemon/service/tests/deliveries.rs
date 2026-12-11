@@ -420,6 +420,46 @@ fn other_delivery(d: &test_daemon::TestDaemon, event: polylogue_model::DeliveryE
 }
 
 #[test]
+fn a_note_can_reply_to_a_first_turn_delivery() {
+    let d = test_daemon::start("delivery reply");
+    let id = other_delivery(&d, polylogue_model::DeliveryEvent::FirstTurn);
+    let target = format!("delivery:{id}");
+    let note = |role: &str| {
+        crate::test_daemon::Call::new(
+            "rows",
+            serde_json::json!({
+                "selection": "page:fixture",
+                "steps": [{"verb": "note", "text": "Acknowledged", (role): [target]}],
+            }),
+        )
+        .by_operator()
+        .answer(&d.daemon)
+    };
+    crate::test_answers::step(note("replies_to"));
+    let list = |reference: &str| {
+        crate::test_answers::listing(
+            crate::test_daemon::Call::new(
+                "rows",
+                serde_json::json!({
+                    "selection": format!("annotations where links_to:{reference}")
+                }),
+            )
+            .answer(&d.daemon),
+        )
+        .value()
+        .unwrap()["count"]
+            .clone()
+    };
+    assert_eq!(list(&target), 1);
+    assert_eq!(list("delivery:unrelated"), 0);
+    assert!(
+        crate::test_answers::refusal(note("supports"))
+            .message
+            .contains("cannot name")
+    );
+}
+
+#[test]
 fn takeover_delivery_does_not_move_the_changes_since_point() {
     let d = daemon_with_a_project();
     let startup = brief(

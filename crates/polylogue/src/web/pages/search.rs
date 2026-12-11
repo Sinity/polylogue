@@ -116,15 +116,18 @@ pub fn search(query: &str, data: &Value, paging: &Paging, report: &str, command:
             if data["ranked"] == true {
                 body.push_str("Ordered by relevance. ");
             }
-            // The reasons for these rows are the same request with `why`.
             if !paging.why {
-                let explained = Paging {
-                    why: true,
-                    ..paging.clone()
+                // Listing cursors are issued for one value of `why`.
+                let label = if paging.cursor.is_some() {
+                    "Explain from the first page"
+                } else {
+                    "Explain these rows"
                 };
+                let mut explained = paging.at(None);
+                explained.why = true;
                 let _ = write!(
                     body,
-                    "<a href=\"{}\">Explain these rows</a>",
+                    "<a href=\"{}\">{label}</a>",
                     esc(&explained.url(query))
                 );
             }

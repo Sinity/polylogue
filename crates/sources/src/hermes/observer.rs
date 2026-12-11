@@ -3,8 +3,8 @@
 
 use super::{Event, Json, Parse, Sink};
 use crate::RecordOutcome;
-use crate::export::scan_row_dump;
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{decode_row_dump_line, scan_row_dump};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use polylogue_model::JsonExt;
@@ -107,7 +107,7 @@ impl ExportParser for Atof {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let value = decode_row_dump_line(bytes)?;
         if value.str("atof_version") != Some("0.1") {
             sink.records.record(
                 "atof",

@@ -426,6 +426,13 @@ pub(crate) fn capture_selection(
         ExecutionPresentation::Query,
         accepted,
     )?;
+    if prepared.program().uses_search_postings() {
+        page::bind_search_position(&mut binding.replay.context, reader, false, false)?;
+    }
+    let current = history
+        .map(|call| call.daemon.missing(reader))
+        .transpose()?
+        .is_none_or(|missing| !polylogue_model::missing::degrades(&missing));
     binding
         .replay
         .context
@@ -489,7 +496,7 @@ pub(crate) fn capture_selection(
             Some(CapturedRows { rows, identities }),
         )?;
         let count = (!measure).then_some(saved.rows.len() as u64);
-        let exact = count.is_some() && prepared.program().incomplete.is_empty();
+        let exact = count.is_some() && current && prepared.program().incomplete.is_empty();
         if derived || references.as_ref().is_none_or(Vec::is_empty) {
             retained.relation = Some(serde_json::to_value(saved).map_err(Failure::internal)?);
         } else if let Some(matches) = saved.matches {
@@ -541,6 +548,7 @@ pub(crate) fn accepted_population(
         shape: saved.shape,
         columns: saved.columns,
         count: Some(rows.len() as u64),
+        count_exact: None,
         rows,
         references: selected.resolved.clone(),
         short_references: None,
@@ -734,7 +742,7 @@ impl QueryAnswer {
         }
     }
 
-    fn count_deferred(&mut self, note: String) {
+    fn count_note(&mut self, note: String) {
         if let crate::protocol::query::Answer::Rows(rows) = &mut self.value {
             rows.notes.push(note.clone());
         }
@@ -750,6 +758,8 @@ const COUNT_MOMENT: std::time::Duration = std::time::Duration::from_millis(25);
 pub struct PreparedQuery<'read, 'pool> {
     reader: &'read Reader<'pool>,
     answer: QueryAnswer,
+    query_id: query_language::identity::QueryId,
+    here: Option<polylogue_model::query_objects::HereScope>,
     count_program: Option<Program>,
     /// The program whose explanation counts `--why` asked for.
     why_program: Option<Program>,
@@ -799,6 +809,7 @@ impl PreparedQuery<'_, '_> {
             count_program,
             why_program,
             similarity,
+            ..
         } = self;
         if let Some(program) = &why_program {
             explain_counts(reader, program, similarity.as_ref(), &mut answer)?;
@@ -832,7 +843,7 @@ impl PreparedQuery<'_, '_> {
                 crate::protocol::query::Answer::Measure(_) => {}
             }
         } else {
-            answer.count_deferred(format!(
+            answer.count_note(format!(
                 "count deferred; run the exact count without a deadline: polylogue {} --deadline none",
                 polylogue_render::shell_quote(&if program.measure.is_some() {
                     program.query.clone()
@@ -888,6 +899,27 @@ pub fn page(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, F
     prepare(reader, ask)?.without_exact_count()
 }
 
+/// Preview identity is the resolved question and binding. It has no recorded
+/// run and exposes no listing continuation.
+pub(crate) struct QueryPreview {
+    pub answer: QueryAnswer,
+    pub query_id: query_language::identity::QueryId,
+    pub here: Option<polylogue_model::query_objects::HereScope>,
+}
+
+pub(crate) fn preview(
+    reader: &Reader<'_>,
+    ask: QueryRequest<'_>,
+    seed: u64,
+) -> Result<QueryPreview, Failure> {
+    let prepared = prepare_internal(reader, ask, Some(seed))?;
+    Ok(QueryPreview {
+        query_id: prepared.query_id,
+        here: prepared.here.clone(),
+        answer: prepared.without_exact_count()?,
+    })
+}
+
 /// A stale cursor names the query to run again from its first page, in
 /// words and as a ready query; this is the one place that says so.
 fn cursor_failure(mut failure: Failure, text: &str) -> Failure {
@@ -907,7 +939,15 @@ fn prepare<'read, 'pool>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_with(reader, ask, None, None, |page| {
+    prepare_internal(reader, ask, None)
+}
+
+fn prepare_internal<'read, 'pool>(
+    reader: &'read Reader<'pool>,
+    ask: QueryRequest<'_>,
+    preview_seed: Option<u64>,
+) -> Result<PreparedQuery<'read, 'pool>, Failure> {
+    prepare_with(reader, ask, None, None, preview_seed, |page| {
         Ok(polylogue_reading::execution::InvocationResult {
             value: page,
             count: None,
@@ -928,7 +968,7 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
 ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure> {
-    prepare_with(reader, ask, Some(call), waiting, finish)
+    prepare_with(reader, ask, Some(call), waiting, None, finish)
 }
 
 fn prepare_with<'read, 'pool, 'daemon, T>(
@@ -936,6 +976,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     ask: QueryRequest<'_>,
     call: Option<&super::handler::Call<'daemon>>,
     waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
+    preview_seed: Option<u64>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
@@ -962,7 +1003,11 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         })
         .transpose()?;
     let plan = if let Some(cursor) = authenticated.as_ref().filter(|_| call.is_some()) {
-        let (plan, options, count) = history::rerun(reader, cursor, &ask, &opts)
+        let history::ResumedQuery {
+            plan,
+            options,
+            count,
+        } = history::rerun(reader, cursor, &ask, &opts)
             .map_err(|failure| cursor_failure(failure, ask.text))?;
         original_count = count;
         opts = options;
@@ -1007,6 +1052,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         || {
             opts.random_seed
                 .filter(|_| waiting_run.is_some())
+                .or(preview_seed)
                 .unwrap_or_else(|| uuid::Uuid::now_v7().as_u128() as u64)
         },
         |cursor| cursor.context.random_seed,
@@ -1026,12 +1072,22 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         })
         .transpose()?
         .unwrap_or_default();
+    let continuing = cursor.is_some();
     let mut context = match cursor {
         Some(cursor) => cursor.context,
         None => page::context(
             query_id, &position, index_file, &opts, &program, seed, ask.why,
         )?,
     };
+    if program.uses_search_postings() {
+        page::bind_search_position(
+            &mut context,
+            reader,
+            continuing,
+            program.cursor_depends_on_search_rank(),
+        )
+        .map_err(|failure| cursor_failure(failure, ask.text))?;
+    }
     context.versions.extend(operation_versions);
     let evaluation = ask.context.rerun_clock(program.clock.clone())?;
     let history = call
@@ -1090,7 +1146,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 )
             })?;
         if ask.cursor.is_some() && call.is_some() {
-            answer.value.set_count(original_count);
+            answer.value.restore_first_page_count(original_count);
+            if original_count.is_some() {
+                answer.count_note("count observed on the first page".into());
+            }
         }
         let why_program = (ask.why
             && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
@@ -1120,6 +1179,8 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         finish(PreparedQuery {
             reader,
             answer,
+            query_id,
+            here: preview_seed.and_then(|_| opts.here.clone()),
             count_program,
             why_program,
             similarity,
@@ -1162,6 +1223,7 @@ fn answer(
                 read_position,
                 resolved,
                 count: None,
+                count_exact: None,
                 next,
             })));
         }
@@ -1265,6 +1327,7 @@ fn answer(
             references,
             short_references,
             count: None,
+            count_exact: None,
             offset,
             previous,
             next,
@@ -1400,6 +1463,7 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
         inputs: counter(position.inputs)?,
         authored: counter(position.authored)?,
         queries: counter(position.queries)?,
+        search: reader.search_position()?,
         index_instance: position.index_instance,
     })
 }

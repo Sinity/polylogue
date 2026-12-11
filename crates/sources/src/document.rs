@@ -252,6 +252,8 @@ pub(crate) enum ShapeKey {
     #[serde(rename = "resourceSpans")]
     ResourceSpans,
     Responses,
+    #[serde(rename = "sessionId")]
+    SessionId,
     Turns,
     Uuid,
     Version,

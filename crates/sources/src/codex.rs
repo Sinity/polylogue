@@ -20,6 +20,9 @@ use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 6);
+/// Rollout record interpretation, independent of the SQLite dump reader.
+pub const ROLLOUT_PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("codex-rollout", 1);
 
 mod fields;
 mod header;
@@ -353,10 +356,11 @@ pub(crate) struct ParserState {
     prompt: Option<Prompt>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Prompt {
     text: String,
     from_event: bool,
+    row: MessageRow,
 }
 
 /// One record, unwrapped from its outer record.
@@ -1001,7 +1005,15 @@ impl Rollout {
             duration = done.duration_ms;
         }
         if let (Some(handle), Some(id)) = (running, call_id) {
-            parser_state.running.insert(handle.key(), id.to_owned());
+            let handle = handle.key();
+            if call.continues.as_ref() == Some(&handle) {
+                parser_state
+                    .running
+                    .entry(handle)
+                    .or_insert_with(|| id.to_owned());
+            } else {
+                parser_state.running.insert(handle, id.to_owned());
+            }
         }
         // A later read of a running command reports how it ended.
         if let Some(handle) = &call.continues
@@ -1293,22 +1305,88 @@ impl Rollout {
 
 /// The text of a user message item, for pairing it with a `user_message`
 /// event that records the same prompt.
-fn user_text(item: &Json) -> Option<String> {
+fn user_content(item: &Json) -> Option<(&Json, String)> {
     if item.str("type").filter(|s| !s.is_empty()) != Some("message")
         || item.str("role").filter(|s| !s.is_empty()) != Some("user")
     {
         return None;
     }
-    let Json::Array(parts) = item.get("content")? else {
+    let content = item.get("content")?;
+    let Json::Array(parts) = content else {
         return None;
     };
-    Some(
+    Some((
+        content,
         parts
             .iter()
             .filter_map(|c| c.str("text").filter(|s| !s.is_empty()))
             .collect::<Vec<_>>()
             .join("\n"),
-    )
+    ))
+}
+
+/// A user event can stand on its own or mirror a response item.
+fn user_event_item(event: &Json) -> Json {
+    let text = event.str("message").unwrap_or_default();
+    let mut content = vec![serde_json::json!({"type": "input_text", "text": text})];
+    if let Some(images) = event.array("images") {
+        content.extend(
+            images
+                .iter()
+                .filter_map(Json::as_str)
+                .map(|url| serde_json::json!({"type": "input_image", "image_url": url})),
+        );
+    }
+    let mut item = serde_json::json!({"type": "message", "role": "user", "content": content});
+    if let Some(id) = event.str("client_id").filter(|s| !s.is_empty()) {
+        item["id"] = Json::String(id.to_owned());
+    }
+    item
+}
+
+impl Prompt {
+    fn complete_mirror(mut self, content: &Json, end: u64, out: &mut Output) -> RecordOutcome {
+        let mut blobs = Vec::new();
+        let mut blocks = items::message_blocks(content, &mut blobs);
+        let original = &mut self.row.message.blocks;
+        if !blocks
+            .iter()
+            .any(|block| !matches!(block, Block::Text { .. }) && !original.contains(block))
+        {
+            return if self.from_event {
+                RecordOutcome::skipped(
+                    "same prompt as the user_message event before it, which is stored",
+                )
+            } else {
+                RecordOutcome::skipped(
+                    "same prompt as the user message item before it, which is stored",
+                )
+            };
+        }
+        // Use the item's block order, including the position of its images.
+        // Keep attachments recorded only in the event as well.
+        if self.from_event {
+            std::mem::swap(original, &mut blocks);
+        }
+        let extra: Vec<_> = blocks
+            .into_iter()
+            .filter(|block| !matches!(block, Block::Text { .. }) && !original.contains(block))
+            .collect();
+        original.extend(extra);
+        self.row.end = end;
+        // Both records cite one prompt at its first offset. The same-offset
+        // upsert also completes a prompt already emitted by an earlier step.
+        if out
+            .messages
+            .last()
+            .is_some_and(|row| row.offset == self.row.offset)
+        {
+            out.messages.pop();
+        }
+        out.messages.push(self.row);
+        out.blobs.extend(blobs);
+        RecordOutcome::Used
+    }
 }
 
 /// How a call whose output was already read ended, as an update of its result.
@@ -1435,59 +1513,29 @@ impl Parser for Rollout {
         {
             return self.event_by_time(parser_state, p, "token_count_item", rec.at, out);
         }
-        let same = |text: &str, from_event: bool| {
-            prev.as_ref()
-                .is_some_and(|p| p.from_event == from_event && p.text == text)
-        };
-        if rec.ty == "response_item"
-            && let Some(text) = user_text(p)
+        let event_item = (rec.ty == "event_msg" && p.str("type") == Some("user_message"))
+            .then(|| user_event_item(p));
+        if let Some(item) = event_item
+            .as_ref()
+            .or_else(|| (rec.ty == "response_item").then_some(p))
+            && let Some((content, text)) = user_content(item)
         {
-            if same(&text, true) {
-                return RecordOutcome::skipped(
-                    "same prompt as the user_message event before it, which is stored",
+            let from_event = event_item.is_some();
+            if let Some(prev) =
+                prev.filter(|prev| prev.from_event != from_event && prev.text == text)
+            {
+                return prev.complete_mirror(
+                    content,
+                    record.offset + record.bytes.len() as u64,
+                    out,
                 );
             }
-            let d = self.response_item(parser_state, record, p, rec.at, rec.ordinal, out);
+            let d = self.response_item(parser_state, record, item, rec.at, rec.ordinal, out);
             if d == RecordOutcome::Used {
                 parser_state.prompt = Some(Prompt {
                     text,
-                    from_event: false,
-                });
-            }
-            return d;
-        }
-        if rec.ty == "event_msg" && p.str("type").filter(|s| !s.is_empty()) == Some("user_message")
-        {
-            let text = p
-                .str("message")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default()
-                .to_owned();
-            if same(&text, false) {
-                return RecordOutcome::skipped(
-                    "same prompt as the user message item before it, which is stored",
-                );
-            }
-            // A prompt only the event recorded: it is the prompt.
-            let mut content = vec![serde_json::json!({"type": "input_text", "text": text})];
-            if let Some(Json::Array(images)) = p.get("images") {
-                content.extend(
-                    images
-                        .iter()
-                        .filter_map(Json::as_str)
-                        .map(|url| serde_json::json!({"type": "input_image", "image_url": url})),
-                );
-            }
-            let mut item =
-                serde_json::json!({"type": "message", "role": "user", "content": content});
-            if let Some(id) = p.str("client_id").filter(|s| !s.is_empty()) {
-                item["id"] = Json::String(id.to_owned());
-            }
-            let d = self.response_item(parser_state, record, &item, rec.at, rec.ordinal, out);
-            if d == RecordOutcome::Used {
-                parser_state.prompt = Some(Prompt {
-                    text,
-                    from_event: true,
+                    from_event,
+                    row: out.messages.last().expect("new prompt").clone(),
                 });
             }
             return d;

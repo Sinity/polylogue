@@ -138,12 +138,18 @@ impl<'a> RecordedQuery<'a> {
 
 /// Resolve a sealed continuation against its original execution, before looking
 /// up any current saved name. The caller's current read authority remains checked.
+pub(super) struct ResumedQuery {
+    pub plan: polylogue_query::plan::Plan,
+    pub options: Options,
+    pub count: Option<(u64, bool)>,
+}
+
 pub(super) fn rerun(
     reader: &polylogue_store::Reader<'_>,
     cursor: &AuthenticatedCursor,
     ask: &QueryRequest<'_>,
     current_options: &Options,
-) -> Result<(polylogue_query::plan::Plan, Options, Option<u64>), Failure> {
+) -> Result<ResumedQuery, Failure> {
     let id = cursor
         .context()
         .versions
@@ -157,7 +163,11 @@ pub(super) fn rerun(
         .query_run_outcome(&run.id)?
         .ok_or_else(|| Failure::stale_cursor("the original query run has no recorded outcome"))?;
     let (plan, options) = rerun_inputs(&run, ask, current_options)?;
-    Ok((plan, options, outcome.count))
+    Ok(ResumedQuery {
+        plan,
+        options,
+        count: outcome.count.map(|count| (count, outcome.exact)),
+    })
 }
 
 pub(super) fn rerun_inputs(

@@ -256,12 +256,26 @@ fn tool_time_aggregates_report_unmeasured_calls() {
     archive.write("tool-times", measured);
     let pool = polylogue_store::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let answer = run(
-        &reader,
-        ask("sessions | agg sum(tool_time), sum(tool_time_union)"),
-    )
-    .unwrap();
-    assert_eq!(answer["rows"][0]["sum_tool_time"], 120);
-    assert_eq!(answer["rows"][0]["unmeasured_calls_tool_time"], 1);
-    assert_eq!(answer["rows"][0]["unmeasured_calls_tool_time_union"], 1);
+    for projection in ["", "| fields tool_time, tool_time_union"] {
+        let answer = run(
+            &reader,
+            ask(&format!(
+                "sessions {projection} | agg sum(tool_time), sum(tool_time_union)"
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            answer["rows"],
+            serde_json::json!([{
+                "sum_tool_time": 120,
+                "unknown_tool_time": 0,
+                "pending_tool_time": 0,
+                "unmeasured_calls_tool_time": 1,
+                "sum_tool_time_union": 120,
+                "unknown_tool_time_union": 0,
+                "pending_tool_time_union": 0,
+                "unmeasured_calls_tool_time_union": 1,
+            }])
+        );
+    }
 }

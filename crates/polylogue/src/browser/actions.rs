@@ -99,16 +99,7 @@ pub fn check_file_name(name: &str) -> Result<(), ChatActionRefusal> {
     Ok(())
 }
 
-/// Checks a request and makes the row the writer stores. `files` are the
-/// attachments already stored as blobs, with their names and media types;
-/// a `held` action waits for the operator's answer before the extension
-/// takes it.
-pub fn new_action(
-    request_key: &str,
-    req: &ChatRequest,
-    files: Vec<ChatAttachment>,
-    held: bool,
-) -> Result<NewChatAction, ChatActionRefusal> {
+pub(crate) fn check_request(req: &ChatRequest) -> Result<(), ChatActionRefusal> {
     if !providers().any(|p| p == req.provider) {
         return Err(ChatActionRefusal(
             polylogue_model::Code::UnsupportedProvider,
@@ -120,6 +111,20 @@ pub fn new_action(
     if req.effort.is_some() && req.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
         return Err(ChatActionRefusal(polylogue_model::Code::ModelRequired));
     }
+    Ok(())
+}
+
+/// Checks a request and makes the row the writer stores. `files` are the
+/// attachments already stored as blobs, with their names and media types;
+/// a `held` action waits for the operator's answer before the extension
+/// takes it.
+pub fn new_action(
+    request_key: &str,
+    req: &ChatRequest,
+    files: Vec<ChatAttachment>,
+    held: bool,
+) -> Result<NewChatAction, ChatActionRefusal> {
+    check_request(req)?;
     for file in &files {
         check_file_name(&file.name)?;
     }

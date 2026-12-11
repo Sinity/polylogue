@@ -84,6 +84,27 @@ pub(crate) fn cell_text(value: &serde_json::Value) -> String {
     }
 }
 
+pub(crate) fn query_label(evaluation: &SlotQueryEvaluation) -> &'static str {
+    match evaluation {
+        SlotQueryEvaluation::Live { .. } => "Live query",
+        SlotQueryEvaluation::Saved { .. } => "Saved result",
+    }
+}
+
+pub(crate) fn query_action(evaluation: &SlotQueryEvaluation) -> &'static str {
+    match evaluation {
+        SlotQueryEvaluation::Live { .. } => "Run a fresh search using your context",
+        SlotQueryEvaluation::Saved { .. } => "Open saved result",
+    }
+}
+
+pub(crate) fn preview_omission(evaluation: &SlotQueryEvaluation) -> &'static str {
+    match evaluation {
+        SlotQueryEvaluation::Live { .. } => "The preview leaves out more rows.",
+        SlotQueryEvaluation::Saved { .. } => "The preview leaves out more saved rows.",
+    }
+}
+
 impl<W: Write> Encoder<'_, W> {
     pub(super) fn slot(&mut self, item: &ReadItem, slot: &SlotItem) -> io::Result<()> {
         let md = self.format == Format::Markdown;
@@ -138,13 +159,16 @@ impl<W: Write> Encoder<'_, W> {
                 self.card(card)?;
                 self.line(&format!("shows {}", item.source.reference))?;
             }
-            SlotContent::Query { query, table } => {
-                self.line(&format!("query: {query}"))?;
+            SlotContent::Query {
+                query,
+                evaluation,
+                table,
+                open,
+            } => {
+                self.line(&format!("{}: {query}", query_label(evaluation)))?;
                 match table {
-                    ValueState::Value { value: table } if table.rows.is_empty() => {
-                        self.line(&format!("no {} match now", table.unit))?;
-                    }
                     ValueState::Value { value: table } => {
+                        let has_ref = table.rows.iter().any(|row| row.reference.is_some());
                         let row = |cells: Vec<String>| {
                             let cells: Vec<String> = cells
                                 .into_iter()
@@ -159,19 +183,46 @@ impl<W: Write> Encoder<'_, W> {
                                 .collect();
                             format!("| {} |", cells.join(" | "))
                         };
-                        writeln!(self.out, "{}", row(table.columns.clone()))?;
-                        writeln!(self.out, "|{}", " --- |".repeat(table.columns.len().max(1)))?;
-                        for cells in &table.rows {
-                            writeln!(self.out, "{}", row(cells.iter().map(cell_text).collect()))?;
+                        if table.rows.is_empty() && !table.more && table.incomplete.is_empty() {
+                            self.line("No rows.")?;
+                        } else if !table.rows.is_empty() {
+                            let mut columns = table.columns.clone();
+                            if has_ref {
+                                columns.push("Reference".into());
+                            }
+                            writeln!(self.out, "{}", row(columns.clone()))?;
+                            writeln!(self.out, "|{}", " --- |".repeat(columns.len().max(1)))?;
+                            for shown in &table.rows {
+                                let mut cells: Vec<_> = shown.cells.iter().map(cell_text).collect();
+                                if has_ref {
+                                    cells.push(
+                                        shown
+                                            .reference
+                                            .as_ref()
+                                            .map_or_else(String::new, ToString::to_string),
+                                    );
+                                }
+                                writeln!(self.out, "{}", row(cells))?;
+                            }
                         }
                         if table.more {
-                            self.line(&super::more_rows(&table.unit))?;
+                            self.line(preview_omission(evaluation))?;
+                        }
+                        for note in table.notes.iter().chain(&table.incomplete) {
+                            self.line(note)?;
                         }
                     }
                     ValueState::Error { reason } | ValueState::Unavailable { reason } => {
-                        self.line(&format!("the query did not run: {reason}"))?;
+                        self.line(&format!("Preview unavailable: {reason}"))?;
                     }
-                    _ => self.line("the query has no answer")?,
+                    _ => self.line("The preview has no answer.")?,
+                }
+                if self.options.commands.is_some() {
+                    self.line(&format!(
+                        "{}: {}",
+                        query_action(evaluation),
+                        self.call_text(open)?
+                    ))?;
                 }
             }
             SlotContent::Absent { state, reason } => {

@@ -70,10 +70,11 @@ impl Verb for Send {
                     session_id(target)?
                 };
                 if acts::web_chat::conversation(&session).is_some() {
-                    return Ok(format!(
-                        "would send {:?} to {target}: the browser extension, held for the operator's answer",
-                        step.text
-                    ));
+                    let result = match acts::web_chat::preview_send(call, &session, &step.text, &step.attach) {
+                        Ok(()) => "the browser extension, held for the operator's answer".to_owned(),
+                        Err(error) => format!("refused: {}: {}", error.code(), error.message),
+                    };
+                    return Ok(format!("would send {:?} to {target}: {result}", step.text));
                 }
                 let delivery =
                     would_reach(call, &session, SessionAct::Send { live: several }, several, |_, way| {
@@ -325,8 +326,12 @@ impl Verb for Answer {
             .iter()
             .map(|session| {
                 if acts::web_chat::conversation(session).is_some() {
+                    let result = match acts::web_chat::preview_answer(call, session, &step.value) {
+                        Ok(()) => "its held web chat turn".to_owned(),
+                        Err(error) => format!("refused: {}: {}", error.code(), error.message),
+                    };
                     return Ok(format!(
-                        "would answer {} for {session}: its held web chat turn",
+                        "would answer {} for {session}: {result}",
                         step.value
                     ));
                 }

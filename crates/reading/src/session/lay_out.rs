@@ -11,6 +11,7 @@ use crate::{layout_facts, output};
 use polylogue_model::{MessageId, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::items::ItemLookup;
+use polylogue_store::requests::{RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence};
 use std::collections::HashSet;
 
 /// The first page begins with what the reading leaves out: an inherited
@@ -89,16 +90,67 @@ pub(super) fn lead_items(
         // A difference shows only what left and entered.
         if !runs.left {
             match &runs.request {
-                Some(request) => out.extend(request_items(request)),
-                None => out.push(ReadItem {
-                    source: source.clone(),
-                    kind: ItemKind::Omission {
-                        count: ValueState::NotRecorded,
-                        unit: "system prompt, tool definitions".into(),
-                        why: "not recorded in context".into(),
-                        continue_call: None,
+                Some((source, RequestAttribution::Missing { request_ref })) => {
+                    let reason = format!(
+                        "response names request {request_ref}, which is missing from this session"
+                    );
+                    out.push(request_omission(
+                        source.clone(),
+                        ValueState::Unavailable {
+                            reason: "request record missing".into(),
+                        },
+                        reason,
+                    ));
+                }
+                Some((source, RequestAttribution::OriginalUnavailable)) => {
+                    out.push(request_omission(
+                        source.clone(),
+                        ValueState::Unavailable {
+                            reason: "original record unavailable".into(),
+                        },
+                        "the original provider record could not be read".into(),
+                    ));
+                }
+                Some((source, RequestAttribution::ConflictingParts(witnesses))) => {
+                    out.push(request_omission(
+                        source.clone(),
+                        ValueState::Unknown { reason: None },
+                        format!(
+                            "response parts name different requests ({}, {})",
+                            witnesses[0], witnesses[1]
+                        ),
+                    ));
+                }
+                Some((
+                    source,
+                    RequestAttribution::Conflict {
+                        request_ref,
+                        witnesses,
                     },
-                }),
+                )) => {
+                    let subject = request_ref.as_ref().map_or_else(
+                        || "requests tied at the latest recorded time".into(),
+                        |id| format!("records naming request {id}"),
+                    );
+                    let reason =
+                        format!("conflicting {subject} ({}, {})", witnesses[0], witnesses[1]);
+                    out.push(request_omission(
+                        source.clone(),
+                        ValueState::Unknown { reason: None },
+                        reason,
+                    ));
+                }
+                Some((_, RequestAttribution::Recorded(request))) => {
+                    out.extend(request_items(request))
+                }
+                attribution => out.push(request_omission(
+                    attribution
+                        .as_ref()
+                        .map_or(&source, |(source, _)| source)
+                        .clone(),
+                    ValueState::NotRecorded,
+                    "not recorded for this context".into(),
+                )),
             }
         }
         // One line per unit for everything that left: a message counts
@@ -154,12 +206,22 @@ pub(super) fn lead_items(
     out
 }
 
-/// What the harness recorded sending the model at the context's place:
+fn request_omission(source: Source, count: ValueState<u64>, why: String) -> ReadItem {
+    ReadItem {
+        source,
+        kind: ItemKind::Omission {
+            count,
+            unit: "system prompt, tool definitions".into(),
+            why,
+            continue_call: None,
+        },
+    }
+}
+
+/// The request attributed to this context:
 /// the request's parameters, then the system prompt and tool definitions of
 /// the shape it names, or what of them is missing.
-pub(super) fn request_items(
-    recorded: &polylogue_store::requests::RecordedRequest,
-) -> Vec<ReadItem> {
+fn request_items(recorded: &RecordedRequest) -> Vec<ReadItem> {
     let request = &recorded.request.event.data;
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
     let params = &request["params"];
@@ -179,11 +241,18 @@ pub(super) fn request_items(
     }
     let harness =
         text(&request["version"]).map_or_else(String::new, |v| format!(" by harness version {v}"));
+    let label = match recorded.attribution {
+        RequestMatch::Reference => format!(
+            "Recorded request {}",
+            request["id"].as_str().unwrap_or_default()
+        ),
+        RequestMatch::Time => "Candidate request inferred from recorded time".into(),
+    };
     let mut out = vec![ReadItem {
         source: Source::record(&recorded.request.reference),
         kind: ItemKind::Text {
             text: format!(
-                "Request recorded{harness}: {}",
+                "{label}{harness}: {}",
                 if facts.is_empty() {
                     "no parameters".into()
                 } else {
@@ -192,23 +261,57 @@ pub(super) fn request_items(
             ),
         },
     }];
-    let Some(shape) = &recorded.shape else {
-        out.push(ReadItem {
-            source: Source::record(&recorded.request.reference),
-            kind: ItemKind::Omission {
-                count: ValueState::NotRecorded,
-                unit: "system prompt, tool definitions".into(),
-                why: format!(
-                    "the request names shape {}, which the session did not record",
-                    text(&request["shapeHash"]).unwrap_or_default()
-                ),
-                continue_call: None,
-            },
-        });
-        return out;
+    let hash = request["shapeHash"].as_str();
+    let (source, count, why) = match &recorded.shape {
+        ShapeEvidence::Missing => (
+            Source::record(&recorded.request.reference),
+            ValueState::NotRecorded,
+            hash.map_or_else(
+                || "the request does not name a shape".into(),
+                |hash| {
+                    format!("the request names shape {hash}, which is missing from this session")
+                },
+            ),
+        ),
+        ShapeEvidence::Conflict(witnesses) => {
+            let why = format!(
+                "conflicting records for shape {} ({}, {})",
+                hash.unwrap_or_default(),
+                witnesses[0],
+                witnesses[1]
+            );
+            (
+                Source::record(&recorded.request.reference),
+                ValueState::Unknown { reason: None },
+                why,
+            )
+        }
+        ShapeEvidence::Recorded(shape) if !shape.event.data["shape"].is_object() => {
+            let why = format!(
+                "shape {} is recorded without a readable payload",
+                hash.unwrap_or_default()
+            );
+            (
+                Source::record(&shape.reference),
+                ValueState::Unavailable {
+                    reason: "shape payload unreadable".into(),
+                },
+                why,
+            )
+        }
+        ShapeEvidence::Recorded(shape) => {
+            out.extend(shape_items(shape));
+            return out;
+        }
     };
+    out.push(request_omission(source, count, why));
+    out
+}
+
+fn shape_items(shape: &polylogue_model::bundle::InputEventRecord) -> [ReadItem; 2] {
     let source = Source::record(&shape.reference);
     let shape_data = &shape.event.data["shape"];
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
     let system: Vec<String> = match &shape_data["system"] {
         serde_json::Value::String(text) => vec![text.clone()],
         serde_json::Value::Array(blocks) => blocks
@@ -217,38 +320,39 @@ pub(super) fn request_items(
             .collect(),
         _ => Vec::new(),
     };
-    out.push(ReadItem {
-        source: source.clone(),
-        kind: ItemKind::Text {
-            text: if system.is_empty() {
-                "System prompt: none in the recorded request".into()
-            } else {
-                format!("System prompt:\n\n{}", system.join("\n\n"))
-            },
-        },
-    });
     let tools: Vec<String> = shape_data["tools"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|tool| text(&tool["name"]).unwrap_or_else(|| "(unnamed)".into()))
         .collect();
-    out.push(ReadItem {
-        source,
-        kind: ItemKind::Text {
-            text: if tools.is_empty() {
-                "Tool definitions: none in the recorded request".into()
-            } else {
-                format!(
-                    "Tool definitions ({}): {}; {} holds each in full",
-                    tools.len(),
-                    tools.join(", "),
-                    shape.reference
-                )
+    [
+        ReadItem {
+            source: source.clone(),
+            kind: ItemKind::Text {
+                text: if system.is_empty() {
+                    "System prompt: none in the recorded request".into()
+                } else {
+                    format!("System prompt:\n\n{}", system.join("\n\n"))
+                },
             },
         },
-    });
-    out
+        ReadItem {
+            source,
+            kind: ItemKind::Text {
+                text: if tools.is_empty() {
+                    "Tool definitions: none in the recorded request".into()
+                } else {
+                    format!(
+                        "Tool definitions ({}): {}; {} holds each in full",
+                        tools.len(),
+                        tools.join(", "),
+                        shape.reference
+                    )
+                },
+            },
+        },
+    ]
 }
 
 /// The card for a fork or a spawned session: a delegation card for a

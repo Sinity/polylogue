@@ -677,6 +677,12 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
         reply["result"]["structuredContent"]["value"]["reply"]["count"], 1,
         "{reply}"
     );
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{reply}"
+    );
     assert_eq!(
         crate::commands::declarations()
             .mcp_call(&ready.request)
@@ -722,6 +728,7 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
             );
         } else {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(reply["result"]["content"], json!([]), "{reply}");
             let answer =
                 serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
             let listing = crate::test_answers::ok(crate::test_answers::listing(answer));
@@ -791,6 +798,53 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
         .unwrap();
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     assert!(tool["inputSchema"]["properties"].get("arguments").is_some());
+}
+
+#[test]
+fn json_mode_reports_a_failed_step_in_the_reply() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let daemon = test_daemon::start("successful read marker");
+    let arguments = json!({
+        "selection": "session:claude-code:s1",
+        "steps": [{"verb": "read", "view": "dialogue"}, {"verb": "edit", "text": "edit"}]
+    });
+    let actual = structured_call_as(
+        &daemon.daemon.archive,
+        "rows",
+        args(arguments.clone()),
+        "read-then-invalid-edit",
+    );
+    let value = actual.value().unwrap().clone();
+    let steps = &value["reply"]["steps"];
+    assert_eq!(steps[0]["outcome"]["status"], "done");
+    assert!(steps[0].to_string().contains("successful read marker"));
+    assert_eq!(steps[1]["outcome"]["status"], "failed");
+    let message = steps[1]["outcome"]["error"]["message"].as_str().unwrap();
+
+    // Exercise the case where the step report alone carries the failure.
+    let reply = serde_json::to_string(&Answer::ok(value.clone())).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let archive = Archive::at(directory.path());
+    let listener = stand_in_daemon(&archive);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        write!(stream, "event: answer\ndata: {reply}\n\n").unwrap();
+    });
+    let mut params = tool_call("rows", arguments, "nested-failure");
+    params["arguments"]["format"] = json!("json");
+    let reply = Peer::initialized(&archive)
+        .request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}));
+    server.join().unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(result["structuredContent"]["value"], value, "{reply}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error (bad_request):"), "{text}");
+    assert!(text.contains(message), "{text}");
+    assert!(!text.contains("successful read marker"), "{text}");
 }
 
 #[test]
@@ -962,10 +1016,18 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
             Some("synthetic-mcp-call")
         );
         assert_eq!(incoming.request, request);
-        let refusal = command_surface::Answer::<Value>::error(command_surface::Failure::new(
-            command_surface::FailureKind::Refused,
-            "synthetic refusal",
-        ));
+        let mut refusal = command_surface::Answer::from(command_surface::Outcome::ErrorAfter {
+            value: json!({"text": "synthetic partial value"}),
+            error: command_surface::Failure::new(
+                command_surface::FailureKind::Refused,
+                "synthetic refusal",
+            ),
+        });
+        refusal.envelope.notes.push("synthetic note".into());
+        refusal.envelope.next.push(command_surface::Next {
+            label: "continue".into(),
+            request,
+        });
         write!(
             stream,
             "event: answer\ndata: {}\n\n",
@@ -973,7 +1035,7 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
         )
         .unwrap();
     });
-    let (text, _, failed) = call_with_limit(
+    let (text, structured, failed) = call_with_limit(
         &archive,
         projected["name"].as_str().unwrap(),
         projected["arguments"].as_object().unwrap().clone(),
@@ -984,6 +1046,10 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
     .unwrap();
     assert!(failed, "{text}");
     assert!(text.contains("synthetic refusal"), "{text}");
+    assert!(text.contains("note: synthetic note"), "{text}");
+    assert!(text.contains("next: polylogue_read"), "{text}");
+    assert!(!text.contains("synthetic partial value"), "{text}");
+    assert_eq!(structured["value"]["text"], "synthetic partial value");
     peer.join().unwrap();
 }
 

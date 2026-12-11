@@ -128,7 +128,7 @@ pub fn read(
     let body = html! {
         (missing_notice(&page.snapshot.missing, &command))
         (crate::html::document(&page.document, Some(table), html! {
-            (jumps(&page.document.header))
+            (jumps(&page.document.header, request.arguments["steps"][0]["at"].as_str()))
             (paging(page, table)?)
         })?)
         (paging(page, table)?)
@@ -224,7 +224,7 @@ fn field_text(selection: &str) -> String {
 /// The ways around a long session reading besides the next page: its
 /// start, its latest messages, a date, its turns and a search within it.
 /// Each is the session's own `read` with a range, or a query over it.
-fn jumps(header: &polylogue_model::read::ReadHeader) -> Markup {
+fn jumps(header: &polylogue_model::read::ReadHeader, at: Option<&str>) -> Markup {
     let Ok(polylogue_model::Reference::Session(session)) =
         polylogue_model::Reference::parse(&header.target)
     else {
@@ -236,13 +236,23 @@ fn jumps(header: &polylogue_model::read::ReadHeader) -> Markup {
     let session = session.to_string();
     let page = format!("/s/{}", web_shell::encode_url_component(&session));
     let view = header.view.name();
+    let reading = match at {
+        Some(at) => format!(
+            "{page}?view={view}&at={}",
+            web_shell::encode_url_component(at)
+        ),
+        None => format!("{page}?view={view}"),
+    };
     let search = |query: String| format!("/search?q={}", web_shell::encode_url_component(&query));
     html! { nav class="read-jumps" aria-label="Places in this session" {
-        a href=(format!("{page}?view={view}")) { "Start" }
-        a href=(format!("{page}?view={view}&last={LATEST_MESSAGES}")) { "Latest" }
+        a href=(&reading) { "Start" }
+        a href=(format!("{reading}&last={LATEST_MESSAGES}")) { "Latest" }
         a href=(search(format!("turns where session:{session}"))) { "Turns" }
         form method="get" action=(page) {
             input type="hidden" name="view" value=(view);
+            @if let Some(at) = at {
+                input type="hidden" name="at" value=(at);
+            }
             label { "From date " input type="date" name="from" required; }
             button { "Go" }
         }

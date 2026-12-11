@@ -187,7 +187,11 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
         ],
     };
     let scope = RowContext::plain(Unit::Sessions);
-    let (sql, kind) = compiler.sql_expression(&expression, &scope, 0).unwrap();
+    let (sql, kind) = compiler
+        .sql_expression_with(&expression, 0, &mut |compiler, field, at| {
+            compiler.expr(field, &scope, at)
+        })
+        .unwrap();
     assert_eq!(kind, ColKind::Money);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -216,7 +220,11 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
         ],
     };
     let mut compiler = Compiler::new("", &options);
-    let (sql, kind) = compiler.sql_expression(&guarded, &scope, 0).unwrap();
+    let (sql, kind) = compiler
+        .sql_expression_with(&guarded, 0, &mut |compiler, field, at| {
+            compiler.expr(field, &scope, at)
+        })
+        .unwrap();
     assert_eq!(kind, ColKind::Number);
     let rows = reader
         .query(

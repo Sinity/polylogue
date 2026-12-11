@@ -63,92 +63,76 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    pub(super) fn agg(
-        &mut self,
-        f: &Aggregate,
-        scope: &RowContext,
-        at: usize,
-    ) -> Result<Vec<(String, String, ColKind)>, QueryError> {
-        let mut out = self.agg_with(f, at, &mut |compiler, field, at| {
-            compiler.expr(field, scope, at)
-        })?;
-        if let Some(Expression::Field { name: field }) = f.arguments.first() {
-            let (expr, _) = self.sql_expression(&f.arguments[0], scope, at)?;
-            let field = field.as_str();
-            let flat_field = column_name(field);
-            if scope.unit == Unit::Sessions {
-                let derivation = if crate::session_sql::COUNT_FIELDS
-                    .iter()
-                    .any(|(name, _)| *name == field)
-                {
-                    Some("counts")
-                } else if matches!(
-                    field,
-                    "wall_span"
-                        | "clustered_time"
-                        | "tool_time"
-                        | "tool_time_union"
-                        | "tool_untimed"
-                        | "ends_with"
-                        | "last_stop_reason"
-                        | "waiting_model"
-                        | "waiting_human"
-                ) {
-                    Some("session_span")
-                } else {
-                    None
-                };
-                if let Some(name) = derivation {
-                    out.push((
-                        format!("pending_{flat_field}"),
-                        format!(
-                            "coalesce(sum(NOT ({})),0)",
-                            crate::session_sql::current(&scope.a.s, name)
-                        ),
-                        ColKind::Number,
-                    ));
-                }
+    pub(super) fn has_aggregate_evidence(unit: Unit, field: &str) -> bool {
+        match unit {
+            Unit::Sessions => {
+                session_derivation(field).is_some() || matches!(field, "cost" | "tree_cost")
             }
-            if scope.unit == Unit::Sessions && matches!(field, "tool_time" | "tool_time_union") {
+            Unit::Turns => field == "cost",
+            _ => false,
+        }
+    }
+
+    fn aggregate_evidence(
+        scope: &RowContext,
+        function: &AggregateFunction,
+        field: &str,
+        argument: &str,
+        expr: &str,
+    ) -> Vec<(String, String, ColKind)> {
+        let mut out = vec![];
+        let flat_field = column_name(argument);
+        if scope.unit == Unit::Sessions
+            && let Some(name) = session_derivation(field)
+        {
+            out.push((
+                format!("pending_{flat_field}"),
+                format!(
+                    "coalesce(sum(NOT ({})),0)",
+                    crate::session_sql::current(&scope.a.s, name)
+                ),
+                ColKind::Number,
+            ));
+        }
+        if scope.unit == Unit::Sessions && matches!(field, "tool_time" | "tool_time_union") {
+            out.push((
+                format!("unmeasured_calls_{flat_field}"),
+                format!(
+                    "CASE WHEN count(*)=0 THEN 0 ELSE sum({}) END",
+                    crate::session_sql::span(&scope.a.s, "tool_untimed")
+                ),
+                ColKind::Number,
+            ));
+        }
+        // Partly priced rows contribute a lower bound. A tree cost is
+        // also partial when a spawning call names an unstored child.
+        if matches!(scope.unit, Unit::Sessions | Unit::Turns)
+            && matches!(function, AggregateFunction::Sum | AggregateFunction::Avg)
+        {
+            let s = &scope.a.s;
+            let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
+            let partial = match (scope.unit, field) {
+                (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
+                (Unit::Sessions, "cost") => Some(unpriced(&format!("SELECT {s}.pk"))),
+                (Unit::Sessions, "tree_cost") => {
+                    let tree = fields::spawn_tree(s);
+                    Some(format!(
+                        "({} OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
+                     WHERE xl.kind = 'spawn' AND NOT EXISTS (SELECT 1 FROM session xc WHERE xc.id = xl.child_id) AND xs.pk IN ({tree})))",
+                        unpriced(&tree)
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(partial) = partial {
                 out.push((
-                    format!("unmeasured_calls_{flat_field}"),
-                    format!(
-                        "CASE WHEN count(*)=0 THEN 0 ELSE sum({}) END",
-                        crate::session_sql::span(&scope.a.s, "tool_untimed")
-                    ),
+                    format!("partial_{flat_field}"),
+                    format!("count(CASE WHEN ({expr}) IS NOT NULL AND {partial} THEN 1 END)"),
                     ColKind::Number,
                 ));
             }
-            // Partly priced rows contribute a lower bound. A tree cost is
-            // also partial when a spawning call names an unstored child.
-            if matches!(scope.unit, Unit::Sessions | Unit::Turns)
-                && matches!(f.function, AggregateFunction::Sum | AggregateFunction::Avg)
-            {
-                let s = &scope.a.s;
-                let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
-                let partial = match (scope.unit, field) {
-                    (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
-                    (Unit::Sessions, "cost") => Some(unpriced(&format!("SELECT {s}.pk"))),
-                    (Unit::Sessions, "tree_cost") => {
-                        let tree = fields::spawn_tree(s);
-                        Some(format!(
-                            "({} OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
-                         WHERE xl.kind = 'spawn' AND NOT EXISTS (SELECT 1 FROM session xc WHERE xc.id = xl.child_id) AND xs.pk IN ({tree})))",
-                            unpriced(&tree)
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some(partial) = partial {
-                    out.push((
-                        format!("partial_{flat_field}"),
-                        format!("count(CASE WHEN ({expr}) IS NOT NULL AND {partial} THEN 1 END)"),
-                        ColKind::Number,
-                    ));
-                }
-            }
         }
-        Ok(out)
+        out
     }
 
     pub(super) fn agg_with<F>(
@@ -156,6 +140,7 @@ impl<'a> Compiler<'a> {
         f: &Aggregate,
         at: usize,
         field: &mut F,
+        evidence: Option<(&RowContext, &str)>,
     ) -> Result<Vec<(String, String, ColKind)>, QueryError>
     where
         F: FnMut(&mut Self, &str, usize) -> Result<(String, ColKind), QueryError>,
@@ -266,6 +251,17 @@ impl<'a> Compiler<'a> {
                     out.push((name, format!("count(*) - count({sql})"), ColKind::Number));
                 }
             }
+        }
+        if let Some((scope, native)) = evidence
+            && let Expression::Field { name } = &f.arguments[0]
+        {
+            out.extend(Self::aggregate_evidence(
+                scope,
+                &f.function,
+                native,
+                name,
+                expr,
+            ));
         }
         Ok(out)
     }
@@ -387,6 +383,30 @@ impl<'a> Compiler<'a> {
             params: std::mem::take(&mut self.params),
             columns,
         })
+    }
+}
+
+fn session_derivation(field: &str) -> Option<&'static str> {
+    if crate::session_sql::COUNT_FIELDS
+        .iter()
+        .any(|(name, _)| *name == field)
+    {
+        Some("counts")
+    } else if matches!(
+        field,
+        "wall_span"
+            | "clustered_time"
+            | "tool_time"
+            | "tool_time_union"
+            | "tool_untimed"
+            | "ends_with"
+            | "last_stop_reason"
+            | "waiting_model"
+            | "waiting_human"
+    ) {
+        Some("session_span")
+    } else {
+        None
     }
 }
 

@@ -4,7 +4,7 @@ fn link(role: LinkRole, reference: &str, quote: Option<&str>, form: Option<&str>
     TextLink {
         role,
         reference: Reference::parse(reference).unwrap(),
-        quote: quote.map(str::to_owned),
+        quotes: quote.map(str::to_owned).into_iter().collect(),
         form: form.map(str::to_owned),
     }
 }
@@ -86,7 +86,7 @@ fn footnotes_cite_with_the_first_straight_or_curly_quote() {
 }
 
 #[test]
-fn a_mention_and_a_citation_remain_distinct_and_repeated_cites_keep_first_quote() {
+fn a_mention_and_a_citation_remain_distinct_and_repeated_cites_keep_each_quote() {
     let text = "[message](message:codex:m). One.[^one] Two.[^two]\n\n\
                 [^one]: \"first\" <span:message:codex:m#c=0-5>\n\
                 [^two]: \"second\" <span:message:codex:m#c=0-5>\n";
@@ -94,11 +94,28 @@ fn a_mention_and_a_citation_remain_distinct_and_repeated_cites_keep_first_quote(
         links(text).unwrap(),
         [
             link(LinkRole::Mentions, "message:codex:m", None, None),
+            TextLink {
+                quotes: vec!["first".into(), "second".into()],
+                ..link(LinkRole::Cites, "span:message:codex:m#c=0-5", None, None)
+            },
+        ],
+    );
+}
+
+#[test]
+fn footnote_link_labels_do_not_make_quotation_claims() {
+    let text = "One.[^one] Two.[^two]\n\n\
+                [^one]: [\"different label\"](span:message:codex:m#c=0-5)\n\
+                [^two]: [\"source label\"](span:message:codex:other#c=0-5) \"actual quote\"\n";
+    assert_eq!(
+        links(text).unwrap(),
+        [
+            link(LinkRole::Cites, "span:message:codex:m#c=0-5", None, None),
             link(
                 LinkRole::Cites,
-                "span:message:codex:m#c=0-5",
-                Some("first"),
-                None
+                "span:message:codex:other#c=0-5",
+                Some("actual quote"),
+                None,
             ),
         ],
     );

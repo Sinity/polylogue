@@ -315,3 +315,245 @@ fn historical_hook_originals_without_invocation_id_have_distinct_statements() {
         1
     );
 }
+
+#[test]
+fn historical_hook_compaction_preserves_occurrences_and_unreplaced_carrier_records() {
+    use polylogue_store::archive::writer::{HookCarrierSelection, HookCompaction};
+
+    let home = ClaudeHome::new();
+    home.append("red.jsonl", &user("u1", "red", "red transcript"));
+    home.append("blue.jsonl", &user("u1", "blue", "blue transcript"));
+
+    // Separately recorded equal observations, including an exact repeated
+    // line and two observations within one millisecond.
+    let stop = |timestamp: &str| {
+        format!(
+            "{{\"event_type\":\"Stop\",\"provider\":\"claude-code\",\"session_id\":\"red\",\"timestamp\":\"{timestamp}\",\"payload\":{{\"event_id\":\"payload-value\",\"reason\":\"done\"}}}}\n"
+        )
+    };
+    let first = stop("2026-02-01T00:00:00.000100Z");
+    let second = stop("2026-02-01T00:00:00.000200Z");
+    let repaired = r#"{"event":"PreToolUse","provider":2,"session_id":"red","event_id":"repaired","payload":{"tool_name":"Read"}}"#;
+    let red_keyed = r#"{"event_type":"PostToolUse","provider":"claude-code","session_id":"red","event_id":"reused","payload":{"tool_name":"Edit"}}"#;
+    let red_alternate = r#"{"event_type":"PostToolUse","provider":"claude-code","session_id":"red","event_id":"reused","payload":{"tool_name":"Write"}}"#;
+    let blue_keyed = r#"{"event_type":"PostToolUse","provider":"claude-code","session_id":"blue","event_id":"reused","payload":{"tool_name":"Read"}}"#;
+    let original_a = format!("{first}{first}{second}{repaired}\n{red_keyed}\n");
+    let original_b = format!("{red_alternate}\n{blue_keyed}\n");
+
+    // This carrier corresponds to first-wins on provider plus ID and on
+    // identical normalized unkeyed records. The repaired line still has a
+    // carrier-only interpretation, so it sits outside the excluded ranges.
+    let converted = |ns: &str| {
+        format!(
+            "{{\"at_ns\":\"{ns}\",\"event\":\"Stop\",\"provider\":\"claude-code\",\"session_id\":\"red\",\"payload\":{{\"event_id\":\"payload-value\",\"reason\":\"done\"}}}}\n"
+        )
+    };
+    let converted_a = converted("1769904000000100000");
+    let converted_b = converted("1769904000000200000");
+    let repaired_carrier = concat!(
+        r#"{"event_id":"repaired","event":"PreToolUse","provider":"claude-code","session_id":"red","payload":{"tool_name":"Read"}}"#,
+        "\n",
+    );
+    let keyed_carrier = concat!(
+        r#"{"event_id":"reused","event":"PostToolUse","provider":"claude-code","session_id":"red","payload":{"tool_name":"Edit"}}"#,
+        "\n",
+    );
+    let prefix = format!("{converted_a}{converted_b}");
+    let carrier = format!("{prefix}{repaired_carrier}{keyed_carrier}");
+    let path = home.dir.path().join("converted.ndjson");
+    fs::write(&path, &carrier).unwrap();
+    let hash = BlobHash::of(carrier.as_bytes());
+    let discarded = [
+        [0, prefix.len() as u64],
+        [
+            (prefix.len() + repaired_carrier.len()) as u64,
+            carrier.len() as u64,
+        ],
+    ];
+    let red = SessionId::parse("claude-code:red").unwrap();
+    let blue = SessionId::parse("claude-code:blue").unwrap();
+    let cut;
+    let proposal = |ranges: Vec<[u64; 2]>| {
+        let mut rows = vec![
+            original(&original_a, 1, true),
+            original(&original_b, 2, false),
+        ];
+        rows.sort_by_key(|row| row.hash);
+        HookCompaction {
+            original_count: rows.len(),
+            originals: Box::new(rows.into_iter().map(Ok)),
+            carriers: vec![HookCarrierSelection {
+                input: hash,
+                excluded_ranges: ranges,
+            }],
+        }
+    };
+    {
+        let (mut engine, _lock) = home.engine(64 << 20);
+        engine
+            .import_with_options(
+                &[path],
+                &ImportOptions {
+                    origin: Some("hook-spool".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let prior = home.read(|reader| reader.events(&red));
+        assert_eq!(
+            prior.len(),
+            3,
+            "the producer's payload ID is not two carrier IDs on the old cut"
+        );
+        assert!(home.read(|reader| reader.events(&blue)).is_empty());
+
+        let writer = engine.writer();
+        for body in [&original_a, &original_b] {
+            writer
+                .bytes()
+                .put(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
+                .unwrap();
+        }
+        let sender = writer.archive();
+        let malformed = sender.replace_hook_compaction(proposal(vec![[1, prefix.len() as u64]]));
+        assert!(malformed.is_err());
+        assert_eq!(home.read(|reader| reader.events(&red)), prior);
+        assert_eq!(exact_original(&home, &original(&original_a, 1, true)), None);
+        let mut incomplete = proposal(discarded.to_vec());
+        incomplete.original_count += 1;
+        assert!(sender.replace_hook_compaction(incomplete).is_err());
+        assert_eq!(exact_original(&home, &original(&original_a, 1, true)), None);
+
+        #[cfg(feature = "faults")]
+        {
+            use polylogue_store::fault::{self, Action};
+            fault::arm("write.archive_commit", "", Action::Fail, 0, 1);
+            let failed = sender.replace_hook_compaction(proposal(discarded.to_vec()));
+            fault::clear();
+            assert!(failed.is_err());
+            assert_eq!(exact_original(&home, &original(&original_a, 1, true)), None);
+            assert_eq!(
+                home.count("SELECT count(*) AS n FROM inputs.hook_carrier_selection"),
+                0
+            );
+        }
+
+        let receipt = sender
+            .replace_hook_compaction(proposal(discarded.to_vec()))
+            .unwrap();
+        cut = receipt.position.inputs;
+        assert_eq!(receipt.outcome.originals_restored, 2);
+        assert_eq!(receipt.outcome.originals_selected, 2);
+        assert_eq!(receipt.outcome.carriers_selected, 1);
+        // Close immediately after committing the capture, before asking
+        // catch-up to retract the old carrier statements.
+    }
+
+    let after;
+    {
+        let (mut engine, _lock) = home.engine(64 << 20);
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        let red_events = home.read(|reader| reader.events(&red));
+        let blue_events = home.read(|reader| reader.events(&blue));
+        assert_eq!(red_events.len(), 5);
+        assert_eq!(blue_events.len(), 1);
+        assert_eq!(blue_events[0].data["tool_name"], "Read");
+        let mut times: Vec<_> = red_events
+            .iter()
+            .filter(|e| e.kind == "hook_stop")
+            .map(|e| (e.at.unwrap().unix_ns(), e.data.get("at_ns").is_some()))
+            .collect();
+        times.sort_unstable();
+        assert_eq!(
+            times,
+            [
+                (1769904000000100000, false),
+                (1769904000000100000, false),
+                (1769904000000200000, false)
+            ]
+        );
+        assert_eq!(
+            red_events
+                .iter()
+                .filter(|e| e.data["event_id"] == "repaired")
+                .count(),
+            1
+        );
+        assert_eq!(
+            red_events
+                .iter()
+                .filter(|e| e.data["event_id"] == "reused")
+                .count(),
+            1
+        );
+        assert_eq!(
+            home.count(
+                "SELECT count(*) AS n FROM event_other_parse WHERE kind='hook_post_tool_use'"
+            ),
+            1
+        );
+        for (body, row) in [
+            (&original_a, original(&original_a, 1, true)),
+            (&original_b, original(&original_b, 2, false)),
+        ] {
+            assert_eq!(
+                exact_original(&home, &row).as_deref(),
+                Some(body.as_bytes())
+            );
+        }
+        let blobs = engine.archive.blobs().unwrap();
+        assert_eq!(
+            home.read(|reader| reader.stored_range(
+                &hash.to_string(),
+                1,
+                0,
+                carrier.len() as u64,
+                &blobs
+            )),
+            carrier.as_bytes()
+        );
+        let replay = engine
+            .writer()
+            .archive()
+            .replace_hook_compaction(proposal(discarded.to_vec()))
+            .unwrap();
+        assert_eq!(replay.position.inputs, cut);
+        assert_eq!(replay.outcome, Default::default());
+        assert!(
+            engine
+                .writer()
+                .archive()
+                .replace_hook_compaction(proposal(vec![[0, carrier.len() as u64]]))
+                .is_err()
+        );
+        let later = home.dir.path().join("later.json");
+        fs::write(&later, &carrier).unwrap();
+        let imported = engine
+            .import_with_options(
+                &[later],
+                &ImportOptions {
+                    origin: Some("hook-spool".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(imported.readable, polylogue_engine::Readable::Now);
+        assert_eq!(home.read(|reader| reader.events(&red)), red_events);
+        // Byte ranges and values from the ordinary event reader, including
+        // which statement won, must agree with a fresh index.
+        after = (red_events, blue_events);
+    }
+    delete_index(&home.root);
+    let (mut engine, _lock) = home.engine(64 << 20);
+    let rebuilt = engine.run_until_idle().unwrap();
+    assert!(rebuilt.errors.is_empty(), "{rebuilt:?}");
+    assert_eq!(
+        after,
+        (
+            home.read(|reader| reader.events(&red)),
+            home.read(|reader| reader.events(&blue))
+        )
+    );
+}

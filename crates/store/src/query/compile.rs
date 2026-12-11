@@ -144,8 +144,11 @@ pub struct Program {
     row_sources: Option<Vec<relations::RowSource>>,
     #[serde(skip)]
     time_text_columns: std::collections::BTreeSet<String>,
-    /// Ordered by relevance to text terms.
+    /// A relevance score is available, even when another key orders the rows.
     pub ranked: bool,
+    /// Relevance participates in the ordering used to select or page rows.
+    #[serde(skip)]
+    pub order_uses_rank: bool,
     /// What a ranked row's snippet looks for: the positive top-level prose
     /// terms, all of them required.
     pub snippet_terms: Vec<SnippetTerms>,
@@ -185,6 +188,29 @@ pub struct Program {
     /// continues after the last row's values of these columns. Empty for a
     /// summary, which is one row.
     pub order: Vec<OrderKey>,
+}
+
+impl Program {
+    /// Whether changes to the full-text files can change this population.
+    pub fn uses_search_postings(&self) -> bool {
+        let reads = crate::search::publication::reads_postings;
+        match &self.statements {
+            Statements::Keyed(rows) => reads(&rows.keys) || reads(&rows.count),
+            Statements::Derived(rows) => reads(&rows.rows),
+        }
+    }
+
+    /// Whether a cursor must keep the original full-text publication.
+    pub fn cursor_depends_on_search_rank(&self) -> bool {
+        self.order_uses_rank
+            || match &self.statements {
+                Statements::Keyed(_) => false,
+                // A relation can consume rank through an earlier cut, a
+                // renamed column, a predicate or a nested operand. The final
+                // output order alone cannot establish independence.
+                Statements::Derived(rows) => crate::search::publication::ranks_postings(&rows.rows),
+            }
+    }
 }
 
 /// A cut of ordered rows: `count` rows (all when `None`) after the first

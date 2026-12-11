@@ -199,6 +199,10 @@ pub struct EventRow {
     /// when earlier source values are hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// The producer supplied no invocation ID. Name this event by the exact
+    /// record that supplied it, even when it belongs to a session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_identity: bool,
 }
 
 impl From<Event> for EventRow {
@@ -208,6 +212,7 @@ impl From<Event> for EventRow {
             stored_fields: Vec::new(),
             imported: None,
             id: None,
+            record_identity: false,
         }
     }
 }

@@ -3,7 +3,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 3);
 
 pub mod snapshot;
 
@@ -18,7 +18,8 @@ use crate::fields::ExpectedType as T;
 
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{
-    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, scan_row_dump,
+    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, decode_row_dump_line,
+    scan_row_dump,
 };
 use crate::fields::{Fields, Rule};
 use crate::parse::{MessageRow, Output, Parse, ParseStep};
@@ -321,6 +322,9 @@ impl ExportParser for Database {
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
         let stats = scan_row_dump(reader, |_, value, _| {
+            let Some(value) = value else {
+                return Ok(());
+            };
             self.rows_seen = true;
             let (table, row) = match Line::of(value) {
                 Ok(Line::Schema { .. }) => {
@@ -405,6 +409,9 @@ impl ExportParser for Database {
             .rewind()
             .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
         scan_row_dump(reader, |range, value, raw| {
+            let Some(value) = value else {
+                return items.push(range, vec![3], None, raw);
+            };
             let row_key = key(value);
             let line = Line::of(value);
             let known = matches!(
@@ -478,7 +485,7 @@ impl ExportParser for Database {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let value = decode_row_dump_line(bytes)?;
         let kind = value.str("t").unwrap_or("?");
         if let Some(reason) = &self.refusal {
             sink.records.record(kind, &RecordOutcome::skipped(reason));

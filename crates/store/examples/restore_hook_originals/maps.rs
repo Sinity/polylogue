@@ -153,7 +153,7 @@ impl Observation {
     }
 }
 
-pub fn originals(dir: &Path) -> Result<impl Iterator<Item = Result<HookOriginal>>> {
+pub fn originals(dir: &Path) -> Result<impl Iterator<Item = Result<HookOriginal>> + use<>> {
     let mut containers = rows::<serde_json::Value>(
         dir,
         "container_member",

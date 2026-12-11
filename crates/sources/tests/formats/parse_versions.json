@@ -1,6 +1,6 @@
 {
   "ai-studio": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=2,inline-bytes=1",
     "66d53ea11ece4726957b8ffb192884469782398213fa0e7d1723558bf3eaf652"
   ],
   "aider": [
@@ -20,12 +20,12 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=4,chatgpt=5,claude-ai=3,codex-cloud=1,gemini-app=1,grok=2,inline-bytes=1",
-    "43ddbc62b95620f0bedef233ec0ffd44667946a6798a046e6f159a384bceb151"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=4,chatgpt=6,claude-ai=3,codex-cloud=1,gemini-app=2,grok=2,inline-bytes=1",
+    "4249701c0bfbd4c253474ab21544d7436d80e76f66ec518d4cd7e4df3fcd456a"
   ],
   "chatgpt": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=5",
-    "dbd313f396deeca36becede56cb1d4db8aa00b208538fafc34262ceea94b6403"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=6",
+    "e66f93f141e5b9cd0d98750cf9c1d5be7f564006e0ab1c55cced15e730b2ec82"
   ],
   "chatgpt-space": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt-space=1,inline-bytes=1",
@@ -52,7 +52,7 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,hook-spool=2,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,codex-rollout=1,hook-spool=2,inline-bytes=1",
     "31b1e08df9f4a5adfbe7ef2bbaadbf6d6c62e01de7136b2013a29f832332a1f0"
   ],
   "codex-cloud": [
@@ -68,11 +68,11 @@
     "7c34ffbb1a9096ff5ad2caeddff7469d7c5578c7236b3ada4b2215893d09ea0f"
   ],
   "gemini-app": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-app=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-app=2",
     "97b60bc1b86d341a821a4131b4c7704655ccc404e465cbca4ffd9d4b150c68bb"
   ],
   "gemini-cli": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=2",
     "76a94ef6f23d015d8610c65383f273be5eac30b716ffc0dadacfc681bb8db7b5"
   ],
   "grok": [
@@ -84,11 +84,11 @@
     "3ce041d6cd908e0218919f480574b878589344270fab2f4ce36d6ed419278b0f"
   ],
   "hermes": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=2,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=3,row-dump=1",
     "a9ccd659130f9b2b17263e4c033a742b8eef034dee76ae846b16ccff19428865"
   ],
   "hermes-snapshot": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=2,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=3,row-dump=1",
     "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
   ],
   "hook-spool": [
@@ -96,7 +96,7 @@
     "d82ab1c3251ced5009f805d099b484013baf2579e01074f99ed9f067471499c2"
   ],
   "llm": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,datasette-llm=1,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,datasette-llm=2,row-dump=1",
     "5c07416ff02e245ebeb5fa63f0e5d7ed1b970c923a2d21f2c2e40e68471d6ccb"
   ],
   "openai-chat": [

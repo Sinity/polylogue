@@ -88,7 +88,36 @@ Polylogue keeps every input, and can parse it again at any time; the deletion st
 
 The hook compaction's original maps describe immutable imports with one revision and one whole-blob extent. The offline `restore_hook_originals` example checks those maps with `--check MAPS` and can admit them to an existing, stopped archive with `--restore MAPS ARCHIVE_HOME`. Check the map files against their independent backup receipt before using them. The capture writer verifies each referenced body by size and digest before attaching it. It writes ordinary input rows and preserves the original observation IDs and paths. A later sighting gets a local position after the revision's acquisition so the revision and parse readers keep the acquisition evidence. The batch publishes both positions atomically. An exact retry writes nothing, and an interrupted run can resume by reading the same maps again.
 
-The original hook layouts are parsed when the archive opens those inputs by origin and stored path. Live hook discovery still uses the canonical spool layout. Recovering original identities leaves the converted carriers in place. A decision about their retention or indexed contribution requires separate evidence about invocations with missing IDs and conflicting statements.
+The original hook layouts are parsed using the acquisition observation. Hook
+events with a producer ID are keyed by session and invocation ID. In the
+selected historical originals, an unkeyed invocation is identified by its input,
+chain and record coordinates. Equal payloads and times can belong to different
+invocations. Repeated sightings of the same input do not add occurrences.
+
+Conversion provenance is established by replaying the preserved converter
+against the original maps and comparing each generated carrier stream against
+the exact archived revision. From that replay, `restore_hook_originals --select`
+reads a JSON line per emitted record. Each line supplies `carrier` (its content
+digest), `carrier_start` (its byte offset), `converted` (the full line),
+`original_path` (the acquisition path), `original_start` and `original` (the
+exact source line). The selection includes complete carrier ranges whose
+session, event and data have original readings. The original supplies the
+recorded clock when conversion computed a different wrapper timestamp.
+Unreadable originals and carrier-only readings leave the carrier contribution
+in place. The original and converted bytes remain individually addressable.
+
+On a stopped **copied archive**, `restore_hook_originals --replace MAPS
+CARRIER_SELECTION ARCHIVE_HOME` commits the complete original catalog and
+selected carrier ranges in one capture transaction. Repeating the exact
+selection writes nothing. Ordinary catch-up replaces the affected parses,
+including withdrawal of carrier statements that have lost their contribution.
+Only selected original and carrier identities receive an interpretation version.
+
+Catch-up commits index work in parts. Qualify the replacement index on the
+copied archive before selecting the archive and index together for service.
+An index from an independently modified archive is ineligible for the ordinary
+prepared-index handoff to the serving archive. Preserve the previous matched
+cut until the replacement and independent restore have passed readback.
 
 ## Parses
 
@@ -107,6 +136,7 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
 - **Message IDs are stable across re-parse and rewrite.** A message takes the source's own ID where the source gives one. A record without one (an AI Studio chunk, a Codex item, a Gemini page turn or activity entry, a Claude Code record without `uuid`, every Grok CLI and Aider message) is named by its content: its session, a hash of its role and content, and how many earlier messages of the session in the same chain had the same role and content (`<session>~<role>-<hash>-<n>`). A position is never part of an ID, because a rewrite moves positions; an edited message gets a new ID. An unchanged message keeps its ID unless an earlier message of its session with the same role and content was removed or inserted: equal messages are numbered in order, so removing an earlier copy gives each later copy the number one lower (`A X A` rewritten as `X A` gives the remaining `A` the first `A`'s ID). Equal messages say the same thing, so a note on the removed copy then names the copy that remains, and the former ID of the last copy reads as missing; nothing rewrites the note. The kind of ID is recorded with each parse row (`id_kind`).
 - **Only typed content names are numbered.** A parser marks each message it names by its content (`id_kind`); when a chain's names are resolved, only those messages are numbered and only the references that name them renamed. A provider's own ID, or text in an event, that is spelled like a content name is kept as the source wrote it; the message IDs inside an event's data are renamed only in a compaction boundary's typed fields.
 - **A split response has one content occurrence.** If its first record has no native ID, that record's content names the response. The continuation records contribute blocks and leave aliases for references to them.
+- **A longer statement keeps its first occurrence.** When an appended record supplies more blocks for a message already read, the re-emitted row at the first record's position keeps that message's occurrence number.
 - **A stored row never reads as a default.** A stored name the model's enum does not have, an ID that does not parse, unparseable attributes or a negative count is a read error naming the row or column; it is never read as a user message, empty attributes or a skipped row.
 - A complete message parse records its block count. A partial parse also records the original positions it holds. Displayed records use their blocks' positions directly and store the original count only when some blocks are missing.
 - Which route's parse of a conversation is shown, field by field, is in [sessions.md](sessions.md#one-conversation-through-several-routes).

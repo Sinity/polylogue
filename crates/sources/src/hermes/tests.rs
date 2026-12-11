@@ -554,3 +554,43 @@ fn later_rows_replace_earlier_rows_and_keep_message_ranges() {
     let source: Json = serde_json::from_str(&raw[row.offset as usize..row.end as usize]).unwrap();
     assert_eq!(source["r"]["content"], "old row");
 }
+
+#[test]
+fn row_dump_keeps_sessions_on_both_sides_of_a_malformed_line() {
+    let raw = format!(
+        "{}\n{}\n{}\n{{bad json}}\n{}\n{}",
+        header("test"),
+        session("before", None, None),
+        message(1, "before", "user", "first prompt"),
+        session("after", None, None),
+        message(2, "after", "user", "second prompt"),
+    );
+    let read = |raw: &str| {
+        crate::export::fixture::parse(
+            &mut open(Path::new("state.db.jsonl")).unwrap(),
+            raw.as_bytes(),
+        )
+        .unwrap()
+    };
+    for (input, unreadable) in [(&raw, 1), (&format!("{raw}\n{{\"t\":"), 2)] {
+        let parsed = read(input);
+        let mut sessions: Vec<_> = parsed
+            .output
+            .sessions
+            .iter()
+            .map(|session| session.id.native().as_str())
+            .collect();
+        sessions.sort_unstable();
+        assert_eq!(sessions, ["after@profile-test", "before@profile-test"]);
+        let mut prompts: Vec<_> = parsed
+            .output
+            .messages
+            .iter()
+            .map(|row| row.message.text())
+            .collect();
+        prompts.sort_unstable();
+        assert_eq!(prompts, ["first prompt", "second prompt"]);
+        assert_eq!(parsed.counts.records, 5 + unreadable);
+        assert_eq!(parsed.counts.unreadable.values().sum::<u64>(), unreadable);
+    }
+}

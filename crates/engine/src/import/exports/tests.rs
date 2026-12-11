@@ -374,6 +374,53 @@ fn repeated_conversation_markers_follow_logical_order_and_repeated_facts_keep_th
 }
 
 #[test]
+fn active_chatgpt_branch_follows_the_newest_export_update() {
+    let w = ClaudeHome::new();
+    let active = || {
+        let reads = w.reads();
+        let reader = reads.reader().unwrap();
+        let rows = reader
+            .query(
+                "SELECT id FROM message WHERE id IN ('chatgpt:red','chatgpt:blue')
+                 AND on_active_path=1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0]["id"].as_str().unwrap().to_owned()
+    };
+    {
+        let (mut e, _lock) = engine(&w, 8);
+        for (number, time, leaf, expected) in [
+            (1, 1_785_578_410, "red", "chatgpt:red"),
+            (2, 1_785_578_420, "blue", "chatgpt:blue"),
+            (3, 1_785_578_430, "red", "chatgpt:red"),
+            (4, 1_785_578_415, "blue", "chatgpt:red"),
+        ] {
+            let path = w.dir.path().join(format!("conversations-{number:03}.json"));
+            let mut value = conversation(
+                "branch",
+                1,
+                &[("u", "Prompt"), ("red", "Red"), ("blue", "Blue")],
+            );
+            value["mapping"]["blue"]["parent"] = json!("u");
+            value["current_node"] = json!(leaf);
+            value["update_time"] = json!(time);
+            fs::write(&path, serde_json::to_vec(&[value]).unwrap()).unwrap();
+            let report = e.import(&[path]).unwrap();
+            assert!(report.refused.is_empty(), "{report:?}");
+            assert!(report.work.errors.is_empty(), "{report:?}");
+            assert_eq!(active(), expected);
+        }
+        assert_eq!(texts(&w, "chatgpt:branch"), ["Prompt", "Red", "Blue"]);
+    }
+    polylogue_testkit::delete_index(&w.root);
+    let (mut e, _lock) = engine(&w, 8);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(active(), "chatgpt:red");
+}
+
+#[test]
 fn pending_live_input_commits_before_bulk_array_delivery() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("conversations.json");

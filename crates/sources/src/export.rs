@@ -400,10 +400,11 @@ where
     }
 }
 
-/// Visits complete records and their original byte ranges, one line at a time.
+/// Visits each line and its original byte range. Undecodable lines have no
+/// value but can still be staged as unkeyed items for unreadable accounting.
 pub(crate) fn scan_row_dump(
     reader: &mut dyn Input,
-    mut visit: impl FnMut(Range<u64>, &Json, &[u8]) -> Result<(), String>,
+    mut visit: impl FnMut(Range<u64>, Option<&Json>, &[u8]) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
     let mut bytes = Vec::new();
     let mut offset = 0;
@@ -423,16 +424,23 @@ pub(crate) fn scan_row_dump(
         if size == 0 {
             break;
         }
-        if bytes.last() != Some(&b'\n') {
-            return Err(ScanError::Callback("incomplete row dump line".into()));
-        }
-        let value = serde_json::from_slice(&bytes).map_err(ScanError::Malformed)?;
+        let value = serde_json::from_slice(&bytes).ok();
         stats.elements += 1;
         stats.peak_element_bytes = stats.peak_element_bytes.max(bytes.len());
-        visit(offset..offset + size as u64, &value, &bytes).map_err(ScanError::Callback)?;
+        visit(offset..offset + size as u64, value.as_ref(), &bytes).map_err(ScanError::Callback)?;
         offset += size as u64;
     }
     Ok(stats)
+}
+
+pub(crate) fn decode_row_dump_line(raw: &[u8]) -> Result<Json, String> {
+    serde_json::from_slice(raw).map_err(|error| {
+        if error.is_eof() && !raw.ends_with(b"\n") {
+            malformed(&error)
+        } else {
+            format!("malformed JSON: {error}")
+        }
+    })
 }
 
 /// A stored input that can reopen from its beginning. Rewinding does not

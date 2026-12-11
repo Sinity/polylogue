@@ -363,6 +363,18 @@ impl ReadLimit {
         if self.deadline().is_none() {
             return work().map(Some);
         }
+        self.with_step_budget(steps, work)
+    }
+
+    /// Bounds an embedded preview even when its enclosing read has no deadline.
+    pub fn with_step_budget<T, E>(
+        &self,
+        steps: u64,
+        work: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E>
+    where
+        E: From<StoreError>,
+    {
         let stop = self.steps.load(Ordering::Relaxed).saturating_add(steps);
         let outer = self.step_stop.fetch_min(stop, Ordering::Relaxed);
         let result = work();

@@ -120,19 +120,8 @@ pub(super) fn expression(
 }
 
 impl Compiler<'_> {
-    /// Expressions keep stored units: nanodollars and milliseconds.
-    pub(super) fn sql_expression(
-        &mut self,
-        value: &Expression,
-        scope: &RowContext,
-        at: usize,
-    ) -> Result<(String, ColKind), QueryError> {
-        self.sql_expression_with(value, at, &mut |compiler, field, at| {
-            compiler.expr(field, scope, at)
-        })
-    }
-
     /// The same expression rules apply to unit rows and derived columns.
+    /// Expressions keep stored units: nanodollars and milliseconds.
     pub(super) fn sql_expression_with<F>(
         &mut self,
         value: &Expression,

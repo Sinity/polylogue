@@ -916,6 +916,7 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
                                 block: block as u64,
                                 attachment: 0,
                                 source_id: "file-exact".into(),
+                                size: None,
                             }],
                         )
                         .unwrap();

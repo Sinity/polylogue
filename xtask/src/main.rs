@@ -7,8 +7,9 @@ mod schema_history;
 mod selection;
 
 use clap::Parser;
+use devkit::select::{Changes, Workspace};
 use devkit::{Nextest, Run, TestStatus};
-use selection::{Base, Selection};
+use selection::{AffectedTests, Base, Selection};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -163,16 +164,17 @@ fn nextest(args: Vec<String>) -> Nextest {
 /// How nextest runs a selection, or `None` when it selects no package. A
 /// partition may hold none of the selected tests.
 fn test_options(
-    root: &std::path::Path,
-    base: Option<&str>,
+    root: &Path,
+    changes: Option<&Changes>,
     selection: &Selection,
 ) -> Result<Option<Nextest>, String> {
-    let workspace = selection::Workspace::load(root)?;
-    let changed = match base {
-        Some(base) => selection::changed_packages(root, base)?,
-        None => None,
-    };
-    let Some(arguments) = selection.nextest_arguments(&workspace, base, changed.as_ref())? else {
+    let workspace = Workspace::read(root)?;
+    let affected = changes
+        .map(|changes| AffectedTests::capture(&workspace, changes))
+        .transpose()?;
+    let workspace = selection::Workspace::from_workspace(&workspace);
+    let arguments = selection.nextest_arguments(&workspace, affected.as_ref())?;
+    let Some(arguments) = arguments else {
         return Ok(None);
     };
     let mut options = nextest(arguments);
@@ -183,32 +185,48 @@ fn test_options(
 
 /// The selected tests under nextest; their packages' test targets and what
 /// those depend on are all that builds.
-fn test(run: &mut Run, base: Option<&str>, selection: &Selection) -> devkit::Result {
-    let options = run.step("test packages", |run| {
-        Ok(test_options(&run.root, base, selection)?)
+fn test(run: &mut Run, changes: Option<&Changes>, selection: &Selection) -> devkit::Result {
+    let options = run.step("test plan", |run| {
+        Ok(test_options(&run.root, changes, selection)?)
     })?;
     match options {
-        Some(options) => run.nextest("test", &options),
-        None => Ok(()),
+        Some(options) => {
+            if changes.is_some() {
+                eprintln!("Affected test arguments: {:?}", options.args);
+            }
+            run.nextest("test", &options)
+        }
+        None => {
+            eprintln!("No packages match the test selection");
+            Ok(())
+        }
     }
 }
 
+fn affected_changes(run: &mut Run, base: &Base) -> devkit::Result<Option<Changes>> {
+    base.reference()
+        .map(|reference| {
+            run.step("affected comparison", |run| {
+                let changes = Changes::capture(&run.root, reference, &run.tree)?;
+                let head = run.tree.head.as_deref().ok_or("missing source commit")?;
+                let tree = run.tree.git_tree.as_deref().ok_or("missing source tree")?;
+                eprintln!("Affected comparison: source {head} tree {tree}, base {reference} = {}, merge base {}", changes.base(), changes.merge_base());
+                if let Some(dirty) = &run.tree.dirty {
+                    eprintln!("Affected comparison includes local changes ({dirty}); results are provisional");
+                }
+                Ok(changes)
+            })
+        })
+        .transpose()
+}
+
 /// The Nix checks, unless a base is given and the changes since it leave
-/// their inputs alone. Returns the changed files when a base was given.
-fn nix_checks(run: &mut Run, base: Option<&str>) -> devkit::Result<Option<Vec<String>>> {
-    let files = match base {
-        Some(base) => Some(run.step("nix selection", |run| {
-            Ok(nix::changed_files(&run.root, base)?)
-        })?),
-        None => None,
-    };
-    if files
-        .as_ref()
-        .is_none_or(|files| files.iter().any(|file| nix::is_nix_input(file)))
-    {
+/// their inputs alone.
+fn nix_checks(run: &mut Run, changes: Option<&Changes>) -> devkit::Result {
+    if changes.is_none_or(|changes| changes.files().iter().any(|file| nix::is_nix_input(file))) {
         nix::check(run)?;
     }
-    Ok(files)
+    Ok(())
 }
 
 /// Appends failed and slow tests to the GitHub Actions job summary, so a
@@ -427,16 +445,17 @@ fn main() -> ExitCode {
             clippy(run)
         }),
         Cli::Check { base } => run("check", &base.arguments(), |run| {
-            let reference = base.reference();
+            let changes = affected_changes(run, &base)?;
             fmt_check(run)?;
             workspace_hack(run)?;
+            nix_checks(run, changes.as_ref())?;
             // A diff confined to the Nix inputs has no Rust to build or test.
-            let files = nix_checks(run, reference)?;
+            let files = changes.as_ref().map(Changes::files);
             if !files.is_some_and(|files| {
                 !files.is_empty() && files.iter().all(|file| nix::is_nix_input(file))
             }) {
                 clippy(run)?;
-                test(run, reference, &Selection::default())?;
+                test(run, changes.as_ref(), &Selection::default())?;
             }
             Ok(())
         }),
@@ -473,10 +492,14 @@ fn main() -> ExitCode {
             base, selection, ..
         } => {
             let args: Vec<String> = std::env::args().skip(2).collect();
-            run("test", &args, |run| test(run, base.reference(), &selection))
+            run("test", &args, |run| {
+                let changes = affected_changes(run, &base)?;
+                test(run, changes.as_ref(), &selection)
+            })
         }
         Cli::Nix { base } => run("nix", &base.arguments(), |run| {
-            nix_checks(run, base.reference()).map(drop)
+            let changes = affected_changes(run, &base)?;
+            nix_checks(run, changes.as_ref())
         }),
         Cli::SchemaHistory { base } => match schema_history::check(&base) {
             Ok(()) => ExitCode::SUCCESS,

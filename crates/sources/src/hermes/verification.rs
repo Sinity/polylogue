@@ -2,8 +2,8 @@
 
 use super::{Event, Json, Parse, Sink};
 use crate::RecordOutcome;
-use crate::export::scan_row_dump;
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{decode_row_dump_line, scan_row_dump};
 use crate::row_dump::Line;
 use polylogue_model::JsonExt;
 use std::path::Path;
@@ -46,7 +46,7 @@ impl ExportParser for Verification {
         sink: &mut Sink<'_>,
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let value = decode_row_dump_line(bytes)?;
         let line = Line::of(&value);
         let (table, row) = match line {
             Ok(Line::Row { table, row }) => (table, Some(row)),

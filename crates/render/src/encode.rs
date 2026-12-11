@@ -1008,11 +1008,6 @@ pub(crate) fn text_follows(characters: u64) -> String {
     format!("… {characters} more characters of this text follow")
 }
 
-/// The note under a table that shows only the first rows of its query.
-pub(crate) fn more_rows(unit: &str) -> String {
-    format!("… more {unit} match; list them all with the query")
-}
-
 /// The line of an omission: how much of what was left out, and why.
 pub(crate) fn omission(count: &str, unit: &str, why: &str) -> String {
     format!("… {count} {unit}: {why}")

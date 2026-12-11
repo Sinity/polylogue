@@ -171,6 +171,16 @@ fn global(name: &str) -> Option<&'static GlobalOption> {
     GLOBAL_OPTIONS.iter().find(|option| option.name == name)
 }
 
+fn push_word(words: &mut Vec<String>, problem: &mut Option<String>, argument: &OsStr) {
+    if let Some(word) = argument.to_str() {
+        words.push(word.to_owned());
+    } else {
+        problem.get_or_insert_with(|| "command arguments must be UTF-8".to_owned());
+        // Completion can still use the shape of an unreadable command line.
+        words.push(argument.to_string_lossy().into_owned());
+    }
+}
+
 /// A command line, read once.
 pub(crate) struct Invocation {
     /// The deployment options it names.
@@ -268,8 +278,7 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
     let mut rest = arguments.iter().skip(1);
     while let Some(argument) = rest.next() {
         let Some(word) = argument.to_str() else {
-            problem.get_or_insert_with(|| "command arguments must be UTF-8".to_owned());
-            words.push(argument.to_string_lossy().into_owned());
+            push_word(&mut words, &mut problem, argument);
             continue;
         };
         if word == "--" {
@@ -278,7 +287,7 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
             words.push(word.to_owned());
             leading_ended = true;
             if let Some(literal) = rest.next() {
-                words.push(literal.to_string_lossy().into_owned());
+                push_word(&mut words, &mut problem, literal);
             }
             continue;
         }
@@ -313,7 +322,7 @@ pub(crate) fn scan(arguments: &[OsString], environment: &EnvSnapshot) -> Invocat
                     && assigned.is_none()
                     && let Some(value) = rest.next()
                 {
-                    words.push(value.to_string_lossy().into_owned());
+                    push_word(&mut words, &mut problem, value);
                 }
             }
             None => {

@@ -294,9 +294,8 @@ pub(crate) fn record_start(
 /// Forgets why `index` started empty once its first fill has finished: a
 /// recorded start means the fill is still running, which is what replies
 /// and the status headline say (docs/operations.md, What it shows).
-pub(crate) fn clear_start(index: &Connection) -> Result<()> {
-    index.execute("DELETE FROM main.meta WHERE key = ?1", [INDEX_START])?;
-    Ok(())
+pub(crate) fn clear_start(index: &Connection) -> Result<bool> {
+    Ok(index.execute("DELETE FROM main.meta WHERE key = ?1", [INDEX_START])? != 0)
 }
 
 /// What `index` is beside the archive `archive` at its position; `None`

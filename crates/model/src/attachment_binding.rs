@@ -115,6 +115,8 @@ pub struct AttachmentSlot {
     pub block: u64,
     pub attachment: u64,
     pub source_id: String,
+    /// The attachment descriptor's byte count, when stated.
+    pub size: Option<u64>,
 }
 
 /// The unresolved attachments of a message's blocks. `ordinals[i]` is the
@@ -131,6 +133,7 @@ pub fn attachment_slots(blocks: &[crate::Block], ordinals: &[u64]) -> Vec<Attach
                     block: *ordinal,
                     attachment: index as u64,
                     source_id: source_id.to_owned(),
+                    size: attachment.size,
                 });
             }
         }

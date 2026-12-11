@@ -167,6 +167,7 @@ impl Compiler<'_> {
             session_rows: SessionRows::Physical,
             time_text_columns,
             ranked: false,
+            order_uses_rank: false,
             snippet_terms: vec![],
             id_checks: vec![],
             annotation_cutoffs: vec![],

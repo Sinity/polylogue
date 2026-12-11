@@ -843,6 +843,7 @@ impl<'a> Compiler<'a> {
             scope,
             measure,
             ranking,
+            explicit_order,
             purpose,
             ..
         } = parts;
@@ -904,6 +905,7 @@ impl<'a> Compiler<'a> {
             row_sources: None,
             time_text_columns: Default::default(),
             ranked,
+            order_uses_rank: ranked && explicit_order.is_none(),
             snippet_terms: self.snippet_terms,
             id_checks: self.id_checks,
             annotation_cutoffs: self.annotation_cutoffs,

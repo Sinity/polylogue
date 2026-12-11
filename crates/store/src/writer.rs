@@ -1718,6 +1718,7 @@ impl IndexWriterThread {
             let waits = stopping
                 || follow_now
                 || nothing_coming
+                || filled
                 || !(replacements.is_empty()
                     && agains.is_empty()
                     && recomputes.is_empty()
@@ -1796,10 +1797,15 @@ impl IndexWriterThread {
                     crate::log!(warning, "writer: stage runs: {error}");
                 }
             }
-            if std::mem::take(&mut filled)
-                && let Err(error) = crate::index::file::clear_start(&self.index)
-            {
-                crate::log!(warning, "writer: index start: {error}");
+            if std::mem::take(&mut filled) {
+                match crate::index::file::clear_start(&self.index) {
+                    Ok(true) => self
+                        .commits
+                        .locked()
+                        .committed(crate::completion::CommittedParts::CONTENT),
+                    Ok(false) => {}
+                    Err(error) => crate::log!(warning, "writer: index start: {error}"),
+                }
             }
             for reply in pending_counts.drain(..) {
                 let _ = reply.send(

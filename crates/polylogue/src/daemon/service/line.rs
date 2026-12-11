@@ -673,7 +673,13 @@ fn resolve(
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
+    // A fixed Page placement binds the exact saved result itself.
+    let places_result = matches!(
+        &given,
+        LineSubject::Reference(Reference::Result { row: None, .. })
+    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
+        && !places_result
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
@@ -1050,7 +1056,7 @@ fn rows_page<'daemon>(
         let may_wait = waiting.is_some();
         crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
             let wait_again = may_wait && prepared.is_empty();
-            let answer = if wait_again {
+            let mut answer = if wait_again {
                 prepared.without_exact_count()?
             } else {
                 crate::daemon::handler::hand_over("optional query count")?;
@@ -1067,9 +1073,12 @@ fn rows_page<'daemon>(
                 })
                 .transpose()?;
             let count = answer.value.count();
-            let exact = count.is_some()
-                && current
-                && answer.outcome != crate::daemon::query::Outcome::Incomplete;
+            let exact = answer.value.count_exact().unwrap_or_else(|| {
+                count.is_some()
+                    && current
+                    && answer.outcome != crate::daemon::query::Outcome::Incomplete
+            });
+            answer.value.set_count_exact(count.map(|_| exact));
             Ok(polylogue_reading::execution::InvocationResult {
                 value: (
                     super::query_outcome(answer, &missing)

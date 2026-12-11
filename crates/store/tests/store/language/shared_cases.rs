@@ -14,7 +14,14 @@ use query_language::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const OUTER_FIELDS: &[&str] = &["id", "input_tokens", "output_tokens", "repo", "title"];
+const OUTER_FIELDS: &[&str] = &[
+    "id",
+    "input_tokens",
+    "output_tokens",
+    "repo",
+    "title",
+    "cwd",
+];
 const CHILD_FIELDS: &[&str] = &["message", "session", "exit_code", "at"];
 struct Product;
 struct Plan {
@@ -373,6 +380,10 @@ impl Execution {
                 polylogue_model::SessionKind::Main,
             );
             session.repo = string(row.fields.get("repo")).map(str::to_owned);
+            session.cwd = string(row.fields.get("cwd"))
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
             session.title = string(row.fields.get("title")).map(|text| polylogue_model::Title {
                 text: text.into(),
                 source: polylogue_model::TitleSource::Generated,
@@ -719,7 +730,7 @@ fn raise_open_file_limit() {
 #[test]
 fn shared_language_laws_run_through_product_compilation_and_keyset_pages() {
     raise_open_file_limit();
-    let cases = compiler_cases::cases(&compiler_cases::Vocabulary {
+    let vocabulary = compiler_cases::Vocabulary {
         outer: "sessions".into(),
         children: "tool_calls".into(),
         number: "input_tokens".into(),
@@ -727,7 +738,10 @@ fn shared_language_laws_run_through_product_compilation_and_keyset_pages() {
         category: "repo".into(),
         text: "title".into(),
         end: "output_tokens".into(),
-    });
+    };
+    let mut cases = compiler_cases::cases(&vocabulary);
+    cases.extend(compiler_cases::prefix_cases(&vocabulary));
+    cases.extend(compiler_cases::path_prefix_cases(&vocabulary, "cwd"));
     let failures = compiler_cases::check(&Product, &mut Execution::default(), &cases);
     assert!(failures.is_empty(), "{failures:#?}");
 }

@@ -5,6 +5,112 @@ use polylogue_model::{Block, Role};
 fn reference(text: &str) -> Reference {
     Reference::parse(text).unwrap()
 }
+
+#[test]
+fn split_response_alias_spans_bind_the_original_message_and_cite_its_text() {
+    use crate::fixture::writer::message_in;
+    use polylogue_model::{Alias, IdKind, MessageRow, Output, Session, SessionKind};
+
+    let mut archive = WriterArchive::new();
+    let message = message_in(
+        "claude-code:keyed",
+        "claude-code:first",
+        Role::Assistant,
+        1,
+        vec![
+            Block::Text {
+                text: "first".into(),
+            },
+            Block::Text {
+                text: "last".into(),
+            },
+        ],
+    );
+    let version = TextSourceVersion::ContentHash {
+        record: Reference::Message(message.id.clone()),
+        hash: message.content_hash().unwrap(),
+    };
+    let output = Output {
+        sessions: vec![Session::new(message.session.clone(), SessionKind::Main)],
+        aliases: vec![Alias {
+            offset: 1,
+            end: 2,
+            name: polylogue_model::MessageId::parse("claude-code:late").unwrap(),
+            target: Some(message.id.clone()),
+        }],
+        messages: vec![MessageRow {
+            offset: 0,
+            end: 2,
+            id_kind: IdKind::Native,
+            response: Some("response-a".into()),
+            page_text: false,
+            message,
+            attributes: Default::default(),
+        }],
+        ..Default::default()
+    };
+    archive.write_output("keyed", "synthetic", "/synthetic/keyed", output, 2);
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    for (alias, canonical, prefix) in [
+        (
+            "span:message:claude-code:late#b=7-11",
+            "span:message:claude-code:first#b=7-11",
+            "first\n\n",
+        ),
+        (
+            "span:block:claude-code:late#1#b=0-4",
+            "span:block:claude-code:first#1#b=0-4",
+            "",
+        ),
+    ] {
+        let alias = reference(alias);
+        let canonical = reference(canonical);
+        let source = reader.select_span_source(&alias).unwrap().unwrap();
+        let direct = reader.select_span_source(&canonical).unwrap().unwrap();
+        assert_eq!(source.origin().reference, canonical);
+        assert_eq!(source.origin(), direct.origin());
+        assert_eq!(source.coverage(), direct.coverage());
+        assert_eq!(source.seek(), direct.seek());
+        assert_eq!(source.version(), &version);
+        assert!(source.committed().is_some());
+        assert_eq!(source.committed(), direct.committed());
+        let mut text = String::new();
+        let flow = source
+            .visit_text(|piece| {
+                text.push_str(piece);
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert!(flow.is_continue());
+        assert_eq!(text, "last");
+        assert_eq!(
+            reader.reference_hash(&alias).unwrap(),
+            Some(BlobHash::of(b"last"))
+        );
+        let quote = crate::reference::link_quote(conn, conn, &alias)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quote.exact, "last");
+        assert_eq!(quote.prefix, prefix);
+        assert!(quote.suffix.is_empty());
+    }
+    for missing in [
+        "span:message:claude-code:missing#b=7-11",
+        "span:block:claude-code:late#2#b=0-4",
+    ] {
+        let missing = reference(missing);
+        assert!(reader.select_span_source(&missing).unwrap().is_none());
+        assert!(reader.reference_hash(&missing).unwrap().is_none());
+        assert!(
+            crate::reference::link_quote(conn, conn, &missing)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 #[test]
 fn selected_prefix_is_portable_without_reading_or_hashing_unknown_suffix() {
     let mut archive = WriterArchive::new();

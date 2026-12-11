@@ -363,6 +363,7 @@ fn kept_results_without_match_rows_do_not_need_match_columns() {
 }
 
 mod pages;
+mod search_publication;
 
 mod input_events;
 

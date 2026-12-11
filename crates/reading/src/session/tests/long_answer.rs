@@ -108,8 +108,8 @@ fn capture(conversation: &str, answer: &str) -> Value {
 }
 
 /// Read services that return each page's cursor as its ready call.
-struct Services {
-    requests: polylogue_model::user::RequestMetadata,
+pub(super) struct Services {
+    pub(super) requests: polylogue_model::user::RequestMetadata,
 }
 
 impl ReadServices for Services {
