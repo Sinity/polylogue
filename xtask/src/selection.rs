@@ -13,6 +13,9 @@ use crate::FEATURES;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod affected;
+pub(crate) use affected::{AffectedTests, Comparison};
+
 /// The changes a run selects tests from; neither flag runs every test.
 #[derive(clap::Args, Debug, Default, Clone)]
 pub(crate) struct Base {
@@ -210,14 +213,11 @@ impl Selection {
     }
 
     /// The arguments of `cargo nextest run`, or `None` when the selection
-    /// holds no package. `base` reaches devkit, which narrows the changed
-    /// packages' tests to the changed test functions where it can;
-    /// `changed` is the package selection of the same base.
+    /// holds no package. The affected packages and filter come from one cut.
     pub(crate) fn nextest_arguments(
         &self,
         workspace: &Workspace,
-        base: Option<&str>,
-        changed: Option<&BTreeSet<String>>,
+        affected: Option<&AffectedTests>,
     ) -> Result<Option<Vec<String>>, String> {
         if !self.features.is_empty() || self.all_features || self.no_default_features {
             return Err(format!(
@@ -225,7 +225,7 @@ impl Selection {
             ));
         }
         let mut arguments = vec!["--locked".to_owned()];
-        match self.packages(workspace, changed)? {
+        match self.packages(workspace, affected.and_then(|cut| cut.packages.as_ref()))? {
             None => arguments.extend(["--workspace", "--features", FEATURES].map(String::from)),
             Some(packages) if packages.is_empty() => return Ok(None),
             Some(packages) => {
@@ -238,24 +238,58 @@ impl Selection {
                 }
             }
         }
-        if !self.filtersets.is_empty() {
-            arguments.push("-E".to_owned());
-            arguments.push(
-                self.filtersets
-                    .iter()
-                    .map(|set| format!("({set})"))
-                    .collect::<Vec<_>>()
-                    .join(" | "),
-            );
+        let mut filters = self.filtersets.clone();
+        let mut rest = Vec::new();
+        let mut remaining = self.rest.iter();
+        while let Some(arg) = remaining.next() {
+            if arg == "--" {
+                rest.push(arg.clone());
+                rest.extend(remaining.cloned());
+                break;
+            }
+            match arg.as_str() {
+                "--base" | "--changed" => {
+                    return Err("put --base or --changed before nextest arguments".into());
+                }
+                _ if arg.starts_with("--base=") => {
+                    return Err("put --base before nextest arguments".into());
+                }
+                "-E" | "--filterset" | "--filter-expr" => {
+                    filters.push(remaining.next().ok_or("missing nextest filterset")?.clone())
+                }
+                _ => {
+                    if let Some(filter) = arg
+                        .strip_prefix("--filterset=")
+                        .or_else(|| arg.strip_prefix("--filter-expr="))
+                    {
+                        filters.push(filter.to_owned());
+                    } else {
+                        rest.push(arg.clone());
+                    }
+                }
+            }
+        }
+        let filter = (!filters.is_empty()).then(|| {
+            filters
+                .iter()
+                .map(|set| format!("({set})"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        });
+        let affected_filter = affected.and_then(|cut| cut.filterset.as_deref());
+        let filter = match (filter, affected_filter) {
+            (Some(user), Some(affected)) => Some(format!("({user}) & ({affected})")),
+            (None, Some(affected)) => Some(affected.to_owned()),
+            (user, None) => user,
+        };
+        if let Some(filter) = filter {
+            arguments.extend(["-E".to_owned(), filter]);
         }
         arguments.extend(self.targets.arguments());
-        if let Some(base) = base {
-            arguments.push(format!("--base={base}"));
-        }
         if let Some(partition) = &self.partition {
             arguments.extend(["--partition".to_owned(), partition.clone()]);
         }
-        arguments.extend(self.rest.iter().cloned());
+        arguments.extend(rest);
         Ok(Some(arguments))
     }
 }
@@ -268,16 +302,7 @@ pub(crate) struct Workspace {
 
 impl Workspace {
     pub(crate) fn load(root: &Path) -> Result<Self, String> {
-        let output = devkit::cargo_command()
-            .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
-            .current_dir(root)
-            .output()
-            .map_err(|error| format!("cargo metadata: {error}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-        }
-        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("cargo metadata: {error}"))?;
+        let metadata = devkit::cargo_metadata(root, &["--locked", "--no-deps"])?;
         let packages = metadata["packages"]
             .as_array()
             .ok_or("cargo metadata has no packages")?;
@@ -364,15 +389,4 @@ fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
         }
         _ => false,
     }
-}
-
-/// The workspace packages whose tests the changes since `base` select, or
-/// `None` for every package: devkit's selection and the packages it builds.
-pub(crate) fn changed_packages(
-    root: &Path,
-    base: &str,
-) -> Result<Option<BTreeSet<String>>, String> {
-    let workspace = devkit::select::Workspace::read(root)?;
-    let selection = workspace.changed(base)?;
-    Ok(workspace.packages_to_build(&selection))
 }

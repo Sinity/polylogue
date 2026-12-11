@@ -58,8 +58,8 @@ fn workspace() -> selection::Workspace {
 }
 
 fn arguments(args: &[&str]) -> Result<Option<Vec<String>>, String> {
-    let (base, selection) = parse(args)?;
-    selection.nextest_arguments(&workspace(), base.reference(), None)
+    let (_, selection) = parse(args)?;
+    selection.nextest_arguments(&workspace(), None)
 }
 
 fn owned(args: &[&str]) -> Vec<String> {
@@ -161,12 +161,14 @@ fn a_package_selection_builds_that_package_with_the_test_features_it_reaches() {
 
 #[test]
 fn a_changed_selection_intersects_the_named_packages() {
-    let (base, selection) = parse(&["-p", "polylogue-*", "--base", "HEAD^1"]).unwrap();
-    let changed: std::collections::BTreeSet<String> =
-        ["polylogue-store", "xtask"].map(String::from).into();
+    let (_, selection) = parse(&["-p", "polylogue-*", "--base", "HEAD^1"]).unwrap();
+    let mut affected = AffectedTests {
+        packages: Some(["polylogue-store", "xtask"].map(String::from).into()),
+        filterset: Some("package(=polylogue-store) | package(=xtask)".into()),
+    };
     assert_eq!(
         selection
-            .nextest_arguments(&workspace(), base.reference(), Some(&changed))
+            .nextest_arguments(&workspace(), Some(&affected))
             .unwrap()
             .unwrap(),
         owned(&[
@@ -175,14 +177,15 @@ fn a_changed_selection_intersects_the_named_packages() {
             "polylogue-store",
             "--features",
             STORE_FEATURES,
-            "--tests",
-            "--base=HEAD^1"
+            "-E",
+            "package(=polylogue-store) | package(=xtask)",
+            "--tests"
         ])
     );
-    let nothing = std::collections::BTreeSet::new();
+    affected.packages.as_mut().unwrap().clear();
     assert_eq!(
         selection
-            .nextest_arguments(&workspace(), base.reference(), Some(&nothing))
+            .nextest_arguments(&workspace(), Some(&affected))
             .unwrap(),
         None
     );
@@ -213,14 +216,11 @@ fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
             "--features",
             STORE_FEATURES,
             "-E",
-            "(test(a)) | (test(b))",
+            "(test(a)) | (test(b)) | (test(c))",
             "--tests",
-            "--base=origin/master",
             "--partition",
             "hash:2/4",
             "--no-capture",
-            "-E",
-            "test(c)",
         ])
     );
     assert_eq!(
@@ -241,6 +241,7 @@ fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
         ])
     );
     assert!(parse(&["--changed", "--base", "HEAD"]).is_err());
+    assert!(arguments(&["--no-capture", "--base=HEAD"]).is_err());
 }
 
 #[test]
@@ -356,13 +357,9 @@ fn selections_build_their_packages_with_their_test_features() {
         "{}",
         String::from_utf8_lossy(&lockfile.stderr)
     );
-    let execute = |args: &[&str]| {
+    let execute_options = |mut options: Nextest| {
         let mut run = Run::unrecorded("selection-fixture", "test", &[]);
         run.root = root.into();
-        let (base, selection) = parse(args).unwrap();
-        let mut options = test_options(root, base.reference(), &selection)
-            .unwrap()
-            .expect("the selection holds packages");
         options.env.push((
             "CARGO_TARGET_DIR".into(),
             root.join("build").display().to_string(),
@@ -370,6 +367,15 @@ fn selections_build_their_packages_with_their_test_features() {
         let result = run.nextest("test", &options);
         (run, result)
     };
+    let plan = |args: &[&str]| {
+        let (base, selection) = parse(args).unwrap();
+        let comparison = base.reference().map(|reference| {
+            Comparison::capture(root, &devkit::Tree::observe(root), reference).unwrap()
+        });
+        test_options(root, comparison.as_ref(), &selection).unwrap()
+    };
+    let execute =
+        |args: &[&str]| execute_options(plan(args).expect("the selection holds packages"));
     let unfiltered = |run: &Run| {
         let mut results: Vec<_> = run
             .tests
@@ -470,6 +476,7 @@ fn selections_build_their_packages_with_their_test_features() {
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
+    git(root, &["branch", "upstream"]);
     fs::write(
         root.join("helper/src/lib.rs"),
         "pub fn value() -> u32 { 40 + 2 }\n#[test] fn helper_test() {}\n",
@@ -492,11 +499,15 @@ fn selections_build_their_packages_with_their_test_features() {
     // The packages the change selects: the helper and everything that
     // depends on it, through normal and test-only dependencies.
     assert_eq!(
-        selection::changed_packages(root, "HEAD")
-            .unwrap()
-            .unwrap()
-            .into_iter()
-            .collect::<Vec<_>>(),
+        AffectedTests::capture(
+            root,
+            &Comparison::capture(root, &devkit::Tree::observe(root), "HEAD").unwrap()
+        )
+        .unwrap()
+        .packages
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>(),
         [
             "helper",
             "polylogue",
@@ -505,6 +516,44 @@ fn selections_build_their_packages_with_their_test_features() {
             "polylogue-store"
         ]
     );
+
+    git(root, &["commit", "-qam", "helper change"]);
+    fs::write(
+        root.join("polylogue-sources/src/lib.rs"),
+        "#[test] fn sources_test() { assert_eq!(2 + 2, 4); }\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "sources change"]);
+    let args = [
+        "--base",
+        "upstream",
+        "-p",
+        "polylogue-store",
+        "--lib",
+        "--no-capture",
+        "-E",
+        "test(selected_read)",
+    ];
+    let captured = plan(&args).unwrap();
+    git(root, &["branch", "-f", "upstream", "HEAD^1"]);
+    assert!(
+        plan(&args).is_none(),
+        "the advanced base selects sources only"
+    );
+
+    // The old split kept the store build but asked devkit to resolve the
+    // symbolic base again. That filter has no match in the compiled target.
+    let mut split = captured.clone();
+    let filter = split.args.iter().position(|arg| arg == "-E").unwrap();
+    split.args[filter + 1] = "test(selected_read)".into();
+    split.args.push("--base=upstream".to_owned());
+    let (run, result) = execute_options(split);
+    assert!(result.is_err());
+    assert!(passed(&run).is_empty());
+
+    let (run, result) = execute_options(captured);
+    result.unwrap();
+    assert_eq!(passed(&run), ["selected_read"]);
 
     // A selection builds its own packages' targets only: a broken
     // integration target of another package does not stop it.
@@ -593,19 +642,19 @@ fn nix_checks_follow_the_files_changed_since_the_base() {
     git(root, &["init", "-q", "-b", "main"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
-    assert_eq!(
-        nix::changed_files(root, "HEAD").unwrap(),
-        Vec::<String>::new()
-    );
+    let cut = || Comparison::capture(root, &devkit::Tree::observe(root), "HEAD").unwrap();
+    let clean = cut();
+    assert_eq!(clean.files(root).unwrap(), Vec::<String>::new());
 
     fs::write(root.join("nix/lib/settings.nix"), "{ a = 1; }\n").unwrap();
     fs::write(root.join("flake.nix"), "{ }\n").unwrap();
-    let mut files = nix::changed_files(root, "HEAD").unwrap();
+    assert!(clean.files(root).is_err());
+    let mut files = cut().files(root).unwrap();
     files.sort();
     assert_eq!(files, ["flake.nix", "nix/lib/settings.nix"]);
     assert!(files.iter().all(|file| nix::is_nix_input(file)));
 
     fs::write(root.join("README.md"), "b\n").unwrap();
-    let files = nix::changed_files(root, "HEAD").unwrap();
+    let files = cut().files(root).unwrap();
     assert!(files.iter().any(|file| !nix::is_nix_input(file)));
 }
