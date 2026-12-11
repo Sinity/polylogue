@@ -269,7 +269,7 @@ pub(crate) struct Stated {
 /// that writes the index, which sees its open transaction's rows.
 pub(crate) fn stated(conn: &Connection, id: &str, writes: bool) -> Result<Stated> {
     Ok(
-        stated_each(conn, std::slice::from_ref(&id.to_owned()), writes)?
+        stated_each(conn, std::slice::from_ref(&id.to_owned()), writes, None)?
             .remove(id)
             .unwrap_or_default(),
     )
@@ -308,7 +308,12 @@ pub(crate) fn statement_reads() -> Vec<String> {
     rows.into_iter().chain(beside).collect()
 }
 
-fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMap<String, Stated>> {
+fn stated_each(
+    conn: &Connection,
+    ids: &[String],
+    writes: bool,
+    source: Option<(i64, i64)>,
+) -> Result<HashMap<String, Stated>> {
     let mut found = HashMap::<String, Stated>::new();
     if ids.is_empty() {
         return Ok(found);
@@ -321,12 +326,21 @@ fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMa
     };
     let rows: Vec<i64> = rows.into_values().flatten().collect();
     if !rows.is_empty() {
+        let own = if source.is_some() {
+            " AND e.input_pk=?2 AND e.source_chain=?3"
+        } else {
+            ""
+        };
         let mut query = conn.prepare_cached(&format!(
-            "SELECT {}, e.stated_id IS NULL FROM {} WHERE {ROWS_WITH_KEYS}",
+            "SELECT {}, e.stated_id IS NULL FROM {} WHERE {ROWS_WITH_KEYS}{own}",
             row_columns!(),
             row_tables!(),
         ))?;
-        let mut rows = query.query([serde_json::to_string(&rows)?])?;
+        let keys = serde_json::to_string(&rows)?;
+        let mut rows = match source {
+            Some((input, chain)) => query.query(params![keys, input, chain])?,
+            None => query.query([keys])?,
+        };
         while let Some(row) = rows.next()? {
             let shown = found.entry(row.get(19)?).or_default();
             shown.shown = Some(row.get(18)?);
@@ -337,18 +351,37 @@ fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMa
     }
     let list = serde_json::to_string(ids)?;
     let mut others = Vec::new();
-    statements(
-        conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
-        [&list],
-        &mut others,
-    )?;
-    statements(
-        conn,
-        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
-        [&list],
-        &mut others,
-    )?;
+    if let Some((input, chain)) = source {
+        statements(
+            conn,
+            &format!(
+                "SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER} AND e.input_pk=?2 AND e.source_chain=?3"
+            ),
+            params![list, input, chain],
+            &mut others,
+        )?;
+        statements(
+            conn,
+            &format!(
+                "SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER} AND o.input_pk=?2 AND o.chain=?3"
+            ),
+            params![list, input, chain],
+            &mut others,
+        )?;
+    } else {
+        statements(
+            conn,
+            &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
+            [&list],
+            &mut others,
+        )?;
+        statements(
+            conn,
+            &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
+            [&list],
+            &mut others,
+        )?;
+    }
     for statement in others {
         found
             .entry(statement.id.clone())
@@ -694,6 +727,113 @@ fn whole(piece: ContentPiece) -> crate::content::ContentRange {
     }
 }
 
+/// One part's statement, before any earlier delivery of this event adds
+/// its imported source references.
+fn event_statement(
+    chain: &parses::Chain<'_>,
+    step: &ParsePart,
+    index: usize,
+    id: &str,
+    piece: ContentPiece,
+    mut sources: Vec<polylogue_model::bundle::StatedSource>,
+) -> Result<EventStatement> {
+    let row = &step.output.events[index];
+    let event = &row.event;
+    let imported = row.imported.as_ref();
+    let position = step
+        .order_from
+        .map(|n| n as i64)
+        .or(imported
+            .is_none()
+            .then_some(event.range)
+            .flatten()
+            .map(|r| r.0 as i64))
+        .or(step
+            .repeats_whole_conversations
+            .then_some(step.start as i64))
+        .unwrap_or(-1);
+    let range = if imported.is_some() {
+        (step.start, step.parsed_upto)
+    } else {
+        event.range.unwrap_or((step.start, step.parsed_upto))
+    };
+    if let Some(imported) = imported {
+        sources.extend(imported.sources.iter().cloned());
+    }
+    sources.sort();
+    sources.dedup();
+    Ok(EventStatement {
+        row: None,
+        input_pk: chain.input_pk,
+        input: chain.input.to_owned(),
+        chain: chain.chain,
+        id: id.to_owned(),
+        session: event.session.as_ref().map(ToString::to_string),
+        after: event.after.as_ref().map(ToString::to_string),
+        route: chain.route,
+        position,
+        start: Some(range.0 as i64),
+        length: Some(range.1 as i64 - range.0 as i64),
+        kind: event.kind.clone(),
+        at: event.at.map(Timestamp::unix_ms),
+        hash: step.prepared.events[index].hash.to_vec(),
+        imported: serde_json::to_string(&sources)?,
+        piece,
+    })
+}
+
+/// A restated event with identical source coordinates and packed content
+/// cannot change which statement wins or what other statements contribute.
+fn keep_restated_events(
+    tx: &Connection,
+    chain: &parses::Chain<'_>,
+    step: &ParsePart,
+    ids: &[String],
+    restated: &mut Restated,
+) -> Result<Vec<bool>> {
+    let mut seen = std::collections::HashSet::new();
+    let repeated: std::collections::HashSet<_> = ids
+        .iter()
+        .filter(|id| !seen.insert(id.as_str()))
+        .map(String::as_str)
+        .collect();
+    let candidates: Vec<String> = ids
+        .iter()
+        .filter(|id| !repeated.contains(id.as_str()) && !restated.events.contains_key(*id))
+        .cloned()
+        .collect();
+    let stored = stated_each(tx, &candidates, true, Some((chain.input_pk, chain.chain)))?;
+    let mut kept = vec![false; ids.len()];
+    let mut reader = crate::content::Reader::with_group_cache();
+    for (index, id) in ids.iter().enumerate() {
+        let Some(own) = stored.get(id).and_then(|found| found.statements.first()) else {
+            continue;
+        };
+        let prepared = &step.prepared.events[index];
+        if own.piece.length == prepared.fields_length as i64
+            && own.piece.data_length == Some(prepared.data_length() as i64)
+            && own.says_the_same(&event_statement(
+                chain,
+                step,
+                index,
+                id,
+                own.piece,
+                Vec::new(),
+            )?)
+            && step
+                .prepared
+                .content
+                .with_piece(prepared.content, |incoming| {
+                    Ok(reader.bytes(tx, whole(own.piece))? == incoming)
+                })?
+        {
+            restated.events.insert(id.clone(), Some(own.said()));
+            kept[index] = true;
+        }
+    }
+    Ok(kept)
+}
+
 /// A changed event needs its own group of statements. Read the whole
 /// session's events only if an alias can give other stated IDs that same
 /// shown ID.
@@ -729,12 +869,22 @@ pub(in crate::writer) fn write(
         return Ok(());
     }
     let stated_ids = step.event_identities(chain.input, chain.chain)?;
+    let kept = match touched.replaced.get_mut(&(chain.input_pk, chain.chain)) {
+        Some(restated) => keep_restated_events(tx, chain, step, &stated_ids, restated)?,
+        None => vec![false; stated_ids.len()],
+    };
     // What is stored under the step's IDs, read once. An ID the step states
     // a second time, or one an earlier event of the step is now shown
     // under, is read again after that write: a copy's event named by its
     // content takes the ID it has in the session that records the copy,
     // which a later event of the step can state itself.
-    let mut stored = stated_each(tx, &stated_ids, true)?;
+    let changed: Vec<String> = stated_ids
+        .iter()
+        .zip(&kept)
+        .filter(|&(_, kept)| !kept)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut stored = stated_each(tx, &changed, true, None)?;
     let mut met = std::collections::HashSet::new();
     let mut shown_here = std::collections::HashSet::<String>::new();
     let mut reader = crate::content::Reader::with_group_cache();
@@ -755,6 +905,9 @@ pub(in crate::writer) fn write(
         .zip(&step.prepared.events)
         .enumerate()
     {
+        if kept[i] {
+            continue;
+        }
         let event = &row.event;
         let id = &stated_ids[i];
         // The first statement of an event since its chain's replacement
@@ -763,24 +916,6 @@ pub(in crate::writer) fn write(
             .replaced
             .get(&(chain.input_pk, chain.chain))
             .is_some_and(|restated| !restated.events.contains_key(id));
-        let imported = row.imported.as_ref();
-        let position = step
-            .order_from
-            .map(|n| n as i64)
-            .or(imported
-                .is_none()
-                .then_some(event.range)
-                .flatten()
-                .map(|r| r.0 as i64))
-            .or(step
-                .repeats_whole_conversations
-                .then_some(step.start as i64))
-            .unwrap_or(-1);
-        let range = if imported.is_some() {
-            (step.start, step.parsed_upto)
-        } else {
-            event.range.unwrap_or((step.start, step.parsed_upto))
-        };
         let found = if met.insert(id.as_str()) && !shown_here.contains(id) {
             stored.remove(id).unwrap_or_default()
         } else {
@@ -798,9 +933,7 @@ pub(in crate::writer) fn write(
                 .events
                 .insert(id.clone(), own.map(EventStatement::said));
         }
-        let mut sources = imported
-            .map(|identity| identity.sources.clone())
-            .unwrap_or_default();
+        let mut earlier_sources = Vec::new();
         let fields_length = prepared.fields_length as i64;
         let data_length = prepared.data_length() as i64;
         // The chain's earlier statement of this value keeps its stored
@@ -833,16 +966,14 @@ pub(in crate::writer) fn write(
             let held = reader.bytes(tx, whole(own.piece))?;
             let fields = fields_length as usize;
             if !replaces && held.get(..fields) == incoming.get(..fields) {
-                sources.extend(serde_json::from_str::<
-                    Vec<polylogue_model::bundle::StatedSource>,
-                >(&own.imported)?);
+                earlier_sources = serde_json::from_str::<Vec<polylogue_model::bundle::StatedSource>>(
+                    &own.imported,
+                )?;
             }
             if held == incoming {
                 piece = Some(own.piece);
             }
         }
-        sources.sort();
-        sources.dedup();
         let piece = match piece {
             Some(piece) => piece,
             None => {
@@ -855,24 +986,8 @@ pub(in crate::writer) fn write(
                 }
             }
         };
-        let statement = EventStatement {
-            row: own.and_then(|own| own.row.clone()),
-            input_pk: chain.input_pk,
-            input: chain.input.to_owned(),
-            chain: chain.chain,
-            id: id.clone(),
-            session: event.session.as_ref().map(ToString::to_string),
-            after: event.after.as_ref().map(ToString::to_string),
-            route: chain.route,
-            position,
-            start: Some(range.0 as i64),
-            length: Some(range.1 as i64 - range.0 as i64),
-            kind: event.kind.clone(),
-            at: event.at.map(Timestamp::unix_ms),
-            hash: prepared.hash.to_vec(),
-            imported: serde_json::to_string(&sources)?,
-            piece,
-        };
+        let mut statement = event_statement(chain, step, i, id, piece, earlier_sources)?;
+        statement.row = own.and_then(|own| own.row.clone());
         let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
         // The event as its content names it: with its data, which the step
         // keeps packed.
@@ -1058,7 +1173,7 @@ impl<'c> CompositionWork<'_, 'c> {
     ) -> Result<()> {
         let tx = self.context.tx;
         let in_page: BTreeSet<&str> = page.iter().map(String::as_str).collect();
-        let mut candidates: Vec<EventStatement> = stated_each(tx, page, true)?
+        let mut candidates: Vec<EventStatement> = stated_each(tx, page, true, None)?
             .into_values()
             .flat_map(|stated| stated.statements)
             .collect();

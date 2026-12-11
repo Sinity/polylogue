@@ -321,18 +321,34 @@ pub(crate) fn stated_each(
     conn: &Connection,
     ids: &[impl AsRef<str> + serde::Serialize],
 ) -> Result<HashMap<String, Stated>> {
+    stated_each_in(conn, ids, None)
+}
+
+fn stated_each_in(
+    conn: &Connection,
+    ids: &[impl AsRef<str> + serde::Serialize],
+    source: Option<(i64, i64)>,
+) -> Result<HashMap<String, Stated>> {
     let mut found = HashMap::<String, Stated>::new();
     if ids.is_empty() {
         return Ok(found);
     }
     let list = serde_json::to_string(ids)?;
+    let (on_row, beside, values): (&str, &str, &[&dyn rusqlite::ToSql]) = match &source {
+        Some((input, chain)) => (
+            " AND m.input_pk=?2 AND m.source_chain=?3",
+            " AND o.input_pk=?2 AND o.chain=?3",
+            &[&list, input, chain],
+        ),
+        None => ("", "", &[&list]),
+    };
     {
         let mut query = conn.prepare_cached(&format!(
-            "SELECT {}, m.stated_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}",
+            "SELECT {}, m.stated_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}{on_row}",
             row_columns!(),
             row_tables!(),
         ))?;
-        let mut rows = query.query([&list])?;
+        let mut rows = query.query(values)?;
         while let Some(row) = rows.next()? {
             let held = statement(row)?;
             let shown = found.entry(row.get(23)?).or_default();
@@ -345,14 +361,14 @@ pub(crate) fn stated_each(
     let mut others = Vec::new();
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
-        [&list],
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}{on_row}"),
+        values,
         &mut others,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
-        [&list],
+        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}{beside}"),
+        values,
         &mut others,
     )?;
     for held in others {
@@ -1123,13 +1139,14 @@ pub(in crate::writer) fn read(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // What is stored under the step's IDs, read once; an ID the step takes
-    // a second time is read again, after its first statement is written.
-    let mut stored = stated_each(tx, &distinct)?;
-    let mut reader = crate::content::Reader::with_group_cache();
     let replacing = touched
         .replaced
         .contains_key(&(chain.input_pk, chain.chain));
+    // In a replacement, source-local claims suffice to decide which
+    // statements keep their order and which can stay exactly as stored.
+    let source = replacing.then_some((chain.input_pk, chain.chain));
+    let mut stored = stated_each_in(tx, &distinct, source)?;
+    let mut reader = crate::content::Reader::with_group_cache();
 
     // Which statements the chain keeps: where it first states a message,
     // or where it last does when it restates whole conversations.
@@ -1297,6 +1314,66 @@ pub(in crate::writer) fn read(
     // been stored in are packed without it.
     let mut shared = HashMap::<usize, ContentRange>::new();
     let mut decoded = None;
+    if replacing {
+        let mut seen = std::collections::HashSet::new();
+        let repeated: std::collections::HashSet<_> = taken
+            .iter()
+            .filter_map(|&i| (!seen.insert(ids[i].as_str())).then_some(ids[i].as_str()))
+            .collect();
+        let mut remaining = Vec::with_capacity(taken.len());
+        for i in taken {
+            let id = &ids[i];
+            let row = &step.output.messages[i];
+            let offset = parses::position(row.offset)?;
+            let length = parses::position(row.end.max(row.offset))? - offset;
+            let route = row.route(chain.route);
+            let own = stored.get(id).and_then(|found| {
+                found.of(
+                    chain.input_pk,
+                    chain.chain,
+                    statement_session(id, &sessions[i]),
+                )
+            });
+            if keeps[i]
+                && !repeated.contains(id.as_str())
+                && let Some(own) = own
+                && own.session == sessions[i]
+                && own.place() == places[i]
+                && own.order_time == order_times[i]
+                && own.at == row.message.at.map(Timestamp::unix_ms)
+                && own.start == offset
+                && own.length == length
+                && own.route == route
+                && own.completion == FinishState::of(&row.message, route)
+                && own.content_named == (row.id_kind == IdKind::Content)
+                && own.response_key == row.response
+                && own.content_name.as_deref() == crate::chain_names::unnumbered_message_id(row)
+                && own.layout == step.prepared.messages[i].layout()
+                && same_bytes(tx, &mut reader, step, i, own, true, &mut decoded)?
+            {
+                let restated = touched
+                    .replaced
+                    .get_mut(&(chain.input_pk, chain.chain))
+                    .expect("a replacement");
+                restated
+                    .messages
+                    .entry(own.session_key())
+                    .or_insert_with(|| Some(own.said()));
+                parses::write_hook_fields(tx, chain, step, i, id, true)?;
+                shared.insert(i, own.stored);
+            } else {
+                remaining.push(i);
+            }
+        }
+        taken = remaining;
+        let needs_composition: Vec<&str> = taken
+            .iter()
+            .map(|&i| ids[i].as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        stored = stated_each(tx, &needs_composition)?;
+    }
     for &i in &taken {
         if !keeps[i] {
             continue;

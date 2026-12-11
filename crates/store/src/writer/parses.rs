@@ -171,8 +171,10 @@ pub(crate) fn start_replacement(
         if !super::statements::states_anything(tx, input_pk, chain)? {
             return Ok(());
         }
+        let named = super::statements::Named::read(tx, changes, scope)?;
+        touched.capture_counts_changed |= named.has_capture_counts();
         first.insert(super::session_rows::Restated {
-            named: super::statements::Named::read(tx, changes, scope)?,
+            named,
             stated: super::statements::stated_outside_rows(tx, input_pk, chain)?,
             ..Default::default()
         });
@@ -186,12 +188,10 @@ pub(crate) fn start_replacement(
     Ok(())
 }
 
-/// Ends the replacement of a chain's parse, once the statements it did not
-/// make again are withdrawn (`differ` says whether its messages and events
-/// differ from those of the parse before): when the
-/// new parse states anything else than the one before it, every session
-/// either names is composed whole and what either states outside sessions
-/// is composed by name. A parse that states the same changes nothing.
+/// Ends the replacement of a chain's parse, once its withdrawn statements
+/// are known. Changed session facts may affect every statement that uses
+/// them. If those facts stand, the changed rows of unshared sessions
+/// suffice, with their folds still restarted from the first row.
 pub(crate) fn finish_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
@@ -200,7 +200,9 @@ pub(crate) fn finish_replacement(
     differ: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if differ || super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated {
+    let other_changes =
+        super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated;
+    if other_changes {
         restated.named.changed(tx, touched)?;
         super::statements::Named::read(
             tx,
@@ -208,6 +210,15 @@ pub(crate) fn finish_replacement(
             super::statements::Scope::ReplacedChain(input_pk, chain),
         )?
         .changed(tx, touched)?;
+    } else if differ {
+        let after = super::statements::Named::read(
+            tx,
+            changes,
+            super::statements::Scope::ReplacedChain(input_pk, chain),
+        )?;
+        restated
+            .named
+            .changed_rows(after, tx, changes, input_pk, chain, touched)?;
     }
     Ok(())
 }

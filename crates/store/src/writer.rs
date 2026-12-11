@@ -426,7 +426,7 @@ impl Writer {
         if archive.index_db().canonicalize().ok().as_ref() == Some(&self.index.files.path) {
             return Ok(true);
         }
-        self.sync_index()?;
+        self.index.files.sync()?;
         archive.publish_replacement(&self.index.files, replayed, || {})
     }
 
@@ -443,11 +443,6 @@ impl Writer {
     /// Collects old index files with no outstanding readers.
     pub fn collect_indexes(&self) -> Result<bool> {
         crate::archive::index_build::sweep(&self.index.queue.location)
-    }
-
-    /// Syncs an index before its writer hands it to the serving loop.
-    pub fn sync_index(&self) -> Result<()> {
-        self.index.files.sync()
     }
 }
 
@@ -495,10 +490,17 @@ impl Writer {
         }
         self.sender.capture.wait_handed_on();
         let committed = self.archive_position();
-        if !committed.index_covers(&replayed) || !replayed.index_covers(&committed) {
+        if !committed.index_covers(&replayed)
+            || !replayed.index_covers(&committed)
+            || !replacement
+                .sender
+                .followed_position()
+                .index_covers(&replayed)
+        {
             return Ok(false);
         }
         let files = Arc::clone(&replacement.index.files);
+        files.sync()?;
         let archive = self.index.queue.location.clone();
         archive.publish_replacement(&files, replayed, || {
             let commits = self.index.queue.commits.locked().clone();
@@ -999,6 +1001,8 @@ struct AfterCommit {
     units: u64,
     /// What a transaction of its own held.
     wrote: record::Wrote,
+    /// The time the standalone transaction spent committing.
+    commit_time: std::time::Duration,
 }
 
 impl AfterCommit {
@@ -1196,7 +1200,7 @@ impl IndexWriterThread {
         match &mut self.batch {
             Some(batch) => batch.after.merge(after),
             None => {
-                record::committed(&self.index, std::time::Duration::ZERO, after.wrote);
+                record::committed(&self.index, after.commit_time, after.wrote);
                 self.committed(after);
             }
         }
@@ -1976,6 +1980,7 @@ impl IndexWriterThread {
             content: changed,
             units: u64::from(changed),
             wrote: record::Wrote::ArchiveFollowed,
+            ..AfterCommit::default()
         });
         Ok(())
     }
@@ -2447,11 +2452,12 @@ impl IndexWriterThread {
             .is_some_and(|open| std::mem::take(&mut open.first_parse));
         let written = self.write_parse_rows(first, inputs, reparsed, settling, write);
         match written {
-            Ok(messages) => {
+            Ok((messages, commit_time)) => {
                 self.after_commit(AfterCommit {
                     content: true,
                     derived_from: true,
                     units: 1,
+                    commit_time,
                     ..AfterCommit::default()
                 });
                 Ok(messages)
@@ -2488,7 +2494,7 @@ impl IndexWriterThread {
             &crate::change_summary::ChangeSummary,
             &mut parses::ChangedNames,
         ) -> Result<()>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, std::time::Duration)> {
         let scope = self.location.scope_token().ok();
         let archive = &self.archive_reads;
         let tx = if first {
@@ -2535,17 +2541,20 @@ impl IndexWriterThread {
             through: counter,
             inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
         });
-        if let Some(batch) = &mut self.batch {
+        let commit_time = if let Some(batch) = &mut self.batch {
             tx.commit()?;
             batch.parsed.extend(parsed);
+            std::time::Duration::ZERO
         } else {
-            self.files
-                .census
-                .commit_parsing(parsed.as_slice(), || tx.commit())?;
-        }
+            let started = std::time::Instant::now();
+            self.files.census.commit_parsing(parsed.as_slice(), || {
+                crate::timing::time(crate::timing::TimedStage::Commit, || tx.commit())
+            })?;
+            started.elapsed()
+        };
         self.foreground_summaries.extend(foreground);
         meter.written(&self.index, stated, messages);
-        Ok(messages)
+        Ok((messages, commit_time))
     }
 }
 

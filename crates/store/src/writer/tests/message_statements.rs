@@ -408,3 +408,32 @@ fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states()
     assert_eq!(composed() - before_composed, 2);
     assert_eq!((rows(&w, SHOWN), rows(&w, STATEMENTS)), before);
 }
+
+#[test]
+fn replacement_changes_one_message_in_an_unshared_session() {
+    let w = test_archive();
+    let reading = |middle: &str| {
+        stating(
+            "chain",
+            Route::Live,
+            vec![
+                said("a", "first", 1_000),
+                said("b", middle, 2_000),
+                said("c", "third", 3_000),
+            ],
+        )
+    };
+    w.store_reading(reading("middle"), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.summarize().unwrap();
+    let ranges = rows(&w, STATEMENTS);
+    let composed = crate::writer::record::record().messages;
+
+    replace(&w, reading("corrected"));
+
+    assert_eq!(crate::writer::record::record().messages - composed, 1);
+    assert_eq!(texts(&w), ["first", "corrected", "third"]);
+    assert_eq!(rows(&w, STATEMENTS), ranges);
+    w.writer.summarize().unwrap();
+    assert_eq!(texts(&w), ["first", "corrected", "third"]);
+}

@@ -114,10 +114,6 @@ impl Engine {
                     engine.catch_up.caught_up(through.inputs)
                 })?;
                 finish(&engine.catch_up.writer)?;
-                let current = engine.writer.archive_position();
-                if current.index_covers(&through) && through.index_covers(&current) {
-                    engine.writer.sync_index()?;
-                }
                 if engine.writer.publish_prepared(through)? {
                     return Ok::<(), EngineError>(());
                 }
@@ -275,7 +271,6 @@ impl Engine {
                             *moved += 1;
                             return Ok(false);
                         }
-                        writer.sync_index()?;
                         Ok(true)
                     }
                 }

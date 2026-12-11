@@ -261,7 +261,10 @@ pub(crate) fn finish(
             waiting.append(&mut touched.whole);
             &*waiting
         }
-        None => &none,
+        None => {
+            super::record::composed_whole(touched.whole.len());
+            &none
+        }
     };
     let (composed, written) = super::session_rows::compose(
         &super::session_rows::Context {

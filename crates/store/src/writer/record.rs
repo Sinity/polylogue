@@ -312,7 +312,7 @@ pub(super) enum Ended {
     Idle = 6,
 }
 
-/// A batch's end composed `sessions` whole.
+/// A parse transaction composed `sessions` whole.
 pub(super) fn composed_whole(sessions: usize) {
     RECORD.locked().sessions_composed_whole += sessions as u64;
 }

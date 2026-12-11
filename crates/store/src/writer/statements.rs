@@ -20,7 +20,7 @@ use super::parses::{ChangedNames, touch_copy};
 use crate::Result;
 use crate::change_summary::ChangeSummary;
 use rusqlite::types::Value;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 
 /// What the rows of one table of chain rows are.
@@ -311,10 +311,9 @@ impl Scope {
 }
 
 impl ChainTable {
-    /// The condition, over the table as `t`, that finds its rows in a
-    /// scope: `?1` is the input's row and `?2` the chain, or null for
-    /// every chain of the input.
-    pub(crate) fn in_scope(&self) -> String {
+    /// Uses the input and chain as a composite seek when replacing a chain.
+    /// An input-wide read binds a null chain and uses the input key alone.
+    pub(crate) fn in_scope(&self, scope: Scope) -> String {
         let input = if self.input_by_id {
             format!(
                 "t.{} = (SELECT id FROM input_key WHERE pk = ?1)",
@@ -323,7 +322,10 @@ impl ChainTable {
         } else {
             format!("t.{} = ?1", self.input)
         };
-        format!("{input} AND (?2 IS NULL OR t.{} = ?2)", self.chain)
+        match scope {
+            Scope::Input(_) => format!("{input} AND ?2 IS NULL"),
+            Scope::ReplacedChain(..) => format!("{input} AND t.{} = ?2", self.chain),
+        }
     }
 
     fn read(&self, tx: &Connection, scope: Scope, columns: &str) -> Result<Vec<(Value, Value)>> {
@@ -332,7 +334,7 @@ impl ChainTable {
             .prepare_cached(&format!(
                 "SELECT DISTINCT {columns} FROM {} t WHERE {}",
                 self.table,
-                self.in_scope()
+                self.in_scope(scope)
             ))?
             .query_map(params![input_pk, chain], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -345,7 +347,7 @@ impl ChainTable {
         tx.prepare_cached(&format!(
             "DELETE FROM {} AS t WHERE {}",
             self.table,
-            self.in_scope()
+            self.in_scope(Scope::ReplacedChain(input_pk, chain))
         ))?
         .execute(params![input_pk, chain])?;
         Ok(())
@@ -380,6 +382,10 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    pub(crate) fn has_capture_counts(&self) -> bool {
+        self.capture_counts
+    }
+
     /// Reads what the statements in `scope` name. The relations of the
     /// sessions a copied prefix names as children are recorded in
     /// `changes` as they stand, before the statements change.
@@ -429,7 +435,7 @@ impl Named {
                         .prepare_cached(&format!(
                             "SELECT k.value FROM {} t CROSS JOIN json_each(t.text_keys) k WHERE {}",
                             declared.table,
-                            declared.in_scope()
+                            declared.in_scope(scope)
                         ))?
                         .query_map(params![input_pk, chain], |row| row.get::<_, i64>(0))?
                     {
@@ -455,7 +461,7 @@ impl Named {
                                 ")"
                             ),
                             declared.table,
-                            declared.in_scope()
+                            declared.in_scope(scope)
                         ))?
                         .query_row(params![input_pk, chain], |row| row.get::<_, bool>(0))?;
                 }
@@ -473,6 +479,55 @@ impl Named {
         for session in &self.sessions {
             touched.compose_whole(tx, session)?;
         }
+        self.changed_items(tx, touched)
+    }
+
+    /// The replacement changed message or event statements, with the
+    /// other statements exactly equal. The writer has already named the
+    /// changed items. An unshared session has no alternate statement whose
+    /// choice might depend on another message, and no name to redistribute.
+    /// Its folds still restart at the first row.
+    pub(crate) fn changed_rows(
+        mut self,
+        after: Self,
+        tx: &Connection,
+        changes: &ChangeSummary,
+        input_pk: i64,
+        chain: i64,
+        touched: &mut ChangedNames,
+    ) -> Result<()> {
+        self.sessions.extend(after.sessions);
+        for session in &self.sessions {
+            if touched.whole.contains(session) {
+                continue;
+            }
+            let unshared: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT s.pk FROM session s WHERE s.id=?1
+                       AND NOT EXISTS (SELECT 1 FROM session_alias WHERE session_id=?1)
+                       AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias=?1)
+                       AND NOT EXISTS (SELECT 1 FROM message WHERE stated_session=?1)
+                       AND NOT EXISTS (SELECT 1 FROM message WHERE session_pk=s.pk AND stated_id IS NOT NULL)
+                       AND NOT EXISTS (SELECT 1 FROM message_other_parse WHERE session_id=?1
+                                       AND (input_pk<>?2 OR chain<>?3))
+                       AND NOT EXISTS (SELECT 1 FROM session_link WHERE parent_id=?1)
+                       AND NOT EXISTS (SELECT 1 FROM session_link WHERE child_id=?1)
+                       AND NOT EXISTS (SELECT 1 FROM shared_prefix WHERE parent_id=?1)
+                       AND NOT EXISTS (SELECT 1 FROM shared_prefix WHERE child_id=?1)",
+                )?
+                .query_row(params![session, input_pk, chain], |row| row.get(0))
+                .optional()?;
+            if let Some(pk) = unshared {
+                changes.whole_session(pk);
+                touched.sessions.insert(session.clone());
+            } else {
+                touched.compose_whole(tx, session)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn changed_items(self, tx: &Connection, touched: &mut ChangedNames) -> Result<()> {
         for copy in &self.copies {
             touch_copy(tx, copy, touched)?;
         }
@@ -494,6 +549,7 @@ impl Named {
 
 /// Whether the chain states anything: a row in any table of statements.
 pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Result<bool> {
+    let scope = Scope::ReplacedChain(input_pk, chain);
     for declared in TABLES {
         if matches!(declared.kind, Computed) {
             continue;
@@ -502,7 +558,7 @@ pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Res
             .prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM {} t WHERE {})",
                 declared.table,
-                declared.in_scope()
+                declared.in_scope(scope)
             ))?
             .query_row(params![input_pk, Some(chain)], |row| row.get(0))?
         {
@@ -518,12 +574,13 @@ pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Res
 /// leaves it as it was stated nothing else in them.
 pub(crate) fn stated_outside_rows(tx: &Connection, input_pk: i64, chain: i64) -> Result<[u8; 32]> {
     let mut digest = blake3::Hasher::new();
+    let scope = Scope::ReplacedChain(input_pk, chain);
     for declared in TABLES {
         let compared = match declared.kind {
             // Compared statement by statement as the new parse arrives.
             StatementKind::Message | StatementKind::Event => false,
             // Kept by the writer or composed, or read by nothing shown.
-            Computed | ReadAsStated => false,
+            Computed | ReadAsStated | StatementKind::UnusedCounts => false,
             StatementKind::SessionFacts
             | StatementKind::SessionAlias
             | StatementKind::Link
@@ -531,7 +588,6 @@ pub(crate) fn stated_outside_rows(tx: &Connection, input_pk: i64, chain: i64) ->
             | StatementKind::CallOutcome
             | StatementKind::CopiedPrefix
             | StatementKind::RepositoryLookup
-            | StatementKind::UnusedCounts
             | PartOf => true,
         };
         if !compared {
@@ -550,7 +606,7 @@ pub(crate) fn stated_outside_rows(tx: &Connection, input_pk: i64, chain: i64) ->
             "SELECT {} FROM {} t WHERE {} ORDER BY 1",
             quoted.join(" || ',' || "),
             declared.table,
-            declared.in_scope()
+            declared.in_scope(scope)
         ))?;
         let mut rows = statement.query(params![input_pk, Some(chain)])?;
         while let Some(row) = rows.next()? {

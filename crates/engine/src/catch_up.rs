@@ -536,9 +536,9 @@ impl CatchUp {
         report.bytes_read += bytes_read;
         report.messages_written += messages;
         let failing = (input.clone(), chain.chain);
-        // What the walk hands over nobody waits for: it may still be in
-        // the writer's open batch.
-        if chain.walked {
+        // An append the walk handed over may still be in an open batch.
+        // A replacement answers only after its own transaction commits.
+        if chain.walked && !chain.reparse {
             self.uncommitted.insert(input.clone());
         }
         match end {

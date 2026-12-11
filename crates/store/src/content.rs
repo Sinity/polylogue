@@ -112,11 +112,9 @@ impl ResidentGroups {
 
 /// One compressed group and the hash that names it: two equal groups are one
 /// row.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Group {
-    #[serde(with = "crate::encoding::bytes_as_text")]
     pub(crate) hash: [u8; 32],
-    #[serde(with = "crate::encoding::bytes_as_text")]
     pub(crate) body: Vec<u8>,
 }
 
@@ -147,7 +145,7 @@ pub(crate) struct PieceLocation {
 }
 
 /// Groups prepared together (one parse step's), in the order they were made.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Groups(Vec<Group>);
 
 impl From<Vec<Group>> for Groups {
@@ -163,6 +161,10 @@ impl From<Groups> for Vec<Group> {
 }
 
 impl Groups {
+    pub(crate) fn as_slice(&self) -> &[Group] {
+        &self.0
+    }
+
     pub(crate) fn get(&self, group: usize) -> Result<&Group> {
         self.0
             .get(group)

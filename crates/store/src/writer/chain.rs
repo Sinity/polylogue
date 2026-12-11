@@ -168,7 +168,8 @@ impl Replacement {
     }
 }
 
-/// Writes one step record with its prepared rows.
+/// Writes the compressed step metadata followed by the content and text
+/// frames the parser has already compressed.
 fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result<()> {
     let start = file.stream_position()?;
     file.write_all(&0u64.to_le_bytes())?;
@@ -180,8 +181,7 @@ fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result
             &step.prepared.messages,
             &step.prepared.documents,
             &step.prepared.events,
-            &step.prepared.texts,
-            &step.prepared.content,
+            step.prepared.texts.locations().collect::<Vec<_>>(),
             step.prepared.released,
         ),
     )?;
@@ -190,6 +190,8 @@ fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result
     file.seek(SeekFrom::Start(start))?;
     file.write_all(&(end - start - 8).to_le_bytes())?;
     file.seek(SeekFrom::Start(end))?;
+    write_groups(file, step.prepared.content.as_slice())?;
+    write_groups(file, step.prepared.texts.groups())?;
     Ok(())
 }
 
@@ -201,17 +203,18 @@ fn read_append(reader: &mut BufReader<std::fs::File>) -> Result<Option<ParsePart
     }
     reader.read_exact(&mut size[1..])?;
     let size = u64::from_le_bytes(size);
-    let mut decoder = zstd::stream::read::Decoder::new(reader.take(size))?;
-    let mut bytes = Vec::new();
-    decoder.read_to_end(&mut bytes)?;
-    let StoredAppend(mut step, messages, documents, events, texts, content, released) =
-        crate::encoding::read_json(&bytes)?;
+    let StoredAppend(mut step, messages, documents, events, texts, released) = {
+        let mut decoder = zstd::stream::read::Decoder::new(reader.take(size))?;
+        let mut bytes = Vec::new();
+        decoder.read_to_end(&mut bytes)?;
+        crate::encoding::read_json(&bytes)?
+    };
     step.prepared = batch::PreparedRows {
         messages,
         documents,
         events,
-        texts,
-        content,
+        content: read_groups(reader)?.into(),
+        texts: crate::text_rows::PreparedTexts::from_staged(texts, read_groups(reader)?)?,
         released,
     };
     Ok(Some(step))
@@ -223,10 +226,39 @@ struct StoredAppend(
     Vec<PreparedMessage>,
     Vec<PreparedDocument>,
     Vec<crate::encoding::PreparedEvent>,
-    crate::text_rows::PreparedTexts,
-    crate::content::Groups,
+    Vec<([u8; 32], crate::text_rows::PreparedText)>,
     bool,
 );
+
+fn write_groups(file: &mut impl Write, groups: &[crate::content::Group]) -> Result<()> {
+    file.write_all(&(groups.len() as u64).to_le_bytes())?;
+    for group in groups {
+        file.write_all(&group.hash)?;
+        file.write_all(&(group.body.len() as u64).to_le_bytes())?;
+        file.write_all(&group.body)?;
+    }
+    Ok(())
+}
+
+fn read_groups(file: &mut impl Read) -> Result<Vec<crate::content::Group>> {
+    let mut count = [0; 8];
+    file.read_exact(&mut count)?;
+    let mut groups = Vec::new();
+    for _ in 0..u64::from_le_bytes(count) {
+        let mut hash = [0; 32];
+        let mut length = [0; 8];
+        file.read_exact(&mut hash)?;
+        file.read_exact(&mut length)?;
+        let length = u64::from_le_bytes(length);
+        let mut body = Vec::new();
+        file.take(length).read_to_end(&mut body)?;
+        if body.len() as u64 != length {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        groups.push(crate::content::Group { hash, body });
+    }
+    Ok(groups)
+}
 impl IndexWriterThread {
     pub(crate) fn replace_chain(
         &mut self,
@@ -282,21 +314,21 @@ impl IndexWriterThread {
         length: u64,
         replacement: Replacement,
     ) -> Result<u64> {
-        let file = std::fs::File::open(&replacement.path)?;
-        let mut reader = BufReader::new(file);
-        let mut all_applied = true;
-        let mut has_step = false;
-        while let Some(step) = read_append(&mut reader)? {
-            has_step = true;
-            if !self.export_applied(&input.id, chain, length, &step)? {
-                all_applied = false;
-                break;
+        // Only export deliveries can already have been applied. A byte
+        // replacement is read once, in the transaction that consumes it.
+        if !replacement.first && !replacement.facts.local_parts {
+            let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
+            let mut all_applied = true;
+            while let Some(step) = read_append(&mut reader)? {
+                if !self.export_applied(&input.id, chain, length, &step)? {
+                    all_applied = false;
+                    break;
+                }
+            }
+            if all_applied {
+                return Ok(0);
             }
         }
-        if has_step && all_applied {
-            return Ok(0);
-        }
-        drop(reader);
         // A replacement reads its chain whole: its sessions wait for nothing.
         self.commit_parse_rows(
             &[input.id.as_str()],
