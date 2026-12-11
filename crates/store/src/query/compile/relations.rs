@@ -19,6 +19,8 @@ pub(super) struct Relation {
     pub program: Program,
     pub sources: Vec<RowSource>,
     pub open_fields: bool,
+    /// Simple projections retain the source field of measures with evidence.
+    projected_measures: std::collections::BTreeMap<String, String>,
     /// The step holding the rows, once a stage has read them.
     step: Option<String>,
 }
@@ -41,9 +43,26 @@ impl Relation {
             program,
             sources,
             open_fields,
+            projected_measures: Default::default(),
             step: None,
         }
     }
+    fn measure_field<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let [source] = self.sources.as_slice() else {
+            return None;
+        };
+        if !source.prefix.is_empty() {
+            return None;
+        }
+        if self.program.column_slots.contains_key(name) {
+            self.projected_measures.get(name).map(String::as_str)
+        } else if self.open_fields && Compiler::has_aggregate_evidence(source.unit, name) {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     pub fn field(
         &self,
         compiler: &mut Compiler<'_>,
@@ -156,6 +175,7 @@ struct RelationOutput {
     slots: std::collections::BTreeMap<String, String>,
     sources: Vec<RowSource>,
     time_text_columns: std::collections::BTreeSet<String>,
+    projected_measures: std::collections::BTreeMap<String, String>,
 }
 
 impl RelationOutput {
@@ -165,6 +185,7 @@ impl RelationOutput {
             slots: relation.program.column_slots.clone(),
             sources: relation.sources.clone(),
             time_text_columns: relation.program.time_text_columns.clone(),
+            projected_measures: relation.projected_measures.clone(),
         }
     }
     fn install(self, relation: &mut Relation) {
@@ -172,6 +193,7 @@ impl RelationOutput {
         relation.program.column_slots = self.slots;
         relation.sources = self.sources;
         relation.program.time_text_columns = self.time_text_columns;
+        relation.projected_measures = self.projected_measures;
     }
 }
 
@@ -422,6 +444,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     self.fuse_pending(pending, &mut relation)?;
+                    relation.projected_measures.clear();
                 }
                 (TransformSpanKind::PerGroup, [group, then]) => {
                     let TransformKind::Group { keys } = &group.kind else {
@@ -545,7 +568,13 @@ impl<'a> Compiler<'a> {
                 let mut select = relation.private_columns();
                 let mut output = vec![];
                 let mut slots = std::collections::BTreeMap::new();
+                let mut projected_measures = std::collections::BTreeMap::new();
                 for column in columns {
+                    if let Expression::Field { name } = &column.expression
+                        && let Some(native) = relation.measure_field(name)
+                    {
+                        projected_measures.insert(column.column(), native.to_owned());
+                    }
                     let (sql, kind) = self.sql_expression_with(
                         &column.expression,
                         at,
@@ -574,6 +603,7 @@ impl<'a> Compiler<'a> {
                 relation.program.column_slots = slots;
                 relation.program.time_text_columns.clear();
                 relation.open_fields = false;
+                relation.projected_measures = projected_measures;
             }
             TransformKind::Where { .. } => {
                 let TransformBinding::Where(condition) = binding else {
@@ -985,28 +1015,53 @@ fn relation_order(order: &[OrderKey]) -> String {
 }
 
 impl Compiler<'_> {
-    /// The keys of a grouping of `input`'s rows.
+    /// A bare session model key expands each input row to its distinct
+    /// recorded models. Keep a NULL key for sessions with no model.
     fn group_keys(
         &mut self,
         input: &Relation,
         keys: &[query_language::ast::Column],
         at: usize,
-    ) -> Result<Vec<GroupKey>, QueryError> {
-        keys.iter()
-            .map(|key| {
-                let (expression, kind) =
-                    self.sql_expression_with(&key.expression, at, &mut |compiler, name, at| {
-                        input.field(compiler, name, at)
-                    })?;
-                scalar(kind, &key.column(), at)?;
-                let column = Column {
-                    name: key.column(),
-                    kind,
-                    reference: input.reference(&key.expression),
-                };
-                Ok((column, self.slot(), Self::display_value(&expression, kind)))
-            })
-            .collect()
+    ) -> Result<(Vec<GroupKey>, String), QueryError> {
+        let model_source = input.sources.iter().find(|source| {
+            input.program.unit == Unit::Sessions
+                && input.open_fields
+                && source.prefix.is_empty()
+                && source.unit == Unit::Sessions
+                && !input
+                    .program
+                    .columns
+                    .iter()
+                    .any(|column| column.name == "model")
+        });
+        let mut model_join = String::new();
+        let mut groups = Vec::new();
+        for key in keys {
+            let (expression, kind) = if let Some(source) = model_source
+                && matches!(&key.expression, Expression::Field { name } if name == "model")
+            {
+                if model_join.is_empty() {
+                    let pk = column_sql(&source.key);
+                    model_join = format!(
+                        " LEFT JOIN json_each((SELECT json_group_array(DISTINCT m.model) \
+                         FROM message m WHERE m.session_pk = r.{pk} AND m.model IS NOT NULL)) group_models"
+                    );
+                }
+                ("group_models.value".to_owned(), ColKind::Text)
+            } else {
+                self.sql_expression_with(&key.expression, at, &mut |compiler, name, at| {
+                    input.field(compiler, name, at)
+                })?
+            };
+            scalar(kind, &key.column(), at)?;
+            let column = Column {
+                name: key.column(),
+                kind,
+                reference: input.reference(&key.expression),
+            };
+            groups.push((column, self.slot(), Self::display_value(&expression, kind)));
+        }
+        Ok((groups, model_join))
     }
 
     /// `| group by K | first N`: the first `count` rows of each group, in
@@ -1019,18 +1074,28 @@ impl Compiler<'_> {
         at: usize,
     ) -> Result<(), QueryError> {
         let input = self.input(relation);
-        let partitions = self
-            .group_keys(relation, keys, at)?
+        let (keys, join) = self.group_keys(relation, keys, at)?;
+        let partitions = keys
             .into_iter()
             .map(|(_, _, expression)| expression)
             .collect::<Vec<_>>()
             .join(", ");
         let ordinal = self.slot();
         let order = relation_order(&relation.program.order);
-        let sql = format!(
-            "SELECT * FROM (SELECT r.*, row_number() OVER (PARTITION BY {partitions} ORDER BY {order}) AS {ordinal} FROM {input} r) WHERE {ordinal} <= {count} ORDER BY {order}"
+        let ranked = format!(
+            "SELECT r.*, row_number() OVER (PARTITION BY {partitions} ORDER BY {order}) AS {ordinal} FROM {input} r{join}"
         );
-        self.set_rows(relation, sql);
+        let mut selected = format!("SELECT * FROM ({ranked}) WHERE {ordinal} <= {count}");
+        if !join.is_empty() {
+            // A selected input row can be first in several model groups.
+            let identity = relation_order(&relation.identity_order());
+            let member = self.slot();
+            selected = format!(
+                "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY {identity}) AS {member} \
+                 FROM ({selected})) WHERE {member} = 1"
+            );
+        }
+        self.set_rows(relation, format!("{selected} ORDER BY {order}"));
         Ok(())
     }
 
@@ -1052,7 +1117,11 @@ impl Compiler<'_> {
         let unit_rows = if aggregates
             .iter()
             .any(|aggregate| !aggregate.arguments.is_empty())
-            && input.open_fields
+            && (input.open_fields
+                || aggregates.iter().any(|aggregate| {
+                    matches!(aggregate.arguments.first(),
+                        Some(Expression::Field { name }) if input.measure_field(name).is_some())
+                }))
             && input.sources.len() == 1
             && input.sources[0].prefix.is_empty()
         {
@@ -1063,7 +1132,7 @@ impl Compiler<'_> {
         } else {
             None
         };
-        let input_from = if let Some(context) = &unit_rows {
+        let mut input_from = if let Some(context) = &unit_rows {
             let key = context.a.expand(units::spec(context.unit).key);
             format!(
                 "{} JOIN {step} r ON {key}=r.{}",
@@ -1079,7 +1148,9 @@ impl Compiler<'_> {
         let mut keys = vec![];
         let mut expressions = vec![];
         if let Some(group) = group {
-            for (column, slot, expression) in self.group_keys(&input, group, at)? {
+            let (group_keys, join) = self.group_keys(&input, group, at)?;
+            input_from.push_str(&join);
+            for (column, slot, expression) in group_keys {
                 select.push(format!("{expression} AS {}", column_sql(&slot)));
                 slots.insert(column.name.clone(), slot.clone());
                 columns.push(column);
@@ -1107,18 +1178,36 @@ impl Compiler<'_> {
             } else {
                 None
             };
-            let values_for_aggregate = if let Some(context) = &unit_rows
-                && !aggregate
-                    .arguments
-                    .iter()
-                    .any(|argument| materialized_expression(argument, &input.program.column_slots))
-            {
-                self.agg(aggregate, context, at)?
-            } else {
-                self.agg_with(aggregate, at, &mut |compiler, name, at| {
-                    input.field(compiler, name, at)
-                })?
-            };
+            let evidence =
+                unit_rows
+                    .as_ref()
+                    .zip(
+                        aggregate
+                            .arguments
+                            .first()
+                            .and_then(|argument| match argument {
+                                Expression::Field { name } => input.measure_field(name),
+                                _ => None,
+                            }),
+                    );
+            let native = unit_rows.as_ref().filter(|_| {
+                input.open_fields
+                    && !aggregate.arguments.iter().any(|argument| {
+                        materialized_expression(argument, &input.program.column_slots)
+                    })
+            });
+            let values_for_aggregate = self.agg_with(
+                aggregate,
+                at,
+                &mut |compiler, name, at| {
+                    if let Some(context) = native {
+                        compiler.expr(name, context, at)
+                    } else {
+                        input.field(compiler, name, at)
+                    }
+                },
+                evidence,
+            )?;
             for (name, expression, kind) in values_for_aggregate {
                 let expression = if expression == "count(*)" {
                     rows_count.to_owned()
@@ -1184,6 +1273,7 @@ impl Compiler<'_> {
         relation.program.ranked = false;
         relation.sources.clear();
         relation.open_fields = false;
+        relation.projected_measures.clear();
         Ok(())
     }
 
