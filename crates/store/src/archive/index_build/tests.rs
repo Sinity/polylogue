@@ -164,7 +164,8 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
         serving.reader(),
         Err(crate::StoreError::ScopeChanged)
     ));
-    drop((served, serving));
+    drop(served);
+    drop(serving);
 
     let (selected, lock, prepared) = Archive::open_with_prepared_index(
         dir.path(),
