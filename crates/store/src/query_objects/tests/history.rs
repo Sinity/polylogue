@@ -96,7 +96,7 @@ fn conflicting_history_rolls_back_its_question_and_run() {
             .archive()
             .reserve_history()
             .unwrap()
-            .record(object.clone(), expected.clone(), completed)
+            .record(Some(object.clone()), expected.clone(), completed)
             .is_err()
     );
     let report = archive.writer.flush_rows().unwrap();

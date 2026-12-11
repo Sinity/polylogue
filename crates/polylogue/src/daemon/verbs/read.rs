@@ -38,8 +38,9 @@ impl Verb for Read {
             return super::page::read(step, page, call);
         }
         let displayed = step.displayed;
+        let fixed_run = step.fixed_run.clone();
         let request = request(step, selection)?;
-        Ok(page(request, displayed, call)?
+        Ok(page(request, displayed, fixed_run, call)?
             .map(|page| StepAnswer::Read(Box::new(page)))
             .into())
     }
@@ -198,7 +199,6 @@ pub(crate) fn request_for(step: ReadStep, target: String) -> Result<ReadRequest,
     request.format = format.unwrap_or(Format::Json);
     request.budget = step.budget;
     request.cursor = step.cursor;
-    request.fixed_run = step.fixed_run;
     Ok(request)
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn step_from(request: &ReadRequest, cursor: Option<String>) -> ReadSt
         format: Some(request.format.name().to_owned()),
         budget: request.budget,
         cursor,
-        fixed_run: request.fixed_run.clone(),
+        fixed_run: request.fixed_run.as_ref().map(|run| run.id.clone()),
         delivery: request.delivery,
         ..ReadStep::default()
     }
@@ -221,13 +221,14 @@ pub(crate) fn step_from(request: &ReadRequest, cursor: Option<String>) -> ReadSt
 pub(crate) fn page(
     mut request: ReadRequest,
     displayed: bool,
+    fixed_run: Option<polylogue_model::RunId>,
     call: &Call<'_>,
 ) -> Result<Answer<ReadPage>, Failure> {
     let displayed = match call.caller.channel() {
         polylogue_model::authorship::Channel::Mcp => true,
         channel => crate::operation::command_line(channel) && displayed,
     };
-    let history = if request.fixed_run.is_none()
+    let history = if fixed_run.is_none()
         && request.cursor.is_none()
         && !polylogue_reading::is_object_read(&request)
     {
@@ -238,14 +239,23 @@ pub(crate) fn page(
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read context");
     let context = call.context()?;
-    if let Some(run) = &request.fixed_run {
+    if let Some(id) = fixed_run {
         let invocation = context.invocation();
-        let references =
-            reader.fixed_read_population(run, &invocation.machine, &invocation.authorship)?;
-        request.target = format!("{} selected references", references.len());
-        request.references = Some(references);
-    } else if history.is_some() && matches!(request.references.as_deref(), Some([_, _, ..])) {
-        request.fixed_run = Some(polylogue_reading::operation::new_run_id());
+        let population =
+            reader.fixed_read_population(&id, &invocation.machine, &invocation.authorship)?;
+        request.target = format!("{} selected references", population.references.len());
+        request.references = Some(population.references);
+        request.fixed_run = Some(polylogue_reading::FixedRun {
+            id,
+            identity: population.identity,
+        });
+    } else if history.is_some()
+        && let Some(references @ [_, _, ..]) = request.references.as_deref()
+    {
+        request.fixed_run = Some(polylogue_reading::FixedRun {
+            id: polylogue_reading::operation::new_run_id(),
+            identity: polylogue_query::plan::reference_union_id(references).map_err(Error::from)?,
+        });
     }
     polylogue_store::read::limit::ReadLimit::set_stage("read selection");
     polylogue_reading::resolve_start(&reader, &context, &mut request)

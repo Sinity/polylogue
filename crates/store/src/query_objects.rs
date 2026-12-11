@@ -136,13 +136,13 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
     }
     match &run.binding {
         RunBinding::Original { execution } => validate_execution(run, execution),
-        RunBinding::FixedRead { references } => {
-            if run.query_id.is_some() || references.len() < 2 {
+        RunBinding::FixedRead { population } => {
+            if run.query_id.is_some() || population.references.len() < 2 {
                 return Err(StoreError::internal(
                     "a fixed read requires a population and no query",
                 ));
             }
-            for reference in references {
+            for reference in &population.references {
                 polylogue_model::read::ReadTarget::try_from(reference.clone())
                     .map_err(|error| StoreError::internal(error.to_string()))?;
             }
@@ -461,7 +461,7 @@ impl Reader<'_> {
         id: &polylogue_model::RunId,
         machine: &str,
         authorship: &polylogue_model::authorship::Authorship,
-    ) -> Result<Vec<polylogue_model::Reference>> {
+    ) -> Result<polylogue_model::query_objects::FixedReadPopulation> {
         let unavailable = || StoreError::NotFound(format!("fixed read {id}"));
         let run = self
             .query_run(id)?
@@ -474,7 +474,7 @@ impl Reader<'_> {
         }
         validate_run(&run)?;
         match run.binding {
-            RunBinding::FixedRead { references } => Ok(references),
+            RunBinding::FixedRead { population } => Ok(population),
             _ => Err(unavailable()),
         }
     }

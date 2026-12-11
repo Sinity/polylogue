@@ -36,12 +36,14 @@ pub(super) fn prepare(
     operation: &Context,
 ) -> Result<Option<SavedQuery>, Error> {
     let definition = match selection {
-        ReadSelection::Query(selection) => selection.plan().saved_source().and_then(|name| {
-            selection
-                .definitions()
-                .iter()
-                .find(|definition| definition.name == name)
-        }),
+        ReadSelection::Query { selection, .. } => {
+            selection.plan().saved_source().and_then(|name| {
+                selection
+                    .definitions()
+                    .iter()
+                    .find(|definition| definition.name == name)
+            })
+        }
         ReadSelection::Fixed(selection) => selection.saved_definition(),
     };
     let Some(definition) = definition else {

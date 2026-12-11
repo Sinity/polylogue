@@ -327,7 +327,7 @@ pub struct QueryRun {
 pub enum RunBinding {
     /// An ordered population accepted for finite reading without a query.
     FixedRead {
-        references: Vec<crate::Reference>,
+        population: FixedReadPopulation,
     },
     OriginalObject {
         execution: Box<ObjectExecutionBinding>,
@@ -336,6 +336,14 @@ pub enum RunBinding {
         execution: Box<ExecutionBinding>,
     },
 }
+/// The displayed identity of the accepted selection and its ordered exact targets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FixedReadPopulation {
+    pub identity: QueryId,
+    pub references: Vec<crate::Reference>,
+}
+
 impl RunBinding {
     pub fn original(&self) -> Option<&ExecutionBinding> {
         match self {
@@ -355,7 +363,7 @@ impl RunBinding {
         match self {
             Self::Original { execution } => execution.hash(),
             Self::OriginalObject { execution } => execution.hash(),
-            Self::FixedRead { references } => metadata_hash("polylogue-fixed-read-v1", references),
+            Self::FixedRead { population } => metadata_hash("polylogue-fixed-read-v1", population),
         }
     }
 }

@@ -402,6 +402,26 @@ impl Reader<'_> {
                 (question.query_id(), definition.cloned())
             }
         };
+        self.fixed_selection(references, query_id, saved_definition, &options.clock)
+    }
+
+    /// Compose an already accepted population using the current reader.
+    pub fn prepare_bound_population<'read>(
+        &'read self,
+        references: &[Reference],
+        identity: QueryId,
+        clock: &query_language::time::Clock,
+    ) -> Result<FixedSelection<'read>, SelectionError> {
+        self.fixed_selection(references, identity, None, clock)
+    }
+
+    fn fixed_selection<'read>(
+        &'read self,
+        references: &[Reference],
+        query_id: QueryId,
+        saved_definition: Option<ResolvedDefinition>,
+        clock: &query_language::time::Clock,
+    ) -> Result<FixedSelection<'read>, SelectionError> {
         let scope = self.scope_token();
         let targets = references
             .iter()
@@ -415,7 +435,7 @@ impl Reader<'_> {
             scope,
             query_id,
             saved_definition,
-            clock: options.clock.clone(),
+            clock: clock.clone(),
             targets,
         })
     }
