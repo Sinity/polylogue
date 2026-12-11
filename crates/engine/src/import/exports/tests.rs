@@ -106,7 +106,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
 
 #[test]
 fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports() {
-    use polylogue_model::{MessageId, SessionId};
+    use polylogue_model::{MessageId, Reference, SessionId};
     use std::ops::ControlFlow;
 
     for order in [&[0, 1][..], &[1, 0], &[2]] {
@@ -144,6 +144,17 @@ fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports(
         );
         child["mapping"]["child-leaf"]["message"]["create_time"] = json!(220);
         child["update_time"] = json!(300);
+        for value in [&mut original, &mut branch, &mut child] {
+            value["mapping"]["lookup"] = json!({
+                "id": "lookup", "parent": "answer", "children": [],
+                "message": {
+                    "id": "lookup", "author": {"role": "assistant"}, "recipient": "file_search",
+                    "create_time": 3, "content": {"content_type": "text", "parts": ["Look up Morrow."]}
+                }
+            });
+        }
+        branch["mapping"]["branch-leaf"]["parent"] = json!("lookup");
+        child["mapping"]["child-leaf"]["parent"] = json!("lookup");
 
         let packages = [
             vec![original.clone()],
@@ -192,7 +203,13 @@ fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports(
                     .unwrap();
                 assert_eq!(
                     seen,
-                    ["question", "answer", leaf].map(|id| (id.to_owned(), Some(true)))
+                    ["question", "answer", "lookup", leaf].map(|id| (id.to_owned(), Some(true)))
+                );
+                let call = Reference::ToolCall(session.clone(), "lookup".to_owned());
+                let source = reader.reading_item(&call).unwrap().unwrap();
+                assert_eq!(
+                    source.message,
+                    Some(MessageId::parse("chatgpt:lookup").unwrap())
                 );
                 let (parts, parents, _) = reader.parent_parts(&session).unwrap();
                 assert!(parents.issues.is_empty());
@@ -213,7 +230,7 @@ fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports(
                     ),
                     0
                 );
-                assert_eq!(w.count("SELECT count(*) AS n FROM shared_prefix_message WHERE child_id='chatgpt:child' AND parent_id='chatgpt:branch'"), 2);
+                assert_eq!(w.count("SELECT count(*) AS n FROM shared_prefix_message WHERE child_id='chatgpt:child' AND parent_id='chatgpt:branch'"), 3);
                 let shown = reader.query(
                     "SELECT stated_session,on_active_path FROM message WHERE id='chatgpt:answer'", &[],
                 ).unwrap();

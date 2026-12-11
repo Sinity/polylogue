@@ -59,10 +59,12 @@ pub(crate) fn membership(
             let Reference::ToolCall(session, call) = reference else {
                 return None;
             };
-            format!(
-                "SELECT t.pk FROM tool_call t JOIN session s ON s.pk=t.session_pk WHERE s.id={} AND t.call_id={}",
-                bind(session.to_string()),
-                bind(call.clone())
+            let bound = bind(session.to_string());
+            let call = bind(call.clone());
+            crate::session_sql::tool_call_membership(
+                &bound,
+                &call,
+                session.origin().as_str() == "chatgpt",
             )
         }
         Unit::Blocks | Unit::ToolCalls => {

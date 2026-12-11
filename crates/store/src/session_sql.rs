@@ -363,6 +363,30 @@ macro_rules! listed_copy_evidence {
 }
 pub(crate) use listed_copy_evidence;
 
+/// Origin-native call IDs can follow a ChatGPT message to another owner.
+/// Resolve them through the exact statement that supports the shown blocks.
+pub(crate) fn tool_call_membership(session: &str, call: &str, chatgpt: bool) -> String {
+    let own = format!(
+        "SELECT t.pk FROM tool_call t JOIN session s ON s.pk=t.session_pk
+         WHERE s.id={session} AND t.call_id={call}"
+    );
+    if !chatgpt {
+        return own;
+    }
+    format!(
+        "{own}
+         UNION ALL
+         SELECT t.pk FROM message m JOIN session s ON s.pk=m.session_pk
+         JOIN tool_call t ON t.session_pk=m.session_pk AND t.call_id={call}
+         JOIN block b ON b.pk=t.call_block_pk AND b.message_pk=m.pk
+         WHERE m.id='chatgpt:'||{call} AND m.duplicate_of IS NULL AND s.id<>{session}
+           AND ((m.stated_session={session} AND m.stated_id IS NULL)
+             OR EXISTS(SELECT 1 FROM message_other_parse o
+                WHERE o.message_pk=m.pk AND o.message_id=m.id AND o.session_id={session}
+                  AND o.blocks_hash=m.blocks_hash))"
+    )
+}
+
 /// The message population of the reader's recorded parent prefixes, including own rows.
 /// Limits compare the position of a branch point in the composed ancestry rather
 /// than treating an ancestor's entire history as inherited.

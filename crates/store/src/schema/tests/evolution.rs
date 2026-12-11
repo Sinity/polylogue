@@ -518,6 +518,74 @@ fn the_newest_snapshot_is_the_current_schema() {
     );
 }
 
+#[test]
+fn chatgpt_statement_upgrade_preserves_existing_rows_and_targets_catch_up() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    let mut versions = BTreeMap::new();
+    for group in GROUPS {
+        if group.name == "parse" {
+            conn.execute_batch(include_str!("../snapshots/25/index/parse.sql"))
+                .unwrap();
+            versions.insert(
+                group.name,
+                crate::schema::groups::before_chatgpt_statements(),
+            );
+        } else {
+            conn.execute_batch(group.sql).unwrap();
+            versions.insert(group.name, identity(group));
+        }
+    }
+    crate::meta_set(
+        &conn,
+        "group_versions",
+        serde_json::to_string(&versions).unwrap(),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO input_key(pk,id,origin) VALUES
+             (1,'multiplexed','browser-capture'),(2,'other','browser-capture'),(3,'export','chatgpt');
+         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting) VALUES
+             (1,1,'parsed','previous',50,0),(2,1,'parsed','previous',50,0),(3,1,'parsed','previous',50,0);
+         INSERT INTO session_parse(input_pk,chain,session_id,session_json) VALUES
+             (1,1,'chatgpt:child','{}'),(2,1,'grok:other','{}'),(3,1,'chatgpt:original','{}');
+         INSERT INTO content_group(id,hash,at,length) VALUES (8,x'01',0,1);
+         INSERT INTO text(id,hash,group_id,start,length) VALUES (9,x'02',8,0,1);
+         INSERT INTO message_other_parse(
+             input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
+             route,finish_state,id_kind,hash,content_group,content_start,content_length,text_keys)
+         VALUES (1,1,'chatgpt:answer','chatgpt:child',3,47,0,1,'capture','unknown','native',x'03',8,0,1,'{\"0\":9}');",
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
+        let versions = conn
+            .prepare("SELECT parser_version FROM parse_state ORDER BY input_pk")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(versions, ["", "previous", "previous"]);
+        let statement: (String, i64, i64, i64) = conn.query_row(
+            "SELECT session_id,source_start,source_length,(SELECT parse_holds FROM text WHERE id=9)
+             FROM message_other_parse",
+            [],
+            |row| <(String,i64,i64,i64)>::try_from(row),
+        ).unwrap();
+        assert_eq!(statement, ("chatgpt:child".to_owned(), 3, 47, 1));
+        assert!(
+            !conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}
+
 /// Appends a snapshot when the recorded declarations and versions change.
 fn record_snapshot(dir: &Path, now: &Snapshot) -> Option<u32> {
     std::fs::create_dir_all(dir).unwrap();

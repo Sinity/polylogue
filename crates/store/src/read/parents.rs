@@ -97,16 +97,9 @@ row! {
              ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
                        FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
                          AND duplicate_of IS NULL)
-             SELECT p.pk, p.message_id, p.session_pk, s.id, r.ordinal,
+             SELECT p.pk, p.message_id AS id, p.session_pk, s.id AS session, r.ordinal AS record_order,
                     p.source_input,p.source_chain,p.source_version,p.position,p.record_position
              FROM members p JOIN ranks r ON r.pk=p.pk JOIN session s ON s.pk=p.session_pk",
-        );
-        const MISSING = concat!(
-            "SELECT DISTINCT p.message_id FROM shared_prefix_message p
-             WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(
-               SELECT 1 FROM message m WHERE m.id=p.message_id AND m.duplicate_of IS NULL AND ",
-            crate::session_sql::listed_copy_evidence!(),
-            ") ORDER BY p.message_id",
         );
         const STATED_ELSEWHERE = "WITH members AS (
             SELECT m.pk,m.id AS message_id,m.session_pk,m.input_pk,m.source_chain AS chain,m.position,m.record_position
@@ -119,14 +112,23 @@ row! {
           ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
                     FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
                       AND duplicate_of IS NULL)
-          SELECT m.pk,m.message_id,m.session_pk,s.id,r.ordinal,i.id,m.chain,p.parser_version,
-                 CAST(m.position AS TEXT),CAST(m.record_position AS TEXT)
+          SELECT m.pk,m.message_id AS id,m.session_pk,s.id AS session,r.ordinal AS record_order,
+                 i.id AS source_input,m.chain AS source_chain,p.parser_version AS source_version,
+                 CAST(m.position AS TEXT) AS position,CAST(m.record_position AS TEXT) AS record_position
           FROM members m JOIN ranks r ON r.pk=m.pk JOIN session s ON s.pk=m.session_pk
           JOIN input_key i ON i.pk=m.input_pk JOIN parse_state p ON p.input_pk=m.input_pk AND p.chain=m.chain
           WHERE NOT EXISTS(SELECT 1 FROM shared_prefix_message listed WHERE listed.child_id=?1
             AND listed.message_id=m.message_id AND listed.input_pk=m.input_pk AND listed.chain=m.chain)";
     }
 }
+
+const MISSING_LISTED_MESSAGES: &str = concat!(
+    "SELECT DISTINCT p.message_id FROM shared_prefix_message p
+     WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(
+       SELECT 1 FROM message m WHERE m.id=p.message_id AND m.duplicate_of IS NULL AND ",
+    crate::session_sql::listed_copy_evidence!(),
+    ") ORDER BY p.message_id",
+);
 
 row! {
     /// A message's session and its place there.
@@ -514,7 +516,7 @@ fn parent_keys(
                     });
                 }
                 let missing: Vec<MessageId> =
-                    conn.values(ListedMessage::MISSING, params![child_text, parent_text])?;
+                    conn.values(MISSING_LISTED_MESSAGES, params![child_text, parent_text])?;
                 frame.issues.extend(missing.into_iter().map(|message| {
                     ParentIssue::MissingCopiedMessage {
                         child: frame.session.clone(),

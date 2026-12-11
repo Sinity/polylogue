@@ -45,7 +45,8 @@ row! {
             SELECT o.session_id,o.input_pk,o.chain,o.position,o.record_position
             FROM message m JOIN message_other_parse o ON o.message_pk=m.pk
             WHERE m.id=?1 AND o.message_id=m.id)
-          SELECT s.child_id,i.id,s.chain,p.parser_version,s.position,s.record_position,?2
+          SELECT s.child_id,i.id AS source_input,s.chain AS source_chain,p.parser_version,
+                 s.position,s.record_position,?2 AS parent_id
           FROM statements s JOIN input_key i ON i.pk=s.input_pk
           JOIN parse_state p ON p.input_pk=s.input_pk AND p.chain=s.chain
           WHERE s.child_id<>?2 AND NOT EXISTS(
