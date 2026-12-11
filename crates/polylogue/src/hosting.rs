@@ -487,6 +487,9 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         .argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("no agent command"))?;
+    let boot = polylogue_store::kernel_boot_id().map_err(|error| {
+        std::io::Error::new(error.kind(), format!("host boot identity: {error}"))
+    })?;
     if let Some(parent) = config.socket.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -511,7 +514,7 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         stopping: Arc::clone(&stopping),
         tracker: Tracker::new(config.protocol),
         spool: crate::live_events::PendingLines::new("registry", "host", Default::default()),
-        boot: crate::live_events::boot_id().unwrap_or_else(|| "unknown".into()),
+        boot,
         session: config
             .session_id
             .as_deref()
