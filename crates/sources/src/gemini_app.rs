@@ -12,7 +12,7 @@
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 2);
 
 pub(crate) mod capture;
 mod stream;
@@ -48,7 +48,8 @@ pub(crate) struct GeminiApp {
 }
 
 const CELL: &str = "<div class=\"outer-cell";
-const BODY: &str = "mdl-typography--body-1\">";
+const BODY: &str = "mdl-typography--body-1";
+const CAPTION: &str = "mdl-typography--caption";
 const APP: &str = "https://gemini.google.com/app/";
 
 struct GeminiActivity {
@@ -248,15 +249,9 @@ fn message(
     }
 }
 
-/// One activity cell: the first body cell up to its closing `</div>`, and
-/// the caption's conversation link.
+/// One activity cell and the conversation link in its sibling caption.
 fn entry(cell: &str) -> Option<GeminiActivity> {
-    let start = cell.find(BODY)? + BODY.len();
-    let body = &cell[start..];
-    let body = &body[..body.find("</div>").unwrap_or(body.len())];
-    // The conversation link is in the caption after the body, never in text
-    // the prompt or response quotes.
-    let caption = &cell[start + body.len()..];
+    let (body, caption) = activity_divs(cell)?;
     let segments: Vec<&str> = body.split("<br>").collect();
     let first = text_of(segments.first()?);
     let (verb, prompt) = match first.split_once([' ', '\u{a0}']) {
@@ -313,6 +308,79 @@ fn entry(cell: &str) -> Option<GeminiActivity> {
     })
 }
 
+fn activity_divs(cell: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut divs = tags(cell).filter_map(|(range, tag)| {
+        let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+        let name = &tag[..name_end];
+        match name {
+            "div" => {
+                let nested = depth;
+                depth += 1;
+                Some((range, nested, Some(&tag[name_end..])))
+            }
+            "/div" => {
+                depth = depth.saturating_sub(1);
+                Some((range, depth, None))
+            }
+            _ => None,
+        }
+    });
+    let has_class = |attrs: Option<&str>, class| {
+        attrs
+            .and_then(|attrs| attrs.split_once(" class=\""))
+            .and_then(|(_, value)| value.split_once('"'))
+            .is_some_and(|(value, _)| value.split_ascii_whitespace().any(|word| word == class))
+    };
+    let (body, level, _) = divs.find(|(_, _, attrs)| has_class(*attrs, BODY))?;
+    let Some((end, _, _)) = divs.find(|(_, depth, attrs)| *depth == level && attrs.is_none())
+    else {
+        return Some((&cell[body.end..], ""));
+    };
+    let body = &cell[body.end..end.start];
+    let caption = divs
+        .by_ref()
+        .take_while(|(_, depth, _)| *depth >= level)
+        .find(|(_, depth, attrs)| *depth == level && has_class(*attrs, CAPTION))
+        .and_then(|(caption, _, _)| {
+            let (end, _, _) = divs.find(|(_, depth, attrs)| *depth == level && attrs.is_none())?;
+            Some(&cell[caption.end..end.start])
+        })
+        .unwrap_or_default();
+    Some((body, caption))
+}
+
+/// Tags in a Takeout cell. A quoted attribute or comment can contain angle
+/// brackets without opening or closing an element.
+fn tags(html: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        let start = cursor + html[cursor..].find('<')?;
+        let content = &html[start + 1..];
+        let (end, tag) = if let Some(comment) = content.strip_prefix("!--") {
+            let len = comment.find("-->")? + 6;
+            (start + 1 + len, "")
+        } else {
+            let mut quote = None;
+            let end = content.bytes().position(|b| match quote {
+                Some(q) if b == q => {
+                    quote = None;
+                    false
+                }
+                Some(_) => false,
+                None if b == b'\'' || b == b'"' => {
+                    quote = Some(b);
+                    false
+                }
+                None => b == b'>',
+            })?;
+            (start + end + 2, &content[..end])
+        };
+        cursor = end;
+        Some((start..end, tag))
+    })
+}
+
 fn text_of(segment: &str) -> String {
     html_text(segment).trim().to_owned()
 }
@@ -322,14 +390,10 @@ fn text_of(segment: &str) -> String {
 /// tags dropped.
 fn html_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&decode_entities(&rest[..lt]));
-        let Some(gt) = rest[lt..].find('>') else {
-            rest = &rest[lt..];
-            break;
-        };
-        let tag = rest[lt + 1..lt + gt].to_ascii_lowercase();
+    let mut cursor = 0;
+    for (range, tag) in tags(html) {
+        out.push_str(&decode_entities(&html[cursor..range.start]));
+        let tag = tag.to_ascii_lowercase();
         let name = tag
             .trim_start_matches('/')
             .split(|c: char| c.is_whitespace() || c == '/')
@@ -337,7 +401,7 @@ fn html_text(html: &str) -> String {
             .unwrap_or("");
         match (tag.starts_with('/'), name) {
             (false, "br")
-            | (true, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "tr") => {
+            | (true, "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "tr") => {
                 out.push('\n')
             }
             (false, "hr") => out.push_str("\n---\n"),
@@ -346,9 +410,9 @@ fn html_text(html: &str) -> String {
             (false, "td" | "th") => out.push_str(" | "),
             _ => {}
         }
-        rest = &rest[lt + gt + 1..];
+        cursor = range.end;
     }
-    out.push_str(&decode_entities(rest));
+    out.push_str(&decode_entities(&html[cursor..]));
     let mut cleaned = String::new();
     let mut blank = 0;
     for line in out.lines() {

@@ -71,6 +71,41 @@ fn prompts_group_into_their_conversation_oldest_first() {
 }
 
 #[test]
+fn a_nested_reply_and_links_outside_the_caption_keep_an_unlinked_turn_separate() {
+    let html = cell(
+        "Prompted a question<br>Jul 27, 2026, 10:59:30 PM CEST<br>\
+         <div title=\"literal </div>\">First paragraph</div><!-- </div> -->\
+         <p>Quoted https://gemini.google.com/app/reply</p>",
+        None,
+    )
+    .replace(
+        "mdl-typography--text-right\"></div>",
+        "mdl-typography--text-right\">https://gemini.google.com/app/unrelated</div>",
+    );
+    let step = crate::export::fixture::parse(
+        &mut open(Path::new("MyActivity.html")).unwrap(),
+        html.as_bytes(),
+    )
+    .unwrap();
+    let [prompt, reply] = step.output.messages.as_slice() else {
+        panic!("expected one prompt and one reply");
+    };
+    assert!(
+        prompt
+            .message
+            .session
+            .native()
+            .as_str()
+            .starts_with("entry-")
+    );
+    assert_eq!(reply.message.session, prompt.message.session);
+    assert_eq!(
+        reply.message.text(),
+        "First paragraph\nQuoted https://gemini.google.com/app/reply"
+    );
+}
+
+#[test]
 fn times_parse_and_unknown_zones_stay_unknown() {
     assert_eq!(
         parse_time("Jan 1, 2026, 12:00:00\u{202f}AM UTC")

@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("ai-studio", 2);
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};
@@ -599,13 +599,27 @@ impl AiStudio {
         let native = id.native().as_str().to_owned();
         let thought = chunk.bool("isThought") == Some(true);
 
-        let mut blocks = text_blocks(chunk, thought);
+        let parts = chunk.array("parts");
+        let mut blocks = Vec::new();
+        if parts.is_none() {
+            push_text(&mut blocks, chunk, thought, None);
+        }
         blocks.extend(media_blocks(chunk, role, sink));
         // Code execution and generated files sit on the chunk or in its
         // parts; each result answers the call before it.
-        let parts = chunk.array("parts").map(Vec::as_slice).unwrap_or_default();
         let mut calls = 0;
-        for item in std::iter::once(chunk).chain(parts) {
+        for (i, item) in std::iter::once(chunk)
+            .chain(parts.into_iter().flatten())
+            .enumerate()
+        {
+            if i > 0 {
+                push_text(
+                    &mut blocks,
+                    item,
+                    item.bool("thought") == Some(true),
+                    item.str("thoughtSignature").filter(|s| !s.is_empty()),
+                );
+            }
             if let Some(code) = item.get("executableCode") {
                 calls += 1;
                 let call_id = format!("{native}:code{calls}");
@@ -756,62 +770,38 @@ fn plain(
     }
 }
 
-/// Thoughts and answer text, from `parts` when present (they carry the
-/// split and the thought signatures), else from `text` and `isThought`.
-fn text_blocks(chunk: &Json, thought: bool) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    if let Some(parts) = chunk.array("parts") {
-        for part in parts {
-            let Some(text) = part.str("text").filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let is_thought = part.bool("thought") == Some(true);
-            let signature = part
-                .str("thoughtSignature")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            // Consecutive parts of one kind join into one block.
-            match (blocks.last_mut(), is_thought) {
-                (
-                    Some(Block::Thinking {
-                        text: Some(t),
-                        signature: s,
-                        ..
-                    }),
-                    true,
-                ) => {
-                    t.push_str(text);
-                    if signature.is_some() {
-                        *s = signature;
-                    }
-                }
-                (Some(Block::Text { text: t }), false) => t.push_str(text),
-                (_, true) => blocks.push(Block::Thinking {
-                    text: Some(text.to_owned()),
-                    signature,
-                    redacted: false,
-                }),
-                (_, false) => blocks.push(Block::Text {
-                    text: text.to_owned(),
-                }),
+/// Coalesce consecutive text while keeping each distinct thought signature.
+fn push_text(blocks: &mut Vec<Block>, item: &Json, thought: bool, signature: Option<&str>) {
+    let Some(text) = item.str("text").filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match (blocks.last_mut(), thought) {
+        (Some(Block::Text { text: previous }), false) => previous.push_str(text),
+        (
+            Some(Block::Thinking {
+                text: Some(previous),
+                signature: previous_signature,
+                ..
+            }),
+            true,
+        ) if previous_signature.is_none()
+            || signature.is_none()
+            || previous_signature.as_deref() == signature =>
+        {
+            previous.push_str(text);
+            if previous_signature.is_none() {
+                *previous_signature = signature.map(str::to_owned);
             }
         }
-        return blocks;
+        (_, true) => blocks.push(Block::Thinking {
+            text: Some(text.to_owned()),
+            signature: signature.map(str::to_owned),
+            redacted: false,
+        }),
+        (_, false) => blocks.push(Block::Text {
+            text: text.to_owned(),
+        }),
     }
-    if let Some(text) = chunk.str("text").filter(|s| !s.is_empty()) {
-        blocks.push(if thought {
-            Block::Thinking {
-                text: Some(text.to_owned()),
-                signature: None,
-                redacted: false,
-            }
-        } else {
-            Block::Text {
-                text: text.to_owned(),
-            }
-        });
-    }
-    blocks
 }
 
 /// Stores the base64 `data` of an inline part as a blob and names it on the
