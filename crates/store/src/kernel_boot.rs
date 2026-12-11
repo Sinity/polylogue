@@ -25,6 +25,9 @@ fn read_boot_id() -> io::Result<String> {
     // XNU exports a UUID string (36 characters and its NUL terminator).
     let mut bytes = [0u8; 37];
     let mut len = bytes.len();
+    // SAFETY: the output and size pointers describe the stack buffer, and
+    // the null input pointer with length zero requests a read.
+    #[allow(unsafe_code)]
     let result = unsafe {
         libc::sysctlbyname(
             c"kern.bootsessionuuid".as_ptr(),
