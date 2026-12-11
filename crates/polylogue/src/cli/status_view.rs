@@ -966,11 +966,8 @@ fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// collected, its state, and its files collected, ignored by reason and
 /// unrecognized.
 fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
-    use crate::protocol::status::SourceWalks;
+    use crate::protocol::status::{SourceCoverage, SourceWalks};
     use polylogue_model::capture::{Accessibility, Classification};
-    let Some(sources) = &status.sources else {
-        return Vec::new();
-    };
     let mut lines = Vec::new();
     let looped = &status.loop_status;
     if looped.times_idle > 0 {
@@ -993,7 +990,11 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             );
         }
     }
-    let SourceWalks::Observed { machines } = &sources.walks else {
+    let Some(SourceCoverage {
+        walks: SourceWalks::Observed { machines },
+        ..
+    }) = &status.sources
+    else {
         return lines;
     };
     for coverage in machines {
