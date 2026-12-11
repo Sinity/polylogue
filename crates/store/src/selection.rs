@@ -628,50 +628,44 @@ impl Reader<'_> {
     {
         selection.check_owner(self).map_err(E::from)?;
         use crate::read::VisitFrom;
-        let position = match &from {
-            VisitFrom::At(at) | VisitFrom::After(at) | VisitFrom::Before(at) => {
-                let index = at
-                    .values
-                    .first()
-                    .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .ok_or_else(|| {
-                        E::from(SelectionError::invalid(
-                            polylogue_model::Code::InvalidQuery,
-                            "fixed population cursor has no row position",
-                        ))
-                    })?;
-                if selection
-                    .targets
-                    .get(index)
-                    .is_none_or(|target| target.reference().to_string() != at.row_identity)
-                {
-                    return Err(E::from(SelectionError::invalid(
-                        polylogue_model::Code::StaleCursor,
-                        "fixed population cursor no longer names its row",
-                    )));
-                }
-                Some(index)
+        let index_of = |at: &OrderPosition| {
+            let index = at
+                .values
+                .first()
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| {
+                    E::from(SelectionError::invalid(
+                        polylogue_model::Code::InvalidQuery,
+                        "fixed population cursor has no row position",
+                    ))
+                })?;
+            if selection
+                .targets
+                .get(index)
+                .is_none_or(|target| target.reference().to_string() != at.row_identity)
+            {
+                return Err(E::from(SelectionError::invalid(
+                    polylogue_model::Code::StaleCursor,
+                    "fixed population cursor no longer names its row",
+                )));
             }
-            _ => None,
+            Ok(index)
         };
-        let reverse = matches!(&from, VisitFrom::Before(_) | VisitFrom::Last);
-        let rows = selection
-            .targets
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| match &from {
-                VisitFrom::At(_) => *index >= position.unwrap(),
-                VisitFrom::After(_) => *index > position.unwrap(),
-                VisitFrom::Before(_) => *index < position.unwrap(),
-                _ => true,
-            });
-        let mut rows: Box<dyn Iterator<Item = (usize, &ReadTarget)> + '_> = if reverse {
-            Box::new(rows.rev())
+        let end = selection.targets.len();
+        let (mut positions, reverse) = match from {
+            VisitFrom::First => (0..end, false),
+            VisitFrom::Last => (0..end, true),
+            VisitFrom::At(at) => (index_of(at)?..end, false),
+            VisitFrom::After(at) => (index_of(at)? + 1..end, false),
+            VisitFrom::Before(at) => (0..index_of(at)?, true),
+        };
+        while let Some(index) = if reverse {
+            positions.next_back()
         } else {
-            Box::new(rows)
-        };
-        for (index, target) in &mut rows {
+            positions.next()
+        } {
+            let target = &selection.targets[index];
             self.check()
                 .map_err(SelectionError::from)
                 .map_err(E::from)?;

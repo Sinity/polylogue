@@ -456,7 +456,7 @@ fn prepared<T>(
         );
     }
     services.compiled(reader, operation, &reading.target, |compile| {
-        let query;
+        let mut query;
         let fixed;
         let (selection, similarity) = match reading.references.as_deref() {
             Some(references) if references.len() != 1 => {
