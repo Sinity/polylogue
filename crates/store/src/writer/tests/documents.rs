@@ -178,15 +178,17 @@ fn prepared_and_unprepared_documents_keep_values_and_source_versions_without_cha
 
 #[test]
 fn a_later_document_observation_without_a_sequence_does_not_lose_to_an_older_guarded_read() {
-    for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+    for order in [[0, 1, 2, 3], [2, 1, 0, 3], [3, 2, 1, 0]] {
         let w = test_archive();
         let mut earlier = document("page_scope", "Earlier sequenced", 1);
         earlier.source_sequence = Some(12);
-        let mut tie = document("page_scope", "Later sequence at the same time", 1);
-        tie.source_sequence = Some(13);
+        let mut first_projection = document("page_scope", "First projection at the same time", 1);
+        first_projection.source_revision = Some(13);
+        let mut second_projection = document("page_scope", "Second projection at the same time", 1);
+        second_projection.source_revision = Some(14);
         let mut later = document("page_scope", "Later observation without a sequence", 1);
         later.source_time = Timestamp::from_unix_ns(1_000_001);
-        let versions = [earlier, tie, later.clone()];
+        let versions = [earlier, first_projection, second_projection, later.clone()];
         for (index, version) in order.into_iter().enumerate() {
             w.store_reading(
                 doc_batch(
@@ -197,12 +199,12 @@ fn a_later_document_observation_without_a_sequence_does_not_lose_to_an_older_gua
                 Some(&SOURCE_RECORD),
             )
             .unwrap();
-            if index == 1 && order[2] == 2 {
+            if index == 2 && order[3] == 3 {
                 assert!(w.writer.flush().unwrap().errors.is_empty());
                 let pool = ReadPool::open(&w.archive).unwrap();
                 assert_eq!(
                     pool.reader().unwrap().document(&later.id).unwrap(),
-                    Some(versions[1].clone())
+                    Some(versions[2].clone())
                 );
             }
         }
@@ -216,10 +218,10 @@ fn a_later_document_observation_without_a_sequence_does_not_lose_to_an_older_gua
             .unwrap()
             .sources()
             .unwrap();
-        assert_eq!(sources.len(), 3);
+        assert_eq!(sources.len(), 4);
         assert_eq!(
             sources.iter().find(|source| source.shown).unwrap().input,
-            "capture-2"
+            "capture-3"
         );
     }
 }

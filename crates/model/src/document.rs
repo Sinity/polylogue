@@ -39,9 +39,13 @@ pub struct Document {
     pub source_time_precision: Option<crate::Precision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_time_until: Option<Timestamp>,
-    /// A provider-declared order within this document's own revision stream.
+    /// The provider's explicit sequence for this document's content stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sequence: Option<u64>,
+    /// A provider's reported revision for the observed projection, when it
+    /// can be used for ordering but does not establish a content cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<u64>,
     #[serde(default)]
     pub authorship: DocumentAuthorship,
     pub blocks: Vec<Block>,
@@ -69,6 +73,7 @@ impl Document {
             source_time_precision: None,
             source_time_until: None,
             source_sequence: None,
+            source_revision: None,
             authorship: DocumentAuthorship::Unknown,
             blocks: Vec::new(),
             metadata: Json::Null,

@@ -920,7 +920,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     };
                     Ok(compose::DocumentParse {
                         input: &r.0,
-                        source_sequence: order.source_sequence,
+                        source_order: order.revision(),
                         time: order.source_time,
                         route: r.3,
                         hash: &r.4,

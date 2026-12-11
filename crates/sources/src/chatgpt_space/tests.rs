@@ -63,6 +63,7 @@ fn a_page_and_its_scratch_are_distinct_and_keep_exact_response_ranges() {
             ["page_neutral:content", "page_neutral:scratch"][index]
         );
         assert_eq!(doc.source_sequence, [None, Some(19)][index]);
+        assert_eq!(doc.source_revision, [Some(18), None][index]);
         assert_eq!(doc.metadata["blocks"][0]["id"], "b1");
         assert_eq!(doc.metadata["blocks"][0]["hash"], "h1");
         assert!(doc.metadata["blocks"][0].get("markdown").is_none());

@@ -276,6 +276,14 @@ impl<'a> PageRead<'a> {
         let mut document = document(format!("{}:{}", component(page), self.stream()))?;
         let sequence = self.content.get("through_sequence").and_then(Json::as_u64);
         document.source_sequence = sequence;
+        if self.stream() == "content" {
+            let current = self.metadata.get("current_sequence").and_then(Json::as_u64);
+            let projected = self
+                .metadata
+                .get("projection_through_sequence")
+                .and_then(Json::as_u64);
+            document.source_revision = current.filter(|current| Some(*current) == projected);
+        }
         set_time(&mut document, source_time(self.metadata));
         document.title = self.content.str("title").map(str::to_owned);
         document.metadata = serde_json::json!({

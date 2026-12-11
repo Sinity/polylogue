@@ -264,9 +264,10 @@ permission and the provider support it, has a separate `:scratch` document.
 The Page document keeps its title, ordered Markdown blocks, canonical
 block IDs and hashes, parent, native links and source metadata. Instructions
 returned by the provider are inert source blocks. The displayed document
-follows the provider's reported source-record time. An explicitly returned
-content sequence breaks a same-time tie. Metadata sequence and projection
-counters remain evidence and do not supply an absent content guard.
+follows the provider's reported source-record time. A same-time tie uses the
+returned content sequence or, for a complete Front of page, an observed
+current revision whose projection counter agrees. Only an explicit content
+sequence establishes the captured content guard.
 
 The archive retains separate captured versions. The raw reading returns the
 original response for the shown document, with its input and exact byte

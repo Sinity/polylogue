@@ -601,14 +601,17 @@ fn write_documents(
             let parses = [
                 compose::DocumentParse {
                     input: chain.input,
-                    source_sequence: order.source_sequence,
+                    source_order: order.revision(),
                     time: order.source_time,
                     route: stored_route,
                     hash: stored_hash,
                 },
                 compose::DocumentParse {
                     input: chain.input,
-                    source_sequence: row.document.source_sequence,
+                    source_order: row
+                        .document
+                        .source_sequence
+                        .or(row.document.source_revision),
                     time,
                     route: chain.route,
                     hash: &prepared.hash,
@@ -791,7 +794,14 @@ pub(crate) fn placed(
 #[derive(Default, serde::Deserialize)]
 pub(super) struct DocumentSourceOrder {
     pub(super) source_time: Option<Timestamp>,
-    pub(super) source_sequence: Option<u64>,
+    source_sequence: Option<u64>,
+    source_revision: Option<u64>,
+}
+
+impl DocumentSourceOrder {
+    pub(super) fn revision(&self) -> Option<u64> {
+        self.source_sequence.or(self.source_revision)
+    }
 }
 
 pub(super) fn document_source_order(body: &[u8]) -> Result<DocumentSourceOrder> {
