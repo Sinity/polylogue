@@ -427,7 +427,7 @@ pub(crate) fn receive(
             .push(&bytes[..count])
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))?;
         for frame in frames {
-            if frame.event == "answer" {
+            if frame.event == crate::protocol::stream::ANSWER_EVENT {
                 return serde_json::from_str(&frame.data)
                     .map(Some)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));

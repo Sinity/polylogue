@@ -204,7 +204,6 @@ fn only_daemon_operations_contribute_their_shapes() {
         super::fingerprint(
             descriptions,
             schemars::schema_for!(OutgoingRequest<'static>).to_value(),
-            schemars::schema_for!(command_surface::Answer<Value>).to_value(),
             native_events(),
             accepted_options(),
         )
@@ -248,7 +247,6 @@ fn the_envelope_and_native_event_frames_are_fingerprinted() {
         super::fingerprint(
             crate::commands::declarations().descriptions(),
             request,
-            schemars::schema_for!(command_surface::Answer<Value>).to_value(),
             events,
             accepted_options(),
         )
@@ -263,6 +261,44 @@ fn the_envelope_and_native_event_frames_are_fingerprinted() {
     assert_eq!(blob["properties"]["base64"]["type"], "string");
     blob["properties"]["base64"]["type"] = "array".into();
     assert_ne!(expected, fingerprint(request, changed_event));
+}
+
+#[test]
+fn changing_a_feed_shape_or_event_label_changes_compatibility() {
+    let fingerprint = |events| {
+        super::fingerprint(
+            crate::commands::declarations().descriptions(),
+            schemars::schema_for!(OutgoingRequest<'static>).to_value(),
+            events,
+            accepted_options(),
+        )
+    };
+    let events = native_events();
+    assert_eq!(events["dev feed"]["change"], "record");
+    assert_eq!(events["final"]["event"], "answer");
+
+    let change = &events["dev feed"]["payload"]["$defs"]["Change"]["properties"];
+    assert_eq!(change["seq"]["type"], "integer");
+    assert_eq!(change["ref"]["type"], "string");
+    assert!(change["kind"]["$ref"].is_string());
+
+    for (pointer, replacement) in [
+        ("/dev feed/change", json!("changed")),
+        ("/final/event", json!("reply")),
+        (
+            "/dev feed/payload/$defs/Change/properties/seq/type",
+            json!("string"),
+        ),
+    ] {
+        let mut modified = events.clone();
+        *modified.pointer_mut(pointer).unwrap() = replacement;
+        let other = fingerprint(modified);
+        assert_ne!(identity(), other, "{pointer}");
+        assert!(matches!(
+            incoming(&line(&request("wire-change"), Some(&other), None)),
+            Err(Rejected::OtherProtocol(Reason::OtherBuild { .. }))
+        ));
+    }
 }
 
 #[test]
