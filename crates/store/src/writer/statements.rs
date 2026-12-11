@@ -506,6 +506,8 @@ impl Named {
                     "SELECT s.pk FROM session s WHERE s.id=?1
                        AND NOT EXISTS (SELECT 1 FROM session_alias WHERE session_id=?1)
                        AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias=?1)
+                       AND NOT EXISTS (SELECT 1 FROM session_parse WHERE session_id=?1
+                                       AND (input_pk<>?2 OR chain<>?3))
                        AND NOT EXISTS (SELECT 1 FROM message WHERE stated_session=?1)
                        AND NOT EXISTS (SELECT 1 FROM message WHERE session_pk=s.pk AND stated_id IS NOT NULL)
                        AND NOT EXISTS (SELECT 1 FROM message_other_parse WHERE session_id=?1

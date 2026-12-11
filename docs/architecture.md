@@ -388,10 +388,11 @@ store's module documentation, not of this page.
   and together with the length it advances. A session is never shown half
   through one parse and half through its replacement.
 - **Replacement follows the changed statements.** The writer compares
-  messages and events against the same chain's saved statements before looking at competing
-  claims. When session facts and links agree and a session has no aliases,
-  links or competing message claims, only its changed messages and events
-  need composition. Its summary folds still restart at the first row.
+  messages and events against the same chain's saved statements before
+  looking at competing claims. When the other statements agree and one
+  chain supplies the session's facts, a session with no aliases, links or
+  competing message claims recomposes only its changed messages and
+  events. Its summary folds still restart at the first row.
   Changes to capture counts invalidate capture diagnostics on their own.
 
 ### Parsers
