@@ -9,7 +9,7 @@ use crate::protocol::not_built;
 use crate::protocol::steps::ReadStep;
 use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
 use polylogue_model::annotation::{Annotation, LinkRole, TargetState};
-use polylogue_model::page::{PlacedSlot, reading_order};
+use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
     Card, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace, PageBudget,
     ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPage,
@@ -382,11 +382,20 @@ fn item(
     // The slot by its family: withdrawing that takes the slot off the page
     // whatever revisions moved it.
     let own = slot.reference().to_string();
+    let body = slot.body();
+    let source = body
+        .as_ref()
+        .ok()
+        .and_then(|body| body.target())
+        .map_or_else(|| own.clone(), ToString::to_string);
+    let shown = match body {
+        Ok(body) => shows(reader, context, limit, slot, body),
+        Err(error) => Ok(SlotContent::Unsupported {
+            reason: error.to_string(),
+        }),
+    };
     Ok(ReadItem {
-        source: Source::record(
-            slot.about()
-                .map_or_else(|| own.clone(), ToString::to_string),
-        ),
+        source: Source::record(source),
         kind: ItemKind::Slot {
             slot: Box::new(SlotItem {
                 slot: own,
@@ -400,7 +409,7 @@ fn item(
                 w: value.w.clone(),
                 h: value.h.clone(),
                 author: fact.author.clone(),
-                shows: match shows(reader, context, limit, slot) {
+                shows: match shown {
                     Ok(shows) => shows,
                     Err(failure) if ends_the_read(&failure) => return Err(failure),
                     // One slot whose target cannot be read leaves the rest
@@ -434,25 +443,27 @@ fn shows(
     context: &Arc<Context>,
     limit: &ReadLimit,
     slot: &PlacedSlot,
+    body: SlotBody<'_>,
 ) -> Result<SlotContent, Failure> {
-    if let Some(heading) = &slot.slot.heading {
-        return Ok(SlotContent::Heading {
-            text: heading.text.clone(),
-            level: heading.level,
-        });
-    }
-    if let Some(query) = &slot.slot.query {
-        return preview::live(reader, context, limit, query);
-    }
-    let Some(target) = slot.about() else {
-        return Ok(SlotContent::Absent {
-            state: TargetState::Missing,
-            reason: None,
-        });
+    let target = match body {
+        SlotBody::Heading(heading) => {
+            return Ok(SlotContent::Heading {
+                text: heading.text.clone(),
+                level: heading.level,
+            });
+        }
+        SlotBody::Live(query) => return preview::live(reader, context, limit, query),
+        SlotBody::Kept(result) => return preview::saved(reader, context, limit, result),
+        SlotBody::Referent(target) => target,
+        SlotBody::Empty => {
+            return Ok(SlotContent::Absent {
+                state: TargetState::Missing,
+                reason: None,
+            });
+        }
     };
     let card = slot.slot.form == Some(SlotForm::Card);
     match target {
-        Reference::Result { row: None, .. } => preview::saved(reader, context, limit, target),
         Reference::Annotation(revision) => annotation(reader, revision, card),
         Reference::Message(_) | Reference::Block { .. } | Reference::Span { .. } if !card => {
             excerpt(reader, &slot.annotation, target)

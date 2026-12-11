@@ -28,6 +28,8 @@
 //!   `pl_reference_session(reference)`, `pl_reference_page(reference)`:
 //!   references printed and read by the
 //!   one parser (`sql_functions/references.rs`);
+//! - `pl_slot_body(value, targets, field)`: a heading, live question or
+//!   placed reference interpreted through the Page model;
 //! - `pl_live(live_facts, grew_at, now, part)`: one part of a session's live
 //!   view at `now` ([`polylogue_model::live::view`]): `state`, `until`,
 //!   `since`, `waiting_on`, `stall`, `process_alive` or `rank`;
@@ -122,6 +124,7 @@ pub(crate) fn register_with_prices(
         })
     })?;
     references::register(conn)?;
+    page_slots::register(conn)?;
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
@@ -389,5 +392,6 @@ mod tests;
 
 mod aggregates;
 mod extension_states;
+mod page_slots;
 mod references;
 mod temporal;
