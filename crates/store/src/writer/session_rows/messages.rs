@@ -2142,7 +2142,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 let ids = std::cell::RefCell::new(&mut self.ids);
                 let reader = &mut self.reader;
                 let known = &mut self.stated_parents;
-                compose::message(
+                compose::message::<StoreError>(
                     &inputs,
                     owner.as_deref(),
                     |n| {
