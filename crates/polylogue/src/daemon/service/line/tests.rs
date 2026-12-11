@@ -978,12 +978,14 @@ fn session_notes_are_visible_in_pages_and_hide_or_withdraw_removes_them() {
 
 #[test]
 fn line_deadline_still_applies_after_resolution_journal_handoff() {
-    use polylogue_store::read::limit::ReadLimit;
-    use std::time::{Duration, Instant};
+    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
+    use std::time::Instant;
     let d = test_daemon::start("whole line deadline");
-    let blocker = std::fs::File::open(d.daemon.archive.paths.inputs_db()).unwrap();
-    blocker.lock_shared().unwrap();
-    let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
+    let pause = d
+        .daemon
+        .writer()
+        .pause_user_dispatch_for_test("line-deadline", DispatchStage::Owned);
+    let limit = ReadLimit::without_deadline(Default::default());
     let request = Call::new(
         "rows",
         json!({
@@ -995,23 +997,19 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
     )
     .id("line-deadline");
     let (answer, handed_off) = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| request.within(&limit.clone()).answer(&d.daemon));
-        let until = Instant::now() + Duration::from_secs(5);
-        while limit.stage() != Some("write") && !worker.is_finished() && Instant::now() < until {
-            std::thread::yield_now();
+        let worker = scope.spawn(|| request.within(&limit).answer(&d.daemon));
+        let handed_off = pause.wait();
+        if handed_off.is_ok() {
+            // The writer owns the journal. Only the remaining line reads
+            // and steps inherit the expired read deadline.
+            limit.stop_by(Instant::now());
         }
-        let handed_off = limit.stage() == Some("write");
-        if handed_off {
-            while limit.check().is_ok() {
-                std::thread::yield_now();
-            }
-        }
-        drop(blocker);
+        pause.release();
         (worker.join().unwrap(), handed_off)
     });
     assert!(
-        handed_off,
-        "line did not hand off its resolution journal: {answer:?}"
+        handed_off.is_ok(),
+        "writer did not take the line resolution journal: {answer:?}"
     );
     let answer = crate::test_answers::line(answer);
     let reports = answer["reply"]["steps"].as_array().unwrap();
