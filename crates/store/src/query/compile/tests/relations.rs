@@ -648,6 +648,103 @@ fn projected_natural_matches_follow_the_bound_field_kind_and_unicode_case_rules(
 }
 
 #[test]
+fn direct_and_projected_cwd_prefixes_match_path_components() {
+    let fixture = written(
+        [
+            ("case", vec!["/Work/src"]),
+            ("child", vec!["/work/src"]),
+            ("moved", vec!["/work/old", "/work2/new"]),
+            ("root", vec!["/work"]),
+            ("sibling", vec!["/work2/src"]),
+            ("unknown", vec![]),
+        ]
+        .into_iter()
+        .map(|(name, directories)| {
+            let id = format!("claude-code:{name}");
+            let session = Session {
+                cwd: directories.into_iter().map(str::to_owned).collect(),
+                ..session_of(&id)
+            };
+            let message = plain(&id, &format!("{id}-message"), Role::User, 1_000);
+            (session, vec![message])
+        })
+        .collect(),
+    );
+    let direct = "sessions where cwd ^ /work";
+    let projected = "sessions | fields id, cwd as p | where p ^ /work";
+    for (query, expected) in [
+        (direct, &["child", "root"][..]),
+        (projected, &["child", "root"]),
+        ("messages | sessions where cwd ^ /work", &["child", "root"]),
+        ("sessions where cwd ^ /work/", &["child", "root"]),
+        (
+            "sessions where NOT cwd ^ /work",
+            &["case", "moved", "sibling"],
+        ),
+        (
+            "sessions | fields id, cwd as p | where NOT p ^ /work",
+            &["case", "moved", "sibling"],
+        ),
+        (
+            "sessions where text(cwd) ^ /work",
+            &["child", "moved", "root", "sibling"],
+        ),
+        (
+            "sessions | fields id, text(cwd) as p | where p ^ /work",
+            &["child", "moved", "root", "sibling"],
+        ),
+        ("sessions where cwd:/work", &["child", "moved", "root"]),
+    ] {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|name| json!({"id": format!("claude-code:{name}")}))
+            .collect();
+        assert_eq!(
+            rows(&fixture, &format!("{query} | fields id | sort by id")),
+            expected,
+            "{query}"
+        );
+    }
+
+    use crate::{read::VisitFrom, selection::SelectionError};
+    use std::ops::ControlFlow;
+
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for query in [direct, projected] {
+        let prepared = reader
+            .prepare_selection(&format!("{query} | fields id | sort by id"), &opts(&[]))
+            .unwrap();
+        let mut first_position = None;
+        let mut targets = Vec::new();
+        reader
+            .visit_selection::<SelectionError>(&prepared, VisitFrom::First, None, |row| {
+                targets.push(row.target.unwrap().to_string());
+                first_position = Some(row.position);
+                Ok(ControlFlow::Break(()))
+            })
+            .unwrap();
+        assert_eq!(targets, ["session:claude-code:child"], "{query}");
+        reader
+            .visit_selection::<SelectionError>(
+                &prepared,
+                VisitFrom::After(first_position.as_ref().unwrap()),
+                None,
+                |row| {
+                    targets.push(row.target.unwrap().to_string());
+                    Ok(ControlFlow::Continue(()))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            targets,
+            ["session:claude-code:child", "session:claude-code:root"],
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn text_matches_read_the_input_alias_beside_order_row() {
     let session = "claude-code:outer";
     let messages = [

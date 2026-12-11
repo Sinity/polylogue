@@ -830,6 +830,9 @@ fn stop_host(pid: u32) {
 /// delivery, and whether it was written to the agent.
 pub(crate) type SendCallback = Arc<dyn Fn(&str, Result<(), SendFailure>) + Send + Sync>;
 
+/// Checks an immediate send at the transport's write boundary.
+pub(crate) type BeforeSend<'a> = dyn Fn() -> std::io::Result<()> + 'a;
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SendFailure {
     #[error("{0}")]
@@ -886,10 +889,25 @@ struct StdioState {
 
 impl StdioState {
     fn write(&mut self, message: &Value) -> std::io::Result<()> {
-        let mut bytes = serde_json::to_vec(message)?;
+        self.write_before(message, None)
+            .map_err(std::io::Error::other)
+    }
+
+    fn write_before(
+        &mut self,
+        message: &Value,
+        before: Option<&BeforeSend<'_>>,
+    ) -> Result<(), SendFailure> {
+        let mut bytes =
+            serde_json::to_vec(message).map_err(|error| SendFailure::NotSent(error.to_string()))?;
         bytes.push(b'\n');
-        self.writer.write_all(&bytes)?;
-        self.writer.flush()
+        if let Some(before) = before {
+            before().map_err(|error| SendFailure::NotSent(error.to_string()))?;
+        }
+        self.writer
+            .write_all(&bytes)
+            .and_then(|()| self.writer.flush())
+            .map_err(|error| SendFailure::Unknown(error.to_string()))
     }
 
     fn id(&mut self) -> Value {
@@ -898,6 +916,16 @@ impl StdioState {
     }
 
     fn prompt(&mut self, text: &str, delivery: Option<&str>) -> std::io::Result<()> {
+        self.prompt_before(text, delivery, None)
+            .map_err(std::io::Error::other)
+    }
+
+    fn prompt_before(
+        &mut self,
+        text: &str,
+        delivery: Option<&str>,
+        before: Option<&BeforeSend<'_>>,
+    ) -> Result<(), SendFailure> {
         let id = match delivery {
             Some(delivery) => json!(format!("{DELIVERY_PROMPT_PREFIX}{delivery}")),
             None => self.id(),
@@ -906,7 +934,7 @@ impl StdioState {
             "sessionId": self.protocol_session,
             "prompt": [{"type": "text", "text": text}],
         }});
-        self.write(&message)?;
+        self.write_before(&message, before)?;
         self.prompts.push(id);
         Ok(())
     }
@@ -1357,20 +1385,40 @@ impl HostedStdio {
     /// (`false`); its outcome is reported through `on_sent` when it is
     /// written or dropped.
     pub(crate) fn send(&self, text: &str, delivery: Option<&str>) -> Result<bool, SendFailure> {
+        self.send_before(text, delivery, None)
+    }
+
+    pub(crate) fn send_before(
+        &self,
+        text: &str,
+        delivery: Option<&str>,
+        before: Option<&BeforeSend<'_>>,
+    ) -> Result<bool, SendFailure> {
         let mut state = self.state.0.locked();
         if state.closed {
             return Err(SendFailure::NotSent(
                 "the hosted session's host is gone".into(),
             ));
         }
+        if let Some(before) = before {
+            before().map_err(|error| SendFailure::NotSent(error.to_string()))?;
+            if state.turns != 0 || !state.prompts.is_empty() || !state.queued.is_empty() {
+                return Err(SendFailure::NotSent(
+                    "the hosted session cannot accept an immediate prompt".into(),
+                ));
+            }
+        }
         let written = match state.protocol {
             StdioProtocol::ClaudeStreamJson => state
-                .write(&json!({
-                    "type": "user",
-                    "message": {"role": "user", "content": [{"type": "text", "text": text}]},
-                    "parent_tool_use_id": null,
-                    "session_id": "",
-                }))
+                .write_before(
+                    &json!({
+                        "type": "user",
+                        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+                        "parent_tool_use_id": null,
+                        "session_id": "",
+                    }),
+                    before,
+                )
                 .map(|()| {
                     state.turns += 1;
                     true
@@ -1381,10 +1429,10 @@ impl HostedStdio {
                     .push_back((text.to_owned(), delivery.map(str::to_owned)));
                 Ok(false)
             }
-            StdioProtocol::Acp => state.prompt(text, delivery).map(|()| true),
+            StdioProtocol::Acp => state.prompt_before(text, delivery, before).map(|()| true),
         };
         state.queue_changed();
-        written.map_err(|error| SendFailure::Unknown(error.to_string()))
+        written
     }
 
     pub(crate) fn queued(&self, delivery: &str) -> bool {

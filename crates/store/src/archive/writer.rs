@@ -40,6 +40,8 @@ mod after;
 pub(crate) use after::declared_rows as declared_after_rows;
 pub mod agreement;
 pub(crate) mod captured;
+mod hook_originals;
+pub use hook_originals::HookOriginal;
 mod dispatch;
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) use dispatch::DispatchPauses;
@@ -134,6 +136,8 @@ pub enum Group {
         /// `inputs.db` transaction holds the blob rows and the capture rows.
         staged: Staged,
     },
+    /// Historical immutable hook inputs, whose whole blobs are already stored.
+    RestoredHookOriginals(Vec<HookOriginal>),
     /// A request recorded by another archive, as its bundle states it, for
     /// the authored writer.
     RestoredRequest(Box<polylogue_model::authored::PreparedRequest>),
@@ -477,7 +481,9 @@ impl ArchiveSender {
 
     fn route(&self, group: Group, reply: Option<Reply>) -> Result<()> {
         match group {
-            Group::Captured { .. } => self.send_capture(Capture::Commit(Box::new(group), reply)),
+            Group::Captured { .. } | Group::RestoredHookOriginals(_) => {
+                self.send_capture(Capture::Commit(Box::new(group), reply))
+            }
             Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
                 .0
                 .authored
@@ -855,6 +861,9 @@ impl WriterThread {
                     .join(", "),
                 Group::RestoredRequest(prepared) => prepared.request.id.clone(),
                 Group::RestoredAnnotation { fact, .. } => fact.id.clone(),
+                Group::RestoredHookOriginals(originals) => {
+                    format!("{} historical hook originals", originals.len())
+                }
             };
             let result = match *group {
                 Group::Captured {
@@ -875,6 +884,12 @@ impl WriterThread {
                         outcome: Outcome::Restored(committed.outcome),
                     })
                 }
+                Group::RestoredHookOriginals(originals) => self
+                    .restore_hook_originals(originals)
+                    .map(|committed| Committed {
+                        position: committed.position,
+                        outcome: Outcome::Stored(committed.outcome),
+                    }),
                 Group::RestoredAnnotation { fact, import } => self
                     .restore_annotation(*fact, import)
                     .map(|committed| Committed {

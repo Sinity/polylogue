@@ -411,7 +411,12 @@ fn recipients(
     invocation: &Invocation,
     target: &str,
     now: i64,
+    exact: bool,
 ) -> Result<Recipients, Failure> {
+    if exact {
+        let session = SessionId::parse(target).map_err(Failure::bad_value)?;
+        return Ok(Recipients::Sessions(vec![session]));
+    }
     let address = address(target);
     if let Some(name) = address.strip_prefix("role:") {
         let role = role(d, invocation, name)?;
@@ -580,6 +585,40 @@ pub(crate) fn session_state(
     }
 }
 
+pub(crate) fn check_hosted_send(
+    d: &Daemon,
+    session: &SessionId,
+    reach: Option<&Reach>,
+    before: polylogue_model::Timestamp,
+) -> Result<(), NotSentReason> {
+    check_send_deadline(d, before).map_err(|error| NotSentReason::Failed {
+        message: error.to_string(),
+    })?;
+    let reach = reach.ok_or(NotSentReason::SessionMissing)?;
+    if !reach.settled || reach.state == polylogue_model::live::LiveState::Unknown {
+        return Err(NotSentReason::SessionUnsettled);
+    }
+    if !reach.state.active() {
+        return Err(NotSentReason::SessionNotLive { state: reach.state });
+    }
+    if reach.subagent || !d.acts.is_hosted(session) {
+        return Err(NotSentReason::Unsupported {
+            message: "an exact, reachable hosted session is required".into(),
+        });
+    }
+    Ok(())
+}
+
+fn check_send_deadline(d: &Daemon, before: polylogue_model::Timestamp) -> std::io::Result<()> {
+    if d.config.requests.now() >= before {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "hosted send deadline expired",
+        ));
+    }
+    Ok(())
+}
+
 /// `resume` of a running session is refused `session_running`, offering the
 /// lines that reach the running session instead; one whose live state is
 /// not settled may be running, and is refused `session_unsettled`
@@ -613,9 +652,40 @@ fn protocol_send(
     session: &SessionId,
     delivery: &str,
     pack: &str,
+    hosted_before: Option<polylogue_model::Timestamp>,
 ) -> Result<Waiting, Failure> {
     let channel = Some(Channel::Protocol);
-    let facts = match d.acts.host_send(session, pack, Some(delivery)) {
+    let check = |before| {
+        invocation
+            .check_parent_lifetime()
+            .map_err(std::io::Error::other)?;
+        check_send_deadline(d, before)
+    };
+    if let Some(before) = hosted_before {
+        let eligible = check(before)
+            .map_err(Failure::io)
+            .and_then(|()| session_state(d, session, now(d)))
+            .map_err(|failure| NotSentReason::Failed {
+                message: failure.error.message,
+            })
+            .and_then(|reach| check_hosted_send(d, session, reach.as_ref(), before));
+        // The delivery is already accepted, but no transport has taken
+        // it. Even a cancelled eligibility read has a known outcome.
+        if let Err(reason) = eligible {
+            record_outcome(
+                d,
+                invocation,
+                delivery,
+                DeliveryFacts::not_sent(reason, channel),
+            )?;
+            return Ok(Waiting::Nowhere);
+        }
+    }
+    let before_submit = hosted_before.map(|before| move || check(before));
+    let check = before_submit
+        .as_ref()
+        .map(|check| check as &crate::hosting::BeforeSend<'_>);
+    let facts = match d.acts.host_send(session, pack, Some(delivery), check) {
         Ok(true) => DeliveryFacts::new(
             DeliveryOutcome::Delivered,
             channel,
@@ -1206,6 +1276,7 @@ pub(crate) fn send(
     text: &str,
     live: bool,
     about: Option<String>,
+    hosted_before: Option<polylogue_model::Timestamp>,
 ) -> Result<Answer<SendReply>, Failure> {
     if text.trim().is_empty() {
         return Err(Reason::MessageNeedsText {}.into());
@@ -1226,7 +1297,8 @@ pub(crate) fn send(
             about.as_deref(),
         );
         let addressed = address(target).strip_prefix("role:").map(str::to_owned);
-        if first.prepared.event != DeliveryEvent::FirstTurn
+        if hosted_before.is_some()
+            || first.prepared.event != DeliveryEvent::FirstTurn
             || role.is_none()
             || addressed != role
             || !first.prepared.text.ends_with(&pack)
@@ -1240,34 +1312,41 @@ pub(crate) fn send(
             &role,
         )));
     }
-    let sessions =
-        match recorded_recipients(d, invocation, request_id, target, text, about.as_deref())? {
-            Some(sessions) => sessions,
-            None => match recipients(d, invocation, target, now)? {
-                Recipients::Sessions(mut sessions) => {
-                    if let Some(me) = caller_session(invocation) {
-                        if sessions.len() == 1 && sessions[0] == *me {
-                            return Ok(error(
-                                polylogue_model::Code::Refused,
-                                "the sender is never its own recipient",
-                            ));
-                        }
-                        sessions.retain(|session| session != me);
+    let sessions = match recorded_recipients(
+        d,
+        invocation,
+        request_id,
+        target,
+        text,
+        about.as_deref(),
+        hosted_before,
+    )? {
+        Some(sessions) => sessions,
+        None => match recipients(d, invocation, target, now, hosted_before.is_some())? {
+            Recipients::Sessions(mut sessions) => {
+                if let Some(me) = caller_session(invocation) {
+                    if sessions.len() == 1 && sessions[0] == *me {
+                        return Ok(error(
+                            polylogue_model::Code::Refused,
+                            "the sender is never its own recipient",
+                        ));
                     }
-                    sessions
+                    sessions.retain(|session| session != me);
                 }
-                Recipients::NewInstance(role) => {
-                    return message_new_instance(
-                        d,
-                        invocation,
-                        request_id,
-                        &role,
-                        text,
-                        about.as_deref(),
-                    );
-                }
-            },
-        };
+                sessions
+            }
+            Recipients::NewInstance(role) => {
+                return message_new_instance(
+                    d,
+                    invocation,
+                    request_id,
+                    &role,
+                    text,
+                    about.as_deref(),
+                );
+            }
+        },
+    };
     if sessions.is_empty() {
         return Ok(error(
             polylogue_model::Code::NotFound,
@@ -1282,9 +1361,12 @@ pub(crate) fn send(
     let annotation = polylogue_model::annotation::NewAnnotation {
         kind: polylogue_model::annotation::AnnotationKind::Message,
         key: None,
-        value: Some(
-            json!({"text": text, "subject": subject.as_ref().map(ToString::to_string), "reply_to": null}),
-        ),
+        value: Some(json!(polylogue_model::annotation::values::SentMessage {
+            text: text.to_owned(),
+            subject,
+            reply_to: None,
+            hosted_before,
+        })),
         valid_until: None,
         links: sessions
             .iter()
@@ -1325,9 +1407,12 @@ pub(crate) fn send(
         let reach = session_state(d, session, now)?;
         // The channel the act takes, or why none does: decided, and
         // recorded with the delivery, before anything is attempted.
-        let chosen: Result<Channel, NotSentReason> = match &reach {
-            None => Err(NotSentReason::SessionMissing),
-            Some(reach) => match channel(
+        let chosen = match (hosted_before, &reach) {
+            (Some(before), reach) => {
+                check_hosted_send(d, session, reach.as_ref(), before).map(|()| Channel::Protocol)
+            }
+            (None, None) => Err(NotSentReason::SessionMissing),
+            (None, Some(reach)) => match channel(
                 SessionAct::Send { live },
                 reach.state,
                 &reach.probe(&d.acts, session),
@@ -1346,7 +1431,8 @@ pub(crate) fn send(
         // A direct act (a hosted connection, the session's inbox) is kept
         // out of the mailbox by its sender. For the others, hold the claim
         // until the channel takes the delivery.
-        let direct = matches!(chosen, Ok(Channel::Protocol | Channel::Inbox));
+        let direct =
+            hosted_before.is_some() || matches!(chosen, Ok(Channel::Protocol | Channel::Inbox));
         if !direct {
             d.acts.claims().take(vec![(delivery.clone(), ())]);
         }
@@ -1396,7 +1482,9 @@ pub(crate) fn send(
                 Waiting::Mailbox
             }
             Ok(Channel::Resume) => resume_send(d, invocation, session, &delivery, &pack)?,
-            Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
+            Ok(Channel::Protocol) => {
+                protocol_send(d, invocation, session, &delivery, &pack, hosted_before)?
+            }
             Ok(Channel::Inbox) if session.origin().as_str() == "codex" => {
                 codex_queue_send(d, invocation, session, &delivery, &pack)?;
                 Waiting::Nowhere
@@ -2838,6 +2926,7 @@ fn recorded_recipients(
     target: &str,
     text: &str,
     about: Option<&str>,
+    hosted_before: Option<polylogue_model::Timestamp>,
 ) -> Result<Option<Vec<SessionId>>, Failure> {
     let message = format!("{request_id}-message");
     let Some(receipt) = d.writer().archive().committed_for(&message)? else {
@@ -2865,7 +2954,9 @@ fn recorded_recipients(
         .collect();
     let same_content = annotations.iter().all(|annotation| {
         annotation.value.as_ref().is_some_and(|value| {
-            value["text"] == text && value["subject"].as_str() == subject.as_deref()
+            value["text"] == text
+                && value["subject"].as_str() == subject.as_deref()
+                && value["hosted_before"] == json!(hosted_before)
         })
     });
     let named = SessionId::parse(address(target)).ok();

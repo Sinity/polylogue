@@ -126,7 +126,7 @@ fn hook_record(fixture: &WriterArchive, number: usize, session: Option<&str>) {
     let mut bytes = serde_json::to_vec(&record).unwrap();
     bytes.push(b'\n');
     let parsed = polylogue_sources::parse::run(
-        &polylogue_sources::hook_spool::HookSpool,
+        &polylogue_sources::hook_spool::HookSpool::default(),
         &mut polylogue_sources::lines::NoState::default(),
         &bytes,
         0,

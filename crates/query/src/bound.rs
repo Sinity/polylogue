@@ -171,6 +171,13 @@ impl<'t> TypingAt<'t> {
     fn operand(&self, path: &NodePath) -> Option<&query_language::scope::TypedOperand> {
         self.typing.operand(&self.at(path).base)
     }
+
+    pub(crate) fn subtree_prefix(&self, op: Op, left: &NodePath) -> bool {
+        op == Op::Prefix
+            && self.operand(left).is_some_and(|operand| {
+                operand.result.field.natural_match() == NaturalMatch::Subtree
+            })
+    }
 }
 
 impl QueryBinding {
@@ -270,7 +277,7 @@ impl QueryBinding {
                             transforms: vec![],
                             attach: vec![],
                         };
-                        QueryBinding::of(query, None, binder).map(Box::new)
+                        binder.nested_query(&query, None).map(Box::new)
                     });
                     unit = bind_unit(target).ok();
                     patterns = condition.as_ref().map(match_patterns).unwrap_or_default();
@@ -425,18 +432,14 @@ fn relation_condition(
                     binder,
                 )))
             }
-            ConditionKind::Compare { left, op, right } => {
-                let natural = scope
-                    .typing
-                    .and_then(|typing| typing.operand(&path.field("kind").field("left")))
-                    .map(|operand| operand.result.field.natural_match());
-                leaf(RelationLeaf::Compare {
-                    left: left.clone(),
-                    op: *op,
-                    right: right.clone(),
-                    subtree: *op == Op::Prefix && natural == Some(NaturalMatch::Subtree),
-                })
-            }
+            ConditionKind::Compare { left, op, right } => leaf(RelationLeaf::Compare {
+                left: left.clone(),
+                op: *op,
+                right: right.clone(),
+                subtree: scope.typing.is_some_and(|typing| {
+                    typing.subtree_prefix(*op, &path.field("kind").field("left"))
+                }),
+            }),
             ConditionKind::Between { left, from, to } => leaf(RelationLeaf::Between {
                 left: left.clone(),
                 from: from.clone(),

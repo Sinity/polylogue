@@ -249,6 +249,9 @@ pub struct SendStep {
     /// The message, or `-` for standard input
     #[schemars(extend("argument_form" = "positional"))]
     pub text: String,
+    /// Submit immediately to one exact hosted session before this RFC 3339 instant
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_before: Option<polylogue_model::Timestamp>,
     /// A reference the message is about
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,

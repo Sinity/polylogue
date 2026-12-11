@@ -136,7 +136,7 @@ Example: {"arguments":{"selection":"self","steps":[{"verb":"note","text":"Catalo
 
 ```
 Everything polylogue_write does, plus acts that reach live sessions, web chats and paid providers. Each act is recorded; a sent message cannot be taken back. Post into web chats only on the operator's word. Steps add:
-  send(text, about?, attach?) send text to each session: a running one gets it at its next tool call or prompt (an idle Claude Code session at once, through its inbox), one ended session is resumed with it, and a web chat turn waits for the operator's approval.
+  send(text, hosted_before?, about?, attach?) send text to each session: a running one gets it at its next tool call or prompt (an idle Claude Code session at once, through its inbox), one ended session is resumed with it, and a web chat turn waits for the operator's approval.
   answer(value, reason?, standing?) allow or deny what a session is waiting for.
   interrupt() stop a session's current turn.
   resume(in?, at?, cwd?, for?, page_size?, cursor?, stop_source?) reopen a session where it ran, or with `in` continue its work in a new session of another harness.

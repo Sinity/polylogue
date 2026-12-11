@@ -108,11 +108,13 @@ pub enum Filter {
         query: std::sync::Arc<QueryBinding>,
         span: Span,
     },
-    /// A comparison of computed values.
+    /// A comparison of computed values; `subtree` when it is a path prefix
+    /// over a field matched by directory.
     Compare {
         left: Expression,
         op: Op,
         right: Expression,
+        subtree: bool,
         span: Span,
     },
     Between {
@@ -428,6 +430,9 @@ impl Binder<'_> {
                     left: left.clone(),
                     op: *op,
                     right: right.clone(),
+                    subtree: typing
+                        .as_ref()
+                        .is_some_and(|typing| typing.subtree_prefix(*op, &kind.field("left"))),
                     span: c.span,
                 },
                 ConditionKind::Between { left, from, to } => Filter::Between {

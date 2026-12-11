@@ -234,7 +234,7 @@ fn one_session_adapter_block_does_not_delay_another() {
     let waiting = {
         let acts = Arc::clone(&acts);
         let blocked = blocked.clone();
-        std::thread::spawn(move || acts.host_send(&blocked, "block here", None))
+        std::thread::spawn(move || acts.host_send(&blocked, "block here", None, None))
     };
     let marked = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !fixture.path().join("blocked").exists() {
@@ -247,7 +247,7 @@ fn one_session_adapter_block_does_not_delay_another() {
     let (sent, outcome) = std::sync::mpsc::channel();
     {
         let acts = Arc::clone(&acts);
-        std::thread::spawn(move || sent.send(acts.host_send(&free, "hello", None)));
+        std::thread::spawn(move || sent.send(acts.host_send(&free, "hello", None, None)));
     }
     let free_outcome = outcome
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -439,7 +439,7 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
     // Another act: its message does not go out whole, and the act after it
     // connects again, where a different request is pending under ID 0.
     assert!(matches!(
-        hosted.send(&"x".repeat(8 << 20), None),
+        hosted.send(&"x".repeat(8 << 20), None, None),
         Err(SendFailure::Unknown(_))
     ));
     let _ = hosted.interrupt();

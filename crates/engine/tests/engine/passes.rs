@@ -19,6 +19,7 @@ mod export_turns;
 mod group_recompute;
 mod growing_files;
 mod hook_events;
+mod hook_originals;
 mod import_reply;
 mod large_sessions;
 mod live_during_catch_up;

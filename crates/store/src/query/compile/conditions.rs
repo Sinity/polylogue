@@ -97,9 +97,23 @@ impl<'a> Compiler<'a> {
                 }
                 Filter::Compare {
                     left,
+                    right,
+                    subtree: true,
+                    span,
+                    ..
+                } => self.natural_comparison(
+                    left,
+                    right,
+                    query_language::catalog::NaturalMatch::Subtree,
+                    span.start,
+                    &mut |compiler, name, at| compiler.expr(name, scope, at),
+                )?,
+                Filter::Compare {
+                    left,
                     op,
                     right,
                     span,
+                    ..
                 } => self.expression_comparison(
                     left,
                     *op,

@@ -170,6 +170,7 @@ fn a_message_with_no_channel_is_refused_and_recorded() {
                 "rebase after my commit",
                 live,
                 None,
+                None,
             )
             .unwrap(),
         )
@@ -212,6 +213,7 @@ fn a_broadcast_resolves_its_recipients_when_sent() {
             "@[sessions]",
             "pause pushes",
             true,
+            None,
             None,
         )
         .unwrap(),
@@ -423,6 +425,7 @@ fn role_addresses_and_role_starts() {
                 "review my diff",
                 false,
                 None,
+                None,
             )
             .unwrap_or_else(|failure| failure.answer()),
         )
@@ -475,6 +478,7 @@ fn role_addresses_and_role_starts() {
             "review my diff",
             false,
             None,
+            None,
         )
         .unwrap(),
     );
@@ -495,6 +499,7 @@ fn role_addresses_and_role_starts() {
             "@[role:reviewer]",
             "one more",
             false,
+            None,
             None,
         )
         .unwrap(),
@@ -555,6 +560,7 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
                 "@[role:reviewer]",
                 "review my diff",
                 false,
+                None,
                 None,
             )
             .unwrap(),
@@ -691,6 +697,7 @@ fn an_authored_finding_replies_to_the_message() {
             "is the rebase done?",
             true,
             None,
+            None,
         )
         .unwrap(),
     );
@@ -816,6 +823,7 @@ fn resume_with_missing_directory_is_refused_by_name() {
                     session,
                     "rebase",
                     false,
+                    None,
                     None,
                 )
                 .unwrap(),
@@ -1024,6 +1032,7 @@ fn send_as(
         text,
         false,
         None,
+        None,
     )
     .unwrap_or_else(|failure| failure.answer());
     let value = serde_json::to_value(&answer).unwrap();
@@ -1112,6 +1121,7 @@ fn a_session_never_sends_to_itself() {
             "claude-code:s1",
             "hi",
             false,
+            None,
             None,
         )
         .unwrap(),
@@ -1640,11 +1650,132 @@ fn send_to_s1(
             "rebase",
             false,
             None,
+            None,
         )
         .unwrap(),
     );
     let row = &answer.deliveries[0];
     (row.channel, row.reason.clone())
+}
+
+#[test]
+fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
+    use crate::test_daemon::Call;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let expired = std::sync::Arc::new(AtomicBool::new(false));
+    let clock = {
+        let expired = expired.clone();
+        polylogue_model::WallClock::new(move || {
+            if expired.load(Ordering::Acquire) {
+                "2026-03-01T10:06:00Z"
+            } else {
+                "2026-03-01T10:05:00Z"
+            }
+            .parse()
+            .unwrap()
+        })
+    };
+    let d = test_daemon::start_with_clock("scoped hosted sends", clock);
+    let fixture = hosted_codex(&d);
+    let work = tempfile::tempdir().unwrap();
+    let started = Call::new(
+        "start",
+        json!({"in": "codex", "cwd": work.path(), "text": "begin"}),
+    )
+    .by_operator()
+    .wake(Wake::Operator)
+    .answer(&d.daemon);
+    assert_eq!(crate::test_answers::ok(started)["session"], "codex:t1");
+    let rollouts = d.home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    std::fs::write(
+        rollouts.join("rollout-2026-03-01T10-04-59-t1.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-03-01T10:04:59Z","type":"session_meta","payload":{"id":"t1","cwd":"/home/op/project"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:04:59Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"begin"}]}}"#,
+            "\n",
+            r#"{"timestamp":"2026-03-01T10:04:59Z","type":"response_item","payload":{"type":"reasoning","id":"opaque","summary":[],"encrypted_content":"neutral-fixture"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    hook_events(
+        &d.config,
+        &[("codex", "t1", "UserPromptSubmit", "2026-03-01T10:04:59Z")],
+    );
+    d.wait_for(|_| {
+        let id = SessionId::parse("codex:t1").unwrap();
+        super::session_state(&d.daemon, &id, d.daemon.clock.now_ms())
+            .unwrap()
+            .is_some_and(|reach| reach.settled && reach.state.active())
+    });
+    let recipient = polylogue_model::Reference::parse("session:codex:t1").unwrap();
+    assert!(
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .reference_hash(&recipient)
+            .unwrap_err()
+            .to_string()
+            .contains("thinking text was not recorded")
+    );
+    for (id, revoke, reason) in [
+        ("scope-revoked", true, "cancel"),
+        ("scope-expired", false, "hosted send deadline expired"),
+    ] {
+        let send = Call::new("rows", json!({
+            "selection": "session:codex:t1",
+            "steps": [{"verb": "send", "text": "continue", "hosted_before": "2026-03-01T10:06:00Z"}],
+        }))
+        .id(id)
+        .by_operator();
+        let stop = send.caller.stop.clone();
+        let pause = d.daemon.writer().pause_user_dispatch_for_test(
+            &format!("{id}-1-0"),
+            polylogue_store::writer::DispatchStage::Owned,
+        );
+        std::thread::scope(|scope| {
+            let send = send.clone();
+            let daemon = &d.daemon;
+            let request = scope.spawn(move || send.answer(daemon));
+            pause.wait().unwrap();
+            if revoke {
+                stop.cancel();
+            } else {
+                expired.store(true, Ordering::Release);
+            }
+            pause.release();
+            request.join().unwrap();
+        });
+        let mut retry = send;
+        retry.caller.stop = Default::default();
+        let (reply, _) = crate::test_answers::degraded(retry.answer(&d.daemon));
+        let row =
+            &reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["reached"][0]["deliveries"][0];
+        assert_eq!(row["outcome"], "not_sent", "{row}");
+        assert!(
+            row["reason"]["message"].as_str().unwrap().contains(reason),
+            "{row}"
+        );
+        assert_eq!(turns(fixture.path()).len(), 1);
+    }
+    expired.store(false, Ordering::Release);
+    let send = Call::new("rows", json!({
+        "selection": "session:codex:t1",
+        "steps": [{"verb": "send", "text": "continue", "hosted_before": "2026-03-01T10:06:00Z"}],
+    }))
+    .id("scope-open")
+    .by_operator();
+    for _ in 0..2 {
+        let reply = crate::test_answers::ok(send.clone().answer(&d.daemon));
+        let row =
+            &reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["reached"][0]["deliveries"][0];
+        assert_eq!(row["outcome"], "delivered", "{row}");
+    }
+    assert_eq!(turns(fixture.path()).len(), 2);
 }
 
 /// A send during a recompute of the live tables to a session running by
@@ -1665,6 +1796,21 @@ fn a_send_during_a_live_recompute_resumes_no_running_session() {
             .live_state("claude-code:s1", now)
             .unwrap()
     };
+    let scoped = |selection: &str| {
+        let answer = crate::test_daemon::Call::new(
+            "rows",
+            json!({
+                "selection": selection,
+                "steps": [{"verb": "send", "text": "rebase", "hosted_before": "2026-03-01T10:30:00Z"}],
+            }),
+        )
+        .by_operator()
+        .wake(Wake::Operator)
+        .answer(&d.daemon);
+        let (reply, _) = crate::test_answers::degraded(answer);
+        reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["reached"][0]["deliveries"][0]["reason"]["kind"].clone()
+    };
+    assert_eq!(scoped("session:claude-code:s1"), "session_not_live");
     hook_events(
         &d.config,
         &[(
@@ -1675,8 +1821,11 @@ fn a_send_during_a_live_recompute_resumes_no_running_session() {
         )],
     );
     d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Working));
+    assert_eq!(scoped("session:claude-code:s1"), "unsupported");
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
     let pause = recompute_live(&d);
     assert_eq!(state().unwrap().view.state, LiveState::Ended);
+    assert_eq!(scoped("session:claude-code:s1"), "session_unsettled");
     assert_eq!(
         send_to_s1(&d, "send-during-recompute"),
         (None, Some(NotSentReason::SessionUnsettled))
@@ -2005,6 +2154,7 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
         "pick up the release notes",
         false,
         None,
+        None,
     )
     .unwrap();
     let row = crate::test_answers::json(answer)["deliveries"][0].clone();
@@ -2030,6 +2180,7 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
             "claude-code:s1",
             "and the changelog",
             false,
+            None,
             None,
         )
         .unwrap(),
@@ -2069,6 +2220,7 @@ fn only_callers_allowed_to_wake_reach_a_session_through_its_inbox() {
                 "claude-code:s1",
                 "pick up the release notes",
                 false,
+                None,
                 None,
             )
             .unwrap(),
@@ -2138,6 +2290,7 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
             "rebase",
             false,
             None,
+            None,
         )
         .unwrap(),
     )["deliveries"][0]
@@ -2193,6 +2346,7 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
             "review my diff",
             false,
             None,
+            None,
         )
         .map(|answer| serde_json::to_value(answer).unwrap()),
     );
@@ -2239,6 +2393,7 @@ fn the_harnesss_live_record_chooses_the_inbox() {
                 "claude-code:s1",
                 "pick up the release notes",
                 false,
+                None,
                 None,
             )
             .unwrap(),
@@ -2299,6 +2454,7 @@ fn the_daemon_settles_what_an_inbox_took() {
                 "claude-code:s1",
                 "pick up the release notes",
                 false,
+                None,
                 None,
             )
             .unwrap(),
@@ -2473,6 +2629,7 @@ fn send_to_inbox(
             "claude-code:s1",
             "pick up the release notes",
             false,
+            None,
             None,
         )
         .unwrap(),

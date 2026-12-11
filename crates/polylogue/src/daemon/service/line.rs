@@ -68,6 +68,15 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+        let exact_send = rows
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Send(send) if send.hosted_before.is_some()));
+        if exact_send && rows.steps.len() != 1 {
+            return Err(Failure::bad_request(
+                "send --hosted-before must be the only step on the line",
+            ));
+        }
         // A query selection is recorded before any reader is taken, so a
         // deadline that expires while waiting for one knows a query was to
         // run; a saved query's name then replaces it.
@@ -95,6 +104,21 @@ impl Operation for Line {
             });
         }
         let given = match given(&rows, saved.as_deref())? {
+            exact if exact_send => {
+                match &exact {
+                    LineSubject::Reference(Reference::Session(_)) => {}
+                    LineSubject::References(references)
+                        if matches!(references.as_slice(), [Reference::Session(_)]) => {}
+                    _ => {
+                        return Err(Failure::bad_request(
+                            "send --hosted-before requires one exact session reference",
+                        ));
+                    }
+                }
+                // The ordinary prefix expansion can retarget a request as
+                // sessions are captured. This act uses the ID as written.
+                exact
+            }
             LineSubject::Reference(reference) => {
                 LineSubject::Reference(whole_session(reference, call)?)
             }
