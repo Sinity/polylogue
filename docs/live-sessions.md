@@ -37,11 +37,11 @@ A subagent's live state is its parent's process plus its own `SubagentStart`/`Su
 
 **Live intervals.** Applying events also closes intervals of each session's activity, wait and stall: `(session, aspect, value, start, end, closing event)`, kept in `live_interval`. They depend only on events: an interval stays open until an event closes it, and a rebuild gives the same intervals.
 
-**Process identity.** Each hook line carries the harness's process identity: its pid, its start time (field 22 of `/proc/<pid>/stat`, `harness_start`) and the boot ID. A process or registry line whose pid matches but whose start time or boot differs never attaches to the session, and a control never acts on a pid whose start time or boot differs.
+**Process identity.** A hook line can carry the harness's process identity when the kernel provides it. The identity consists of its pid, its boot ID and its native process start token (`harness_start`). Linux reads clock ticks from field 22 of `/proc/<pid>/stat`. macOS uses the start time in microseconds from the native process record. A process or registry line whose pid matches but whose start time or boot differs never attaches to the session, and a control never acts on a pid whose start time or boot differs.
 
 **The process watcher.**
-- Its **roots** are the root processes that sessions' events say are alive. Each root gets a pidfd; its exit writes `RootGone` at once. A root already gone when first seen is written gone then; a root of an earlier boot is written gone at that boot's end.
-- **Descendants** are read from `/proc/<pid>/task/*/children`, every second while the session has an open tool call and every 15 seconds otherwise; only differences are written to the process spool (`process/*.ndjson`): `Started` (pid, parent pid, start, `comm`, `argv`, `cwd`, role), `Ended`, `RootGone`.
+- Its **roots** are the root processes that sessions' events say are alive. On Linux a pidfd where available lets an exit write `RootGone` at once. On macOS the watcher checks roots periodically and writes `RootGone` for a replaced pid, a zombie or confirmed absence. A root from a different boot is known gone, with the current boot's start time used when available.
+- **Descendants** are observed on Linux. The watcher reads `/proc/<pid>/task/*/children` every second while the session has an open tool call and every 15 seconds otherwise. It writes only changes to the process spool (`process/*.ndjson`), including `Started` (pid, parent pid, start, `comm`, `argv`, `cwd`, role), `Ended` and `RootGone`.
 - With no roots nothing under `/proc` is read; a sample with no change writes nothing; `environ` is never read.
 - **`processes` rows:** session, identity, parent pid, `comm`, `argv`, `cwd`, `started_at`, `ended_at`, `role` (`harness` or `child`), and `tool_call`, the call that was open when the child was first seen, by time only. A session's end closes the rows of its processes.
 
