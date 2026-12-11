@@ -124,6 +124,7 @@ impl Engine {
             if let Some(error) = failed {
                 return Err(error);
             }
+            polylogue_store::cancellation::check_current()?;
             match walked {
                 Ok(refused) => {
                     for (file, error) in refused {
@@ -840,22 +841,31 @@ pub(super) const KEPT: &str = "export-file";
 /// directory, sorted so an import's order does not depend on the
 /// filesystem. Symbolic links are not followed into directories.
 pub(super) fn files_under(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    check_current()?;
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_dir() {
-        // A link to a directory, or a broken link, has no bytes to stage.
-        if !meta.file_type().is_symlink() || std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        // A link to a directory or a broken link has no bytes to stage.
+        // Other targets go through the same descriptor check as plain paths.
+        if !meta.file_type().is_symlink() || std::fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
             out.push(path.to_path_buf());
         }
         return Ok(());
     }
     let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
-        .map(|e| e.map(|e| e.path()))
+        .map(|entry| {
+            check_current()?;
+            entry.map(|entry| entry.path())
+        })
         .collect::<std::io::Result<_>>()?;
     entries.sort();
     for entry in entries {
         files_under(&entry, out)?;
     }
     Ok(())
+}
+
+fn check_current() -> std::io::Result<()> {
+    polylogue_store::cancellation::check_current().map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

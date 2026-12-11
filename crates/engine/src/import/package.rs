@@ -12,6 +12,7 @@
 use super::*;
 use polylogue_store::{ContainerDirectory, InContainer};
 use std::io::{Read, Seek};
+use std::os::unix::fs::OpenOptionsExt as _;
 use zip::{ZipReadOptions, read::OwnedZipFileEntry, unstable::read::ZipIterable};
 
 pub(super) struct Member {
@@ -166,9 +167,10 @@ pub(super) fn walk(
     let mut refused = Vec::new();
     let mut pending = Vec::new();
     for path in paths {
+        check_current()?;
         let read = prepare_source(path.clone(), archive).and_then(|mut file| {
             if file.bytes.is_none() {
-                let mut source = std::fs::File::open(&file.path)?;
+                let mut source = SourceFile::open(&file.path)?;
                 file.known_hash = Some(hash_file(&mut source)?.0);
             }
             Ok(file)
@@ -196,6 +198,7 @@ pub(super) fn walk(
         pending.into_iter().partition(PendingMember::is_container);
     hand_on_files(files, sink)?;
     for container in containers {
+        check_current()?;
         let path = container.path.clone();
         match expand(container, archive, origin, &mut seen, sink) {
             Ok(()) => {}
@@ -245,7 +248,7 @@ fn expand_members(
 /// A file given directly: a container is left in its file, to be read from
 /// there; any other file is prepared.
 fn prepare_source(path: PathBuf, archive: &Archive) -> std::io::Result<PendingMember> {
-    let mut source = std::fs::File::open(&path)?;
+    let mut source = SourceFile::open(&path)?;
     let before = FileFacts::of(&source.metadata()?);
     let mut magic = Vec::with_capacity(4);
     (&mut source).take(4).read_to_end(&mut magic)?;
@@ -265,8 +268,49 @@ fn prepare_source(path: PathBuf, archive: &Archive) -> std::io::Result<PendingMe
     source.rewind()?;
     let pending = PendingMember::prepare(path, archive, &mut source, None)?;
     let length = pending.bytes.as_ref().map_or(0, |bytes| bytes.len());
-    unchanged(&source, before, length)?;
+    unchanged(&source.0, before, length)?;
     Ok(pending)
+}
+
+/// An import may reopen a source for hashing or expansion. Check each opened
+/// descriptor, including when the path changed since the directory walk.
+struct SourceFile(std::fs::File);
+
+impl SourceFile {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        check_current()?;
+        // Check the descriptor after a nonblocking open, so a pipe without
+        // a writer cannot hold the import even if it replaced a regular file.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "import source is not a regular file",
+            ));
+        }
+        Ok(Self(file))
+    }
+
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.0.metadata()
+    }
+}
+
+impl Read for SourceFile {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        check_current()?;
+        self.0.read(bytes)
+    }
+}
+
+impl Seek for SourceFile {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        check_current()?;
+        self.0.seek(position)
+    }
 }
 
 /// What container expansion has seen so far. Work follows distinct content:
@@ -296,7 +340,7 @@ fn fits_in_staging(archive: &Archive, declared: u64) -> std::io::Result<()> {
 }
 
 /// The BLAKE3 hash and length of a file's bytes, read once.
-fn hash_file(file: &mut std::fs::File) -> std::io::Result<(polylogue_model::BlobHash, u64)> {
+fn hash_file(file: &mut SourceFile) -> std::io::Result<(polylogue_model::BlobHash, u64)> {
     file.rewind()?;
     let mut hasher = blake3::Hasher::new();
     let length = std::io::copy(file, &mut hasher)?;
@@ -364,7 +408,7 @@ fn expand(
         let bytes = match bytes {
             Some(bytes) => bytes,
             None => {
-                let mut file = std::fs::File::open(&path)?;
+                let mut file = SourceFile::open(&path)?;
                 PendingMember::prepare(path.clone(), archive, &mut file, None)?
                     .bytes
                     .expect("prepared")
@@ -388,7 +432,7 @@ fn expand(
             bytes.len(),
         ),
         None => {
-            let mut source = std::fs::File::open(&path)?;
+            let mut source = SourceFile::open(&path)?;
             let (hash, length) = match known_hash {
                 Some(hash) => (hash, source.metadata()?.len()),
                 None => hash_file(&mut source)?,

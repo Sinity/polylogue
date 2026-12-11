@@ -183,6 +183,9 @@ pub struct ConversationState {
     pub downloading: Option<bool>,
     /// Its latest capture reports missing attachment bytes, including refusals.
     pub files_missing: Option<bool>,
+    /// The latest capture holds the page's rendered turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_turns: Option<bool>,
     /// When the latest stored capture of it was taken (ms).
     pub last_captured_at: Option<i64>,
 }

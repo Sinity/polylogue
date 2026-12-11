@@ -782,7 +782,7 @@ fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
         (
             Class::Declined,
             "projects/*/*.jsonl".to_owned(),
-            Some("not a claude-code file by its first bytes".to_owned()),
+            Some("content does not match the claude-code format".to_owned()),
             1,
             9,
         ),

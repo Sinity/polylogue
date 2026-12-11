@@ -180,7 +180,11 @@ pub trait ReadServices {
         cursor: Option<String>,
         deadline: Deadline,
     ) -> Result<ReadyCall, Error>;
-    fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error>;
+    fn attachment_call(
+        &self,
+        reader: &Reader<'_>,
+        at: &AttachmentPlace,
+    ) -> Result<ReadyCall, Error>;
     fn writer(&self) -> Option<WriterSender>;
 }
 pub struct CompileInput<'a> {
@@ -190,9 +194,11 @@ pub struct CompileInput<'a> {
 }
 pub struct AttachmentPlace {
     pub message: MessageId,
-    pub block: u64,
-    pub attachment: u64,
+    pub block: usize,
+    pub attachment: usize,
     pub input: Option<String>,
+    pub binding: String,
+    pub blob: Option<polylogue_model::BlobHash>,
 }
 
 /// The read with the alternates it renders resolved once: the one the
@@ -491,21 +497,6 @@ fn require_page_delivery(reading: &ResolvedRead) -> Result<(), Error> {
         return Err(Reason::PagedReadNeedsPageDelivery {}.into());
     }
     Ok(())
-}
-
-fn attachment_call(
-    services: &impl ReadServices,
-    message: &MessageId,
-    block: u64,
-    attachment: u64,
-    input: Option<&str>,
-) -> Result<ReadyCall, Error> {
-    services.attachment_call(&AttachmentPlace {
-        message: message.clone(),
-        block,
-        attachment,
-        input: input.map(str::to_owned),
-    })
 }
 
 /// Commit the traced query and its completed presentation together.
@@ -1055,9 +1046,7 @@ fn rows_page(
         }
         None
     };
-    let ready_attachment = |message: &MessageId, block, index, input: Option<&str>| {
-        attachment_call(services, message, block, index, input)
-    };
+    let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
         at: operation.ran_at,
         target: &reading.target,
@@ -1274,9 +1263,7 @@ fn rows_stream(
     output: &mut dyn Write,
     complete: bool,
 ) -> Result<ReadFooter, Error> {
-    let ready_attachment = |message: &MessageId, block, index, input: Option<&str>| {
-        attachment_call(services, message, block, index, input)
-    };
+    let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
         at: snapshot.ran_at,
         target: &reading.target,

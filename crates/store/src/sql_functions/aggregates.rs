@@ -112,16 +112,8 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
                 }),
         }
     })?;
-    // An integer average: `numerator / denominator` rounded half away from
-    // zero, unknown for an unknown operand or no rows.
-    conn.create_scalar_function("pl_rounded_quotient", 2, FLAGS, |ctx| {
-        let numerator: Option<i64> = ctx.get(0)?;
-        let denominator: Option<i64> = ctx.get(1)?;
-        Ok(numerator.zip(denominator).and_then(|(n, d)| {
-            polylogue_model::money::rounded_quotient(i128::from(n), i128::from(d))
-                .and_then(|q| i64::try_from(q).ok())
-        }))
-    })?;
+    conn.create_aggregate_function("pl_money_sum", 1, FLAGS, MoneyAggregate::Sum)?;
+    conn.create_aggregate_function("pl_money_avg", 1, FLAGS, MoneyAggregate::Average)?;
     conn.create_scalar_function("pl_saved_time", 1, FLAGS, |ctx| {
         let value = match ctx.get_raw(0) {
             ValueRef::Null => return Ok(None),
@@ -203,6 +195,61 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_aggregate_function("pl_correlation", 2, FLAGS, Correlation)?;
     conn.create_aggregate_function("pl_histogram", 2, FLAGS, Histogram)?;
     Ok(())
+}
+
+#[derive(Default)]
+struct MoneyAggregateState {
+    total: i128,
+    count: u64,
+}
+
+enum MoneyAggregate {
+    Sum,
+    Average,
+}
+
+impl Aggregate<MoneyAggregateState, Option<i64>> for MoneyAggregate {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<MoneyAggregateState> {
+        Ok(MoneyAggregateState::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, state: &mut MoneyAggregateState) -> rusqlite::Result<()> {
+        if let Some(value) = ctx.get::<Option<i64>>(0)? {
+            state.count = state
+                .count
+                .checked_add(1)
+                .ok_or_else(|| function_error("money aggregate input count overflow"))?;
+            // An i128 can sum any u64 count of i64 values.
+            state.total += i128::from(value);
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _: &mut Context<'_>,
+        state: Option<MoneyAggregateState>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let Some(state) = state else {
+            return Ok(match self {
+                Self::Sum => Some(0),
+                Self::Average => None,
+            });
+        };
+        if state.count == 0 {
+            return Ok(None);
+        }
+        let amount = match self {
+            Self::Sum => Some(state.total),
+            Self::Average => {
+                polylogue_model::money::rounded_quotient(state.total, i128::from(state.count))
+            }
+        };
+        amount
+            .and_then(|amount| i64::try_from(amount).ok())
+            .map(Some)
+            .ok_or_else(|| function_error("money aggregate is outside the nano-USD range"))
+    }
 }
 
 struct UnionLength;
