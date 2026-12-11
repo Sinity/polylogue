@@ -55,6 +55,7 @@ fn read(
             start: Default::default(),
             references: None,
             accepted_question: None,
+            fixed_run: None,
             target: "session:claude-code:s1".into(),
             options: polylogue_model::read::ReadOptions {
                 view,
@@ -186,6 +187,7 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
         start: Default::default(),
         references: None,
         accepted_question: None,
+        fixed_run: None,
         target: "session:claude-code:s1".into(),
         options: polylogue_model::read::ReadOptions {
             alternate: Some("none".into()),

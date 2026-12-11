@@ -37,7 +37,7 @@ pub struct HistorySlot {
 }
 
 pub(super) struct History {
-    pub(super) object: QueryObject,
+    pub(super) object: Option<QueryObject>,
     pub(super) run: QueryRun,
     pub(super) outcome: QueryRunOutcome,
 }
@@ -46,7 +46,7 @@ impl HistorySlot {
     /// Commit one whole execution record before returning a successful read.
     pub fn record(
         self,
-        object: QueryObject,
+        object: Option<QueryObject>,
         run: QueryRun,
         outcome: QueryRunOutcome,
     ) -> Result<()> {

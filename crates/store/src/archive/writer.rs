@@ -1072,7 +1072,7 @@ impl WriterThread {
                         .check_user_parent(history.run.id.as_str(), None)
                         .and_then(|()| {
                             self.write_query_run(
-                                Some(&history.object),
+                                history.object.as_ref(),
                                 &history.run,
                                 Some(&history.outcome),
                             )

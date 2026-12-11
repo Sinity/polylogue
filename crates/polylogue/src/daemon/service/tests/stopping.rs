@@ -394,6 +394,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
             start: Default::default(),
             references: None,
             accepted_question: None,
+            fixed_run: None,
             target: format!("session:{codex_new}"),
             options: ReadOptions {
                 view: View::Tree,

@@ -136,6 +136,18 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
     }
     match &run.binding {
         RunBinding::Original { execution } => validate_execution(run, execution),
+        RunBinding::FixedRead { references } => {
+            if run.query_id.is_some() || references.len() < 2 {
+                return Err(StoreError::internal(
+                    "a fixed read requires a population and no query",
+                ));
+            }
+            for reference in references {
+                polylogue_model::read::ReadTarget::try_from(reference.clone())
+                    .map_err(|error| StoreError::internal(error.to_string()))?;
+            }
+            Ok(())
+        }
         RunBinding::OriginalObject { execution } => {
             if run.query_id.is_some() {
                 return Err(crate::StoreError::internal("an object read has no query"));
@@ -440,6 +452,31 @@ impl Reader<'_> {
         let found = lookup_run(self.conn()?, id)?;
         self.check()?;
         Ok(found)
+    }
+
+    /// Retrieve a fixed population for the principal who accepted it.
+    /// Returning references here does not grant access to their records.
+    pub fn fixed_read_population(
+        &self,
+        id: &polylogue_model::RunId,
+        machine: &str,
+        authorship: &polylogue_model::authorship::Authorship,
+    ) -> Result<Vec<polylogue_model::Reference>> {
+        let unavailable = || StoreError::NotFound(format!("fixed read {id}"));
+        let run = self
+            .query_run(id)?
+            .filter(|run| run.machine == machine && &run.authorship == authorship)
+            .ok_or_else(unavailable)?;
+        if &run.id != id {
+            return Err(StoreError::stored_data(
+                "fixed read beginning names another run",
+            ));
+        }
+        validate_run(&run)?;
+        match run.binding {
+            RunBinding::FixedRead { references } => Ok(references),
+            _ => Err(unavailable()),
+        }
     }
 
     /// The ID of a query's first run, if it has run.

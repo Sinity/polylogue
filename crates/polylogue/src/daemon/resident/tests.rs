@@ -12,6 +12,7 @@ fn first_page(daemon: &Daemon) -> String {
         start: Default::default(),
         references: None,
         accepted_question: None,
+        fixed_run: None,
         target: SESSION.into(),
         options: ReadOptions::default(),
         delivery: ReadDelivery::Page,

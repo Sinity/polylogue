@@ -964,6 +964,7 @@ pub(super) fn context_stream(
         start: Default::default(),
         references: None,
         accepted_question: None,
+        fixed_run: None,
         target: target.into(),
         options,
         delivery: ReadDelivery::Stream,
@@ -1129,6 +1130,7 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
                     start: Default::default(),
                     references: None,
                     accepted_question: None,
+                    fixed_run: None,
                     target: "session:claude-code:s1".into(),
                     options: ReadOptions {
                         view: View::Context,

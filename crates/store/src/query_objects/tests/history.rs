@@ -26,7 +26,10 @@ fn completed_history_acknowledges_one_committed_record() {
         let writer_limit = limit.clone();
         scope.spawn(move || {
             reply
-                .send(writer_limit.scope(|| slot.record(write_object, write_run, write_outcome)))
+                .send(
+                    writer_limit
+                        .scope(|| slot.record(Some(write_object), write_run, write_outcome)),
+                )
                 .unwrap();
         });
         pause.wait().unwrap();

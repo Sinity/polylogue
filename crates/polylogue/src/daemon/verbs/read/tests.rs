@@ -337,14 +337,22 @@ fn fixed_stale_cursor_restarts_the_same_ordered_read() {
 
     let error = crate::test_answers::refusal(Call::from_request(&next.request).answer(&d.daemon));
     assert_eq!(error.code.as_deref(), Some("stale_cursor"));
-    assert!(error.message.ends_with(
-        "run `polylogue - read --view dialogue` again with the original references on standard input to start over"
-    ), "{error:?}");
+    let run = next.request.arguments["steps"][0]["fixed_run"]
+        .as_str()
+        .unwrap();
+    assert!(
+        error.message.ends_with(&format!(
+            "run `polylogue read --fixed-run {run} --view dialogue` again to start over"
+        )),
+        "{error:?}"
+    );
     let Some(command_surface::Suggestion::Request(again)) = error.suggestion() else {
         panic!("the failure must have a ready restart: {error:?}")
     };
     assert_eq!(again.cursor, None);
-    assert_eq!(again.arguments, arguments);
+    assert!(again.arguments["references"].is_null());
+    assert_eq!(again.arguments["steps"][0]["fixed_run"], run);
+    assert!(again.arguments["steps"][0]["cursor"].is_null());
 
     let restarted = crate::test_answers::read(Call::from_request(again).answer(&d.daemon));
     let fresh = crate::test_answers::read(Call::new("rows", arguments).answer(&d.daemon));
@@ -361,5 +369,6 @@ fn fixed_stale_cursor_restarts_the_same_ordered_read() {
         .footer
         .next
         .expect("the fixed restart continues");
-    assert_eq!(next.request.arguments["references"], json!(references));
+    assert!(next.request.arguments["references"].is_null());
+    assert_eq!(next.request.arguments["steps"][0]["fixed_run"], run);
 }

@@ -138,6 +138,7 @@ pub(super) fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
         format,
         budget: _,
         cursor: _,
+        fixed_run: _,
         delivery: _,
         input,
     } = step;
@@ -169,6 +170,9 @@ pub(super) fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
 
 /// The reading a step asks for over the line's rows.
 pub(crate) fn request(step: ReadStep, selection: &Selection) -> Result<ReadRequest, Failure> {
+    if step.fixed_run.is_some() {
+        return request_for(step, String::new());
+    }
     let target = match selection.resolved.as_deref() {
         Some(references) if references.len() > 1 => {
             format!("{} selected references", references.len())
@@ -194,6 +198,7 @@ pub(crate) fn request_for(step: ReadStep, target: String) -> Result<ReadRequest,
     request.format = format.unwrap_or(Format::Json);
     request.budget = step.budget;
     request.cursor = step.cursor;
+    request.fixed_run = step.fixed_run;
     Ok(request)
 }
 
@@ -205,6 +210,7 @@ pub(crate) fn step_from(request: &ReadRequest, cursor: Option<String>) -> ReadSt
         format: Some(request.format.name().to_owned()),
         budget: request.budget,
         cursor,
+        fixed_run: request.fixed_run.clone(),
         delivery: request.delivery,
         ..ReadStep::default()
     }
@@ -221,7 +227,10 @@ pub(crate) fn page(
         polylogue_model::authorship::Channel::Mcp => true,
         channel => crate::operation::command_line(channel) && displayed,
     };
-    let history = if request.cursor.is_none() && !polylogue_reading::is_object_read(&request) {
+    let history = if request.fixed_run.is_none()
+        && request.cursor.is_none()
+        && !polylogue_reading::is_object_read(&request)
+    {
         Some(call.daemon.writer().archive().reserve_history()?)
     } else {
         None
@@ -229,17 +238,26 @@ pub(crate) fn page(
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read context");
     let context = call.context()?;
+    if let Some(run) = &request.fixed_run {
+        let invocation = context.invocation();
+        let references =
+            reader.fixed_read_population(run, &invocation.machine, &invocation.authorship)?;
+        request.target = format!("{} selected references", references.len());
+        request.references = Some(references);
+    } else if history.is_some() && matches!(request.references.as_deref(), Some([_, _, ..])) {
+        request.fixed_run = Some(polylogue_reading::operation::new_run_id());
+    }
     polylogue_store::read::limit::ReadLimit::set_stage("read selection");
     polylogue_reading::resolve_start(&reader, &context, &mut request)
-        .map_err(|error| failure(error, &request))?;
+        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let services = &LineReads {
         daemon: call.daemon,
         accepted: context.invocation().accepted_request(),
     };
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
-        .map_err(|error| failure(error, &request))?;
+        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
-        .map_err(|error| failure(error, &request))?;
+        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     if displayed && call.caller.allows_read_effects {
         record_seen(call.daemon, call.invocation, marks);
     }
@@ -313,12 +331,12 @@ pub(crate) fn stream(
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read selection");
     polylogue_reading::resolve_start(&reader, context, &mut request)
-        .map_err(|error| failure(error, &request))?;
+        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
-        .map_err(|error| failure(error, &request))?;
+        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let missing = services.missing(&reader)?;
     let footer = polylogue_reading::stream(&reader, services, &request, context, output)
-        .map_err(|error| failure(error, &request))?;
+        .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     if footer.counts.is_empty()
         && footer.coverage.is_empty()
         && !polylogue_model::missing::degrades(&missing)
@@ -341,7 +359,7 @@ fn reference_names(request: &ReadRequest) -> Vec<String> {
 
 /// A stale cursor names the reading to start again, from its beginning,
 /// as a sentence and as a ready call.
-fn failure(error: Error, request: &ReadRequest) -> Failure {
+fn failure(error: Error, request: &ReadRequest, accepted: Option<&RunnableRequest>) -> Failure {
     let stale = error.code() == polylogue_model::Code::StaleCursor;
     let mut failure = Failure::from(error);
     if !stale {
@@ -367,7 +385,7 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
     }
     // A single resolved reference is still a direct selector.
     let fixed = matches!(request.references.as_deref(), Some([_, _, ..]));
-    let references = if fixed {
+    let references = if fixed && request.fixed_run.is_none() {
         reference_names(request)
     } else {
         Vec::new()
@@ -387,7 +405,10 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
     } else {
         polylogue_render::shell_quote(&target)
     };
-    let mut command = format!("polylogue {subject} read{view}");
+    let mut command = match &again.fixed_run {
+        Some(run) => format!("polylogue read --fixed-run {run}{view}"),
+        None => format!("polylogue {subject} read{view}"),
+    };
     for (flag, value) in [
         ("--from", again.options.from_position()),
         ("--until", again.options.until.as_deref()),
@@ -396,7 +417,7 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
             command.push_str(&format!(" {flag} {}", polylogue_render::shell_quote(value)));
         }
     }
-    let input = if fixed {
+    let input = if fixed && request.fixed_run.is_none() {
         " with the original references on standard input"
     } else {
         ""
@@ -406,6 +427,7 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
         .message
         .push_str(&format!("; run `{command}` again{input} to start over"));
     let rows = Rows {
+        all: accepted.is_some_and(|accepted| accepted.arguments["all"] == true),
         selection: (!fixed).then_some(target),
         references,
         steps: vec![Step::Read(Box::new(again))],
@@ -415,13 +437,16 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
         Ok(arguments) => {
             failure.error = failure
                 .error
-                .with_suggestion(command_surface::Suggestion::Request(
-                    command_surface::RunnableRequest::new(
-                        "rows",
-                        arguments,
-                        polylogue_store::user_writes::new_request_id(),
-                    ),
-                ));
+                .with_suggestion(command_surface::Suggestion::Request({
+                    let mut again = accepted.cloned().unwrap_or_else(|| {
+                        RunnableRequest::new("rows", serde_json::Value::Null, String::new())
+                    });
+                    again.operation = "rows".into();
+                    again.arguments = arguments;
+                    again.request_id = polylogue_store::user_writes::new_request_id();
+                    again.cursor = None;
+                    again
+                }));
         }
         Err(error) => failure
             .error
@@ -471,7 +496,11 @@ impl ReadServices for LineReads<'_> {
         let rows = Rows {
             all: original.is_some_and(|rows| rows.all),
             selection: request.references.is_none().then(|| request.target.clone()),
-            references: reference_names(request),
+            references: if request.fixed_run.is_some() {
+                Vec::new()
+            } else {
+                reference_names(request)
+            },
             steps: vec![Step::Read(Box::new(step_from(request, cursor)))],
             ..Rows::default()
         };

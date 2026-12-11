@@ -325,6 +325,10 @@ pub struct QueryRun {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunBinding {
+    /// An ordered population accepted for finite reading without a query.
+    FixedRead {
+        references: Vec<crate::Reference>,
+    },
     OriginalObject {
         execution: Box<ObjectExecutionBinding>,
     },
@@ -336,14 +340,14 @@ impl RunBinding {
     pub fn original(&self) -> Option<&ExecutionBinding> {
         match self {
             Self::Original { execution } => Some(execution),
-            Self::OriginalObject { .. } => None,
+            Self::OriginalObject { .. } | Self::FixedRead { .. } => None,
         }
     }
     #[cfg(any(test, feature = "fixture"))]
     pub fn original_mut(&mut self) -> Option<&mut ExecutionBinding> {
         match self {
             Self::Original { execution } => Some(execution),
-            Self::OriginalObject { .. } => None,
+            Self::OriginalObject { .. } | Self::FixedRead { .. } => None,
         }
     }
     /// Stable action identity belongs to the original execution, not the page.
@@ -351,6 +355,7 @@ impl RunBinding {
         match self {
             Self::Original { execution } => execution.hash(),
             Self::OriginalObject { execution } => execution.hash(),
+            Self::FixedRead { references } => metadata_hash("polylogue-fixed-read-v1", references),
         }
     }
 }

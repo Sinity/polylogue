@@ -377,7 +377,8 @@ fn choose_in_picker(
             .is_some_and(|step| step.verb == "resume");
     let needs_choice = parsed.selection.is_none()
         && parsed.steps.first().is_some_and(|step| {
-            step.verb == "read" || (resume_candidates && step.step["cursor"].is_null() && !json)
+            (step.verb == "read" && step.step["fixed_run"].is_null())
+                || (resume_candidates && step.step["cursor"].is_null() && !json)
         });
     let pick = parsed.steps.iter().position(|step| step.verb == "pick");
     if (needs_choice || pick.is_some()) && !parsed.line.explain && !parsed.line.dry_run {

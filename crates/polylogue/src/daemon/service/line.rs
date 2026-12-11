@@ -517,6 +517,20 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
         )
         .into());
     }
+    if rows
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Read(read) if read.fixed_run.is_some()))
+    {
+        if *given != LineSubject::None
+            || !matches!(rows.steps.as_slice(), [Step::Read(read)] if !read.follow && !read.delivery.streams())
+        {
+            return Err(Failure::bad_request(
+                "--fixed-run requires a single paged read with no selection",
+            ));
+        }
+        return Ok(());
+    }
     if *given == LineSubject::None {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),

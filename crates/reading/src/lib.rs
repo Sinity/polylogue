@@ -58,6 +58,8 @@ impl ReadStart {
 pub struct ReadRequest {
     pub target: String,
     pub references: Option<Vec<polylogue_model::Reference>>,
+    /// The accepted population used by compact ready calls for fixed rows.
+    pub fixed_run: Option<polylogue_model::RunId>,
     /// The question behind an accepted empty population, when recorded.
     pub accepted_question: Option<polylogue_model::query_objects::RerunBinding>,
     pub options: ReadOptions,
@@ -82,6 +84,7 @@ impl ReadRequest {
             },
             target: target.into(),
             references: None,
+            fixed_run: None,
             accepted_question: None,
             options,
             delivery: ReadDelivery::Page,
@@ -324,7 +327,10 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
     }
     Ok((
         ResolvedRead {
-            digest: options_digest(&(options, format, &request.references)),
+            digest: match &request.fixed_run {
+                Some(run) => options_digest(&(options, format, run)),
+                None => options_digest(&(options, format, &request.references)),
+            },
             references: request.references.clone(),
             accepted_question: request.accepted_question.clone(),
             options: options.clone(),
@@ -338,6 +344,7 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
 }
 
 /// Exact accepted positions can be presented without an executable program.
+#[derive(Clone, Copy)]
 enum ReadSelection<'a> {
     Query(&'a PreparedSelection<'a>),
     Fixed(&'a FixedSelection<'a>),
@@ -619,7 +626,9 @@ fn record_compiled(
         exact: false,
         next: None,
     };
-    history.record(object, run, outcome).map_err(Error::from)
+    history
+        .record(Some(object), run, outcome)
+        .map_err(Error::from)
 }
 
 /// Direct addresses and an already accepted population read stored records.
@@ -1069,7 +1078,38 @@ pub fn page(
                         )
                         .map(|page| (page, vec![]))
                     } else {
-                        execute().map(|page| (page, vec![]))
+                        let page = execute()?;
+                        if let (Some(slot), Some(id), ReadSelection::Fixed(fixed)) =
+                            (history, &request.fixed_run, compiled.selection)
+                            && let Some(next) = &page.document.footer.next
+                        {
+                            let invocation = operation.invocation();
+                            let run = polylogue_model::query_objects::QueryRun {
+                                id: id.clone(),
+                                query_id: None,
+                                at: invocation.at,
+                                read_position: reader.read_position()?,
+                                machine: invocation.machine.clone(),
+                                authorship: invocation.authorship.clone(),
+                                binding: polylogue_model::query_objects::RunBinding::FixedRead {
+                                    references: fixed.references(),
+                                },
+                            };
+                            let outcome = polylogue_model::query_objects::QueryRunOutcome {
+                                run: id.clone(),
+                                binding_hash: run.binding_hash().map_err(Error::internal)?,
+                                run_hash: run.record_hash().map_err(Error::internal)?,
+                                at: services.requests().now(),
+                                outcome: polylogue_model::query_objects::RunOutcome::Ok,
+                                count: None,
+                                exact: false,
+                                next: Some(next.clone()),
+                            };
+                            reader.scope_token().check()?;
+                            slot.record(None, run, outcome)?;
+                            reader.scope_token().check()?;
+                        }
+                        Ok((page, vec![]))
                     }
                 },
             );

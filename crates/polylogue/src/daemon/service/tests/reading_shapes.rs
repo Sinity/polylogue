@@ -160,6 +160,7 @@ fn read(d: &test_daemon::TestDaemon, target: &str, options: ReadOptions) -> Read
         start: Default::default(),
         references: None,
         accepted_question: None,
+        fixed_run: None,
         target: target.into(),
         options,
         delivery: polylogue_model::read::ReadDelivery::Page,
@@ -980,6 +981,7 @@ fn context_result_data_and_attachments_survive_entry_windows_and_page_boundaries
                 start: Default::default(),
                 references: None,
                 accepted_question: None,
+                fixed_run: None,
                 target: target.into(),
                 options,
                 delivery: polylogue_model::read::ReadDelivery::Page,
@@ -1140,6 +1142,7 @@ fn context_removals_are_one_line_per_unit_and_the_budget_bounds_the_page() {
         start: Default::default(),
         references: None,
         accepted_question: None,
+        fixed_run: None,
         target: "session:claude-code:many".into(),
         options: ReadOptions {
             view: View::Context,

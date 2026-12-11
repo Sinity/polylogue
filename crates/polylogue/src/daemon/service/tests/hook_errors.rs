@@ -125,6 +125,7 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
         start: Default::default(),
         references: None,
         accepted_question: None,
+        fixed_run: None,
         target: "session:claude-code:s1".into(),
         options: ReadOptions {
             view: View::Transcript,

@@ -157,6 +157,10 @@ pub struct FixedSelection<'read> {
 }
 
 impl FixedSelection<'_> {
+    pub fn references(&self) -> Vec<Reference> {
+        self.targets.iter().map(ReadTarget::reference).collect()
+    }
+
     pub fn query_id(&self) -> QueryId {
         self.query_id
     }
