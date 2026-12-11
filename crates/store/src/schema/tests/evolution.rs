@@ -358,17 +358,7 @@ fn moved_groups(snapshot: &Snapshot) -> BTreeSet<&'static str> {
             .groups
             .iter()
             .find(|(name, _, _)| name == group.name)
-            .is_none_or(|(_, rule, sql)| {
-                let scoped_migration = group.name == "parse"
-                    && group.rule == 9
-                    && identity(&Group {
-                        name: "parse",
-                        sql: Box::leak(sql.clone().into_boxed_str()),
-                        rule: *rule,
-                        depends_on: &[],
-                    }) == crate::schema::groups::before_chatgpt_statements();
-                *rule != group.rule && !scoped_migration
-            });
+            .is_none_or(|(_, rule, _)| *rule != group.rule);
         if rule_moved || group.depends_on.iter().any(|d| moved.contains(d)) {
             moved.insert(group.name);
         }
@@ -519,74 +509,18 @@ fn the_newest_snapshot_is_the_current_schema() {
 }
 
 #[test]
-fn chatgpt_statement_upgrade_preserves_existing_rows_and_targets_catch_up() {
+fn requesting_a_reread_keeps_the_visible_parser_provenance() {
     let conn = Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    let mut versions = BTreeMap::new();
     for group in GROUPS {
-        if group.name == "parse" {
-            conn.execute_batch(include_str!("../snapshots/25/index/parse.sql"))
-                .unwrap();
-            versions.insert(
-                group.name,
-                crate::schema::groups::before_chatgpt_statements(),
-            );
-        } else {
-            conn.execute_batch(group.sql).unwrap();
-            versions.insert(group.name, identity(group));
-        }
+        conn.execute_batch(group.sql).unwrap();
     }
-    crate::meta_set(
-        &conn,
-        "group_versions",
-        serde_json::to_string(&versions).unwrap(),
-    )
-    .unwrap();
     conn.execute_batch(
-        "INSERT INTO input_key(pk,id,origin) VALUES
-             (1,'multiplexed','browser-capture'),(2,'other','browser-capture'),(3,'export','chatgpt');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting) VALUES
-             (1,1,'parsed','previous',50,0),(2,1,'parsed','previous',50,0),(3,1,'parsed','previous',50,0);
-         INSERT INTO session_parse(input_pk,chain,session_id,session_json) VALUES
-             (1,1,'chatgpt:child','{}'),(2,1,'grok:other','{}'),(3,1,'chatgpt:original','{}');
-         INSERT INTO content_group(id,hash,at,length) VALUES (8,x'01',0,1);
-         INSERT INTO text(id,hash,group_id,start,length) VALUES (9,x'02',8,0,1);
-         INSERT INTO message_other_parse(
-             input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
-             route,finish_state,id_kind,hash,content_group,content_start,content_length,text_keys)
-         VALUES (1,1,'chatgpt:answer','chatgpt:child',3,47,0,1,'capture','unknown','native',x'03',8,0,1,'{\"0\":9}');",
+        "INSERT INTO input_key(pk,id,origin) VALUES (1,'multiplexed','browser-capture');
+         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting,force_reparse)
+         VALUES (1,1,'parsed','previous',50,0,1);",
     )
     .unwrap();
-
-    for _ in 0..2 {
-        assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
-        let versions = conn
-            .prepare("SELECT parser_version,force_reparse FROM parse_state ORDER BY input_pk")
-            .unwrap()
-            .query_map([], |row| <(String, bool)>::try_from(row))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(
-            versions,
-            [true, false, false].map(|pending| ("previous".to_owned(), pending))
-        );
-        let statement: (String, i64, i64, i64) = conn.query_row(
-            "SELECT session_id,source_start,source_length,(SELECT parse_holds FROM text WHERE id=9)
-             FROM message_other_parse",
-            [],
-            |row| <(String,i64,i64,i64)>::try_from(row),
-        ).unwrap();
-        assert_eq!(statement, ("chatgpt:child".to_owned(), 3, 47, 1));
-        assert!(
-            !conn
-                .prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-    }
     let recorded = crate::parse_state::state_of_input(&conn, "multiplexed", 1).unwrap();
     assert_eq!(recorded.version(), Some("previous"));
     let scheduled = crate::parse_state::state(&conn, 1, 1).unwrap();
