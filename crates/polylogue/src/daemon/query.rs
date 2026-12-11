@@ -426,6 +426,13 @@ pub(crate) fn capture_selection(
         ExecutionPresentation::Query,
         accepted,
     )?;
+    if prepared.program().uses_search_postings() {
+        page::bind_search_position(&mut binding.replay.context, reader, false, false)?;
+    }
+    let current = history
+        .map(|call| call.daemon.missing(reader))
+        .transpose()?
+        .is_none_or(|missing| !polylogue_model::missing::degrades(&missing));
     binding
         .replay
         .context
@@ -489,7 +496,7 @@ pub(crate) fn capture_selection(
             Some(CapturedRows { rows, identities }),
         )?;
         let count = (!measure).then_some(saved.rows.len() as u64);
-        let exact = count.is_some() && prepared.program().incomplete.is_empty();
+        let exact = count.is_some() && current && prepared.program().incomplete.is_empty();
         if derived || references.as_ref().is_none_or(Vec::is_empty) {
             retained.relation = Some(serde_json::to_value(saved).map_err(Failure::internal)?);
         } else if let Some(matches) = saved.matches {
@@ -541,6 +548,7 @@ pub(crate) fn accepted_population(
         shape: saved.shape,
         columns: saved.columns,
         count: Some(rows.len() as u64),
+        count_exact: None,
         rows,
         references: selected.resolved.clone(),
         short_references: None,
@@ -734,7 +742,7 @@ impl QueryAnswer {
         }
     }
 
-    fn count_deferred(&mut self, note: String) {
+    fn count_note(&mut self, note: String) {
         if let crate::protocol::query::Answer::Rows(rows) = &mut self.value {
             rows.notes.push(note.clone());
         }
@@ -832,7 +840,7 @@ impl PreparedQuery<'_, '_> {
                 crate::protocol::query::Answer::Measure(_) => {}
             }
         } else {
-            answer.count_deferred(format!(
+            answer.count_note(format!(
                 "count deferred; run the exact count without a deadline: polylogue {} --deadline none",
                 polylogue_render::shell_quote(&if program.measure.is_some() {
                     program.query.clone()
@@ -962,7 +970,11 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         })
         .transpose()?;
     let plan = if let Some(cursor) = authenticated.as_ref().filter(|_| call.is_some()) {
-        let (plan, options, count) = history::rerun(reader, cursor, &ask, &opts)
+        let history::ResumedQuery {
+            plan,
+            options,
+            count,
+        } = history::rerun(reader, cursor, &ask, &opts)
             .map_err(|failure| cursor_failure(failure, ask.text))?;
         original_count = count;
         opts = options;
@@ -1026,12 +1038,17 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         })
         .transpose()?
         .unwrap_or_default();
+    let continuing = cursor.is_some();
     let mut context = match cursor {
         Some(cursor) => cursor.context,
         None => page::context(
             query_id, &position, index_file, &opts, &program, seed, ask.why,
         )?,
     };
+    if program.uses_search_postings() {
+        page::bind_search_position(&mut context, reader, continuing, program.order_uses_rank)
+            .map_err(|failure| cursor_failure(failure, ask.text))?;
+    }
     context.versions.extend(operation_versions);
     let evaluation = ask.context.rerun_clock(program.clock.clone())?;
     let history = call
@@ -1090,7 +1107,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 )
             })?;
         if ask.cursor.is_some() && call.is_some() {
-            answer.value.set_count(original_count);
+            answer.value.restore_first_page_count(original_count);
+            if original_count.is_some() {
+                answer.count_note("count observed on the first page".into());
+            }
         }
         let why_program = (ask.why
             && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
@@ -1162,6 +1182,7 @@ fn answer(
                 read_position,
                 resolved,
                 count: None,
+                count_exact: None,
                 next,
             })));
         }
@@ -1265,6 +1286,7 @@ fn answer(
             references,
             short_references,
             count: None,
+            count_exact: None,
             offset,
             previous,
             next,
@@ -1400,6 +1422,7 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
         inputs: counter(position.inputs)?,
         authored: counter(position.authored)?,
         queries: counter(position.queries)?,
+        search: reader.search_position()?,
         index_instance: position.index_instance,
     })
 }

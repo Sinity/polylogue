@@ -1050,7 +1050,7 @@ fn rows_page<'daemon>(
         let may_wait = waiting.is_some();
         crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
             let wait_again = may_wait && prepared.is_empty();
-            let answer = if wait_again {
+            let mut answer = if wait_again {
                 prepared.without_exact_count()?
             } else {
                 crate::daemon::handler::hand_over("optional query count")?;
@@ -1067,9 +1067,12 @@ fn rows_page<'daemon>(
                 })
                 .transpose()?;
             let count = answer.value.count();
-            let exact = count.is_some()
-                && current
-                && answer.outcome != crate::daemon::query::Outcome::Incomplete;
+            let exact = answer.value.count_exact().unwrap_or_else(|| {
+                count.is_some()
+                    && current
+                    && answer.outcome != crate::daemon::query::Outcome::Incomplete
+            });
+            answer.value.set_count_exact(count.map(|_| exact));
             Ok(polylogue_reading::execution::InvocationResult {
                 value: (
                     super::query_outcome(answer, &missing)

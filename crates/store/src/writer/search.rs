@@ -387,6 +387,7 @@ impl Worker {
             .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
         let file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+        crate::search::publication::prepare(&file, self.queue.location.paths())?;
         // This thread copies its file's log itself, between two of its
         // transactions ([`crate::archive::copy_and_truncate_log`]).
         file.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -476,7 +477,12 @@ impl Worker {
         };
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
-        let written = crate::text_rows::write_file_entries(file, index, entries)?;
+        let written = crate::text_rows::write_file_entries(
+            file,
+            index,
+            self.queue.location.paths(),
+            entries,
+        )?;
         if crate::archive::log_bytes(*page) >= crate::archive::LOG_RESTART_BYTES
             && let Err(error) = crate::archive::copy_and_truncate_log(
                 file,

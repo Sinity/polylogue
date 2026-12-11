@@ -393,6 +393,7 @@ impl<'a> Compiler<'a> {
         );
         relation.program.order = order;
         relation.program.ranked = ranked;
+        relation.program.order_uses_rank = ranked;
         relation.program.derived_mut().count = Some(count);
         relation.program.derived_mut().members = Some(membership);
         relation.program.time_text_columns.clear();

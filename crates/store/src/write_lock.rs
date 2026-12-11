@@ -1,16 +1,15 @@
 //! The write lock: an OS file lock on `inputs.db`. A reader holds it shared
 //! while one statement starts its read, first on `index/index.db`, then on
-//! the archive files. An archive commit between those two starts is the only
-//! way the reader could see a pair of states that never existed together; an
-//! index commit there is harmless, because the archive files then read as
-//! they were when the index read started. So archive writers hold the lock
-//! exclusively only while a commit becomes visible ([`commit`]), and the open
-//! holds it while it replaces the index file. Each archive writer's file
+//! the archive and full-text files. Archive and full-text commits take
+//! the lock exclusively while becoming visible, and index installation
+//! holds it while replacing the index file. The main index can commit while
+//! the read opens because the other files stay as they were at the instant
+//! main was pinned. Each archive writer's file
 //! commits without syncing, and [`commit`] syncs that file's log after
 //! releasing the lock, so a reader never waits for a disk sync. Index
-//! transactions take no lock, so a reader waits at most for one archive
-//! commit's write into its log. The file is stable while open, so readers
-//! need no writable directory or extra lock file.
+//! transactions take no lock. Search workers prepare their entries outside
+//! the lock and release it before checkpoints. The file is stable while
+//! open, so readers need no writable directory or extra lock file.
 use crate::paths::HomePaths;
 use crate::source::ArchiveSchema;
 use crate::{Archive, Result, StoreError};
@@ -33,9 +32,9 @@ fn lock_file(paths: &HomePaths) -> PathBuf {
     paths.inputs_db()
 }
 
-/// Held exclusively, as the module describes. Take it before SQLite's write
-/// locks and drop it before file cleanup after the commit. A second lock on
-/// the same thread refuses.
+/// Held exclusively, as the module describes. While holding it, do not
+/// acquire a write lock on a database whose publisher may be waiting here.
+/// A second lock on the same thread refuses.
 #[must_use]
 pub(crate) struct WriteLock {
     key: FileIdentity,
@@ -52,6 +51,13 @@ impl Drop for WriteLock {
 }
 
 pub(crate) fn hold(paths: &HomePaths) -> Result<WriteLock> {
+    hold_with_wait(paths, || Ok(()))
+}
+
+pub(crate) fn hold_with_wait(
+    paths: &HomePaths,
+    on_wait: impl FnOnce() -> Result<()>,
+) -> Result<WriteLock> {
     let file = OpenOptions::new().read(true).open(lock_file(paths))?;
     let key = identity(&file)?;
     if HELD.with(|held| held.get().is_some()) {
@@ -59,7 +65,17 @@ pub(crate) fn hold(paths: &HomePaths) -> Result<WriteLock> {
             "this thread already holds the write lock",
         ));
     }
-    file.lock()?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            on_wait()?;
+            file.lock()?;
+        }
+        Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+            file.lock()?;
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
     HELD.with(|held| held.set(Some(key)));
     Ok(WriteLock { key, _file: file })
 }

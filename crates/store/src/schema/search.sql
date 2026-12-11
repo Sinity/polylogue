@@ -12,7 +12,8 @@
 -- file-editing tool calls). Membership follows the blocks (search_triggers.sql).
 CREATE TABLE search_file (
   id                TEXT PRIMARY KEY,
-  number            INTEGER NOT NULL
+  number            INTEGER NOT NULL,
+  revision          INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
 ) STRICT, WITHOUT ROWID;
 CREATE VIRTUAL TABLE text_fts USING fts5(body, content='', contentless_delete=1,
                                          tokenize='unicode61 remove_diacritics 2');

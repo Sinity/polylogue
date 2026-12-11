@@ -283,6 +283,11 @@ impl Reader<'_> {
         if !sql.contains("queries.") {
             position.queries = 0;
         }
+        let search = if crate::search::publication::reads_postings(&sql) {
+            self.search_position()?
+        } else {
+            None
+        };
         // The compiler resolves the current time into SQL or bound values.
         // Calendar functions also consult the logical day at execution.
         let key = blake3::hash(
@@ -295,6 +300,7 @@ impl Reader<'_> {
                 crate::sql_functions::similarity_count_inputs(),
                 self.index_identity()?,
                 position,
+                search,
             ))
             .map_err(crate::StoreError::from)?,
         );

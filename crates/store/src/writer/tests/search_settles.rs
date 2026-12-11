@@ -525,7 +525,8 @@ fn prepare_written_entry(w: &TestArchive) -> (i64, crate::text_rows::WrittenEntr
         .unwrap()
         .swap_remove(file);
     let fts = crate::archive::open_write(&path, 4).unwrap();
-    let written = crate::text_rows::write_file_entries(&fts, &index, entries).unwrap();
+    let written =
+        crate::text_rows::write_file_entries(&fts, &index, w.archive.paths(), entries).unwrap();
     assert!(!written.is_empty());
     (text_id, written)
 }

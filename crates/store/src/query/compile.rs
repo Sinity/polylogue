@@ -144,8 +144,11 @@ pub struct Program {
     row_sources: Option<Vec<relations::RowSource>>,
     #[serde(skip)]
     time_text_columns: std::collections::BTreeSet<String>,
-    /// Ordered by relevance to text terms.
+    /// A relevance score is available, even when another key orders the rows.
     pub ranked: bool,
+    /// Relevance participates in the ordering used to select or page rows.
+    #[serde(skip)]
+    pub order_uses_rank: bool,
     /// What a ranked row's snippet looks for: the positive top-level prose
     /// terms, all of them required.
     pub snippet_terms: Vec<SnippetTerms>,
@@ -185,6 +188,13 @@ pub struct Program {
     /// continues after the last row's values of these columns. Empty for a
     /// summary, which is one row.
     pub order: Vec<OrderKey>,
+}
+
+impl Program {
+    /// Whether changes to the full-text files can change this population.
+    pub fn uses_search_postings(&self) -> bool {
+        crate::search::publication::reads_postings(&self.statements.count(self.counts_near))
+    }
 }
 
 /// A cut of ordered rows: `count` rows (all when `None`) after the first

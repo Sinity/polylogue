@@ -618,8 +618,9 @@ version, or the index is being built again. There is no second builder.
 
 A writer's transactions are sized by the bytes and rows they cover, not by
 input boundaries: a growing file is read and committed in steps, and each
-record lies whole inside one transaction ([Index commits](#index-commits)). A user's write waits for at most
-the authored commit being written, never for an index transaction. What
+record lies whole inside one transaction ([Index commits](#index-commits)). A user's write
+shares the short publication fence with readers and full-text shard commits.
+It does not wait for an open main index batch. What
 follows in the index from archive commits alone (alternate text and its
 search entries, import membership, the inputs' activity order) is applied by
 the index writer from the rows committed after the commit numbers it keeps,
@@ -627,8 +628,9 @@ which it advances. Bytes stored without parsed rows change nothing in the
 index: whether their chain is pending is judged from its state and the
 archive's facts.
 
-One connection writes the index's parse group: the index writer's. Session summaries and full-text entries are computed beside it, so
-no write waits on another writer's lock.
+One connection writes the index's parse group: the index writer's. Session summaries
+and full-text entries are computed beside it. See [search publication](search.md#index-maintenance)
+for the lock that coordinates full-text commits with reader startup.
 
 **Memory is bounded by streaming.** Memory does not grow with the number of
 chains, sessions or texts: the largest single record, text or message is the

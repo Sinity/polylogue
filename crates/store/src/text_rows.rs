@@ -214,6 +214,7 @@ impl WrittenEntries {
 pub(crate) fn write_file_entries(
     conn: &Connection,
     index: &Connection,
+    paths: &crate::paths::HomePaths,
     computed: SearchEntries,
 ) -> Result<WrittenEntries> {
     if computed.is_empty() {
@@ -247,7 +248,7 @@ pub(crate) fn write_file_entries(
             entry.text.map(|text| text.hash),
         ));
     }
-    tx.commit()?;
+    crate::search::publication::commit(tx, paths)?;
     Ok(WrittenEntries { entries: written })
 }
 

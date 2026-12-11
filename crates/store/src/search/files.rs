@@ -15,6 +15,7 @@ use crate::paths::HomePaths;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// How many files hold an index's entries. Results do not depend on it.
 pub(crate) const FILES: usize = 4;
@@ -24,7 +25,7 @@ pub(crate) const SCHEMA: &str = include_str!("../schema/search.sql");
 
 /// The meta key naming an index's set of full-text files.
 const META: &str = "search_files";
-const ID: &str = "search_set";
+pub(super) const ID: &str = "search_set";
 
 /// The value of [`META`] for an index held in memory: its files are
 /// in-memory databases attached to its one connection.
@@ -151,24 +152,35 @@ pub(crate) fn replace(conn: &Connection) -> Result<()> {
 
 /// Checks the files attached to an index against the set it created.
 pub(crate) fn verify_identity(conn: &Connection) -> Result<()> {
-    let id = crate::meta_get(conn, ID)?
-        .ok_or_else(|| StoreError::stored_data("the index names no full-text set"))?;
-    for number in 0..FILES {
-        let valid: bool = conn.scalar(
-            &format!(
-                "SELECT count(*) = 1 AND coalesce(min(id = ?1 AND number = ?2), 0)
-                      FROM {}.search_file",
-                schema(number)
-            ),
-            rusqlite::params![id, number],
-        )?;
-        if !valid {
-            return Err(StoreError::stored_data(format!(
-                "full-text file {number} does not belong at that position in the index"
-            )));
-        }
+    if !matches_selected(conn)? {
+        return Err(StoreError::stored_data(
+            "the attached full-text files do not belong to the selected set",
+        ));
     }
     Ok(())
+}
+
+/// Pins each attachment and verifies that the selected index names that set.
+pub(crate) fn matches_selected(conn: &Connection) -> Result<bool> {
+    static MATCHES: OnceLock<String> = OnceLock::new();
+    let sql = MATCHES.get_or_init(|| {
+        let checks = (0..FILES)
+            .map(|number| {
+                format!(
+                    "(SELECT count(*) = 1 AND coalesce(min(id = selected.id AND number = {number}), 0)
+                      FROM {}.search_file)",
+                    schema(number)
+                )
+            })
+            .collect::<Vec<_>>();
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='{META}' AND value='{IN_MEMORY}')
+                    OR (selected.id IS NOT NULL AND ({}))
+             FROM (SELECT (SELECT value FROM main.meta WHERE key='{ID}') AS id) selected",
+            checks.join(" AND ")
+        )
+    });
+    conn.scalar(sql, [])
 }
 
 /// Whether `conn` has its index's files attached.

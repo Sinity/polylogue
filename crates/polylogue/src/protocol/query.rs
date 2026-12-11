@@ -12,6 +12,8 @@ pub struct Position {
     pub inputs: u64,
     pub authored: u64,
     pub queries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<polylogue_store::read::SearchPosition>,
     pub cursor: String,
 }
 
@@ -78,12 +80,30 @@ impl Answer {
         }
     }
 
-    pub fn set_count(&mut self, count: Option<u64>) {
+    pub fn count_exact(&self) -> Option<bool> {
+        match self {
+            Self::Rows(rows) => rows.count_exact,
+            Self::PagedMeasure(measure) => measure.count_exact,
+            Self::Measure(_) => None,
+        }
+    }
+
+    pub fn set_count_exact(&mut self, exact: Option<bool>) {
+        match self {
+            Self::Rows(rows) => rows.count_exact = exact,
+            Self::PagedMeasure(measure) => measure.count_exact = exact,
+            Self::Measure(_) => {}
+        }
+    }
+
+    pub fn restore_first_page_count(&mut self, observation: Option<(u64, bool)>) {
+        let count = observation.map(|(count, _)| count);
         match self {
             Self::Rows(rows) => rows.count = count,
             Self::PagedMeasure(measure) => measure.count = count,
             Self::Measure(_) => {}
         }
+        self.set_count_exact(observation.map(|(_, exact)| exact));
     }
 }
 
@@ -102,6 +122,9 @@ pub struct Rows {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_references: Option<Vec<String>>,
     pub count: Option<u64>,
+    /// Whether the count covered the entire selection when first counted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_exact: Option<bool>,
     /// How many rows of the listing came before this page's first row, counted as the pages were read
     #[serde(default)]
     pub offset: u64,
@@ -131,6 +154,9 @@ pub struct PagedMeasure {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(required, schema_with = "Option::<u64>::json_schema")]
     pub count: Option<u64>,
+    /// Whether the count covered the entire selection when first counted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_exact: Option<bool>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(required, schema_with = "Option::<String>::json_schema")]
     pub next: Option<String>,

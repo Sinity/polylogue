@@ -18,6 +18,7 @@
 //! `lodz` finds `Łódź`.
 
 use crate::{Reader, Result, StoreError};
+pub(crate) mod publication;
 use polylogue_model::text::{key, tokens};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};

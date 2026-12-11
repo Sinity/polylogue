@@ -8,6 +8,7 @@ use crate::archive::index_build::IndexFiles;
 use crate::archive::writer::Position;
 use crate::blobs::FileFacts;
 use crate::row::{Json, MessagePk, Rows as _, SessionPk, Statement, row};
+pub use crate::search::publication::SearchPosition;
 use crate::writer::WriterSender;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt;
@@ -19,7 +20,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
 pub mod limit;
@@ -389,6 +390,7 @@ pub struct Reader<'a> {
     background: bool,
     limit: Option<limit::ReadLimit>,
     after: Option<(WriterSender, Position)>,
+    search_position: std::cell::RefCell<Option<Option<SearchPosition>>>,
     scope: scope::ReadScopeToken,
     // Counting holders by ThreadId detects self-exhaustion only if live readers stay
     // on their checkout thread. The marker makes that invariant enforceable.
@@ -876,6 +878,7 @@ impl ReadPool {
             background,
             limit,
             after: None,
+            search_position: Default::default(),
             scope,
             thread_bound: std::marker::PhantomData,
             vectors: std::cell::RefCell::new(None),
@@ -1255,32 +1258,30 @@ impl Reader<'_> {
         if self.pool.index_identity()? != identity {
             return Ok(false);
         }
-        // Start every attached database under the same lock.
+        // The archive and full-text files hold still while main and the
+        // attachments are pinned. Main may advance, so the main snapshot
+        // chooses an instant within that interval.
         const START: &str =
             "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM inputs.meta),
              (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta)";
-        static WITH_SEARCH: OnceLock<String> = OnceLock::new();
-        let sql = if crate::search::files::attached(conn)? {
-            WITH_SEARCH.get_or_init(|| {
-                let mut sql = START.to_owned();
-                for n in 0..crate::search::files::FILES {
-                    let schema = crate::search::files::schema(n);
-                    sql.push_str(&format!(", (SELECT name FROM {schema}.totals LIMIT 1)"));
-                }
-                sql
-            })
-        } else {
-            START
-        };
-        let started = conn
-            .prepare_cached(sql)
-            .and_then(|mut read| read.query_row([], |_| Ok(())));
-        if let Err(error) = started {
-            // The index file may have been replaced before the read began.
-            if self.pool.index_identity().ok() != Some(identity) {
+        let started = (|| -> Result<bool> {
+            conn.prepare_cached(START)?.query_row([], |_| Ok(()))?;
+            crate::search::publication::pin(conn)
+        })();
+        match started {
+            Ok(true) => {}
+            Ok(false) => {
+                // A connection can outlive the search set it attached.
+                conn.execute_batch("ROLLBACK")?;
                 return Ok(false);
             }
-            return Err(error.into());
+            Err(error) => {
+                // The index file may have been replaced before the read began.
+                if self.pool.index_identity().ok() != Some(identity) {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
         }
         if let Some((writer, position)) = &self.after
             && !crate::index::file::index_position(conn)?.index_covers(position)
@@ -1309,6 +1310,7 @@ impl Reader<'_> {
         {
             started.latest().conn.execute_batch("ROLLBACK; BEGIN")?;
             self.ended.set(true);
+            self.search_position.borrow_mut().take();
             self.annotation_history_ready.borrow_mut().clear();
             self.resident_seen.borrow_mut().clear();
         }
@@ -1383,6 +1385,17 @@ impl Reader<'_> {
             position.queries,
         )
         .ok_or_else(|| crate::StoreError::stored_data("the index holds an invalid read position"))
+    }
+
+    /// The independent full-text publication seen by the same transaction.
+    pub fn search_position(&self) -> Result<Option<SearchPosition>> {
+        let conn = self.conn()?;
+        if let Some(position) = self.search_position.borrow().as_ref() {
+            return Ok(position.clone());
+        }
+        let position = crate::search::publication::position(conn)?;
+        *self.search_position.borrow_mut() = Some(position.clone());
+        Ok(position)
     }
 
     /// The archive commits taken in by the index in this read.

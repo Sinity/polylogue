@@ -38,10 +38,12 @@ pub const DECLARED_POINTS: &[&str] = &[
     "repo_lookup.refresh",
     "scope_index.apply",
     "search.before_apply",
+    "search.before_pin",
     "search.before_queue",
     "search.build.before_commit",
     "search.build.fold_text",
     "search.read_queue",
+    "search.waiting_for_snapshot",
     "search.wait_settle",
     "segment.after_append",
     "segment.after_rotation",
@@ -105,12 +107,28 @@ mod armed {
 
     /// `(point, subject, thread name)` of each action fired at an armed point.
     static RECORDED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+    static RECORDED_CHANGED: Condvar = Condvar::new();
 
     pub(super) fn record(point: &str, subject: &str) {
         let thread = std::thread::current().name().unwrap_or("").to_owned();
         RECORDED
             .locked()
             .push((point.to_owned(), subject.to_owned(), thread));
+        RECORDED_CHANGED.notify_all();
+    }
+
+    /// Blocks until the armed point is recorded.
+    pub fn wait_recorded(point: &str) {
+        let waiting = |records: &mut Vec<(String, String, String)>| {
+            !records.iter().any(|(recorded, _, _)| recorded == point)
+        };
+        let records = RECORDED.locked();
+        let (_records, elapsed) = polylogue_model::unpoisoned(RECORDED_CHANGED.wait_timeout_while(
+            records,
+            std::time::Duration::from_secs(30),
+            waiting,
+        ));
+        assert!(!elapsed.timed_out(), "no thread reached {point}");
     }
 
     /// The actions fired at `point` so far, in order, as
@@ -204,7 +222,7 @@ mod armed {
 }
 
 #[cfg(feature = "faults")]
-pub use armed::{arm, clear, held, recorded, release, wait_held, wait_held_within};
+pub use armed::{arm, clear, held, recorded, release, wait_held, wait_held_within, wait_recorded};
 
 /// Reaching `point` for `subject` (a path, a table): fails, panics, stops the
 /// process or holds the thread if a test armed it (a hold or stop returns only

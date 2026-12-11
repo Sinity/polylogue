@@ -141,6 +141,30 @@ pub(crate) fn read_positions_unchanged<C>(
         && at_most("queries", position.queries)
 }
 
+/// Relevance keys use the entire FTS corpus, so they cannot be applied to
+/// a later publication. A stable explicit order can continue on a newer cut.
+pub(super) fn bind_search_position<C>(
+    context: &mut CursorContext<C>,
+    reader: &polylogue_store::Reader<'_>,
+    continuing: bool,
+    ranked: bool,
+) -> Result<(), Failure> {
+    let position = reader
+        .search_position()?
+        .map(|position| serde_json::to_string(&position))
+        .transpose()
+        .map_err(Failure::internal)?;
+    if continuing && ranked && context.read_positions.get("search") != position.as_ref() {
+        return Err(Failure::stale_cursor(
+            "the full-text ranking changed since the first page",
+        ));
+    }
+    if !continuing && let Some(position) = position {
+        context.read_positions.insert("search".into(), position);
+    }
+    Ok(())
+}
+
 /// The caller supplies the secret from its current reader; it never enters a
 /// request, answer, public Debug value, query identity or execution log.
 pub(super) struct Paging<'a> {
