@@ -93,8 +93,7 @@ fn a_deliberately_replaced_index_establishes_its_boot_before_restart() {
     let conn = super::super::open_read(&archive.index_db()).unwrap();
     let rebuilt = value(&conn, "index_instance");
     assert_ne!(rebuilt, before);
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-    assert_eq!(value(&conn, "boot_id"), boot.trim());
+    assert_eq!(value(&conn, "boot_id"), crate::kernel_boot_id().unwrap());
     drop(conn);
     drop(lock);
     let (archive, _lock) = crate::Archive::open_or_create(dir.path()).unwrap();
