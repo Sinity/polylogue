@@ -57,6 +57,7 @@ fn socket_shutdown_unblocks_idle_and_incomplete_clients() {
     drop(runtime);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn acknowledged_socket_write_survives_runtime_shutdown() {
     let dir = tempfile::tempdir().unwrap();
@@ -1020,4 +1021,147 @@ fn shutdown_drains_the_socket_within_its_budget() {
         0
     );
     closer.join().unwrap();
+}
+
+#[test]
+fn a_local_read_without_process_evidence_has_no_write_authority() {
+    use serde_json::json;
+
+    let request = |operation, arguments| {
+        command_surface::RunnableRequest::new(operation, arguments, "macos-read-surface")
+    };
+    let query = request("rows", json!({"selection": "sessions"}));
+    let caller = local_socket_read(&query, Default::default()).unwrap();
+    assert_eq!(
+        caller.authorship.author,
+        polylogue_model::authorship::Author::Unattributed
+    );
+    assert!(!caller.allows_read_effects);
+    assert!(caller.calling_session.is_none());
+    assert!(caller.process_session.is_none());
+    assert!(caller.cwd.is_none());
+    for request in [
+        request(
+            "rows",
+            json!({"steps": [{"verb": "note", "text": "never written"}]}),
+        ),
+        request("import", json!({"paths": ["/tmp/example.jsonl"]})),
+        request(
+            "status",
+            json!({"verify": true, "manifest": "/tmp/example.manifest"}),
+        ),
+    ] {
+        assert_eq!(
+            local_socket_read(&request, Default::default())
+                .unwrap_err()
+                .code(),
+            "refused"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_darwin_socket_reads_and_refuses_unattributed_writes() {
+    use polylogue_model::Reference;
+    use serde_json::json;
+
+    let d = crate::test_daemon::start("portable socket read witness");
+    let mut stream = crate::socket::connect(&d.daemon.address().socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut input = BufReader::new(stream.try_clone().unwrap());
+    let mut call = |operation, arguments| {
+        let request = command_surface::RunnableRequest::new(operation, arguments, "darwin-socket");
+        let claimed = crate::protocol::wire::OutgoingRequest {
+            request: &request,
+            caller: command_surface::CallerEvidence {
+                controlling_terminal: true,
+                process_identified: true,
+                tool_call_id: Some("unverified-tool-call".into()),
+                ..Default::default()
+            },
+            protocol: crate::protocol::wire::identity(),
+            revision: None,
+            parent_deadline_ms: None,
+        };
+        writeln!(stream, "{}", serde_json::to_string(&claimed).unwrap()).unwrap();
+        next_answer(&mut input)
+    };
+    let status = call("status", json!({}));
+    assert!(status.value().is_some(), "{status:?}");
+    let query = call("rows", json!({"selection": "sessions | fields id"}));
+    let listed = query.value().unwrap();
+    assert!(listed.to_string().contains("claude-code:s1"));
+    assert_eq!(
+        listed.pointer("/reply/resolved/context/authorship/author"),
+        Some(&json!("unattributed"))
+    );
+
+    let target = "session:claude-code:s1";
+    let read = call(
+        "rows",
+        json!({"selection": target, "steps": [{"verb": "read", "displayed": true}]}),
+    );
+    assert!(
+        read.value()
+            .unwrap()
+            .to_string()
+            .contains("portable socket read witness")
+    );
+    let refused = call(
+        "rows",
+        json!({"steps": [{"verb": "note", "text": "never written"}]}),
+    );
+    assert_eq!(refused.failure().unwrap().code.as_deref(), Some("refused"));
+
+    // Drain any earlier writer submissions before checking display progress.
+    d.set("browser.actions", "on");
+    let marks = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .seen_marks("unattributed", &[Reference::parse(target).unwrap()])
+        .unwrap();
+    assert!(marks.is_empty());
+}
+
+#[test]
+fn a_local_read_without_process_evidence_cannot_request_model_calls() {
+    use crate::test_daemon::{Call, embeddings::SyntheticProvider};
+    use serde_json::json;
+
+    let d = crate::test_daemon::start("parser text");
+    let _vectors = d.embedding_endpoint();
+    let provider = SyntheticProvider::start();
+    d.set("embed.endpoint", &provider.origin);
+    for arguments in [
+        json!({"selection": "messages where similar:\"unverified listing\""}),
+        json!({
+            "selection": "messages where similar:\"unverified read\"",
+            "steps": [{"verb": "read"}]
+        }),
+        json!({
+            "selection": "messages where similar:\"unverified brief\"",
+            "steps": [{"verb": "brief"}]
+        }),
+    ] {
+        let mut call = Call::new("rows", arguments);
+        call.caller = local_socket_read(&call.request(), Default::default()).unwrap();
+        let answer = call.answer(&d.daemon);
+        assert!(answer.value().is_some(), "{answer:?}");
+        assert!(provider.requests().is_empty(), "{:?}", provider.requests());
+    }
+
+    // The same configured provider is reachable for an authorized request.
+    let _ = Call::new(
+        "rows",
+        json!({"selection": "messages where similar:\"verified ranking\""}),
+    )
+    .answer(&d.daemon);
+    let calls = provider.requests();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0]["input"].to_string().contains("verified ranking"));
 }

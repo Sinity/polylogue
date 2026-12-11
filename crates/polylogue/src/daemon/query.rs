@@ -77,19 +77,31 @@ pub(crate) fn with_ranking<T>(
     reader: &Reader<'_>,
     warm: &super::daemon_cache::DaemonCache,
     config: &crate::config::Config,
+    allows_model_calls: bool,
     run: impl FnOnce(Option<String>, &NearFn<'_>) -> T,
 ) -> T {
     // A settings error stays the reason a `similar:` query cannot rank.
     let provider = reader
         .settings_snapshot(config.requests.machine())
         .map_err(|error| error.to_string())
-        .and_then(|settings| {
-            crate::embeddings::Provider::from_settings(&settings, &config.embedding_credentials)
-        });
+        .and_then(|settings| ranking_provider(&settings, config, allows_model_calls));
     let identity =
         crate::embeddings::ranking_key(reader, provider.as_ref().ok().and_then(Option::as_ref));
     let near = |text: &str| ranking_similarity(reader, warm, &provider, text);
     run(identity, &near)
+}
+
+pub(crate) fn ranking_provider(
+    settings: &polylogue_model::settings::Snapshot,
+    config: &crate::config::Config,
+    allows_model_calls: bool,
+) -> Result<Option<crate::embeddings::Provider>, String> {
+    let mut provider =
+        crate::embeddings::Provider::from_settings(settings, &config.embedding_credentials)?;
+    if let Some(provider) = &mut provider {
+        provider.calls &= allows_model_calls;
+    }
+    Ok(provider)
 }
 
 /// Classify unavailable semantic rankings without losing read control failures.
@@ -121,6 +133,9 @@ pub(crate) fn ranking_similarity(
 /// run prepares it, so a query that is refused, or that ranks by nothing,
 /// asks for nothing. Failures are left to the run, which reports them.
 pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
+    if !call.invocation.allows_model_calls() {
+        return;
+    }
     let daemon = call.daemon;
     let wanted = (|| {
         let reader = call.reader().ok()?;

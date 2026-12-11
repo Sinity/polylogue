@@ -244,6 +244,7 @@ fn query_brief(
         &reader,
         &call.daemon.warm,
         &call.daemon.config,
+        call.invocation.allows_model_calls(),
         |identity, near| {
             let mut ask =
                 crate::daemon::query::QueryRequest::new(query, context).ranked(identity, near);

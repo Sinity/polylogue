@@ -13,6 +13,8 @@ pub struct Caller {
     /// Computed once from the peer's evidence and the channel; its `via`
     /// is the channel that carried the request.
     pub authorship: Authorship,
+    /// Whether this reader may record display progress or request a new model call.
+    pub(crate) allows_read_effects: bool,
     /// Whether it may wake or start a session ([`crate::wake`]).
     pub wake: polylogue_reading::operation::Wake,
     pub calling_session: Option<String>,
@@ -62,6 +64,7 @@ impl Caller {
             .filter(|process| Some(process) != calling_session.as_ref());
         Self {
             authorship,
+            allows_read_effects: true,
             wake,
             calling_session,
             process_session,
@@ -85,6 +88,7 @@ impl Caller {
                 None,
             )
             .into(),
+            allows_read_effects: true,
             wake: polylogue_reading::operation::Wake::default(),
             calling_session: None,
             process_session: None,
@@ -117,6 +121,7 @@ impl Caller {
             invocation.at = at;
         }
         invocation
+            .with_model_calls(self.allows_read_effects)
             .with_wake(self.wake.clone())
             .with_accepted_request(Some(Arc::new(request.clone())))
             .with_calling_session(self.calling_session.clone())

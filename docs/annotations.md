@@ -389,7 +389,7 @@ Every authored record in Polylogue (annotations, alternates, withdrawals, judgme
 
 ### How each channel decides
 
-The client process gathers its identity and sends it as `caller` in the request envelope: harness, session ID, tool call ID, harness pid, whether a controlling terminal is present, and the systemd unit or scope it runs in. The daemon's one function decides the author from `caller`, `via` and the hook spool, and every answer that used an identity names it under `caller`. A request whose peer process the daemon cannot inspect (it has exited, or `/proc` hides it) is refused, never recorded as the operator's command line.
+The client process gathers its identity and sends it as `caller` in the request envelope: harness, session ID, tool call ID, harness pid, whether a controlling terminal is present, and the systemd unit or scope it runs in. The daemon's one function decides the author from `caller`, `via` and the hook spool, and every answer that used an identity names it under `caller`. On Linux, requests are refused if the daemon cannot inspect the peer process. On macOS, the kernel can verify the Unix socket peer's account. The daemon user can list, search, read and check ordinary status over that socket. These calls have no attributed author or display progress and do not start model calls. Commands that require process attribution are refused.
 
 | Channel | Author |
 |---|---|

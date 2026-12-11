@@ -782,6 +782,7 @@ fn retain_selection(
         &reader,
         &daemon.warm,
         &daemon.config,
+        call.invocation.allows_model_calls(),
         |ranking_identity, near| {
             crate::daemon::query::capture_selection(
                 &reader,
@@ -831,6 +832,7 @@ fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, ca
             &reader,
             &daemon.warm,
             &daemon.config,
+            call.invocation.allows_model_calls(),
             |ranking_identity, near| {
                 crate::daemon::query::accepted_population(
                     &reader,
@@ -1044,53 +1046,59 @@ fn rows_page<'daemon>(
     // Every missing item ends by itself, so waiting for rows always can.
     let missing = d.missing(&reader)?;
     let current = !polylogue_model::missing::degrades(&missing);
-    crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
-        let ask = crate::daemon::query::QueryRequest {
-            cursor: call.cursor,
-            page_size: rows.page_size.map(std::num::NonZeroU64::get),
-            why: rows.why,
-            fields: &rows.fields,
-            ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
-                .ranked(ranking_identity, near)
-        };
-        let may_wait = waiting.is_some();
-        crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
-            let wait_again = may_wait && prepared.is_empty();
-            let mut answer = if wait_again {
-                prepared.without_exact_count()?
-            } else {
-                crate::daemon::handler::hand_over("optional query count")?;
-                prepared.complete_within(call.limit)?
+    crate::daemon::query::with_ranking(
+        &reader,
+        &d.warm,
+        &d.config,
+        call.invocation.allows_model_calls(),
+        |ranking_identity, near| {
+            let ask = crate::daemon::query::QueryRequest {
+                cursor: call.cursor,
+                page_size: rows.page_size.map(std::num::NonZeroU64::get),
+                why: rows.why,
+                fields: &rows.fields,
+                ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
+                    .ranked(ranking_identity, near)
             };
-            let next = answer
-                .value
-                .next()
-                .zip(context.accepted_request())
-                .map(|(cursor, request)| {
-                    let mut request = request.clone();
-                    request.cursor = Some(cursor.to_owned());
-                    d.ready_call(&request).map_err(|error| Failure { error })
+            let may_wait = waiting.is_some();
+            crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
+                let wait_again = may_wait && prepared.is_empty();
+                let mut answer = if wait_again {
+                    prepared.without_exact_count()?
+                } else {
+                    crate::daemon::handler::hand_over("optional query count")?;
+                    prepared.complete_within(call.limit)?
+                };
+                let next = answer
+                    .value
+                    .next()
+                    .zip(context.accepted_request())
+                    .map(|(cursor, request)| {
+                        let mut request = request.clone();
+                        request.cursor = Some(cursor.to_owned());
+                        d.ready_call(&request).map_err(|error| Failure { error })
+                    })
+                    .transpose()?;
+                let count = answer.value.count();
+                let exact = answer.value.count_exact().unwrap_or_else(|| {
+                    count.is_some()
+                        && current
+                        && answer.outcome != crate::daemon::query::Outcome::Incomplete
+                });
+                answer.value.set_count_exact(count.map(|_| exact));
+                Ok(polylogue_reading::execution::InvocationResult {
+                    value: (
+                        super::query_outcome(answer, &missing)
+                            .map(|found| LineAnswer::Listing(Box::new(found))),
+                        wait_again,
+                    ),
+                    count,
+                    exact,
+                    next,
                 })
-                .transpose()?;
-            let count = answer.value.count();
-            let exact = answer.value.count_exact().unwrap_or_else(|| {
-                count.is_some()
-                    && current
-                    && answer.outcome != crate::daemon::query::Outcome::Incomplete
-            });
-            answer.value.set_count_exact(count.map(|_| exact));
-            Ok(polylogue_reading::execution::InvocationResult {
-                value: (
-                    super::query_outcome(answer, &missing)
-                        .map(|found| LineAnswer::Listing(Box::new(found))),
-                    wait_again,
-                ),
-                count,
-                exact,
-                next,
             })
-        })
-    })
+        },
+    )
 }
 
 /// The selection alone: its rows, a page at a time.
@@ -1205,16 +1213,22 @@ fn plan(call: &Call<'_>, text: &str) -> Result<serde_json::Value, Failure> {
     let reader = call.reader()?;
     let context = call.context()?;
     let d = call.daemon;
-    crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, _| {
-        crate::daemon::query::explain(
-            &reader,
-            crate::daemon::query::QueryRequest {
-                embeddings: true,
-                ranking_identity,
-                ..crate::daemon::query::QueryRequest::new(text, context)
-            },
-        )
-    })
+    crate::daemon::query::with_ranking(
+        &reader,
+        &d.warm,
+        &d.config,
+        call.invocation.allows_model_calls(),
+        |ranking_identity, _| {
+            crate::daemon::query::explain(
+                &reader,
+                crate::daemon::query::QueryRequest {
+                    embeddings: true,
+                    ranking_identity,
+                    ..crate::daemon::query::QueryRequest::new(text, context)
+                },
+            )
+        },
+    )
 }
 
 #[cfg(test)]
