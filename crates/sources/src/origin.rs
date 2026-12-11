@@ -452,6 +452,8 @@ pub struct OriginSpec {
     /// after the location pattern matched and before the file is tracked; a
     /// suffix alone never decides it.
     pub recognize: fn(&Path, &crate::document::Head<'_>) -> bool,
+    /// For JSON documents, inspect their shape when the prefix is inconclusive.
+    pub recognize_shape: bool,
     /// The parser for one input, which also says whether the input is read
     /// line by line or whole; `None` when the path is not one this origin
     /// parses.
@@ -583,16 +585,35 @@ impl OriginSpec {
     /// Whether this origin claims a file found at one of its locations: a
     /// row dump, or a file its provider names by the ID it records, by the
     /// location alone (capture names or refuses it); any other file when
-    /// `recognize` accepts its first bytes. An error when they cannot be
-    /// read. Discovery and capture both decide with it.
+    /// `recognize` accepts its first bytes or declared document shape. An
+    /// error when the prefix cannot be read. Discovery and capture both use it.
     pub fn claims(&self, path: &Path) -> std::io::Result<bool> {
         if self.is_row_dump(path)
             || matches!(self.input_identity, InputIdentity::ProviderId(id) if (id.named)(path))
         {
             return Ok(true);
         }
-        let head = crate::document::read_head(&mut std::fs::File::open(path)?)?;
-        Ok((self.recognize)(path, &crate::document::Head::new(&head)))
+        use crate::document::{Head, Kind, Shape, read_head};
+        use std::io::Seek;
+
+        let mut file = std::fs::File::open(path)?;
+        let bytes = read_head(&mut file)?;
+        let head = Head::new(&bytes);
+        if (self.recognize)(path, &head) {
+            return Ok(true);
+        }
+        if self.recognize_shape && head.top() == Some(Kind::Object) {
+            file.rewind()?;
+            let shape = Shape::read(file);
+            return Ok((self.recognize)(
+                path,
+                &Head {
+                    bytes: &bytes,
+                    shape: shape.as_ref(),
+                },
+            ));
+        }
+        Ok(false)
     }
 
     /// Whether the file at `path` is one this origin's provider names by
@@ -669,6 +690,7 @@ const LIVE: OriginSpec = OriginSpec {
     locations: &[],
     capture: Capture::Bytes,
     recognize: recognizes_nothing,
+    recognize_shape: false,
     open: opens_nothing,
     bare_uuid_ids: false,
     quota: None,
@@ -748,6 +770,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: "codex",
         parts: parts!(
             crate::codex::PART,
+            crate::codex::ROLLOUT_PART,
             crate::hook_spool::PART,
             crate::inline_bytes::PART
         ),
@@ -783,6 +806,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         parts: parts!(crate::gemini_cli::PART),
         locations: crate::gemini_cli::LOCATIONS,
         recognize: crate::gemini_cli::recognize,
+        recognize_shape: true,
         open: crate::gemini_cli::open,
         ..LIVE
     },

@@ -128,6 +128,17 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
 #[test]
 fn a_hit_opens_at_its_message_with_the_messages_around_it() {
     let r = reader();
+    use std::io::Write as _;
+    let mut source = std::fs::OpenOptions::new()
+        .append(true)
+        .open(r.w.home.join(".claude/projects/-p/s1.jsonl"))
+        .unwrap();
+    source
+        .write_all(
+            polylogue_testkit::claude_assistant("a1", "s1", "a later synthetic reply").as_bytes(),
+        )
+        .unwrap();
+    r.w.wait_for(|data| data["store"]["messages"] == 2);
     rt().block_on(async {
         let found = page(&r, "/search?q=parser").await;
         let hit = html_elements(&found, "<a href=\"/m/", "</a>");
@@ -138,6 +149,43 @@ fn a_hit_opens_at_its_message_with_the_messages_around_it() {
         );
         let opened = page(&r, "/m/claude-code%3Au1?around=3").await;
         assert!(opened.contains("data-reference=\"message:claude-code:u1\""), "{opened}");
+        assert!(opened.contains("a later synthetic reply"), "{opened}");
+
+        let views = html_elements(&opened, "<nav class=\"read-views\"", "</nav>")[0];
+        let context = page(&r, &link(views, "context").unwrap()).await;
+        assert!(context.contains("data-reference=\"message:claude-code:u1\""), "{context}");
+        assert!(!context.contains("a later synthetic reply"), "{context}");
+
+        let explicit = page(&r, "/m/claude-code%3Au1?view=context&around=3").await;
+        assert!(explicit.contains("a later synthetic reply"), "{explicit}");
+    });
+}
+
+#[test]
+fn explaining_a_continued_search_restarts_with_explained_rows() {
+    let r = reader_with(1);
+    rt().block_on(async {
+        let first = page(&r, "/search?q=messages%20where%20role:user&page_size=1").await;
+        let second = page(&r, &link(&first, "Next").unwrap()).await;
+        assert_eq!(range(&second), "Rows 2–2");
+        assert!(rows(&second)[0] != rows(&first)[0], "{second}");
+
+        let first_explained = page(&r, &link(&first, "Explain these rows").unwrap()).await;
+        let restart = link(&second, "Explain from the first page").unwrap();
+        assert_eq!(link(&second, "Explain these rows"), None);
+        let explained = page(&r, &restart).await;
+        assert_eq!(range(&explained), "Rows 1–1");
+        assert_eq!(rows(&explained), rows(&first_explained));
+        assert!(
+            !explained.contains(">Explain these rows</a>"),
+            "{explained}"
+        );
+        let explained_second = page(&r, &link(&explained, "Next").unwrap()).await;
+        assert_eq!(range(&explained_second), "Rows 2–2");
+        assert!(
+            !explained_second.contains(">Explain from the first page</a>"),
+            "{explained_second}"
+        );
     });
 }
 
@@ -291,6 +339,76 @@ fn a_session_page_offers_its_start_its_latest_messages_a_date_and_a_search_withi
         assert_eq!(rows(&found).len(), 1, "{found}");
         // A message's page is not a session reading and has no such places.
         assert!(!page(&r, "/m/claude-code:u1").await.contains("read-jumps"));
+    });
+}
+
+#[test]
+fn session_range_jumps_keep_historical_annotations() {
+    use crate::test_daemon::Call;
+    use serde_json::json;
+
+    let r = reader();
+    let write = |id, arguments| {
+        crate::test_answers::step(
+            Call::new("rows", arguments)
+                .id(id)
+                .by_operator()
+                .answer(&r.w.daemon),
+        );
+    };
+    write(
+        "original-note",
+        json!({
+            "references": ["message:claude-code:u1"],
+            "steps": [{"verb":"note","text":"the original note"}]
+        }),
+    );
+    let position = r.w.daemon.reads.reader().unwrap().read_position().unwrap();
+    write(
+        "revised-note",
+        json!({
+            "selection": "annotation:original-note-1",
+            "steps": [{"verb":"edit","text":"the revised note"}]
+        }),
+    );
+
+    rt().block_on(async {
+        let session = "/s/claude-code%3As1";
+        let current = page(&r, session).await;
+        assert!(current.contains("the revised note"), "{current}");
+        assert!(!current.contains("the original note"), "{current}");
+
+        let at = web_shell::encode_url_component(&position.to_string());
+        let historical = page(&r, &format!("{session}?at={at}")).await;
+        let assert_original = |body: &str| {
+            assert!(body.contains("the original note"), "{body}");
+            assert!(!body.contains("the revised note"), "{body}");
+        };
+        assert_original(&historical);
+        let jumps = html_elements(&historical, "<nav class=\"read-jumps\"", "</nav>")[0];
+        for label in ["Start", "Latest"] {
+            assert_original(&page(&r, &link(jumps, label).unwrap()).await);
+        }
+
+        let form = html_elements(jumps, "<form method=\"get\" action=\"/s/", "</form>")[0];
+        let action = form
+            .split_once("action=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(form.contains("type=\"date\" name=\"from\""), "{form}");
+        let mut from_date = format!("{action}?from=2026-03-01");
+        for hidden in form.split("<input type=\"hidden\" name=\"").skip(1) {
+            let (name, value) = hidden.split_once("\" value=\"").unwrap();
+            let value = value.split('"').next().unwrap();
+            from_date.push_str(&format!(
+                "&{name}={}",
+                web_shell::encode_url_component(value)
+            ));
+        }
+        assert_original(&page(&r, &from_date).await);
     });
 }
 

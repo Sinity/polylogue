@@ -295,7 +295,7 @@ A response whose cost the catalog leaves unknown is unpriced, and the function t
 
 ## Time
 
-**Tool-call result time and duration.** `result_at` is the time of the message holding the call's result; `duration = result_at − call time` when both exist and the result is strictly later, else NULL with reason `same_timestamp`, `result_before_call` or `no_result`. `reported_duration` is the harness's own figure, kept apart. A background call ends at the notification naming its task. Times from two clocks are never subtracted unless the source declares them one clock. Row columns, written when the writer pairs the result with its call.
+**Tool-call result time and duration.** `result_at` is the time of the message holding the call's result; `duration = result_at − call time` when both exist and the result is strictly later, else NULL with reason `same_timestamp`, `result_before_call` or `no_result`. `reported_duration` is the harness's own figure, kept apart. A background call ends at the notification naming its task. For Codex processes and script cells, a poll that reports the same handle still running leaves the original call waiting for its terminal result. Times from two clocks are never subtracted unless the source declares them one clock. Row columns, written when the writer pairs the result with its call.
 
 **Session span.** One stored row per session:
 

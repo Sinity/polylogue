@@ -2,7 +2,8 @@
 
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{
-    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, scan_row_dump,
+    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, decode_row_dump_line,
+    scan_row_dump,
 };
 use crate::fields::{ExpectedType as T, Fields, Rule};
 use crate::parse::{Parse, ParseStep};
@@ -18,7 +19,7 @@ use std::path::Path;
 pub const ORIGIN: &str = "llm";
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("datasette-llm", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("datasette-llm", 2);
 
 pub(crate) fn is_database(path: &Path) -> bool {
     path.file_name()
@@ -114,6 +115,9 @@ impl ExportParser for Database {
         self.superseded.clear();
         let mut seen = HashSet::new();
         scan_row_dump(reader, |range, value, raw| {
+            let Some(value) = value else {
+                return items.push(range, vec![3], None, raw);
+            };
             let (order, table) = match Line::of(value) {
                 Ok(Line::Schema { .. }) => (vec![0], None),
                 Ok(Line::Row {
@@ -166,7 +170,7 @@ impl ExportParser for Database {
         sink: &mut Sink<'_>,
         state: &mut dyn ExportState,
     ) -> Result<(), String> {
-        let value: Json = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let value = decode_row_dump_line(bytes)?;
         let (table, outcome) = match Line::read(&value, sink.records) {
             Ok(Line::Schema { schema, metadata }) => {
                 for (table, definition) in schema {

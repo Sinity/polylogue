@@ -1,5 +1,6 @@
 //! Gemini CLI sessions: `~/.gemini/tmp/<project>/chats/session-*.json`,
-//! one JSON document per session that the CLI rewrites as it grows.
+//! with subagent documents under `chats/<parent>/`. The CLI rewrites
+//! each JSON document as the session grows.
 //!
 //! Messages are `user` and `gemini` turns; `info` and `error` entries are
 //! the CLI's own notices (a cancelled request, an API error) and become
@@ -9,12 +10,11 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 2);
 
 mod tool_output;
 
-use crate::document::first_byte;
-use crate::document::{Sink, first_key, message_id, session_id, time_of};
+use crate::document::{Kind, ShapeKey, Sink, message_id, session_id, time_of};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
@@ -27,20 +27,23 @@ use polylogue_model::{
 use std::path::Path;
 
 pub const ORIGIN: &str = "gemini-cli";
-pub(crate) const LOCATIONS: &[&str] = &[".gemini/tmp/*/chats/*.json"];
+pub(crate) const LOCATIONS: &[&str] =
+    &[".gemini/tmp/*/chats/*.json", ".gemini/tmp/*/chats/*/*.json"];
 
 fn in_chats_dir(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "json")
         && path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("chats")
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|dir| dir.file_name().is_some_and(|name| name == "chats"))
 }
 
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
-    let head = head.bytes;
-    in_chats_dir(path) && first_byte(head) == Some(b'{') && first_key(head) == Some("sessionId")
+    in_chats_dir(path)
+        && head.top() == Some(Kind::Object)
+        && head.holds(ShapeKey::SessionId, Kind::String)
+        && (head.shape.is_none() || head.holds(ShapeKey::Messages, Kind::Array))
 }
 
 /// `gemini --resume <id>`.

@@ -101,6 +101,65 @@ fn identical_conversations_in_conflicting_imports_do_not_pick_an_asset() {
 }
 
 #[test]
+fn same_chatgpt_export_member_must_match_the_declared_attachment_size() {
+    use polylogue_store::assets::AttachmentState;
+
+    for (size, state) in [
+        (Some(10), AttachmentState::Unavailable),
+        (Some(3), AttachmentState::Available),
+        (None, AttachmentState::Available),
+    ] {
+        let w = ClaudeHome::new();
+        let directory = w.dir.path().join("export");
+        std::fs::create_dir(&directory).unwrap();
+        let mut data: serde_json::Value = serde_json::from_slice(&conversation()).unwrap();
+        if let Some(size) = size {
+            data[0]["mapping"]["node"]["message"]["content"]["parts"][0]["size_bytes"] =
+                size.into();
+        }
+        std::fs::write(
+            directory.join("conversations.json"),
+            serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(directory.join("file-Native.dat"), b"abc").unwrap();
+        let (mut engine, _lock) = engine(&w, 1024);
+        let report = engine.import(&[directory]).unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
+
+        let reader = engine.reads.reader().unwrap();
+        let id = message_id();
+        let resolution = reader.attachment(&id, 0, 0).unwrap();
+        assert_eq!(resolution.source.size, size);
+        assert_eq!(resolution.state, state);
+        if let Some(asset) = resolution.matches.first() {
+            assert_eq!(
+                reader.attachment_range(asset, 0..asset.size).unwrap(),
+                b"abc"
+            );
+        } else {
+            assert_eq!(state, AttachmentState::Unavailable);
+        }
+        let (message, shown) = reader.message_with_block_selection(&id).unwrap().unwrap();
+        let slots = polylogue_model::attachment_binding::attachment_slots(
+            &message.blocks,
+            &shown.block_ordinals,
+        );
+        let bindings = reader
+            .current_attachment_bindings(&id, shown.source_version, &slots)
+            .unwrap();
+        let [binding] = bindings.as_slice() else {
+            panic!("expected one attachment namespace: {bindings:?}");
+        };
+        assert_eq!(
+            binding.candidates.len(),
+            usize::from(state == AttachmentState::Available)
+        );
+    }
+}
+
+#[test]
 fn chatgpt_attachment_uses_only_compatible_current_export_sources() {
     use polylogue_store::assets::AttachmentState;
 

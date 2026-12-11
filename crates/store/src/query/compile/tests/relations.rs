@@ -78,6 +78,68 @@ fn groups_aggregate_original_rows_after_field_selection() {
 }
 
 #[test]
+fn session_model_groups_count_each_recorded_membership_once() {
+    let fixture = written(
+        [
+            ("a", &["alpha", "beta", "beta"][..]),
+            ("b", &["alpha"][..]),
+            ("c", &[][..]),
+        ]
+        .into_iter()
+        .map(|(id, models)| {
+            let session = format!("claude-code:{id}");
+            let mut messages = vec![plain(
+                &session,
+                &format!("claude-code:{id}-prompt"),
+                Role::User,
+                1000,
+            )];
+            for (i, model) in models.iter().enumerate() {
+                let mut response = plain(
+                    &session,
+                    &format!("claude-code:{id}-{i}"),
+                    Role::Assistant,
+                    2000 + i as i64,
+                );
+                response.model = Some((*model).into());
+                messages.push(response);
+            }
+            (session_of(&session), messages)
+        })
+        .collect(),
+    );
+    assert_eq!(
+        rows(&fixture, "sessions | group by model | count"),
+        [
+            json!({"model":"alpha", "count":2}),
+            json!({"model":null, "count":1}),
+            json!({"model":"beta", "count":1}),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &fixture,
+            "sessions where model:beta | group by model as used, model as again | count"
+        ),
+        [
+            json!({"used":"alpha", "again":"alpha", "count":1}),
+            json!({"used":"beta", "again":"beta", "count":1}),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &fixture,
+            "sessions | sort by id | group by model | first 1 | fields id"
+        ),
+        [json!({"id":"claude-code:a"}), json!({"id":"claude-code:c"})]
+    );
+    assert_eq!(
+        rows(&fixture, "sessions | group by repo | count"),
+        [json!({"repo":null, "count":3})]
+    );
+}
+
+#[test]
 fn a_grouped_row_count_reads_the_selected_relation_once() {
     let fixture = fixture();
     let query = "sessions | group by repo | count";
@@ -853,6 +915,20 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
     assert_eq!(
         rows(&fixture, "sessions | agg count(), sum(cost) as total"),
         [json!({"count":1, "total":2, "unknown_cost":0, "partial_cost":1})]
+    );
+    for projection in ["", "| fields cost", "| fields cost as n | fields n as cost"] {
+        assert_eq!(
+            rows(&fixture, &format!("sessions {projection} | agg sum(cost)")),
+            [json!({"sum_cost":2, "unknown_cost":0, "partial_cost":1})]
+        );
+    }
+    assert_eq!(
+        rows(&fixture, "sessions | fields cost as n | agg avg(n)"),
+        [json!({"avg_n":2, "unknown_n":0, "partial_n":1})]
+    );
+    assert_eq!(
+        rows(&fixture, "sessions | fields 3usd as cost | agg sum(cost)"),
+        [json!({"sum_cost":3, "unknown_cost":0})]
     );
     assert_eq!(
         rows(

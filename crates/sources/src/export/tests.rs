@@ -454,3 +454,32 @@ fn a_first_byte_that_only_starts_like_a_mark_is_malformed_input() {
     let result = scan(io::Cursor::new(b"\xEF\xBBx[1]".to_vec()), |_, _| Ok(()));
     assert!(matches!(result, Err(ScanError::Malformed(_))));
 }
+
+#[test]
+fn row_dump_propagates_an_io_failure_after_a_complete_line() {
+    struct Broken(&'static [u8]);
+    impl Read for Broken {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::Error::other("source unavailable"));
+            }
+            self.0.read(out)
+        }
+    }
+    impl io::Seek for Broken {
+        fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+            Err(io::Error::other("source cannot seek"))
+        }
+    }
+
+    let mut reader = BufReader::new(Broken(b"{}\n{\"t\":"));
+    let mut ranges = Vec::new();
+    let result = scan_row_dump(&mut reader, |range, _, _| {
+        ranges.push(range);
+        Ok(())
+    });
+    assert_eq!(ranges, [0..3]);
+    assert!(
+        matches!(result, Err(ScanError::Input(error)) if error.io_error_kind() == Some(io::ErrorKind::Other))
+    );
+}

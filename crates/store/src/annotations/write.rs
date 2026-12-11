@@ -11,6 +11,7 @@ use polylogue_model::{
     settings::SettingMode,
     user::{UserOutcome, UserRequest},
 };
+use std::collections::HashMap;
 
 type Hash<'a> = dyn Fn(&Reference) -> Result<Option<BlobHash>> + 'a;
 type QuoteOf<'a> = dyn Fn(&Reference) -> Result<Option<Quote>> + 'a;
@@ -209,6 +210,7 @@ fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Resu
 struct PreparedStatement {
     statement: NewAnnotation,
     unique: Option<authored::Unique>,
+    span_quotes: HashMap<Reference, Vec<String>>,
 }
 
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
@@ -384,12 +386,16 @@ fn accept(
                     LinkRole::Mentions | LinkRole::Cites | LinkRole::Embeds
                 )
             });
-            statement
-                .links
-                .extend(text_links.into_iter().map(|link| NewAnnotationLink {
+            let mut span_quotes = HashMap::new();
+            for link in text_links {
+                if matches!(link.reference, Reference::Span { .. }) && !link.quotes.is_empty() {
+                    span_quotes.insert(link.reference.clone(), link.quotes);
+                }
+                statement.links.push(NewAnnotationLink {
                     role: link.role,
                     reference: link.reference,
-                }));
+                });
+            }
             // A relation is a statement about the revision it relates to, so it
             // also points `about` it; "everything about X" is then one lookup.
             let relations: Vec<Reference> = statement
@@ -442,7 +448,11 @@ fn accept(
                 let id = authored::write_id(&request.id, index + 1, statements.len());
                 preview(conn, request, &id, &statement, counter)?;
             }
-            prepared.push(PreparedStatement { statement, unique });
+            prepared.push(PreparedStatement {
+                statement,
+                unique,
+                span_quotes,
+            });
         }
         Ok(prepared)
     })();
@@ -459,8 +469,7 @@ fn accept(
         },
     };
     let mut store = StoredLinks::new(conn)?;
-    let mut plan: Plan<'_, StoredLinks<'_>, NewAnnotation> =
-        Plan::new(request.id.clone(), prepared.len(), arrival, &mut store);
+    let mut plan = Plan::new(request.id.clone(), prepared.len(), arrival, &mut store);
     let mut first = None;
     let mut written = false;
     let mut parts = Vec::with_capacity(statements.len());
@@ -477,6 +486,7 @@ fn accept(
         PreparedStatement {
             mut statement,
             mut unique,
+            span_quotes,
         },
     ) in prepared.into_iter().enumerate()
     {
@@ -510,7 +520,7 @@ fn accept(
             kind: statement.kind.as_str().into(),
             key: statement.key.clone(),
             value: statement.value.clone(),
-            body: statement.clone(),
+            body: (statement.clone(), span_quotes),
             revises,
             withdraws,
             unique,
@@ -561,7 +571,7 @@ fn accept(
     }
     for record in &planned.records {
         let header = &record.header;
-        let statement = &record.body;
+        let (statement, span_quotes) = &record.body;
         let mut links = Vec::with_capacity(statement.links.len() + header.revises.len());
         for link in statement
             .links
@@ -581,13 +591,24 @@ fn accept(
             let recipient = statement.kind == AnnotationKind::Message
                 && role == LinkRole::About
                 && matches!(reference, Reference::Session(_));
+            let source_quote = quote(&reference)?;
+            if let LinkRole::Cites = role
+                && let Some(actual) = &source_quote
+                && let Some(quotes) = span_quotes.get(&reference)
+                && quotes.iter().any(|written| written != &actual.exact)
+            {
+                return Err(StoreError::Selection {
+                    code: polylogue_model::Code::BadValue,
+                    message: format!("the quotation does not match the text of {reference}"),
+                });
+            }
             links.push(AnnotationLink {
                 seen_hash: if role.uses_text_hash() && !recipient {
                     hash(&reference)?
                 } else {
                     None
                 },
-                quote: quote(&reference)?,
+                quote: source_quote,
                 role,
                 reference,
             });

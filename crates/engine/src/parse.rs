@@ -1120,7 +1120,7 @@ fn read_part(
             .map(|_| ())
             .map_err(|error| SettleError::Content(error.problem()))
         } else {
-            names.settle(&mut step.output)
+            names.settle_from(&mut step.output, range.from + step.start)
         };
         match settled {
             Ok(()) => {}

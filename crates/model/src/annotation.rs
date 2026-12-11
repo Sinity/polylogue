@@ -174,8 +174,7 @@ impl LinkRole {
     pub fn uses_text_hash(self) -> bool {
         self != Self::Withdraws
     }
-    /// A typed relation between annotations: the relating annotation is also
-    /// `about` the revision it relates to.
+    /// A typed relation: the relating annotation is also `about` its target.
     pub fn is_relation(self) -> bool {
         matches!(
             self,
@@ -188,7 +187,7 @@ impl LinkRole {
         )
     }
     pub fn requires_exact_annotation(self) -> bool {
-        self == Self::Revises || self.is_relation()
+        self == Self::Revises || (self.is_relation() && self != Self::RepliesTo)
     }
 }
 

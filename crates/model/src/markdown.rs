@@ -2,13 +2,13 @@
 //! the reference parser owns which destinations name archive records.
 use crate::{Reference, ReferenceError, annotation::LinkRole};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextLink {
     pub role: LinkRole,
     pub reference: Reference,
-    pub quote: Option<String>,
+    pub quotes: Vec<String>,
     pub form: Option<String>,
 }
 
@@ -79,9 +79,10 @@ struct Footnote {
 /// References in text order, with each role and reference occurring once.
 pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
     let mut output: Vec<TextLink> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut footnotes: Vec<Footnote> = Vec::new();
     let mut images = 0usize;
+    let mut link_depth = 0usize;
     let mut code_blocks = 0usize;
     for (event, range) in Parser::new_ext(source, Options::ENABLE_FOOTNOTES).into_offset_iter() {
         match event {
@@ -90,14 +91,16 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
             Event::Start(Tag::FootnoteDefinition(_)) => footnotes.push(Footnote::default()),
             Event::End(TagEnd::FootnoteDefinition) => {
                 let note = footnotes.pop().expect("balanced CommonMark footnotes");
-                let quote = note.quote.finish()?;
-                for index in note.citations {
-                    if quote.is_some() && matches!(output[index].reference, Reference::Message(_)) {
-                        return Err(TextError::NotBuilt {
-                            what: "citing a message by quote",
-                        });
+                if let Some(quote) = note.quote.finish()? {
+                    for index in note.citations {
+                        let citation = &mut output[index];
+                        if matches!(citation.reference, Reference::Message(_)) {
+                            return Err(TextError::NotBuilt {
+                                what: "citing a message by quote",
+                            });
+                        }
+                        citation.quotes.push(quote.clone());
                     }
-                    output[index].quote = quote.clone();
                 }
             }
             Event::Start(Tag::Image {
@@ -121,7 +124,7 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
                         TextLink {
                             role: LinkRole::Embeds,
                             reference,
-                            quote: None,
+                            quotes: Vec::new(),
                             form,
                         },
                     );
@@ -130,6 +133,7 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
             }
             Event::End(TagEnd::Image) => images -= 1,
             Event::Start(Tag::Link { dest_url, .. }) if code_blocks == 0 && images == 0 => {
+                link_depth += 1;
                 if let Some(reference) = destination(&dest_url)? {
                     let role = if footnotes.is_empty() {
                         LinkRole::Mentions
@@ -147,20 +151,23 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
                         TextLink {
                             role,
                             reference,
-                            quote: None,
+                            quotes: Vec::new(),
                             form: None,
                         },
                     );
-                    if let Some(note) = footnotes.last_mut()
-                        && let Some(index) = index
-                    {
+                    if let Some(note) = footnotes.last_mut() {
                         note.citations.push(index);
                     }
                 }
             }
+            Event::End(TagEnd::Link) if code_blocks == 0 && images == 0 => link_depth -= 1,
             Event::Text(text) | Event::Code(text) if code_blocks == 0 && images == 0 => {
                 if let Some(note) = footnotes.last_mut() {
-                    note.quote.push(&text, &source[range.clone()], range.start);
+                    if link_depth == 0 {
+                        note.quote.push(&text, &source[range.clone()], range.start);
+                    } else if note.quote.closing.is_some() && !note.quote.complete {
+                        note.quote.text.push_str(&text);
+                    }
                 }
             }
             Event::SoftBreak | Event::HardBreak if code_blocks == 0 && images == 0 => {
@@ -176,15 +183,16 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
 
 fn append(
     output: &mut Vec<TextLink>,
-    seen: &mut HashSet<(LinkRole, Reference)>,
+    seen: &mut HashMap<(LinkRole, Reference), usize>,
     link: TextLink,
-) -> Option<usize> {
-    if !seen.insert((link.role, link.reference.clone())) {
-        return None;
-    }
-    let index = output.len();
-    output.push(link);
-    Some(index)
+) -> usize {
+    *seen
+        .entry((link.role, link.reference.clone()))
+        .or_insert_with(|| {
+            let index = output.len();
+            output.push(link);
+            index
+        })
 }
 
 fn destination(written: &str) -> Result<Option<Reference>, TextError> {

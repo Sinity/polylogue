@@ -145,15 +145,22 @@ fn inline_bytes_are_stored_and_drive_files_keep_their_id() {
 }
 
 #[test]
-fn code_and_images_inside_parts_are_read() {
-    let bytes = prompt(vec![json!({"role": "model", "text": "plot", "parts": [
-        {"text": "plot"},
+fn prose_code_and_images_inside_parts_keep_source_order() {
+    let bytes = prompt(vec![
+        json!({"role": "model", "text": "aggregate text", "parts": [
+        {"text": "before "},
+        {"text": "plotting"},
         {"executableCode": {"language": "PYTHON", "code": "plot()"}},
         {"codeExecutionResult": {"outcome": "OUTCOME_FAILED", "output": "boom"}},
-        {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}}
-    ], "safetyRatings": [], "thoughtSignatures": ["s"], "isEdited": true})]);
+        {"text": "after plotting"},
+        {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}},
+        {"text": "after image"}
+    ], "safetyRatings": [], "thoughtSignatures": ["s"], "isEdited": true}),
+    ]);
     let step = parse("p", &bytes);
     let m = &step.output.messages[1].message;
+    assert_eq!(m.blocks.len(), 6);
+    assert!(matches!(&m.blocks[0], Block::Text { text } if text == "before plotting"));
     // A call is named after the message that makes it.
     let call = format!("{}:code1", m.id.native().as_str());
     assert!(matches!(&m.blocks[1], Block::ToolCall { call_id: Some(c), .. } if *c == call));
@@ -163,10 +170,12 @@ fn code_and_images_inside_parts_are_read() {
     ));
     assert_eq!(step.output.blobs.len(), 1);
     assert_eq!(step.output.blobs[0].bytes, b"hello");
+    assert!(matches!(&m.blocks[3], Block::Text { text } if text == "after plotting"));
     assert!(matches!(
-        &m.blocks[3],
+        &m.blocks[4],
         Block::Image(a) if a.blob == Some(polylogue_model::BlobHash::of(b"hello"))
     ));
+    assert!(matches!(&m.blocks[5], Block::Text { text } if text == "after image"));
     assert!(
         step.counts.unread_fields.is_empty(),
         "{:?}",

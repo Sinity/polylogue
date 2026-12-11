@@ -483,6 +483,28 @@ pub(crate) fn apply_resolving(
                 repeat: false,
             })
         }
+        UserWrite::ChatDecideConversation {
+            session,
+            provider,
+            approve,
+            by,
+            detail,
+        } => {
+            let action = crate::chat_actions::held_turn(tx, session, provider, at)?;
+            crate::chat_actions::record_decision(
+                tx,
+                &action.id,
+                *approve,
+                by,
+                detail.as_deref(),
+                seq,
+                r,
+            )?;
+            Ok(UserOutcome {
+                id: action.id,
+                repeat: false,
+            })
+        }
         UserWrite::ImportJobStart(new) => {
             let id = crate::import_jobs::start(tx, new, at, seq, &r.id)?;
             Ok(UserOutcome {

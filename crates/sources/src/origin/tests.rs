@@ -104,13 +104,14 @@ fn parser_versions_are_declared_names_and_numbers() {
     assert_eq!(
         by_name("codex").unwrap().parse_version(),
         format!(
-            "record-readers={},commands={},content-names={},export-reader={},origin-table={},codex={},hook-spool={},inline-bytes={}",
+            "record-readers={},commands={},content-names={},export-reader={},origin-table={},codex={},codex-rollout={},hook-spool={},inline-bytes={}",
             crate::parse::PART.version,
             polylogue_model::command::VERSION,
             crate::content_ids::PART.version,
             crate::export::PART.version,
             PART.version,
             crate::codex::PART.version,
+            crate::codex::ROLLOUT_PART.version,
             crate::hook_spool::PART.version,
             crate::inline_bytes::PART.version,
         )

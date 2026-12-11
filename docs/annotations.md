@@ -227,7 +227,7 @@ A uniform label over a query is one line:
 
 ### edit
 
-`edit TEXT` writes a new revision of each selected annotation with the new text, keeping kind, key and links unless `--key` changes the key; the link rows its text implies are rewritten with it. A stale base is refused for that row, naming the current revision; the other rows commit. The reply says `revision 3; earlier revisions kept`.
+`edit TEXT` writes a new revision with the new text and keeps the annotation's kind, other value fields, key and links. For example, editing a checked claim replaces its text and keeps its check and outcomes. An annotation without an editable text field is refused. Change a saved query with `save`. Use `--key` to change the key. Links implied by the text are updated from the new text. A stale base is refused for that row, naming the current revision; the other rows commit. The reply says `revision 3; earlier revisions kept`.
 
 `edit` with no text, on a terminal, opens the selection in your editor: one note as its text, several notes as one file with a marker each, a page as its working copy, a page name that does not exist as a new working copy. What you save is checked in when the editor exits ([page-working-copy.md](page-working-copy.md#editing-in-your-editor)). Off a terminal and over MCP, `edit` without text is refused with the `read --to` and `import` lines.
 

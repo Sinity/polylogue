@@ -188,6 +188,15 @@ pub enum UserWrite {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// Resolve a conversation's held turn when first accepting the answer.
+    ChatDecideConversation {
+        session: crate::SessionId,
+        provider: String,
+        approve: bool,
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     /// The operator starts an import job; the provider's job that has not
     /// ended is found instead of a second one.
     ImportJobStart(NewImportJob),
@@ -501,6 +510,25 @@ pub struct ChatAction {
 }
 
 impl ChatAction {
+    /// Why a fresh decision cannot be applied to a turn that is no longer held.
+    pub fn answer_conflict(&self) -> String {
+        let id = &self.id;
+        let Some(event) = self
+            .events
+            .iter()
+            .find(|e| matches!(e.kind.as_str(), "approved" | "declined"))
+        else {
+            return format!("the chat action {id} is not held for an answer");
+        };
+        let decision = if event.kind == "approved" {
+            "allowed"
+        } else {
+            "denied"
+        };
+        let by = event.by.as_deref().unwrap_or("someone");
+        format!("already_answered: the held turn {id} was {decision} by {by}")
+    }
+
     /// The state at `now`, and the instance holding an unexpired claim.
     pub fn status(&self, now: i64) -> (ChatStatus, Option<&str>) {
         chat_status(self.needs_approval, &self.events, now)

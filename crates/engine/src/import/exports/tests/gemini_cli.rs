@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn nested_and_reordered_gemini_transcripts_are_captured_and_imported() {
+    for live in [true, false] {
+        let w = ClaudeHome::new();
+        let base = if live { &w.home } else { w.dir.path() };
+        let chats = base.join(".gemini/tmp/project/chats");
+        let nested = chats.join("parent/child.json");
+        let flat = chats.join("session-flat.json");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(
+            &nested,
+            r#"{"sessionId":"child","kind":"subagent","messages":[{"id":"u1","type":"user","content":"nested question"}]}"#,
+        )
+        .unwrap();
+        // Put the session ID beyond the recognition prefix. Each session
+        // records its own message, with a distinct provider message ID.
+        fs::write(
+            &flat,
+            format!(
+                r#"{{"kind":"main","summary":"{}","messages":[{{"id":"u2","type":"user","content":"flat question"}}],"sessionId":"flat"}}"#,
+                "a".repeat(16 * 1024)
+            ),
+        )
+        .unwrap();
+        let (mut e, _lock) = engine(&w, 8);
+        if live {
+            let pass = e.run_until_idle().unwrap();
+            assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        } else {
+            let report = e.import(&[nested, flat]).unwrap();
+            assert!(report.refused.is_empty(), "{:?}", report.refused);
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+        }
+        let reader = e.reads.reader().unwrap();
+        for (id, kind, message, text) in [
+            (
+                "child",
+                polylogue_model::SessionKind::Subagent,
+                "u1",
+                "nested question",
+            ),
+            (
+                "flat",
+                polylogue_model::SessionKind::Main,
+                "u2",
+                "flat question",
+            ),
+        ] {
+            let sid = polylogue_model::SessionId::parse(&format!("gemini-cli:{id}")).unwrap();
+            assert_eq!(reader.session(&sid).unwrap().unwrap().kind, kind);
+            let rows = reader.messages(&sid, false).unwrap();
+            assert_eq!(rows.len(), 1, "{sid}, live={live}");
+            assert_eq!(rows[0].id.native().as_str(), message);
+            assert_eq!(rows[0].text(), text);
+        }
+    }
+}
+
+#[test]
 fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and_rebuild() {
     let w = ClaudeHome::new();
     let dir = w.home.join(".gemini/tmp/project/chats");
@@ -20,7 +78,6 @@ fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and
         if edited {
             messages.push(json!({"id":"u2","type":"user","content":"continue","timestamp":"2026-05-17T12:00:10Z"}));
         }
-        // Recognition's sessionId precedes messages; all other facts follow them.
         format!(
             "{{\"sessionId\":\"native-session\",\"messages\":{},\"summary\":\"{}\",\"directories\":[\"/synthetic/project\"],\"kind\":\"subagent\",\"startTime\":\"2026-05-17T12:00:00Z\",\"projectHash\":\"project-hash\"}}",
             serde_json::to_string(&messages).unwrap(),

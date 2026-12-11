@@ -1,7 +1,8 @@
 //! The Gemini app, from Google Takeout: `My Activity/Gemini Apps/
 //! MyActivity.html`, one activity cell per prompt. A cell reads
 //! `Prompted <prompt><br>[notes<br>]<date><br><response html>`; its caption
-//! names the conversation (`https://gemini.google.com/app/<id>`). `Used …`
+//! or an adjacent anchor names the conversation
+//! (`https://gemini.google.com/app/<id>`). `Used …`
 //! and `Created …` cells are other activity (a Gem, a canvas) and become
 //! events.
 //!
@@ -12,7 +13,7 @@
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 2);
 
 pub(crate) mod capture;
 mod stream;
@@ -48,7 +49,8 @@ pub(crate) struct GeminiApp {
 }
 
 const CELL: &str = "<div class=\"outer-cell";
-const BODY: &str = "mdl-typography--body-1\">";
+const BODY: &str = "mdl-typography--body-1";
+const CAPTION: &str = "mdl-typography--caption";
 const APP: &str = "https://gemini.google.com/app/";
 
 struct GeminiActivity {
@@ -248,15 +250,9 @@ fn message(
     }
 }
 
-/// One activity cell: the first body cell up to its closing `</div>`, and
-/// the caption's conversation link.
+/// One activity cell and its conversation link.
 fn entry(cell: &str) -> Option<GeminiActivity> {
-    let start = cell.find(BODY)? + BODY.len();
-    let body = &cell[start..];
-    let body = &body[..body.find("</div>").unwrap_or(body.len())];
-    // The conversation link is in the caption after the body, never in text
-    // the prompt or response quotes.
-    let caption = &cell[start + body.len()..];
+    let (body, conversation) = activity_content(cell)?;
     let segments: Vec<&str> = body.split("<br>").collect();
     let first = text_of(segments.first()?);
     let (verb, prompt) = match first.split_once([' ', '\u{a0}']) {
@@ -295,12 +291,6 @@ fn entry(cell: &str) -> Option<GeminiActivity> {
         .get(response_start..)
         .map(|r| html_text(&r.join("<br>")))
         .unwrap_or_default();
-    let conversation = caption.find(APP).map(|i| {
-        caption[i + APP.len()..]
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .collect::<String>()
-    });
     Some(GeminiActivity {
         verb,
         prompt,
@@ -309,7 +299,149 @@ fn entry(cell: &str) -> Option<GeminiActivity> {
         notes,
         files,
         response,
-        conversation: conversation.filter(|c| !c.is_empty()),
+        conversation: conversation.map(str::to_owned),
+    })
+}
+
+fn activity_content(cell: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0usize;
+    let mut divs = tags(cell).filter_map(|(range, tag)| {
+        let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+        let name = &tag[..name_end];
+        match name {
+            "div" => {
+                let nested = depth;
+                depth += 1;
+                Some((range, nested, Some(&tag[name_end..])))
+            }
+            "/div" => {
+                depth = depth.saturating_sub(1);
+                Some((range, depth, None))
+            }
+            _ => None,
+        }
+    });
+    let has_class = |attrs: Option<&str>, class| {
+        attrs
+            .and_then(|attrs| attribute(attrs, "class"))
+            .is_some_and(|value| value.split_ascii_whitespace().any(|word| word == class))
+    };
+    let (body, level, _) = divs.find(|(_, _, attrs)| has_class(*attrs, BODY))?;
+    let Some((end, _, _)) = divs.find(|(_, depth, attrs)| *depth == level && attrs.is_none())
+    else {
+        return Some((&cell[body.end..], None));
+    };
+    let body = &cell[body.end..end.start];
+    let caption = divs
+        .by_ref()
+        .take_while(|(_, depth, _)| *depth >= level)
+        .find(|(_, depth, attrs)| *depth == level && has_class(*attrs, CAPTION))
+        .and_then(|(caption, _, _)| {
+            let (end, _, _) = divs.find(|(_, depth, attrs)| *depth == level && attrs.is_none())?;
+            Some(&cell[caption.end..end.start])
+        })
+        .unwrap_or_default();
+    // Some exports put the conversation anchor directly after the body.
+    // Only the caption and those adjacent anchors can identify this turn.
+    let caption_ids = caption
+        .match_indices(APP)
+        .filter_map(|(at, _)| conversation_id(&caption[at..]));
+    let mut ids = adjacent_conversation_links(&cell[end.end..]).chain(caption_ids);
+    let conversation = ids.next().filter(|first| ids.all(|id| id == *first));
+    Some((body, conversation))
+}
+
+fn conversation_id(url: &str) -> Option<&str> {
+    let native = url.strip_prefix(APP)?;
+    let end = native
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(native.len());
+    (end > 0).then(|| &native[..end])
+}
+
+fn adjacent_conversation_links(tail: &str) -> impl Iterator<Item = &str> {
+    let mut cursor = 0;
+    let mut tags = tags(tail);
+    std::iter::from_fn(move || {
+        loop {
+            let (range, tag) = tags.next()?;
+            if !tail[cursor..range.start].trim().is_empty() {
+                return None;
+            }
+            cursor = range.end;
+            if tag.is_empty() {
+                continue;
+            }
+            let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            if &tag[..name_end] != "a" {
+                return None;
+            }
+            let (end, close) = tags.find(|(_, tag)| matches!(*tag, "/a" | "/div"))?;
+            if close != "/a" {
+                return None;
+            }
+            cursor = end.end;
+            if let Some(id) = attribute(&tag[name_end..], "href").and_then(conversation_id) {
+                return Some(id);
+            }
+        }
+    })
+}
+
+fn attribute<'a>(mut attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    while !attrs.trim_start().is_empty() {
+        attrs = attrs.trim_start();
+        let end = attrs
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(attrs.len());
+        let (name, rest) = attrs.split_at(end);
+        attrs = rest.trim_start();
+        let Some(value) = attrs.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        let (value, rest) = if matches!(quote, '"' | '\'') {
+            value[1..].split_once(quote)?
+        } else {
+            value.split_once(char::is_whitespace).unwrap_or((value, ""))
+        };
+        if name == wanted {
+            return Some(value);
+        }
+        attrs = rest;
+    }
+    None
+}
+
+/// Tags in a Takeout cell. A quoted attribute or comment can contain angle
+/// brackets without opening or closing an element.
+fn tags(html: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        let start = cursor + html[cursor..].find('<')?;
+        let content = &html[start + 1..];
+        let (end, tag) = if let Some(comment) = content.strip_prefix("!--") {
+            let len = comment.find("-->")? + 6;
+            (start + 1 + len, "")
+        } else {
+            let mut quote = None;
+            let end = content.bytes().position(|b| match quote {
+                Some(q) if b == q => {
+                    quote = None;
+                    false
+                }
+                Some(_) => false,
+                None if b == b'\'' || b == b'"' => {
+                    quote = Some(b);
+                    false
+                }
+                None => b == b'>',
+            })?;
+            (start + end + 2, &content[..end])
+        };
+        cursor = end;
+        Some((start..end, tag))
     })
 }
 
@@ -322,14 +454,10 @@ fn text_of(segment: &str) -> String {
 /// tags dropped.
 fn html_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&decode_entities(&rest[..lt]));
-        let Some(gt) = rest[lt..].find('>') else {
-            rest = &rest[lt..];
-            break;
-        };
-        let tag = rest[lt + 1..lt + gt].to_ascii_lowercase();
+    let mut cursor = 0;
+    for (range, tag) in tags(html) {
+        out.push_str(&decode_entities(&html[cursor..range.start]));
+        let tag = tag.to_ascii_lowercase();
         let name = tag
             .trim_start_matches('/')
             .split(|c: char| c.is_whitespace() || c == '/')
@@ -337,7 +465,7 @@ fn html_text(html: &str) -> String {
             .unwrap_or("");
         match (tag.starts_with('/'), name) {
             (false, "br")
-            | (true, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "tr") => {
+            | (true, "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "tr") => {
                 out.push('\n')
             }
             (false, "hr") => out.push_str("\n---\n"),
@@ -346,9 +474,9 @@ fn html_text(html: &str) -> String {
             (false, "td" | "th") => out.push_str(" | "),
             _ => {}
         }
-        rest = &rest[lt + gt + 1..];
+        cursor = range.end;
     }
-    out.push_str(&decode_entities(rest));
+    out.push_str(&decode_entities(&html[cursor..]));
     let mut cleaned = String::new();
     let mut blank = 0;
     for line in out.lines() {

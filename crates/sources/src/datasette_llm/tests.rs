@@ -70,3 +70,33 @@ fn captured_responses_keep_conversation_order_usage_and_row_ranges() {
     .unwrap();
     assert_eq!(original, rows[3]);
 }
+
+#[test]
+fn row_dump_keeps_responses_on_both_sides_of_a_malformed_line() {
+    let first = json!({"t":"responses", "k":["r1"], "r":{
+        "id":"r1", "conversation_id":"c1", "prompt":"first prompt"
+    }});
+    let second = json!({"t":"responses", "k":["r2"], "r":{
+        "id":"r2", "conversation_id":"c2", "prompt":"second prompt"
+    }});
+    let second = second.to_string();
+    let raw = format!("{first}\n{{bad json}}\n{second}");
+    for (input, unreadable) in [(&raw, 1), (&format!("{raw}\n{{\"t\":"), 2)] {
+        let parsed = crate::export::fixture::parse(
+            &mut open(Path::new("logs.db")).unwrap(),
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed.output.sessions.len(), 2);
+        assert_eq!(parsed.output.messages.len(), 2);
+        let later = &parsed.output.messages[1];
+        assert_eq!(parsed.output.messages[0].message.text(), "first prompt");
+        assert_eq!(later.message.text(), "second prompt");
+        assert_eq!(
+            input[later.offset as usize..later.end as usize].trim_end(),
+            second
+        );
+        assert_eq!(parsed.counts.records, 2 + unreadable);
+        assert_eq!(parsed.counts.unreadable.values().sum::<u64>(), unreadable);
+    }
+}

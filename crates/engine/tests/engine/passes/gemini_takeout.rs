@@ -6,6 +6,12 @@ fn cell(id: &str, body: &str) -> String {
     )
 }
 
+fn caption_cell(id: &str, body: &str) -> String {
+    format!(
+        r#"<div class="outer-cell mdl-cell"><div class="mdl-typography--body-1">{body}</div><div class="mdl-typography--caption"><a href="https://gemini.google.com/app/{id}">conversation</a></div></div>"#
+    )
+}
+
 #[test]
 fn takeout_cells_keep_interleaved_parents_and_events_after_a_rebuild() {
     let w = ClaudeHome::new();
@@ -27,13 +33,13 @@ fn takeout_cells_keep_interleaved_parents_and_events_after_a_rebuild() {
             "alpha",
             "Used&nbsp;a Gem<br>Jan 1, 2026, 10:01:30 AM UTC<br>",
         ),
-        cell(
+        caption_cell(
             "bravo",
-            "Prompted&nbsp;bravo first<br>Jan 1, 2026, 10:01:00 AM UTC<br><p>bravo reply1</p>",
+            "Prompted&nbsp;bravo first<br>Jan 1, 2026, 10:01:00 AM UTC<br><div>bravo reply1</div><p>quoted https://gemini.google.com/app/quoted99</p>",
         ),
         cell(
             "alpha",
-            "Prompted&nbsp;alpha first<br>Jan 1, 2026, 10:00:00 AM UTC<br><p>alpha reply1</p>",
+            "Prompted&nbsp;alpha first<br>Jan 1, 2026, 10:00:00 AM UTC<br><div>alpha reply1</div><p>quoted https://gemini.google.com/app/quoted99</p>",
         ),
         r#"<div class="outer-cell mdl-cell">missing body</div>"#.into(),
     ];
@@ -51,7 +57,7 @@ fn takeout_cells_keep_interleaved_parents_and_events_after_a_rebuild() {
                 rows.iter().map(Message::text).collect::<Vec<_>>(),
                 [
                     format!("{name} first"),
-                    format!("{name} reply1"),
+                    format!("{name} reply1\nquoted https://gemini.google.com/app/quoted99"),
                     format!("{name} later"),
                     format!("{name} reply2")
                 ]

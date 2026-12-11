@@ -176,6 +176,7 @@ fn view_url(
             "a read page needs a read step",
         ));
     };
+    let enters_context = view == View::Context && read.options.view != View::Context;
     read.options
         .set_view(view)
         .map_err(|error| Failure::new(FailureKind::BadRequest, error.to_string()))?;
@@ -187,6 +188,10 @@ fn view_url(
         read.options.around = None;
     } else if let Some(place) = place {
         read.options.from = Some(place.to_owned());
+    }
+    if enters_context {
+        // A neighborhood can include messages after the selected context anchor.
+        read.options.around = None;
     }
     read.cursor = None;
     let arguments = serde_json::to_value(rows)

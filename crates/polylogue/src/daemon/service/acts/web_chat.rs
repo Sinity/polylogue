@@ -5,7 +5,7 @@
 //! row that the browser extension claims and carries out
 //! ([`polylogue_store::chat_actions`]); its reply comes back as a capture.
 use super::super::browser as chat;
-use super::{Failure, error};
+use super::Failure;
 use crate::browser::actions::{self, ChatFile, ChatRequest};
 use crate::daemon::handler::Call;
 use crate::protocol::acts::Start;
@@ -13,7 +13,7 @@ use crate::protocol::browser::ChatAnswer;
 use command_surface::Answer;
 use polylogue_model::SessionId;
 use polylogue_model::authorship::Author;
-use polylogue_model::user::{ChatAction, ChatStatus, UserWrite};
+use polylogue_model::user::{ChatStatus, UserWrite};
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -36,26 +36,38 @@ pub(crate) fn send(
     text: &str,
     attach: &[String],
 ) -> Result<Answer<ChatAnswer>, Failure> {
-    let Some((provider, conversation)) = conversation(session) else {
-        return Err(Failure::bad_request(format!(
-            "{session} is not a web-chat conversation"
-        )));
-    };
+    let request = send_request(session, text)?;
     let attach: Vec<PathBuf> = attach.iter().map(PathBuf::from).collect();
-    queue(
-        call,
-        ChatRequest {
-            provider: provider.to_owned(),
-            conversation: Some(conversation),
-            project: None,
-            text: text.to_owned(),
-            model: None,
-            effort: None,
-            submit: true,
-        },
-        &attach,
-        true,
-    )
+    queue(call, request, &attach, true)
+}
+
+pub(crate) fn preview_send(
+    call: &Call<'_>,
+    session: &SessionId,
+    text: &str,
+    attach: &[String],
+) -> Result<(), Failure> {
+    let request = send_request(session, text)?;
+    let attach: Vec<PathBuf> = attach.iter().map(PathBuf::from).collect();
+    check_queue(call, &request, &attach).map(|_| ())
+}
+
+fn send_request(session: &SessionId, text: &str) -> Result<ChatRequest, Failure> {
+    let (provider, conversation) = chat_address(session)?;
+    Ok(ChatRequest {
+        provider: provider.to_owned(),
+        conversation: Some(conversation),
+        project: None,
+        text: text.to_owned(),
+        model: None,
+        effort: None,
+        submit: true,
+    })
+}
+
+fn chat_address(session: &SessionId) -> Result<(&'static str, String), Failure> {
+    conversation(session)
+        .ok_or_else(|| Failure::bad_request(format!("{session} is not a web-chat conversation")))
 }
 
 /// `start TEXT --in chatgpt`: a new conversation the extension drafts, or
@@ -96,32 +108,41 @@ fn queue(
     attach: &[PathBuf],
     held: bool,
 ) -> Result<Answer<ChatAnswer>, Failure> {
+    let files = check_queue(call, &request, attach)?;
+    let stored = chat::store_files(call.daemon, &files)?;
+    Ok(
+        match actions::new_action(call.request_id, &request, stored, held) {
+            Ok(new) => chat::chat_then_view(
+                call.daemon,
+                call.invocation,
+                UserWrite::ChatEnqueue(new),
+                None,
+            ),
+            Err(refusal) => super::super::browser_refusal(refusal),
+        },
+    )
+}
+
+fn check_queue(
+    call: &Call<'_>,
+    request: &ChatRequest,
+    attach: &[PathBuf],
+) -> Result<Vec<ChatFile>, Failure> {
     let reader = call.reader()?;
     let on = chat::enabled(call.invocation, &reader)?;
     drop(reader);
     if !on {
-        return Ok(error(
+        return Err(Failure::new(
             polylogue_model::Code::BrowserActionsOff,
             "chat actions are off; turn them on with `polylogue set browser.actions on`",
         ));
     }
-    let files = attach
+    actions::check_request(request)
+        .map_err(|refusal| Failure::new(refusal.0, refusal.0.as_str()))?;
+    attach
         .iter()
         .map(|path| read_file(&call.path(path, "attachment")?))
-        .collect::<Result<Vec<_>, _>>()?;
-    // Checked before any file is stored.
-    if let Err(refusal) = actions::new_action(call.request_id, &request, vec![], held) {
-        return Ok(super::super::browser_refusal(refusal));
-    }
-    let stored = chat::store_files(call.daemon, &files)?;
-    Ok(
-        match actions::new_action(call.request_id, &request, stored, held) {
-            Ok(new) => {
-                chat::chat_then_view(call.daemon, call.invocation, UserWrite::ChatEnqueue(new))
-            }
-            Err(refusal) => super::super::browser_refusal(refusal),
-        },
-    )
+        .collect()
 }
 
 /// A file attached to a turn, read on the daemon's host.
@@ -167,32 +188,50 @@ pub(crate) fn answer(
     value: &str,
     reason: Option<String>,
 ) -> Result<Answer<ChatAnswer>, Failure> {
-    let Some((provider, conversation)) = conversation(session) else {
-        return Err(Failure::bad_request(format!(
-            "{session} is not a web-chat conversation"
-        )));
+    let (provider, _) = chat_address(session)?;
+    let approve = check_answer(call, value)?;
+    Ok(chat::chat_then_view(
+        call.daemon,
+        call.invocation,
+        UserWrite::ChatDecideConversation {
+            session: session.clone(),
+            provider: provider.to_owned(),
+            approve,
+            by: call.invocation.authorship.author.to_string(),
+            detail: reason,
+        },
+        Some(call.request_id),
+    ))
+}
+
+pub(crate) fn preview_answer(
+    call: &Call<'_>,
+    session: &SessionId,
+    value: &str,
+) -> Result<(), Failure> {
+    let (provider, _) = chat_address(session)?;
+    check_answer(call, value)?;
+    call.reader()?
+        .held_chat_turn(session, provider, call.invocation.at.unix_ms())?;
+    Ok(())
+}
+
+fn check_answer(call: &Call<'_>, value: &str) -> Result<bool, Failure> {
+    let approve = match value {
+        "allow" => true,
+        "deny" => false,
+        other => {
+            return Err(Failure::bad_value(format!(
+                "a held turn is answered allow or deny, not {other:?}"
+            )));
+        }
     };
-    let now = call.invocation.at.unix_ms();
-    let actions = call.reader()?.chat_actions()?;
-    let of_session: Vec<&ChatAction> = actions
-        .iter()
-        .filter(|action| {
-            action.needs_approval
-                && action.request["provider"] == provider
-                && action.request["conversation"] == conversation.as_str()
-        })
-        .collect();
-    let held = of_session
-        .iter()
-        .find(|action| action.status(now).0 == ChatStatus::AwaitingApproval)
-        .or_else(|| of_session.last());
-    match held {
-        Some(action) => answer_action(call, &action.id, value, reason),
-        None => Ok(error(
-            polylogue_model::Code::Refused,
-            format!("{session} has no held turn to answer"),
-        )),
+    if call.caller.channel() == polylogue_model::authorship::Channel::Mcp {
+        return Err(Failure::refused(
+            "a held web chat turn is the operator's to answer: approve it in the browser or terminal",
+        ));
     }
+    Ok(approve)
 }
 
 /// The operator's answer to one held chat action, from `answer` or the
@@ -205,21 +244,7 @@ pub(crate) fn answer_action(
     value: &str,
     reason: Option<String>,
 ) -> Result<Answer<ChatAnswer>, Failure> {
-    let approve = match value {
-        "allow" => true,
-        "deny" => false,
-        other => {
-            return Err(Failure::bad_value(format!(
-                "a held turn is answered allow or deny, not {other:?}"
-            )));
-        }
-    };
-    if call.caller.channel() == polylogue_model::authorship::Channel::Mcp {
-        return Ok(error(
-            polylogue_model::Code::Refused,
-            "a held web chat turn is the operator's to answer: approve it in the browser or terminal",
-        ));
-    }
+    let approve = check_answer(call, value)?;
     let now = call.invocation.at.unix_ms();
     let Some(action) = call.reader()?.chat_action(id)? else {
         return Ok(super::super::browser_refusal(actions::ChatActionRefusal(
@@ -227,23 +252,7 @@ pub(crate) fn answer_action(
         )));
     };
     if action.status(now).0 != ChatStatus::AwaitingApproval {
-        let decided = action
-            .events
-            .iter()
-            .find(|event| matches!(event.kind.as_str(), "approved" | "declined"));
-        let message = match decided {
-            Some(event) => format!(
-                "already_answered: the held turn {id} was {} by {}",
-                if event.kind == "approved" {
-                    "allowed"
-                } else {
-                    "denied"
-                },
-                event.by.as_deref().unwrap_or("someone")
-            ),
-            None => format!("the chat action {id} is not held for an answer"),
-        };
-        return Ok(error(polylogue_model::Code::Conflict, message));
+        return Err(Failure::conflict(action.answer_conflict()));
     }
     Ok(chat::chat_then_view(
         call.daemon,
@@ -254,5 +263,6 @@ pub(crate) fn answer_action(
             by: call.invocation.authorship.author.to_string(),
             detail: reason,
         },
+        None,
     ))
 }
