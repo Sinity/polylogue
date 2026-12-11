@@ -19,7 +19,10 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 6);
+/// Rollout record interpretation, independent of the SQLite dump reader.
+pub const ROLLOUT_PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("codex-rollout", 1);
 
 mod fields;
 mod header;

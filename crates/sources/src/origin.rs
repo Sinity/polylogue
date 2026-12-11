@@ -770,6 +770,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: "codex",
         parts: parts!(
             crate::codex::PART,
+            crate::codex::ROLLOUT_PART,
             crate::hook_spool::PART,
             crate::inline_bytes::PART
         ),
