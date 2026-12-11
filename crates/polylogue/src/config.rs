@@ -861,6 +861,10 @@ impl Startup {
                 std::process::id(),
             )?,
             hook: crate::hook::Inputs {
+                capture_only: process
+                    .environment
+                    .get_os("POLYLOGUE_HOOK_CONTEXT")
+                    .is_some_and(|value| value == "off"),
                 kitty_pid: process
                     .environment
                     .get_os("KITTY_PID")
@@ -973,6 +977,7 @@ impl Startup {
             )
             .expect("empty service environment"),
             hook: crate::hook::Inputs {
+                capture_only: false,
                 kitty_pid: None,
                 kitty_window: None,
             },
