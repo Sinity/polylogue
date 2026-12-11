@@ -211,7 +211,8 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
     let path = super::super::tests::one_spool_file(dir.path());
     let bytes = std::fs::read(path).unwrap();
     let parsed =
-        polylogue_sources::parse::run(&HookSpool, &mut NoState::default(), &bytes, 0).unwrap();
+        polylogue_sources::parse::run(&HookSpool::default(), &mut NoState::default(), &bytes, 0)
+            .unwrap();
     let event = &parsed.output.events[0];
     assert_eq!(event.event.range, Some((0, bytes.len() as u64 - 1)));
     assert_eq!(
