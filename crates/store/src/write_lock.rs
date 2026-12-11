@@ -1,4 +1,4 @@
-//! The write lock: an OS file lock on `inputs.db`. A reader holds it shared
+//! The write lock: an OS lock on the `archive/` directory. A reader holds it shared
 //! while one statement starts its read, first on `index/index.db`, then on
 //! the archive and full-text files. Archive and full-text commits take
 //! the lock exclusively while becoming visible, and index installation
@@ -8,14 +8,16 @@
 //! commits without syncing, and [`commit`] syncs that file's log after
 //! releasing the lock, so a reader never waits for a disk sync. Index
 //! transactions take no lock. Search workers prepare their entries outside
-//! the lock and release it before checkpoints. The file is stable while
-//! open, so readers need no writable directory or extra lock file.
+//! the lock and release it before checkpoints. The directory inode survives
+//! replacement of any database and keeps this lock separate from SQLite's
+//! locks. Readers open it read-only, including on restored copies.
 use crate::paths::HomePaths;
 use crate::source::ArchiveSchema;
 use crate::{Archive, Result, StoreError};
 use std::cell::Cell;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::MetadataExt;
+use std::marker::PhantomData;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 type FileIdentity = (u64, u64);
@@ -27,18 +29,22 @@ fn identity(file: &File) -> std::io::Result<FileIdentity> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-/// The file the lock is taken on.
-fn lock_file(paths: &HomePaths) -> PathBuf {
-    paths.inputs_db()
+fn open_lock_directory(paths: &HomePaths) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(paths.archive_dir())
 }
 
 /// Held exclusively, as the module describes. While holding it, do not
 /// acquire a write lock on a database whose publisher may be waiting here.
-/// A second lock on the same thread refuses.
+/// A second lock on the same thread refuses. The guard stays on the thread
+/// whose lock state it clears on drop.
 #[must_use]
 pub(crate) struct WriteLock {
     key: FileIdentity,
     _file: File,
+    _thread: PhantomData<*mut ()>,
 }
 impl Drop for WriteLock {
     fn drop(&mut self) {
@@ -58,7 +64,7 @@ pub(crate) fn hold_with_wait(
     paths: &HomePaths,
     on_wait: impl FnOnce() -> Result<()>,
 ) -> Result<WriteLock> {
-    let file = OpenOptions::new().read(true).open(lock_file(paths))?;
+    let file = open_lock_directory(paths)?;
     let key = identity(&file)?;
     if HELD.with(|held| held.get().is_some()) {
         return Err(StoreError::internal(
@@ -77,7 +83,11 @@ pub(crate) fn hold_with_wait(
         Err(TryLockError::Error(error)) => return Err(error.into()),
     }
     HELD.with(|held| held.set(Some(key)));
-    Ok(WriteLock { key, _file: file })
+    Ok(WriteLock {
+        key,
+        _file: file,
+        _thread: PhantomData,
+    })
 }
 
 /// Commits a transaction of the writer of the archive file attached as
@@ -154,9 +164,7 @@ pub(crate) fn wait_shared(
     archive: &Archive,
     mut wait: impl FnMut() -> Result<()>,
 ) -> Result<Option<File>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .open(lock_file(&archive.paths))?;
+    let file = open_lock_directory(&archive.paths)?;
     let key = identity(&file)?;
     if HELD.with(|held| held.get() == Some(key)) {
         return Err(StoreError::internal(
