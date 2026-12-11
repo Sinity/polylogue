@@ -3,9 +3,13 @@
 
 #[path = "restore_hook_originals/maps.rs"]
 mod maps;
+#[path = "restore_hook_originals/selection.rs"]
+mod selection;
 
 use polylogue_store::Archive;
-use polylogue_store::archive::writer::{ArchiveWriter, HookOriginal};
+use polylogue_store::archive::writer::{
+    ArchiveWriter, HookCarrierSelection, HookCompaction, HookOriginal,
+};
 use std::error::Error;
 use std::path::Path;
 
@@ -16,8 +20,53 @@ fn main() -> Result<(), Box<dyn Error>> {
         [restore, maps, archive] if restore == "--restore" => {
             run(Path::new(maps), Some(Path::new(archive)))
         }
-        _ => Err("usage: restore_hook_originals --check MAPS | --restore MAPS ARCHIVE_HOME".into()),
+        [replace, maps, selection, archive] if replace == "--replace" => {
+            replace_compaction(Path::new(maps), Path::new(selection), Path::new(archive))
+        }
+        [select] if select == "--select" => selection::run(),
+        _ => Err("usage: restore_hook_originals --check MAPS | --restore MAPS ARCHIVE_HOME | --select | --replace MAPS CARRIER_SELECTION COPIED_ARCHIVE_HOME".into()),
     }
+}
+
+fn replace_compaction(maps: &Path, selection: &Path, root: &Path) -> Result<(), Box<dyn Error>> {
+    let (expected_inputs, expected_sightings) = maps::counts(maps)?;
+    let carriers: Vec<HookCarrierSelection> =
+        serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(selection)?))?;
+    let mut rows = maps::originals(maps)?;
+    let mut sightings = 0;
+    let mut complete = false;
+    let originals = std::iter::from_fn(move || {
+        if let Some(row) = rows.next() {
+            return Some(
+                row.map(|original| {
+                    sightings += original.observations.len();
+                    original
+                })
+                .map_err(|error| polylogue_store::StoreError::Invalid(error.to_string())),
+            );
+        }
+        if !std::mem::replace(&mut complete, true) && sightings != expected_sightings {
+            return Some(Err(polylogue_store::StoreError::Invalid(format!(
+                "map has {sightings} observations, expected {expected_sightings}"
+            ))));
+        }
+        None
+    });
+    if !Archive::at(root).paths().inputs_db().is_file() {
+        return Err(format!("{} has no input catalog", root.display()).into());
+    }
+    let (archive, _lock) = Archive::open_or_create(root)?;
+    let writer = ArchiveWriter::start(&archive, Default::default())?;
+    let committed = writer.sender().replace_hook_compaction(HookCompaction {
+        originals: Box::new(originals),
+        original_count: expected_inputs,
+        carriers,
+    })?;
+    println!(
+        "inputs commit {}: {:?}",
+        committed.position.inputs, committed.outcome
+    );
+    Ok(())
 }
 
 fn run(maps: &Path, target: Option<&Path>) -> Result<(), Box<dyn Error>> {

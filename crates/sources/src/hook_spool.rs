@@ -81,8 +81,20 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
+    open_archived(path, false, Default::default())
+}
+
+pub fn open_archived(
+    path: &Path,
+    historical_original: bool,
+    excluded: std::sync::Arc<[[u64; 2]]>,
+) -> Option<Parse> {
     let extension = path.extension()?.to_str()?;
-    let mut parser = HookSpool::default();
+    let mut parser = HookSpool {
+        historical_original,
+        excluded,
+        ..HookSpool::default()
+    };
     match extension {
         "json" | "jsonl" => parser.legacy = true,
         "ndjson" => {
@@ -128,6 +140,8 @@ fn legacy_provider(path: &Path) -> Option<&'static str> {
 pub struct HookSpool {
     legacy: bool,
     provider: Option<&'static str>,
+    historical_original: bool,
+    excluded: std::sync::Arc<[[u64; 2]]>,
 }
 
 static FIELDS: Fields = Fields::new(
@@ -252,6 +266,15 @@ impl Parser for HookSpool {
     ) -> RecordOutcome {
         let kind = self.kind(value);
         records.fields(&kind, value, &FIELDS);
+        let range = (record.offset, record.offset + record.bytes.len() as u64);
+        let before = self.excluded.partition_point(|[_, end]| *end <= range.0);
+        if self
+            .excluded
+            .get(before)
+            .is_some_and(|[start, end]| *start <= range.0 && range.1 <= *end)
+        {
+            return RecordOutcome::skipped("converted record replaced by original");
+        }
         if let Some(payload) = value.get("unreadable_payload") {
             return RecordOutcome::unreadable(
                 payload
@@ -305,7 +328,7 @@ impl Parser for HookSpool {
                 }
             }
         }
-        out.push_event({
+        let event = {
             let (at, time_accuracy) = crate::time::parts(at);
             Event {
                 session: Some(sid),
@@ -315,9 +338,14 @@ impl Parser for HookSpool {
                 at_precision: time_accuracy.precision,
                 at_until: time_accuracy.until,
                 after: None,
-                range: Some((record.offset, record.offset + record.bytes.len() as u64)),
+                range: Some(range),
                 data,
             }
+        };
+        out.events.push(polylogue_model::EventRow {
+            record_identity: self.historical_original
+                && !value.str("event_id").is_some_and(|id| !id.is_empty()),
+            ..event.into()
         });
         RecordOutcome::Used
     }

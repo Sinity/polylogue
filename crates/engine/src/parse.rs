@@ -19,6 +19,7 @@ use crate::{EngineError, has_parse, read};
 use polylogue_model::{ChainFailure, HasCause as _, Json};
 use polylogue_sources::chain_names::SettleError;
 use polylogue_sources::{OriginSpec, Parse};
+use polylogue_store::archive::writer::HookInterpretation;
 use polylogue_store::blobs::StoredChain;
 use polylogue_store::read::PendingChain;
 use polylogue_store::staging::{PreparedBatch, PreparedBytes};
@@ -35,6 +36,8 @@ use std::sync::mpsc::Receiver;
 pub(crate) struct Pending {
     pub input: InputKey,
     pub origin: &'static OriginSpec,
+    version: String,
+    hook: HookInterpretation,
     /// The recorded path selects the parser for the stored bytes.
     pub path: Option<PathBuf>,
     pub chain: i64,
@@ -83,11 +86,14 @@ impl Pending {
         };
         let export = matches!(parser, Some(Parse::Export(_)));
         let whole = parser.as_ref().is_some_and(Parse::is_document);
-        let reparse = from == 0 && has_rows(&pending.state, origin);
+        let version = pending.hook.version(&origin.parse_version()).into_owned();
+        let reparse = from == 0 && has_rows(&pending.state, &version);
         let left = pending.stored - from;
         Some(Self {
             input: input_key(pending.input, origin, pending.imported),
             origin,
+            version,
+            hook: pending.hook,
             reparse,
             // A document is read whole. A parse that keeps what its parts
             // made (an export its scan, a re-parse what it has staged)
@@ -140,8 +146,7 @@ impl Pending {
         }
         let state = reads.reader()?.chain_state(&self.input.id, self.chain)?;
         let resume = state.resume().filter(|_| {
-            state.parsed_to() == self.from
-                && state.version() == Some(self.origin.parse_version().as_str())
+            state.parsed_to() == self.from && state.version() == Some(self.version.as_str())
         });
         self.resume = resume.map(|resume| resume.0.clone().unwrap_or(Json::Null));
         Ok(self.resume.is_some())
@@ -171,6 +176,19 @@ impl Pending {
 
     fn parser(&self) -> Option<Parse> {
         let path = self.path();
+        match &self.hook {
+            HookInterpretation::Original => {
+                return polylogue_sources::hook_spool::open_archived(path, true, Default::default());
+            }
+            HookInterpretation::Carrier { excluded, .. } => {
+                return polylogue_sources::hook_spool::open_archived(
+                    path,
+                    false,
+                    Arc::clone(excluded),
+                );
+            }
+            HookInterpretation::Ordinary => {}
+        }
         (self.origin.open)(path).or_else(|| {
             self.origin
                 .is_row_dump(path)
@@ -659,12 +677,11 @@ impl<'p> ChainParse<'p> {
         if self.reached.at > 0 {
             // The parser goes on from what the chain's parse committed,
             // and its names from the rows that parse holds.
-            let version = chain.origin.parse_version();
             names = chain_names::open(
                 writer,
                 &chain.input.id,
                 chain.chain,
-                &version,
+                &chain.version,
                 self.reached.at,
             )?;
             if state.is_none() || names.is_none() {
@@ -786,7 +803,7 @@ impl<'p> ChainParse<'p> {
             }) if matches!(end, End::Done | End::Content { .. }) => {
                 let staged = time(TimedStage::Store, || {
                     if let End::Content { failure, .. } = &end {
-                        staged.part(failed(chain.origin, reached.at, failure.clone()))?;
+                        staged.part(failed(chain.version.clone(), reached.at, failure.clone()))?;
                     }
                     staged.end()
                 });
@@ -834,8 +851,13 @@ impl Records {
         if let Some(answer) = last.take() {
             committed(answer)?;
         }
-        let version = chain.origin.parse_version();
-        let names = chain_names::open(writer, &chain.input.id, chain.chain, &version, reached.at)?;
+        let names = chain_names::open(
+            writer,
+            &chain.input.id,
+            chain.chain,
+            &chain.version,
+            reached.at,
+        )?;
         self.names = Some(names.ok_or(Ended(End::Refused))?);
         Ok(())
     }
@@ -1060,7 +1082,7 @@ fn read_part(
             range.from..range.end,
             range.at_end,
         );
-        part.parse_version = chain.origin.parse_version();
+        part.parse_version = chain.version.clone();
         out.parts.push(part);
         return Ok((out, range.end));
     };
@@ -1115,7 +1137,7 @@ fn read_part(
         );
         part.order_from = parser.is_document().then_some(0);
         part.repeats_whole_conversations = step.repeats_whole_conversations;
-        part.parse_version = chain.origin.parse_version();
+        part.parse_version = chain.version.clone();
         out.parts.push(part);
     }
     *state = Some(carried);
@@ -1175,10 +1197,7 @@ fn unread_path(origin: &OriginSpec, path: &std::path::Path) -> Option<String> {
 /// replaces. A parse at the current version that holds no complete record
 /// yet (a first line still being written) has none: reading from the first
 /// byte goes on from it, where its state already stands.
-fn has_rows<Resume>(
-    state: &polylogue_model::chain::ChainState<Resume>,
-    origin: &OriginSpec,
-) -> bool {
+fn has_rows<Resume>(state: &polylogue_model::chain::ChainState<Resume>, expected: &str) -> bool {
     use polylogue_model::chain::ChainState;
     match state {
         ChainState::Unparsed => false,
@@ -1186,7 +1205,7 @@ fn has_rows<Resume>(
             version,
             parsed_to: 0,
             ..
-        } => *version != origin.parse_version(),
+        } => version != expected,
         _ => true,
     }
 }
@@ -1201,7 +1220,9 @@ fn record_failure(
     waits: Waits,
 ) -> polylogue_store::Result<Parts> {
     let mut batch = batch(chain);
-    batch.parse = vec![failed_part(chain.origin, at, failure)];
+    let mut part = failed(chain.version.clone(), at, failure);
+    part.prepare();
+    batch.parse = vec![part];
     writer.enqueue_group(
         vec![PreparedBatch {
             batch,
@@ -1220,7 +1241,7 @@ fn replace_with_failure(
 ) -> polylogue_store::Result<()> {
     let (mut staged, committed) =
         Replacement::of(writer, chain.input.clone(), chain.chain, chain.stored)?;
-    staged.part(failed(chain.origin, 0, failure))?;
+    staged.part(failed(chain.version.clone(), 0, failure))?;
     staged.end()?;
     committed
         .recv()
@@ -1231,16 +1252,16 @@ fn replace_with_failure(
 /// The record of a parse that failed at `at`: no rows, and the chain's
 /// parse stays where it was.
 pub(crate) fn failed_part(origin: &OriginSpec, at: u64, failure: ChainFailure) -> ParsePart {
-    let mut part = failed(origin, at, failure);
+    let mut part = failed(origin.parse_version(), at, failure);
     part.prepare();
     part
 }
 
 /// [`failed_part`] before its rows are packed, as a re-parse takes it.
-fn failed(origin: &OriginSpec, at: u64, failure: ChainFailure) -> ParsePart {
+fn failed(version: String, at: u64, failure: ChainFailure) -> ParsePart {
     let mut part = ParsePart::failed(at..at, failure);
     part.reset = false;
-    part.parse_version = origin.parse_version();
+    part.parse_version = version;
     part
 }
 

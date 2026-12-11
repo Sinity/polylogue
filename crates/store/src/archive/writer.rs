@@ -41,7 +41,10 @@ pub(crate) use after::declared_rows as declared_after_rows;
 pub mod agreement;
 pub(crate) mod captured;
 mod hook_originals;
-pub use hook_originals::HookOriginal;
+pub(crate) use hook_originals::hook_version;
+pub use hook_originals::{
+    HookCarrierSelection, HookCompaction, HookCompactionResult, HookInterpretation, HookOriginal,
+};
 mod dispatch;
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) use dispatch::DispatchPauses;
@@ -138,6 +141,8 @@ pub enum Group {
     },
     /// Historical immutable hook inputs, whose whole blobs are already stored.
     RestoredHookOriginals(Vec<HookOriginal>),
+    /// A complete original population and the exact carrier records it replaces.
+    ReplacedHookCompaction(HookCompaction),
     /// A request recorded by another archive, as its bundle states it, for
     /// the authored writer.
     RestoredRequest(Box<polylogue_model::authored::PreparedRequest>),
@@ -161,6 +166,7 @@ pub struct Committed<T> {
 pub enum Outcome {
     /// Where each captured batch's bytes are, in the order given.
     Stored(Vec<StoredInput>),
+    ReplacedHookCompaction(HookCompactionResult),
     Restored(UserOutcome),
 }
 
@@ -481,7 +487,9 @@ impl ArchiveSender {
 
     fn route(&self, group: Group, reply: Option<Reply>) -> Result<()> {
         match group {
-            Group::Captured { .. } | Group::RestoredHookOriginals(_) => {
+            Group::Captured { .. }
+            | Group::RestoredHookOriginals(_)
+            | Group::ReplacedHookCompaction(_) => {
                 self.send_capture(Capture::Commit(Box::new(group), reply))
             }
             Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
@@ -864,6 +872,7 @@ impl WriterThread {
                 Group::RestoredHookOriginals(originals) => {
                     format!("{} historical hook originals", originals.len())
                 }
+                Group::ReplacedHookCompaction(_) => "historical hook compaction".into(),
             };
             let result = match *group {
                 Group::Captured {
@@ -889,6 +898,12 @@ impl WriterThread {
                     .map(|committed| Committed {
                         position: committed.position,
                         outcome: Outcome::Stored(committed.outcome),
+                    }),
+                Group::ReplacedHookCompaction(replacement) => self
+                    .replace_hook_compaction(replacement)
+                    .map(|committed| Committed {
+                        position: committed.position,
+                        outcome: Outcome::ReplacedHookCompaction(committed.outcome),
                     }),
                 Group::RestoredAnnotation { fact, import } => self
                     .restore_annotation(*fact, import)

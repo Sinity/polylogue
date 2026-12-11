@@ -239,7 +239,19 @@ impl Engine {
             {
                 let input = &member.stored.input;
                 let state = reader.chain_state(input, member.stored.chain)?;
-                let facts = import_chain_facts(member.origin, &member.stored);
+                let mut facts = import_chain_facts(member.origin, &member.stored);
+                if member.origin.name == polylogue_sources::hook_spool::ORIGIN {
+                    facts.parser = Some(
+                        reader.hook_parse_version(
+                            input,
+                            member.stored.chain,
+                            facts
+                                .parser
+                                .as_deref()
+                                .expect("a parsed import has a version"),
+                        )?,
+                    );
+                }
                 let outcomes = state.counts();
                 if includes_import
                     && state.version() == facts.parser.as_deref()

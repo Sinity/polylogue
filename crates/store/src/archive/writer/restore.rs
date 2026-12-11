@@ -27,7 +27,9 @@ impl ArchiveSender {
 fn restored(committed: Committed<Outcome>) -> Result<UserOutcome> {
     match committed.outcome {
         Outcome::Restored(outcome) => Ok(outcome),
-        Outcome::Stored(_) => Err(StoreError::internal("a restoration stored inputs")),
+        _ => Err(StoreError::internal(
+            "a restoration did not store authored rows",
+        )),
     }
 }
 

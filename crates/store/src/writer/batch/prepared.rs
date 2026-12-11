@@ -359,7 +359,10 @@ impl ParsePart {
         let mut found = InputEvents::default();
         for row in &self.output.events {
             let event = &row.event;
-            if event.session.is_some() || row.id.is_some() || row.imported.is_some() {
+            if (event.session.is_some() && !row.record_identity)
+                || row.id.is_some()
+                || row.imported.is_some()
+            {
                 continue;
             }
             found.any = true;
@@ -380,7 +383,7 @@ impl ParsePart {
             .zip(&self.prepared.events)
             .map(|(row, packed)| {
                 let event = &row.event;
-                let occurrence = if event.session.is_none() {
+                let occurrence = if event.session.is_none() || row.record_identity {
                     let next = occurrences
                         .entry(event.range.unwrap_or_default())
                         .or_default();
@@ -400,7 +403,14 @@ impl ParsePart {
                 if let Some(identity) = &row.imported {
                     return Ok(identity.id.clone());
                 }
-                super::super::parses::event_id(input, chain, event, &packed.content_id, occurrence)
+                super::super::parses::event_id(
+                    input,
+                    chain,
+                    event,
+                    &packed.content_id,
+                    occurrence,
+                    row.record_identity,
+                )
             })
             .collect()
     }

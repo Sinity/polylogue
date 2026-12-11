@@ -37,6 +37,7 @@ fn expected(
         }),
         parse_from: 0,
         observed_at,
+        hook: Default::default(),
     }
 }
 

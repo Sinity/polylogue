@@ -10,6 +10,7 @@ use crate::input_rows::{
 use polylogue_model::BlobHash;
 use rusqlite::params;
 use std::collections::BTreeSet;
+use std::io::{Read as _, Seek as _, SeekFrom};
 
 const ORIGIN: &str = polylogue_sources::hook_spool::ORIGIN;
 
@@ -23,7 +24,116 @@ pub struct HookOriginal {
     pub observations: Vec<ObservationRow>,
 }
 
+/// Exact converted content and the complete record ranges replaced by
+/// readable originals. All ranges are half-open and include line endings.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookCarrierSelection {
+    pub input: BlobHash,
+    pub excluded_ranges: Vec<[u64; 2]>,
+}
+
+/// Prepared offline from the exact converter replay and native readings.
+/// Originals arrive in digest order and are read and admitted in one
+/// capture transaction with the selected carrier ranges.
+pub struct HookCompaction {
+    pub originals: Box<dyn Iterator<Item = Result<HookOriginal>> + Send>,
+    pub original_count: usize,
+    pub carriers: Vec<HookCarrierSelection>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HookCompactionResult {
+    pub originals_restored: usize,
+    pub originals_selected: usize,
+    pub carriers_selected: usize,
+}
+
+impl HookCarrierSelection {
+    fn insert(
+        &self,
+        tx: &Connection,
+        blobs: &crate::blobs::Blobs,
+        stop: &crate::cancellation::Cancellation,
+        published: i64,
+    ) -> Result<bool> {
+        let input = self.input.to_string();
+        let ranges = serde_json::to_string(&self.excluded_ranges)?;
+        if tx.scalar::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM inputs.hook_original_admission WHERE input=?1)",
+            [&input],
+        )? {
+            return Err(StoreError::Conflict(input));
+        }
+        let existing: Option<String> = tx.scalar_optional(
+            "SELECT excluded_ranges FROM inputs.hook_carrier_selection WHERE input=?1",
+            [&input],
+        )?;
+        if let Some(existing) = existing {
+            return if existing == ranges {
+                Ok(false)
+            } else {
+                Err(StoreError::Conflict(input))
+            };
+        }
+        let length: Option<u64> = tx.scalar_optional(
+            "SELECT r.length FROM inputs.input i
+             JOIN inputs.revision r ON r.input=i.id AND r.number=1 AND r.chain=1
+             JOIN inputs.extent e ON e.input=i.id AND e.chain=1 AND e.chain_offset=0
+             WHERE i.id=?1 AND i.origin=?2 AND r.kind='imported'
+               AND e.blob=?3 AND e.blob_offset=0 AND e.length=r.length
+               AND NOT EXISTS (SELECT 1 FROM inputs.revision x WHERE x.input=i.id AND x.number>1)",
+            params![input, ORIGIN, &self.input.0[..]],
+        )?;
+        let length = length.ok_or_else(|| StoreError::NotFound(format!("hook carrier {input}")))?;
+        let invalid = || StoreError::Invalid(format!("invalid excluded hook records for {input}"));
+        let mut last = 0;
+        let hash = hashed_blobs::Hash(self.input.0);
+        if self.excluded_ranges.is_empty() {
+            return Err(invalid());
+        }
+        let mut reader = blobs.read(&hash)?;
+        for &[start, end] in &self.excluded_ranges {
+            stop.check()?;
+            if start < last || start >= end || end > length {
+                return Err(invalid());
+            }
+            for boundary in [start, end] {
+                if boundary == 0 || boundary == length {
+                    continue;
+                }
+                reader.seek(SeekFrom::Start(boundary - 1))?;
+                let mut ending = [0];
+                reader.read_exact(&mut ending)?;
+                if ending != *b"\n" {
+                    return Err(invalid());
+                }
+            }
+            last = end;
+        }
+        tx.execute(
+            "INSERT INTO inputs.hook_carrier_selection VALUES (?1, ?2, ?3)",
+            params![input, ranges, published],
+        )?;
+        Ok(true)
+    }
+}
+
 impl ArchiveSender {
+    pub fn replace_hook_compaction(
+        &self,
+        replacement: HookCompaction,
+    ) -> Result<Committed<HookCompactionResult>> {
+        let committed = self.commit(Group::ReplacedHookCompaction(replacement))?;
+        let Outcome::ReplacedHookCompaction(outcome) = committed.outcome else {
+            return Err(StoreError::internal("unexpected hook compaction receipt"));
+        };
+        Ok(Committed {
+            position: committed.position,
+            outcome,
+        })
+    }
+
     /// Reattaches an atomic group of verified, already-stored original bodies.
     /// An exact retry has no effect. An occupied identity with different
     /// evidence refuses the group, leaving its contents untouched.
@@ -45,6 +155,86 @@ impl ArchiveSender {
 }
 
 impl WriterThread {
+    pub(super) fn replace_hook_compaction(
+        &mut self,
+        replacement: HookCompaction,
+    ) -> Result<Committed<HookCompactionResult>> {
+        let HookCompaction {
+            originals,
+            original_count,
+            carriers,
+        } = replacement;
+        if original_count == 0 || carriers.is_empty() {
+            return Err(StoreError::Invalid(
+                "empty hook compaction replacement".into(),
+            ));
+        }
+        let blobs = self.shared.location.blobs()?;
+        let tx = self.begin()?;
+        let acquisition = self.bump(&tx)?;
+        let mut published = acquisition;
+        let mut outcome = HookCompactionResult::default();
+        let mut selected = BTreeSet::new();
+        for carrier in carriers {
+            self.stop.check()?;
+            if !selected.insert(carrier.input) {
+                return Err(StoreError::Conflict(carrier.input.to_string()));
+            }
+            if carrier.insert(&tx, &blobs, &self.stop, acquisition)? {
+                outcome.carriers_selected += 1;
+            }
+        }
+        let mut last = None;
+        let mut seen = 0;
+        for original in originals {
+            self.stop.check()?;
+            let original = original?;
+            seen += 1;
+            let input = original.hash.to_string();
+            if seen > original_count || last.is_some_and(|hash| hash >= original.hash) {
+                return Err(StoreError::Invalid(format!(
+                    "unexpected hook original {input}"
+                )));
+            }
+            last = Some(original.hash);
+            if selected.contains(&original.hash)
+                || tx.scalar::<bool>(
+                    "SELECT EXISTS(SELECT 1 FROM inputs.hook_carrier_selection WHERE input=?1)",
+                    [&input],
+                )?
+            {
+                return Err(StoreError::Conflict(input));
+            }
+            if !original.verify(&tx, &blobs, &self.stop)? {
+                if published == acquisition && original.has_later_sightings() {
+                    published = self.bump(&tx)?;
+                }
+                original.insert(&tx, acquisition, published, &input)?;
+                outcome.originals_restored += 1;
+            }
+            outcome.originals_selected += tx
+                .prepare_cached(
+                    "INSERT INTO inputs.hook_original_admission VALUES (?1, ?2)
+                 ON CONFLICT (input) DO NOTHING",
+                )?
+                .execute(params![input, acquisition])?;
+        }
+        if seen != original_count {
+            return Err(StoreError::Invalid(
+                "incomplete hook original population".into(),
+            ));
+        }
+        if outcome == HookCompactionResult::default() {
+            tx.rollback()?;
+            return Ok(Committed {
+                position: self.position()?,
+                outcome,
+            });
+        }
+        let position = self.commit_capture(tx, published)?;
+        Ok(Committed { position, outcome })
+    }
+
     pub(super) fn restore_hook_originals(
         &mut self,
         originals: Vec<HookOriginal>,
@@ -55,19 +245,11 @@ impl WriterThread {
         for original in &originals {
             self.stop.check()?;
             let input = original.hash.to_string();
-            original.validate()?;
             if !seen.insert(original.hash) {
                 return Err(StoreError::Conflict(input));
             }
-            let already_stored = original.already_stored(&self.conn, &input)?;
+            let already_stored = original.verify(&self.conn, &blobs, &self.stop)?;
             let length = original.revision.length as u64;
-            if !already_stored {
-                blobs.verify_plain::<StoreError>(
-                    &hashed_blobs::Hash(original.hash.0),
-                    length,
-                    |_| self.stop.check(),
-                )?;
-            }
             stored.push(StoredInput {
                 input,
                 chain: 1,
@@ -109,6 +291,24 @@ impl WriterThread {
 }
 
 impl HookOriginal {
+    fn verify(
+        &self,
+        conn: &Connection,
+        blobs: &crate::blobs::Blobs,
+        stop: &crate::cancellation::Cancellation,
+    ) -> Result<bool> {
+        self.validate()?;
+        let already_stored = self.already_stored(conn, &self.hash.to_string())?;
+        if !already_stored {
+            blobs.verify_plain::<StoreError>(
+                &hashed_blobs::Hash(self.hash.0),
+                self.revision.length as u64,
+                |_| stop.check(),
+            )?;
+        }
+        Ok(already_stored)
+    }
+
     /// Checks the shape of the original mapping independently of a target archive.
     pub fn validate(&self) -> Result<()> {
         let input = self.hash.to_string();
@@ -279,4 +479,40 @@ fn observation_position(id: &str, input: &str) -> Option<(u64, u64)> {
     let commit = u64::from_str_radix(commit, 16).ok()?;
     let ordinal = u64::from_str_radix(ordinal, 16).ok()?;
     (commit > 0 && ordinal > 0).then_some((commit, ordinal))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HookInterpretation {
+    #[default]
+    Ordinary,
+    Original,
+    Carrier {
+        commit: i64,
+        excluded: std::sync::Arc<[[u64; 2]]>,
+    },
+}
+
+impl HookInterpretation {
+    pub fn version<'a>(&self, base: &'a str) -> std::borrow::Cow<'a, str> {
+        let (original, carrier) = match self {
+            Self::Ordinary => (false, None),
+            Self::Original => (true, None),
+            Self::Carrier { commit, .. } => (false, Some(*commit)),
+        };
+        hook_version(base, original, carrier)
+    }
+}
+
+pub(crate) fn hook_version(
+    base: &str,
+    original: bool,
+    carrier: Option<i64>,
+) -> std::borrow::Cow<'_, str> {
+    if original {
+        format!("{base},historical-hook=1").into()
+    } else if let Some(commit) = carrier {
+        format!("{base},hook-carrier-selection={commit}").into()
+    } else {
+        base.into()
+    }
 }
