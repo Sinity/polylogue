@@ -854,24 +854,26 @@ impl Drive {
     }
 }
 
-/// Number of prompt revisions whose bodies Drive declined to serve.
-pub fn undownloadable_revision_count(state: &Path) -> Option<usize> {
-    let cursor = load_cursor(&state.join("drive/ai-studio")).ok()?;
-    Some(
+/// Number of prompt revisions whose bodies Drive declined to serve, if this
+/// collector has recorded any revision coverage. Reading this never contacts Drive.
+pub fn revision_coverage(state: &Path) -> Result<Option<usize>, DriveError> {
+    Ok(read_cursor(&state.join("drive/ai-studio"))?.map(|cursor| {
         cursor
             .undownloadable_revisions
             .values()
             .map(BTreeMap::len)
-            .sum(),
-    )
+            .sum()
+    }))
 }
 
 fn load_cursor(spool: &Path) -> Result<Cursor, DriveError> {
+    Ok(read_cursor(spool)?.unwrap_or_default())
+}
+
+fn read_cursor(spool: &Path) -> Result<Option<Cursor>, DriveError> {
     let bytes = match std::fs::read(spool.join(STATE)) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Cursor::default());
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
@@ -880,14 +882,14 @@ fn load_cursor(spool: &Path) -> Result<Cursor, DriveError> {
     if state.version != 1 {
         return Err(invalid("unsupported Drive revision state version").into());
     }
-    Ok(Cursor {
+    Ok(Some(Cursor {
         accepted: state.accepted,
         modified: state.modified,
         attachments: state.attachments,
         undownloadable_revisions: state.undownloadable_revisions,
         change_token: state.change_token,
         folder: state.folder,
-    })
+    }))
 }
 
 /// The collector's saved cursor (`.revisions.json`).

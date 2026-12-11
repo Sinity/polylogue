@@ -1,4 +1,8 @@
 //! Status answer types shared by discovery, transports and rendering.
+mod sources;
+
+pub use sources::{DriveRevisions, SourceCoverage, SourceWalks};
+
 use command_surface::JsonSchema;
 use polylogue_render::duration;
 use serde::{Deserialize, Serialize};
@@ -140,6 +144,9 @@ pub struct Answer {
     /// and a complete current snapshot confirms no parsing, session
     /// details or search work is pending.
     pub caught_up: bool,
+    /// Evidence about the sources themselves, separate from stored archive totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SourceCoverage>,
     /// The work the daemon has not finished, each item with its count and
     /// time left; empty when caught up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -513,7 +520,7 @@ impl RunningSessions {
     }
 }
 
-/// Archive figures with capture summaries for the status reply.
+/// Figures for stored inputs and their index.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Store {
     /// Visible logical sessions with a transcript.
@@ -547,8 +554,6 @@ pub struct Store {
     pub search_pending_is_minimum: bool,
     /// Sessions whose titles, counts and transcript lines are not computed yet.
     pub summaries_pending: u64,
-    /// The latest confirmed full discovery walk from each source machine.
-    pub file_walks: Vec<MachineScan>,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<polylogue_store::index::file::IndexStart>,
@@ -584,41 +589,8 @@ impl IndexLog {
     }
 }
 
-/// The last scan on one machine.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct MachineScan {
-    pub machine: String,
-    pub observed_at: polylogue_model::Timestamp,
-    pub roots: Vec<Root>,
-}
-
-/// One watched root, with pattern counts only when requested.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Root {
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path_bytes: Option<Vec<u8>>,
-    pub status: polylogue_model::capture::Accessibility,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub collected: u64,
-    pub ignored: u64,
-    /// Matched by a location but not claimed by its origin; not stored.
-    pub declined: u64,
-    pub unrecognized: u64,
-    pub unreadable: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub entries: Vec<polylogue_model::capture::PatternFileCount>,
-}
-
 impl Store {
-    pub fn from_snapshot(
-        store: polylogue_store::Status,
-        details: bool,
-        errors: &[polylogue_model::Failure],
-        machine: &str,
-    ) -> Self {
-        use polylogue_model::capture::Classification;
+    pub fn from_snapshot(store: polylogue_store::Status, details: bool) -> Self {
         Self {
             sessions: store.sessions,
             sessions_physical: store.sessions_physical,
@@ -636,54 +608,6 @@ impl Store {
             search_pending_is_minimum: store.search_pending_is_minimum,
             summaries_pending: store.summaries_pending,
             index_log: IndexLog::of(&polylogue_store::writer::record()),
-            file_walks: store
-                .file_walks
-                .into_iter()
-                .map(|coverage| {
-                    let errors = if coverage.machine == machine {
-                        errors
-                    } else {
-                        &[]
-                    };
-                    MachineScan {
-                        machine: coverage.machine,
-                        observed_at: coverage.observed_at,
-                        roots: coverage
-                            .roots
-                            .into_iter()
-                            .map(|root| {
-                                let path = String::from_utf8_lossy(&root.path_bytes).into_owned();
-                                let count = |class| {
-                                    root.entries
-                                        .iter()
-                                        .filter(|entry| entry.class == class)
-                                        .map(|entry| entry.files)
-                                        .sum()
-                                };
-                                Root {
-                                    error: errors
-                                        .iter()
-                                        .find(|error| {
-                                            error.subject == format!("source root {path}")
-                                        })
-                                        .map(ToString::to_string),
-                                    path,
-                                    path_bytes: std::str::from_utf8(&root.path_bytes)
-                                        .is_err()
-                                        .then_some(root.path_bytes),
-                                    status: root.status,
-                                    collected: count(Classification::Collected),
-                                    ignored: count(Classification::Ignored),
-                                    declined: count(Classification::Declined),
-                                    unrecognized: count(Classification::Unrecognized),
-                                    unreadable: root.unavailable_paths.len(),
-                                    entries: if details { root.entries } else { Vec::new() },
-                                }
-                            })
-                            .collect(),
-                    }
-                })
-                .collect(),
             index_start: store.index_start,
         }
     }

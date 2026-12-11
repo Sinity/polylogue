@@ -68,6 +68,7 @@ fn answer() -> Answer {
         },
         changes: 0,
         caught_up: true,
+        sources: None,
         missing: Vec::new(),
         time_left: None,
         work: Vec::new(),

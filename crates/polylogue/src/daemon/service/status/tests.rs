@@ -779,6 +779,12 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let d = &runtime.daemon;
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
     let machine = "synthetic-walk";
+    let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
+    wait.deadline = command_surface::Deadline::None;
+    let before = crate::protocol::into_value(wait.answer(d)).unwrap();
+    assert_eq!(before["caught_up"], true, "{before}");
+    assert_eq!(before["sources"]["watching"], false);
+    assert_eq!(before["sources"]["walks"]["state"], "not_observed");
     d.writer()
         .coverage(FileWalk {
             version: 1,
@@ -792,6 +798,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
                         .map(|p| PatternFileCount {
                             class: Classification::Collected,
                             pattern: format!("pattern-{p}/**"),
+                            origin: (p == 0).then(|| "synthetic-origin".to_owned()),
                             reason: None,
                             files: 1,
                             bytes: 10,
@@ -803,11 +810,17 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
                 .collect(),
         })
         .unwrap();
-    let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
+    let mut wait = crate::test_daemon::Call::new(
+        "status",
+        serde_json::json!({"wait":"60s", "after_changes":before["changes"]}),
+    );
     wait.deadline = command_surface::Deadline::None;
     let caught_up = crate::protocol::into_value(wait.answer(d)).unwrap();
     assert_eq!(caught_up["caught_up"], true, "{caught_up}");
-    assert_eq!(caught_up["store"]["file_walks"][0]["machine"], machine);
+    assert_eq!(
+        caught_up["sources"]["walks"]["machines"][0]["machine"],
+        machine
+    );
     d.status.update(|status| {
         status.last_report.archive_write = polylogue_store::ArchiveWriteWork {
             blobs_prepared: 1,
@@ -848,17 +861,21 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         text.chars().count()
     );
     let value = default.value().unwrap();
-    let compact = &value["store"]["file_walks"][0];
+    let compact = &value["sources"]["walks"]["machines"][0];
     assert!(value["last_report"].get("archive_write").is_none());
     assert_eq!(compact["roots"][19]["path"], "/home/op/root-19");
     assert_eq!(compact["roots"][0]["collected"], 100);
+    assert_eq!(
+        compact["roots"][0]["origins"],
+        serde_json::json!(["synthetic-origin"])
+    );
     let details = request(true);
     let value = details.value().unwrap();
     assert_eq!(
         value["last_report"]["archive_write"]["decoded_bytes_prepared"],
         512
     );
-    let detailed = &value["store"]["file_walks"][0];
+    let detailed = &value["sources"]["walks"]["machines"][0];
     assert_eq!(
         detailed["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"
@@ -872,11 +889,40 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         .unwrap();
     store.unused = vec![("synthetic:field".into(), 2)];
     store.unused_fields = 1;
-    let compact = crate::protocol::status::Store::from_snapshot(store.clone(), false, &[], machine);
-    let detailed = crate::protocol::status::Store::from_snapshot(store, true, &[], machine);
+    let compact = crate::protocol::status::Store::from_snapshot(store.clone(), false);
+    let detailed = crate::protocol::status::Store::from_snapshot(store, true);
     assert!(compact.unused.is_empty());
     assert_eq!(compact.unused_fields, 1);
     assert_eq!(detailed.unused, [("synthetic:field".into(), 2)]);
+}
+
+#[test]
+fn unavailable_source_observation_leaves_a_settled_archive_readable() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join("archive");
+    // A directory in place of the optional file makes its read fail even
+    // under a privileged test user.
+    std::fs::create_dir_all(polylogue_store::Archive::at(&archive).paths().run_state()).unwrap();
+    let mut config = crate::test_daemon::engine_config(root.path().join("home"));
+    config.captures = false;
+    let runtime = crate::test_daemon::start_runtime(&archive, config).unwrap();
+    let d = &runtime.daemon;
+    let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
+    let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
+    wait.deadline = command_surface::Deadline::None;
+    let reply = wait.answer(d);
+    let command_surface::Outcome::Degraded { value, missing } = reply.outcome else {
+        panic!("expected an unavailable source observation: {reply:?}");
+    };
+    assert_eq!(value["caught_up"], true, "{value}");
+    assert_eq!(value["store"]["inputs"], 0);
+    assert!(value.get("totals_error").is_none());
+    assert_eq!(value["sources"]["walks"]["state"], "unavailable");
+    assert!(
+        missing
+            .iter()
+            .any(|reason| reason.starts_with("source walks:"))
+    );
 }
 
 #[test]
@@ -885,21 +931,20 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
     let d = &daemon.daemon;
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.notices = Err("synthetic notices read failed".into());
-    snapshot.store.as_mut().unwrap().file_walks =
-        [d.config.identity.machine.clone(), "other-machine".into()]
-            .into_iter()
-            .map(|machine| polylogue_model::capture::FileWalk {
-                version: 1,
-                machine,
-                observed_at: polylogue_model::Timestamp::from(d.clock.now()),
-                roots: vec![polylogue_model::capture::RootFileCounts {
-                    path_bytes: b"/home/op/root".to_vec(),
-                    status: polylogue_model::capture::Accessibility::Unavailable,
-                    entries: Vec::new(),
-                    unavailable_paths: Vec::new(),
-                }],
-            })
-            .collect();
+    snapshot.source_walks = Ok([d.config.identity.machine.clone(), "other-machine".into()]
+        .into_iter()
+        .map(|machine| polylogue_model::capture::FileWalk {
+            version: 1,
+            machine,
+            observed_at: polylogue_model::Timestamp::from(d.clock.now()),
+            roots: vec![polylogue_model::capture::RootFileCounts {
+                path_bytes: b"/home/op/root".to_vec(),
+                status: polylogue_model::capture::Accessibility::Unavailable,
+                entries: Vec::new(),
+                unavailable_paths: Vec::new(),
+            }],
+        })
+        .collect());
     *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|s| {
         s.last_report.errors = vec![polylogue_model::Failure::stated(
@@ -921,7 +966,11 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             "notices: synthetic notices read failed"
         ]
     );
-    let roots = value.store.unwrap().file_walks;
+    let crate::protocol::status::SourceWalks::Observed { machines: roots } =
+        value.sources.unwrap().walks
+    else {
+        panic!("expected observed roots");
+    };
     assert_eq!(
         roots[0].roots[0].error.as_deref(),
         Some("source root /home/op/root: permission denied")
@@ -964,7 +1013,9 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
             "{words}"
         );
         let value = result.value().unwrap();
-        let roots = value["store"]["file_walks"][0]["roots"].as_array().unwrap();
+        let roots = value["sources"]["walks"]["machines"][0]["roots"]
+            .as_array()
+            .unwrap();
         let observed = roots
             .iter()
             .find(|item| item["path"].as_str() == root.to_str())
@@ -1015,7 +1066,12 @@ fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
     request.deadline = command_surface::Deadline::None;
     let reply = request.answer(&daemon.daemon);
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
-    assert_eq!(reply.value().unwrap()["caught_up"], true, "{reply:?}");
+    let value = reply.value().unwrap();
+    assert_eq!(value["caught_up"], true, "{reply:?}");
+    assert_eq!(
+        value["sources"]["drive_revisions"],
+        serde_json::json!({"state":"observed", "undownloadable":2}),
+    );
     assert_eq!(
         reply
             .envelope

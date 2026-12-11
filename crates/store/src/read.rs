@@ -569,8 +569,6 @@ pub struct Status {
     /// Sessions whose summaries are pending: until they are folded, their
     /// messages and tool calls are missing from the totals.
     pub summaries_pending: u64,
-    /// The latest confirmed full discovery walk from each source machine.
-    pub file_walks: Vec<polylogue_model::capture::FileWalk>,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<crate::index::file::IndexStart>,
@@ -1807,7 +1805,6 @@ impl Reader<'_> {
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
-            file_walks: crate::run_state::walks(&self.archive().paths.run_state())?,
             index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }
