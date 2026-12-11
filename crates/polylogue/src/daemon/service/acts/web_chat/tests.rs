@@ -192,6 +192,87 @@ fn mcp_answer_on_held_turn_refused() {
     );
 }
 
+#[test]
+fn web_chat_answer_retry_keeps_the_original_turn() {
+    let d = daemon();
+    let session = "session:chatgpt:conv-9";
+    let first = send(&d, session, "first");
+    let second = send(&d, session, "second");
+    let answer = |id: &str, value: &str| {
+        Call::new(
+            "rows",
+            json!({"selection": session, "steps": [{"verb": "answer", "value": value}]}),
+        )
+        .authorship(operator())
+        .channel(Via::Cli)
+        .id(id)
+        .answer(&d.daemon)
+    };
+    let decided = |reply| match crate::test_answers::step(reply) {
+        crate::protocol::line::StepAnswer::Acted(replies) => {
+            serde_json::to_value(replies).unwrap()[0]["action"].clone()
+        }
+        other => panic!("expected an answer to a held turn, got {other:?}"),
+    };
+    let initial = decided(answer("same-answer", "deny"));
+    assert_eq!(initial["id"], first["id"]);
+    assert_eq!(initial["status"], "cancelled");
+    assert_eq!(decided(answer("same-answer", "deny")), initial);
+    let conflict = crate::test_answers::refusal(answer("same-answer", "allow"));
+    assert_eq!(conflict.code.as_deref(), Some("conflict"));
+    let next = action(&d, second["id"].as_str().unwrap());
+    assert_eq!(
+        next.status(0).0,
+        polylogue_model::user::ChatStatus::AwaitingApproval
+    );
+    assert_eq!(decided(answer("fresh-answer", "deny"))["id"], second["id"]);
+}
+
+#[test]
+fn web_chat_previews_check_eligibility_without_writing() {
+    let d = test_daemon::start("web chat previews");
+    let session = "session:chatgpt:conv-9";
+    let preview = |step: Value, via: Via| {
+        let line = crate::test_answers::ok(
+            Call::new(
+                "rows",
+                json!({"selection": session, "dry_run": true, "steps": [step]}),
+            )
+            .authorship(operator())
+            .channel(via)
+            .answer(&d.daemon),
+        );
+        line["reply"]["steps"][0]["outcome"]["would"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let send_step = json!({"verb": "send", "text": "preview only"});
+    let answer_step = json!({"verb": "answer", "value": "deny"});
+    assert!(preview(send_step.clone(), Via::Cli).contains("refused: browser_actions_off:"));
+    assert!(preview(answer_step.clone(), Via::Cli).contains("has no held turn to answer"));
+
+    d.set("browser.actions", "on");
+    assert!(preview(send_step, Via::Cli).contains("held for the operator's answer"));
+    assert!(
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .chat_actions()
+            .unwrap()
+            .is_empty()
+    );
+    let held = send(&d, session, "awaiting approval");
+    assert!(preview(answer_step.clone(), Via::Mcp).contains("is the operator's to answer"));
+    assert!(preview(answer_step, Via::Cli).ends_with("its held web chat turn"));
+    let still = action(&d, held["id"].as_str().unwrap());
+    assert_eq!(
+        still.status(0).0,
+        polylogue_model::user::ChatStatus::AwaitingApproval
+    );
+}
+
 fn start(d: &TestDaemon, arguments: Value, authorship: Authorship) -> Value {
     crate::test_answers::ok(
         Call::new("start", arguments)

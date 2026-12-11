@@ -45,17 +45,20 @@ pub(super) fn enabled(invocation: &Invocation, reader: &Reader<'_>) -> Result<bo
     }
 }
 
-/// Writes `write`; `None` when it found nothing to claim. Chat actions and
-/// import jobs carry their own retry keys, so each write gets a new
-/// request ID.
+/// Writes `write`; `None` when it found nothing to claim. Callers pass an
+/// ID when the writer's receipt owns the operation's retry identity.
 fn apply(
     d: &Daemon,
     invocation: &Invocation,
     write: UserWrite,
+    request_id: Option<&str>,
 ) -> Result<Option<UserOutcome>, Failure> {
     let writes = &d.writer();
     invocation.check_parent_lifetime()?;
-    let request = invocation.request(user_writes::new_request_id(), write);
+    let request = invocation.request(
+        request_id.map_or_else(user_writes::new_request_id, str::to_owned),
+        write,
+    );
     let result = writes
         .archive()
         .user(polylogue_store::writer::CheckedRequest {
@@ -76,8 +79,9 @@ pub(super) fn chat_then_view(
     d: &Daemon,
     invocation: &Invocation,
     write: UserWrite,
+    request_id: Option<&str>,
 ) -> Answer<protocol::ChatAnswer> {
-    let outcome = match apply(d, invocation, write) {
+    let outcome = match apply(d, invocation, write, request_id) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
@@ -93,10 +97,17 @@ pub(super) fn chat_then_view(
     };
     match reader.chat_action(&outcome.id) {
         Ok(Some(action)) => match actions::view(&action, invocation.at.unix_ms()) {
-            Ok(action) => Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
-                enabled: None,
-                action: Some(Box::new(action)),
-            })),
+            Ok(action) => {
+                let answer = Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
+                    enabled: None,
+                    action: Some(Box::new(action)),
+                }));
+                if outcome.repeat && request_id.is_some() {
+                    answer.with_note("repeats the decision this request ID already recorded")
+                } else {
+                    answer
+                }
+            }
             Err(error) => unreadable_request(&error).answer(),
         },
         Ok(None) => browser_refusal(actions::ChatActionRefusal(
@@ -111,7 +122,7 @@ fn import_job_then_view(
     invocation: &Invocation,
     write: UserWrite,
 ) -> Answer<protocol::ImportJobAnswer> {
-    let outcome = match apply(d, invocation, write) {
+    let outcome = match apply(d, invocation, write, None) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ImportJobAnswer::Current(
@@ -344,6 +355,7 @@ browser!(
             call.daemon,
             call.invocation,
             UserWrite::ChatClaim { by: a.by },
+            None,
         )
     }
 );
@@ -367,6 +379,7 @@ browser!(
                 detail: update.detail,
                 receipt: update.receipt,
             },
+            None,
         )
     }
 );

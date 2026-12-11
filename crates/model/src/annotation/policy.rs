@@ -116,7 +116,9 @@ pub fn validate_links<'a>(
                 reference: reference.clone(),
             });
         }
-        let valid = if role.requires_exact_annotation() {
+        let valid = if role == LinkRole::RepliesTo {
+            matches!(reference, Reference::Delivery(_)) || exact_annotation(reference)
+        } else if role.requires_exact_annotation() {
             exact_annotation(reference)
         } else {
             match role {

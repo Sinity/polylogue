@@ -71,6 +71,16 @@ impl Reader<'_> {
         read(self.conn()?, id)
     }
 
+    /// The held turn a new answer would decide.
+    pub fn held_chat_turn(
+        &self,
+        session: &polylogue_model::SessionId,
+        provider: &str,
+        at: i64,
+    ) -> Result<ChatAction> {
+        held_turn(self.conn()?, session, provider, at)
+    }
+
     /// A chat action attachment's bytes, checked against their hash.
     pub fn chat_attachment(
         &self,
@@ -378,7 +388,48 @@ pub(crate) fn report(tx: &Connection, report: ChatEventReport<'_>) -> Result<()>
     )
 }
 
-/// The operator's approval or refusal of a held submit.
+/// Choose the oldest pending hold. If the conversation has only answered
+/// holds, the latest one explains why the new answer cannot be taken.
+pub(crate) fn held_turn(
+    conn: &Connection,
+    session: &polylogue_model::SessionId,
+    provider: &str,
+    at: i64,
+) -> Result<ChatAction> {
+    let mut query = conn.prepare_cached(
+        "SELECT id FROM authored.chat_action
+         WHERE needs_approval AND json_extract(request_json, '$.provider') = ?1
+           AND json_extract(request_json, '$.conversation') = ?2
+         ORDER BY created_at, id",
+    )?;
+    let ids = query.query_map(params![provider, session.native().to_string()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut latest = None;
+    for id in ids {
+        let id = id?;
+        let action = read(conn, &id)?.ok_or_else(|| refused("unknown_chat_action"))?;
+        if action.status(at).0 == ChatStatus::AwaitingApproval {
+            return Ok(action);
+        }
+        latest = Some(action);
+    }
+    let (code, message) = match latest {
+        Some(action) => (polylogue_model::Code::Conflict, action.answer_conflict()),
+        None => (
+            polylogue_model::Code::Refused,
+            format!("{session} has no held turn to answer"),
+        ),
+    };
+    Err(StoreError::Failed(polylogue_model::Failure::stated(
+        "",
+        polylogue_model::Cause::Request,
+        code,
+        message,
+    )))
+}
+
+/// The operator's approval or refusal of an exact held submit.
 pub(crate) fn decide(
     tx: &Connection,
     id: &str,
@@ -393,6 +444,18 @@ pub(crate) fn decide(
     if action.status(at).0 != ChatStatus::AwaitingApproval {
         return Err(refused("not_awaiting_approval"));
     }
+    record_decision(tx, id, approve, by, detail, seq, request)
+}
+
+pub(crate) fn record_decision(
+    tx: &Connection,
+    id: &str,
+    approve: bool,
+    by: &str,
+    detail: Option<&str>,
+    seq: i64,
+    request: &polylogue_model::user::UserRequest,
+) -> Result<()> {
     let (kind, phase) = if approve {
         ("approved", "queued")
     } else {
@@ -401,7 +464,15 @@ pub(crate) fn decide(
     insert_event(
         tx,
         id,
-        &event(&request.id, at, kind, phase, detail, Some(by), None),
+        &event(
+            &request.id,
+            request.at.unix_ms(),
+            kind,
+            phase,
+            detail,
+            Some(by),
+            None,
+        ),
         seq,
     )
 }
