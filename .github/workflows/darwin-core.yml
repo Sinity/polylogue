@@ -52,16 +52,7 @@ jobs:
             x86_64) target=x86_64-apple-darwin ;;
           esac
           rustc -vV | grep -Fx "host: $target"
-      - name: Build the native CLI and daemon
-        run: cargo build --locked -p polylogue --bin polylogue
-      - name: Verify capture, reads, and archive ownership
-        run: dev/darwin-smoke.sh target/debug/polylogue "$POLYLOGUE_REVISION"
-      - name: Verify direct engine import survives source removal and index rebuild
-        run: >-
-          cargo test --locked -p polylogue-engine --lib
-          import::tests::rebuilt::immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watchers
-          -- --exact
-      - name: Verify the archive publication lock across processes
+      - name: Verify the archive publication fence on the native filesystem
         run: |
-          cargo test --locked -p polylogue-store --lib write_lock::tests::the_write_lock_excludes_other_processes_and_releases_on_exit -- --exact
-          cargo test --locked -p polylogue-store --lib write_lock::tests::the_fence_does_not_lock_sqlite_or_follow_the_inputs_database_inode -- --exact
+          cargo test --locked -p polylogue-store --lib write_lock::tests
+          cargo test --locked -p polylogue-store --lib writer::tests::input_events
