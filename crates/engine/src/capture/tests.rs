@@ -138,12 +138,18 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     );
     assert_eq!(report.packages[0].original, Some(digest));
     #[cfg(feature = "faults")]
-    assert_eq!(report.already_stored, [copy.clone()]);
+    assert_eq!(
+        report.already_stored.as_slice(),
+        std::slice::from_ref(&copy)
+    );
 
     let imported = home.read(|r| r.last_source_observation(selector("gemini-cli", &copy)));
     assert_eq!(imported.as_ref().unwrap().0, digest.to_string());
     let repeated = engine.import(std::slice::from_ref(&copy)).unwrap();
-    assert_eq!(repeated.already_stored, [copy.clone()]);
+    assert_eq!(
+        repeated.already_stored.as_slice(),
+        std::slice::from_ref(&copy)
+    );
     let conflict = engine
         .import_with_options(
             std::slice::from_ref(&copy),

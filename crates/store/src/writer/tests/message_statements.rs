@@ -233,7 +233,10 @@ fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
     let branch_credit = json!({
         "input":"branch-capture", "source_start":20, "source_length":5, "model_source":"original-capture"
     });
-    assert_eq!(provenance(&before), [branch_credit.clone()]);
+    assert_eq!(
+        provenance(&before).as_slice(),
+        std::slice::from_ref(&branch_credit)
+    );
     let mut branch_without_shared = first;
     branch_without_shared.parse[0].output.messages.clear();
     replace(&w, branch_without_shared);
