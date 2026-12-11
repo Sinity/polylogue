@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn handoff_file_is_unlinked_and_starts_at_the_first_byte() {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    #[cfg(not(target_os = "linux"))]
+    let directory = tempfile::tempdir().unwrap();
+    let relaunch = Relaunch {
+        #[cfg(not(target_os = "linux"))]
+        scratch: Some(directory.path().join("runtime")),
+        ..Relaunch::default()
+    };
+    let pending_input = vec![b'x'; 128 * 1024];
+    let mut file = prepare_handoff(&relaunch, &pending_input).unwrap();
+    assert_eq!(file.metadata().unwrap().nlink(), 0);
+    assert!(
+        rustix::io::fcntl_getfd(&file)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    let mut inherited_input = Vec::new();
+    file.read_to_end(&mut inherited_input).unwrap();
+    assert_eq!(inherited_input, pending_input);
+}
+
 /// What a relaunched process reads first continues the session: the
 /// client's initialize under the relaunch id, `initialized`, the requests
 /// not answered in arrival order, then the bytes of a line not yet ended.
@@ -64,6 +89,8 @@ fn the_target_is_found_on_path_and_must_be_executable() {
         path: Some(std::env::join_paths(path).unwrap()),
         handoff: None,
         relaunched: false,
+        #[cfg(not(target_os = "linux"))]
+        scratch: None,
     };
     // Not executable yet.
     assert_eq!(relaunch(&[&empty, &bin], None).target(), None);
