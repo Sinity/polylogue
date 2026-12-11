@@ -28,9 +28,12 @@
 //! accounts for that line as unreadable without inventing a session event.
 
 use polylogue_model::JsonExt;
-/// The part of the parsers this module versions: raise its number when a
-/// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
+/// Shared kind-name normalization, also used by Codex's rollout reader.
+/// Keep the published part name so unchanged Codex readings stay current.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 2);
+/// Hook-file framing and envelope interpretation, used only by the spool reader.
+pub const ENVELOPE_PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("hook-envelope", 1);
 
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;

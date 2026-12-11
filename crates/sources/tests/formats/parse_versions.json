@@ -48,7 +48,7 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,hook-spool=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,hook-spool=2,inline-bytes=1",
     "31b1e08df9f4a5adfbe7ef2bbaadbf6d6c62e01de7136b2013a29f832332a1f0"
   ],
   "codex-cloud": [
@@ -56,7 +56,7 @@
     "767cb3a07f133a813a21bff568ccf4bb6b0c6d2d4ca0be0dffe8e5ad85c016fd"
   ],
   "codex-database": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,codex-database=1,hook-spool=3,row-dump=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,codex-database=1,hook-spool=2,row-dump=1,inline-bytes=1",
     "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
   ],
   "direct-llm-api": [
@@ -88,7 +88,7 @@
     "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
   ],
   "hook-spool": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hook-spool=3",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hook-spool=2,hook-envelope=1",
     "d82ab1c3251ced5009f805d099b484013baf2579e01074f99ed9f067471499c2"
   ],
   "llm": [
