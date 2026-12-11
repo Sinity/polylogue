@@ -339,8 +339,8 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
 
 /// Exact accepted positions can be presented without an executable program.
 enum ReadSelection<'a> {
-    Query(Box<PreparedSelection<'a>>),
-    Fixed(FixedSelection<'a>),
+    Query(&'a PreparedSelection<'a>),
+    Fixed(&'a FixedSelection<'a>),
 }
 
 impl ReadSelection<'_> {
@@ -426,23 +426,30 @@ fn prepared<T>(
 ) -> Result<T, Error> {
     services.compiled(reader, operation, &reading.target, |compile| {
         polylogue_store::read::limit::ReadLimit::set_stage("read preparation");
-        let mut selection = match reading.references.as_deref() {
-            Some([reference]) => ReadSelection::Query(Box::new(
-                reader.prepare_selection(&reference.to_string(), &compile.options)?,
-            )),
-            Some(references) => ReadSelection::Fixed(reader.prepare_fixed_selection(
-                &reading.target,
-                references,
-                &compile.options,
-                reading.accepted_question.as_ref(),
-            )?),
-            None => ReadSelection::Query(Box::new(
-                reader.prepare_selection(&reading.target, &compile.options)?,
-            )),
-        };
-        let similarity = match &mut selection {
-            ReadSelection::Query(selection) => selection.ranking(reader, Some(compile.near))?,
-            ReadSelection::Fixed(_) => None,
+        let mut query;
+        let fixed;
+        let (selection, similarity) = match reading.references.as_deref() {
+            Some(references) if references.len() != 1 => {
+                fixed = reader.prepare_fixed_selection(
+                    &reading.target,
+                    references,
+                    &compile.options,
+                    reading.accepted_question.as_ref(),
+                )?;
+                (ReadSelection::Fixed(&fixed), None)
+            }
+            references => {
+                let direct;
+                let target = if let Some([reference]) = references {
+                    direct = reference.to_string();
+                    &direct
+                } else {
+                    &reading.target
+                };
+                query = reader.prepare_selection(target, &compile.options)?;
+                let similarity = query.ranking(reader, Some(compile.near))?;
+                (ReadSelection::Query(&query), similarity)
+            }
         };
         let program = selection.query().map(PreparedSelection::program);
         let near = |_: &str| {
@@ -772,9 +779,8 @@ fn record_addressed_page(
     }
     let target = reference.to_string();
     services.compiled(reader, operation, &target, |compile| {
-        let selection = ReadSelection::Query(Box::new(
-            reader.prepare_selection(&target, &compile.options)?,
-        ));
+        let query = reader.prepare_selection(&target, &compile.options)?;
+        let selection = ReadSelection::Query(&query);
         record_compiled(
             reader,
             services,
