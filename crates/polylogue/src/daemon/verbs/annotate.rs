@@ -413,7 +413,9 @@ pub(super) fn write_once(
     let committed =
         |reader: &polylogue_store::Reader<'_>| match accepted_line.receipt(reader, call)? {
             Some((previous, receipt)) if kind.matches(&previous) => Ok(Some(receipt)),
-            Some(_) => Err(polylogue_store::StoreError::Conflict(call.request_id.into()).into()),
+            Some(_) => Err(Failure::from(polylogue_store::StoreError::Conflict(
+                call.request_id.into(),
+            ))),
             None => Ok(None),
         };
     let reply = |receipt| {
