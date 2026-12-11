@@ -593,22 +593,14 @@ fn accept(
                 && matches!(reference, Reference::Session(_));
             let source_quote = quote(&reference)?;
             if let LinkRole::Cites = role
+                && let Some(actual) = &source_quote
                 && let Some(quotes) = span_quotes.get(&reference)
+                && quotes.iter().any(|written| written != &actual.exact)
             {
-                let actual =
-                    source_quote
-                        .as_ref()
-                        .ok_or_else(|| StoreError::ReferenceUnavailable {
-                            reference: reference.to_string(),
-                            reason: "the cited span has no text to verify the quotation against"
-                                .into(),
-                        })?;
-                if quotes.iter().any(|written| written != &actual.exact) {
-                    return Err(StoreError::Selection {
-                        code: polylogue_model::Code::BadValue,
-                        message: format!("the quotation does not match the text of {reference}"),
-                    });
-                }
+                return Err(StoreError::Selection {
+                    code: polylogue_model::Code::BadValue,
+                    message: format!("the quotation does not match the text of {reference}"),
+                });
             }
             links.push(AnnotationLink {
                 seen_hash: if role.uses_text_hash() && !recipient {

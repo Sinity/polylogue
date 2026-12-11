@@ -54,7 +54,7 @@ fn selected(reader: &crate::Reader<'_>, text: &str) -> Vec<String> {
 #[test]
 fn quoted_span_citations_must_match_the_source_before_the_note_is_written() {
     use polylogue_model::{
-        annotation::{NewAnnotation, NewAnnotationLink},
+        annotation::{AnnotationPatch, Change, NewAnnotation, NewAnnotationLink},
         user::UserWrite,
     };
 
@@ -103,12 +103,31 @@ fn quoted_span_citations_must_match_the_source_before_the_note_is_written() {
     }
     let label = format!("[\"ordinary label\"]({span}).[^1]\n\n[^1]: [\"footnote label\"]({span})");
     write_note("labeled", &label).unwrap();
+    let waiting_span = "span:annotation:pending@pending#c=0-20";
+    let waiting = format!("Waiting claim.[^1]\n\n[^1]: \"{source}\" <{waiting_span}>");
+    write_note("waiting", &waiting).unwrap();
+    let expires = Timestamp::parse_rfc3339("2030-01-01T00:00:00Z").unwrap();
+    let revised = writer
+        .user(crate::fixture::authored::operator_request(
+            "waiting-revision".into(),
+            UserWrite::ReviseAnnotations {
+                bases: vec![polylogue_model::RevisionReference::exact(
+                    "waiting".into(),
+                    "waiting".into(),
+                )],
+                patch: AnnotationPatch {
+                    valid_until: Change::Set(expires),
+                    ..Default::default()
+                },
+            },
+        ))
+        .unwrap();
 
     let reads = ReadPool::open(&archive.archive).unwrap();
     let reader = reads.reader().unwrap();
     assert_eq!(
         selected(&reader, "annotations"),
-        ["labeled", "matching", "source"]
+        ["labeled", "matching", "source", revised.id.as_str()]
     );
     for id in ["matching", "labeled"] {
         let stored = reader
@@ -129,6 +148,24 @@ fn quoted_span_citations_must_match_the_source_before_the_note_is_written() {
         assert!(citation.seen_hash.is_some());
         assert!(citations.next().is_none());
     }
+    let stored = reader
+        .annotation(&polylogue_model::RevisionReference::exact(
+            "waiting".into(),
+            revised.id,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.fact.value, Some(serde_json::json!(waiting)));
+    assert_eq!(stored.fact.valid_until, Some(expires));
+    let citation = stored
+        .fact
+        .links
+        .iter()
+        .find(|link| link.role == LinkRole::Cites)
+        .unwrap();
+    assert_eq!(citation.reference.to_string(), waiting_span);
+    assert!(citation.quote.is_none());
+    assert!(citation.seen_hash.is_none());
 }
 
 #[test]

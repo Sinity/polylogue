@@ -41,7 +41,7 @@ weekday_offset() compared with >= instead of >.[^1] Errors fell to ![34 of 1,210
 
 A citation says a sentence rests on an exact source passage: `[^1]` in the sentence and a footnote definition below the paragraph giving the quoted words and the source. One link row is stored per cited place: role `cites`, the reference as written (normally a `span:`), the quoted text with up to 32 characters of context either side, the BLAKE3 hash of the cited text when written, and the parse version of the container at that time. The quote and context are what let a citation be found again after a re-parse moves offsets.
 
-When a footnote gives a quotation and a `span:` reference, the write requires the quotation to match the entire span's text. If the span's text is unavailable or any quotation of it differs, the write is refused. A Markdown link label remains display text, including a label in a footnote.
+When a footnote gives a quotation and a `span:` reference, a quotation that differs from the available span's full text refuses the write. A citation whose source has yet to arrive can be written as a waiting link. A Markdown link label is display text, including a label in a footnote.
 
 ### Cite by quote
 
