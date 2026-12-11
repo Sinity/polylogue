@@ -123,6 +123,93 @@ fn a_replaced_index_file_never_uses_the_stale_connection() {
 }
 
 #[test]
+fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    use crate::paths::HomePaths;
+
+    // The fixture copies closed authoritative files and complete index
+    // generations. Neither branch changes any committed row by hand.
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let destination = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &destination);
+            } else {
+                fs::copy(entry.path(), destination).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = HomePaths::of(&dir.path().join("source"));
+    let fork = HomePaths::of(&dir.path().join("fork"));
+    let append = |paths: &HomePaths, session: &str| {
+        let mut fixture = WriterArchive::at(paths.home());
+        fixture.write(session, prose(session, 1, 1_000, session));
+        fixture.writer.stop();
+    };
+    append(&source, "common");
+    copy_tree(&source.archive_dir(), &fork.archive_dir());
+    append(&source, "source-only");
+    append(&fork, "fork-only");
+
+    let identity = |paths| {
+        crate::archive::metadata::read(paths)
+            .unwrap()
+            .unwrap()
+            .archive_id
+    };
+    assert_eq!(identity(&source), identity(&fork));
+    let cut = file::archive_position(&source).unwrap();
+    assert_eq!(cut, file::archive_position(&fork).unwrap());
+    for (paths, own, other) in [
+        (&source, "claude-code:source-only", "claude-code:fork-only"),
+        (&fork, "claude-code:fork-only", "claude-code:source-only"),
+    ] {
+        let pool = crate::ReadPool::observe(paths).unwrap();
+        let reader = pool.reader().unwrap();
+        let rows = reader
+            .query("SELECT id FROM session ORDER BY id", &[])
+            .unwrap();
+        assert!(rows.iter().any(|row| row["id"] == own));
+        assert!(rows.iter().all(|row| row["id"] != other));
+    }
+    let built = source.index_db().canonicalize().unwrap();
+    let index = Connection::open(&built).unwrap();
+    assert_eq!(file::index_position(&index).unwrap(), cut);
+    assert!(crate::schema::groups::prepared(&index).unwrap());
+    drop(index);
+
+    let name = std::ffi::OsStr::new("generation-CopiedCandidate1");
+    for paths in [&source, &fork] {
+        copy_tree(built.parent().unwrap(), &paths.index_dir().join(name));
+    }
+    append(&source, "legitimate-tail");
+    assert!(file::archive_position(&source).unwrap().inputs > cut.inputs);
+
+    let open = |paths: &HomePaths| {
+        Archive::open_with_prepared_index(paths.home(), Some(name), |_| {})
+    };
+    let (opened, lock, candidate) = open(&source).unwrap();
+    assert!(candidate.is_some());
+    assert_eq!(opened.index_db().canonicalize().unwrap(), built);
+    drop((candidate, lock, opened));
+
+    let serving = fork.index_db().canonicalize().unwrap();
+    assert!(open(&fork).is_err(), "a diverged copy was accepted");
+    assert_eq!(fork.index_db().canonicalize().unwrap(), serving);
+    append(&fork, "fork-tail");
+    assert!(file::archive_position(&fork).unwrap().inputs > cut.inputs);
+    assert!(
+        open(&fork).is_err(),
+        "an advanced diverged copy was accepted"
+    );
+    assert_eq!(fork.index_db().canonicalize().unwrap(), serving);
+}
+
+#[test]
 fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_selection() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
