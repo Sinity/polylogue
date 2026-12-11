@@ -6,6 +6,8 @@ What Polylogue stores and how it reads it: the archive files and what each row i
 
 The archive is the directory `archive/` of the archive home. Each file has one writer, and no transaction writes two files ([architecture.md](architecture.md#stores)). Every database carries its own `meta` table with `archive_id` (equal to `archive.json`'s, so a file from another archive is refused) and `commit_number`, raised once by each committed transaction; every row records the number of the transaction that wrote it.
 
+Readers briefly lock `archive/` itself shared while opening a snapshot across files. Archive commits, full-text publication and index installation take the same lock exclusively while becoming visible. This lock uses the directory's inode, so alternate paths to the same directory share a lock and replacing a database leaves the lock in place. A restored copy has its own directory and needs no lock file or writable directory for reads. Restore the entire directory while Polylogue processes using it are stopped.
+
 **`archive.json`** names the archive: its random `archive_id`, written when the archive is created, its `mode` (`standalone`), and the format number of each database (`inputs`, `authored`, `queries`, `vectors`). It is written first, synced, before any database, and replaced whole (written aside, synced, renamed).
 
 **`segments/`** holds the input bytes: `00000001.seg`, `00000002.seg` and so on, each a sequence of seekable zstd frames holding blobs. New bytes are appended to the newest segment; after about 4 GiB the next blob group starts a new one, and a group is never split across segments. `committed-length` beside them records how far the newest segment was committed, for the open path ([architecture.md](architecture.md#durability)).
