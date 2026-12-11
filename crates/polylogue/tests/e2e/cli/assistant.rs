@@ -45,7 +45,7 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
             "kind":"chunk", "raw_base64":"ZGF0YTogZml4dHVyZQoK",
         }),
     );
-    let terminal = frame(
+    let mut terminal = frame(
         "attempt-1",
         2,
         "2026-01-01T10:00:02Z",
@@ -53,11 +53,14 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
             "kind":"outcome", "status":"cancelled",
         }),
     );
+    terminal["at"] = serde_json::Value::Null;
     let accepted = |input| {
         let out = submit(&env, input);
         assert!(out.status.success(), "{out:?}");
         json(&out)
     };
+    let mut request = request;
+    request["at"] = serde_json::Value::Null;
     let first = accepted(&request);
     assert_eq!(first["duplicate"], false);
     assert_eq!(
@@ -69,6 +72,10 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
         "gap must be refused"
     );
     let first_chunk = accepted(&chunk);
+    assert_eq!(first_chunk["input"], first["input"]);
+    assert_eq!(first_chunk["chain"], first["chain"]);
+    assert_ne!(first_chunk["event_id"], first["event_id"]);
+    assert_eq!(first_chunk["start"], first["end"]);
     let mut changed = chunk.clone();
     changed["event"]["raw_base64"] = json!("eA==");
     assert!(
@@ -79,11 +86,13 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     drop(daemon);
     let (archive, lock) = polylogue_store::Archive::open_or_create(&root).unwrap();
     let input = first_chunk["input"].as_str().unwrap();
-    let bytes = first_chunk["bytes"].as_u64().unwrap();
+    let start = first_chunk["start"].as_u64().unwrap();
+    let end = first_chunk["end"].as_u64().unwrap();
+    assert_eq!(end - start, first_chunk["bytes"].as_u64().unwrap());
     let body = archive
-        .stored_chain(input, first_chunk["chain"].as_i64().unwrap(), bytes)
+        .stored_chain(input, first_chunk["chain"].as_i64().unwrap(), end)
         .unwrap()
-        .read_range(&archive.blobs().unwrap(), 0, bytes)
+        .read_range(&archive.blobs().unwrap(), start, end)
         .unwrap();
     let original: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
@@ -100,19 +109,22 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     let _resumed = start_daemon(&env);
     let replay = accepted(&chunk);
     assert_eq!(replay["duplicate"], true);
-    for field in ["request", "input", "chain", "position", "hash", "session"] {
+    for field in [
+        "request", "input", "chain", "position", "hash", "session", "event_id", "start", "end",
+    ] {
         assert_eq!(replay[field], first_chunk[field], "{field}");
     }
     accepted(&terminal);
     let mut retry = request.clone();
     retry["attempt"] = json!("attempt-2");
     retry["at"] = json!("2026-01-01T10:00:03Z");
+    retry["event"]["prompt"] = json!("Synthetic shell follow-up");
     retry["event"]["retry_of"] = json!({"attempt":"attempt-1", "sequence":2});
     accepted(&retry);
     accepted(&frame(
         "attempt-2",
         1,
-        "2026-01-01T10:00:04Z",
+        "2026-01-01T10:00:03Z",
         json!({
             "kind":"outcome","status":"completed", "result":{"kind":"answer","text":"Synthetic shell answer"},
             "model":"example", "usage":{"output":3},
@@ -123,16 +135,19 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     let read = cli(&env, &[session, "read", "--view", "dialogue"]);
     assert!(matches!(read.status.code(), Some(0 | 5)), "{read:?}");
     let transcript = String::from_utf8(read.stdout).unwrap();
+    let positions = [
+        "Synthetic shell question",
+        "Model attempt cancelled",
+        "Synthetic shell follow-up",
+        "Synthetic shell answer",
+    ]
+    .map(|marker| {
+        transcript
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing {marker} in {transcript}"))
+    });
     assert!(
-        transcript.contains("Synthetic shell question"),
-        "{transcript}"
-    );
-    assert!(
-        transcript.contains("Model attempt cancelled"),
-        "{transcript}"
-    );
-    assert!(
-        transcript.contains("Synthetic shell answer"),
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
         "{transcript}"
     );
 

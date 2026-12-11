@@ -1,7 +1,7 @@
 //! Native records of the shell assistant receiver. Provider bodies are kept
 //! in the original record. Only claims made by the local assistant are
 //! projected here.
-use crate::parse::{DocumentParser, Parse};
+use crate::parse::{Parse, Parser};
 use crate::{RecordOutcome, Records};
 use base64::Engine as _;
 use polylogue_model::authorship::Authorship;
@@ -221,12 +221,16 @@ impl Original {
             .expect("a validated native assistant session")
     }
 
-    pub fn input(&self, attempt: &str, sequence: u64) -> String {
+    pub fn input(&self) -> String {
+        self.session().to_string()
+    }
+
+    pub fn event_id(&self, attempt: &str, sequence: u64) -> String {
         let key = format!(
             "{}:{}:{}:{attempt}:{sequence}",
             self.scope, self.frame.session, self.frame.turn,
         );
-        format!("{ORIGIN}:{}", BlobHash::of(key.as_bytes()))
+        format!("native-assistant/{}", BlobHash::of(key.as_bytes()))
     }
 
     fn message_id(&self, sequence: u64) -> polylogue_model::MessageId {
@@ -242,25 +246,41 @@ impl Original {
 }
 
 pub(crate) fn open(_: &std::path::Path) -> Option<Parse> {
-    Some(Parse::Document(Box::new(Assistant)))
+    Some(Parse::Lines(Box::new(Assistant)))
 }
 
 struct Assistant;
 
-impl DocumentParser for Assistant {
-    fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
-        let Ok(original) = serde_json::from_slice::<Original>(bytes) else {
-            records.record(
-                ORIGIN,
-                &RecordOutcome::unreadable("invalid assistant frame"),
-            );
-            return;
+impl Parser for Assistant {
+    type ParserState = ();
+
+    fn kind(&self, _: &polylogue_model::Json) -> String {
+        ORIGIN.into()
+    }
+
+    fn parse_record(
+        &self,
+        _state: &mut (),
+        record: crate::lines::Record<'_>,
+        value: &polylogue_model::Json,
+        out: &mut Output,
+        records: &mut Records,
+    ) -> RecordOutcome {
+        let Ok(original) = Original::deserialize(value) else {
+            return RecordOutcome::unreadable("invalid assistant frame");
         };
+        // Serde checks this native schema. The full frame stays in its extent,
+        // with provider bytes intentionally outside the search projection.
+        static FRAME: crate::fields::Fields = crate::fields::Fields::new(
+            ORIGIN,
+            &[("", crate::fields::Rule::ReadWhole("native frame"))],
+        );
+        records.fields(ORIGIN, value, &FRAME);
         let frame = &original.frame;
         if let Err(reason) = frame.validate() {
-            records.record(ORIGIN, &RecordOutcome::unreadable(reason));
-            return;
+            return RecordOutcome::unreadable(reason);
         }
+        let end = record.offset + record.bytes.len() as u64;
         let session_id = original.session();
         let mut session = Session::new(session_id.clone(), SessionKind::Main);
         let request_message = original.message_id(0);
@@ -339,8 +359,8 @@ impl DocumentParser for Assistant {
         out.sessions.push(session);
         if let Some((role, text, model, usage, stop_reason, reported_cost_usd)) = message {
             out.messages.push(MessageRow {
-                offset: 0,
-                end: bytes.len() as u64,
+                offset: record.offset,
+                end,
                 id_kind: IdKind::Native,
                 page_text: false,
                 response: None,
@@ -375,7 +395,7 @@ impl DocumentParser for Assistant {
                 at_precision: at.map(|_| Precision::Instant),
                 at_until: None,
                 after: Some(request_message),
-                range: None,
+                range: Some((record.offset, end)),
                 data: serde_json::json!({
                     "session": frame.session, "turn": frame.turn, "attempt": frame.attempt,
                     "sequence": frame.sequence, "author": original.author, "detail": data,
@@ -383,6 +403,6 @@ impl DocumentParser for Assistant {
             }
             .into(),
         );
-        records.record(ORIGIN, &RecordOutcome::Used);
+        RecordOutcome::Used
     }
 }
