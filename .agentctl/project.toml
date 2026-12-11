@@ -38,7 +38,6 @@ pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 7200
-scratch = "tmpfs"
 cache = "none"
 
 [operations.scenarios]
@@ -48,7 +47,6 @@ pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
-scratch = "tmpfs"
 cache = "none"
 
 [operations.focused]
@@ -59,7 +57,6 @@ pool = "normal"
 environment = { CARGO_INCREMENTAL = "1" }
 result = "exit"
 timeout_seconds = 3600
-scratch = "tmpfs"
 
 [operations.land_queue]
 description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (cargo xtask land --queue)"
