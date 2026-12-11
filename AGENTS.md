@@ -72,6 +72,13 @@ Measure performance on comparable inputs, cache state and resource limits;
 use `cargo xtask bench pair` when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
 
+Before releasing a change that can invalidate a large part of an installed
+archive or index, qualify ordinary convergence on a representative stored
+cut. Compare the actual release upgrade with fresh index construction, check
+the outputs and useful reads, and use the [documented budgets](docs/architecture.md#targets).
+Keep the release held if this workload misses acceptance. See
+[benchmarks](docs/testing.md#convergence-release-acceptance).
+
 ## Development and delivery
 
 [Development](docs/development.md) owns commands and local overrides.

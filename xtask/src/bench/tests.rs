@@ -1871,6 +1871,33 @@ fn a_reference_build_s_status_without_a_missing_list_is_judged_by_its_freshness(
 }
 
 #[test]
+fn reparse_release_upgrade_cannot_force_an_origin_version() {
+    use clap::Parser;
+
+    let command = [
+        "xtask",
+        "bench",
+        "reparse",
+        "--sample",
+        "sample",
+        "--archive",
+        "settled-archive",
+        "--upgrade",
+    ];
+    let BenchCommand::Reparse(args) =
+        bench_of(crate::Cli::try_parse_from(command).unwrap()).command
+    else {
+        panic!("expected reparse command");
+    };
+    assert!(args.upgrade);
+    assert!(args.origins.is_empty());
+    let error = crate::Cli::try_parse_from(command.into_iter().chain(["--origin", "codex"]))
+        .err()
+        .expect("upgrade must reject a forced origin");
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
 fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
     let dir = tempfile::tempdir().unwrap();
     let index = dir.path().join("index.db");
