@@ -350,7 +350,7 @@ OpenTelemetry assigns a span to its explicit conversation, then checks the recor
 
 Gemini activity times keep their original text and zone. Explicit offsets are resolved without the host's time zone. Ambiguous zone abbreviations stay unknown. A Takeout reply includes the complete body cell, including nested markup. The sibling caption or the conversation anchor directly after the body supplies the conversation ID. If the links disagree, the entry keeps its own session.
 
-AI Studio chunk times belong to the chunks. The Drive listing's file time is file metadata, separate from message times. Chunk parts keep their recorded order, including text, thoughts, code calls, results, and attachments. Adjacent text parts of the same kind join when their thought signatures are compatible.
+AI Studio chunk times belong to the chunks. The Drive listing's file time is file metadata, separate from message times. Chunk parts keep their recorded order, including text, thoughts, code calls, results, and attachments. Chunk-level effects have no position in that array and appear after its leading prose. Adjacent text parts of the same kind join when their thought signatures are compatible.
 
 ## Capture status
 

@@ -599,20 +599,43 @@ impl AiStudio {
         let native = id.native().as_str().to_owned();
         let thought = chunk.bool("isThought") == Some(true);
 
-        let parts = chunk.array("parts");
         let mut blocks = Vec::new();
-        if parts.is_none() {
+        let parts = if let Some(parts) = chunk.array("parts") {
+            parts.as_slice()
+        } else {
             push_text(&mut blocks, chunk, thought, None);
-        }
-        blocks.extend(media_blocks(chunk, role, sink));
+            &[]
+        };
+        // Chunk-level effects have no position in the parts array. Place
+        // them after the leading prose and before the first structured part.
+        let (leading, rest) = parts.split_at(
+            parts
+                .iter()
+                .take_while(|part| {
+                    part.str("text").is_some()
+                        && [
+                            "executableCode",
+                            "codeExecutionResult",
+                            "inlineData",
+                            "fileData",
+                        ]
+                        .iter()
+                        .all(|key| part.get(key).is_none())
+                })
+                .count(),
+        );
         // Code execution and generated files sit on the chunk or in its
         // parts; each result answers the call before it.
         let mut calls = 0;
-        for (i, item) in std::iter::once(chunk)
-            .chain(parts.into_iter().flatten())
-            .enumerate()
+        for (item, is_chunk) in leading
+            .iter()
+            .map(|part| (part, false))
+            .chain(std::iter::once((chunk, true)))
+            .chain(rest.iter().map(|part| (part, false)))
         {
-            if i > 0 {
+            if is_chunk {
+                blocks.extend(media_blocks(item, role, sink));
+            } else {
                 push_text(
                     &mut blocks,
                     item,
