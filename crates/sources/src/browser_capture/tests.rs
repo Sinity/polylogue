@@ -267,6 +267,55 @@ fn the_files_of_a_capture_name_their_message_by_its_provider_id() {
 }
 
 #[test]
+fn exact_capture_attachments_bind_same_names_by_url_and_turn() {
+    let body = |url| json!({"fileName": "result.txt", "fileUri": url});
+    let bytes = capture(
+        json!({"conversation":{"conversationId":"g1"}, "responses":{"responses":[
+            {"responseId":"one","sender":"human","message":"first","fileAttachmentsMetadata":[body("/a/result.txt"),body("/b/result.txt")]},
+            {"responseId":"two","parentResponseId":"one","sender":"ASSISTANT","message":"second","fileAttachmentsMetadata":[body("/a/result.txt")]}
+        ]}, "response_nodes":{"nodes":[]}}),
+        json!({"provider":"grok","provider_session_id":"g1","attachments":[
+            {"provider_attachment_id":"/b/result.txt","message_provider_id":"one","name":"result.txt","url":"/b/result.txt","content_base64":"Yg=="},
+            {"provider_attachment_id":"/a/result.txt","message_provider_id":"one","name":"result.txt","url":"/a/result.txt","content_base64":"YQ=="},
+            {"provider_attachment_id":"/a/result.txt","message_provider_id":"two","name":"result.txt","url":"/a/result.txt","content_base64":"Yw=="}
+        ]}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    let rows = &step.output.messages;
+    assert_eq!(rows.len(), 2);
+    for (row, expected) in rows.iter().zip([&b"ab"[..], &b"c"[..]]) {
+        let actual: Vec<_> = row
+            .message
+            .blocks
+            .iter()
+            .flat_map(Block::attachments)
+            .map(|file| file.blob.unwrap())
+            .collect();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|byte| BlobHash::of(&[*byte]))
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut envelope: Json = serde_json::from_slice(&bytes).unwrap();
+    envelope["session"]["attachments"] = json!([
+        {"provider_attachment_id":"result.txt","message_provider_id":"one","name":"result.txt","content_base64":"YQ=="}
+    ]);
+    let legacy = run_document(&Capture, &serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let attachments: Vec<_> = legacy.output.messages[0]
+        .message
+        .blocks
+        .iter()
+        .flat_map(Block::attachments)
+        .collect();
+    assert_eq!(attachments.len(), 2);
+    assert!(attachments.iter().all(|file| file.blob.is_none()));
+    assert_eq!(legacy.output.blobs[0].bytes, b"a");
+}
+
+#[test]
 fn a_capture_keeps_malformed_bytes_visible_on_the_attachment() {
     let bytes = capture(
         chatgpt_payload(),

@@ -16,7 +16,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 5);
 
 mod files;
 
@@ -663,9 +663,9 @@ fn attachment_bytes(a: &Json, sink: &mut Sink<'_>) -> AttachmentBytes {
 /// Links the session's attachment list to its messages: stores the bytes
 /// the extension inlined (`content_base64`), or takes the hash of bytes an
 /// earlier capture stored (`blob`), and points the matching attachment at
-/// them, the message by its provider ID, the attachment by its file ID or,
-/// failing that, its name. An attachment no block of its message holds yet
-/// is added to that message, with or without bytes.
+/// them, the message by its provider ID and the attachment by its URL or
+/// file ID. A label can identify a file only when the manifest supplies no
+/// other identity and exactly one attachment in the turn bears that label.
 fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut Sink<'_>) {
     for a in capture
         .pointer("/session/attachments")
@@ -676,6 +676,7 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
         sink.records.fields("attachment", a, &ATTACHMENT_FIELDS);
         let stored = attachment_bytes(a, sink);
         let file_id = a.str("provider_attachment_id").filter(|s| !s.is_empty());
+        let url = a.str("url").filter(|s| !s.is_empty());
         let name = a.str("name").filter(|s| !s.is_empty());
         let Some(msg_id) = a
             .str("message_provider_id")
@@ -690,30 +691,51 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
         else {
             continue;
         };
-        let mut matched = false;
-        for block in &mut row.message.blocks {
-            for x in block.attachments_mut() {
-                let same = match (x.source_id.as_deref(), file_id) {
-                    (Some(s), Some(f)) => s == f || f.ends_with(s) || s.ends_with(f),
-                    _ => name.is_some() && x.name.as_deref() == name,
-                };
-                if same {
-                    matched = true;
-                    if x.blob.is_none() {
-                        match stored {
-                            Ok(Some((hash, size))) => {
-                                x.blob = Some(hash);
-                                x.size = size.or(x.size);
-                                x.failure = None;
-                            }
-                            Err(failure) => x.failure = Some(failure),
-                            Ok(None) => {}
-                        }
-                    }
+        let rank = |x: &Attachment| {
+            let id = x.source_id.as_deref();
+            match (x.url.as_deref(), url) {
+                (Some(held), Some(listed)) if held == listed && (id.is_none() || id == file_id) => {
+                    3
                 }
+                (Some(_), Some(_)) => 0,
+                _ if id.is_some() && id == file_id => 2,
+                _ if url.is_none()
+                    && id.is_none()
+                    && (file_id.is_none() || file_id == name)
+                    && name.is_some()
+                    && x.name.as_deref() == name =>
+                {
+                    1
+                }
+                _ => 0,
+            }
+        };
+        let mut matches = row
+            .message
+            .blocks
+            .iter_mut()
+            .flat_map(Block::attachments_mut);
+        let mut best = None;
+        let mut highest = 0;
+        let mut ambiguous = false;
+        let mut matching_labels = 0;
+        for candidate in matches.by_ref() {
+            matching_labels += usize::from(name.is_some() && candidate.name.as_deref() == name);
+            let score = rank(candidate);
+            if score > highest {
+                highest = score;
+                best = Some(candidate);
+                ambiguous = false;
+            } else if score != 0 && score == highest {
+                ambiguous = true;
             }
         }
-        if !matched {
+        if ambiguous || (highest == 1 && matching_labels != 1) {
+            continue;
+        }
+        if let Some(file) = best {
+            bind_file(file, &stored);
+        } else if matching_labels == 0 {
             let direction = if row.message.role == Role::User {
                 AttachmentDirection::Input
             } else {
@@ -721,6 +743,21 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             };
             row.message.blocks.extend(attachment(a, direction, stored));
         }
+    }
+}
+
+fn bind_file(file: &mut Attachment, stored: &AttachmentBytes) {
+    if file.blob.is_some() {
+        return;
+    }
+    match stored {
+        Ok(Some((hash, size))) => {
+            file.blob = Some(*hash);
+            file.size = size.or(file.size);
+            file.failure = None;
+        }
+        Err(failure) => file.failure = Some(*failure),
+        Ok(None) => {}
     }
 }
 
