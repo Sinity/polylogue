@@ -179,6 +179,7 @@ impl Clients {
 }
 
 /// The calling process as the daemon observes it from the socket peer.
+#[cfg(target_os = "linux")]
 pub(crate) struct Peer {
     pub pid: u32,
     pub evidence: command_surface::CallerEvidence,
@@ -189,15 +190,13 @@ pub(crate) struct Peer {
 /// The caller's facts as the daemon observes them from the socket peer. The
 /// request contributes only an MCP call's tool call ID, which joins a
 /// matching hook event.
+#[cfg(target_os = "linux")]
 pub(crate) fn peer(
     stream: &UnixStream,
     supplied: &command_surface::CallerEvidence,
 ) -> std::io::Result<Peer> {
     use std::os::unix::ffi::OsStringExt as _;
-    let pid = rustix::net::sockopt::socket_peercred(stream)?
-        .pid
-        .as_raw_pid()
-        .unsigned_abs();
+    let pid = crate::socket::credentials(stream)?.pid;
     let root = PathBuf::from(format!("/proc/{pid}"));
     let mut details = process_evidence(pid)?;
     let environment = std::fs::read(root.join("environ"))?;
@@ -229,6 +228,7 @@ pub(crate) fn peer(
 /// What the process `pid` shows of its caller identity: its harness
 /// variables and harness ancestors, terminal and unit, and a Hermes session.
 /// The Unix socket's peer and an HTTP request's peer process are read alike.
+#[cfg(target_os = "linux")]
 pub(crate) fn process_evidence(pid: u32) -> std::io::Result<command_surface::CallerEvidence> {
     let mut details = command_surface::gather_peer(pid)?;
     let environment = std::fs::read(format!("/proc/{pid}/environ"))?;
@@ -238,7 +238,16 @@ pub(crate) fn process_evidence(pid: u32) -> std::io::Result<command_surface::Cal
     Ok(details)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn process_evidence(_: u32) -> std::io::Result<command_surface::CallerEvidence> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "local process attribution is unavailable on macOS",
+    ))
+}
+
 /// One variable of a process environment as `/proc/PID/environ` holds it.
+#[cfg(target_os = "linux")]
 fn environment_variable(environment: &[u8], name: &str) -> Option<std::ffi::OsString> {
     use std::os::unix::ffi::OsStringExt as _;
     environment.split(|byte| *byte == 0).find_map(|entry| {
@@ -249,6 +258,7 @@ fn environment_variable(environment: &[u8], name: &str) -> Option<std::ffi::OsSt
 
 /// The shell may spell its working directory through a symlink. Use that
 /// spelling only when it names the directory observed by the kernel.
+#[cfg(target_os = "linux")]
 fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
     logical
         .filter(|path| {
@@ -260,6 +270,7 @@ fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
 
 /// How a peer process reached the daemon, from its command line as the
 /// command line's own scan reads it.
+#[cfg(any(target_os = "linux", test))]
 fn via_of_command_line(arguments: &[std::ffi::OsString]) -> command_surface::Via {
     use crate::cli::invocation::Shape;
     use command_surface::Via;
@@ -272,6 +283,99 @@ fn via_of_command_line(arguments: &[std::ffi::OsString]) -> command_surface::Via
         Shape::Command(Some(command)) if command.name == "internal browser-host" => Via::Extension,
         _ => Via::Cli,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn request_caller(
+    daemon: &Daemon,
+    stream: &UnixStream,
+    supplied: &command_surface::CallerEvidence,
+    _: &command_surface::RunnableRequest,
+    stop: polylogue_store::cancellation::Cancellation,
+) -> Result<Caller, super::Failure> {
+    let Peer {
+        pid,
+        evidence,
+        via,
+        cwd,
+    } = peer(stream, supplied).map_err(|error| {
+        super::Failure::refused(format!(
+            "the calling process could not be inspected ({error}), so its request cannot be attributed"
+        ))
+    })?;
+    let root_of = |session: &polylogue_model::SessionId| {
+        let now = daemon.clock.now_ms();
+        daemon
+            .reads
+            .reader()
+            .ok()?
+            .live_state(&session.to_string(), now)
+            .ok()??
+            .facts
+            .root
+    };
+    let checks = crate::wake::Checks {
+        calling_process: Some(pid),
+        registry: &daemon.acts.claude_sessions(),
+        host: &daemon.acts.inbox_host(),
+        root_of: &root_of,
+    };
+    let mut caller = Caller::from_peer(&daemon.callers, &checks, &evidence, via, stop);
+    caller.cwd = cwd;
+    Ok(caller)
+}
+
+#[cfg(target_os = "macos")]
+fn request_caller(
+    _: &Daemon,
+    stream: &UnixStream,
+    _: &command_surface::CallerEvidence,
+    request: &command_surface::RunnableRequest,
+    stop: polylogue_store::cancellation::Cancellation,
+) -> Result<Caller, super::Failure> {
+    let peer = crate::socket::credentials(stream).map_err(|error| {
+        super::Failure::refused(format!(
+            "the Unix socket peer could not be verified ({error})"
+        ))
+    })?;
+    if peer.uid != rustix::process::geteuid().as_raw() {
+        return Err(super::Failure::refused(
+            "only the daemon user may read this archive over its Unix socket",
+        ));
+    }
+    local_socket_read(request, stop)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn local_socket_read(
+    request: &command_surface::RunnableRequest,
+    stop: polylogue_store::cancellation::Cancellation,
+) -> Result<Caller, super::Failure> {
+    // The socket can establish a local Unix account, but supplies no
+    // trusted harness, terminal, channel, or working-directory evidence.
+    // Status verification is outside this read surface: it can write a
+    // manifest to a host path.
+    let refused = || {
+        super::Failure::refused(
+            "this socket request requires process attribution, which is unavailable on macOS",
+        )
+    };
+    match request.operation.as_str() {
+        "rows" => {}
+        "status"
+            if request
+                .arguments
+                .get("verify")
+                .is_none_or(|verify| verify.as_bool() == Some(false)) => {}
+        _ => return Err(refused()),
+    }
+    let mut caller = Caller::local(command_surface::Via::Daemon, stop);
+    caller.allows_read_effects = false;
+    let row = crate::commands::command(&request.operation).ok_or_else(refused)?;
+    if super::handler::policy(row, &request.arguments, caller.channel())?.changes_archive {
+        return Err(refused());
+    }
+    Ok(caller)
 }
 
 fn serve_client(stream: UnixStream, shared: &ServerShared) {
@@ -334,46 +438,15 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
             caller,
             parent_deadline_ms,
         } = incoming;
-        // Authorship comes from the inspected peer (docs/authorship.md): a
-        // peer that cannot be inspected (it has exited, or /proc hides it)
-        // is refused, never taken for the operator's command line.
-        let Peer {
-            pid,
-            evidence,
-            via,
-            cwd,
-        } = match peer(&out, &caller) {
-            Ok(peer) => peer,
-            Err(error) => {
-                let answer = super::Failure::refused(format!(
-                    "the calling process could not be inspected ({error}), so its request cannot be attributed"
-                ))
-                .answer();
-                if !write_answer(&mut out, &answer) {
+        let mut caller = match request_caller(d, &out, &caller, &request, cancellation.child()) {
+            Ok(caller) => caller,
+            Err(failure) => {
+                if !write_answer(&mut out, &failure.answer()) {
                     return;
                 }
                 continue;
             }
         };
-        let root_of = |session: &polylogue_model::SessionId| {
-            let now = d.clock.now_ms();
-            d.reads
-                .reader()
-                .ok()?
-                .live_state(&session.to_string(), now)
-                .ok()??
-                .facts
-                .root
-        };
-        let checks = crate::wake::Checks {
-            calling_process: Some(pid),
-            registry: &d.acts.claude_sessions(),
-            host: &d.acts.inbox_host(),
-            root_of: &root_of,
-        };
-        let mut caller =
-            Caller::from_peer(&d.callers, &checks, &evidence, via, cancellation.child());
-        caller.cwd = cwd;
         caller.outer_deadline = parent_deadline_ms
             .and_then(|deadline| Instant::now().checked_add(super::execution::remaining(deadline)));
         let mut reply = Reply::new(&mut out, d.archive.staging_dir());

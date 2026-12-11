@@ -239,16 +239,12 @@ pub(crate) fn send(
         |what: &str, error: &dyn std::fmt::Display| SendError::NotSent(format!("{what}: {error}"));
     let mut stream = crate::socket::connect_within(&inbox.socket, host.deadline)
         .map_err(|error| not_sent("the inbox socket refused the connection", &error))?;
-    let peer = rustix::net::sockopt::socket_peercred(&stream)
+    let peer = crate::socket::credentials(&stream)
         .map_err(|error| not_sent("the inbox socket's peer could not be read", &error))?;
-    let pid = u32::try_from(peer.pid.as_raw_nonzero().get()).ok();
-    if pid != Some(inbox.process.pid) || peer.uid.as_raw() != host.uid {
+    if peer.pid != inbox.process.pid || peer.uid != host.uid {
         return Err(SendError::NotSent(format!(
             "the inbox socket is held by process {} of user {}, not the session's process {} of user {}",
-            peer.pid.as_raw_nonzero(),
-            peer.uid.as_raw(),
-            inbox.process.pid,
-            host.uid
+            peer.pid, peer.uid, inbox.process.pid, host.uid
         )));
     }
     let Some(now) = record(registry, inbox.process.pid, host)

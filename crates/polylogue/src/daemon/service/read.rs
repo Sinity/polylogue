@@ -31,6 +31,7 @@ impl ReadServices for Daemon {
             reader,
             &self.warm,
             &self.config,
+            operation.allows_model_calls(),
             |ranking_identity, near| {
                 let ask = crate::daemon::query::QueryRequest::new(target, Arc::clone(operation))
                     .ranked(ranking_identity.clone(), near);

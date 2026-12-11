@@ -64,6 +64,8 @@ impl EnvSnapshot {
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
             "XDG_RUNTIME_DIR",
+            #[cfg(target_os = "macos")]
+            "TMPDIR",
             "POLYLOGUE_LISTEN",
             "POLYLOGUE_MCP_SOCKET",
             "POLYLOGUE_MCP_COMMAND",
@@ -216,10 +218,19 @@ impl Paths {
         let config = xdg("XDG_CONFIG_HOME", ".config")?;
         let data = xdg("XDG_DATA_HOME", ".local/share")?;
         let state = xdg("XDG_STATE_HOME", ".local/state")?;
+        let default_runtime = state.join("runtime");
+        // The login session's temporary directory is usually shorter than a
+        // home-derived path and survives through sibling client invocations.
+        #[cfg(target_os = "macos")]
+        let default_runtime = env
+            .get_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or(default_runtime);
         let cache = xdg("XDG_CACHE_HOME", ".cache")?;
         let runtime = env
             .get_os("XDG_RUNTIME_DIR")
-            .map_or_else(|| state.join("runtime"), PathBuf::from);
+            .map_or(default_runtime, PathBuf::from);
         if !runtime.is_absolute() {
             return Err(Error::Invalid("XDG_RUNTIME_DIR must be absolute".into()));
         }

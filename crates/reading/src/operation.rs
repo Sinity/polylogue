@@ -46,6 +46,7 @@ pub struct Invocation {
     pub machine: String,
     pub authorship: Authorship,
     wake: Wake,
+    allows_model_calls: bool,
     calling_session: Option<String>,
     process_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
@@ -69,12 +70,21 @@ impl Invocation {
             machine,
             authorship,
             wake: Wake::default(),
+            allows_model_calls: true,
             calling_session: None,
             process_session: None,
             working_directory: None,
             accepted_request: None,
             parent: None,
         }
+    }
+    /// Restrict read evaluation to already available evidence.
+    pub fn with_model_calls(mut self, allows_model_calls: bool) -> Self {
+        self.allows_model_calls = allows_model_calls;
+        self
+    }
+    pub fn allows_model_calls(&self) -> bool {
+        self.allows_model_calls
     }
     pub fn with_wake(mut self, wake: Wake) -> Self {
         self.wake = wake;
@@ -153,6 +163,7 @@ pub struct Context {
     pub machine: String,
     pub authorship: Authorship,
     wake: Wake,
+    allows_model_calls: bool,
     calling_session: Option<String>,
     process_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
@@ -175,6 +186,7 @@ impl Context {
             machine: invocation.machine,
             authorship: invocation.authorship,
             wake: invocation.wake,
+            allows_model_calls: invocation.allows_model_calls,
             calling_session: invocation.calling_session,
             process_session: invocation.process_session,
             working_directory: invocation.working_directory,
@@ -182,12 +194,16 @@ impl Context {
             parent: invocation.parent,
         }
     }
+    pub fn allows_model_calls(&self) -> bool {
+        self.allows_model_calls
+    }
     pub fn invocation(&self) -> Invocation {
         Invocation {
             at: self.ran_at,
             machine: self.machine.clone(),
             authorship: self.authorship.clone(),
             wake: self.wake.clone(),
+            allows_model_calls: self.allows_model_calls,
             calling_session: self.calling_session.clone(),
             process_session: self.process_session.clone(),
             working_directory: self.working_directory.clone(),

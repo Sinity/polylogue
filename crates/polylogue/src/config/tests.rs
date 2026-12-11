@@ -756,3 +756,22 @@ fn native_host_identity_is_stable() {
     assert_eq!(first.machine, second.machine);
     assert_eq!(first.host, second.host);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_explicit_runtime_overrides_the_login_temporary_directory() {
+    let mut env = EnvSnapshot::from_values([
+        ("HOME".into(), "/example/home".into()),
+        ("TMPDIR".into(), "/example/tmp".into()),
+    ]);
+    assert_eq!(
+        Paths::resolve(&env).unwrap().runtime,
+        Path::new("/example/tmp")
+    );
+    env.values
+        .insert("XDG_RUNTIME_DIR".into(), "/example/runtime".into());
+    assert_eq!(
+        Paths::resolve(&env).unwrap().runtime,
+        Path::new("/example/runtime")
+    );
+}
