@@ -90,8 +90,9 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
     };
     write(&mut archive, FIRST);
     let text = "sessions where id:7ea43";
+    let fields = ["id".to_owned()];
     let mut ask = ask(text);
-    ask.fields = &["id"];
+    ask.fields = &fields;
     let (retained, references) = {
         let pool = archive.reads().unwrap();
         let reader = pool.reader().unwrap();
