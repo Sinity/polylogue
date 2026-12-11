@@ -36,7 +36,13 @@ fn page_placement_retry_keeps_the_accepted_session_as_a_prefix_becomes_ambiguous
     assert_eq!(first[0]["outcome"]["reply"]["reply"]["repeat"], false);
 
     write_session(&d.home, SECOND);
-    d.wait_for(|_| read(&d, SECOND).value().is_some());
+    d.wait_for(|_| {
+        d.daemon
+            .reads
+            .reader()
+            .and_then(|reader| reader.session_ids_starting(SECOND, 1))
+            .is_ok_and(|found| found.iter().any(|session| session.to_string() == SECOND))
+    });
     assert_eq!(
         refusal(read(&d, "claude-code:7ea43")).code.as_deref(),
         Some("ambiguous")
