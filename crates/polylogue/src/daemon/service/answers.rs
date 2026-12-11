@@ -233,7 +233,11 @@ pub(crate) fn context(
             let settings = reader
                 .settings_snapshot(&operation.machine)
                 .map_err(|error| Box::new(store_error(&error)))?;
-            crate::embeddings::Provider::from_settings(&settings, &d.config.embedding_credentials)
+            super::super::query::ranking_provider(
+                &settings,
+                &d.config,
+                operation.allows_model_calls(),
+            )
         };
         let near =
             |q: &str| super::super::query::ranking_similarity(&reader, &d.warm, &provider, q);
@@ -571,51 +575,62 @@ pub(crate) fn query_targets_in(
     container: Option<&polylogue_model::Reference>,
 ) -> Result<Vec<polylogue_model::Reference>, Failure> {
     use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
-    crate::daemon::query::with_ranking(reader, &d.warm, &d.config, |ranking_identity, near| {
-        let operation = d.resolve_operation_context(invocation.clone())?;
-        let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(&operation))
-            .ranked(ranking_identity.clone(), near);
-        let options = crate::daemon::query::execution_options(
-            reader,
-            &ask,
-            uuid::Uuid::new_v4().as_u128() as u64,
-        )?;
-        let selection = reader.prepare_query_selection(query, &options)?;
-        if selection.program().shape != polylogue_query::Shape::Rows {
-            return Err(Failure::bad_request(
-                "annotations require identifiable rows, not a grouped or aggregate population",
-            ));
-        }
-        let object = selection.query_object()?;
-        let query_options =
-            polylogue_store::query::execute::options_snapshot(&options, false, ranking_identity)?;
-        let accepted = operation
-            .accepted_request()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(Failure::internal)?;
-        let mut binding =
-            selection.execution_binding(query_options, ExecutionPresentation::Query, accepted)?;
-        binding
-            .replay
-            .context
-            .versions
-            .extend(operation.cursor_versions());
-        let run = QueryRun {
-            id: polylogue_reading::operation::new_run_id(),
-            query_id: Some(selection.query_id()),
-            at: operation.ran_at,
-            read_position: reader.read_position()?,
-            machine: operation.machine.clone(),
-            authorship: operation.authorship.clone(),
-            binding: RunBinding::Original {
-                execution: Box::new(binding),
-            },
-        };
-        let hash = run.binding_hash().map_err(Failure::internal)?;
-        let writes = &d.writer();
-        operation.check_parent_lifetime()?;
-        polylogue_reading::execution::record(
+    crate::daemon::query::with_ranking(
+        reader,
+        &d.warm,
+        &d.config,
+        invocation.allows_model_calls(),
+        |ranking_identity, near| {
+            let operation = d.resolve_operation_context(invocation.clone())?;
+            let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(&operation))
+                .ranked(ranking_identity.clone(), near);
+            let options = crate::daemon::query::execution_options(
+                reader,
+                &ask,
+                uuid::Uuid::new_v4().as_u128() as u64,
+            )?;
+            let selection = reader.prepare_query_selection(query, &options)?;
+            if selection.program().shape != polylogue_query::Shape::Rows {
+                return Err(Failure::bad_request(
+                    "annotations require identifiable rows, not a grouped or aggregate population",
+                ));
+            }
+            let object = selection.query_object()?;
+            let query_options = polylogue_store::query::execute::options_snapshot(
+                &options,
+                false,
+                ranking_identity,
+            )?;
+            let accepted = operation
+                .accepted_request()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(Failure::internal)?;
+            let mut binding = selection.execution_binding(
+                query_options,
+                ExecutionPresentation::Query,
+                accepted,
+            )?;
+            binding
+                .replay
+                .context
+                .versions
+                .extend(operation.cursor_versions());
+            let run = QueryRun {
+                id: polylogue_reading::operation::new_run_id(),
+                query_id: Some(selection.query_id()),
+                at: operation.ran_at,
+                read_position: reader.read_position()?,
+                machine: operation.machine.clone(),
+                authorship: operation.authorship.clone(),
+                binding: RunBinding::Original {
+                    execution: Box::new(binding),
+                },
+            };
+            let hash = run.binding_hash().map_err(Failure::internal)?;
+            let writes = &d.writer();
+            operation.check_parent_lifetime()?;
+            polylogue_reading::execution::record(
                 writes,
                 operation.parent_lifetime(),
                 Some(object),
@@ -691,5 +706,6 @@ pub(crate) fn query_targets_in(
                     })
                 })().map_err(|failure: Failure| polylogue_reading::Error::Operation(failure.error)),
             ).map_err(Failure::from)
-    })
+        },
+    )
 }

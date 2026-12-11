@@ -228,7 +228,7 @@ pub(crate) fn page(
         .map_err(|error| failure(error, &request))?;
     let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
         .map_err(|error| failure(error, &request))?;
-    if displayed {
+    if displayed && call.caller.allows_read_effects {
         record_seen(call.daemon, call.invocation, marks);
     }
     let pending = page.snapshot.missing.clone();

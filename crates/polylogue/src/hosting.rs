@@ -493,7 +493,7 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
     if let Some(parent) = config.socket.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let listener = crate::socket::with_short_path(&config.socket, crate::socket::bind)?;
+    let listener = crate::socket::bind(&config.socket)?;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(&config.cwd)
@@ -761,8 +761,9 @@ fn wait_for_host_socket(
     exited: &std::os::fd::OwnedFd,
     until: Instant,
 ) -> std::io::Result<HostSocket> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let mut probe = true;
+    use crate::socket::Wake;
+    use std::os::fd::AsFd as _;
+    let exited = Some(exited.as_fd());
     loop {
         if Instant::now() >= until {
             return Err(std::io::Error::new(
@@ -770,36 +771,18 @@ fn wait_for_host_socket(
                 "polylogue internal host did not open its socket before the deadline",
             ));
         }
-        let mut events = [
-            PollFd::new(watch, PollFlags::IN),
-            PollFd::new(exited, PollFlags::IN),
-        ];
         // An already exited child wins over a simultaneously published socket.
-        match poll(&mut events, Some(&Timespec::default())) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        if !events[1].revents().is_empty() {
+        if matches!(watch.wait(exited, Some(Duration::ZERO))?, Wake::Woken) {
             return Ok(HostSocket::Exited);
         }
-        if !events[0].revents().is_empty() {
-            probe |= watch.changed()?;
-        }
-        if probe {
-            match crate::socket::connect(socket) {
-                Ok(stream) => return Ok(HostSocket::Listening(stream)),
-                Err(error) if crate::client::is_down(&error) => {}
-                Err(error) => return Err(error),
-            }
-            probe = false;
+        match crate::socket::connect(socket) {
+            Ok(stream) => return Ok(HostSocket::Listening(stream)),
+            Err(error) if crate::client::is_down(&error) => {}
+            Err(error) => return Err(error),
         }
         let remaining = until.saturating_duration_since(Instant::now());
-        let timeout = Timespec::try_from(remaining).map_err(std::io::Error::other)?;
-        match poll(&mut events, Some(&timeout)) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
+        if matches!(watch.wait(exited, Some(remaining))?, Wake::Woken) {
+            return Ok(HostSocket::Exited);
         }
     }
 }

@@ -587,8 +587,12 @@ pub(crate) fn save_selection(
         Ok(None) => {}
     }
     let context = call.context()?;
-    let kept =
-        super::super::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
+    let kept = super::super::query::with_ranking(
+        &reader,
+        &d.warm,
+        &d.config,
+        invocation.allows_model_calls(),
+        |ranking_identity, near| {
             let ask = super::super::query::QueryRequest::new(&save.query, context)
                 .ranked(ranking_identity, near);
             super::super::query::save_selected(
@@ -600,7 +604,8 @@ pub(crate) fn save_selection(
                     .ok_or_else(|| Failure::internal("Save ran without its accepted selection"))?,
                 selection.resolved.as_deref(),
             )
-        });
+        },
+    );
     let mut kept = kept?;
     if let Some(run) = selection
         .retained

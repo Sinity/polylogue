@@ -2,11 +2,14 @@ use super::*;
 use polylogue_store::Archive;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_public_socket_appears_by_rename_after_it_listens() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("daemon.sock");
     drop(UnixListener::bind(&path).unwrap());
+    use rustix::fs::inotify;
+    use std::mem::MaybeUninit;
     let events = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
     inotify::add_watch(
         &events,
@@ -53,6 +56,7 @@ fn failed_publication_preserves_the_destination_and_removes_its_private_socket()
     assert!(!dir.path().join("daemon.sock.binding").exists());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn private_publication_keeps_a_long_archive_socket_path_supported() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,6 +70,7 @@ fn private_publication_keeps_a_long_archive_socket_path_supported() {
     std::os::unix::net::UnixStream::connect(path).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_socket_path_longer_than_an_address_is_bound_and_reached_through_its_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -159,4 +164,37 @@ fn socket_wait_times_out_at_its_deadline_and_returns_a_startup_failure_at_once()
     let error =
         crate::client::wait_for_socket(&address(dir.path(), &path), None, None).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_connected_socket_carries_kernel_process_and_user_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.sock");
+    let listener = bind(&path).unwrap();
+    let client = connect(&path).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    for stream in [&client, &server] {
+        let peer = credentials(stream).unwrap();
+        assert_eq!(peer.pid, std::process::id());
+        assert_eq!(peer.uid, rustix::process::geteuid().as_raw());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_overlong_socket_reports_the_runtime_path_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("a".repeat(SOCKET_PATH_LIMIT))
+        .join("daemon.sock");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let error = bind(&path).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains("choose a shorter runtime directory")
+    );
+    assert!(!path.exists());
 }
