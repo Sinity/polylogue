@@ -76,6 +76,9 @@ pub struct BriefStep {
     /// Continue from a previous page's cursor
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Recent directory references with no expanded archive content
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
     /// Session references or name prefixes pasted into a hook prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("unlisted" = true))]

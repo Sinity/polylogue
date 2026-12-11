@@ -53,6 +53,22 @@ impl Verb for Brief {
             budget,
             ..*call
         };
+        if step.compact {
+            if !matches!(selection.given, LineSubject::None)
+                || !step.mentions.is_empty()
+                || for_session.is_some()
+                || step.cursor.is_some()
+                || step.source != Default::default()
+            {
+                return Err(Failure::bad_request(
+                    "compact brief takes only a directory and a budget",
+                ));
+            }
+            let cwd = call.directory(step.cwd.as_deref())?;
+            return Ok(prepare_context(&call, BriefRequest::Compact { cwd })?
+                .map(|reply| StepAnswer::Brief(Box::new(reply)))
+                .into());
+        }
         if !step.mentions.is_empty() {
             if !matches!(selection.given, LineSubject::None) {
                 return Err(Failure::bad_request(

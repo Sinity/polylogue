@@ -183,6 +183,7 @@ pub(crate) fn context(
 ) -> Answer<crate::brief::BriefReply> {
     use polylogue_store::read::limit::ReadLimit;
     let is_advisory = matches!(ask, BriefRequest::Advisory { .. });
+    let is_compact = matches!(ask, BriefRequest::Compact { .. });
     // One advisory at a time per recipient session, and none within its
     // cooldown; other sessions' advisories go on beside it.
     let reservation = if let BriefRequest::Advisory { session, .. } = ask {
@@ -198,7 +199,11 @@ pub(crate) fn context(
     };
     // Read pending records before opening the snapshot, so every accepted
     // delivery is represented here or in the committed rows we read.
-    let pending_deliveries = d.writer().archive().pending_deliveries();
+    let pending_deliveries = if is_compact {
+        Vec::new()
+    } else {
+        d.writer().archive().pending_deliveries()
+    };
     let pending_refs: Vec<_> = pending_deliveries
         .iter()
         .filter_map(|pending| match (&pending.write, ask.recipient()) {
@@ -227,7 +232,7 @@ pub(crate) fn context(
     let prepare = || -> Result<_, Box<Answer<crate::brief::BriefReply>>> {
         let reader = d.reads.reader().map_err(|e| Box::new(store_error(&e)))?;
         // A settings error stays the reason similarity cannot rank.
-        let provider = if is_advisory {
+        let provider = if is_advisory || is_compact {
             Ok(None)
         } else {
             let settings = reader
@@ -251,13 +256,16 @@ pub(crate) fn context(
             .read_position()
             .map_err(|e| Box::new(store_error(&e)))?;
         let prepared_position = position.clone();
-        let coverage = matches!(ask, BriefRequest::SessionStart { .. })
-            .then(|| {
-                d.missing(&reader)
-                    .map(|missing| brief::BriefArchiveScope { position, missing })
-            })
-            .transpose()
-            .map_err(|e| Box::new(store_error(&e)))?;
+        let coverage = matches!(
+            ask,
+            BriefRequest::SessionStart { .. } | BriefRequest::Compact { .. }
+        )
+        .then(|| {
+            d.missing(&reader)
+                .map(|missing| brief::BriefArchiveScope { position, missing })
+        })
+        .transpose()
+        .map_err(|e| Box::new(store_error(&e)))?;
         let prepared = brief::prepare(
             crate::brief::BriefContext {
                 reader: &reader,

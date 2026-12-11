@@ -136,6 +136,41 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
         "{transcript}"
     );
 
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let out = cli(
+            &env,
+            &[
+                "--json",
+                "brief",
+                "--cwd",
+                home.to_str().unwrap(),
+                "--compact",
+                "--budget",
+                "512",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let answer = json(&out);
+        let brief = &answer["reply"]["steps"][0]["outcome"]["reply"]["reply"];
+        if brief["prepared"]["refs"] == json!([session]) {
+            let text = brief["prepared"]["text"].as_str().unwrap();
+            assert!(text.len() <= 512 * 4, "{text}");
+            assert!(
+                !text.contains("Synthetic shell question")
+                    && !text.contains("Synthetic shell answer")
+            );
+            assert!(
+                brief["coverage"]["position"]["index_instance"].is_string(),
+                "{brief}"
+            );
+            break;
+        }
+        assert!(!brief["prepared"]["left_out"].is_null(), "{answer}");
+        assert!(std::time::Instant::now() < deadline, "{answer}");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
     let feed = cli(&env, &["dev", "feed"]);
     assert!(feed.status.success(), "{feed:?}");
     let feed = String::from_utf8(feed.stdout).unwrap();

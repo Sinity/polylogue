@@ -84,6 +84,8 @@ pub enum BriefRequest {
         session: Option<SessionId>,
         source: StartSource,
     },
+    /// Local directory references for an interactive shell request.
+    Compact { cwd: PathBuf },
     /// A judged file-targeted pointer for a prompt, with no archived body.
     Advisory {
         prompt: String,
@@ -121,6 +123,7 @@ impl BriefRequest {
                 source: StartSource::Resume,
                 ..
             } => RESUME_BUDGET,
+            Self::Compact { .. } => 512,
             _ => DEFAULT_BUDGET,
         }
     }
@@ -129,6 +132,7 @@ impl BriefRequest {
         match self {
             Self::SessionStart { session, .. } => session.as_ref(),
             Self::Advisory { session, .. } => Some(session),
+            Self::Compact { .. } => None,
             Self::Sessions { for_session, .. }
             | Self::Words { for_session, .. }
             | Self::Rows { for_session, .. } => for_session.as_ref(),
@@ -137,7 +141,9 @@ impl BriefRequest {
 
     pub fn cwd(&self) -> Option<&Path> {
         match self {
-            Self::SessionStart { cwd, .. } | Self::Advisory { cwd, .. } => Some(cwd),
+            Self::SessionStart { cwd, .. } | Self::Advisory { cwd, .. } | Self::Compact { cwd } => {
+                Some(cwd)
+            }
             Self::Words { cwd, .. } | Self::Rows { cwd, .. } => cwd.as_deref(),
             Self::Sessions { .. } => None,
         }
@@ -309,6 +315,7 @@ pub fn prepare(
             session,
             source,
         } => session_start(&brief, scope, cwd, session.as_ref(), *source, budget),
+        BriefRequest::Compact { cwd } => compact_directory(&brief, scope, cwd, budget),
         BriefRequest::Advisory {
             prompt,
             cwd,
@@ -1271,6 +1278,89 @@ fn last_brief(
     Ok(LastBrief::newest(committed, queued))
 }
 
+fn directory_lag(
+    position: Option<&polylogue_model::ReadPosition>,
+    coverage: Option<&BriefArchiveScope>,
+) -> Option<bool> {
+    let Some(coverage) = coverage else {
+        return Some(false);
+    };
+    let position = position?;
+    (position.index_instance == coverage.position.index_instance
+        && position.index <= coverage.position.index)
+        .then_some(position.index < coverage.position.index)
+}
+
+fn compact_directory(
+    brief: &BriefContext<'_, '_>,
+    scope: &SharedSessionsByDirectory,
+    cwd: &Path,
+    budget: u64,
+) -> Result<PreparedBrief, StoreError> {
+    const RECENT: usize = 8;
+    let dirs = scope_dirs(cwd);
+    let candidates = scope
+        .read(Some(std::time::Instant::now()), |index| {
+            let lag = directory_lag(index.position(), brief.coverage)?;
+            let sessions = index.sessions_under(&dirs, None);
+            let refs = sessions
+                .iter()
+                .take(RECENT)
+                .map(|session| Reference::Session(session.session.id.clone()).to_string())
+                .collect::<Vec<_>>();
+            Some((refs, lag, sessions.len().saturating_sub(RECENT)))
+        })
+        .flatten();
+    let mut fit = Fitter::new(
+        budget,
+        "Recent archive references for this directory.
+"
+        .into(),
+    )?;
+    if let Some((refs, lag, older)) = candidates {
+        fit.section(
+            "Recent sessions:",
+            refs.into_iter()
+                .map(|reference| BriefItem {
+                    text: String::new(),
+                    refs: vec![reference],
+                    expansion: None,
+                    attribution: None,
+                })
+                .collect(),
+            "recent sessions",
+            "polylogue here",
+        );
+        if lag {
+            fit.left_out.push(LeftOut {
+                item: "newer sessions".into(),
+                reason: "the directory index is still catching up".into(),
+            });
+        }
+        if older > 0 {
+            fit.left_out.push(LeftOut {
+                item: format!("{older} older sessions"),
+                reason: "outside the compact recent selection".into(),
+            });
+        }
+    } else {
+        fit.left_out.push(LeftOut {
+            item: "recent sessions".into(),
+            reason: "directory scope is unavailable at this read position".into(),
+        });
+    }
+    let (text, refs, left_out) = fit.finish("", |_| Ok(None))?;
+    Ok(PreparedBrief {
+        event: DeliveryEvent::SessionBrief,
+        text,
+        empty: refs.is_empty() && left_out.is_empty(),
+        refs,
+        left_out,
+        search_summary: None,
+        next: None,
+    })
+}
+
 fn session_start(
     brief: &BriefContext<'_, '_>,
     scope: &SharedSessionsByDirectory,
@@ -1300,15 +1390,7 @@ fn session_start(
     };
     let mut deadline = Deadline::default();
     let found = scope.read(Some(std::time::Instant::now()), |index| {
-        let position = index.position();
-        if let Some(coverage) = brief.coverage
-            && position.is_none_or(|scope| {
-                scope.index_instance != coverage.position.index_instance
-                    || scope.index > coverage.position.index
-            })
-        {
-            return None;
-        }
+        let lag = directory_lag(index.position(), brief.coverage)?;
         Some((
             DirectoryFacts::of(
                 index,
@@ -1317,7 +1399,7 @@ fn session_start(
                 now.unix_ms(),
                 previous.map(|p| p.at),
             ),
-            position.map(|position| position.index),
+            lag,
         ))
     });
     let scope_ahead = matches!(&found, Some(None));
@@ -1332,12 +1414,7 @@ fn session_start(
         targets.push(Reference::Session(s.clone()));
     }
     let scope_loaded = found.is_some();
-    let scope_incomplete = brief.coverage.is_some_and(|coverage| {
-        found
-            .as_ref()
-            .and_then(|(_, index)| *index)
-            .is_some_and(|index| index < coverage.position.index)
-    });
+    let scope_incomplete = found.as_ref().is_some_and(|(_, lag)| *lag);
     let no_sessions = !scope_incomplete && found.as_ref().is_some_and(|(h, _)| h.no_sessions);
     let (recent, live, beads) = match found {
         Some((h, _)) => (h.recent, Some(h.live), Some(h.beads)),
