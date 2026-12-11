@@ -52,6 +52,86 @@ fn selected(reader: &crate::Reader<'_>, text: &str) -> Vec<String> {
 }
 
 #[test]
+fn quoted_span_citations_must_match_the_source_before_the_note_is_written() {
+    use polylogue_model::{
+        annotation::{NewAnnotation, NewAnnotationLink},
+        user::UserWrite,
+    };
+
+    let archive = test_archive();
+    let writer = archive.writer.archive();
+    let write_note = |id: &str, text: &str| {
+        writer.user(crate::fixture::authored::operator_request(
+            id.into(),
+            UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::Note,
+                    key: None,
+                    value: Some(serde_json::json!(text)),
+                    valid_until: None,
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::parse("repo:synthetic").unwrap(),
+                    }],
+                }],
+            },
+        ))
+    };
+    let source = "the valve was closed";
+    let span = "span:annotation:source@source#c=0-20";
+    write_note("source", source).unwrap();
+    let exact = format!("Claim.[^1]\n\n[^1]: \"{source}\" <{span}>");
+    write_note("matching", &exact).unwrap();
+
+    for (id, text) in [
+        (
+            "contradiction",
+            format!("Claim.[^1]\n\n[^1]: \"the valve was open\" <{span}>"),
+        ),
+        (
+            "contradiction-after-match",
+            format!("{exact}\n[^2]: \"the valve was open\" <{span}>\n\nSecond claim.[^2]"),
+        ),
+    ] {
+        assert!(matches!(
+            write_note(id, &text),
+            Err(StoreError::Selection {
+                code: polylogue_model::Code::BadValue,
+                message,
+            }) if message.contains(span)
+        ));
+    }
+    let label = format!("[\"ordinary label\"]({span}).[^1]\n\n[^1]: [\"footnote label\"]({span})");
+    write_note("labeled", &label).unwrap();
+
+    let reads = ReadPool::open(&archive.archive).unwrap();
+    let reader = reads.reader().unwrap();
+    assert_eq!(
+        selected(&reader, "annotations"),
+        ["labeled", "matching", "source"]
+    );
+    for id in ["matching", "labeled"] {
+        let stored = reader
+            .annotation(&polylogue_model::RevisionReference::exact(
+                id.into(),
+                id.into(),
+            ))
+            .unwrap()
+            .unwrap();
+        let mut citations = stored
+            .fact
+            .links
+            .iter()
+            .filter(|link| link.role == LinkRole::Cites);
+        let citation = citations.next().unwrap();
+        assert_eq!(citation.reference.to_string(), span);
+        assert_eq!(citation.quote.as_ref().unwrap().exact, source);
+        assert!(citation.seen_hash.is_some());
+        assert!(citations.next().is_none());
+    }
+}
+
+#[test]
 fn query_and_typed_about_share_forks_and_withdrawal() {
     let archive = test_archive();
     let about = (LinkRole::About, "session:codex:subject");
