@@ -614,9 +614,8 @@ fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     resumed.shutdown().unwrap();
 }
 
-/// A stop while an import parses a stored export ends it between items:
-/// the import is not reported done, no later item is parsed, and importing
-/// it again after a restart finishes the export, each item once.
+/// Stopping during an admitted export leaves an exact receipt with
+/// pending readability. The next import finishes the same revision.
 #[test]
 fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before the import", 1);
@@ -661,10 +660,22 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
     let answer = crate::client::receive(&mut client, None, |_| Ok(false))
         .unwrap()
         .expect("the import answers");
-    assert!(
-        answer.value().is_none(),
-        "a stopped import is not reported done: {answer:?}"
+    let command_surface::Outcome::Degraded { value, .. } = answer.outcome else {
+        panic!("the stopped import must retain its admission receipt: {answer:?}");
+    };
+    let receipt: polylogue_engine::ImportReport = serde_json::from_value(value).unwrap();
+    assert!(matches!(
+        &receipt.readable,
+        polylogue_engine::Readable::Incomplete { pending, failed }
+            if pending == &receipt.imported && pending.len() == 1 && failed.is_empty()
+    ));
+    let accepted = receipt.members[0].accepted.as_ref().unwrap();
+    let bytes = std::fs::read(&export).unwrap();
+    assert_eq!(
+        accepted.input,
+        polylogue_model::BlobHash::of(&bytes).to_string()
     );
+    assert_eq!(accepted.bytes, bytes.len() as u64);
 
     let session = |n: usize| SessionId::parse(&format!("claude-ai:imported-{n}")).unwrap();
     {
@@ -677,10 +688,16 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
         );
     }
     let mut resumed = crate::test_daemon::start_runtime(&root, daemon.config.clone()).unwrap();
-    crate::test_answers::ok(
+    let retried: polylogue_engine::ImportReport = serde_json::from_value(crate::test_answers::ok(
         crate::test_daemon::Call::new("import", serde_json::json!({"paths": [export]}))
             .answer(&resumed.daemon),
-    );
+    ))
+    .unwrap();
+    assert_eq!(retried.readable, polylogue_engine::Readable::Now);
+    assert_eq!(retried.already_stored.len(), 1);
+    let retried_member = retried.members[0].accepted.as_ref().unwrap();
+    assert_eq!(retried_member.input, accepted.input);
+    assert_eq!(retried_member.chain, accepted.chain);
     let reader = resumed.daemon.reads.reader().unwrap();
     let texts: Vec<String> = (0..3)
         .flat_map(|n| reader.messages(&session(n), false).unwrap())
