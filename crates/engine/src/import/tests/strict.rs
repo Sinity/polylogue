@@ -223,11 +223,27 @@ fn import_refuses_unwritten_pipes_and_keeps_regular_links() {
         assert!(direct.imported.is_empty());
         assert_eq!(fixture.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
         let directory = engine.import(&[dir]).unwrap();
-        assert_eq!(directory.imported, [linked_file]);
+        assert_eq!(
+            directory.imported.as_slice(),
+            std::slice::from_ref(&linked_file)
+        );
         assert_eq!(directory.refused.len(), 2);
         assert_eq!(directory.refused[0].path, linked_fifo);
         assert_eq!(directory.refused[1].path, fifo);
-        for refusal in direct.refused.into_iter().chain(directory.refused) {
+        // Losing the source path after successful admission does not
+        // withdraw the archive's existing input.
+        std::fs::remove_file(&linked_file).unwrap();
+        symlink(&fifo, &linked_file).unwrap();
+        let retry = engine.import(&[linked_file]).unwrap();
+        assert!(retry.imported.is_empty());
+        assert_eq!(retry.refused.len(), 1);
+        assert_eq!(fixture.count("SELECT COUNT(*) AS n FROM inputs.input"), 1);
+        for refusal in direct
+            .refused
+            .into_iter()
+            .chain(directory.refused)
+            .chain(retry.refused)
+        {
             assert_eq!(refusal.code, polylogue_model::Code::Refused);
             assert_eq!(refusal.reason, "import source is not a regular file");
         }
