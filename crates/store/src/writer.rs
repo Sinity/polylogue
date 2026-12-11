@@ -1792,9 +1792,10 @@ impl IndexWriterThread {
                 while rows < row_limit && bytes < BATCH_BYTES {
                     let fits = |message: &IndexWriterMessage| {
                         matches!(message,
-                            IndexWriterMessage::ReplaceChain(_, _, length, replacement, _)
+                            IndexWriterMessage::ReplaceChain(input, _, length, replacement, _)
                                 if rows.saturating_add(replacement.weight()) <= row_limit
-                                    && bytes.saturating_add(*length) <= BATCH_BYTES)
+                                    && bytes.saturating_add(*length) <= BATCH_BYTES
+                                    && !replacements.iter().any(|(queued, ..)| queued.id == input.id))
                     };
                     let next = match held_back.front() {
                         Some(next) if fits(next) => held_back.pop_front(),
@@ -1831,11 +1832,13 @@ impl IndexWriterThread {
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
                 let _doing = crate::activity::doing("replacing a chain's parse");
                 let weight = replacement.weight();
+                let units_before = self.batch.as_ref().map_or(0, |batch| batch.after.units);
                 let result = crate::timing::time(crate::timing::TimedStage::Rows, || {
                     self.replace_chain(input, chain, length, replacement)
                 });
                 if result.is_ok()
                     && let Some(batch) = &mut self.batch
+                    && batch.after.units > units_before
                 {
                     batch.rows += weight;
                     batch.bytes += length;
