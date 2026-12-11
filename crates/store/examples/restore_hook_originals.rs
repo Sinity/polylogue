@@ -38,9 +38,8 @@ fn replace_compaction(maps: &Path, selection: &Path, root: &Path) -> Result<(), 
     let originals = std::iter::from_fn(move || {
         if let Some(row) = rows.next() {
             return Some(
-                row.map(|original| {
+                row.inspect(|original| {
                     sightings += original.observations.len();
-                    original
                 })
                 .map_err(|error| polylogue_store::StoreError::Invalid(error.to_string())),
             );
