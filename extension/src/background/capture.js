@@ -271,11 +271,11 @@ export class Capturer {
       if (message && snapshot.conversation_id === conversation) confirmedTurn = message.id;
     }
     const contentFingerprint = await sha256(JSON.stringify(content(snapshot ?? info.session ?? {})));
-    const seenKey = `seen ${key}`;
+    const seenKey = `capture receipt ${key}`;
     const pageKey = `covered page ${key}`;
     const known = await this.seen.get({ [seenKey]: null });
     const prior = known[seenKey];
-    const previousFingerprint = prior?.fingerprint ?? prior;
+    const previousFingerprint = prior?.fingerprint;
     // A changed page with the same provider snapshot may be ahead of the
     // provider API. Keep asking until the source catches up.
     const observed = provider === "chatgpt" && shown?.conversation === conversation
@@ -330,7 +330,7 @@ export class Capturer {
       outcome = (await this.keep(base, files)) ? "stored" : "waiting";
     }
     if (outcome !== "unchanged" || prior?.retryDiscovery) {
-      await this.seen.set({ [seenKey]: contentFingerprint });
+      await this.seen.set({ [seenKey]: { fingerprint: contentFingerprint } });
     }
     const download = missing.length || this.downloading.has(key)
       ? this.download(tabId, key, base, files, missing, before, scope) : null;
