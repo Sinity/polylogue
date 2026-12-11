@@ -4,7 +4,7 @@
 //! Catch-up fills it newest first through the ordinary writer.
 //!
 //! The files and what they mean are [`crate::index::file`]'s. This module
-//! keeps, per archive and process, the index state as the archive's holder
+//! keeps the index state as the archive's holder
 //! found or made it; a process that does not hold the archive derives it
 //! from disk on each use.
 
@@ -17,12 +17,11 @@ use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File, TryLockError};
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-/// The index state of one archive in this process, shared by every
-/// [`Archive`] value for the same root.
+/// Index state held by one archive owner and its handle clones.
+#[derive(Default)]
 pub(crate) struct State {
-    root: PathBuf,
     inner: Mutex<IndexFilesState>,
 }
 
@@ -99,29 +98,12 @@ fn sync_if_present(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn state(root: &Path) -> Arc<State> {
-    static ARCHIVES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<State>>>> =
-        OnceLock::new();
-    let key = crate::read::scope::root_key(root);
-    let mut archives = ARCHIVES.get_or_init(Default::default).locked();
-    archives.retain(|_, state| state.strong_count() > 0);
-    if let Some(state) = archives.get(&key).and_then(Weak::upgrade) {
-        return state;
-    }
-    let state = Arc::new(State {
-        root: root.to_path_buf(),
-        inner: Mutex::default(),
-    });
-    archives.insert(key, Arc::downgrade(&state));
-    state
-}
-
 impl State {
-    fn files(&self) -> Result<IndexState> {
+    fn files(&self, paths: &crate::paths::HomePaths) -> Result<IndexState> {
         let known = self.inner.locked().files.clone();
         match known {
             Some(files) => Ok(files),
-            None => IndexState::read_paths(&crate::paths::HomePaths::of(&self.root)),
+            None => IndexState::read_paths(paths),
         }
     }
 
@@ -178,7 +160,7 @@ impl Archive {
             pin
         };
         let identity = (metadata.dev(), metadata.ino());
-        let mut state = self.index_build.inner.locked();
+        let mut state = self.state.index.inner.locked();
         if let Some(held) = state.held_files.get(&identity).and_then(Weak::upgrade) {
             return Ok(held);
         }
@@ -225,7 +207,7 @@ impl Archive {
         let selection = prepare_selector(&self.paths, &files.path)?;
         let published = select(self, &selection, false, Some(position), || {
             {
-                let mut state = self.index_build.inner.locked();
+                let mut state = self.state.index.inner.locked();
                 state.files = Some(IndexState {
                     installed: InstalledIndex::Current { archive, position },
                 });
@@ -253,7 +235,7 @@ impl Archive {
         files: &IndexFiles,
         cache_mib: i64,
     ) -> Result<Connection> {
-        if let Some(prepared) = self.index_build.prepared_index_for(files.identity) {
+        if let Some(prepared) = self.state.index.prepared_index_for(files.identity) {
             super::writer_settings(&prepared.connection, cache_mib)?;
             return Ok(prepared.connection);
         }
@@ -271,7 +253,7 @@ impl Archive {
     /// An internal read connection with TEMP writes available to hydration.
     /// Its facade owns application-write refusal.
     pub(crate) fn open_index_connection(&self, path: &Path) -> Result<Connection> {
-        if self.index_build.holds() {
+        if self.state.index.holds() {
             return super::open_read_connection(path);
         }
         // A separate process's install cannot be excluded with the local
@@ -295,7 +277,7 @@ impl Archive {
 
     /// The index file readers open, or why there is none to read.
     pub(crate) fn served_index(&self) -> Result<PathBuf> {
-        let files = self.index_build.files()?;
+        let files = self.state.index.files(&self.paths)?;
         if files.serves() {
             return Ok(self.index_db());
         }
@@ -306,7 +288,7 @@ impl Archive {
 
     /// The installed index and what it means.
     pub fn index_state(&self) -> Result<IndexState> {
-        self.index_build.files()
+        self.state.index.files(&self.paths)
     }
 
     /// What `status` shows of the index. The position the index was opened
@@ -384,7 +366,7 @@ pub(super) fn open_prepared(
 /// an empty one is installed for catch-up.
 pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> Result<()> {
     step("reading the archive position");
-    drop(archive.index_build.take_prepared_index());
+    drop(archive.state.index.take_prepared_index());
     let paths = &archive.paths;
     std::fs::create_dir_all(paths.index_dir())?;
     let id = crate::archive::metadata::read(paths)?
@@ -419,8 +401,8 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 Ok(_) => {
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
-                    crate::archive::index_instance::open(&index, Some(&archive.read_scope))?;
-                    archive.index_build.opened(files, index);
+                    crate::archive::index_instance::open(&index, Some(&archive.state.scope))?;
+                    archive.state.index.opened(files, index);
                     return Ok(());
                 }
                 Err(error) => match IndexStart::of(&error) {
@@ -440,14 +422,14 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     };
     let index = install_empty(archive, &start, &id, &mut step)?;
     crate::fault::check("index.after_creation", "")?;
-    crate::archive::index_instance::open(&index, Some(&archive.read_scope))?;
+    crate::archive::index_instance::open(&index, Some(&archive.state.scope))?;
     let files = IndexState {
         installed: InstalledIndex::Current {
             archive: id,
             position: Default::default(),
         },
     };
-    archive.index_build.opened(files, index);
+    archive.state.index.opened(files, index);
     Ok(())
 }
 
@@ -541,11 +523,11 @@ fn select(
         }
     }
     if reset_scope {
-        archive.read_scope.begin_reset()?;
+        archive.state.scope.begin_reset()?;
     }
     let published = fs::rename(selection, paths.index_db());
     if reset_scope {
-        archive.read_scope.finish_reset();
+        archive.state.scope.finish_reset();
     }
     published?;
     on_selected();

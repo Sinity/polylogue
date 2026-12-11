@@ -128,7 +128,7 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         1,
     );
     daemon.pause_notices();
-    let address = crate::client::Address::for_test(&daemon.daemon.archive);
+    let address = crate::client::Address::for_test(daemon.daemon.archive.paths());
     let listing = |selection: &str, cursor: Option<&str>| {
         let mut call = Call::new(
             "rows",
@@ -234,7 +234,7 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         );
     }
     let mcp = crate::mcp::tests::structured_call_as(
-        &daemon.daemon.archive,
+        daemon.daemon.archive.paths(),
         "rows",
         json!({"selection":ordered,"page_size":1,"fields":["id"]})
             .as_object()

@@ -25,6 +25,48 @@ impl HomePaths {
         &self.home
     }
 
+    /// Resolve existing ancestors before the archive directory itself exists.
+    pub fn resolved_root(root: &Path) -> PathBuf {
+        if let Ok(canonical) = root.canonicalize() {
+            return canonical;
+        }
+        match (root.parent(), root.file_name()) {
+            (Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                Self::resolved_root(parent).join(name)
+            }
+            _ => root.to_path_buf(),
+        }
+    }
+
+    /// Whether a daemon holds this archive's writer lock. A daemon takes
+    /// the lock before it opens the archive and binds its socket, so a held
+    /// lock with no socket answering means a daemon is still starting.
+    pub fn lock_held(&self) -> bool {
+        let Ok(file) = std::fs::OpenOptions::new().read(true).open(self.lock()) else {
+            return false;
+        };
+        match file.try_lock_shared() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        }
+    }
+
+    /// The latest recorded walk per machine, outside any index read.
+    pub fn source_walks(&self) -> crate::Result<Vec<polylogue_model::capture::FileWalk>> {
+        crate::run_state::walks(&self.run_state())
+    }
+
+    /// A reader for immutable content by committed blob hash and range.
+    pub fn blobs(&self) -> crate::blobs::Blobs {
+        crate::blobs::Blobs::new(self.archive_dir(), self.inputs_db())
+    }
+
     /// The daemon's lock: a file under flock holding its pid.
     pub fn lock(&self) -> PathBuf {
         self.home.join("lock")

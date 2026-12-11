@@ -107,7 +107,7 @@ fn an_origin_and_id_prefix_names_its_session() {
         json!([format!("session:{FIRST}")])
     );
     // An MCP tool call with the same selection reads the same session.
-    let archive = polylogue_store::Archive::at(&d.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&d.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
         &archive,
         "rows",

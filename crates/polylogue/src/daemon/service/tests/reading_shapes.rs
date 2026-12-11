@@ -1507,7 +1507,7 @@ fn a_word_search_takes_added_columns_on_every_surface() {
     assert_eq!(socket["reply"]["rows"][0]["messages"], 1);
     // One prompt and no model response: nothing is priced, so no cost.
     assert!(socket["reply"]["rows"][0]["cost"].is_null(), "{socket}");
-    let archive = polylogue_store::Archive::at(&d.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&d.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
         &archive,
         "rows",

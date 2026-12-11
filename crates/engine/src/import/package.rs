@@ -10,7 +10,7 @@
 //! held at once. A corrupt member is found in the first pass and refuses its
 //! container before anything of it is handed on.
 use super::*;
-use polylogue_store::{ContainerDirectory, InContainer};
+use polylogue_store::{ContainerDirectory, InContainer, paths::HomePaths};
 use std::io::{Read, Seek};
 use std::os::unix::fs::OpenOptionsExt as _;
 use zip::{ZipReadOptions, read::OwnedZipFileEntry, unstable::read::ZipIterable};
@@ -88,23 +88,22 @@ impl PendingMember {
 
     fn prepare(
         path: PathBuf,
-        archive: &Archive,
+        archive: &HomePaths,
         mut source: impl Read,
         in_container: Option<InContainer>,
     ) -> std::io::Result<Self> {
-        let (bytes, format) = archive
-            .prepare_write(|output| {
-                // The longest container signature is four bytes. Feed them
-                // back into the encoder so these are exactly the staged bytes.
-                let mut magic = Vec::with_capacity(4);
-                source.by_ref().take(4).read_to_end(&mut magic)?;
-                std::io::copy(&mut magic.as_slice().chain(source), output)?;
-                Ok(Container::of(&path, &magic))
-            })
-            .map_err(|error| match error {
-                polylogue_store::StoreError::Io(error) => error,
-                error => std::io::Error::other(error),
-            })?;
+        let (bytes, format) = polylogue_store::staging::prepare_write(archive, |output| {
+            // The longest container signature is four bytes. Feed them
+            // back into the encoder so these are exactly the staged bytes.
+            let mut magic = Vec::with_capacity(4);
+            source.by_ref().take(4).read_to_end(&mut magic)?;
+            std::io::copy(&mut magic.as_slice().chain(source), output)?;
+            Ok(Container::of(&path, &magic))
+        })
+        .map_err(|error| match error {
+            polylogue_store::StoreError::Io(error) => error,
+            error => std::io::Error::other(error),
+        })?;
         Ok(Self {
             path,
             bytes: Some(bytes),
@@ -151,7 +150,7 @@ pub(super) enum Walked {
 /// import), before any member of it is handed on.
 pub(super) fn walk(
     path: &Path,
-    archive: &Archive,
+    archive: &HomePaths,
     origin: Option<&str>,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,
 ) -> std::io::Result<Vec<(PathBuf, std::io::Error)>> {
@@ -228,7 +227,7 @@ fn hand_on_files(
 fn expand_members(
     mut pending: Vec<PendingMember>,
     root: &Path,
-    archive: &Archive,
+    archive: &HomePaths,
     origin: Option<&str>,
     seen: &mut Expansion,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,
@@ -247,7 +246,7 @@ fn expand_members(
 
 /// A file given directly: a container is left in its file, to be read from
 /// there; any other file is prepared.
-fn prepare_source(path: PathBuf, archive: &Archive) -> std::io::Result<PendingMember> {
+fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<PendingMember> {
     let mut source = SourceFile::open(&path)?;
     let before = FileFacts::of(&source.metadata()?);
     let mut magic = Vec::with_capacity(4);
@@ -325,7 +324,7 @@ struct Expansion {
 
 /// Refuses a member whose declared decoded size cannot fit in the free
 /// staging space, before any of it is decoded.
-fn fits_in_staging(archive: &Archive, declared: u64) -> std::io::Result<()> {
+fn fits_in_staging(archive: &HomePaths, declared: u64) -> std::io::Result<()> {
     let directory = archive.staging_dir();
     std::fs::create_dir_all(&directory)?;
     let stats = rustix::fs::statvfs(&directory).map_err(std::io::Error::from)?;
@@ -388,7 +387,7 @@ struct ListedMember {
 
 fn expand(
     pending: PendingMember,
-    archive: &Archive,
+    archive: &HomePaths,
     origin: Option<&str>,
     seen: &mut Expansion,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,
@@ -677,7 +676,7 @@ fn hand_on_zip(
     mut pending: Vec<PendingMember>,
     root: &Path,
     file: &mut Box<dyn ReadSeek>,
-    archive: &Archive,
+    archive: &HomePaths,
     origin: Option<&str>,
     seen: &mut Expansion,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,

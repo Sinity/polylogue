@@ -83,44 +83,43 @@ impl Engine {
             let archive = self.archive.clone();
             let mut current = None;
             let mut failed = None;
-            let walked =
-                package::walk(
-                    path,
-                    &archive,
-                    options.origin.as_deref(),
-                    &mut |walked| match walked {
-                        package::Walked::Top(top) => {
-                            current = Some(runs.len());
-                            runs.push(self.begin_import(path, &top, options));
-                            Ok(())
-                        }
-                        package::Walked::Member(member) => {
-                            let at = current.expect("the top is walked before its members");
-                            if let Some(item) =
-                                Self::import_member(&mut runs[at], *member, options, &mut report)
+            let walked = package::walk(
+                path,
+                archive.paths(),
+                options.origin.as_deref(),
+                &mut |walked| match walked {
+                    package::Walked::Top(top) => {
+                        current = Some(runs.len());
+                        runs.push(self.begin_import(path, &top, options));
+                        Ok(())
+                    }
+                    package::Walked::Member(member) => {
+                        let at = current.expect("the top is walked before its members");
+                        if let Some(item) =
+                            Self::import_member(&mut runs[at], *member, options, &mut report)
+                        {
+                            queued_bytes += item.staged.prepared.len();
+                            queued.push((at, item));
+                            if queued.len() >= IMPORT_GROUP_MEMBERS
+                                || queued_bytes >= IMPORT_GROUP_BYTES
                             {
-                                queued_bytes += item.staged.prepared.len();
-                                queued.push((at, item));
-                                if queued.len() >= IMPORT_GROUP_MEMBERS
-                                    || queued_bytes >= IMPORT_GROUP_BYTES
-                                {
-                                    queued_bytes = 0;
-                                    self.store_queued_imports(
-                                        &mut runs,
-                                        std::mem::take(&mut queued),
-                                        &mut report,
-                                        &mut parse_deadline,
-                                    )
-                                    .map_err(|error| {
-                                        failed = Some(error);
-                                        std::io::Error::other("the import stopped")
-                                    })?;
-                                }
+                                queued_bytes = 0;
+                                self.store_queued_imports(
+                                    &mut runs,
+                                    std::mem::take(&mut queued),
+                                    &mut report,
+                                    &mut parse_deadline,
+                                )
+                                .map_err(|error| {
+                                    failed = Some(error);
+                                    std::io::Error::other("the import stopped")
+                                })?;
                             }
-                            Ok(())
                         }
-                    },
-                );
+                        Ok(())
+                    }
+                },
+            );
             if let Some(error) = failed {
                 return Err(error);
             }

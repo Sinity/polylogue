@@ -21,7 +21,7 @@ fn routes(
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, bytes).unwrap();
     }
-    let archive = Archive::at(&scratch.path().join("encoded"));
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
     let members = staged(&scratch.path().join(entry), &archive, named)?;
     Ok(members
         .iter()

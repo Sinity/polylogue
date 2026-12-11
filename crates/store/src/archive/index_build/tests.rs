@@ -1,7 +1,7 @@
 use super::*;
 
 fn mark_prepared_connection(archive: &Archive) {
-    let state = archive.index_build.inner.locked();
+    let state = archive.state.index.inner.locked();
     state
         .prepared_index
         .as_ref()

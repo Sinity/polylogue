@@ -30,7 +30,7 @@ use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
 use polylogue_sources::Support;
 use polylogue_sources::origin::by_name;
-use polylogue_store::Archive;
+use polylogue_store::paths::HomePaths;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -632,11 +632,11 @@ fn ask_for_context(
         fresh: false,
         format: Default::default(),
     };
-    let archive = Archive::at(&startup.config.archive);
+    let archive = HomePaths::of(&startup.config.archive);
     let socket = startup.config.paths.socket(&startup.config.archive);
     exchange(&socket, &request, allowance).map_err(|cause| {
-        if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.paths.archive_json().is_file() {
-            HookNoAnswer::ArchiveUnavailable(archive.root.clone())
+        if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.archive_json().is_file() {
+            HookNoAnswer::ArchiveUnavailable(archive.home().to_path_buf())
         } else {
             cause
         }

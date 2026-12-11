@@ -842,6 +842,15 @@ A query resolves to a closed `Plan`, which the store executes. All SQL lives in
 the `store` crate; no other crate opens SQLite. Clients of the daemon receive typed
 replies, never connections or SQL.
 
+An archive location names the files and the native lock. Opening the archive
+under that lock gives the owner shared read-scope and index-publication state.
+Every serving pool uses a clone of that owner, so a scope reset invalidates
+its prepared reads across pools, including reads on a pinned older generation.
+A local operator observation opens the installed index under the normal disk
+publication fences with its own leases. It cannot supply a serving scope
+or write vectors. Releasing the native archive lock cancels the owner's
+remaining reads.
+
 Every connection names an archive table by its file: `inputs.observation`,
 `authored.annotation`, `queries.query_run`, `vectors.vector`. The archive files
 are attached under those names on every connection that reads them; index

@@ -117,18 +117,18 @@ fn a_boot_generation_change_ends_earlier_reads() {
     {
         let root = dir.path().join("standalone");
         std::fs::create_dir(&root).unwrap();
-        let archive = crate::Archive::at(&root);
+        let archive = crate::Archive::with_paths(crate::paths::HomePaths::of(&root));
         let conn = index();
         let original = archive.scope_token().unwrap();
-        begin(&conn, "boot-a", Some(&archive.read_scope)).unwrap();
+        begin(&conn, "boot-a", Some(&archive.state.scope)).unwrap();
         assert!(matches!(
             original.check(),
             Err(crate::StoreError::ScopeChanged)
         ));
         let current = archive.scope_token().unwrap();
-        begin(&conn, "boot-a", Some(&archive.read_scope)).unwrap();
+        begin(&conn, "boot-a", Some(&archive.state.scope)).unwrap();
         assert!(current.check().is_ok());
-        begin(&conn, "boot-b", Some(&archive.read_scope)).unwrap();
+        begin(&conn, "boot-b", Some(&archive.state.scope)).unwrap();
         assert!(matches!(
             current.check(),
             Err(crate::StoreError::ScopeChanged)

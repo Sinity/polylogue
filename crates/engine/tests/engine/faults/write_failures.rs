@@ -94,7 +94,7 @@ fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
 fn stored_inputs(w: &ClaudeHome) -> Vec<(String, Vec<u8>)> {
     let pool = w.reads();
     let reader = pool.reader().unwrap();
-    let blobs = Arc::new(polylogue_store::Archive::at(&w.root).blobs().unwrap());
+    let blobs = Arc::new(polylogue_store::paths::HomePaths::of(&w.root).blobs());
     let mut inputs = reader
         .known_watched_inputs("test-machine")
         .unwrap()

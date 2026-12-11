@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Archive;
 
 /// A reply delivered one byte per read.
 struct Trickle<'a>(&'a [u8]);
@@ -100,7 +101,7 @@ fn a_caller_that_stops_at_an_event_reads_no_further() {
 fn an_async_caller_that_cancels_hangs_up_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let address = Address {
-        archive: Archive::at(dir.path()),
+        archive: polylogue_store::paths::HomePaths::of(dir.path()),
         socket: dir.path().join("daemon.sock"),
     };
     let listener = crate::socket::bind(&address.socket).unwrap();
@@ -150,7 +151,7 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
     let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let address = Address {
-        archive: Archive::at(dir.path()),
+        archive: polylogue_store::paths::HomePaths::of(dir.path()),
         socket: dir.path().join("daemon.sock"),
     };
     let request =

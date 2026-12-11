@@ -24,7 +24,7 @@ fn codex_usage_and_rate_only_quota_reach_mcp() {
             .count()
             == 2
     });
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let usage = crate::test_answers::ok(crate::mcp::tests::structured_call_as(
         &archive,
         "rows",

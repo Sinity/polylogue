@@ -14,7 +14,7 @@ pub(crate) fn tool_call(operation: &str, arguments: Value, request_id: &str) -> 
 /// Runs `operation` through its tool; a name that is no command is called
 /// as a tool name, so its refusal can be checked.
 pub(crate) fn call(
-    archive: &Archive,
+    archive: &HomePaths,
     operation: &str,
     arguments: serde_json::Map<String, Value>,
 ) -> Result<String, String> {
@@ -28,7 +28,7 @@ pub(crate) fn call(
 
 /// [`call`] with the caller's retry identity.
 pub(crate) fn call_as(
-    archive: &Archive,
+    archive: &HomePaths,
     operation: &str,
     arguments: serde_json::Map<String, Value>,
     request_id: &str,
@@ -44,7 +44,7 @@ pub(crate) fn call_as(
 
 /// The tool result's complete answer, independent of its human text.
 pub(crate) fn structured_call_as(
-    archive: &Archive,
+    archive: &HomePaths,
     operation: &str,
     arguments: serde_json::Map<String, Value>,
     request_id: &str,
@@ -75,7 +75,7 @@ pub(crate) fn structured_call_as(
 }
 
 pub(crate) fn call_page(
-    archive: &Archive,
+    archive: &HomePaths,
     operation: &str,
     arguments: Value,
     cursor: Option<&str>,
@@ -89,7 +89,7 @@ pub(crate) fn call_page(
 
 /// A listener where a fixture archive's daemon would answer, for a test
 /// that plays the daemon.
-fn stand_in_daemon(archive: &Archive) -> std::os::unix::net::UnixListener {
+fn stand_in_daemon(archive: &HomePaths) -> std::os::unix::net::UnixListener {
     let socket = crate::client::Address::for_test(archive).socket;
     crate::config::create_private_dir(socket.parent().unwrap()).unwrap();
     crate::socket::bind(&socket).unwrap()
@@ -97,7 +97,7 @@ fn stand_in_daemon(archive: &Archive) -> std::os::unix::net::UnixListener {
 
 /// Runs one tool call on its own runtime, as the server's handler runs it.
 pub(crate) fn call_with_limit(
-    archive: &Archive,
+    archive: &HomePaths,
     name: &str,
     arguments: serde_json::Map<String, Value>,
     deadline_ms: Option<i64>,
@@ -117,7 +117,7 @@ pub(crate) fn call_with_limit(
 /// Serves MCP on one end of a socket pair, as `polylogue mcp` serves stdio.
 pub(crate) fn serve_socket(
     socket: std::os::unix::net::UnixStream,
-    archive: &Archive,
+    archive: &HomePaths,
 ) -> std::io::Result<()> {
     super::runtime()?.block_on(async {
         socket.set_nonblocking(true)?;
@@ -140,7 +140,7 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    pub(crate) fn start(archive: &Archive) -> Self {
+    pub(crate) fn start(archive: &HomePaths) -> Self {
         let (client, socket) = std::os::unix::net::UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(60)))
@@ -155,7 +155,7 @@ impl Peer {
     }
 
     /// A session that has completed `initialize`.
-    pub(crate) fn initialized(archive: &Archive) -> Self {
+    pub(crate) fn initialized(archive: &HomePaths) -> Self {
         let mut peer = Self::start(archive);
         let reply = peer.request(initialize());
         assert!(reply["result"].is_object(), "{reply}");
@@ -196,7 +196,7 @@ impl Drop for Peer {
     }
 }
 
-fn call_params(archive: &Archive, params: Value) -> Result<String, String> {
+fn call_params(archive: &HomePaths, params: Value) -> Result<String, String> {
     call_with_limit(
         archive,
         params["name"].as_str().unwrap(),
@@ -215,7 +215,7 @@ fn args(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
 #[test]
 fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
     let w = test_daemon::start("the walrus migration");
-    let archive = Archive::at(&w.daemon.archive.root);
+    let archive = HomePaths::of(&w.daemon.archive.root);
 
     let status: serde_json::Value =
         serde_json::from_str(&call(&archive, "status", args(json!({}))).unwrap()).unwrap();
@@ -293,7 +293,7 @@ fn initialize() -> Value {
 #[test]
 fn stdio_answers_initialize_tools_calls_and_errors() {
     let w = test_daemon::start("the walrus migration");
-    let archive = Archive::at(&w.daemon.archive.root);
+    let archive = HomePaths::of(&w.daemon.archive.root);
     let requests = [
         initialize().to_string(),
         json!({"jsonrpc":"2.0", "method":"notifications/initialized"}).to_string(),
@@ -348,7 +348,7 @@ fn stdio_answers_initialize_tools_calls_and_errors() {
 #[test]
 fn discovery_and_inline_requests_keep_protocol_metadata() {
     let temp = tempfile::tempdir().unwrap();
-    let archive = Archive::at(temp.path());
+    let archive = HomePaths::of(temp.path());
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}});
     let mut session = Peer::start(&archive);
     let discovery = session.request(
@@ -380,7 +380,7 @@ fn discovery_and_inline_requests_keep_protocol_metadata() {
 #[test]
 fn protocol_ids_null_arguments_and_ping_follow_the_request_version() {
     let temp = tempfile::tempdir().unwrap();
-    let archive = Archive::at(temp.path());
+    let archive = HomePaths::of(temp.path());
     let mut session = Peer::initialized(&archive);
     let id = json!(i64::MAX);
     let ping = session.request(json!({"jsonrpc":"2.0", "id":id, "method":"ping"}));
@@ -399,7 +399,7 @@ fn protocol_ids_null_arguments_and_ping_follow_the_request_version() {
 #[test]
 fn malformed_request_ids_get_no_reply_and_keep_the_session() {
     let temp = tempfile::tempdir().unwrap();
-    let archive = Archive::at(temp.path());
+    let archive = HomePaths::of(temp.path());
     let mut session = Peer::start(&archive);
     // A reply without the caller's id could not be matched to its request.
     for id in [json!({"wrong":1}), json!([1]), json!(true)] {
@@ -413,7 +413,7 @@ fn malformed_request_ids_get_no_reply_and_keep_the_session() {
 #[test]
 fn server_instructions_are_the_card_naming_every_tool() {
     let temp = tempfile::tempdir().unwrap();
-    let info = Peer::start(&Archive::at(temp.path())).request(initialize());
+    let info = Peer::start(&HomePaths::of(temp.path())).request(initialize());
     let text = info["result"]["instructions"].as_str().unwrap();
     assert_eq!(text, crate::manual::card());
     for tool in [Tool::Read, Tool::Write, Tool::Act] {
@@ -426,7 +426,7 @@ fn server_instructions_are_the_card_naming_every_tool() {
 #[test]
 fn manual_query_examples_compile_through_the_public_command() {
     let w = test_daemon::start("manual query examples");
-    let archive = Archive::at(&w.daemon.archive.root);
+    let archive = HomePaths::of(&w.daemon.archive.root);
     let manual = crate::manual::text();
     let mut queries: Vec<&str> = manual
         .split('`')
@@ -528,7 +528,7 @@ fn every_argument_is_in_its_tool_schema_or_unlisted() {
 #[test]
 fn a_tool_call_names_one_of_its_operations() {
     let temp = tempfile::tempdir().unwrap();
-    let archive = Archive::at(temp.path());
+    let archive = HomePaths::of(temp.path());
     let run = |name: &str, arguments: Value| {
         call_with_limit(
             &archive,
@@ -588,14 +588,14 @@ fn a_tool_call_names_one_of_its_operations() {
     );
     let live = crate::test_daemon::start("finite context deadline");
     let rows = structured_call_as(
-        &live.daemon.archive,
+        live.daemon.archive.paths(),
         "rows",
         args(json!({"selection":"sessions"})),
         "finite-context-listing",
     );
     assert_eq!(rows.value().unwrap()["reply"]["count"], 1, "{rows:?}");
     let (_, answer, failed) = call_with_limit(
-        &live.daemon.archive, "polylogue_read",
+        live.daemon.archive.paths(), "polylogue_read",
         json!({"operation":"rows", "arguments":{"steps":[{"verb":"brief","cwd":"/synthetic"}]}, "request_id":"finite", "deadline":1000}).as_object().unwrap().clone(),
         None, &CancellationToken::new(), None,
     ).unwrap();
@@ -603,7 +603,7 @@ fn a_tool_call_names_one_of_its_operations() {
     let manual = format!("\nAgent manual:\n{}\n", crate::manual::text());
     let budget = manual.len().div_ceil(4) + 300;
     let (_, lifted, failed) = call_with_limit(
-        &live.daemon.archive, "polylogue_read",
+        live.daemon.archive.paths(), "polylogue_read",
         json!({"operation":"rows", "arguments":{"steps":[{"verb":"brief","cwd":"/synthetic"}]}, "request_id":"lifted", "deadline":null, "budget_tokens":budget}).as_object().unwrap().clone(),
         None, &CancellationToken::new(), None,
     ).unwrap();
@@ -621,7 +621,7 @@ fn tool_requests_and_answers_keep_terminal_controls_visible() {
     use std::io::{BufRead, BufReader, Write};
     let hostile = "\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\u{202e}";
     let directory = tempfile::tempdir().unwrap();
-    let archive = Archive::at(directory.path());
+    let archive = HomePaths::of(directory.path());
     let escaped = polylogue_render::terminal::escape(hostile);
     let error = call(&archive, hostile, args(json!({}))).unwrap_err();
     assert!(error.contains(&escaped), "{error}");
@@ -670,7 +670,7 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
             format: Default::default(),
         })
         .unwrap();
-    let mut session = Peer::initialized(&daemon.daemon.archive);
+    let mut session = Peer::initialized(daemon.daemon.archive.paths());
     let reply = session.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":crate::commands::declarations().mcp_call(&ready.request).unwrap()}));
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert_eq!(
@@ -782,7 +782,7 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
             .starts_with("/api/v1/dev/sql?")
     );
     let outside_arguments = call_with_limit(
-        &daemon.daemon.archive,
+        daemon.daemon.archive.paths(),
         "polylogue_read",
         args(json!({"operation":"rows","selection":"sessions","request_id":"outside"})),
         None,
@@ -810,7 +810,7 @@ fn json_mode_reports_a_failed_step_in_the_reply() {
         "steps": [{"verb": "read", "view": "dialogue"}, {"verb": "edit", "text": "edit"}]
     });
     let actual = structured_call_as(
-        &daemon.daemon.archive,
+        daemon.daemon.archive.paths(),
         "rows",
         args(arguments.clone()),
         "read-then-invalid-edit",
@@ -825,7 +825,7 @@ fn json_mode_reports_a_failed_step_in_the_reply() {
     // Exercise the case where the step report alone carries the failure.
     let reply = serde_json::to_string(&Answer::ok(value.clone())).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let archive = Archive::at(directory.path());
+    let archive = HomePaths::of(directory.path());
     let listener = stand_in_daemon(&archive);
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -850,7 +850,7 @@ fn json_mode_reports_a_failed_step_in_the_reply() {
 #[test]
 fn typed_acceptance_failure_answers_without_a_daemon() {
     let directory = tempfile::tempdir().unwrap();
-    let archive = Archive::at(directory.path());
+    let archive = HomePaths::of(directory.path());
     let params = json!({
         "name":"polylogue_read",
         "arguments":{
@@ -979,7 +979,7 @@ fn the_tools_as_they_ship_equal_the_page() {
 fn generated_mcp_follow_up_preserves_the_accepted_request() {
     use std::io::{BufRead, BufReader, Write};
     let directory = tempfile::tempdir().unwrap();
-    let archive = Archive::at(directory.path());
+    let archive = HomePaths::of(directory.path());
     let request = command_surface::RunnableRequest {
         deadline: command_surface::Deadline::None,
         budget_tokens: command_surface::TokenBudget::Unlimited,

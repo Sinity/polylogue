@@ -408,7 +408,7 @@ fn cancellation_and_scope_reset_are_reported_by_the_pair_readers() {
         ));
     });
     let reader = pool.reader().unwrap();
-    archive.archive.read_scope.begin_reset().unwrap();
+    archive.archive.state.scope.begin_reset().unwrap();
     assert!(matches!(
         reader.message_tool_pair(&call.id, 0),
         Err(StoreError::ScopeChanged)
@@ -417,7 +417,7 @@ fn cancellation_and_scope_reset_are_reported_by_the_pair_readers() {
         reader.message_tool_pair_sources(&call.id, 0),
         Err(StoreError::ScopeChanged)
     ));
-    archive.archive.read_scope.finish_reset();
+    archive.archive.state.scope.finish_reset();
 }
 
 #[test]

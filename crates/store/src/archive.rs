@@ -138,26 +138,34 @@ pub struct Archive {
     pub root: PathBuf,
     /// Every path under the archive home ([`crate::paths`]).
     pub paths: crate::paths::HomePaths,
-    pub(crate) read_scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     /// The stop request of the process using this archive. Every reader the
     /// store hands out, the writer's long work and the engine's loop observe
     /// it; clones share it.
     stop: crate::cancellation::Cancellation,
-    /// The index's state, shared by every value for this root
-    /// ([`index_build`]).
-    pub(crate) index_build: std::sync::Arc<index_build::State>,
+    pub(crate) state: std::sync::Arc<OpenState>,
+}
+
+/// The state shared by handles from one open, independent of path aliases.
+#[derive(Debug, Default)]
+pub(crate) struct OpenState {
+    pub(crate) scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
+    pub(crate) index: index_build::State,
 }
 
 /// Held by the daemon for as long as it runs. Only the holder writes.
 #[derive(Debug)]
 pub struct ArchiveLock {
     _file: File,
-    index_build: std::sync::Arc<index_build::State>,
+    state: std::sync::Arc<OpenState>,
+    stop: crate::cancellation::Cancellation,
 }
 
 impl Drop for ArchiveLock {
     fn drop(&mut self) {
-        drop(self.index_build.take_prepared_index());
+        self.stop.cancel();
+        // Nothing can renew a scope after this owner's lock is released.
+        let _ = self.state.scope.begin_reset();
+        drop(self.state.index.take_prepared_index());
     }
 }
 
@@ -169,7 +177,7 @@ impl Archive {
 
     /// The latest recorded discovery walk per machine, outside any index read.
     pub fn source_walks(&self) -> Result<Vec<polylogue_model::capture::FileWalk>> {
-        crate::run_state::walks(&self.paths.run_state())
+        self.paths.source_walks()
     }
 
     pub fn memory_budget(&self) -> MemoryBudget {
@@ -205,15 +213,10 @@ impl Archive {
         }
     }
 
-    /// Resolve existing ancestors even before this archive's directory exists.
-    pub fn resolved_root(root: &Path) -> PathBuf {
-        crate::read::scope::root_key(root)
-    }
-
     /// A transition guard without SQL. Currentness still comes from a reader's
     /// confirmed checkpoint; this token alone cannot authorize cache activation.
     pub fn scope_token(&self) -> Result<crate::ReadScopeToken> {
-        self.read_scope.token()
+        self.state.scope.token()
     }
 
     /// Start a new index instance in synthetic transport tests.
@@ -222,47 +225,30 @@ impl Archive {
     pub fn advance_index_instance_for_test(&self) -> Result<()> {
         let mut index = open_write(&self.index_db(), cache::SETUP)?;
         index.pragma_update(None, "synchronous", 2)?;
-        self.read_scope.begin_reset()?;
+        self.state.scope.begin_reset()?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         index_instance::rotate(&tx)?;
         tx.commit()?;
-        self.read_scope.finish_reset();
+        self.state.scope.finish_reset();
         Ok(())
     }
 
     /// Resolve content hashes in the committed catalog (`inputs.blob`) and
     /// read the immutable segment extents with the shared reader.
     pub fn blobs(&self) -> Result<crate::blobs::Blobs> {
-        Ok(crate::blobs::Blobs::new(
-            self.paths.archive_dir(),
-            self.paths.inputs_db(),
-        ))
+        Ok(self.paths.blobs())
     }
 
-    /// The archive at `root` without opening it, for clients and readers.
-    pub fn at(root: &Path) -> Self {
+    /// Creates one state for an open. Only a locked owner exports the
+    /// resulting handle; local observers keep it inside their read pool.
+    pub(crate) fn with_paths(paths: crate::paths::HomePaths) -> Self {
         Self {
             memory: MemoryBudget::default(),
             index_log: std::sync::Arc::default(),
-            root: root.to_path_buf(),
-            paths: crate::paths::HomePaths::of(root),
-            read_scope: crate::read::scope::state(root),
+            root: paths.home().to_path_buf(),
+            paths,
             stop: crate::cancellation::Cancellation::stop_request(),
-            index_build: index_build::state(root),
-        }
-    }
-
-    /// Whether a daemon holds this archive's writer lock. A daemon takes
-    /// the lock before it opens the archive and binds its socket, so a held
-    /// lock with no socket answering means a daemon is still starting.
-    pub fn lock_held(&self) -> bool {
-        let Ok(file) = OpenOptions::new().read(true).open(self.paths.lock()) else {
-            return false;
-        };
-        match file.try_lock_shared() {
-            Ok(()) => false,
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(std::fs::TryLockError::Error(_)) => false,
+            state: std::sync::Arc::default(),
         }
     }
 
@@ -290,7 +276,7 @@ impl Archive {
         prepared: Option<&std::ffi::OsStr>,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock, Option<index_build::PreparedReplacement>)> {
-        let archive = Self::at(root);
+        let archive = Self::with_paths(crate::paths::HomePaths::of(root));
         step("locking the archive");
         metadata::check_layout(&archive.paths)?;
         let lock = archive.lock()?;
@@ -397,7 +383,8 @@ impl Archive {
         file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
         Ok(ArchiveLock {
             _file: file,
-            index_build: self.index_build.clone(),
+            state: std::sync::Arc::clone(&self.state),
+            stop: self.stop.clone(),
         })
     }
 

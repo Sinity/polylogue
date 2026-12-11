@@ -2,10 +2,8 @@
 use crate::ResultExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Wakes a reader waiting for a pool connection, so a scope change ends
 /// its wait.
@@ -34,35 +32,6 @@ pub struct ReadScopeToken {
     epoch: u64,
 }
 
-pub(crate) fn state(root: &Path) -> Arc<ReadScopeState> {
-    static ARCHIVES: OnceLock<Mutex<HashMap<PathBuf, Weak<ReadScopeState>>>> = OnceLock::new();
-    let key = root_key(root);
-    let mut archives = ARCHIVES.get_or_init(Default::default).locked();
-    archives.retain(|_, state| state.strong_count() > 0);
-    if let Some(state) = archives.get(&key).and_then(Weak::upgrade) {
-        return state;
-    }
-    let state = Arc::new(ReadScopeState::default());
-    archives.insert(key, Arc::downgrade(&state));
-    state
-}
-
-pub(crate) fn root_key(root: &Path) -> PathBuf {
-    if let Ok(canonical) = root.canonicalize() {
-        return canonical;
-    }
-    match (root.parent(), root.file_name()) {
-        (Some(parent), Some(name)) => {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            root_key(parent).join(name)
-        }
-        _ => root.to_path_buf(),
-    }
-}
 impl ReadScopeState {
     pub(crate) fn token(self: &Arc<Self>) -> Result<ReadScopeToken> {
         let token = ReadScopeToken {

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn help_pages_declarations_and_lines_explain_queries() {
     let w = test_daemon::start("grammar discovery");
-    let archive = Archive::at(&w.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&w.daemon.archive.root);
     assert!(operations(Tool::Read).any(|command| command.name == "help"));
     let page: serde_json::Value = serde_json::from_str(
         &call(
@@ -53,7 +53,7 @@ fn help_pages_declarations_and_lines_explain_queries() {
 #[test]
 fn explain_preserves_query_error_kinds_and_correction_hints() {
     let w = test_daemon::start("grammar correction");
-    let archive = Archive::at(&w.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&w.daemon.archive.root);
     let error = call(
         &archive,
         "rows",

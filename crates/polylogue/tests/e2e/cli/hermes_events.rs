@@ -158,9 +158,10 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
             }
             let (start, end) = item_range.unwrap();
             assert!(start < end);
-            let pool =
-                polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&second_archive))
-                    .unwrap();
+            let pool = polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(
+                &second_archive,
+            ))
+            .unwrap();
             let reader = pool.reader().unwrap();
             let kept = reader
                 .stored_range(
@@ -208,7 +209,8 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
         }
         assert_eq!(std::fs::read_to_string(&source).unwrap(), raw);
         let pool =
-            polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive)).unwrap();
+            polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
+                .unwrap();
         let reader = pool.reader().unwrap();
         let stored = reader
             .query("SELECT (SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data FROM event e", &[])
@@ -436,7 +438,8 @@ fn hermes_atif_documents_preserve_roles_unknown_media_and_ordered_parts() {
         assert_eq!(query_rows(&env, &["--json", unit])["count"], 0);
     }
     assert_eq!(std::fs::read(&source).unwrap(), raw);
-    let pool = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive)).unwrap();
+    let pool = polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
+        .unwrap();
     let reader = pool.reader().unwrap();
     let rows = reader
         .query("SELECT id FROM document ORDER BY id", &[])

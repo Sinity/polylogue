@@ -1,5 +1,4 @@
 use super::*;
-use polylogue_store::Archive;
 
 /// The final answer of the next reply on a connection: its frames, of which
 /// the `answer` frame is last.
@@ -85,7 +84,8 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
     assert!(answer.value().is_some(), "{answer:?}");
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
-    let reads = polylogue_store::ReadPool::open(&Archive::at(&root)).unwrap();
+    let reads =
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&root)).unwrap();
     assert_eq!(
         reads
             .reader()
@@ -315,7 +315,9 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         );
         server.shutdown().unwrap();
         runtime.shutdown().unwrap();
-        let pool = polylogue_store::ReadPool::open(&Archive::at(&root)).unwrap();
+        let pool =
+            polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&root))
+                .unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
             reader.setting_value("drive.client_id", "").unwrap(),
@@ -485,7 +487,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     let root = dir.path().join("archive");
     let startup = crate::config::Startup::for_test(engine, &root);
     let inputs = || {
-        polylogue_store::ReadPool::open(&Archive::at(&root))
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&root))
             .unwrap()
             .reader()
             .unwrap()

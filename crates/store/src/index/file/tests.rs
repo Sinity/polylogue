@@ -186,7 +186,7 @@ fn an_old_index_stays_on_disk_until_its_pool_releases_it() {
         let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
         archive.paths.clone()
     };
-    let pool = crate::ReadPool::open(&Archive::at(dir.path())).unwrap();
+    let pool = crate::ReadPool::observe(&crate::paths::HomePaths::of(dir.path())).unwrap();
     let reader = pool.reader().unwrap();
     let old = paths.index_db().canonicalize().unwrap();
     assert_eq!(

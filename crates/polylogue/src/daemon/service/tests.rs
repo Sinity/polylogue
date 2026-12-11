@@ -266,7 +266,7 @@ fn runtime_shutdown_wakes_signals_releases_lock_and_refuses_old_handles() {
     let root = dir.path().join("archive");
     let mut runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
-    assert!(daemon.archive.lock_held());
+    assert!(daemon.archive.paths().lock_held());
     let (done, stopped) = sync_channel(1);
     let thread = std::thread::spawn(move || {
         let result = runtime.shutdown();

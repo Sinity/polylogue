@@ -410,7 +410,7 @@ fn a_stopped_read_needs_no_archive_and_can_be_retried() {
     reader.stop_when(std::sync::Arc::clone(&stop));
     let result = reader.recall(
         &t.db,
-        &Archive::at(&t.dir.path().join("absent")),
+        &Archive::with_paths(crate::paths::HomePaths::of(&t.dir.path().join("absent"))),
         &t.input,
         &t.observation,
     );

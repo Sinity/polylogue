@@ -17,17 +17,18 @@ fn query(home: &ClaudeHome, text: &str) -> Result<Value, Failure> {
 fn seen_by_reads_the_rows_polylogue_had_then() {
     let home = ClaudeHome::new();
     home.append("a.jsonl", &claude_user("a1", "a", "first prompt"));
-    let (mut engine, _lock) = home.engine(64 << 20);
+    let (mut engine, lock) = home.engine(64 << 20);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let first = query(&home, "messages | sort by first_seen").unwrap();
     let then = first["rows"][0]["first_seen"].as_str().unwrap().to_owned();
     // Each capture receives an explicit observation clock; elapsed wall time
     // does not advance the clock captured by the previous engine.
     drop(engine);
+    drop(lock);
     let mut config = home.config(64 << 20);
     config.clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:01Z".parse().unwrap());
-    let mut engine =
-        polylogue_engine::Engine::new(config, polylogue_store::Archive::at(&home.root)).unwrap();
+    let (archive, _lock) = polylogue_store::Archive::open_or_create(&home.root).unwrap();
+    let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
     home.append("a.jsonl", &claude_user("a2", "a", "second prompt"));
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let all = query(&home, "messages | sort by first_seen").unwrap();

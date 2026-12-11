@@ -355,12 +355,14 @@ impl Writer {
     /// Starts the writers of `archive`, which the caller has locked, with
     /// its segment log as the byte store.
     pub fn start(archive: &Archive) -> Result<Self> {
+        archive.stop().check()?;
         Self::start_with(archive, Arc::new(crate::bytes::Segments::start(archive)?))
     }
 
     /// Starts the archive writer and the index writer of `archive` with
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
+        archive.stop().check()?;
         let files = archive.index_files_at(&archive.index_db())?;
         Self::start_on(archive, bytes, files)
     }
@@ -370,6 +372,7 @@ impl Writer {
         archive: &Archive,
         prepared: crate::archive::index_build::PreparedReplacement,
     ) -> Result<Self> {
+        archive.stop().check()?;
         let files = prepared.0;
         if files.path.parent().and_then(std::path::Path::parent)
             != Some(&archive.paths.index_dir().canonicalize()?)

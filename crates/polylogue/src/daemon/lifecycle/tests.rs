@@ -707,9 +707,9 @@ fn handoff_finishes_an_admitted_reader_before_releasing_the_archive() {
         std::thread::yield_now();
     }
     assert!(daemon.requests.enter().is_err());
-    assert!(daemon.archive.lock_held());
+    assert!(daemon.archive.paths().lock_held());
     assert_eq!(reader.read_position().unwrap(), position);
     drop((reader, admitted));
     stopping.join().unwrap().unwrap();
-    assert!(!daemon.archive.lock_held());
+    assert!(!daemon.archive.paths().lock_held());
 }

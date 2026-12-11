@@ -73,7 +73,7 @@ fn observations(home: &ClaudeHome, id: &str) -> Vec<polylogue_model::Json> {
 }
 
 fn exact_original(home: &ClaudeHome, original: &HookOriginal) -> Option<Vec<u8>> {
-    let blobs = Archive::at(&home.root).blobs().unwrap();
+    let blobs = polylogue_store::paths::HomePaths::of(&home.root).blobs();
     home.read(|reader| {
         reader
             .schema_input(&original.hash.to_string(), Some(1))?

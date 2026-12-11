@@ -20,10 +20,10 @@ fn a_missing_daemon_is_answered_as_not_running() {
     };
     let answer = crate::client::call(&socket, &status()).unwrap();
     assert_eq!(reason(answer), expected);
-    assert!(!Archive::at(dir.path()).lock_held());
+    assert!(!polylogue_store::paths::HomePaths::of(dir.path()).lock_held());
     let answer = crate::client::call_ready(
         &crate::client::Address {
-            archive: Archive::at(dir.path()),
+            archive: polylogue_store::paths::HomePaths::of(dir.path()),
             socket: socket.clone(),
         },
         &status(),
@@ -35,7 +35,7 @@ fn a_missing_daemon_is_answered_as_not_running() {
 #[test]
 fn a_starting_daemon_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
-    let archive = Archive::at(dir.path());
+    let archive = polylogue_store::paths::HomePaths::of(dir.path());
     // The daemon's order: take the lock, open the archive, then bind.
     let (_, lock) = Archive::open_or_create(dir.path()).unwrap();
     assert!(archive.lock_held());
@@ -163,7 +163,7 @@ fn shell_completion_escapes_daemon_help_and_omits_control_values() {
 fn an_answer_frame_without_its_end_is_the_daemon_gone() {
     use std::io::{BufRead, Write};
     let directory = tempfile::tempdir().unwrap();
-    let archive = Archive::at(directory.path());
+    let archive = polylogue_store::paths::HomePaths::of(directory.path());
     let listener =
         std::os::unix::net::UnixListener::bind(directory.path().join("daemon.sock")).unwrap();
     let server = std::thread::spawn(move || {

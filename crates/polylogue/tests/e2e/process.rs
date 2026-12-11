@@ -101,7 +101,7 @@ impl Fixture {
     /// directory, `$XDG_RUNTIME_DIR/polylogue/KEY`, KEY being the first 12
     /// hex digits of BLAKE3 over the archive's resolved path.
     pub(crate) fn socket(&self) -> std::path::PathBuf {
-        let resolved = polylogue_store::Archive::resolved_root(&self.archive);
+        let resolved = polylogue_store::paths::HomePaths::resolved_root(&self.archive);
         let key = blake3::hash(resolved.as_os_str().as_encoded_bytes());
         self.runtime()
             .join("polylogue")
