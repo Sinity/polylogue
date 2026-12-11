@@ -13,7 +13,7 @@ use super::generate::{activity, delivered_activity, delivered_files};
 use super::schedule::{
     Schedule, ScheduleStep, WHOLE_FILES, deliver, deliver_beside, path_of, store_pass,
 };
-use super::{archive_row_counts, search_index};
+use super::{archive_inventory, check_rebuild_archive, search_index};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use std::fs;
@@ -199,7 +199,7 @@ proptest! {
         let files = activity.claude_code_files();
         let home = ClaudeHome::new();
         drop(deliver(&home, &files, &Schedule::whole(&files)));
-        let before = archive_row_counts(&home);
+        let before = archive_inventory(&home);
         if files_gone {
             for file in &files {
                 fs::remove_file(path_of(&home, file)).unwrap();
@@ -209,13 +209,7 @@ proptest! {
         let (mut engine, _lock) = home.engine(WHOLE_FILES);
         store_pass(&mut engine);
         prop_assert_eq!(View::stored(&home), activity.expected());
-        let expected: Vec<(String, i64)> = before
-            .into_iter()
-            .map(|(table, n)| {
-                let gone = if files_gone && table == "observation" { files.len() as i64 } else { 0 };
-                (table, n + gone)
-            })
-            .collect();
-        prop_assert_eq!(archive_row_counts(&home), expected);
+        let removed = if files_gone { files.len() } else { 0 };
+        check_rebuild_archive(before, archive_inventory(&home), removed)?;
     }
 }
