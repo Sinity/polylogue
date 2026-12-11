@@ -988,21 +988,22 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
     let result = kept["reply"]["steps"][0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
         .expect("the save returns the kept result reference");
-    let place = |id, selection| {
-        pages.write(
-            id,
-            selection,
-            json!({"verb":"save", "name":"page:accepted"}),
-        );
-    };
-    place("place-kept", result);
+    pages.write(
+        "place-kept",
+        result,
+        json!({"verb":"save", "name":"page:accepted", "fixed":true}),
+    );
     let note = pages.write(
         "make-note",
         SESSION,
         json!({"verb":"note","text":"Some evidence"}),
     );
     let target_note = format!("annotation:{}", note[0]);
-    place("place-note", &target_note);
+    pages.write(
+        "place-note",
+        &target_note,
+        json!({"verb":"save", "name":"page:accepted"}),
+    );
     let daemon = &pages.daemon.daemon;
     let facts = [
         (
