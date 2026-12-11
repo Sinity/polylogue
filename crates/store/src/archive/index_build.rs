@@ -362,7 +362,7 @@ pub(super) fn open_prepared(
         return Err(StoreError::invalid(
             "the prepared index does not match this archive",
         ));
-    }
+    };
     let files = archive.index_files_at(&path)?;
     {
         let index = super::open_read_connection(&path)?;
