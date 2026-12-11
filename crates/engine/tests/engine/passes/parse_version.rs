@@ -347,13 +347,13 @@ fn a_tool_database_takes_a_new_parser_version() {
 fn a_refused_input_takes_a_new_parser_version() {
     use polylogue_store::fixture::writer::{SourceStep, WriterArchive, seen};
     let w = ClaudeHome::new();
-    // Stored under a name the hook-spool parser does not read, as an
-    // earlier layout of the spool left them.
+    // A stored input can still have a suffix outside all current and
+    // historical hook-spool layouts.
     WriterArchive::at(&w.root).store_step(SourceStep {
         input: "hook-spool:earlier-layout",
         format: "hook-spool",
         change: polylogue_store::Change::First,
-        observation: Some(seen("test-machine", "/home/op/spool/events.jsonl", 1_000)),
+        observation: Some(seen("test-machine", "/home/op/spool/events.txt", 1_000)),
         bytes: b"{\"event_id\":\"e1\"}\n",
         length: 18,
     });
