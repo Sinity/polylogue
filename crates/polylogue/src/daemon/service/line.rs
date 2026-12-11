@@ -548,7 +548,7 @@ pub(crate) struct AcceptedLine<'a> {
 }
 
 pub(crate) type AuthoredReceipt =
-    polylogue_store::writer::Committed<polylogue_store::user_writes::WriteResult>;
+    polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>;
 
 impl AcceptedLine<'_> {
     /// A receipt must belong to the same caller and follow the accepted line.
