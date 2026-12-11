@@ -329,6 +329,16 @@ pub(crate) fn stream(
     }
 }
 
+fn reference_names(request: &ReadRequest) -> Vec<String> {
+    request
+        .references
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// A stale cursor names the reading to start again, from its beginning,
 /// as a sentence and as a ready call.
 fn failure(error: Error, request: &ReadRequest) -> Failure {
@@ -355,34 +365,44 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
             Reference::Session(bound.session.clone()).to_string()
         };
     }
-    let view = match request.options.view {
+    let references = reference_names(request);
+    let fixed = !references.is_empty();
+    // A restart begins at the original selection even if the cursor was
+    // issued from a seen mark.
+    let mut again = step_from(request, None);
+    if again.options.from.as_deref() == Some("seen") {
+        again.options.from = None;
+    }
+    let view = match again.options.view {
         polylogue_model::read::View::Transcript => String::new(),
         view => format!(" --view {view}"),
     };
-    let mut command = format!(
-        "polylogue {} read{view}",
+    let subject = if fixed {
+        "-".into()
+    } else {
         polylogue_render::shell_quote(&target)
-    );
+    };
+    let mut command = format!("polylogue {subject} read{view}");
     for (flag, value) in [
-        ("--from", request.options.from_position()),
-        ("--until", request.options.until.as_deref()),
+        ("--from", again.options.from_position()),
+        ("--until", again.options.until.as_deref()),
     ] {
         if let Some(value) = value {
             command.push_str(&format!(" {flag} {}", polylogue_render::shell_quote(value)));
         }
     }
+    let input = if fixed {
+        " with the original references on standard input"
+    } else {
+        ""
+    };
     failure
         .error
         .message
-        .push_str(&format!("; run `{command}` again to start over"));
-    // "Start over" means the beginning, as the sentence says, not the seen
-    // mark the stale cursor read from.
-    let mut again = step_from(request, None);
-    if again.options.from.as_deref() == Some("seen") {
-        again.options.from = None;
-    }
+        .push_str(&format!("; run `{command}` again{input} to start over"));
     let rows = Rows {
-        selection: Some(target),
+        selection: (!fixed).then_some(target),
+        references,
         steps: vec![Step::Read(Box::new(again))],
         ..Rows::default()
     };
@@ -446,11 +466,7 @@ impl ReadServices for LineReads<'_> {
         let rows = Rows {
             all: original.is_some_and(|rows| rows.all),
             selection: request.references.is_none().then(|| request.target.clone()),
-            references: request
-                .references
-                .as_ref()
-                .map(|references| references.iter().map(ToString::to_string).collect())
-                .unwrap_or_default(),
+            references: reference_names(request),
             steps: vec![Step::Read(Box::new(step_from(request, cursor)))],
             ..Rows::default()
         };

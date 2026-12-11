@@ -296,3 +296,70 @@ fn cursor_from_before_the_change_is_stale_with_rerun() {
     assert_eq!(again.cursor, None);
     assert_eq!(again.options.view, View::Dialogue);
 }
+
+#[test]
+fn fixed_stale_cursor_restarts_the_same_ordered_read() {
+    let d = test_daemon::start_with_sources_and_workers(
+        &"The first prompt has enough text to be paged. ".repeat(4),
+        &|home| {
+            std::fs::write(
+                home.join(".claude/projects/-p/s2.jsonl"),
+                polylogue_testkit::claude_user(
+                    "u2",
+                    "s2",
+                    &"The other prompt starts this selection. ".repeat(4),
+                ),
+            )
+            .unwrap();
+        },
+        1,
+        1,
+    );
+    let references = [
+        "message:claude-code:u2",
+        "message:claude-code:u1",
+        "message:claude-code:u2",
+    ];
+    let arguments = json!({
+        "references": references,
+        "steps": [{"verb":"read", "view":"dialogue", "format":"markdown", "budget":1}],
+    });
+    let first = crate::test_answers::read(Call::new("rows", arguments.clone()).answer(&d.daemon));
+    let next = first
+        .document
+        .footer
+        .next
+        .expect("the fixed read continues");
+
+    let mut rebuild = Call::new("rebuild-index", json!({}));
+    rebuild.deadline = Deadline::None;
+    crate::test_answers::ok(rebuild.answer(&d.daemon));
+
+    let error = crate::test_answers::refusal(Call::from_request(&next.request).answer(&d.daemon));
+    assert_eq!(error.code.as_deref(), Some("stale_cursor"));
+    assert!(error.message.ends_with(
+        "run `polylogue - read --view dialogue` again with the original references on standard input to start over"
+    ), "{error:?}");
+    let Some(command_surface::Suggestion::Request(again)) = error.suggestion() else {
+        panic!("the failure must have a ready restart: {error:?}")
+    };
+    assert_eq!(again.cursor, None);
+    assert_eq!(again.arguments, arguments);
+
+    let restarted = crate::test_answers::read(Call::from_request(again).answer(&d.daemon));
+    let fresh = crate::test_answers::read(Call::new("rows", arguments).answer(&d.daemon));
+    assert_ne!(
+        first.snapshot.read_position.index_instance,
+        restarted.snapshot.read_position.index_instance
+    );
+    assert_eq!(restarted.format, fresh.format);
+    assert_eq!(restarted.snapshot.query, fresh.snapshot.query);
+    assert_eq!(restarted.document.header, fresh.document.header);
+    assert_eq!(restarted.document.items, fresh.document.items);
+    let next = restarted
+        .document
+        .footer
+        .next
+        .expect("the fixed restart continues");
+    assert_eq!(next.request.arguments["references"], json!(references));
+}
