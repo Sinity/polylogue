@@ -370,7 +370,7 @@ fn selections_build_their_packages_with_their_test_features() {
     let plan = |args: &[&str]| {
         let (base, selection) = parse(args).unwrap();
         let comparison = base.reference().map(|reference| {
-            Comparison::capture(root, &devkit::Tree::observe(root), reference).unwrap()
+            Changes::capture(root, reference, &devkit::Tree::observe(root)).unwrap()
         });
         test_options(root, comparison.as_ref(), &selection).unwrap()
     };
@@ -500,8 +500,8 @@ fn selections_build_their_packages_with_their_test_features() {
     // depends on it, through normal and test-only dependencies.
     assert_eq!(
         AffectedTests::capture(
-            root,
-            &Comparison::capture(root, &devkit::Tree::observe(root), "HEAD").unwrap()
+            &Workspace::read(root).unwrap(),
+            &Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap()
         )
         .unwrap()
         .packages
@@ -642,19 +642,19 @@ fn nix_checks_follow_the_files_changed_since_the_base() {
     git(root, &["init", "-q", "-b", "main"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
-    let cut = || Comparison::capture(root, &devkit::Tree::observe(root), "HEAD").unwrap();
+    let cut = || Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap();
     let clean = cut();
-    assert_eq!(clean.files(root).unwrap(), Vec::<String>::new());
+    assert!(clean.files().is_empty());
 
     fs::write(root.join("nix/lib/settings.nix"), "{ a = 1; }\n").unwrap();
     fs::write(root.join("flake.nix"), "{ }\n").unwrap();
-    assert!(clean.files(root).is_err());
-    let mut files = cut().files(root).unwrap();
+    let mut files = cut().files().to_vec();
     files.sort();
     assert_eq!(files, ["flake.nix", "nix/lib/settings.nix"]);
     assert!(files.iter().all(|file| nix::is_nix_input(file)));
 
     fs::write(root.join("README.md"), "b\n").unwrap();
-    let files = cut().files(root).unwrap();
+    let changes = cut();
+    let files = changes.files();
     assert!(files.iter().any(|file| !nix::is_nix_input(file)));
 }

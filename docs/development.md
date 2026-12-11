@@ -36,7 +36,7 @@ On a master push, `check` links to the successful staging attempt when its final
 
 Read the test job summary for failed tests and tests taking at least 10 s. Logs include failure output, and artifacts `junit-K` and `junit-launcher` record outcomes and durations when Nextest writes a report. Use `gh run view RUN --log-failed` to open the failing logs and compare with the same test on master. For local results use `cargo xtask status` and `cargo xtask history runs`.
 
-Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, Nix checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the Nix checks and tests. With either flag a diff confined to Nix inputs selects the Nix checks in place of Clippy and Rust tests.
+Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, Nix checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the Nix checks and tests from one captured list of changed paths. With either flag a diff confined to Nix inputs selects the Nix checks in place of Clippy and Rust tests.
 
 Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip, Node and mold. Hosted builds link with mold and use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
 

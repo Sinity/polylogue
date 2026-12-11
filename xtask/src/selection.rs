@@ -10,11 +10,27 @@
 //! dependencies, and the features those forward.
 
 use crate::FEATURES;
+use devkit::select;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
-mod affected;
-pub(crate) use affected::{AffectedTests, Comparison};
+/// The build scope and filter derived from the same affected tests.
+pub(crate) struct AffectedTests {
+    pub(crate) packages: Option<BTreeSet<String>>,
+    pub(crate) filterset: Option<String>,
+}
+
+impl AffectedTests {
+    pub(crate) fn capture(
+        workspace: &select::Workspace,
+        changes: &select::Changes,
+    ) -> Result<Self, String> {
+        let selection = workspace.affected(changes)?;
+        Ok(Self {
+            packages: workspace.packages_to_build(&selection),
+            filterset: selection.filterset(),
+        })
+    }
+}
 
 /// The changes a run selects tests from; neither flag runs every test.
 #[derive(clap::Args, Debug, Default, Clone)]
@@ -301,29 +317,13 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
-    pub(crate) fn load(root: &Path) -> Result<Self, String> {
-        let metadata = devkit::cargo_metadata(root, &["--locked", "--no-deps"])?;
-        let packages = metadata["packages"]
-            .as_array()
-            .ok_or("cargo metadata has no packages")?;
-        let names: BTreeSet<&str> = packages
-            .iter()
-            .filter_map(|package| package["name"].as_str())
-            .collect();
-        let members = packages
-            .iter()
-            .filter_map(|package| {
-                let dependencies = package["dependencies"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|dependency| dependency["name"].as_str())
-                    .filter(|name| names.contains(name))
-                    .map(str::to_owned)
-                    .collect();
-                Some((package["name"].as_str()?.to_owned(), dependencies))
-            })
-            .collect();
-        Ok(Self { members })
+    pub(crate) fn from_workspace(workspace: &select::Workspace) -> Self {
+        Self {
+            members: workspace
+                .members()
+                .map(|(name, dependencies)| (name.to_owned(), dependencies.clone()))
+                .collect(),
+        }
     }
 
     #[cfg(test)]
