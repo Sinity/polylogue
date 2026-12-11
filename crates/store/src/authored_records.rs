@@ -123,14 +123,15 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
                     row: None,
                 })
                 .to_string()
-            || parts.saved_rows.at != kept.ran_at
+            || parts.saved_rows.at != prepared.request.at
             || parts.saved_rows.rows != rows
             || (save.watch.is_some() && parts.watch.is_none())
             || (parts.watch.is_some() && save.name.is_none())
             || prepared.outcome.id != prepared.request.id
             || kept.name != save.name
             || kept.query != save.query
-            || kept.ran_at != prepared.request.at
+            // The kept-effect header is read back from the millisecond column.
+            || kept.ran_at.unix_ms() != prepared.request.at.unix_ms()
             || kept.read_position != save.read_position
             || kept.rows_json != save.rows_json
         {

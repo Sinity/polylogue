@@ -230,7 +230,7 @@ fn tag_skips_rows_already_tagged_and_reports_the_accepted_population() {
 }
 
 #[test]
-fn a_tag_over_no_matching_rows_keeps_the_empty_outcome_without_a_step_write() {
+fn a_tag_over_no_matching_rows_keeps_an_empty_receipt_without_an_annotation() {
     let d = test_daemon::start("synthetic tag target");
     let answer = Call::new(
         "rows",
@@ -254,14 +254,16 @@ fn a_tag_over_no_matching_rows_keeps_the_empty_outcome_without_a_step_write() {
     assert_eq!((report.targets, report.written), (0, 0));
     assert_eq!(report.id, None);
     assert!(report.already.is_empty() && undo.is_empty());
+    let request = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .user_request("tag-no-matches-1")
+        .unwrap()
+        .unwrap();
     assert!(
-        d.daemon
-            .reads
-            .reader()
-            .unwrap()
-            .user_request("tag-no-matches-1")
-            .unwrap()
-            .is_none()
+        matches!(request.write, UserWrite::AssertQuery { resolved, .. } if resolved.is_empty())
     );
 }
 
