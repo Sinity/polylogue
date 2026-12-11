@@ -448,6 +448,12 @@ store's module documentation, not of this page.
   cut must be validated against the changed keys or advanced to the
   accepted cut before it can serve. Temporary construction state is
   disposable and uses the ordinary catch-up and publication authority.
+- **A contribution keeps its recorded identity whichever row stores it.**
+  Sharing storage between a primary statement and the composed output is
+  a layout choice. Compare layouts on working set, access locality and
+  the cost of retaining and replacing competing statements. Both the
+  original contribution and the composed value must remain independently
+  readable with exact provenance.
 - **What a chain can state is declared once**
   (`crates/store/src/writer/statements.rs`): each table of chain rows with
   what its rows are and the columns that name its input, its chain and the
