@@ -14,11 +14,12 @@ fn nested_and_reordered_gemini_transcripts_are_captured_and_imported() {
             r#"{"sessionId":"child","kind":"subagent","messages":[{"id":"u1","type":"user","content":"nested question"}]}"#,
         )
         .unwrap();
-        // Put the ID beyond the recognition prefix to exercise full shape inspection.
+        // Put the session ID beyond the recognition prefix. Each session
+        // records its own message, with a distinct provider message ID.
         fs::write(
             &flat,
             format!(
-                r#"{{"kind":"main","summary":"{}","messages":[{{"id":"u1","type":"user","content":"flat question"}}],"sessionId":"flat"}}"#,
+                r#"{{"kind":"main","summary":"{}","messages":[{{"id":"u2","type":"user","content":"flat question"}}],"sessionId":"flat"}}"#,
                 "a".repeat(16 * 1024)
             ),
         )
@@ -33,19 +34,25 @@ fn nested_and_reordered_gemini_transcripts_are_captured_and_imported() {
             assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         }
         let reader = e.reads.reader().unwrap();
-        for (id, kind, text) in [
+        for (id, kind, message, text) in [
             (
                 "child",
                 polylogue_model::SessionKind::Subagent,
+                "u1",
                 "nested question",
             ),
-            ("flat", polylogue_model::SessionKind::Main, "flat question"),
+            (
+                "flat",
+                polylogue_model::SessionKind::Main,
+                "u2",
+                "flat question",
+            ),
         ] {
             let sid = polylogue_model::SessionId::parse(&format!("gemini-cli:{id}")).unwrap();
             assert_eq!(reader.session(&sid).unwrap().unwrap().kind, kind);
             let rows = reader.messages(&sid, false).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].id.native().as_str(), "u1");
+            assert_eq!(rows.len(), 1, "{sid}, live={live}");
+            assert_eq!(rows[0].id.native().as_str(), message);
             assert_eq!(rows[0].text(), text);
         }
     }
