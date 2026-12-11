@@ -89,19 +89,19 @@ fn archive_admission_returns_while_the_index_commit_is_held() {
     fault::release();
     ready.join().unwrap();
 
-    let mut result = result
+    let result = result
         .expect("the archive receipt waited for the unrelated index commit")
         .unwrap();
     assert!(index_was_held);
-    assert_eq!(result.len(), 1);
-    let accepted = result.pop().unwrap().unwrap();
-    assert!(accepted.parse.is_none());
-    assert_eq!(accepted.stored.input, "accepted-input");
+    assert!(result.position.inputs > 0);
+    assert_eq!(result.outcome.len(), 1);
+    let accepted = result.outcome.into_iter().next().unwrap().unwrap();
+    assert_eq!(accepted.input, "accepted-input");
     let stored = w
         .archive
-        .stored_chain(&accepted.stored.input, accepted.stored.chain, 100)
+        .stored_chain(&accepted.input, accepted.chain, 100)
         .unwrap();
-    assert_eq!(accepted.stored.length, stored.length);
+    assert_eq!(accepted.length, stored.length);
     unrelated.recv_timeout(Duration::from_secs(30)).unwrap();
     fault::clear();
 }

@@ -21,6 +21,13 @@ struct StoredImport {
     path: PathBuf,
     origin: &'static OriginSpec,
     stored: StoredInput,
+    asset: Option<ImportAssetMember>,
+}
+
+struct ImportAssetMember {
+    import_id: String,
+    member: String,
+    sidecar: Option<String>,
 }
 
 /// An admitted import and the exact population its readability describes.
@@ -175,15 +182,12 @@ impl Engine {
             report.packages.push(run.package);
             stored_packages.push(run.stored);
         }
-        if !options.dry_run {
-            report.position = self.writer.archive().committed_position();
-        }
         report.user_state.applied = report.work.authored.applied;
         report.user_state.present = report.work.authored.present;
         let pending = stored_packages
             .iter()
             .flatten()
-            .filter(|member| has_parse(member.origin))
+            .filter(|member| has_parse(member.origin) || member.asset.is_some())
             .map(|member| member.path.clone())
             .collect::<Vec<_>>();
         if !pending.is_empty() {
@@ -282,7 +286,10 @@ impl AcceptedImport {
             return Ok(true);
         };
         let report = &mut self.report;
-        if reader.projected_archive_position()?.inputs < report.position.inputs {
+        if !reader
+            .projected_archive_position()?
+            .index_covers(&report.position)
+        {
             return Ok(false);
         }
         let summaries_pending = reader.import_inputs_with_pending_summaries(&inputs)?;
@@ -296,8 +303,36 @@ impl AcceptedImport {
                 .map(|member| member.stored.input.clone())
                 .collect::<Vec<_>>();
             counts.push(reader.import_counts(&inputs)?);
-            for member in members.iter().filter(|member| has_parse(member.origin)) {
+            for member in members {
+                use polylogue_store::assets::ImportAssetState;
+
                 let input = &member.stored.input;
+                let mut waits_for_assets = false;
+                if let Some(asset) = &member.asset {
+                    match reader.import_asset_state(
+                        input,
+                        &asset.import_id,
+                        &asset.member,
+                        asset.sidecar.as_deref(),
+                    )? {
+                        ImportAssetState::Pending => waits_for_assets = true,
+                        ImportAssetState::Ready => {}
+                        ImportAssetState::Failed(error) => {
+                            failed.push(polylogue_model::Failure::stated(
+                                member.path.display(),
+                                polylogue_model::Cause::Content,
+                                polylogue_model::Code::Import,
+                                error,
+                            ))
+                        }
+                    }
+                }
+                if !has_parse(member.origin) {
+                    if waits_for_assets {
+                        pending.push(member.path.clone());
+                    }
+                    continue;
+                }
                 let state = reader.chain_state(input, member.stored.chain)?;
                 let mut facts = import_chain_facts(member.origin, &member.stored);
                 if member.origin.name == polylogue_sources::hook_spool::ORIGIN {
@@ -326,7 +361,8 @@ impl AcceptedImport {
                     });
                 }
                 match polylogue_model::chain::status(&state, &facts) {
-                    ChainStatus::Done if !summaries_pending.contains(input) => {}
+                    ChainStatus::Done
+                        if !waits_for_assets && !summaries_pending.contains(input) => {}
                     ChainStatus::Refused { .. } | ChainStatus::Failed { .. } => {
                         if let ChainState::Failed { failure, .. } = state {
                             failed.push(polylogue_model::Failure::new(
@@ -584,7 +620,19 @@ impl Engine {
                 captured.prepared.hash(),
                 captured.prepared.len(),
             ));
-            metadata.push((at, origin, classification));
+            let asset = batch
+                .observation
+                .as_ref()
+                .and_then(|observation| observation.import.as_ref())
+                .and_then(|membership| {
+                    let (_, sidecar) = assets::member_projection(origin.name, membership)?;
+                    Some(ImportAssetMember {
+                        import_id: membership.import_id.clone(),
+                        member: membership.member.clone(),
+                        sidecar,
+                    })
+                });
+            metadata.push((at, origin, classification, asset));
             group.push(polylogue_store::staging::PreparedBatch {
                 batch,
                 files: vec![captured.prepared],
@@ -594,15 +642,30 @@ impl Engine {
         // member's refusal rolled that commit back, retry each path as its
         // own group so the other paths can still commit. Prepared bytes are
         // shared, so retaining them for a retry doesn't encode them twice.
-        let store = |group| {
+        let store = |group, position: &mut polylogue_store::archive::writer::Position| {
+            use polylogue_store::Result;
+            let written: Vec<Result<StoredInput>>;
+            let inputs;
             if offline {
-                self.writer.store_group(group)
+                written = self
+                    .writer
+                    .store_group(group)?
+                    .into_iter()
+                    .map(|outcome| outcome.map(|committed| committed.stored))
+                    .collect();
+                inputs = self.writer.archive().committed_position().inputs;
             } else {
-                self.writer.admit_group(group)
+                let admitted = self.writer.admit_group(group)?;
+                written = admitted.outcome;
+                inputs = admitted.position.inputs;
             }
+            if written.iter().any(Result::is_ok) {
+                position.inputs = position.inputs.max(inputs);
+            }
+            Ok::<_, polylogue_store::StoreError>(written)
         };
         let written = if path_counts.len() == 1 {
-            store(group)?
+            store(group, &mut report.position)?
         } else {
             let written = store(
                 group
@@ -612,6 +675,7 @@ impl Engine {
                         files: item.files.clone(),
                     })
                     .collect(),
+                &mut report.position,
             )?;
             if written.len() == metadata.len()
                 && written
@@ -621,23 +685,27 @@ impl Engine {
                 let mut group = group.into_iter();
                 let mut retried = Vec::with_capacity(written.len());
                 for &count in path_counts {
-                    retried.extend(store(group.by_ref().take(count).collect())?);
+                    retried.extend(store(
+                        group.by_ref().take(count).collect(),
+                        &mut report.position,
+                    )?);
                 }
                 retried
             } else {
                 written
             }
         };
-        let outcomes = written
-            .into_iter()
-            .map(|outcome| outcome.map(|committed| committed.stored))
-            .collect();
-        self.finish_import_group(metadata, outcomes, report)
+        self.finish_import_group(metadata, written, report)
     }
 
     fn finish_import_group(
         &mut self,
-        metadata: Vec<(PathBuf, &'static OriginSpec, Option<usize>)>,
+        metadata: Vec<(
+            PathBuf,
+            &'static OriginSpec,
+            Option<usize>,
+            Option<ImportAssetMember>,
+        )>,
         outcomes: Vec<polylogue_store::Result<StoredInput>>,
         report: &mut ImportReport,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
@@ -651,7 +719,7 @@ impl Engine {
             )));
         }
         let mut accepted = Vec::with_capacity(metadata.len());
-        for ((at, origin, classification), outcome) in metadata.into_iter().zip(outcomes) {
+        for ((at, origin, classification, asset), outcome) in metadata.into_iter().zip(outcomes) {
             let stored = match outcome {
                 Ok(stored) => stored,
                 Err(error) => {
@@ -682,6 +750,7 @@ impl Engine {
                     stored.chain,
                     stored.length,
                     &mut report.work,
+                    &mut report.position.authored,
                 )
             {
                 self.bundles_to_restore = true;
@@ -694,6 +763,7 @@ impl Engine {
                 path: at,
                 origin,
                 stored,
+                asset,
             }));
         }
         Ok(accepted)
@@ -708,9 +778,11 @@ impl Engine {
             return Ok(());
         }
         let pending = self.reads.reader()?.authored_bundles()?;
+        let mut authored_position = 0;
         for (input, chain, length) in pending {
             self.archive.stop().check()?;
-            match self.restore_bundle_records(&input, chain, length, report) {
+            match self.restore_bundle_records(&input, chain, length, report, &mut authored_position)
+            {
                 Ok(()) => {}
                 Err(EngineError::Chain(failure)) => {
                     report.errors.push(
@@ -731,18 +803,20 @@ impl Engine {
         chain: i64,
         length: u64,
         report: &mut Report,
+        authored_position: &mut u64,
     ) -> Result<(), EngineError> {
         let stored = self.archive.stored_chain(input, chain, length)?;
         polylogue_store::fault::check("import.before_authored_restore", input)?;
         let mut restore_failed = None;
         let restored =
             authored::read_authored_log(stored.reader(Arc::clone(&self.blobs)), |entry| {
-                let outcome = entry.restore(&self.writer).map_err(|error| {
+                let outcome = entry.restore(self.writer.archive()).map_err(|error| {
                     let text = error.to_string();
                     restore_failed = Some(error);
                     text
                 })?;
-                if outcome.repeat {
+                *authored_position = (*authored_position).max(outcome.position.authored);
+                if outcome.outcome.repeat {
                     report.authored.present += 1;
                 } else {
                     report.authored.applied += 1;
