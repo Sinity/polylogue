@@ -999,31 +999,23 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
 
 #[test]
 fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
-    let daemon = crate::test_daemon::start("synthetic source");
-    daemon.wait_for(|status| status["caught_up"] == true);
-    let d = &daemon.daemon;
-    let spool = d.state_dir.join("drive/ai-studio");
-    std::fs::create_dir_all(&spool).unwrap();
-    std::fs::write(
-        spool.join(".revisions.json"),
-        br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
-    ).unwrap();
-    let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writer().commits_made());
-    let reply = compose(
-        d,
-        crate::protocol::status::FiguresFrom::Snapshot {
-            read_at: snapshot.read_at,
-        },
-        Some(&snapshot),
-        StatusParts {
-            vectors: None,
-            whole_log: false,
-            details: false,
-            changes: 0,
-        },
-    );
+    let mut daemon = crate::test_daemon::start("synthetic source");
+    let spool = daemon.daemon.state_dir.join("drive/ai-studio");
+    // The first status snapshot must see the collector state. A direct
+    // snapshot read over a running daemon can race an unrelated commit.
+    daemon.restart_after_stop(|| {
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(
+            spool.join(".revisions.json"),
+            br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
+        )
+        .unwrap();
+    });
+    let mut request = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
+    request.deadline = command_surface::Deadline::None;
+    let reply = request.answer(&daemon.daemon);
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
-    assert!(reply.value().unwrap().caught_up);
+    assert_eq!(reply.value().unwrap()["caught_up"], true, "{reply:?}");
     assert_eq!(
         reply
             .envelope
