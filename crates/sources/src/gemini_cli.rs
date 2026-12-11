@@ -1,6 +1,6 @@
-//! Gemini CLI sessions: `~/.gemini/tmp/<project>/chats/session-*.json`,
-//! with subagent documents under `chats/<parent>/`. The CLI rewrites
-//! each JSON document as the session grows.
+//! Gemini CLI sessions under `~/.gemini/tmp/<project>/chats/` and subagent
+//! sessions one level below it. Legacy JSON documents are rewritten;
+//! JSONL recordings replay the CLI's append and update records.
 //!
 //! Messages are `user` and `gemini` turns; `info` and `error` entries are
 //! the CLI's own notices (a cancelled request, an API error) and become
@@ -12,6 +12,7 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 2);
 
+mod jsonl;
 mod tool_output;
 
 use crate::document::{Kind, ShapeKey, Sink, message_id, session_id, time_of};
@@ -27,11 +28,16 @@ use polylogue_model::{
 use std::path::Path;
 
 pub const ORIGIN: &str = "gemini-cli";
-pub(crate) const LOCATIONS: &[&str] =
-    &[".gemini/tmp/*/chats/*.json", ".gemini/tmp/*/chats/*/*.json"];
+pub(crate) const LOCATIONS: &[&str] = &[
+    ".gemini/tmp/*/chats/*.json",
+    ".gemini/tmp/*/chats/*/*.json",
+    ".gemini/tmp/*/chats/session-*.jsonl",
+    ".gemini/tmp/*/chats/*/*.jsonl",
+];
 
 fn in_chats_dir(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "json")
+    path.extension()
+        .is_some_and(|e| matches!(e.to_str(), Some("json" | "jsonl")))
         && path
             .ancestors()
             .skip(1)
@@ -40,20 +46,36 @@ fn in_chats_dir(path: &Path) -> bool {
 }
 
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
-    in_chats_dir(path)
-        && head.top() == Some(Kind::Object)
+    if !in_chats_dir(path) {
+        return false;
+    }
+    if is_jsonl(path) {
+        return jsonl::recognize(head.bytes);
+    }
+    head.top() == Some(Kind::Object)
         && head.holds(ShapeKey::SessionId, Kind::String)
         && (head.shape.is_none() || head.holds(ShapeKey::Messages, Kind::Array))
 }
 
+fn is_jsonl(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+}
+
 /// `gemini --resume <id>`.
 pub fn open(path: &Path) -> Option<Parse> {
-    in_chats_dir(path).then(|| Parse::Export(Box::new(GeminiCli::default())))
+    in_chats_dir(path).then(|| {
+        Parse::Export(Box::new(GeminiCli {
+            jsonl: is_jsonl(path),
+            ..GeminiCli::default()
+        }))
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct GeminiCli {
     state: SessionState,
+    jsonl: bool,
+    recording: Option<jsonl::Recording>,
 }
 
 #[derive(Default)]
@@ -154,6 +176,11 @@ impl ExportParser for GeminiCli {
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         self.state = SessionState::default();
+        if self.jsonl {
+            let (recording, stats) = jsonl::scan(reader, item)?;
+            self.recording = Some(recording);
+            return Ok(stats);
+        }
         let (metadata, stats) = crate::export::scan_nested(reader, &["messages"], |range, raw| {
             item.push(range, Vec::new(), None, raw.get().as_bytes())
         })?;
@@ -165,17 +192,38 @@ impl ExportParser for GeminiCli {
         length: u64,
         _first: Option<&[u8]>,
     ) -> Result<Option<crate::parse::ParseStep>, String> {
-        let doc = self
-            .state
-            .metadata
-            .take()
-            .ok_or("session metadata not scanned")?;
         let mut output = Output::default();
-        let mut records = Records::default();
-        self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
-        for event in output.events.iter_mut().map(|row| &mut row.event) {
-            event.range = Some((0, length));
-        }
+        let records = if let Some(recording) = self.recording.take() {
+            let jsonl::Recording {
+                metadata,
+                mut records,
+                project_range,
+                kind_range,
+            } = recording;
+            if let Some(doc) = metadata {
+                self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
+                for row in &mut output.events {
+                    row.event.range = match row.event.kind.as_str() {
+                        "project" => project_range,
+                        "session_kind_unknown" => kind_range,
+                        _ => None,
+                    };
+                }
+            }
+            records
+        } else {
+            let doc = self
+                .state
+                .metadata
+                .take()
+                .ok_or("session metadata not scanned")?;
+            let mut records = Records::default();
+            self.start_session(&doc, &mut Sink::new(&mut output, &mut records));
+            for row in &mut output.events {
+                row.event.range = Some((0, length));
+            }
+            records
+        };
         Ok(Some(crate::parse::ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
@@ -206,7 +254,7 @@ impl ExportParser for GeminiCli {
         let role = match kind.as_str() {
             "user" => Role::User,
             "gemini" => Role::Assistant,
-            "info" | "error" => {
+            "info" | "error" | "warning" if self.jsonl || kind != "warning" => {
                 sink.out.push_event({
                     let (at, time_accuracy) =
                         crate::time::parts(m.get("timestamp").and_then(time_of));

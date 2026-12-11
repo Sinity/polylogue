@@ -128,6 +128,105 @@ fn recognizes_chat_files_only() {
 }
 
 #[test]
+fn gemini_cli_jsonl_replays_checkpoints_and_repeated_ids_with_exact_ranges() {
+    // Gemini CLI v0.45.2 replaces a repeated Map key in its first slot,
+    // clears the Map for $set.messages, and cuts at (including) $rewindTo.
+    let bytes = concat!(
+        "\u{feff}",
+        r#"{"sessionId":"sample","projectHash":"before","summary":"Original","directories":["/old"]}"#, "\r\n",
+        r#"{"id":"discarded","type":"user","content":"before checkpoint"}"#, "\n",
+        r#"{"$set":{"messages":[{"id":"u1","type":"user","content":"checkpoint prompt"}, {"id":"a1","type":"gemini","content":"draft"}, {"id":"u2","type":"user","content":"checkpoint follow-up"}],"projectHash":"after","directories":["/new"]}}"#, "\n",
+        "{invalid}\n",
+        r#"{"id":"a1","type":"gemini","content":[{"text":"completed answer"}],"tokens":{"input":13,"cached":3}}"#, "\n",
+        r#"{"id":"drop","type":"gemini","content":"before rewind"}"#, "\n",
+        r#"{"$rewindTo":"drop"}"#, "\n",
+        r#"{"id":"notice","type":"info","content":"finished"}"#, "\n",
+        r#"{"$set":{"summary":"Updated"}}"#, "\n",
+        r#"{"id":"a2","type":"gemini","content":"completed suffix"}"#, "\n",
+        r#"{"id":"partial","type":"gemini","content":"cut"#,
+    ).as_bytes();
+    let path = Path::new(".gemini/tmp/project/chats/parent/sample.jsonl");
+    assert!(recognize(
+        path,
+        crate::document::after_byte_order_mark(&bytes[..64])
+    ));
+    let step = crate::export::fixture::parse(&mut open(path).unwrap(), bytes).unwrap();
+    let session = &step.output.sessions[0];
+    assert_eq!(session.id.to_string(), "gemini-cli:sample");
+    assert_eq!(session.title.as_ref().unwrap().text, "Updated");
+    assert_eq!(session.cwd, ["/new"]);
+    let rows = &step.output.messages;
+    assert_eq!(rows.len(), 4);
+    for (index, (id, text)) in [
+        ("u1", "checkpoint prompt"),
+        ("a1", "completed answer"),
+        ("u2", "checkpoint follow-up"),
+        ("a2", "completed suffix"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = &rows[index];
+        assert_eq!(row.message.id.native().as_str(), id);
+        assert_eq!(row.message.text(), text);
+        assert_eq!(
+            row.message.parent.as_ref(),
+            index.checked_sub(1).map(|i| &rows[i].message.id)
+        );
+        let raw: Json =
+            serde_json::from_slice(&bytes[row.offset as usize..row.end as usize]).unwrap();
+        assert_eq!(raw["id"], id);
+        assert_eq!(
+            crate::document::text_of(raw.get("content")).as_deref(),
+            Some(text)
+        );
+    }
+    assert_eq!(rows[1].message.usage.input, Some(10));
+    assert_eq!(rows[1].message.usage.cached_input, Some(3));
+    assert!(rows[1].offset > rows[2].offset);
+    let event = |kind: &str| {
+        &step
+            .output
+            .events
+            .iter()
+            .find(|row| row.event.kind == kind)
+            .unwrap()
+            .event
+    };
+    let raw = |event: &Event| {
+        let (start, end) = event.range.unwrap();
+        serde_json::from_slice::<Json>(&bytes[start as usize..end as usize]).unwrap()
+    };
+    assert_eq!(event("notice").after.as_ref(), Some(&rows[2].message.id));
+    assert_eq!(raw(event("notice"))["id"], "notice");
+    assert_eq!(raw(event("project"))["$set"]["projectHash"], "after");
+    assert_eq!(step.counts.unreadable.values().sum::<u64>(), 2);
+    assert_eq!(step.counts.skipped.values().sum::<u64>(), 3);
+}
+
+#[test]
+fn gemini_cli_jsonl_reports_unreconstructable_recordings() {
+    let header = "{\"sessionId\":\"empty\",\"projectHash\":\"p\"}\n";
+    let path = Path::new(".gemini/tmp/project/chats/session-empty.jsonl");
+    let delta = r#"{"$set":{"summary":"No underlying turns"}}"#;
+    for suffix in ["", delta] {
+        let bytes = format!("{header}{suffix}");
+        assert!(recognize(path, bytes.as_bytes()));
+        let step =
+            crate::export::fixture::parse(&mut open(path).unwrap(), bytes.as_bytes()).unwrap();
+        assert!(step.output.sessions.is_empty());
+        assert!(step.output.events.is_empty());
+        assert!(step.output.messages.is_empty());
+        assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+    }
+    assert!(!recognize(path, delta.as_bytes()));
+    assert!(!recognize(
+        Path::new(".gemini/tmp/project/logs.jsonl"),
+        header.as_bytes()
+    ));
+}
+
+#[test]
 fn an_unknown_session_kind_reads_as_main_and_is_reported() {
     let parse = |kind: &str| {
         let bytes =
