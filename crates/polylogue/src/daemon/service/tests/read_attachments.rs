@@ -1,4 +1,5 @@
 use crate::test_daemon;
+use base64::Engine as _;
 use polylogue_model::{MessageId, SessionId, read::*};
 use polylogue_store::{Reader, assets::AttachmentState};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -87,7 +88,94 @@ fn stored_attachment_metadata_keeps_the_original_descriptor() {
             read.input.as_deref(),
             Some(resolution.matches[0].input.as_str())
         );
+        assert!(read.cursor.is_some());
     }
+}
+
+#[test]
+fn a_displayed_attachment_action_refuses_a_changed_or_removed_slot() {
+    let daemon = test_daemon::start("synthetic changing attachment");
+    let message = MessageId::parse("chatgpt:attachment-action-message").unwrap();
+    let admit = |edition: u64, body: Option<&[u8]>| {
+        let source = daemon.home.join(format!("attachment-edition-{edition}"));
+        std::fs::create_dir_all(&source).unwrap();
+        let file = format!("file-edition-{edition}");
+        let content = if let Some(bytes) = body {
+            std::fs::write(source.join(format!("{file}.dat")), bytes).unwrap();
+            serde_json::json!({"content_type":"multimodal_text","parts":[{
+                "content_type":"image_asset_pointer","asset_pointer":format!("file-service://{file}"),
+                "size_bytes":bytes.len()
+            }]})
+        } else {
+            serde_json::json!({"content_type":"text","parts":["the attachment was removed"]})
+        };
+        let conversation = serde_json::json!([{
+            "id":"transport-session","update_time":1785578410 + edition,
+            "mapping":{"n":{"id":"n","parent":null,"children":[],"message":{
+                "id":"attachment-action-message","author":{"role":"user"},
+                "create_time":1785578400,"content":content,"metadata":{}
+            }}},
+            "current_node":"n"
+        }]);
+        std::fs::write(source.join("conversations.json"), conversation.to_string()).unwrap();
+        let imported = test_daemon::call(
+            &daemon.daemon,
+            "import",
+            serde_json::json!({"paths":[source]}),
+        );
+        assert_eq!(
+            crate::test_answers::ok(imported)["work"]["errors"],
+            serde_json::json!([])
+        );
+    };
+    let open = || {
+        let ItemKind::Attachment {
+            open: Some(open), ..
+        } = prepared(&daemon, &message).kind
+        else {
+            panic!("the shown attachment has no action");
+        };
+        test_daemon::Call::from_request(&open.request)
+    };
+    let current = || {
+        test_daemon::Call::new(
+            "rows",
+            serde_json::json!({"selection":format!("attachment:{message}#0"),"steps":[{"verb":"read"}]}),
+        )
+    };
+    let bytes = |mut call: test_daemon::Call| {
+        call.arguments["steps"][0]["budget"] = serde_json::json!(3);
+        let mut bytes = Vec::new();
+        loop {
+            let answer = call.clone().answer(&daemon.daemon);
+            let page = crate::protocol::line::attachment_page(answer.value().unwrap());
+            assert_eq!(page.offset, bytes.len() as u64);
+            assert_eq!(page.descriptor.is_some(), bytes.is_empty());
+            let part = base64::engine::general_purpose::STANDARD
+                .decode(page.content_base64)
+                .unwrap();
+            assert!(!part.is_empty() && part.len() <= 9);
+            bytes.extend(part);
+            let Some(next) = page.next else { return bytes };
+            call.arguments["steps"][0]["cursor"] = serde_json::json!(next);
+        }
+    };
+    let refusal = |call: test_daemon::Call, code: &str| {
+        let failure = crate::test_answers::refusal(call.answer(&daemon.daemon));
+        assert_eq!(failure.code.as_deref(), Some(code), "{failure:?}");
+    };
+
+    admit(1, Some(b"original attachment"));
+    let original = open();
+    assert_eq!(bytes(original.clone()), b"original attachment");
+    admit(2, Some(b"replacement attachment"));
+    let replacement = open();
+    assert_eq!(bytes(replacement.clone()), b"replacement attachment");
+    assert_eq!(bytes(current()), b"replacement attachment");
+    refusal(original, "stale_cursor");
+    admit(3, None);
+    refusal(replacement, "stale_cursor");
+    refusal(current(), "not_found");
 }
 
 #[test]
