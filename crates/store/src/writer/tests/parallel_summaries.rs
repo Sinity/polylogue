@@ -57,8 +57,7 @@ fn independent_folds_leave_the_coordinator_free_for_a_reader() {
         let sender = fixture.writer.sender();
         let pass = scope.spawn(move || {
             let read = archive.open_index_read().unwrap();
-            Pass::active()
-                .unwrap()
+            Pass::for_archive(&archive)
                 .with_fold_workers(Some(workers))
                 .run(
                     &read,
@@ -158,8 +157,7 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
         stop: archive.stop().clone(),
     };
     let read = archive.open_index_read().unwrap();
-    let done = Pass::active()
-        .unwrap()
+    let done = Pass::for_archive(&archive)
         .with_fold_workers(Some(workers))
         .run(
             &read,

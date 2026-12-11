@@ -270,9 +270,13 @@ pub(crate) fn start_with_prepared_index(
     let settings = config.clone();
     // The open refuses an archive recorded in another mode, so it is left
     // as it was.
-    let (archive, lock, prepared) =
-        Archive::open_with_prepared_index(root, prepared_index, |what| steps.next(what))
-            .map_err(std::io::Error::other)?;
+    let (archive, lock, prepared) = Archive::open_with_prepared_index(
+        root,
+        prepared_index,
+        deployment.price_catalog(),
+        |what| steps.next(what),
+    )
+    .map_err(std::io::Error::other)?;
     let archive = archive.with_memory_budget(settings.memory_budget);
     // The engine starts the archive's writers (one per archive file) and the
     // index writer.

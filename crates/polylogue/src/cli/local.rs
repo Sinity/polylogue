@@ -524,6 +524,7 @@ fn install_drive(
                         .engine
                         .reader_memory_per_connection()
                         .map_err(std::io::Error::other)?,
+                    startup.config.price_catalog(),
                 )
                 .map_err(std::io::Error::other)?;
                 let reader = pool.reader().map_err(std::io::Error::other)?;

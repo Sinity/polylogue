@@ -1572,7 +1572,9 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
         assert!(!whole.is_empty(), "the unit named its session");
     }
     assert!(whole.len() <= 2, "one session under its names: {whole:?}");
-    let at_the_end = crate::writer::rows::compose_whole(&tx, whole, 1_050).unwrap();
+    let at_the_end =
+        crate::writer::rows::compose_whole(&tx, whole, 1_050, polylogue_model::Catalog::builtin())
+            .unwrap();
     assert_eq!(
         (in_units, at_the_end),
         (200, 200),

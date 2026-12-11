@@ -146,10 +146,35 @@ pub struct Archive {
 }
 
 /// The state shared by handles from one open, independent of path aliases.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct OpenState {
     pub(crate) scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     pub(crate) index: index_build::State,
+    pub(crate) prices: std::sync::Arc<Prices>,
+}
+
+/// The catalog and summary versions fixed when this archive is opened.
+#[derive(Debug)]
+pub(crate) struct Prices {
+    pub(crate) catalog: std::sync::Arc<polylogue_model::Catalog>,
+    pub(crate) hash: std::sync::Arc<str>,
+    pub(crate) versions: crate::summary::Versions,
+}
+
+impl Prices {
+    pub(crate) fn builtin() -> Self {
+        Self::new(polylogue_model::Catalog::builtin_shared())
+    }
+
+    pub(crate) fn new(catalog: std::sync::Arc<polylogue_model::Catalog>) -> Self {
+        let hash: std::sync::Arc<str> = catalog.hash().into();
+        let versions = crate::summary::versions(&catalog, &hash);
+        Self {
+            catalog,
+            hash,
+            versions,
+        }
+    }
 }
 
 /// Held by the daemon for as long as it runs. Only the holder writes.
@@ -178,6 +203,14 @@ impl Archive {
     /// The latest recorded discovery walk per machine, outside any index read.
     pub fn source_walks(&self) -> Result<Vec<polylogue_model::capture::FileWalk>> {
         self.paths.source_walks()
+    }
+
+    pub fn price_catalog(&self) -> &polylogue_model::Catalog {
+        &self.state.prices.catalog
+    }
+
+    pub fn price_hash(&self) -> &str {
+        &self.state.prices.hash
     }
 
     pub fn memory_budget(&self) -> MemoryBudget {
@@ -241,14 +274,26 @@ impl Archive {
 
     /// Creates one state for an open. Only a locked owner exports the
     /// resulting handle; local observers keep it inside their read pool.
+    #[cfg(test)]
     pub(crate) fn with_paths(paths: crate::paths::HomePaths) -> Self {
+        Self::with_catalog(paths, polylogue_model::Catalog::builtin_shared())
+    }
+
+    pub(crate) fn with_catalog(
+        paths: crate::paths::HomePaths,
+        catalog: std::sync::Arc<polylogue_model::Catalog>,
+    ) -> Self {
         Self {
             memory: MemoryBudget::default(),
             index_log: std::sync::Arc::default(),
             root: paths.home().to_path_buf(),
             paths,
             stop: crate::cancellation::Cancellation::stop_request(),
-            state: std::sync::Arc::default(),
+            state: std::sync::Arc::new(OpenState {
+                scope: Default::default(),
+                index: Default::default(),
+                prices: std::sync::Arc::new(Prices::new(catalog)),
+            }),
         }
     }
 
@@ -265,7 +310,12 @@ impl Archive {
         root: &Path,
         step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock)> {
-        let (archive, lock, _) = Self::open_with_prepared_index(root, None, step)?;
+        let (archive, lock, _) = Self::open_with_prepared_index(
+            root,
+            None,
+            polylogue_model::Catalog::builtin_shared(),
+            step,
+        )?;
         Ok((archive, lock))
     }
 
@@ -274,9 +324,10 @@ impl Archive {
     pub fn open_with_prepared_index(
         root: &Path,
         prepared: Option<&std::ffi::OsStr>,
+        catalog: std::sync::Arc<polylogue_model::Catalog>,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock, Option<index_build::PreparedReplacement>)> {
-        let archive = Self::with_paths(crate::paths::HomePaths::of(root));
+        let archive = Self::with_catalog(crate::paths::HomePaths::of(root), catalog);
         step("locking the archive");
         metadata::check_layout(&archive.paths)?;
         let lock = archive.lock()?;
@@ -744,7 +795,10 @@ pub(crate) fn open_archive_writer(
     )?;
     conn.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
     conn.pragma_update(None, "mmap_size", 0)?;
-    crate::sql_functions::register(&conn)?;
+    crate::sql_functions::register_with_prices(
+        &conn,
+        std::sync::Arc::clone(&archive.state.prices),
+    )?;
     conn.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
@@ -757,10 +811,10 @@ pub(crate) fn open_archive_writer(
 
 /// A read-only connection.
 pub fn open_read(path: &Path) -> Result<Connection> {
-    open_read_connection(path)
+    open_read_connection(path, std::sync::Arc::new(Prices::builtin()))
 }
 
-fn open_read_connection(path: &Path) -> Result<Connection> {
+fn open_read_connection(path: &Path, prices: std::sync::Arc<Prices>) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -782,7 +836,7 @@ fn open_read_connection(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "mmap_size", 0)?;
     conn.pragma_update(None, "temp_store", "file")?;
     conn.pragma_update(Some("temp"), "cache_size", -1024)?;
-    crate::sql_functions::register(&conn)?;
+    crate::sql_functions::register_with_prices(&conn, prices)?;
     crate::search::files::attach(&conn)?;
     Ok(conn)
 }

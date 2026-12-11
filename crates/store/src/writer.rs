@@ -529,7 +529,7 @@ impl IndexWriter {
         let mut index = open_index_writer(archive, &files)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
-        crate::summary::mark_moved_versions(&mut index)?;
+        crate::summary::mark_moved_versions(&mut index, &archive.state.prices.versions)?;
         let archive_reads = open_archive_reads(archive)?;
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();
@@ -1122,7 +1122,8 @@ impl IndexWriterThread {
                 let before = crate::activity::writer_statements();
                 let changes = writer.index.total_changes();
                 let unit = crate::unit::Unit::begin(&writer.index)?;
-                let composed = rows::compose_whole(&unit, whole, whole_at)?;
+                let composed =
+                    rows::compose_whole(&unit, whole, whole_at, writer.location.price_catalog())?;
                 unit.commit()?;
                 record::batch_composed(
                     started.elapsed(),
@@ -1661,7 +1662,11 @@ impl IndexWriterThread {
             // Its acknowledgement, like a reader's, needs the outer commit.
             for (write, waited_for, reply) in summary_writes.drain(..) {
                 let _doing = crate::activity::doing("writing session summaries");
-                let result = crate::summary::apply(&self.index, &write);
+                let result = crate::summary::apply(
+                    &self.index,
+                    &write,
+                    &self.location.state.prices.versions,
+                );
                 match &result {
                     Ok(applied) => {
                         if !write.precedes_folds() {
@@ -2048,7 +2053,7 @@ impl IndexWriterThread {
             let moved = capture::take_in_revisions(&tx, after, below)?;
             if !moved.is_empty() {
                 let number = bump_counter(&tx)?;
-                recompute::recompose_inputs(&tx, number, &moved)?;
+                recompute::recompose_inputs(&tx, number, &moved, self.location.price_catalog())?;
                 counter = Some(number);
             }
             if after > kept.inputs {
@@ -2193,7 +2198,10 @@ impl IndexWriterThread {
                     return Err(StoreError::WriterGone);
                 }
                 inner.follow_archive()?;
-                crate::summary::mark_moved_versions(&mut inner.index)
+                crate::summary::mark_moved_versions(
+                    &mut inner.index,
+                    &inner.location.state.prices.versions,
+                )
             })
             .and_then(|prepared| prepared.ok_or(StoreError::WriterGone));
         match (prepared, waiting) {
@@ -2478,8 +2486,11 @@ impl IndexWriterThread {
         }
         let inputs: Vec<&str> = indexed.iter().map(|b| b.input.id.as_str()).collect();
         let mut reports = Vec::with_capacity(indexed.len());
-        let messages =
-            self.commit_parse_rows(&inputs, None, &settling, |tx, archive, changes, touched| {
+        let messages = self.commit_parse_rows(
+            &inputs,
+            None,
+            &settling,
+            |tx, archive, changes, prices, touched| {
                 for (b, chain) in indexed.iter().zip(&chains) {
                     changes.observed(activity_time(tx, archive, &b.input.id)?);
                     let mut report = None;
@@ -2500,6 +2511,7 @@ impl IndexWriterThread {
                                 inputs: archive,
                                 mode: rows::AppendMode::Step,
                                 changes,
+                                prices,
                             },
                             touched,
                         )?;
@@ -2512,7 +2524,8 @@ impl IndexWriterThread {
                     reports.push(report);
                 }
                 Ok(())
-            })?;
+            },
+        )?;
         self.report.batches += indexed.len() as u64;
         self.report.messages += messages;
         Ok(reports)
@@ -2546,6 +2559,7 @@ impl IndexWriterThread {
             &Connection,
             &Connection,
             &crate::change_summary::ChangeSummary,
+            &crate::archive::Prices,
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<u64> {
@@ -2595,6 +2609,7 @@ impl IndexWriterThread {
             &Connection,
             &Connection,
             &crate::change_summary::ChangeSummary,
+            &crate::archive::Prices,
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<(u64, std::time::Duration)> {
@@ -2614,7 +2629,13 @@ impl IndexWriterThread {
             counter,
             ..Default::default()
         };
-        write(&tx, archive, &changes, &mut touched)?;
+        write(
+            &tx,
+            archive,
+            &changes,
+            &self.location.state.prices,
+            &mut touched,
+        )?;
         meter.parse_rows_written();
         let (stated, messages, whole) = rows::finish(
             &tx,
@@ -2622,6 +2643,7 @@ impl IndexWriterThread {
             &changes,
             counter,
             self.batch.as_ref().map(|batch| &batch.whole),
+            self.location.price_catalog(),
         )?;
         let foreground = crate::summary::settle(
             &tx,
@@ -2842,7 +2864,7 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
     // are computed here, off the writer, which only inserts them.
     crate::timing::time(crate::timing::TimedStage::Compose, || {
         for batch in batches.iter_mut() {
-            if let Err(error) = message_rows::prepare(batch) {
+            if let Err(error) = message_rows::prepare(batch, &writer.location.state.prices) {
                 crate::log!(
                     warning,
                     "input {}: message rows left to the writer to compute: {error}",

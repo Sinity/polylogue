@@ -221,7 +221,7 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
             api_cost: x.api,
         });
     }
-    let catalog = polylogue_model::Catalog::active();
+    let catalog = reader.archive().price_catalog();
     let unpriced_models =
         unpriced_responses(reader, &format!("{} AND {cond}", own_responses()), &params)?;
     let recorded_usage = recorded(reader, selection)?;
@@ -316,7 +316,7 @@ fn unpriced_responses(
     params: &[rusqlite::types::Value],
 ) -> Result<Vec<UnpricedModel>> {
     let conn = reader.conn()?;
-    let catalog = polylogue_model::Catalog::active();
+    let catalog = reader.archive().price_catalog();
     let mut tally = UnpricedTally::default();
     let mut measured = conn.prepare(&format!(
         "SELECT m.model, m.at, {} FROM message m
@@ -545,7 +545,7 @@ pub(super) fn recorded_with(
             add(&mut out.known_usage.cache_write, value.usage.cache_write)?;
             add(&mut out.known_usage.output, value.usage.output)?;
             add(&mut out.known_usage.reasoning, value.usage.reasoning)?;
-            let cost = polylogue_model::Catalog::active().price_response(
+            let cost = reader.archive().price_catalog().price_response(
                 value.model.as_deref(),
                 at,
                 &value.usage,

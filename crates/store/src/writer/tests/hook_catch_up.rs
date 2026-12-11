@@ -80,8 +80,7 @@ fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<
 fn summaries(w: &TestArchive, waiting: bool) -> u64 {
     let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let sender = w.writer.sender();
-    let done = crate::summary::Pass::active()
-        .unwrap()
+    let done = crate::summary::Pass::for_archive(&w.archive)
         .run(
             &read,
             &mut |write| write_summary(&sender, write),
@@ -228,8 +227,7 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
 
     let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let (reply, received) = sync_channel(1);
-    crate::summary::Pass::active()
-        .unwrap()
+    crate::summary::Pass::for_archive(&w.archive)
         .answer(
             &read,
             &mut |write| write_summary(&sender, write),

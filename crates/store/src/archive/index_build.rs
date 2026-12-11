@@ -69,7 +69,7 @@ impl IndexFiles {
     /// changing the selector. A SQLite checkpoint may be copying a WAL into
     /// its database, so sync both files and let SQLite order that copy.
     pub(crate) fn sync(&self) -> Result<()> {
-        let index = super::open_read_connection(&self.path)?;
+        let index = super::open_read(&self.path)?;
         let search = crate::search::files::paths(&index)?
             .ok_or_else(|| StoreError::internal("the replacement has no full-text files"))?;
         for path in std::iter::once(&self.path).chain(search.iter()) {
@@ -254,7 +254,7 @@ impl Archive {
     /// Its facade owns application-write refusal.
     pub(crate) fn open_index_connection(&self, path: &Path) -> Result<Connection> {
         if self.state.index.holds() {
-            return super::open_read_connection(path);
+            return super::open_read_connection(path, Arc::clone(&self.state.prices));
         }
         // A separate process's install cannot be excluded with the local
         // state: wait while the holder replaces the file.
@@ -270,7 +270,7 @@ impl Archive {
             std::thread::sleep(std::time::Duration::from_millis(5));
             Ok(())
         })?;
-        let conn = super::open_read_connection(path)?;
+        let conn = super::open_read_connection(path, Arc::clone(&self.state.prices))?;
         crate::search::files::verify_identity(&conn)?;
         Ok(conn)
     }
@@ -343,7 +343,7 @@ pub(super) fn open_prepared(
     }
     let files = archive.index_files_at(&path)?;
     {
-        let index = super::open_read_connection(&path)?;
+        let index = super::open_read_connection(&path, Arc::clone(&archive.state.prices))?;
         if !crate::schema::groups::prepared(&index)? {
             return Err(StoreError::invalid(
                 "the prepared index does not match this release",

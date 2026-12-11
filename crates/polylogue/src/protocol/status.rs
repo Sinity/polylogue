@@ -248,11 +248,10 @@ pub struct Prices {
 pub const UNPRICED_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 impl Prices {
-    pub fn in_force(error: Option<String>) -> Self {
-        let catalog = polylogue_model::Catalog::active();
+    pub fn in_force(hash: &str, label: &str, error: Option<String>) -> Self {
         Self {
-            hash: catalog.hash(),
-            label: catalog.version.clone(),
+            hash: hash.to_owned(),
+            label: label.to_owned(),
             error,
             unpriced_models: Vec::new(),
         }

@@ -82,6 +82,7 @@ fn write_test_rows_as_a_unit(
     normalize_attachments_with(tx, &mut batch)?;
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
     let mut touched = ChangedNames::default();
+    let prices = crate::archive::Prices::builtin();
     rows::write_append(
         tx,
         &batch,
@@ -92,10 +93,18 @@ fn write_test_rows_as_a_unit(
             inputs: tx,
             mode: rows::AppendMode::Step,
             changes: &changes,
+            prices: &prices,
         },
         &mut touched,
     )?;
-    let (written, _, whole) = rows::finish(tx, touched, &changes, counter, batch_whole.as_deref())?;
+    let (written, _, whole) = rows::finish(
+        tx,
+        touched,
+        &changes,
+        counter,
+        batch_whole.as_deref(),
+        &prices.catalog,
+    )?;
     if let Some(batch_whole) = batch_whole {
         batch_whole.extend(whole);
     }

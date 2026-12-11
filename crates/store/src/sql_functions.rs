@@ -72,6 +72,13 @@ pub(crate) fn register_source_alias(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
+    register_with_prices(conn, std::sync::Arc::new(crate::archive::Prices::builtin()))
+}
+
+pub(crate) fn register_with_prices(
+    conn: &Connection,
+    prices: std::sync::Arc<crate::archive::Prices>,
+) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_source_alias(conn)?;
     crate::content::register_group_body(conn)?;
@@ -115,12 +122,13 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         })
     })?;
     references::register(conn)?;
-    let versions = crate::summary::current_versions()
-        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
-        Ok(versions.get(&name).is_some_and(|wanted| *wanted == version))
+        Ok(prices
+            .versions
+            .get(name.as_str())
+            .is_some_and(|wanted| *wanted == version))
     })?;
     conn.create_scalar_function("pl_is_prompt", 2, FLAGS, |ctx| {
         let role: String = ctx.get(0)?;

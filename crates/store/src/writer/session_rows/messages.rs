@@ -1507,8 +1507,14 @@ pub(in crate::writer) fn write(
     let written: Vec<usize> = taken.iter().copied().filter(|&i| keeps[i]).collect();
     let mut texts: Option<HashMap<[u8; 32], i64>> = None;
     let message_rows = match &step.message_rows {
-        Some(rows) if rows.route == chain.route => std::sync::Arc::clone(rows),
-        _ => std::sync::Arc::new(crate::writer::message_rows::of_part(step, chain.route)?),
+        Some(rows) if rows.route == chain.route && rows.price_hash == chain.prices.hash => {
+            std::sync::Arc::clone(rows)
+        }
+        _ => std::sync::Arc::new(crate::writer::message_rows::of_part(
+            step,
+            chain.route,
+            chain.prices,
+        )?),
     };
     let mut ids_now = Identities::new(tx);
     let mut plain = PlainSessions {
@@ -2277,6 +2283,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 message,
                 crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 value.words,
+                self.context.catalog,
             ),
             &RowPlace {
                 session_pk,

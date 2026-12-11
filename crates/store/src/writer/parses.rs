@@ -83,6 +83,7 @@ pub(crate) struct Chain<'a> {
     /// The transaction's change summary: relations named by copied-prefix
     /// facts are recorded before they change.
     pub changes: &'a crate::change_summary::ChangeSummary,
+    pub prices: &'a crate::archive::Prices,
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,

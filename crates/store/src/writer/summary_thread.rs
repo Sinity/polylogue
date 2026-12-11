@@ -293,7 +293,7 @@ impl Worker {
         }
         let end_states = Arc::clone(&self.end_states);
         let pass = match self.open().and_then(|_| {
-            crate::summary::Pass::active()?
+            crate::summary::Pass::for_archive(&self.queue.location)
                 .keeping_end_states(self.conn.as_ref().expect("opened"), end_states)
         }) {
             Ok(pass) => pass,
@@ -374,7 +374,7 @@ impl Worker {
             self.cache_mib
         };
         conn.pragma_update(None, "cache_size", -(local_cache * 1024))?;
-        let pass = crate::summary::Pass::active()?
+        let pass = crate::summary::Pass::for_archive(&self.queue.location)
             .keeping_end_states(conn, Arc::clone(&self.end_states))?
             .with_fold_workers(workers);
         let queue = &self.queue;

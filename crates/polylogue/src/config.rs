@@ -311,9 +311,9 @@ pub struct Config {
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
     pub notices: NoticeDeployment,
-    /// Why `prices.toml` was refused, when it was: costs use the built-in
-    /// prices and status shows this.
-    pub prices_error: Option<String>,
+    /// Effective deployment catalog, or the diagnostic shown in status when
+    /// an invalid `prices.toml` causes fallback to the built-in catalog.
+    pub prices: Result<Arc<polylogue_model::Catalog>, String>,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
     /// Whether the daemon runs the background embedding fill. A fixture
@@ -322,6 +322,13 @@ pub struct Config {
     standalone_day: Option<DaySetting>,
 }
 impl Config {
+    pub(crate) fn price_catalog(&self) -> Arc<polylogue_model::Catalog> {
+        self.prices
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|_| polylogue_model::Catalog::builtin_shared())
+    }
+
     pub fn standalone_day(&self) -> Result<&DaySetting, Error> {
         self.standalone_day.as_ref().ok_or(Error::SinexDay)
     }
@@ -807,7 +814,7 @@ impl Startup {
             );
         }
         let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
-        let prices_error = install_prices(&base.join("prices.toml"));
+        let prices = read_prices(&base.join("prices.toml"));
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
@@ -832,7 +839,7 @@ impl Startup {
             ),
             identity,
             notices,
-            prices_error,
+            prices,
             notification_bus_address,
             embedding_credentials: crate::embeddings::Credentials::new(
                 process
@@ -910,7 +917,7 @@ impl Config {
                 engine.clock.clone(),
             ),
             notices: NoticeDeployment::default(),
-            prices_error: None,
+            prices: Ok(polylogue_model::Catalog::builtin_shared()),
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             embeds_in_background: false,
@@ -1022,20 +1029,16 @@ pub(crate) fn price_overrides(path: &Path) -> Result<Option<polylogue_model::Cat
     ))
 }
 
-/// Prices this process's costs with the built-in table and the overrides in
-/// `path`. A malformed file is refused with its line and field, and the
-/// built-in table stays in force; the refusal is returned for status.
-fn install_prices(path: &Path) -> Option<String> {
-    let installed = price_overrides(path).and_then(|catalog| match catalog {
-        Some(catalog) => polylogue_model::Catalog::install(catalog),
-        None => Ok(()),
-    });
-    let error = installed.err()?;
-    polylogue_store::log!(
-        warning,
-        "price overrides refused, built-in prices stay in force: {error}"
-    );
-    Some(error)
+/// Resolve the deployment's prices and retain any validation diagnostic.
+fn read_prices(path: &Path) -> Result<Arc<polylogue_model::Catalog>, String> {
+    price_overrides(path)
+        .map(|catalog| catalog.map_or_else(polylogue_model::Catalog::builtin_shared, Arc::new))
+        .inspect_err(|error| {
+            polylogue_store::log!(
+                warning,
+                "price overrides refused, built-in prices stay in force: {error}"
+            );
+        })
 }
 
 #[cfg(test)]

@@ -186,7 +186,7 @@ fn an_old_settled_message_count_uses_the_rows_until_it_is_recomputed() {
         one(&w, "SELECT count(*) AS n FROM summary_pending"),
         json!({"n": 0})
     );
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     let query = format!(
         "SELECT s.message_count AS stored, {} AS shown,
@@ -237,7 +237,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
         .unwrap();
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     assert_eq!(
         w.rows(
@@ -262,14 +262,14 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
             _ => Authorization::Allow,
         }))
         .unwrap();
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     w.restart();
     w.writer.summarize().unwrap();
     assert_eq!((w.rows(titles), w.rows(lines)), expected);
     assert_eq!(w.writer.summarize().unwrap(), 0);
 
-    let versions = super::current_versions().unwrap();
+    let versions = super::builtin_versions();
     let prefix = format!(
         "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions pending (1 newly queued) in ",
         versions["title"], versions["transcript_lines"],

@@ -179,8 +179,7 @@ fn background_counts_read_committed_branch_marks() {
     let mut unrelated = Some(w.commit_source(unrelated, &SOURCE_RECORD).unwrap());
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
-    crate::summary::Pass::active()
-        .unwrap()
+    crate::summary::Pass::for_archive(&w.archive)
         .run(
             &read,
             &mut |write| {

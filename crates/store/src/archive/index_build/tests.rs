@@ -154,8 +154,13 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     drop(lock);
     drop(replacement);
 
-    let (selected, lock, prepared) =
-        Archive::open_with_prepared_index(dir.path(), Some(&candidate), |_| {}).unwrap();
+    let (selected, lock, prepared) = Archive::open_with_prepared_index(
+        dir.path(),
+        Some(&candidate),
+        polylogue_model::Catalog::builtin_shared(),
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(selected.index_db().canonicalize().unwrap(), old);
     let writer = crate::Writer::start_prepared(&selected, prepared.unwrap()).unwrap();
     let replayed = writer.archive_position();
@@ -187,8 +192,13 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     assert!(old.exists());
 
     drop(lock);
-    let (again, _lock, prepared) =
-        Archive::open_with_prepared_index(dir.path(), Some(&candidate), |_| {}).unwrap();
+    let (again, _lock, prepared) = Archive::open_with_prepared_index(
+        dir.path(),
+        Some(&candidate),
+        polylogue_model::Catalog::builtin_shared(),
+        |_| {},
+    )
+    .unwrap();
     let writer = crate::Writer::start_prepared(&again, prepared.unwrap()).unwrap();
     assert!(writer.publish_prepared(writer.archive_position()).unwrap());
     assert_eq!(again.index_db().canonicalize().unwrap(), replacement_path);

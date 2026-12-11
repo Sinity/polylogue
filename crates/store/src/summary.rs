@@ -139,13 +139,13 @@ enum Version {
 }
 
 impl Version {
-    fn resolve(&self, catalog: &Catalog) -> Result<String> {
-        Ok(match self {
+    fn resolve(self, catalog: &Catalog, hash: &str) -> String {
+        match self {
             Self::Rules(n) => n.to_string(),
             Self::Catalog(n) => {
-                serde_json::to_string(&("catalog", n, &catalog.version, catalog.hash()))?
+                serde_json::json!(["catalog", n, catalog.version, hash]).to_string()
             }
-        })
+        }
     }
 }
 
@@ -210,11 +210,18 @@ pub(crate) struct Output {
     pub lines: Option<lines::Lines>,
 }
 
-pub(crate) fn current_versions() -> Result<BTreeMap<String, String>> {
-    Ok(declared()
-        .zip(active_versions()?)
-        .map(|((name, _), v)| (name.to_owned(), v.clone()))
-        .collect())
+pub(crate) type Versions = BTreeMap<&'static str, String>;
+
+pub(crate) fn versions(catalog: &Catalog, hash: &str) -> Versions {
+    declared()
+        .map(|(name, version)| (name, version.resolve(catalog, hash)))
+        .collect()
+}
+
+#[cfg(test)]
+fn builtin_versions() -> Versions {
+    let catalog = Catalog::builtin();
+    versions(catalog, &catalog.hash())
 }
 
 /// Whether the session summary `name` of the session `pk` is current, by
@@ -360,16 +367,18 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// connection and the writer's [`apply`]; this one serves tests.
 #[cfg(test)]
 pub(crate) fn run(index: &mut Connection) -> Result<u64> {
-    run_with_catalog(index, Catalog::active())
+    run_with_catalog(index, Catalog::builtin())
 }
 
 #[cfg(test)]
 pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Result<u64> {
-    let pass = Pass::start(index, catalog)?;
+    let versions = versions(catalog, &catalog.hash());
+    mark_moved_versions(index, &versions)?;
+    let pass = Pass::new(catalog, &versions);
     let index: &Connection = index;
     pass.run(
         index,
-        &mut |write| apply(index, &write),
+        &mut |write| apply(index, &write, &versions),
         &|| false,
         &Vec::new,
         true,
@@ -380,114 +389,76 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
 /// a round at a time.
 pub(crate) struct Pass<'a> {
     catalog: &'a Catalog,
-    versions: Vec<String>,
+    versions: &'a Versions,
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
     fold_workers: Option<parallel::FoldWorkers>,
 }
 
-/// The shipped summaries' versions under this process's catalog, resolved
-/// once: the catalog's version hashes its whole content, and the active
-/// catalog is fixed at its first use.
-fn active_versions() -> Result<&'static [String]> {
-    static VERSIONS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    if let Some(versions) = VERSIONS.get() {
-        return Ok(versions);
-    }
-    let versions = versions(Catalog::active())?;
-    Ok(VERSIONS.get_or_init(|| versions))
-}
-
-fn versions(catalog: &Catalog) -> Result<Vec<String>> {
-    declared()
-        .map(|(_, version)| version.resolve(catalog))
-        .collect()
-}
-
-/// Marks every session pending for a shipped summary whose version moved since
-/// the last pass: the writer's part of starting a pass.
-pub(crate) fn mark_moved_versions(index: &mut Connection) -> Result<()> {
-    Pass::start(index, Catalog::active()).map(drop)
-}
-
-impl Pass<'static> {
-    /// The pass over the shipped summaries and the active catalog, whose moved
-    /// versions [`mark_moved_versions`] marked.
-    pub(crate) fn active() -> Result<Self> {
-        Ok(Pass {
-            catalog: Catalog::active(),
-            versions: active_versions()?.to_vec(),
-            end_states: None,
-            fold_workers: None,
+/// Marks every session pending when the owner's summary versions have moved.
+pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) -> Result<()> {
+    let stored: Option<String> = crate::meta_get(index, "summary_versions")?;
+    let stored: BTreeMap<String, String> = match stored {
+        Some(json) => serde_json::from_str(&json)?,
+        None => BTreeMap::new(),
+    };
+    let moved: Vec<_> = current
+        .iter()
+        .filter_map(|(&name, version)| {
+            let previous = stored.get(name).map(String::as_str);
+            let version = version.as_str();
+            (previous != Some(version)).then_some((name, previous, version))
         })
+        .collect();
+    if !moved.is_empty() {
+        let started = std::time::Instant::now();
+        let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let queued = tx.execute(
+            "INSERT INTO summary_pending(session_pk, from_order, observed_at)
+             SELECT pk, X'FF', last_active_at FROM session WHERE true
+             ON CONFLICT(session_pk) DO NOTHING",
+            [],
+        )?;
+        // The insert reports only new marks. The whole population is pending
+        // under the new rules, including already marked sessions.
+        let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
+        crate::meta_set(&tx, "summary_versions", serde_json::to_string(current)?)?;
+        tx.commit()?;
+        if sessions > 0 {
+            let seconds = started.elapsed().as_secs_f64();
+            let changes = moved
+                .iter()
+                .map(|(name, before, after)| {
+                    format!("{name} {} -> {after}", before.unwrap_or("unset"))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::log!(
+                info,
+                "summaries: rule changes ({changes}) made {sessions} sessions pending ({queued} newly queued) in {seconds:.3}s"
+            );
+        }
     }
+    Ok(())
 }
 
 impl<'a> Pass<'a> {
-    pub(crate) fn with_fold_workers(mut self, workers: Option<parallel::FoldWorkers>) -> Self {
-        self.fold_workers = workers;
-        self
+    pub(crate) fn for_archive(archive: &'a crate::Archive) -> Self {
+        Self::new(archive.price_catalog(), &archive.state.prices.versions)
     }
 
-    /// Resolves every version before writing any rows, and marks every
-    /// session pending for a summary whose version moved since the last pass.
-    fn start(index: &mut Connection, catalog: &'a Catalog) -> Result<Self> {
-        let versions = if std::ptr::eq(catalog, Catalog::active()) {
-            active_versions()?.to_vec()
-        } else {
-            self::versions(catalog)?
-        };
-        let current: BTreeMap<&str, &str> = declared()
-            .zip(&versions)
-            .map(|((name, _), v)| (name, v.as_str()))
-            .collect();
-        let stored: Option<String> = crate::meta_get(index, "summary_versions")?;
-        let stored: BTreeMap<String, String> = match stored {
-            Some(json) => serde_json::from_str(&json)?,
-            None => BTreeMap::new(),
-        };
-        let moved: Vec<_> = current
-            .iter()
-            .filter_map(|(&name, &version)| {
-                let previous = stored.get(name).map(String::as_str);
-                (previous != Some(version)).then_some((name, previous, version))
-            })
-            .collect();
-        if !moved.is_empty() {
-            let started = std::time::Instant::now();
-            let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let queued = tx.execute(
-                "INSERT INTO summary_pending(session_pk, from_order, observed_at)
-                 SELECT pk, X'FF', last_active_at FROM session WHERE true
-                 ON CONFLICT(session_pk) DO NOTHING",
-                [],
-            )?;
-            // The insert reports only new marks. The whole population is pending
-            // under the new rules, including already marked sessions.
-            let sessions: u64 = tx.scalar("SELECT count(*) FROM session", [])?;
-            crate::meta_set(&tx, "summary_versions", serde_json::to_string(&current)?)?;
-            tx.commit()?;
-            if sessions > 0 {
-                let seconds = started.elapsed().as_secs_f64();
-                let changes = moved
-                    .iter()
-                    .map(|(name, before, after)| {
-                        format!("{name} {} -> {after}", before.unwrap_or("unset"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                crate::log!(
-                    info,
-                    "summaries: rule changes ({changes}) made {sessions} sessions pending ({queued} newly queued) in {seconds:.3}s"
-                );
-            }
-        }
-        Ok(Self {
+    pub(crate) fn new(catalog: &'a Catalog, versions: &'a Versions) -> Self {
+        Self {
             catalog,
             versions,
             end_states: None,
             fold_workers: None,
-        })
+        }
+    }
+
+    pub(crate) fn with_fold_workers(mut self, workers: Option<parallel::FoldWorkers>) -> Self {
+        self.fold_workers = workers;
+        self
     }
 
     /// Folds resume from, and leave, the end states `end_states` keeps for
@@ -850,7 +821,7 @@ impl<'a> Pass<'a> {
             let (name, version) = row?;
             stored.insert(name, version);
         }
-        let moved = |i: usize| stored.get(name_of(i)) != Some(&self.versions[i]);
+        let moved = |i: usize| stored.get(name_of(i)) != self.versions.get(name_of(i));
         let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Ordered) && moved(i));
         let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
         let after_unordered_only = pending.from == Key::past_every_row()
@@ -1162,17 +1133,21 @@ struct SessionWrite {
 /// and summary versions, only while its token is the one its inputs were
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
-pub(crate) fn apply(index: &Connection, write: &Write) -> Result<Vec<bool>> {
+pub(crate) fn apply(index: &Connection, write: &Write, versions: &Versions) -> Result<Vec<bool>> {
     let tx = crate::unit::Unit::begin(index)?;
     let counter = crate::archive::bump_counter(&tx)?;
-    let applied = apply_in(&tx, write, counter)?;
+    let applied = apply_in(&tx, write, counter, versions)?;
     tx.commit()?;
     Ok(applied)
 }
 
-fn apply_in(tx: &Connection, write: &Write, counter: i64) -> Result<Vec<bool>> {
+fn apply_in(
+    tx: &Connection,
+    write: &Write,
+    counter: i64,
+    versions: &Versions,
+) -> Result<Vec<bool>> {
     let mut applied = Vec::with_capacity(write.sessions.len());
-    let versions = active_versions()?;
     let mut state = tx.prepare_cached(
         "INSERT INTO summary_state(name, session_pk, version) VALUES (?1, ?2, ?3)
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version",
@@ -1204,7 +1179,7 @@ fn apply_in(tx: &Connection, write: &Write, counter: i64) -> Result<Vec<bool>> {
             ordered::keep(tx, session.pk, after, kept)?;
         }
         for &i in &session.computed {
-            state.execute(params![name_of(i), session.pk, versions[i]])?;
+            state.execute(params![name_of(i), session.pk, versions[name_of(i)]])?;
         }
         if !session.computed.is_empty() {
             // Its summaries reach the change feed; its own rows did not

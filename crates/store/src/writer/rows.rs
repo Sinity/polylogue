@@ -30,6 +30,7 @@ pub(crate) struct AppendWrite<'a> {
     pub inputs: &'a Connection,
     pub mode: AppendMode,
     pub changes: &'a ChangeSummary,
+    pub prices: &'a crate::archive::Prices,
 }
 
 /// Writes a parse step's rows into its chain's parse, recording what they
@@ -113,6 +114,7 @@ pub(crate) fn write_append(
             chain,
             committed,
             changes: w.changes,
+            prices: w.prices,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
                 != matches!(next, ChainState::Parsed { .. }),
         },
@@ -264,6 +266,7 @@ pub(crate) fn finish(
     changes: &ChangeSummary,
     counter: i64,
     batch_whole: Option<&std::collections::BTreeSet<String>>,
+    catalog: &polylogue_model::Catalog,
 ) -> Result<(u64, u64, std::collections::BTreeSet<String>)> {
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
@@ -308,6 +311,7 @@ pub(crate) fn finish(
             tx,
             counter,
             changes,
+            catalog,
         },
         touched,
         |session| {
@@ -326,6 +330,7 @@ pub(crate) fn compose_whole(
     tx: &Connection,
     whole: std::collections::BTreeSet<String>,
     counter: i64,
+    catalog: &polylogue_model::Catalog,
 ) -> Result<u64> {
     let changes = ChangeSummary::start(tx)?;
     let (composed, _) = super::session_rows::compose(
@@ -333,6 +338,7 @@ pub(crate) fn compose_whole(
             tx,
             counter,
             changes: &changes,
+            catalog,
         },
         ChangedNames {
             counter,

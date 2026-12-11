@@ -507,7 +507,11 @@ fn compose(
             .map(|path| format!("{}: cannot be read", path.display())),
     );
     problems.extend(notice_rules_error);
-    let prices = crate::protocol::status::Prices::in_force(d.config.prices_error.clone());
+    let prices = crate::protocol::status::Prices::in_force(
+        d.archive.price_hash(),
+        &d.archive.price_catalog().version,
+        d.config.prices.as_ref().err().cloned(),
+    );
     problems.extend(
         prices
             .error

@@ -607,15 +607,21 @@ impl ReadPool {
     /// Local operator observation of the installed index. It uses disk
     /// publication fences and cannot issue an owner-bound write.
     pub fn observe(paths: &crate::paths::HomePaths) -> Result<Self> {
-        Self::observe_with_budget(paths, 4, 128 << 20)
+        Self::observe_with_budget(
+            paths,
+            4,
+            128 << 20,
+            polylogue_model::Catalog::builtin_shared(),
+        )
     }
 
     pub fn observe_with_budget(
         paths: &crate::paths::HomePaths,
         max_readers: usize,
         memory_bytes: u64,
+        catalog: Arc<polylogue_model::Catalog>,
     ) -> Result<Self> {
-        let local = Archive::with_paths(paths.clone());
+        let local = Archive::with_catalog(paths.clone(), catalog);
         Self::with_files(&local, None, max_readers, memory_bytes, true)
     }
 

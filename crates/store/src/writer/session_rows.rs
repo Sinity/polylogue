@@ -66,6 +66,7 @@ pub(crate) struct Context<'a> {
     pub tx: &'a Connection,
     pub counter: i64,
     pub changes: &'a ChangeSummary,
+    pub catalog: &'a polylogue_model::Catalog,
 }
 
 /// What composition takes from a parse's value: its message and where its
@@ -1187,7 +1188,12 @@ const CONTENT_COLUMNS: usize = 28;
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
 /// blocks.
-pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value> {
+pub(super) fn value_columns(
+    m: &Message,
+    time: Vec<u8>,
+    words: i64,
+    catalog: &polylogue_model::Catalog,
+) -> Vec<Value> {
     let author = polylogue_model::WrittenBy::of(m);
     let attrs = {
         let mut a = serde_json::Map::new();
@@ -1237,7 +1243,7 @@ pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value
         int(reported_nusd(m.reported_cost_usd.as_ref())),
         // The cost derivation's value, written with the row so a first
         // build's derive does not rewrite every priced message.
-        int(polylogue_model::Catalog::active().cost_nusd(
+        int(catalog.cost_nusd(
             m.model.as_deref(),
             m.at.map(polylogue_model::Timestamp::unix_ms),
             u,
