@@ -132,6 +132,8 @@ pub(crate) struct Call<'a> {
     pub lane: ConnectionClass,
     /// The archive position a preceding write needs the next reader to see.
     pub after_write: Option<polylogue_store::archive::writer::Position>,
+    /// A step whose full line intent and population have been journaled.
+    pub accepted_line: Option<crate::daemon::service::line::AcceptedLine<'a>>,
     /// Where the request's events go; its final answer is the return value.
     pub output: &'a dyn Events,
     /// The query the request runs, which a deadline refusal narrows.
@@ -600,6 +602,7 @@ fn respond<O: Operation>(
         limit: &limit,
         lane: policy.lane,
         after_write: None,
+        accepted_line: None,
         output: &guarded,
         query: &query,
     };

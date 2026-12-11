@@ -1,14 +1,13 @@
 //! Attachment pages use stored file metadata. The byte operation checks bodies.
 //! Stored descriptors and the names their sources gave stay unchanged.
-use super::Error;
+use super::{AttachmentPlace, Error};
 use polylogue_model::{Attachment, AttachmentFailure, MessageId, read::*};
 use polylogue_store::{Reader, StoreError, assets::AttachmentState};
 
-pub(super) type ReadyAttachment<'a> =
-    dyn Fn(&MessageId, u64, u64, Option<&str>) -> Result<ReadyCall, Error> + 'a;
+pub(super) type ReadyAttachment<'a> = dyn Fn(&AttachmentPlace) -> Result<ReadyCall, Error> + 'a;
 
 enum Availability {
-    Present { input: Option<String> },
+    Present(AttachmentPlace),
     Unknown(&'static str),
     Unavailable(String),
     Failed(AttachmentFailure),
@@ -35,6 +34,16 @@ fn resolve(
         }
         .into());
     }
+    let place = |input, blob| {
+        Availability::Present(AttachmentPlace {
+            message: message.clone(),
+            block: block_index,
+            attachment: attachment_index,
+            input,
+            binding: resolution.binding.clone(),
+            blob,
+        })
+    };
     if let Some(hash) = resolution.inline_blob() {
         let extent = reader.blob_reader()?.extent(&hashed_blobs::Hash(hash.0))?;
         if let Some(recorded) = attachment.size.filter(|size| *size != extent.decoded_len) {
@@ -43,7 +52,7 @@ fn resolve(
                 extent.decoded_len
             )));
         }
-        return Ok(Availability::Present { input: None });
+        return Ok(place(None, Some(hash)));
     }
     if resolution.state != AttachmentState::Available
         && let Some(failure) = attachment.failure
@@ -66,9 +75,7 @@ fn resolve(
                     "an available attachment must match exactly one stored file",
                 ));
             };
-            Ok(Availability::Present {
-                input: Some(asset.input.clone()),
-            })
+            Ok(place(Some(asset.input.clone()), asset.blob))
         }
     }
 }
@@ -122,9 +129,9 @@ pub(super) fn prepare(
     *inline_bytes = None;
     *open = None;
     match resolved {
-        Availability::Present { input } => {
+        Availability::Present(place) => {
             *availability = ValueState::known("present".into());
-            *open = Some(Box::new(ready(message, block, index, input.as_deref())?));
+            *open = Some(Box::new(ready(&place)?));
         }
         Availability::Unknown(reason) => {
             *availability = ValueState::Unknown {

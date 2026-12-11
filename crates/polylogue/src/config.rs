@@ -64,6 +64,8 @@ impl EnvSnapshot {
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",
             "XDG_RUNTIME_DIR",
+            #[cfg(target_os = "macos")]
+            "TMPDIR",
             "POLYLOGUE_LISTEN",
             "POLYLOGUE_MCP_SOCKET",
             "POLYLOGUE_MCP_COMMAND",
@@ -216,10 +218,19 @@ impl Paths {
         let config = xdg("XDG_CONFIG_HOME", ".config")?;
         let data = xdg("XDG_DATA_HOME", ".local/share")?;
         let state = xdg("XDG_STATE_HOME", ".local/state")?;
+        let default_runtime = state.join("runtime");
+        // The login session's temporary directory is usually shorter than a
+        // home-derived path and survives through sibling client invocations.
+        #[cfg(target_os = "macos")]
+        let default_runtime = env
+            .get_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or(default_runtime);
         let cache = xdg("XDG_CACHE_HOME", ".cache")?;
         let runtime = env
             .get_os("XDG_RUNTIME_DIR")
-            .map_or_else(|| state.join("runtime"), PathBuf::from);
+            .map_or(default_runtime, PathBuf::from);
         if !runtime.is_absolute() {
             return Err(Error::Invalid("XDG_RUNTIME_DIR must be absolute".into()));
         }
@@ -601,28 +612,73 @@ impl Client {
         })
     }
 }
+#[cfg(not(target_os = "macos"))]
+fn host_identity() -> Result<Identity, Error> {
+    let read_line = |path: &str| -> Result<String, Error> {
+        let value = std::fs::read_to_string(path).map_err(|source| Error::File {
+            path: path.into(),
+            source,
+        })?;
+        if value.trim().is_empty() {
+            return Err(Error::Invalid(format!("identity file {path} is empty")));
+        }
+        Ok(value.trim().into())
+    };
+    Ok(Identity {
+        machine: read_line("/etc/machine-id")?,
+        host: read_line("/proc/sys/kernel/hostname")?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn host_identity() -> Result<Identity, Error> {
+    let mut bytes = [0; 16];
+    let timeout = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: gethostuuid receives a writable 16-byte UUID buffer and a valid timeout.
+    if unsafe { libc::gethostuuid(bytes.as_mut_ptr(), &timeout) } != 0 {
+        return Err(Error::Invalid(format!(
+            "cannot read the machine UUID: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let machine = uuid::Uuid::from_bytes(bytes);
+    if machine.is_nil() {
+        return Err(Error::Invalid("the machine UUID is empty".into()));
+    }
+    let mut hostname = [0_u8; 256];
+    // SAFETY: The output pointer is writable for the supplied 256-byte length.
+    if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } != 0 {
+        return Err(Error::Invalid(format!(
+            "cannot read the hostname: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let host = std::ffi::CStr::from_bytes_until_nul(&hostname)
+        .ok()
+        .and_then(|name| name.to_str().ok())
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| Error::Invalid("the hostname is empty or invalid UTF-8".into()))?;
+    Ok(Identity {
+        machine: machine.simple().to_string(),
+        host: host.into(),
+    })
+}
+
 impl Startup {
     /// Adds what only the daemon and the commands that run the engine in
     /// this process need: the machine identity, the HTTP listener and its
     /// token, the archive mode from `sinex.toml` and the outlets in
     /// `notices.toml`.
     pub fn extend(client: Client, process: &ProcessInputs) -> Result<Self, Error> {
-        let identity = process.identity.clone().map(Ok).unwrap_or_else(|| {
-            let read_line = |path: &str| -> Result<String, Error> {
-                let value = std::fs::read_to_string(path).map_err(|source| Error::File {
-                    path: path.into(),
-                    source,
-                })?;
-                if value.trim().is_empty() {
-                    return Err(Error::Invalid(format!("identity file {path} is empty")));
-                }
-                Ok(value.trim().into())
-            };
-            Ok(Identity {
-                machine: read_line("/etc/machine-id")?,
-                host: read_line("/proc/sys/kernel/hostname")?,
-            })
-        })?;
+        let identity = process
+            .identity
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(host_identity)?;
         let workers = process
             .allowance
             .worker_limit(None)

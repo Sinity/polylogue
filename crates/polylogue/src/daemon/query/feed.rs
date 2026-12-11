@@ -1,75 +1,39 @@
 //! One SSE batch of change references, prepared before delivery.
 use super::Failure;
+use crate::protocol::feed::{Change, Component, Kind, Line};
 use polylogue_model::ReadPosition;
 use polylogue_query::Options;
 use polylogue_store::Reader;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 
-/// Positions on event lines stay at the previous completed batch. Only
-/// `Complete` gives a new position, after every preceding line.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Line {
-    Begin {
-        position: Option<String>,
-        index_instance: String,
-        replacement: bool,
-        index_instance_changed: bool,
-    },
-    Change {
-        position: Option<String>,
-        component: Component,
-        change: Value,
-    },
-    Complete {
-        position: String,
-        count: u64,
-        replacement: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Component {
-    Archive,
-    Index,
-}
-
 fn write(file: &mut File, line: Line) -> Result<(), Failure> {
-    let name = match &line {
-        Line::Begin { .. } => "begin",
-        Line::Change { .. } => "record",
-        Line::Complete { .. } => "complete",
-    };
-    crate::protocol::stream::event(file, name, &line).map_err(Failure::io)
+    crate::protocol::stream::event(file, line.event_name(), &line).map_err(Failure::io)
+}
+
+fn invalid_change() -> Failure {
+    Failure::new(
+        polylogue_model::Code::Internal,
+        "a change reference is outside its declared component or view",
+    )
 }
 
 fn check_change(
-    change: &Value,
+    change: &Change,
     component: Component,
     target: &ReadPosition,
 ) -> Result<(), Failure> {
-    let kind = change["kind"].as_str();
     let allowed = match component {
-        Component::Archive => matches!(kind, Some("annotation" | "delivery")),
-        Component::Index => matches!(kind, Some("session" | "removed")),
+        Component::Archive => matches!(change.kind, Kind::Annotation | Kind::Delivery),
+        Component::Index => matches!(change.kind, Kind::Session | Kind::Removed),
     };
     let bound = match component {
         // Annotations and deliveries are counted by authored.db's commits.
         Component::Archive => target.authored,
         Component::Index => target.index,
     };
-    if !allowed
-        || !change["ref"].as_str().is_some_and(|s| !s.is_empty())
-        || !change["seq"].as_i64().is_some_and(|n| n >= 0 && n <= bound)
-    {
-        return Err(Failure::new(
-            polylogue_model::Code::Internal,
-            "a change reference is outside its declared component or view",
-        ));
+    if !allowed || change.reference.is_empty() || !(0..=bound).contains(&change.seq) {
+        return Err(invalid_change());
     }
     Ok(())
 }
@@ -170,6 +134,8 @@ pub(crate) fn prepare_with(
             &program,
             None,
             |change| -> Result<std::ops::ControlFlow<()>, Failure> {
+                let change: Change =
+                    serde_json::from_value(change).map_err(|_| invalid_change())?;
                 check_change(&change, component, &target)?;
                 count = count
                     .checked_add(1)

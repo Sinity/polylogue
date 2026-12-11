@@ -678,7 +678,7 @@ pub fn handle(
     // refusal carries what he would confirm.
     if yes
         && provider.kind != ProviderKind::Local
-        && context.operation.authorship.author != polylogue_model::Author::Operator
+        && context.operation.invocation().authorship.author != polylogue_model::Author::Operator
     {
         let mut failure =
             crate::daemon::Failure::refusal(polylogue_model::Reason::PaidEmbeddingNeedsOperator {

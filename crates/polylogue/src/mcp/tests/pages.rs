@@ -8,6 +8,37 @@ const SESSION: &str = "session:codex:01a20000-0005-7000-8000-000000000005";
 const MESSAGE: &str = "message:codex:msg_01a20000u2";
 const QUOTED: &str = "Review src/parse.rs for edge cases in weekday handling.";
 
+#[test]
+fn a_committed_page_edit_keeps_its_receipt_after_the_old_name_is_reused() {
+    let pages = Pages::start();
+    let original = json!({"verb":"note", "as":"page", "text":"Original board"});
+    let edit = json!({"verb":"edit", "key":"moved", "text":"Moved board"});
+    let created = pages.write("create-original", "page:plan", original);
+    let (_, first) = pages.call(Tool::Write, "move-board", "page:plan", edit.clone());
+    let replacement = json!({"verb":"note", "as":"page", "text":"Replacement board"});
+    pages.write("reuse-name", "page:plan", replacement);
+
+    let (_, replay) = pages.call(Tool::Write, "move-board", "page:plan", edit);
+    let outcome = |value: &Value| value["reply"]["steps"][0]["outcome"].clone();
+    let (first, replay) = (outcome(&first), outcome(&replay));
+    assert_eq!(first["status"], "done");
+    assert_eq!(first["reply"]["reply"]["repeat"], false);
+    assert_eq!(first["undo"], replay["undo"]);
+    assert_eq!(replay["reply"]["reply"]["id"], "move-board-1");
+    assert_eq!(replay["reply"]["reply"]["repeat"], true);
+    assert_eq!(
+        pages
+            .rows("check-board-roots", "pages | sort by name")
+            .iter()
+            .map(|row| (row["name"].clone(), row["root"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!("moved"), json!(created[0])),
+            (json!("plan"), json!("reuse-name-1"))
+        ]
+    );
+}
+
 struct Pages {
     daemon: test_daemon::TestDaemon,
 }
@@ -678,7 +709,7 @@ fn wanted_pages_sections_and_refusals() {
 #[test]
 fn two_requests_making_one_page_place_on_the_page_that_exists() {
     use polylogue_model::annotation::values::{Brief, Layout, Page, Slot, SlotMode};
-    use polylogue_model::page::{OrderKey, page_statement, slot_statement, write_id};
+    use polylogue_model::page::{OrderKey, SlotBody, page_statement, slot_statement, write_id};
     let pages = Pages::start();
     pages.write(
         "first",
@@ -701,7 +732,7 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
             ),
             slot_statement(
                 &made,
-                &Slot {
+                Slot {
                     parent: None,
                     position: OrderKey::parse("V").unwrap(),
                     mode: SlotMode::Current,
@@ -714,7 +745,7 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
                     w: None,
                     h: None,
                 },
-                Some(polylogue_model::Reference::parse(MESSAGE).unwrap()),
+                SlotBody::for_reference(&polylogue_model::Reference::parse(MESSAGE).unwrap()),
             ),
         ],
     };
@@ -934,4 +965,178 @@ fn a_page_with_rows_in_an_unread_shape_still_reads() {
     let (_, document) = pages.read("read-again", "page:flaky-ci");
     assert_eq!(document["items"].as_array().unwrap().len(), 8);
     assert_eq!(shown(&document)[7], "heading Risks");
+}
+
+#[test]
+fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
+    use polylogue_model::page::page_reference;
+    use polylogue_model::{
+        Reference, RevisionReference,
+        annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole, NewAnnotation},
+        authorship::Channel,
+    };
+
+    let pages = Pages::start();
+    let page = json!({"verb":"note","as":"page","text":"Original claims"});
+    pages.write("make-original", "page:legacy", page);
+    let (_, kept) = pages.call(
+        Tool::Write,
+        "keep-session",
+        "sessions where origin:codex | limit 1",
+        json!({"verb":"save"}),
+    );
+    let result = kept["reply"]["steps"][0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+        .as_str()
+        .expect("the save returns the kept result reference");
+    pages.write(
+        "place-kept",
+        result,
+        json!({"verb":"save", "name":"page:accepted", "fixed":true}),
+    );
+    let note = pages.write(
+        "make-note",
+        SESSION,
+        json!({"verb":"note","text":"Some evidence"}),
+    );
+    let target_note = format!("annotation:{}", note[0]);
+    pages.write(
+        "place-note",
+        &target_note,
+        json!({"verb":"save", "name":"page:accepted"}),
+    );
+    let daemon = &pages.daemon.daemon;
+    let facts = [
+        (
+            "older-query",
+            json!({"position":"V","mode":"fixed","query":"messages"}),
+            result,
+        ),
+        (
+            "older-heading",
+            json!({"position":"W","mode":"current","heading":{"text":"Hidden target","level":2}}),
+            target_note.as_str(),
+        ),
+    ];
+    for (id, value, target) in facts {
+        let target = Reference::parse(target).unwrap();
+        let mut fact = AnnotationFact {
+            id: id.into(),
+            root: id.into(),
+            kind: AnnotationKind::Slot,
+            key: None,
+            value: Some(value),
+            author: polylogue_model::Author::Operator,
+            via: Channel::Cli,
+            machine: "synthetic".into(),
+            created_at: None,
+            valid_until: None,
+            links: [
+                (LinkRole::About, target),
+                (LinkRole::SlotOf, page_reference("make-original-1")),
+            ]
+            .into_iter()
+            .map(|(role, reference)| AnnotationLink {
+                role,
+                reference,
+                seen_hash: None,
+                quote: None,
+            })
+            .collect(),
+        };
+        fact = fact.canonicalized().unwrap();
+        // The older fact is exact portable evidence. Its shape was once accepted.
+        daemon
+            .writer()
+            .archive()
+            .restore_annotation(fact.clone(), None)
+            .unwrap();
+        let actual = daemon
+            .reads
+            .reader()
+            .unwrap()
+            .annotation(&RevisionReference::exact(id.into(), id.into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.fact, fact);
+
+        let invocation = daemon.invocation(&polylogue_model::authorship::Authorship {
+            author: polylogue_model::Author::Operator,
+            via: Channel::Cli,
+        });
+        let attempted = crate::daemon::service::write(
+            daemon,
+            &invocation,
+            format!("new-{id}"),
+            polylogue_model::user::UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: fact.kind,
+                    value: fact.value,
+                    links: fact
+                        .links
+                        .into_iter()
+                        .map(|link| polylogue_model::annotation::NewAnnotationLink {
+                            role: link.role,
+                            reference: link.reference,
+                        })
+                        .collect(),
+                    key: None,
+                    valid_until: None,
+                }],
+            },
+        );
+        assert_eq!(
+            attempted.failure().unwrap().code.as_deref(),
+            Some("bad_value")
+        );
+    }
+
+    pages.write(
+        "place-legit-heading",
+        "page:legacy",
+        json!({
+            "verb":"note","as":"heading","text":"Independent section",
+        }),
+    );
+    let (_, reading) = pages.read("read-legacy", "page:legacy");
+    assert_eq!(
+        shown(&reading),
+        [
+            "unsupported annotation:older-query",
+            "unsupported annotation:older-heading",
+            "heading Independent section",
+        ],
+    );
+    assert_eq!(
+        pages.rows(
+            "unambiguous-kept",
+            &format!("pages where shows:{result} | fields name")
+        ),
+        [json!({"name":"accepted"})],
+    );
+    assert_eq!(
+        pages.rows(
+            "unambiguous-links",
+            &format!("links where page:accepted target:{SESSION} | fields page")
+        ),
+        [json!({"page":"accepted"})],
+    );
+    assert!(
+        pages
+            .rows(
+                "no-mixed-link-placement",
+                &format!("links where page:legacy target:{SESSION}")
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        pages.rows(
+            "semantic-slots",
+            "slots where page:legacy | sort by pos | fields shows,query,heading"
+        ),
+        [
+            json!({"shows":null,"query":null,"heading":null}),
+            json!({"shows":null,"query":null,"heading":null}),
+            json!({"shows":null,"query":null,"heading":"Independent section"}),
+        ],
+    );
 }

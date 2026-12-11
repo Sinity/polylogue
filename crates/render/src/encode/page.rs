@@ -232,6 +232,9 @@ impl<W: Write> Encoder<'_, W> {
                     reason.as_deref(),
                 ))?;
             }
+            SlotContent::Unsupported { reason } => {
+                self.line(&format!("Unsupported slot: {reason}"))?;
+            }
         }
         self.line(&slot_line(slot))?;
         writeln!(self.out)

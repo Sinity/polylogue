@@ -95,53 +95,10 @@ impl<'a> Compiler<'a> {
                 Filter::Sequence { steps, gaps, span } => {
                     self.seq(steps, gaps, scope, *span, cx.inner())?
                 }
-                Filter::Compare {
-                    left,
-                    right,
-                    subtree: true,
-                    span,
-                    ..
-                } => self.natural_comparison(
-                    left,
-                    right,
-                    query_language::catalog::NaturalMatch::Subtree,
-                    span.start,
-                    &mut |compiler, name, at| compiler.expr(name, scope, at),
-                )?,
-                Filter::Compare {
-                    left,
-                    op,
-                    right,
-                    span,
-                    ..
-                } => self.expression_comparison(
-                    left,
-                    *op,
-                    right,
-                    span.start,
-                    &mut |compiler, name, at| compiler.expr(name, scope, at),
-                )?,
-                Filter::Between {
-                    left,
-                    from,
-                    to,
-                    span,
-                } => {
-                    let lower = self.expression_comparison(
-                        left,
-                        Op::Ge,
-                        &Expression::value(from.clone()),
-                        span.start,
-                        &mut |compiler, name, at| compiler.expr(name, scope, at),
-                    )?;
-                    let upper = self.expression_comparison(
-                        left,
-                        Op::Le,
-                        &Expression::value(to.clone()),
-                        span.start,
-                        &mut |compiler, name, at| compiler.expr(name, scope, at),
-                    )?;
-                    format!("({lower}) AND ({upper})")
+                Filter::Scalar { predicate, span } => {
+                    self.scalar_predicate(predicate, span.start, &mut |compiler, name, at| {
+                        compiler.expr(name, scope, at)
+                    })?
                 }
             })
         })
@@ -830,6 +787,28 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn time_comparison(value: Time, op: Op) -> Result<time::TimePredicate, QueryError> {
+        use query_language::time::{TimeCondition as C, TimeRange};
+        use time::TimePredicate as P;
+        let (condition, invert) = match (op, value) {
+            (Op::Eq | Op::Ne, Time::Instant { at }) => (C::Equal { at }, op == Op::Ne),
+            (Op::Eq | Op::Ne, Time::Span { start, end }) => (
+                C::Within {
+                    range: TimeRange { start, end },
+                },
+                op == Op::Ne,
+            ),
+            (Op::Gt, Time::Instant { at }) => (C::After { at }, false),
+            (Op::Gt, Time::Span { end, .. }) => (C::AtOrAfter { at: end }, false),
+            (Op::Ge, value) => (C::AtOrAfter { at: value.start() }, false),
+            (Op::Lt, value) => (C::Before { at: value.start() }, false),
+            (Op::Le, Time::Instant { at }) => (C::AtOrBefore { at }, false),
+            (Op::Le, Time::Span { end, .. }) => (C::Before { at: end }, false),
+            _ => return Err(not_built("this time comparison operator")),
+        };
+        Ok(P::Compare { condition, invert })
+    }
+
     fn time_condition(
         &mut self,
         stored: &fields::StoredTime,
@@ -837,67 +816,62 @@ impl<'a> Compiler<'a> {
         span: Span,
         top: bool,
     ) -> Result<String, QueryError> {
-        use query_language::time::{TimeCondition as C, TimeRange};
         use time::TimePredicate as P;
-        let compare = |value: Time, op: Op| -> Result<P, QueryError> {
-            let (condition, invert) = match (op, value) {
-                (Op::Eq | Op::Ne, Time::Instant { at }) => (C::Equal { at }, op == Op::Ne),
-                (Op::Eq | Op::Ne, Time::Span { start, end }) => (
-                    C::Within {
-                        range: TimeRange { start, end },
-                    },
-                    op == Op::Ne,
-                ),
-                (Op::Gt, Time::Instant { at }) => (C::After { at }, false),
-                (Op::Gt, Time::Span { end, .. }) => (C::AtOrAfter { at: end }, false),
-                (Op::Ge, value) => (C::AtOrAfter { at: value.start() }, false),
-                (Op::Lt, value) => (C::Before { at: value.start() }, false),
-                (Op::Le, Time::Instant { at }) => (C::AtOrBefore { at }, false),
-                (Op::Le, Time::Span { end, .. }) => (C::Before { at: end }, false),
-                _ => return Err(not_built("this time comparison operator")),
-            };
-            Ok(P::Compare { condition, invert })
-        };
         let predicate = match test {
             Test::Any => return Ok("1".into()),
             Test::Unknown => {
                 return Ok(format!("NOT ({})", self.time_test(stored, P::Known, top)));
             }
             Test::Known => return Ok(self.time_test(stored, P::Known, top)),
-            Test::Time(TimeTest::Within(at)) => compare(self.resolved(at), Op::Eq)?,
-            Test::Time(TimeTest::Compare(op, at)) => compare(self.resolved(at), *op)?,
-            Test::Time(TimeTest::Between(from, to)) => {
-                let a = self.resolved(from);
-                let b = self.resolved(to);
-                if matches!(b, Time::Instant { at } if at == jiff::Timestamp::MAX) {
-                    return Ok(self.time_test(
-                        stored,
-                        P::Compare {
-                            condition: C::AtOrAfter { at: a.start() },
-                            invert: false,
-                        },
-                        top,
-                    ));
-                }
-                let end = match b {
-                    Time::Instant { at } => at
-                        .checked_add(jiff::SignedDuration::from_nanos(1))
-                        .map_err(|error| QueryError::Invalid {
-                            message: error.to_string(),
-                            position: span.start,
-                        })?,
-                    Time::Span { end, .. } => end,
-                };
-                let range = TimeRange::new(a.start(), end)
-                    .map_err(|error| QueryError::language(error, self.text))?;
-                P::Compare {
-                    condition: C::Within { range },
-                    invert: false,
-                }
-            }
+            Test::Time(test) => self.period_predicate(test, span)?,
             _ => return Err(not_built("this time field condition")),
         };
         Ok(self.time_test(stored, predicate, top))
+    }
+
+    /// A time test keeps the same period semantics on the native field and
+    /// on a simple projection of that field.
+    pub(super) fn period_predicate(
+        &mut self,
+        test: &TimeTest,
+        span: Span,
+    ) -> Result<time::TimePredicate, QueryError> {
+        match test {
+            TimeTest::Within(at) => Self::time_comparison(self.resolved(at), Op::Eq),
+            TimeTest::Compare(op, at) => Self::time_comparison(self.resolved(at), *op),
+            TimeTest::Between(from, to) => {
+                self.time_between(self.resolved(from), self.resolved(to), span)
+            }
+        }
+    }
+
+    fn time_between(
+        &self,
+        from: Time,
+        to: Time,
+        span: Span,
+    ) -> Result<time::TimePredicate, QueryError> {
+        use query_language::time::{TimeCondition, TimeRange};
+        let condition = if matches!(to, Time::Instant { at } if at == jiff::Timestamp::MAX) {
+            TimeCondition::AtOrAfter { at: from.start() }
+        } else {
+            let end = match to {
+                Time::Instant { at } => at
+                    .checked_add(jiff::SignedDuration::from_nanos(1))
+                    .map_err(|error| QueryError::Invalid {
+                        message: error.to_string(),
+                        position: span.start,
+                    })?,
+                Time::Span { end, .. } => end,
+            };
+            let range = TimeRange::new(from.start(), end)
+                .map_err(|error| QueryError::language(error, self.text))?;
+            TimeCondition::Within { range }
+        };
+        Ok(time::TimePredicate::Compare {
+            condition,
+            invert: false,
+        })
     }
     pub(super) fn display_value(expr: &str, kind: ColKind) -> String {
         match kind {
@@ -1114,12 +1088,19 @@ impl<'a> Compiler<'a> {
     /// fixed by the shared binder, so its literals take their stored form
     /// here, where its expression is lowered.
     pub(super) fn time(&self, text: &str, span: Span) -> Result<Time, QueryError> {
-        let resolved =
-            polylogue_query::time::resolve(text, &self.opts.clock).map_err(|mut error| {
-                error.position = span.start;
-                QueryError::language(error, self.text)
-            })?;
+        let resolved = self.resolve_time_literal(text, span)?;
         Ok(self.resolved(&resolved))
+    }
+
+    pub(super) fn resolve_time_literal(
+        &self,
+        text: &str,
+        span: Span,
+    ) -> Result<time::ResolvedTime, QueryError> {
+        polylogue_query::time::resolve(text, &self.opts.clock).map_err(|mut error| {
+            error.position = span.start;
+            QueryError::language(error, self.text)
+        })
     }
 
     /// `path` and the directories below it, by whole components, as a key

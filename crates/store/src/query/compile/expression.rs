@@ -1,5 +1,6 @@
 //! One typed field-expression selector for lowering and per-session facets.
 use super::*;
+use polylogue_query::predicate::{ScalarComparison, ScalarPredicate};
 struct Expressions<'a> {
     text: &'a str,
     now: i64,
@@ -386,7 +387,54 @@ impl Compiler<'_> {
         Ok((self.text_param(text), ColKind::Text))
     }
 
-    pub(super) fn expression_comparison<F>(
+    /// Lower a scalar predicate using the incoming row's field expressions.
+    pub(super) fn scalar_predicate<F>(
+        &mut self,
+        predicate: &ScalarPredicate,
+        at: usize,
+        field: &mut F,
+    ) -> Result<String, QueryError>
+    where
+        F: FnMut(&mut Self, &str, usize) -> Result<(String, ColKind), QueryError>,
+    {
+        match predicate {
+            ScalarPredicate::Compare {
+                left,
+                op: ScalarComparison::Under,
+                right,
+            } => self.natural_comparison(
+                left,
+                right,
+                query_language::catalog::NaturalMatch::Subtree,
+                at,
+                field,
+            ),
+            ScalarPredicate::Compare {
+                left,
+                op: ScalarComparison::Value(op),
+                right,
+            } => self.expression_comparison(left, *op, right, at, field),
+            ScalarPredicate::Between { value, from, to } => {
+                let lower = self.expression_comparison(
+                    value,
+                    Op::Ge,
+                    &Expression::value(from.clone()),
+                    at,
+                    field,
+                )?;
+                let upper = self.expression_comparison(
+                    value,
+                    Op::Le,
+                    &Expression::value(to.clone()),
+                    at,
+                    field,
+                )?;
+                Ok(format!("({lower}) AND ({upper})"))
+            }
+        }
+    }
+
+    fn expression_comparison<F>(
         &mut self,
         left: &Expression,
         op: Op,

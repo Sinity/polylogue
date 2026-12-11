@@ -5,7 +5,7 @@
 //! each of these is an ordinary authored request (docs/pages.md).
 mod read;
 
-use super::annotate::wrote;
+use super::annotate::{AuthoredStep, write_once};
 use super::{Selection, StepDone};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -18,7 +18,7 @@ use polylogue_model::annotation::{
     AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
 };
 use polylogue_model::page::{
-    OrderKey, PlacedSlot, headings_titled, order_suffix, page_reference, page_statement,
+    OrderKey, PlacedSlot, SlotBody, headings_titled, order_suffix, page_reference, page_statement,
     position_at_end, slot_reference, slot_statement, write_id,
 };
 use polylogue_model::user::UserWrite;
@@ -124,23 +124,11 @@ fn submit(
     call: &Call<'_>,
     statements: impl FnOnce(&Reader<'_>) -> Result<Vec<NewAnnotation>, Failure>,
 ) -> Result<StepDone, Failure> {
-    let reader = call.reader()?;
-    let scope = reader.scope_token();
-    let write = match reader.user_request(call.request_id)? {
-        Some(previous)
-            if previous.machine == call.invocation.machine
-                && previous.authorship == call.invocation.authorship
-                && matches!(previous.write, UserWrite::Assert { .. }) =>
-        {
-            previous.write
-        }
-        Some(_) => return Err(StoreError::Conflict(call.request_id.into()).into()),
-        None => UserWrite::Assert {
-            annotations: statements(&reader)?,
-        },
-    };
-    drop(reader);
-    wrote(write, call, Some(scope))
+    write_once(call, AuthoredStep::Assert, |reader| {
+        Ok(UserWrite::Assert {
+            annotations: statements(reader)?,
+        })
+    })
 }
 
 /// `note TITLE --as page` on `page:NAME`: the page record. It revises the
@@ -150,14 +138,9 @@ pub(crate) fn write_record(
     page: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    let statement = record_statement(step, page, &call.reader()?)?;
-    wrote(
-        UserWrite::Assert {
-            annotations: vec![statement],
-        },
-        call,
-        None,
-    )
+    submit(call, |reader| {
+        Ok(vec![record_statement(step, page, reader)?])
+    })
 }
 
 fn record_statement(
@@ -350,14 +333,11 @@ impl Place {
             // A title no heading has makes the section at the end of the page.
             Some(None) => {
                 let statement = place.slot(
-                    None,
-                    Shown {
-                        heading: Some(Heading {
-                            text: section.unwrap_or_default().into(),
-                            level: 2,
-                        }),
-                        ..Shown::default()
-                    },
+                    SlotBody::Heading(&Heading {
+                        text: section.unwrap_or_default().into(),
+                        level: 2,
+                    }),
+                    Shown::default(),
                 );
                 place.made.push(statement);
                 place.last = None;
@@ -378,7 +358,7 @@ impl Place {
     }
 
     /// A slot after every slot under the place's heading.
-    fn slot(&mut self, about: Option<Reference>, shown: Shown) -> NewAnnotation {
+    fn slot(&mut self, body: SlotBody<'_>, shown: Shown) -> NewAnnotation {
         let position = position_at_end(
             &self.slots,
             self.parent.as_deref(),
@@ -389,20 +369,20 @@ impl Place {
         let number = |value: Option<i64>| value.map(serde_json::Number::from);
         slot_statement(
             &self.page,
-            &Slot {
+            Slot {
                 parent: self.parent.as_deref().map(slot_reference),
                 position,
                 mode: shown.mode.unwrap_or(SlotMode::Current),
                 form: shown.form,
-                heading: shown.heading,
-                query: shown.query,
+                heading: None,
+                query: None,
                 caption: None,
                 x: number(shown.x),
                 y: number(shown.y),
                 w: number(shown.w),
                 h: number(shown.h),
             },
-            about,
+            body,
         )
     }
 
@@ -412,13 +392,11 @@ impl Place {
     }
 }
 
-/// What a new slot holds besides its `about` link, and how it shows it.
+/// How a new slot shows what it holds.
 #[derive(Default)]
 struct Shown {
     mode: Option<SlotMode>,
     form: Option<SlotForm>,
-    heading: Option<Heading>,
-    query: Option<String>,
     x: Option<i64>,
     y: Option<i64>,
     w: Option<i64>,
@@ -446,14 +424,11 @@ pub(crate) fn write_heading(
     submit(call, |reader| {
         let mut place = Place::new(reader, call, page, step.section.as_deref(), 1)?;
         let heading = place.slot(
-            None,
-            Shown {
-                heading: Some(Heading {
-                    text: step.text.clone(),
-                    level,
-                }),
-                ..Shown::default()
-            },
+            SlotBody::Heading(&Heading {
+                text: step.text.clone(),
+                level,
+            }),
+            Shown::default(),
         );
         Ok(place.statements(vec![heading]))
     })
@@ -476,7 +451,8 @@ pub(crate) fn write_note(
                 reference: home.clone(),
             });
         }
-        let slot = place.slot(Some(slot_reference(&place.own_id(1))), Shown::default());
+        let note_reference = slot_reference(&place.own_id(1));
+        let slot = place.slot(SlotBody::for_reference(&note_reference), Shown::default());
         Ok(place.statements(vec![note, slot]))
     })
 }
@@ -579,7 +555,6 @@ pub(crate) fn save(
         y: step.y,
         w: step.w,
         h: step.h,
-        ..Shown::default()
     };
     let question = match (&selection.given, step.live) {
         (super::LineSubject::Query(text), true) => Some(text.clone()),
@@ -605,13 +580,7 @@ pub(crate) fn save(
         )?;
         return submit(call, |reader| {
             let mut place = Place::new(reader, call, &page, step.section.as_deref(), 1)?;
-            let slot = place.slot(
-                None,
-                Shown {
-                    query: Some(question),
-                    ..shown(form)
-                },
-            );
+            let slot = place.slot(SlotBody::Live(&question), shown(form));
             Ok(place.statements(vec![slot]))
         });
     }
@@ -634,7 +603,7 @@ pub(crate) fn save(
         let mut place = Place::new(reader, call, &page, step.section.as_deref(), targets.len())?;
         let slots = targets
             .into_iter()
-            .map(|(form, target)| place.slot(Some(target), shown(form)))
+            .map(|(form, target)| place.slot(SlotBody::for_reference(&target), shown(form)))
             .collect();
         Ok(place.statements(slots))
     })
@@ -681,8 +650,8 @@ fn target(reader: &Reader<'_>, row: &Reference, fixed: bool) -> Result<Reference
 pub(crate) fn edit(
     step: &EditStep,
     page: &RevisionReference,
-    call: &Call<'_>,
-) -> Result<StepDone, Failure> {
+    reader: &Reader<'_>,
+) -> Result<UserWrite, Failure> {
     if step.text.is_none() && step.key.is_none() {
         return Err(Failure::bad_request(
             "edit on a page takes its new title, --key NAME to rename it, or both",
@@ -695,8 +664,7 @@ pub(crate) fn edit(
             "--key {name:?} is not a page name: use lowercase words joined by `-`, grouped by `/`"
         )));
     }
-    let reader = call.reader()?;
-    let current = stored(&reader, page)?
+    let current = stored(reader, page)?
         .and_then(|found| found.current)
         .ok_or_else(|| Failure::not_found(format!("no page {}", printed(page))))?;
     if let Some(name) = &step.key {
@@ -716,7 +684,6 @@ pub(crate) fn edit(
             )));
         }
     }
-    drop(reader);
     let value = match &step.text {
         None => Change::Keep,
         Some(title) => {
@@ -725,33 +692,22 @@ pub(crate) fn edit(
             Change::Set(value)
         }
     };
-    wrote(
-        UserWrite::ReviseAnnotations {
-            bases: vec![RevisionReference::exact(current.fact.root, current.fact.id)],
-            patch: AnnotationPatch {
-                key: step.key.clone().map_or(Change::Keep, Change::Set),
-                value,
-                ..AnnotationPatch::default()
-            },
+    Ok(UserWrite::ReviseAnnotations {
+        bases: vec![RevisionReference::exact(current.fact.root, current.fact.id)],
+        patch: AnnotationPatch {
+            key: step.key.clone().map_or(Change::Keep, Change::Set),
+            value,
+            ..AnnotationPatch::default()
         },
-        call,
-        None,
-    )
+    })
 }
 
 /// The rows a withdrawal names, with each page as its record: the family
 /// for a page, one revision for `page:ROOT@REVISION`.
 pub(crate) fn withdrawn(
     references: Vec<Reference>,
-    call: &Call<'_>,
+    reader: &Reader<'_>,
 ) -> Result<Vec<Reference>, Failure> {
-    if !references
-        .iter()
-        .any(|reference| matches!(reference, Reference::Page(_)))
-    {
-        return Ok(references);
-    }
-    let reader = call.reader()?;
     references
         .into_iter()
         .map(|reference| match reference {

@@ -86,11 +86,6 @@ impl Operation for Line {
         let saved = saved_word(&rows, call)?;
         if let Some(text) = query_selection(&rows, saved.as_deref()) {
             call.runs_query(text);
-            // A non-waiting listing prefetches after it resolves its subject
-            // to the query it will run.
-            if !rows.explain && (rows.wait.is_some() || !rows.steps.is_empty()) {
-                crate::daemon::query::prefetch_ranking(call, text);
-            }
         }
         if let Some(failure) = refused_surface(&rows, call)? {
             let next = match failure.suggestion() {
@@ -103,42 +98,34 @@ impl Operation for Line {
                 None => answer,
             });
         }
-        let given = match given(&rows, saved.as_deref())? {
-            exact if exact_send => {
-                match &exact {
-                    LineSubject::Reference(Reference::Session(_)) => {}
-                    LineSubject::References(references)
-                        if matches!(references.as_slice(), [Reference::Session(_)]) => {}
-                    _ => {
-                        return Err(Failure::bad_request(
-                            "send --hosted-before requires one exact session reference",
-                        ));
-                    }
+        let given = given(&rows, saved.as_deref())?;
+        if exact_send {
+            match &given {
+                LineSubject::Reference(Reference::Session(_)) => {}
+                LineSubject::References(references)
+                    if matches!(references.as_slice(), [Reference::Session(_)]) => {}
+                _ => {
+                    return Err(Failure::bad_request(
+                        "send --hosted-before requires one exact session reference",
+                    ));
                 }
-                // The ordinary prefix expansion can retarget a request as
-                // sessions are captured. This act uses the ID as written.
-                exact
             }
-            LineSubject::Reference(reference) => {
-                LineSubject::Reference(whole_session(reference, call)?)
-            }
-            LineSubject::References(references) => LineSubject::References(
-                references
-                    .into_iter()
-                    .map(|reference| whole_session(reference, call))
-                    .collect::<Result<_, _>>()?,
-            ),
-            other => other,
-        };
+        }
         if rows.explain {
+            let given = expand_sessions(given, exact_send, call)?;
             return explain(&rows, given, saved, call);
         }
         check(&rows, &given)?;
         if rows.steps.is_empty() {
+            let given = expand_sessions(given, exact_send, call)?;
             return listing(rows, given, call);
         }
         let limit = ReadLimit::current();
-        let selection = prepare(&rows, given, call)?;
+        let (selection, accepted_line) = prepare(&rows, given, exact_send, call)?;
+        let call = &Call {
+            accepted_line,
+            ..*call
+        };
         if streams(&rows) {
             let context = call.context()?;
             let mut events = call.events();
@@ -194,6 +181,28 @@ impl Operation for Line {
         }
         Ok(answer.map(LineAnswer::Steps))
     }
+}
+
+fn expand_sessions(
+    given: LineSubject,
+    exact: bool,
+    call: &Call<'_>,
+) -> Result<LineSubject, Failure> {
+    if exact {
+        return Ok(given);
+    }
+    Ok(match given {
+        LineSubject::Reference(reference) => {
+            LineSubject::Reference(whole_session(reference, call)?)
+        }
+        LineSubject::References(references) => LineSubject::References(
+            references
+                .into_iter()
+                .map(|reference| whole_session(reference, call))
+                .collect::<Result<_, _>>()?,
+        ),
+        other => other,
+    })
 }
 
 /// One streamed read makes the line an ordered stream; a follow remains last.
@@ -394,20 +403,20 @@ fn plural_kind(references: &[Reference]) -> String {
 /// The request to continue this line, retaining its envelope options.
 fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableRequest, Failure> {
     let context = call.context()?;
-    let mut request =
-        context
-            .accepted_request()
-            .cloned()
-            .unwrap_or_else(|| command_surface::RunnableRequest {
-                operation: "rows".into(),
-                arguments: serde_json::Value::Null,
-                request_id: call.request_id.into(),
-                deadline: Default::default(),
-                budget_tokens: call.budget,
-                cursor: call.cursor.map(str::to_owned),
-                fresh: false,
-                format: Default::default(),
-            });
+    let mut request = context
+        .invocation()
+        .accepted_request()
+        .cloned()
+        .unwrap_or_else(|| command_surface::RunnableRequest {
+            operation: "rows".into(),
+            arguments: serde_json::Value::Null,
+            request_id: call.request_id.into(),
+            deadline: Default::default(),
+            budget_tokens: call.budget,
+            cursor: call.cursor.map(str::to_owned),
+            fresh: false,
+            format: Default::default(),
+        });
     if request.operation == "rows"
         && serde_json::from_value::<Rows>(request.arguments.clone())
             .is_ok_and(|original| original == *rows)
@@ -528,9 +537,50 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AcceptedLine<'a> {
+    request_id: &'a str,
+}
+
+pub(crate) type AuthoredReceipt =
+    polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>;
+
+impl AcceptedLine<'_> {
+    /// A receipt must belong to the same caller and follow the accepted line.
+    pub(crate) fn receipt(
+        self,
+        reader: &polylogue_store::Reader<'_>,
+        step: &Call<'_>,
+    ) -> Result<Option<(UserWrite, AuthoredReceipt)>, Failure> {
+        let Some((previous, receipt)) = reader.user_receipt(step.request_id)? else {
+            return Ok(None);
+        };
+        let Some((line, parent)) = reader.user_receipt(self.request_id)? else {
+            return Err(Failure::internal(
+                "the accepted line has no committed receipt",
+            ));
+        };
+        if !matches!(line.write, UserWrite::ResolveLine { .. })
+            || line.machine != step.invocation.machine
+            || line.authorship != step.invocation.authorship
+            || previous.machine != line.machine
+            || previous.authorship != line.authorship
+            || receipt.position.authored <= parent.position.authored
+        {
+            return Err(polylogue_store::StoreError::Conflict(step.request_id.into()).into());
+        }
+        Ok(Some((previous.write, receipt)))
+    }
+}
+
 /// The selection resolved once, refused when a write or act would reach
 /// several rows of a query without `all`.
-fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection, Failure> {
+fn prepare<'a>(
+    rows: &Rows,
+    given: LineSubject,
+    exact_send: bool,
+    call: &Call<'a>,
+) -> Result<(Selection, Option<AcceptedLine<'a>>), Failure> {
     let durable = !rows.dry_run && rows.access() > ToolAccess::Read;
     let intended = UserWrite::ResolveLine {
         request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
@@ -542,10 +592,14 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
     } else {
         None
     };
-    let selection = match original {
-        Some(UserWrite::ResolveLine {
+    if let Some(original) = original {
+        let UserWrite::ResolveLine {
             resolved, retained, ..
-        }) => Selection {
+        } = original
+        else {
+            return Err(Failure::internal("accepted line has another request kind"));
+        };
+        let selection = Selection {
             query: match &given {
                 LineSubject::Query(text) => Some(text.clone()),
                 _ => None,
@@ -553,19 +607,21 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
             given,
             resolved,
             retained,
-        },
-        Some(_) => return Err(Failure::internal("accepted line has another request kind")),
-        None => resolve(given, &rows.steps, rows.return_selection, call)?,
-    };
-    let acts_on_rows = !rows
-        .steps
-        .iter()
-        .all(|step| matches!(step, Step::Save(save) if save.places() && save.live));
+        };
+        return Ok((
+            selection,
+            Some(AcceptedLine {
+                request_id: call.request_id,
+            }),
+        ));
+    }
+    let given = expand_sessions(given, exact_send, call)?;
+    let selection = resolve(given, &rows.steps, rows.return_selection, call)?;
     if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
         && rows.access() > ToolAccess::Read
-        && acts_on_rows
+        && !live_page_slots(&rows.steps)
     {
         // The refusal carries this same line with `all` set, ready to run.
         let mut retry = repeated(rows, call)?;
@@ -583,7 +639,7 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
         .into());
     }
     if durable {
-        let UserWrite::ResolveLine { request, .. } = intended else {
+        let UserWrite::ResolveLine { request, .. } = &intended else {
             unreachable!()
         };
         let accepted = answers::write(
@@ -591,7 +647,7 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
             call.invocation,
             call.request_id.into(),
             UserWrite::ResolveLine {
-                request,
+                request: request.clone(),
                 resolved: selection.resolved.clone(),
                 retained: selection.retained.clone(),
             },
@@ -603,25 +659,31 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
         // Read back the journal's body rather than keeping our speculative rows.
         if let Some(UserWrite::ResolveLine {
             resolved, retained, ..
-        }) = answers::accepted_write(
-            &UserWrite::ResolveLine {
-                request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
-                resolved: None,
-                retained: None,
-            },
-            call,
-        )? {
-            return Ok(Selection {
-                resolved,
-                retained,
-                ..selection
-            });
+        }) = answers::accepted_write(&intended, call)?
+        {
+            return Ok((
+                Selection {
+                    resolved,
+                    retained,
+                    ..selection
+                },
+                Some(AcceptedLine {
+                    request_id: call.request_id,
+                }),
+            ));
         }
         return Err(Failure::internal(
             "accepted line is missing from the request journal",
         ));
     }
-    Ok(selection)
+    Ok((selection, None))
+}
+
+/// A live slot binds the question without reading its current population.
+fn live_page_slots(steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .all(|step| matches!(step, Step::Save(save) if save.places() && save.live))
 }
 
 /// Resolves the rows when the line has two or more steps, a step that
@@ -668,6 +730,13 @@ fn resolve(
         selection.query = Some(text.clone());
         selection.given = given;
         return Ok(selection);
+    }
+    // This is a new resolution. A journaled line has already chosen its
+    // rows and cannot request another vector for that selection.
+    if let LineSubject::Query(text) = &given
+        && (return_selection || !live_page_slots(steps))
+    {
+        crate::daemon::query::prefetch_ranking(call, text);
     }
     let query = match &given {
         LineSubject::Query(text) => Some(text.clone()),
@@ -782,6 +851,7 @@ fn retain_selection(
         &reader,
         &daemon.warm,
         &daemon.config,
+        call.invocation.allows_model_calls(),
         |ranking_identity, near| {
             crate::daemon::query::capture_selection(
                 &reader,
@@ -826,20 +896,8 @@ fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, ca
             .clone()
             .or_else(|| selection.query_text())
             .ok_or_else(|| Failure::bad_request("pick needs a selection"))?;
-        let daemon = call.daemon;
-        crate::daemon::query::with_ranking(
-            &reader,
-            &daemon.warm,
-            &daemon.config,
-            |ranking_identity, near| {
-                crate::daemon::query::accepted_population(
-                    &reader,
-                    crate::daemon::query::QueryRequest::new(&text, call.context()?)
-                        .ranked(ranking_identity, near),
-                    selection,
-                )
-            },
-        )
+        let context = call.context()?;
+        crate::daemon::query::accepted_population(&reader, &text, &context, selection)
     })()
     .unwrap_or_else(|error: Failure| error.answer());
     let steps = match &mut answer.outcome {
@@ -900,7 +958,7 @@ impl Stream<'_> {
             self.output,
             &LineReads {
                 daemon: call.daemon,
-                accepted: self.context.accepted_request(),
+                accepted: self.context.invocation().accepted_request(),
             },
         )?;
         Ok(answer
@@ -1044,53 +1102,59 @@ fn rows_page<'daemon>(
     // Every missing item ends by itself, so waiting for rows always can.
     let missing = d.missing(&reader)?;
     let current = !polylogue_model::missing::degrades(&missing);
-    crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
-        let ask = crate::daemon::query::QueryRequest {
-            cursor: call.cursor,
-            page_size: rows.page_size.map(std::num::NonZeroU64::get),
-            why: rows.why,
-            fields: &rows.fields,
-            ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
-                .ranked(ranking_identity, near)
-        };
-        let may_wait = waiting.is_some();
-        crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
-            let wait_again = may_wait && prepared.is_empty();
-            let mut answer = if wait_again {
-                prepared.without_exact_count()?
-            } else {
-                crate::daemon::handler::hand_over("optional query count")?;
-                prepared.complete_within(call.limit)?
+    crate::daemon::query::with_ranking(
+        &reader,
+        &d.warm,
+        &d.config,
+        call.invocation.allows_model_calls(),
+        |ranking_identity, near| {
+            let ask = crate::daemon::query::QueryRequest {
+                cursor: call.cursor,
+                page_size: rows.page_size.map(std::num::NonZeroU64::get),
+                why: rows.why,
+                fields: &rows.fields,
+                ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
+                    .ranked(ranking_identity, near)
             };
-            let next = answer
-                .value
-                .next()
-                .zip(context.accepted_request())
-                .map(|(cursor, request)| {
-                    let mut request = request.clone();
-                    request.cursor = Some(cursor.to_owned());
-                    d.ready_call(&request).map_err(|error| Failure { error })
+            let may_wait = waiting.is_some();
+            crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
+                let wait_again = may_wait && prepared.is_empty();
+                let mut answer = if wait_again {
+                    prepared.without_exact_count()?
+                } else {
+                    crate::daemon::handler::hand_over("optional query count")?;
+                    prepared.complete_within(call.limit)?
+                };
+                let next = answer
+                    .value
+                    .next()
+                    .zip(context.invocation().accepted_request())
+                    .map(|(cursor, request)| {
+                        let mut request = request.clone();
+                        request.cursor = Some(cursor.to_owned());
+                        d.ready_call(&request).map_err(|error| Failure { error })
+                    })
+                    .transpose()?;
+                let count = answer.value.count();
+                let exact = answer.value.count_exact().unwrap_or_else(|| {
+                    count.is_some()
+                        && current
+                        && answer.outcome != crate::daemon::query::Outcome::Incomplete
+                });
+                answer.value.set_count_exact(count.map(|_| exact));
+                Ok(polylogue_reading::execution::InvocationResult {
+                    value: (
+                        super::query_outcome(answer, &missing)
+                            .map(|found| LineAnswer::Listing(Box::new(found))),
+                        wait_again,
+                    ),
+                    count,
+                    exact,
+                    next,
                 })
-                .transpose()?;
-            let count = answer.value.count();
-            let exact = answer.value.count_exact().unwrap_or_else(|| {
-                count.is_some()
-                    && current
-                    && answer.outcome != crate::daemon::query::Outcome::Incomplete
-            });
-            answer.value.set_count_exact(count.map(|_| exact));
-            Ok(polylogue_reading::execution::InvocationResult {
-                value: (
-                    super::query_outcome(answer, &missing)
-                        .map(|found| LineAnswer::Listing(Box::new(found))),
-                    wait_again,
-                ),
-                count,
-                exact,
-                next,
             })
-        })
-    })
+        },
+    )
 }
 
 /// The selection alone: its rows, a page at a time.
@@ -1103,12 +1167,16 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
     }
     .query_text()
     .ok_or_else(|| Failure::refusal(polylogue_model::Reason::ListingNeedsSelection {}))?;
-    let Some(wait) = rows.wait.as_deref() else {
-        call.runs_query(&query);
-        crate::daemon::query::prefetch_ranking(call, &query);
+    let wait = rows
+        .wait
+        .as_deref()
+        .map(|wait| listing_wait(wait, call.caller.channel()))
+        .transpose()?;
+    call.runs_query(&query);
+    crate::daemon::query::prefetch_ranking(call, &query);
+    let Some(duration) = wait else {
         return rows_page(call, &rows, &query, None).map(|completed| completed.value.0);
     };
-    let duration = listing_wait(wait, call.caller.channel())?;
     // Subscribe before starting the run. A recheck only reads, so even waits
     // over the run history cannot generate further commits by waking each other.
     let commits = super::wait::Commits::every(call.daemon);
@@ -1205,16 +1273,22 @@ fn plan(call: &Call<'_>, text: &str) -> Result<serde_json::Value, Failure> {
     let reader = call.reader()?;
     let context = call.context()?;
     let d = call.daemon;
-    crate::daemon::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, _| {
-        crate::daemon::query::explain(
-            &reader,
-            crate::daemon::query::QueryRequest {
-                embeddings: true,
-                ranking_identity,
-                ..crate::daemon::query::QueryRequest::new(text, context)
-            },
-        )
-    })
+    crate::daemon::query::with_ranking(
+        &reader,
+        &d.warm,
+        &d.config,
+        call.invocation.allows_model_calls(),
+        |ranking_identity, _| {
+            crate::daemon::query::explain(
+                &reader,
+                crate::daemon::query::QueryRequest {
+                    embeddings: true,
+                    ranking_identity,
+                    ..crate::daemon::query::QueryRequest::new(text, context)
+                },
+            )
+        },
+    )
 }
 
 #[cfg(test)]

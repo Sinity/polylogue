@@ -55,7 +55,7 @@ fn failed_attachment_reads_as_failed() {
     writer.write("attachments", vec![row]);
     let pool = ReadPool::open(&writer.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let prepared = prepare(&reader, item(&reader, &id), 0, &|_, _, _, _| {
+    let prepared = prepare(&reader, item(&reader, &id), 0, &|_| {
         panic!("an unreadable attachment has no open action")
     })
     .unwrap();
@@ -97,7 +97,7 @@ fn changed_attachment_slot_is_unavailable() {
             ),
         ),
     ] {
-        let prepared = prepare(&reader, item, index, &|_, _, _, _| {
+        let prepared = prepare(&reader, item, index, &|_| {
             panic!("an unrelated slot must not receive an open action")
         })
         .unwrap();
@@ -126,7 +126,7 @@ fn attachment_metadata_obeys_cancellation() {
         let reader = pool.reader().unwrap();
         let original = item(&reader, &message);
         cancelled.cancel();
-        let result = prepare(&reader, original, 0, &|_, _, _, _| {
+        let result = prepare(&reader, original, 0, &|_| {
             panic!("a cancelled read cannot prepare an attachment action")
         });
         assert!(matches!(

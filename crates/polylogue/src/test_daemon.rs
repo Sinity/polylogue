@@ -610,6 +610,7 @@ impl CallParts {
             limit: &self.limit,
             lane: crate::daemon::handler::ConnectionClass::Ordinary,
             after_write: None,
+            accepted_line: None,
             output: &self.events,
             query: &self.query,
         }

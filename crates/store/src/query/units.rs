@@ -723,13 +723,6 @@ fn reference_kind(reference: &str) -> String {
     format!("pl_reference_kind({reference})")
 }
 
-/// The one link of a slot row in `role`.
-fn slot_link(a: &Aliases, role: &str) -> String {
-    a.expand(&format!(
-        "(SELECT sl.ref FROM authored.annotation_link sl WHERE sl.annotation={{r}}.id AND sl.role='{role}')"
-    ))
-}
-
 /// When a page last changed: the newest write of its record or of a slot
 /// placed on it.
 macro_rules! page_last_change {
@@ -740,15 +733,41 @@ macro_rules! page_last_change {
 pub(crate) const PAGE_LAST_CHANGE: &str = page_last_change!();
 
 pub(crate) fn slot_page(a: &Aliases) -> String {
-    page_name(&slot_link(a, "slot_of"))
+    page_name(&a.expand(
+        "(SELECT sl.ref FROM authored.annotation_link sl WHERE sl.annotation={r}.id AND sl.role='slot_of')",
+    ))
+}
+
+fn slot_body(row: &str, field: &str) -> String {
+    format!(
+        "pl_slot_body({row}.value,(SELECT json_group_array(sl.ref) FROM authored.annotation_link sl \
+         WHERE sl.annotation={row}.id AND sl.role='about'),'{field}')"
+    )
+}
+
+/// The reference actually placed by a slot, if its stored body agrees.
+pub(crate) fn slot_target(row: &str) -> String {
+    slot_body(row, "target")
 }
 
 pub(crate) fn slot_shows(a: &Aliases) -> String {
-    shown_reference(&slot_link(a, "about"))
+    shown_reference(&slot_target(&a.row))
 }
 
 pub(crate) fn slot_shows_kind(a: &Aliases) -> String {
-    reference_kind(&slot_link(a, "about"))
+    reference_kind(&slot_target(&a.row))
+}
+
+pub(crate) fn slot_heading(a: &Aliases) -> String {
+    slot_body(&a.row, "heading")
+}
+
+pub(crate) fn slot_query(a: &Aliases) -> String {
+    slot_body(&a.row, "query")
+}
+
+pub(crate) fn slot_is_query(a: &Aliases) -> String {
+    format!("({} IS NOT NULL)", slot_query(a))
 }
 
 pub(crate) fn link_target(a: &Aliases) -> String {
@@ -772,7 +791,10 @@ pub(crate) fn link_page(a: &Aliases) -> String {
          (SELECT group_concat(name,' ') FROM (SELECT DISTINCT {placed} AS name \
           FROM authored.annotation_link pa JOIN authored.annotation_current pac ON pac.id=pa.annotation AND pac.state='current' \
           JOIN authored.annotation_link ps ON ps.annotation=pa.annotation AND ps.role='slot_of' \
-          WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{{r}}a.root),pl_reference('annotation',{{r}}a.root,{{r}}a.id)) ORDER BY 1)))"
+          JOIN authored.annotation placed_slot ON placed_slot.id=pa.annotation AND placed_slot.kind='slot' \
+          WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{{r}}a.root),pl_reference('annotation',{{r}}a.root,{{r}}a.id)) \
+            AND {} IS NOT NULL ORDER BY 1)))",
+        slot_target("placed_slot"),
     ))
 }
 

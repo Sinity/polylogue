@@ -1,0 +1,67 @@
+name: Darwin core
+run-name: Darwin core ${{ inputs.rev || github.sha }}
+
+on:
+  # A validation ref can run a candidate before dispatch is available on master.
+  push:
+    branches: [validation/darwin-core]
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: Exact full commit SHA to qualify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Darwin core (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      POLYLOGUE_REVISION: ${{ inputs.rev || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.rev || github.sha }}
+          persist-credentials: false
+      - name: Verify source and native toolchain
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$POLYLOGUE_REVISION"
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          sw_vers
+          rustc -vV
+          case "$EXPECTED_ARCH" in
+            arm64) target=aarch64-apple-darwin ;;
+            x86_64) target=x86_64-apple-darwin ;;
+          esac
+          rustc -vV | grep -Fx "host: $target"
+      - name: Build the native CLI and daemon
+        run: cargo build --locked -p polylogue --bin polylogue
+      - name: Verify capture, reads, and archive ownership
+        run: dev/darwin-smoke.sh target/debug/polylogue "$POLYLOGUE_REVISION"
+      - name: Verify direct engine import survives source removal and index rebuild
+        run: >-
+          cargo test --locked -p polylogue-engine --lib
+          import::tests::rebuilt::immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watchers
+          -- --exact
+      - name: Verify the archive publication lock across processes
+        run: |
+          cargo test --locked -p polylogue-store --lib write_lock::tests::the_write_lock_excludes_other_processes_and_releases_on_exit -- --exact
+          cargo test --locked -p polylogue-store --lib write_lock::tests::the_fence_does_not_lock_sqlite_or_follow_the_inputs_database_inode -- --exact

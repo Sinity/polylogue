@@ -76,7 +76,7 @@
       case "page":
         // `shown` lets the background tell whether the page changed since it
         // last captured the conversation, without fetching it.
-        return { status: 200, info: await provider.currentConversation(), ...(request.shown ? { shown: await shownDigest() } : {}) };
+        return { status: 200, info: await provider.currentConversation(), ...(request.shown ? await shownEvidence() : {}) };
       default:
         return { status: 400, error: "unknown_request" };
     }
@@ -115,11 +115,17 @@
     const shown = document.querySelector("main") || document.body;
     return JSON.stringify([location.href, shown?.innerText ?? shown?.textContent ?? ""]);
   }
-  async function shownDigest() {
-    // Only the digest passes through the port, even for very long pages.
-    const bytes = new TextEncoder().encode(shownConversation());
+  async function shownEvidence() {
+    const messages = provider.shownMessages?.();
+    const bytes = new TextEncoder().encode(messages ? JSON.stringify([location.href, messages]) : shownConversation());
     const digest = await crypto.subtle.digest("SHA-256", bytes);
-    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const shown = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const proof = messages?.every(([id]) => id) ? await Promise.all(messages.map(async ([id, text]) => {
+      const normalized = new TextEncoder().encode(String(text ?? "").replace(/\s+/g, " ").trim());
+      const hash = await crypto.subtle.digest("SHA-256", normalized);
+      return [id, Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")];
+    })) : [];
+    return { shown, proof };
   }
   function announce(reason) {
     const id = provider.conversationId(location.href);

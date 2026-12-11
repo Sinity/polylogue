@@ -43,12 +43,7 @@ fn options() -> ReadOptions {
 fn selected(_: &Source) -> Result<bool, crate::Error> {
     Ok(false)
 }
-fn ready(
-    _: &polylogue_model::MessageId,
-    _: u64,
-    _: u64,
-    _: Option<&str>,
-) -> Result<ReadyCall, crate::Error> {
+fn ready(_: &crate::AttachmentPlace) -> Result<ReadyCall, crate::Error> {
     panic!("a plain document block has no receiving attachment action")
 }
 fn layout<'a>(

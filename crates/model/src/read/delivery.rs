@@ -93,7 +93,7 @@ impl ReadRecord {
 
 /// A bounded slice of a declared content-addressed blob. The receiver validates
 /// contiguous offsets, declared size and the whole content hash before use.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadBlobChunk {
     pub hash: crate::BlobHash,

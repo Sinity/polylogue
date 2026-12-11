@@ -246,7 +246,7 @@ fn wait_for_job(
             observation.job = Some(id.into());
             observation.since = None;
             let arguments = serde_json::to_value(observation).map_err(Failure::internal)?;
-            let again = match call.context()?.accepted_request() {
+            let again = match call.context()?.invocation().accepted_request() {
                 Some(request) => command_surface::RunnableRequest {
                     arguments,
                     ..request.clone()
@@ -480,6 +480,7 @@ browser!(
                     messages: held.as_ref().map(|h| h.messages),
                     downloading: held.as_ref().map(|h| h.downloading),
                     files_missing: held.as_ref().map(|h| h.files_missing),
+                    rendered_turns: held.as_ref().and_then(|h| h.rendered_turns.then_some(true)),
                     last_captured_at: held.and_then(|h| h.last_captured_at),
                 }
             })

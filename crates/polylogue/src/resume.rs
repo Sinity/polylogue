@@ -117,6 +117,7 @@ pub(crate) fn resumable(
 ) -> Result<(Vec<ResumableSession>, Option<String>), Failure> {
     let invocation = context
         .invocation()
+        .clone()
         .with_working_directory(Some(cwd.to_owned()))
         .with_calling_session(caller.map(ToString::to_string));
     let scoped = Arc::new(Context::standalone(invocation, context.clock.day.clone()));
@@ -130,7 +131,7 @@ pub(crate) fn resumable(
         &serde_json::json!([
             cwd,
             caller,
-            context.authorship.author,
+            context.invocation().authorship.author,
             options.here,
             reader.index_identity()?,
             reader.lineage_version()?,

@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::LockExt as _;
-use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -225,11 +225,23 @@ impl Terminal {
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events");
         let listener = UnixListener::bind(&events).unwrap();
-        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+        #[cfg(target_os = "linux")]
+        let master = openpt(flags | OpenptFlags::CLOEXEC).unwrap();
+        #[cfg(not(target_os = "linux"))]
         let master = openpt(flags).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
         unlockpt(&master).unwrap();
-        let slave = File::from(ioctl_tiocgptpeer(&master, flags).unwrap());
+        let slave = File::from(
+            rustix::fs::open(
+                ptsname(&master, Vec::new()).unwrap().as_c_str(),
+                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap(),
+        );
         // Set the PTY size without unsafe ioctl calls.
         let status = Process::new("stty")
             .args(["rows", "24", "cols", "100"])

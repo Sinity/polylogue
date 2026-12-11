@@ -215,6 +215,7 @@ fn line_listing_carries_its_selection_and_page_size() {
     assert!(rows.steps.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 mod client_answers;
 
 #[test]

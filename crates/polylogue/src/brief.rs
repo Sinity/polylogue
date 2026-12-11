@@ -2283,6 +2283,7 @@ fn search_brief(
     let text = text_in.trim();
     let directory = cwd.and_then(|c| scope_dirs(c).pop());
     let caller = context
+        .invocation()
         .calling_session()
         .and_then(|id| SessionId::parse(id).ok());
     let recipient = for_session.or(caller.as_ref());

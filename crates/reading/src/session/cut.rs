@@ -148,7 +148,7 @@ pub(super) fn page(
             services,
             &shown,
             &page_entries,
-            operation.ran_at,
+            operation.invocation().at,
             &mut cache,
             false,
         )?
@@ -399,7 +399,7 @@ pub(super) fn page(
     };
     let snapshot = ReadPageSnapshot {
         query: target.clone(),
-        ran_at: operation.ran_at,
+        ran_at: operation.invocation().at,
         read_position: positions,
         missing: services.missing(reader)?,
         incomplete: Vec::new(),

@@ -1,13 +1,16 @@
 use super::*;
 use polylogue_store::fixture::writer::{WriterArchive, message_in};
+use serde_json::Value;
 
-fn lines(mut file: File) -> Vec<Value> {
+fn frames(mut file: File) -> Vec<command_surface::SseEvent> {
     use std::io::Read;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).unwrap();
-    command_surface::SseDecoder::new()
-        .push(&bytes)
-        .unwrap()
+    command_surface::SseDecoder::new().push(&bytes).unwrap()
+}
+
+fn lines(file: File) -> Vec<Value> {
+    frames(file)
         .into_iter()
         .map(|frame| serde_json::from_str(&frame.data).unwrap())
         .collect()
@@ -36,6 +39,27 @@ fn batch(fixture: &WriterArchive, since: Option<&str>) -> Vec<Value> {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     lines(prepare(&reader, since, 0, tempfile::tempfile().unwrap()).unwrap())
+}
+
+#[test]
+fn native_feed_frames_keep_the_existing_change_wire_shape() {
+    let fixture = WriterArchive::new();
+    let id = fixture.note("note", None, Some("synthetic note"), "session:test:a");
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let file = prepare(&reader, None, 0, tempfile::tempfile().unwrap()).unwrap();
+    let frames = frames(file);
+    let [begin, record, complete] = frames.as_slice() else {
+        panic!("expected one reference between the markers, got {frames:?}");
+    };
+    assert_eq!(begin.event, "begin");
+    assert_eq!(record.event, "record");
+    assert_eq!(complete.event, "complete");
+    assert_eq!(
+        record.data,
+        r#"{"type":"change","position":null,"component":"archive","change":{"kind":"annotation","ref":"EXPECTED_ID","seq":1,"live_changed":null,"annotation_kind":"note"}}"#
+            .replace("EXPECTED_ID", &id)
+    );
 }
 
 #[test]

@@ -222,13 +222,13 @@ pub(crate) fn page(
         .map_err(|error| failure(error, &request))?;
     let services = &LineReads {
         daemon: call.daemon,
-        accepted: context.accepted_request(),
+        accepted: context.invocation().accepted_request(),
     };
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
         .map_err(|error| failure(error, &request))?;
     let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
         .map_err(|error| failure(error, &request))?;
-    if displayed {
+    if displayed && call.caller.allows_read_effects {
         record_seen(call.daemon, call.invocation, marks);
     }
     let pending = page.snapshot.missing.clone();
@@ -470,8 +470,12 @@ impl ReadServices for LineReads<'_> {
         .map_err(|failure| Error::Operation(failure.error))?;
         Ok(ReadyCall { request })
     }
-    fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error> {
-        ReadServices::attachment_call(self.daemon, at)
+    fn attachment_call(
+        &self,
+        reader: &Reader<'_>,
+        at: &AttachmentPlace,
+    ) -> Result<ReadyCall, Error> {
+        ReadServices::attachment_call(self.daemon, reader, at)
     }
     fn writer(&self) -> Option<WriterSender> {
         ReadServices::writer(self.daemon)

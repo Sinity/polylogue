@@ -26,7 +26,7 @@ fn replayed_evaluation_time_never_rewrites_the_accepting_invocation() {
     let replay = context
         .rerun_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
         .unwrap();
-    let request = replay.request(
+    let request = replay.invocation().request(
         "same-step".into(),
         UserWrite::SetSetting {
             key: "browser.actions".into(),
@@ -41,8 +41,11 @@ fn replayed_evaluation_time_never_rewrites_the_accepting_invocation() {
     assert_eq!(request.authorship, authorship);
     assert_eq!(request.machine, "synthetic-machine");
     assert_ne!(jiff::Timestamp::from(request.at), replay.clock.now);
-    assert_eq!(replay.ran_at, context.ran_at);
-    assert_eq!(jiff::Timestamp::from(replay.ran_at), accepted_instant);
+    assert_eq!(replay.invocation().at, context.invocation().at);
+    assert_eq!(
+        jiff::Timestamp::from(replay.invocation().at),
+        accepted_instant
+    );
     assert_eq!(replay.cursor_versions(), context.cursor_versions());
     let changed = Clock::new(
         replay.clock.now,
@@ -85,9 +88,14 @@ fn accepted_request_survives_context_replay() {
         let replay = context
             .rerun_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
             .unwrap();
-        assert_eq!(replay.accepted_request(), Some(envelope.as_ref()));
         assert_eq!(
-            Context::standalone(replay.invocation(), replay.clock.day.clone()).accepted_request(),
+            replay.invocation().accepted_request(),
+            Some(envelope.as_ref())
+        );
+        assert_eq!(
+            Context::standalone(replay.invocation().clone(), replay.clock.day.clone())
+                .invocation()
+                .accepted_request(),
             Some(envelope.as_ref())
         );
         assert!(!format!("{replay:?}").contains("synthetic-private-input"));
@@ -108,7 +116,7 @@ fn accepted_request_survives_context_replay() {
         assert_eq!(wire["machine"], "fixture");
         assert_eq!(wire["ran_at"], "2026-10-29T08:00:00Z");
         assert_eq!(wire["sinex"], serde_json::json!({"mode":"standalone"}));
-        assert_eq!(replay.ran_at, at);
+        assert_eq!(replay.invocation().at, at);
     }
     let day = DaySetting::new(
         jiff::tz::TimeZone::UTC,
@@ -120,6 +128,7 @@ fn accepted_request_survives_context_replay() {
             Invocation::new(at, "fixture".into(), Context::worker_authorship("fixture")),
             day
         )
+        .invocation()
         .accepted_request()
         .is_none()
     );
@@ -154,13 +163,11 @@ fn parent_lifetime_survives_context_conversion_and_replay_without_becoming_publi
     let replay = context
         .rerun_clock(Clock::new("2026-10-28T08:00:00Z".parse().unwrap(), day))
         .unwrap();
-    assert!(Arc::ptr_eq(replay.parent.as_ref().unwrap(), &parent));
     assert!(Arc::ptr_eq(
         replay.invocation().parent.as_ref().unwrap(),
         &parent
     ));
     cancellation.cancel();
-    assert!(replay.check_parent_lifetime().is_err());
     assert!(replay.invocation().check_parent_lifetime().is_err());
     assert!(!format!("{replay:?}").contains("parent"));
     assert!(
@@ -198,7 +205,7 @@ fn a_later_invocation_keeps_cursor_versions_and_its_replayed_cutoff() {
     assert_eq!(refreshed.cursor_versions(), first.cursor_versions());
     let continued = refreshed.rerun_clock(first.clock.clone()).unwrap();
     assert_eq!(continued.clock.now, first.clock.now);
-    assert_eq!(continued.ran_at, after);
+    assert_eq!(continued.invocation().at, after);
     assert_eq!(continued.cursor_versions(), first.cursor_versions());
 }
 
@@ -220,12 +227,14 @@ fn caller_working_directory_survives_replay_without_becoming_wire_context() {
         ))
         .unwrap();
     assert_eq!(
-        replay.working_directory(),
+        replay.invocation().working_directory(),
         Some(std::path::Path::new("/home/op/morrow"))
     );
     assert_eq!(
-        Context::standalone(replay.invocation(), day).working_directory(),
-        replay.working_directory()
+        Context::standalone(replay.invocation().clone(), day)
+            .invocation()
+            .working_directory(),
+        replay.invocation().working_directory()
     );
     assert!(
         !serde_json::to_string(&replay.run_context())

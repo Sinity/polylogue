@@ -16,8 +16,8 @@ fn wire(lines: &[Value]) -> Vec<u8> {
 fn example() -> Vec<Value> {
     vec![
         json!({"type":"begin","position":"g:1:1:1:1","index_instance":"g","replacement":false,"index_instance_changed":false}),
-        json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"note","ref":"a","seq":2}}),
-        json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"note","ref":"b","seq":2}}),
+        json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"annotation","ref":"a","seq":2}}),
+        json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"annotation","ref":"b","seq":2}}),
         json!({"type":"change","position":"g:1:1:1:1","component":"index","change":{"kind":"session","ref":"test:a","seq":2}}),
         json!({"type":"change","position":"g:1:1:1:1","component":"index","change":{"kind":"session","ref":"test:b","seq":2}}),
         json!({"type":"complete","position":"g:2:2:2:2","count":4,"replacement":false}),
@@ -114,6 +114,28 @@ fn stopped_output_never_forwards_a_complete_new_checkpoint() {
         );
         assert!(completed(&output.bytes).is_empty(), "cutoff {cutoff}");
     }
+}
+
+#[test]
+fn a_change_requires_its_typed_payload_and_the_record_label() {
+    let source = example();
+    let previous = Some("g:1:1:1:1");
+    let mut bad_counter = source.clone();
+    bad_counter[1]["change"]["seq"] = json!("2");
+    let mut output = Vec::new();
+    assert!(receive(&wire(&bad_counter)[..], &mut output, previous).is_err());
+    assert!(completed(&output).is_empty());
+
+    let mut wrong_label = wire(&source[..1]);
+    crate::protocol::stream::event(&mut wrong_label, "complete", &source[1]).unwrap();
+    output.clear();
+    let error = receive(&wrong_label[..], &mut output, previous).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "the stream event does not match its payload"
+    );
+    assert!(completed(&output).is_empty());
 }
 
 #[test]

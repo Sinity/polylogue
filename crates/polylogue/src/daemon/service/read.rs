@@ -31,6 +31,7 @@ impl ReadServices for Daemon {
             reader,
             &self.warm,
             &self.config,
+            operation.invocation().allows_model_calls(),
             |ranking_identity, near| {
                 let ask = crate::daemon::query::QueryRequest::new(target, Arc::clone(operation))
                     .ranked(ranking_identity.clone(), near);
@@ -60,17 +61,22 @@ impl ReadServices for Daemon {
         }
         .continuation(request, cursor, deadline)
     }
-    fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error> {
+    fn attachment_call(
+        &self,
+        reader: &Reader<'_>,
+        at: &AttachmentPlace,
+    ) -> Result<ReadyCall, Error> {
         use crate::protocol::line::{Rows, Step};
         let reference = polylogue_model::Reference::Attachment {
             message: at.message.clone(),
-            block: at.block,
-            attachment: at.attachment,
+            block: at.block as u64,
+            attachment: at.attachment as u64,
         };
         let arguments = serde_json::to_value(Rows {
             selection: Some(reference.to_string()),
             steps: vec![Step::Read(Box::new(crate::protocol::steps::ReadStep {
                 input: at.input.clone(),
+                cursor: Some(super::super::attachment::first_cursor(reader, at)?),
                 ..Default::default()
             }))],
             ..Rows::default()

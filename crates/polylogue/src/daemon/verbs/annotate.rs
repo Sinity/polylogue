@@ -310,13 +310,20 @@ impl Verb for Edit {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        if let Some(page) = super::page::selected(selection)? {
-            return super::page::edit(&step, page, call);
-        }
-        let text = text(&step, selection)?;
-        let annotations = annotations("edit", selection)?;
-        let write = edit_write(annotations, step.key, &text, call)?;
-        wrote(write, call, None)
+        write_once(call, AuthoredStep::Revise, |reader| {
+            if let Some(page) = super::page::selected(selection)? {
+                return super::page::edit(&step, page, reader);
+            }
+            let text = text(&step, selection)?;
+            let annotations = annotations("edit", selection)?;
+            edit_write(
+                annotations,
+                step.key,
+                &text,
+                reader,
+                &call.invocation.authorship,
+            )
+        })
     }
     fn would(step: &EditStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         if super::page::selected(selection)?.is_some() {
@@ -338,46 +345,20 @@ fn edit_write(
     mut references: Vec<RevisionReference>,
     key: Option<String>,
     text: &str,
-    call: &Call<'_>,
+    reader: &polylogue_store::Reader<'_>,
+    authorship: &polylogue_model::authorship::Authorship,
 ) -> Result<UserWrite, Failure> {
     if references.is_empty() {
         return Err(Failure::bad_request("bases must not be empty"));
     }
     let key = key.map_or(Change::Keep, Change::Set);
-    let reader = call.reader()?;
-    // The line journals the selection as given. A root in that selection may
-    // have moved since this step accepted its exact bases.
-    if let Some(previous) = reader.user_request(call.request_id)? {
-        if let UserWrite::ReviseAnnotations { bases, patch } = &previous.write
-            && previous.machine == call.invocation.machine
-            && previous.authorship == call.invocation.authorship
-            && references.len() == bases.len()
-            && references.iter().zip(bases).all(|(selected, base)| {
-                selected.root == base.root && (selected.revision.is_none() || selected == base)
-            })
-        {
-            // A recorded string replacement has the complete text intent.
-            if *patch
-                == (AnnotationPatch {
-                    key: key.clone(),
-                    value: Change::Set(Value::String(text.to_owned())),
-                    ..AnnotationPatch::default()
-                })
-            {
-                return Ok(previous.write);
-            }
-            references.clone_from(bases);
-        } else {
-            return Err(polylogue_store::StoreError::Conflict(call.request_id.into()).into());
-        }
-    }
     let mut edited = None;
     for reference in &mut references {
-        let fact = stored_annotation(&reader, reference)?.fact;
+        let fact = stored_annotation(reader, reference)?.fact;
         if fact.kind == AnnotationKind::Setting
             && let Some(key) = fact.key.as_deref()
         {
-            polylogue_model::settings::authorize_change(key, &call.invocation.authorship.author)?;
+            polylogue_model::settings::authorize_change(key, &authorship.author)?;
         }
         let value = edited_value(&fact, text)?;
         if edited.as_ref().is_some_and(|previous| previous != &value) {
@@ -396,6 +377,69 @@ fn edit_write(
             ..AnnotationPatch::default()
         },
     })
+}
+
+/// The durable writes that take their subjects from an accepted row line.
+pub(super) enum AuthoredStep {
+    Assert,
+    Revise,
+    Withdraw,
+}
+
+impl AuthoredStep {
+    fn matches(&self, write: &UserWrite) -> bool {
+        matches!(
+            (self, write),
+            (Self::Assert, UserWrite::Assert { .. })
+                | (Self::Revise, UserWrite::ReviseAnnotations { .. })
+                | (Self::Withdraw, UserWrite::WithdrawAnnotations { .. })
+        )
+    }
+}
+
+/// Resolve a new step's targets once. The line journal already compared
+/// the complete command or the same accepted line could not reach this step.
+/// A committed step returns the authored owner's original effect and undo.
+pub(super) fn write_once(
+    call: &Call<'_>,
+    kind: AuthoredStep,
+    prepare: impl FnOnce(&polylogue_store::Reader<'_>) -> Result<UserWrite, Failure>,
+) -> Result<StepDone, Failure> {
+    let reader = call.reader()?;
+    let scope = reader.scope_token();
+    let accepted_line = call
+        .accepted_line
+        .ok_or_else(|| Failure::internal("authored step has no accepted line"))?;
+    let committed =
+        |reader: &polylogue_store::Reader<'_>| match accepted_line.receipt(reader, call)? {
+            Some((previous, receipt)) if kind.matches(&previous) => Ok(Some(receipt)),
+            Some(_) => Err(Failure::from(polylogue_store::StoreError::Conflict(
+                call.request_id.into(),
+            ))),
+            None => Ok(None),
+        };
+    let reply = |receipt| {
+        committed_step(
+            command_surface::Answer::ok(receipt),
+            call.request_id,
+            |result| StepAnswer::Wrote(result.outcome),
+        )
+    };
+    if let Some(receipt) = committed(&reader)? {
+        return reply(receipt);
+    }
+    let write = prepare(&reader)?;
+    drop(reader);
+    match wrote(write, call, Some(scope)) {
+        Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
+            // Equal lines can prepare in parallel; whichever commits first owns the result.
+            match committed(&call.reader()?)? {
+                Some(receipt) => reply(receipt),
+                None => Err(failure),
+            }
+        }
+        result => result,
+    }
 }
 
 fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, Failure> {
@@ -498,18 +542,16 @@ impl Verb for Withdraw {
         selection: &Selection,
         call: &Call<'_>,
     ) -> Result<StepDone, Failure> {
-        let targets = super::page::withdrawn(withdrawn(&step, selection)?, call)?;
-        if targets.is_empty() {
-            return Err(Failure::bad_request("targets must not be empty"));
-        }
-        wrote(
-            UserWrite::WithdrawAnnotations {
+        write_once(call, AuthoredStep::Withdraw, |reader| {
+            let targets = super::page::withdrawn(withdrawn(&step, selection)?, reader)?;
+            if targets.is_empty() {
+                return Err(Failure::bad_request("targets must not be empty"));
+            }
+            Ok(UserWrite::WithdrawAnnotations {
                 targets,
                 reason: step.reason,
-            },
-            call,
-            None,
-        )
+            })
+        })
     }
     fn would(step: &WithdrawStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         withdrawn(step, selection)?;

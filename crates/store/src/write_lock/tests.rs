@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn the_lock_is_one_file_for_every_archive_writer() {
+fn the_lock_is_one_directory_for_every_archive_writer() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    let file = File::open(lock_file(&archive.paths)).unwrap();
+    let file = File::open(archive.paths.archive_dir()).unwrap();
     let guard = hold(&archive.paths).unwrap();
     assert!(matches!(
         file.try_lock_shared(),
@@ -17,6 +17,36 @@ fn the_lock_is_one_file_for_every_archive_writer() {
     ));
     drop(guard);
     file.try_lock_shared().unwrap();
+}
+
+#[test]
+fn the_fence_does_not_lock_sqlite_or_follow_the_inputs_database_inode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _writer) = Archive::open_or_create(dir.path()).unwrap();
+    let inputs = archive.paths.inputs_db();
+    let replacement = dir.path().join("replacement.db");
+    std::fs::copy(&inputs, &replacement).unwrap();
+
+    let guard = hold(&archive.paths).unwrap();
+    let sqlite =
+        rusqlite::Connection::open_with_flags(&inputs, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    sqlite.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let table_count: u32 = sqlite
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+    assert!(table_count > 0);
+    drop(sqlite);
+
+    std::fs::rename(replacement, inputs).unwrap();
+    assert!(matches!(
+        wait_shared(&Archive::at(dir.path()), || panic!(
+            "a reader of the same archive must refuse before waiting"
+        )),
+        Err(StoreError::Internal(reason)) if reason == "cannot start a read while this thread holds the write lock"
+    ));
+    drop(guard);
+    wait_shared(&archive, || panic!("the archive fence is free")).unwrap();
 }
 
 #[test]
@@ -76,7 +106,7 @@ fn a_nested_write_lock_and_a_new_read_refuse_without_releasing_the_outer_lock() 
     let outer = hold(&archive.paths).unwrap();
     assert!(hold(&archive.paths).is_err());
     assert!(wait_shared(&archive, || panic!("must refuse before waiting")).is_err());
-    let probe = File::open(lock_file(&archive.paths)).unwrap();
+    let probe = File::open(archive.paths.archive_dir()).unwrap();
     assert!(matches!(
         probe.try_lock_shared(),
         Err(TryLockError::WouldBlock)
@@ -132,7 +162,7 @@ fn the_write_lock_excludes_other_processes_and_releases_on_exit() {
         .lines()
         .any(|line| line.unwrap().contains("write-lock-held"));
     assert!(found, "the child did not take the write lock");
-    let probe = File::open(lock_file(&archive.paths)).unwrap();
+    let probe = File::open(archive.paths.archive_dir()).unwrap();
     assert!(matches!(
         probe.try_lock_shared(),
         Err(TryLockError::WouldBlock)
@@ -173,21 +203,25 @@ fn panic_releases_the_lock_before_another_commit() {
     .unwrap();
 }
 
-/// A home reached through a symlink is the same lock file; another home's
-/// lock is its own.
 #[test]
-fn aliases_share_file_identity_and_other_archives_can_read() {
+fn archive_aliases_share_the_fence_and_a_copied_archive_can_read() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _writer) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
-    let (other, _other_writer) = Archive::open_or_create(&dir.path().join("other")).unwrap();
+    let restored = Archive::at(&dir.path().join("restored"));
+    let restored_dir = restored.paths.archive_dir();
+    std::fs::create_dir_all(&restored_dir).unwrap();
+    std::fs::copy(archive.paths.inputs_db(), restored.paths.inputs_db()).unwrap();
     let alias = dir.path().join("alias");
-    std::os::unix::fs::symlink(&archive.root, &alias).unwrap();
+    let aliased = Archive::at(&alias);
+    std::fs::create_dir(&alias).unwrap();
+    std::os::unix::fs::symlink(archive.paths.archive_dir(), aliased.paths.archive_dir()).unwrap();
     let _lock = hold(&archive.paths).unwrap();
     assert!(
-        wait_shared(&Archive::at(&alias), || panic!(
-            "same-file read must refuse before waiting"
+        wait_shared(&aliased, || panic!(
+            "a reader of an alias must refuse before waiting"
         ))
         .is_err()
     );
-    wait_shared(&other, || panic!("another archive's lock is free")).unwrap();
+    wait_shared(&restored, || panic!("the copied archive's fence is free")).unwrap();
+    assert_eq!(std::fs::read_dir(restored_dir).unwrap().count(), 1);
 }

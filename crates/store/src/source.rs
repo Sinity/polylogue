@@ -9,7 +9,6 @@ use crate::{Result, StoreError};
 use rusqlite::{Connection, OptionalExtension};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-mod confirmed;
 
 /// One archive file, by the schema name it is attached under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +85,12 @@ pub(crate) fn attach_unopened(
     paths: &HomePaths,
     schema: ArchiveSchema,
 ) -> Result<()> {
+    // Request a device-cache flush for durable commits and before SQLite
+    // recycles a durable WAL frame. NORMAL writers sync after publishing.
+    if cfg!(target_os = "macos") {
+        conn.pragma_update(None, "fullfsync", true)?;
+        conn.pragma_update(None, "checkpoint_fullfsync", true)?;
+    }
     let path = schema.path(paths);
     let path = path
         .to_str()
@@ -162,37 +167,6 @@ pub(crate) const STATES_IMPORT_FORMAT: &str = "o.kind = 'imported' AND json_vali
 /// recognized format before the kept-file one, then the newest observation.
 /// An input never has two recognized formats (`check_import_format`).
 pub(crate) const IMPORT_FORMAT_ORDER: &str = "(json_extract(o.details_json, '$.import_format') = 'export-file'), o.commit_number DESC, o.id DESC";
-
-/// The source state a capture read samples before provider I/O: the stored
-/// observation at `source`. An inputs file with no commit yet leaves it
-/// unknown only when it already holds inputs.
-pub(crate) fn snapshot(
-    conn: &Connection,
-    source: &crate::source_read::SourceSelector,
-) -> Result<crate::source_read::SourceSnapshot> {
-    use crate::source_read::SourceStatus;
-    let (mut status, confirmed) = confirmed::confirmed_source(conn, source)?;
-    if commit_position(conn)?.is_none() && status == SourceStatus::Ready {
-        status = SourceStatus::MissingEvidence;
-    }
-    Ok(crate::source_read::SourceSnapshot { status, confirmed })
-}
-
-/// The inputs file's commit number, or 0 when it holds no input yet; none
-/// when it holds inputs but no commit number.
-fn commit_position(conn: &Connection) -> Result<Option<u64>> {
-    let position: Option<String> = conn.scalar_optional(
-        "SELECT value FROM inputs.meta WHERE key='commit_number'",
-        [],
-    )?;
-    if let Some(position) = position {
-        return position.parse::<u64>().map(Some).map_err(|_| {
-            StoreError::stored_data("inputs commit number is not a nonnegative integer")
-        });
-    }
-    let empty: bool = conn.scalar("SELECT NOT EXISTS(SELECT 1 FROM inputs.input)", [])?;
-    Ok(empty.then_some(0))
-}
 
 /// A chain's length: that of its latest revision. A chain's revisions never
 /// get shorter (the capture writer refuses a step that would make one

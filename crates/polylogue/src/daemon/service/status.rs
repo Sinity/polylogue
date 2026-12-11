@@ -51,11 +51,10 @@ struct Snapshot {
     failed: Result<Vec<polylogue_store::read::FailedChain>, String>,
     side_files: Result<Vec<polylogue_store::read::SideFiles>, String>,
     origins: Result<Vec<polylogue_store::read::OriginSessions>, String>,
-    /// The Drive collector has no token: AI Studio through Drive is not
-    /// collected until the operator authorizes it. Read with the snapshot,
-    /// not on each status request.
+    /// Source observations have their own read failures and no index cut.
+    source_walks: Result<Vec<polylogue_model::capture::FileWalk>, String>,
     drive_unauthorized: bool,
-    drive_undownloadable_revisions: Option<usize>,
+    drive_revisions: crate::protocol::status::DriveRevisions,
 }
 
 impl Snapshot {
@@ -126,11 +125,21 @@ impl Snapshot {
             failed,
             side_files,
             origins,
+            source_walks: d.archive.source_walks().map_err(text),
             drive_unauthorized: polylogue_engine::collectors::drive::needs_authorization(
                 &d.state_dir,
             ),
-            drive_undownloadable_revisions:
-                polylogue_engine::collectors::drive::undownloadable_revision_count(&d.state_dir),
+            drive_revisions: match polylogue_engine::collectors::drive::revision_coverage(
+                &d.state_dir,
+            ) {
+                Ok(Some(undownloadable)) => {
+                    crate::protocol::status::DriveRevisions::Observed { undownloadable }
+                }
+                Ok(None) => crate::protocol::status::DriveRevisions::NotObserved,
+                Err(error) => crate::protocol::status::DriveRevisions::Unavailable {
+                    error: error.to_string(),
+                },
+            },
             missing,
         }
     }
@@ -566,6 +575,7 @@ fn compose(
         figures_from,
         changes,
         caught_up: false,
+        sources: None,
         missing: Vec::new(),
         time_left,
         work,
@@ -605,22 +615,7 @@ fn compose(
             && snapshot.commits_read >= d.writer().commits_made();
     }
     status.missing = missing;
-    let mut answer = finish(status, whole_log, details, problems);
-    if snapshot.is_some_and(|snapshot| snapshot.drive_unauthorized) {
-        answer.envelope.notes.push(
-            "AI Studio through Drive is not authorized; run `polylogue install drive` to collect it"
-                .into(),
-        );
-    }
-    if let Some(count) = snapshot.and_then(|snapshot| snapshot.drive_undownloadable_revisions)
-        && count > 0
-    {
-        answer.envelope.notes.push(format!(
-            "Drive declined to serve {count} AI Studio prompt {}",
-            if count == 1 { "revision" } else { "revisions" }
-        ));
-    }
-    answer
+    finish(status, whole_log, details, problems)
 }
 
 /// The archive's figures, files, sessions and notices from the snapshot.
@@ -634,17 +629,7 @@ fn fill_from_snapshot(
 ) {
     match &snapshot.store {
         Ok(store) => {
-            let mut store = crate::protocol::status::Store::from_snapshot(
-                store.clone(),
-                details,
-                &status.loop_status.last_report.errors,
-                &d.config.identity.machine,
-            );
-            for coverage in &mut store.file_walks {
-                if coverage.machine == d.config.identity.machine {
-                    coverage.machine.clone_from(&d.config.identity.host);
-                }
-            }
+            let store = crate::protocol::status::Store::from_snapshot(store.clone(), details);
             status.store = Some(store);
         }
         Err(error) => {
@@ -652,6 +637,26 @@ fn fill_from_snapshot(
             status.totals_error = Some(error.clone());
         }
     }
+    use crate::protocol::status::{DriveRevisions, SourceCoverage, SourceWalks};
+    let walks = SourceWalks::from_observations(
+        &snapshot.source_walks,
+        details,
+        &status.loop_status.last_report.errors,
+        &d.config.identity.machine,
+        &d.config.identity.host,
+    );
+    if let SourceWalks::Unavailable { error } = &walks {
+        problems.push(format!("source walks: {error}"));
+    }
+    if let DriveRevisions::Unavailable { error } = &snapshot.drive_revisions {
+        problems.push(format!("Drive revision coverage: {error}"));
+    }
+    status.sources = Some(SourceCoverage {
+        watching: d.captures_sources,
+        walks,
+        drive_authorization_needed: snapshot.drive_unauthorized,
+        drive_revisions: snapshot.drive_revisions.clone(),
+    });
     match &snapshot.files {
         Ok(files) => {
             // The files' plain sentences lead; the failures behind them
@@ -770,6 +775,29 @@ fn finish(
         command_surface::Answer::degraded(status, problems)
     };
     answer.envelope.notes.extend(notes);
+    if let Some(sources) = answer.value().and_then(|status| status.sources.as_ref()) {
+        let mut source_notes = Vec::new();
+        if sources.drive_authorization_needed {
+            source_notes.push(
+                "AI Studio through Drive is not authorized; run `polylogue install drive` to collect it"
+                    .into(),
+            );
+        }
+        if let crate::protocol::status::DriveRevisions::Observed { undownloadable } =
+            sources.drive_revisions
+            && undownloadable > 0
+        {
+            source_notes.push(format!(
+                "Drive declined to serve {undownloadable} AI Studio prompt {}",
+                if undownloadable == 1 {
+                    "revision"
+                } else {
+                    "revisions"
+                }
+            ));
+        }
+        answer.envelope.notes.extend(source_notes);
+    }
     answer
 }
 

@@ -245,12 +245,15 @@ pub mod setting {
     mod tests;
 }
 
+pub(crate) mod feed;
 pub mod status;
 pub mod steps;
 pub mod stream {
     //! Server-sent-event framing for every reply the daemon sends.
     use serde::Serialize;
     use std::io::{self, Write};
+
+    pub(crate) const ANSWER_EVENT: &str = "answer";
 
     pub fn event(output: &mut dyn Write, name: &str, value: &impl Serialize) -> io::Result<()> {
         let event = command_surface::SseEvent {

@@ -966,10 +966,8 @@ fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
 /// collected, its state, and its files collected, ignored by reason and
 /// unrecognized.
 fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
+    use crate::protocol::status::{SourceCoverage, SourceWalks};
     use polylogue_model::capture::{Accessibility, Classification};
-    let Some(store) = &status.store else {
-        return Vec::new();
-    };
     let mut lines = Vec::new();
     let looped = &status.loop_status;
     if looped.times_idle > 0 {
@@ -992,41 +990,37 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
             );
         }
     }
-    for coverage in &store.file_walks {
+    let Some(SourceCoverage {
+        walks: SourceWalks::Observed { machines },
+        ..
+    }) = &status.sources
+    else {
+        return lines;
+    };
+    for coverage in machines {
         // The machine is named only where the archive holds several walks.
         let walked = format!("walked {}", view.time(coverage.observed_at.unix_ms()));
-        lines.push(view.dim(&if store.file_walks.len() > 1 {
+        lines.push(view.dim(&if machines.len() > 1 {
             format!("{walked} on {}", clean(&coverage.machine))
         } else {
             walked
         }));
         for root in &coverage.roots {
-            let path = std::path::Path::new(&root.path);
-            let mut names: Vec<&str> = Vec::new();
             let collected = root.collected;
             let unrecognized = root.unrecognized;
             let mut ignored = std::collections::BTreeMap::<&str, u64>::new();
             for entry in &root.entries {
-                match entry.class {
-                    Classification::Collected => {
-                        if let Some(name) = collected_by(path, &entry.pattern)
-                            && !names.contains(&name)
-                        {
-                            names.push(name);
-                        }
-                    }
-                    Classification::Ignored => {
-                        *ignored
-                            .entry(entry.reason.as_deref().unwrap_or("ignored"))
-                            .or_default() += entry.files;
-                    }
-                    Classification::Declined | Classification::Unrecognized => {}
+                if entry.class == Classification::Ignored {
+                    *ignored
+                        .entry(entry.reason.as_deref().unwrap_or("ignored"))
+                        .or_default() += entry.files;
                 }
             }
             let shown = clean(&root.path);
-            let mut parts = vec![if names.is_empty() {
+            let mut parts = vec![if root.origins.is_empty() {
                 shown
             } else {
+                let names: Vec<_> = root.origins.iter().map(|name| clean(name)).collect();
                 format!("{} {shown}", names.join(", "))
             }];
             parts.push(match root.status {
@@ -1102,33 +1096,6 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
         }
     }
     lines
-}
-
-/// The origin or tool whose declared location under `root` is `pattern`,
-/// which names what the root's collected files are. A pattern several
-/// origins declare names the one whose default root `root` is, and nothing
-/// when that does not settle it (the walk records no origin per root).
-fn collected_by(root: &std::path::Path, pattern: &str) -> Option<&'static str> {
-    let mut found: Vec<(&'static str, &'static str)> = polylogue_sources::ORIGINS
-        .iter()
-        .filter(|origin| origin.locations.contains(&pattern))
-        .map(|origin| (origin.name, origin.root.default))
-        .chain(
-            polylogue_sources::locations::TOOLS
-                .iter()
-                .filter(|tool| tool.locations.iter().any(|l| l.pattern == pattern))
-                .map(|tool| (tool.name, tool.root.default)),
-        )
-        .collect();
-    found.sort_unstable();
-    found.dedup_by_key(|(name, _)| *name);
-    if found.len() > 1 {
-        found.retain(|(_, default)| !default.is_empty() && root.ends_with(default));
-    }
-    match found.as_slice() {
-        [(name, _)] => Some(name),
-        _ => None,
-    }
 }
 
 fn capture_faults(status: &Answer) -> Vec<String> {

@@ -754,9 +754,7 @@ pub fn decode(
             }
             ValueShape::Slot => {
                 let slot: Slot = parse(required()?)?;
-                if slot.heading.is_some() && slot.query.is_some() {
-                    return Err("a slot is a heading or a query, not both".into());
-                }
+                slot.body([]).map_err(|error| error.to_string())?;
                 if let Some(heading) = &slot.heading
                     && (heading.text.is_empty() || !(1..=6).contains(&heading.level))
                 {

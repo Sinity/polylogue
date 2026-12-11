@@ -24,6 +24,12 @@ const REFUSED_FOR_GOOD = new Set([
   "capture_not_json", "capture_names_no_conversation", "capture_has_no_conversation", "native_message_invalid",
 ]);
 
+// File names are display labels. A provider can reuse both a name and a
+// path in different turns, or name several same-name files in one turn.
+function fileKey(file) {
+  return JSON.stringify([file.message, file.file_id ?? file.id, file.url ?? null]);
+}
+
 export class CaptureError extends Error {
   constructor(code, { status = null, retryAfter = null } = {}) {
     super(code);
@@ -56,9 +62,11 @@ function refused(answer) {
  * file is given with its bytes (`body`, a Blob), as stored bytes named by
  * their hash (`blob`), or as not fetched with the reason (`error`).
  */
-export async function captureBody({ provider, conversation, url, raw = null, session = null, temporary = false, files = [], reason, version, revision, now = new Date() }) {
-  const provenance = { captured_at: now.toISOString(), source_url: url, extension_version: version, reason };
+export async function captureBody({ provider, conversation, url, raw = null, session = null, temporary = false, files = [], filesUnlisted = false, reason, version, revision, now = new Date() }) {
+  const provenance = { captured_at: now.toISOString(), source_url: url, extension_version: version, reason,
+    capture_content: raw ? "provider" : "rendered_turns" };
   if (revision) provenance.extension_revision = revision;
+  if (filesUnlisted) provenance.files_unlisted = true;
   const head = { polylogue_capture_kind: KIND, schema_version: 1, provenance };
   // File bytes go in as Blob parts at a marker the JSON text cannot
   // otherwise hold.
@@ -70,6 +78,7 @@ export async function captureBody({ provider, conversation, url, raw = null, ses
       message_provider_id: file.message,
       name: file.name ?? null,
       mime_type: file.media_type ?? null,
+      ...(file.url && { url: file.url }),
     };
     if (file.body) {
       entry.content_base64 = `${marker}-${bodies.length}`;
@@ -129,8 +138,26 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function fingerprint(raw, session) {
-  return sha256(JSON.stringify(content(raw ? JSON.parse(await raw.text()) : session || {})));
+async function coversPage(snapshot, shown) {
+  if (!Array.isArray(shown?.proof) || shown.proof.length === 0) return false;
+  const seen = new Set();
+  const messages = new Map();
+  let key = snapshot?.current_node;
+  if (typeof key !== "string") return false;
+  while (key) {
+    const node = snapshot.mapping?.[key];
+    if (!node || seen.has(key)) return false;
+    seen.add(key);
+    if (node.message?.id) messages.set(node.message.id, node.message);
+    key = node.parent;
+  }
+  for (const [id, digest] of shown.proof) {
+    const parts = messages.get(id)?.content?.parts;
+    if (!Array.isArray(parts)) return false;
+    const text = parts.filter((part) => typeof part === "string").join("\n").replace(/\s+/g, " ").trim();
+    if (await sha256(text) !== digest) return false;
+  }
+  return true;
 }
 
 export class Capturer {
@@ -183,10 +210,9 @@ export class Capturer {
     if (options.reason === "sweep" && !options.force && shown && (await this.shownUnchanged(provider, shown))) {
       return { outcome: "unchanged", provider, conversation: shown.conversation, confirmedTurn: null };
     }
-    const done = await this.fetchAndStore(tabId, provider, options);
-    // Read before the fetch, so the capture holds at least what the page showed.
-    if (shown && shown.conversation === done.conversation) {
-      await this.seen.set({ [`shown ${provider}:${done.conversation}`]: shown.digest });
+    const { observed, ...done } = await this.fetchAndStore(tabId, provider, { ...options, shown });
+    if (observed) {
+      await this.seen.set({ [`covered page ${provider}:${done.conversation}`]: shown.digest });
     }
     return done;
   }
@@ -195,15 +221,15 @@ export class Capturer {
   async shownOnPage(tabId) {
     const page = await askPage(this.chrome, tabId, { type: "page", shown: true }).catch(() => null);
     if (page?.status !== 200 || !page.info?.id || typeof page.shown !== "string") return null;
-    return { conversation: page.info.id, digest: page.shown };
+    return { conversation: page.info.id, digest: page.shown, proof: page.proof };
   }
 
   async shownUnchanged(provider, shown) {
     const key = `${provider}:${shown.conversation}`;
-    const known = await this.seen.get({ [`shown ${key}`]: null });
-    if (known[`shown ${key}`] !== shown.digest) return false;
+    const known = await this.seen.get({ [`covered page ${key}`]: null });
+    if (known[`covered page ${key}`] !== shown.digest) return false;
     const held = await this.held(provider, shown.conversation).catch(() => null);
-    return held !== null && this.heldWhole(key, held);
+    return held !== null && this.canSkipFiles(key, held);
   }
 
   /** The capture state of a conversation, as the host answers it. */
@@ -212,16 +238,15 @@ export class Capturer {
   }
 
   /**
-   * Whether a capture of the conversation is held and none of its files
-   * is left for a later capture to download: they are all in, or their
-   * download is running.
+   * An interrupted download remains eligible for a sweep. A recorded
+   * refusal is still missing, but waits for an explicit retry or new content.
    */
-  heldWhole(key, held) {
+  canSkipFiles(key, held) {
     return captureState.holdsCapture(held)
       && (held !== captureState.IN_ARCHIVE_FILES_DOWNLOADING || this.downloading.has(key));
   }
 
-  async fetchAndStore(tabId, provider, { id = null, reason = "changed", force = false, confirm = null, before = null, scope = null } = {}) {
+  async fetchAndStore(tabId, provider, { id = null, reason = "changed", force = false, confirm = null, before = null, scope = null, shown = null } = {}) {
     const capturedAt = new Date();
     const page = await this.scheduler.run(provider, () => askPage(this.chrome, tabId, { type: "conversation", id, scope }), { background: reason === "import_job", owner: tabId, before });
     if (page.status !== 200) throw refused(page);
@@ -236,26 +261,33 @@ export class Capturer {
     // conversation. Storing it would archive an empty session, and its
     // fingerprint (of nothing) would make every later read look unchanged.
     if (!raw && !(info.session?.turns?.length > 0)) throw new CaptureError("no_conversation_content");
+    const snapshot = raw ? JSON.parse(await raw.text()) : null;
     let confirmedTurn = null;
     if (confirm && provider === "chatgpt" && raw) {
-      const snapshot = JSON.parse(await raw.text());
       const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
       const message = Object.values(snapshot.mapping || {}).map((node) => node?.message)
         .find((message) => message?.id === confirm.turn && message.author?.role === "user"
           && normalize((message.content?.parts || []).filter((part) => typeof part === "string").join("\n")) === normalize(confirm.text));
       if (message && snapshot.conversation_id === conversation) confirmedTurn = message.id;
     }
-    const contentFingerprint = await fingerprint(raw, info.session);
-    const seenKey = `seen ${key}`;
+    const contentFingerprint = await sha256(JSON.stringify(content(snapshot ?? info.session ?? {})));
+    const seenKey = `capture receipt ${key}`;
+    const pageKey = `covered page ${key}`;
     const known = await this.seen.get({ [seenKey]: null });
-    let unchanged = !force && known[seenKey] === contentFingerprint;
+    const prior = known[seenKey];
+    const previousFingerprint = prior?.fingerprint;
+    // A changed page with the same provider snapshot may be ahead of the
+    // provider API. Keep asking until the source catches up.
+    const observed = provider === "chatgpt" && shown?.conversation === conversation
+      && await coversPage(snapshot, shown);
+    let unchanged = !force && previousFingerprint === contentFingerprint;
     let held;
     if (unchanged) {
       held = await this.held(provider, conversation);
       if (!captureState.holdsCapture(held)) {
         unchanged = false;
-      } else if (reason !== "import_job" && this.heldWhole(key, held)) {
-        return { outcome: "unchanged", provider, conversation };
+      } else if (reason !== "import_job" && !prior?.retryDiscovery && this.canSkipFiles(key, held)) {
+        return { outcome: "unchanged", provider, conversation, confirmedTurn, observed };
       }
     }
 
@@ -274,7 +306,11 @@ export class Capturer {
         // A running download was for an older capture and this one's files
         // are unknown, so the downloaded bytes are not stored.
         if (!unchanged) this.downloading.get(key)?.replace(null);
-        const outcome = unchanged ? "unchanged" : (await this.keep(base, [])) ? "stored" : "waiting";
+        const outcome = unchanged ? "unchanged" : (await this.keep({ ...base, filesUnlisted: true }, [])) ? "stored" : "waiting";
+        await this.seen.set({
+          [seenKey]: { fingerprint: contentFingerprint, retryDiscovery: true, filesUnlisted: !unchanged || prior?.filesUnlisted === true },
+          [pageKey]: null,
+        });
         this.log(`Files of ${key} could not be listed: ${error.code || error.message}`);
         return { outcome, provider, conversation, confirmedTurn, files: Promise.resolve({ failed: true }) };
       }
@@ -289,14 +325,16 @@ export class Capturer {
       }
     }
     let outcome = "unchanged";
-    if (!unchanged || (raw && missing.length === 0 && files.length > 0
+    if (!unchanged || prior?.filesUnlisted || (raw && missing.length === 0 && files.length > 0
       && (reason !== "import_job" || captureState.inArchive(held)))) {
       outcome = (await this.keep(base, files)) ? "stored" : "waiting";
-      await this.seen.set({ [seenKey]: contentFingerprint });
+    }
+    if (outcome !== "unchanged" || prior?.retryDiscovery) {
+      await this.seen.set({ [seenKey]: { fingerprint: contentFingerprint } });
     }
     const download = missing.length || this.downloading.has(key)
       ? this.download(tabId, key, base, files, missing, before, scope) : null;
-    return { outcome, provider, conversation, confirmedTurn, ...(reason === "import_job" && download && { files: download }) };
+    return { outcome, provider, conversation, confirmedTurn, observed, ...(reason === "import_job" && download && { files: download }) };
   }
 
   /** Puts one capture in the outbox and delivers; whether it was taken. */
@@ -335,10 +373,11 @@ export class Capturer {
       for (let work = job.startNext(); work; work = job.startNext()) {
         try {
           const { files: fetched, stopped } = await this.fetchFiles(work,
-            work.missing.filter((file) => !job.available.has(file.id)));
-          for (const file of fetched) if (file.body) job.available.set(file.id, file);
-          const complete = work.files.map((file) => job.available.get(file.id)
-            || fetched.find((f) => f.id === file.id) || file);
+            work.missing.filter((file) => !job.available.has(fileKey(file))));
+          const latest = new Map(fetched.map((file) => [fileKey(file), file]));
+          for (const [id, file] of latest) if (file.body) job.available.set(id, file);
+          const complete = work.files.map((file) => job.available.get(fileKey(file))
+            || latest.get(fileKey(file)) || file);
           let stored = false;
           for (;;) {
             await job.capturesEnded();
@@ -378,9 +417,14 @@ export class Capturer {
     const files = [];
     for (const file of listed) {
       try {
-        const answer = await this.scheduler.run(provider, () => askPage(this.chrome, tabId, {
+        const request = () => this.scheduler.run(provider, () => askPage(this.chrome, tabId, {
           type: "file", file, conversation, scope,
         }), { background, owner: tabId, before });
+        const attempt = await request().catch((error) => {
+          if (!(error instanceof PageError) || error.message !== "Failed to fetch") throw error;
+          return null;
+        });
+        const answer = !attempt || attempt.status === 408 ? await request() : attempt;
         if (answer.status === 429 || answer.status >= 500
           || (background && (answer.status === 401 || answer.status === 403 || answer.error === "provider_scope_changed"))) throw refused(answer);
         if (answer.status !== 200 || !answer.body) {

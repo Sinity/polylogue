@@ -181,6 +181,10 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
 1. **Idempotency.** The same request ID with the same content hash returns the original reply (`repeat: true`); with other content it is refused as `conflict`. The CLI makes a fresh request ID per invocation; an MCP or HTTP call without one gets an ID derived from its author, tool, operation and arguments, so a re-issued call never writes twice ([agents.md](agents.md#retries-never-write-twice)).
 2. **Author**, computed as [authorship](#authorship) describes.
 3. **Resolution.** References resolve; the selection was resolved once for the whole line ([interfaces.md](interfaces.md#steps)).
+   Page placement, edits and withdrawals refine that selection against one read
+   before writing. Retrying a committed step on the same authenticated line
+   uses the original write and receipt, even if a page name now resolves to
+   another record.
 4. **Validation:** the kind's shape, cardinality, the rubric's allowance, a stale base.
 5. **Insert** with `commit_number`. A step over many rows writes one annotation per row in one request, numbered `<request>.1`, `<request>.2`, …; a large write commits in steps under one request ID so the single writer never stalls live capture.
 6. **Reply** with the committed references, the count, the recorded author and channel, and **the undo line**: a declared `withdraw` command over the exact created revisions, passed on standard input for a bulk write. Existing annotations reused by the write get no new undo; a retry retains the original undo. Refusals carry their kind: `conflict`, `ambiguous` and `needs_all` as codes, and as typed reasons ([interfaces.md](interfaces.md#exit-codes)) `bad_value` with the kind and the shape it broke, `not_allowed_by_rubric` with the field and the part refused (the value, an abstention, a confidence or a rationale), `single_valued_bulk` with the kind and the row count, and `slot_taken` with the holders.
@@ -389,7 +393,7 @@ Every authored record in Polylogue (annotations, alternates, withdrawals, judgme
 
 ### How each channel decides
 
-The client process gathers its identity and sends it as `caller` in the request envelope: harness, session ID, tool call ID, harness pid, whether a controlling terminal is present, and the systemd unit or scope it runs in. The daemon's one function decides the author from `caller`, `via` and the hook spool, and every answer that used an identity names it under `caller`. A request whose peer process the daemon cannot inspect (it has exited, or `/proc` hides it) is refused, never recorded as the operator's command line.
+The client process gathers its identity and sends it as `caller` in the request envelope: harness, session ID, tool call ID, harness pid, whether a controlling terminal is present, and the systemd unit or scope it runs in. The daemon's one function decides the author from `caller`, `via` and the hook spool, and every answer that used an identity names it under `caller`. On Linux, requests are refused if the daemon cannot inspect the peer process. On macOS, the kernel can verify the Unix socket peer's account. The daemon user can list, search, read and check ordinary status over that socket. These calls have no attributed author or display progress and do not start model calls. Commands that require process attribution are refused.
 
 | Channel | Author |
 |---|---|

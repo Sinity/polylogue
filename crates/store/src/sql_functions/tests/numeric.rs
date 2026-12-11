@@ -222,10 +222,25 @@ fn money_stays_integer_nano_usd_and_kept_dollars_read_back_exactly() {
     assert_eq!(one("SELECT pl_saved_money('null')").unwrap(), None);
     assert_eq!(one("SELECT pl_saved_money(NULL)").unwrap(), None);
     assert!(one("SELECT pl_saved_money('1e300')").is_err());
-    assert_eq!(one("SELECT pl_rounded_quotient(5, 2)").unwrap(), Some(3));
-    assert_eq!(one("SELECT pl_rounded_quotient(-5, 2)").unwrap(), Some(-3));
-    assert_eq!(one("SELECT pl_rounded_quotient(5, 0)").unwrap(), None);
-    assert_eq!(one("SELECT pl_rounded_quotient(NULL, 2)").unwrap(), None);
+}
+
+#[test]
+fn money_average_rounds_half_away_and_ignores_unknown_amounts() {
+    let conn = Connection::open_in_memory().unwrap();
+    register(&conn).unwrap();
+    let average = |sql| conn.query_row(sql, [], |row| row.get::<_, Option<i64>>(0));
+    assert_eq!(
+        average("WITH amounts(x) AS (VALUES (2),(3),(NULL)) SELECT pl_money_avg(x) FROM amounts")
+            .unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        average("WITH amounts(x) AS (VALUES (-2),(-3),(NULL)) SELECT pl_money_avg(x) FROM amounts")
+            .unwrap(),
+        Some(-3)
+    );
+    assert_eq!(average("SELECT pl_money_avg(NULL)").unwrap(), None);
+    assert_eq!(average("SELECT pl_money_avg(5) WHERE 0").unwrap(), None);
 }
 
 #[test]

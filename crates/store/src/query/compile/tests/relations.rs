@@ -40,6 +40,95 @@ fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     rows_with(fixture, text, &opts(&[]))
 }
 
+#[test]
+fn projected_time_comparisons_keep_the_source_period() {
+    let session = "claude-code:time";
+    let early = plain(session, "claude-code:early", Role::Assistant, 1_125);
+    let late = plain(session, "claude-code:late", Role::Assistant, 1_875);
+    let mut coarse = plain(session, "claude-code:coarse", Role::Assistant, 1_000);
+    coarse.at_precision = Some(polylogue_model::Precision::Second);
+    coarse.at_until = polylogue_model::Timestamp::from_unix_seconds(2);
+    let mut unknown = plain(session, "claude-code:unknown", Role::Assistant, 0);
+    unknown.at = None;
+    unknown.at_quality = polylogue_model::TimeQuality::Unknown;
+    unknown.at_precision = None;
+    let fixture = written(vec![(
+        session_of(session),
+        vec![early, coarse, late, unknown],
+    )]);
+    for (query, expected) in [
+        (
+            "messages where at < 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at | where at < 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | fields id, stamp as recorded | where recorded < 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages where at between 1970-01-01T00:00:01.000Z and 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | where stamp between 1970-01-01T00:00:01.000Z and 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | where NOT (stamp < 1970-01-01T00:00:01.500Z) | fields id",
+            "claude-code:late",
+        ),
+        (
+            "messages where at:1970-01-01T00:00:01.125Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | where stamp:1970-01-01T00:00:01.125Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | where NOT (stamp:1970-01-01T00:00:01.125Z) | fields id",
+            "claude-code:late",
+        ),
+        (
+            "messages | fields id, at as stamp | where stamp:unknown | fields id",
+            "claude-code:unknown",
+        ),
+    ] {
+        assert_eq!(
+            rows(&fixture, query),
+            vec![json!({"id": expected})],
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn scalar_predicates_keep_their_meaning_in_saved_and_projected_reads() {
+    let fixture = fixture();
+    let options = opts(&[(
+        "saved-token-counts",
+        "sessions | fields id, input_tokens as used",
+    )]);
+    for query in [
+        "sessions where abs(input_tokens - 3) between 1 and 3 AND abs(input_tokens - 3) != 1 | sort by id | fields id",
+        "sessions | fields id, input_tokens as used | where abs(used - 3) between 1 and 3 AND abs(used - 3) != 1 | sort by id | fields id",
+        "query:saved-token-counts | where abs(used - 3) between 1 and 3 AND abs(used - 3) != 1 | sort by id | fields id",
+    ] {
+        assert_eq!(
+            rows_with(&fixture, query, &options),
+            [
+                json!({"id": "claude-code:a"}),
+                json!({"id": "claude-code:c"})
+            ],
+            "{query}"
+        );
+    }
+}
+
 fn rows_with(fixture: &WriterArchive, text: &str, options: &Options) -> Vec<Value> {
     let program = compile(text, options).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
@@ -74,6 +163,47 @@ fn groups_aggregate_original_rows_after_field_selection() {
             "sessions | fields repo as region, input_tokens as n | group by region | agg sum(n) as total | where count > 1"
         ),
         [json!({"region":"east", "count":2, "total":4, "unknown_n":0})]
+    );
+}
+
+#[test]
+fn aggregate_outputs_reject_collisions_and_keep_shared_evidence_once() {
+    for (query, column) in [
+        (
+            "sessions | group by origin | agg count() as origin",
+            "origin",
+        ),
+        (
+            "sessions | fields input_tokens as m, input_tokens as n | agg sum(m) as unknown_n, count(n)",
+            "unknown_n",
+        ),
+        (
+            "sessions | fields input_tokens as m, input_tokens as n | agg count(n), sum(m) as unknown_n",
+            "unknown_n",
+        ),
+        (
+            "sessions | fields input_tokens as n | agg sum(n) as unknown_n",
+            "unknown_n",
+        ),
+    ] {
+        let Err(error) = compile(query, &opts(&[])) else {
+            panic!("duplicate {column} accepted: {query}");
+        };
+        assert!(matches!(error, QueryError::Invalid { .. }), "{error}");
+        assert!(error.to_string().contains(column), "{error}");
+    }
+    let query = "sessions | fields input_tokens as n | agg sum(n), count(n)";
+    let plan = compile(query, &opts(&[])).unwrap();
+    assert_eq!(
+        plan.columns
+            .iter()
+            .filter(|column| column.name == "unknown_n")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows(&fixture(), query),
+        vec![json!({"sum_n":9,"count_n":3,"unknown_n":0})]
     );
 }
 

@@ -135,7 +135,7 @@ fn resume(
         .or_else(|| {
             step.cursor
                 .is_none()
-                .then(|| context.calling_session())
+                .then(|| context.invocation().calling_session())
                 .flatten()
         })
         .map(|text| {
@@ -175,7 +175,7 @@ fn resume(
                 arguments,
                 polylogue_store::user_writes::new_request_id(),
             );
-            if let Some(accepted) = context.accepted_request() {
+            if let Some(accepted) = context.invocation().accepted_request() {
                 request.deadline = accepted.deadline;
                 request.fresh = accepted.fresh;
                 request.format = accepted.format;

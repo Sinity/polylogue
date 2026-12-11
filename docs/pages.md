@@ -27,7 +27,7 @@ A page holds references, never copies of captured text. Its content is the archi
 
 ### Slot
 
-`slot` is one placed item: an annotation linked `slot_of page:<root>` (always a page's root: a write whose slot names anything else is refused, so no slot is on nothing), whose `about` link names what it holds (any reference, [references.md](references.md#forms)), with value `{parent?, position, mode: current|fixed, form?, heading?: {text, level}, query?, caption?, x?, y?, w?, h?}`. What kind of slot it is follows from its fields:
+`slot` is one placed item: an annotation linked `slot_of page:<root>` with its position and display options. It holds a heading, a live question, a placed reference, a kept result, or an empty stub. The existing annotation format stores a heading in `heading`, a live question in `query`, and a placed reference or kept result in the `about` link. A new slot takes one content source unless it is an empty stub. A stored slot with conflicting sources remains available as authored evidence. Its page shows the reason the body is unsupported, and placement queries count only unambiguous targets.
 
 | Slot | Fields | Holds | Shown as (default form) |
 |---|---|---|---|
@@ -35,7 +35,8 @@ A page holds references, never copies of captured text. Its content is the archi
 | heading | `heading` | a section title | a heading; the section is the heading and what sits under it |
 | excerpt | `about` a span, message, block, tool call output or file lines | captured text quoted exactly | a quotation with its source line and check mark |
 | embed | `about` a session, message range, tool call, attachment, saved result, figure, `url:`, `sinex:<kind>/<id>` reference or page | a thing shown in place | a card, a table, a value, a chart, a transcript range |
-| query | `query`: query text, `query:<hash>` or `query:NAME(params)`; `about` empty while live, the `result:` saved from it when saved | a live question or its fixed query cell | a table, list, count, value or chart, with its run |
+| live question | `query`: query text, `query:<hash>` or `query:NAME(params)` | a question evaluated using the reader's context | a table, list, count, value or chart |
+| kept result | `about` an exact `result:<id>` | previously kept rows, with their accepted query origin | a table, list, count, value or chart, with its run |
 | included text | `about` another annotation, a page section or a page, form `text`, its home elsewhere | text that lives elsewhere, in step with its source | text flowing in the column, its origin in the margin |
 
 - **Writing on a page** writes the note and its slot in one request; the note carries `scope page:<root>`, so the page is its home. A note written elsewhere and placed on a page is an inclusion ([page-text.md](page-text.md#inclusions)).

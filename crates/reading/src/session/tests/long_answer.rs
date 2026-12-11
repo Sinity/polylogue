@@ -151,7 +151,11 @@ impl ReadServices for Services {
         request.cursor = cursor;
         Ok(ReadyCall { request })
     }
-    fn attachment_call(&self, _: &crate::AttachmentPlace) -> Result<ReadyCall, Error> {
+    fn attachment_call(
+        &self,
+        _: &polylogue_store::Reader<'_>,
+        _: &crate::AttachmentPlace,
+    ) -> Result<ReadyCall, Error> {
         Err(Error::Internal("no attachments here".into()))
     }
     fn writer(&self) -> Option<polylogue_store::WriterSender> {

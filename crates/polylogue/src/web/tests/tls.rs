@@ -207,8 +207,10 @@ fn a_replaced_certificate_is_served_to_the_next_connection_and_a_broken_one_is_r
         problem.contains("previous certificate is still served"),
         "{problem}"
     );
+    // This exchange checks the reported TLS state. The default status budget
+    // can otherwise expire while the hosted test shard schedules this read.
     let status = format!(
-        "GET /api/v1/status HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        "GET /api/v1/status?deadline=null HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
         served.server.token
     );
     runtime.block_on(async {

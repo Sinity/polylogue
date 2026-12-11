@@ -46,6 +46,7 @@ pub struct Invocation {
     pub machine: String,
     pub authorship: Authorship,
     wake: Wake,
+    allows_model_calls: bool,
     calling_session: Option<String>,
     process_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
@@ -69,12 +70,21 @@ impl Invocation {
             machine,
             authorship,
             wake: Wake::default(),
+            allows_model_calls: true,
             calling_session: None,
             process_session: None,
             working_directory: None,
             accepted_request: None,
             parent: None,
         }
+    }
+    /// Restrict read evaluation to already available evidence.
+    pub fn with_model_calls(mut self, allows_model_calls: bool) -> Self {
+        self.allows_model_calls = allows_model_calls;
+        self
+    }
+    pub fn allows_model_calls(&self) -> bool {
+        self.allows_model_calls
     }
     pub fn with_wake(mut self, wake: Wake) -> Self {
         self.wake = wake;
@@ -87,6 +97,9 @@ impl Invocation {
     pub fn with_calling_session(mut self, session: Option<String>) -> Self {
         self.calling_session = session;
         self
+    }
+    pub fn calling_session(&self) -> Option<&str> {
+        self.calling_session.as_deref()
     }
     /// The session whose harness process runs the call, when that is not
     /// the calling session: a subagent's parent.
@@ -110,6 +123,9 @@ impl Invocation {
     ) -> Self {
         self.accepted_request = request;
         self
+    }
+    pub fn accepted_request(&self) -> Option<&command_surface::RunnableRequest> {
+        self.accepted_request.as_deref()
     }
     pub fn with_parent(mut self, parent: Option<Arc<ParentLifetime>>) -> Self {
         self.parent = parent;
@@ -148,16 +164,8 @@ impl Invocation {
 /// calling session stay out of `Debug` output and the run context.
 #[derive(Clone)]
 pub struct Context {
-    pub ran_at: Timestamp,
+    invocation: Invocation,
     pub clock: Clock,
-    pub machine: String,
-    pub authorship: Authorship,
-    wake: Wake,
-    calling_session: Option<String>,
-    process_session: Option<String>,
-    working_directory: Option<std::path::PathBuf>,
-    accepted_request: Option<Arc<command_surface::RunnableRequest>>,
-    parent: Option<Arc<ParentLifetime>>,
 }
 impl std::fmt::Debug for Context {
     fn fmt(&self, format: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -169,56 +177,18 @@ impl std::fmt::Debug for Context {
 }
 impl Context {
     pub fn standalone(invocation: Invocation, day: DaySetting) -> Self {
-        Self {
-            ran_at: invocation.at,
-            clock: Clock::new(invocation.at.into(), day),
-            machine: invocation.machine,
-            authorship: invocation.authorship,
-            wake: invocation.wake,
-            calling_session: invocation.calling_session,
-            process_session: invocation.process_session,
-            working_directory: invocation.working_directory,
-            accepted_request: invocation.accepted_request,
-            parent: invocation.parent,
-        }
+        let clock = Clock::new(invocation.at.into(), day);
+        Self { invocation, clock }
     }
-    pub fn invocation(&self) -> Invocation {
-        Invocation {
-            at: self.ran_at,
-            machine: self.machine.clone(),
-            authorship: self.authorship.clone(),
-            wake: self.wake.clone(),
-            calling_session: self.calling_session.clone(),
-            process_session: self.process_session.clone(),
-            working_directory: self.working_directory.clone(),
-            accepted_request: self.accepted_request.clone(),
-            parent: self.parent.clone(),
-        }
-    }
-    pub fn parent_lifetime(&self) -> Option<Arc<ParentLifetime>> {
-        self.parent.clone()
-    }
-    pub fn check_parent_lifetime(&self) -> polylogue_store::Result<()> {
-        self.parent.as_ref().map_or(Ok(()), |parent| parent.check())
-    }
-    pub fn calling_session(&self) -> Option<&str> {
-        self.calling_session.as_deref()
-    }
-    pub fn working_directory(&self) -> Option<&std::path::Path> {
-        self.working_directory.as_deref()
-    }
-    pub fn accepted_request(&self) -> Option<&command_surface::RunnableRequest> {
-        self.accepted_request.as_deref()
-    }
-    pub fn request(&self, id: String, write: UserWrite) -> UserRequest {
-        self.invocation().request(id, write)
+    pub fn invocation(&self) -> &Invocation {
+        &self.invocation
     }
     pub fn run_context(&self) -> RunContext {
         RunContext {
-            ran_at: self.ran_at,
+            ran_at: self.invocation.at,
             clock: self.clock.wire(),
-            machine: self.machine.clone(),
-            authorship: self.authorship.clone(),
+            machine: self.invocation.machine.clone(),
+            authorship: self.invocation.authorship.clone(),
             sinex: SinexContext::Standalone,
         }
     }

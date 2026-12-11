@@ -205,6 +205,7 @@ fn sessions(
     let context = call.context()?;
     let for_session = for_session.or_else(|| {
         context
+            .invocation()
             .calling_session()
             .and_then(|id| SessionId::parse(id).ok())
     });
@@ -244,6 +245,7 @@ fn query_brief(
         &reader,
         &call.daemon.warm,
         &call.daemon.config,
+        call.invocation.allows_model_calls(),
         |identity, near| {
             let mut ask =
                 crate::daemon::query::QueryRequest::new(query, context).ranked(identity, near);

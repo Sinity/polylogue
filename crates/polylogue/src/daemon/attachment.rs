@@ -32,7 +32,9 @@ struct Cursor {
     binding: String,
     source: CursorSource,
     offset: u64,
-    blob: polylogue_model::BlobHash,
+    // Receiving files may need their hash computed at the first byte read.
+    // Subsequent ranges always carry the verified selection's hash.
+    blob: Option<polylogue_model::BlobHash>,
 }
 
 /// Where the bytes a cursor continues come from.
@@ -56,6 +58,39 @@ impl Cursor {
             CursorSource::Inline { .. } => None,
         }
     }
+}
+
+fn seal_for(reader: &polylogue_store::Reader<'_>) -> polylogue_store::Result<CursorSeal> {
+    Ok(CursorSeal {
+        key: reader.cursor_key()?,
+        index_instance: reader.read_position()?.index_instance,
+    })
+}
+
+/// Bind an action to the exact attachment resolution shown by this read.
+pub(crate) fn first_cursor(
+    reader: &polylogue_store::Reader<'_>,
+    at: &polylogue_reading::AttachmentPlace,
+) -> polylogue_store::Result<String> {
+    let source = match &at.input {
+        Some(input) => CursorSource::Input {
+            input: input.clone(),
+        },
+        None => CursorSource::Inline {
+            message: at.message.clone(),
+            block: at.block,
+            attachment: at.attachment,
+        },
+    };
+    Ok(seal_for(reader)?.seal(
+        SEAL_DOMAIN,
+        &Cursor {
+            binding: at.binding.clone(),
+            source,
+            offset: 0,
+            blob: at.blob,
+        },
+    ))
 }
 
 /// One checked byte range of an attachment.
@@ -91,25 +126,15 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         Err(e) => return store_error(&e),
     };
     let scope = reader.scope_token();
-    let resolution = match reader.attachment(&message, block, attachment) {
-        Ok(value) => value,
-        Err(e) => return store_error(&e),
-    };
-    let seal = match (|| {
-        Ok::<_, polylogue_store::StoreError>(CursorSeal {
-            key: reader.cursor_key()?,
-            index_instance: reader.read_position()?.index_instance,
-        })
-    })() {
+    let seal = match seal_for(&reader) {
         Ok(seal) => seal,
         Err(e) => return store_error(&e),
     };
-    const STALE: &str = "the selected attachment changed; read the attachment again from its start";
-    let initial = cursor.is_none();
+    const STALE: &str = "the selected attachment changed; reopen the transcript to choose it again";
     let decoded = match cursor {
         Some(cursor) => match seal.open::<Cursor>(SEAL_DOMAIN, &cursor) {
-            Ok(decoded) if decoded.binding == resolution.binding => Some(decoded),
-            Ok(_) | Err(CursorError::Stale | CursorError::EarlierBuild) => {
+            Ok(decoded) => Some(decoded),
+            Err(CursorError::Stale | CursorError::EarlierBuild) => {
                 return error(polylogue_model::Code::StaleCursor, STALE);
             }
             Err(CursorError::Invalid | CursorError::OtherReading(_)) => {
@@ -121,6 +146,20 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         },
         None => None,
     };
+    let resolution = match reader.attachment(&message, block, attachment) {
+        Ok(value) => value,
+        Err(e) if decoded.is_some() && e.code() == polylogue_model::Code::NotFound => {
+            return error(polylogue_model::Code::StaleCursor, STALE);
+        }
+        Err(e) => return store_error(&e),
+    };
+    if decoded
+        .as_ref()
+        .is_some_and(|cursor| cursor.binding != resolution.binding)
+    {
+        return error(polylogue_model::Code::StaleCursor, STALE);
+    }
+    let initial = decoded.as_ref().is_none_or(|cursor| cursor.offset == 0);
     let inline = CursorSource::Inline {
         message,
         block,
@@ -129,7 +168,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
     if let Some(cursor) = &decoded
         && let CursorSource::Inline { .. } = &cursor.source
     {
-        if cursor.source != inline || resolution.inline_blob() != Some(cursor.blob) {
+        if cursor.source != inline || resolution.inline_blob() != cursor.blob {
             return error(
                 polylogue_model::Code::StaleCursor,
                 "the inline attachment source changed; read the attachment again from its start",
@@ -143,11 +182,11 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         }
     }
     if input.is_none()
-        && resolution.matches.is_empty()
         && resolution.inline_blob().is_some()
-        && decoded
-            .as_ref()
-            .is_none_or(|cursor| cursor.source == inline)
+        && decoded.as_ref().map_or_else(
+            || resolution.matches.is_empty(),
+            |cursor| cursor.source == inline,
+        )
     {
         return inline_page(&reader, resolution, &seal, decoded, length, inline);
     }
@@ -190,7 +229,11 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
         );
     }
     let offset = decoded.as_ref().map_or(0, |cursor| cursor.offset);
-    let blob = match decoded.as_ref().map(|cursor| cursor.blob).or(found.blob) {
+    let blob = match decoded
+        .as_ref()
+        .and_then(|cursor| cursor.blob)
+        .or(found.blob)
+    {
         Some(hash) => hash,
         None => match reader.attachment_hash(found) {
             Ok(hash) => hash,
@@ -225,7 +268,7 @@ pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
                     input: found.input.clone(),
                 },
                 offset: end,
-                blob,
+                blob: Some(blob),
             },
         )
     });
@@ -280,7 +323,8 @@ fn inline_page(
         // Initial availability requires the complete stored body, including
         // an encoded empty body. Continuations keep the same source and hash;
         // each selected range still passes the blob reader's integrity checks.
-        if cursor.is_none() || size == 0 {
+        let initial = cursor.as_ref().is_none_or(|cursor| cursor.offset == 0);
+        if initial || size == 0 {
             blobs.verify_plain::<polylogue_store::StoreError>(
                 &hashed_blobs::Hash(hash.0),
                 size,
@@ -331,11 +375,10 @@ fn inline_page(
                     binding: resolution.binding.clone(),
                     source,
                     offset: end,
-                    blob: hash,
+                    blob: Some(hash),
                 },
             )
         });
-        let initial = cursor.is_none();
         resolution.state = polylogue_store::assets::AttachmentState::Available;
         reader.check()?;
         Ok(BytePage {

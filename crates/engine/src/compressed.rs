@@ -574,8 +574,7 @@ impl Capture {
         let path = &found.path;
         let origin = read_as(found.origin);
         let compressed = is_compressed(found);
-        let mut context = self.source_read_context(path, origin.name);
-        context.facts = Some(facts);
+        let context = self.source_read_context(path, origin.name);
         if self
             .locations
             .get(path)

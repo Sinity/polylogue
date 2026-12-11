@@ -487,10 +487,13 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         .argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("no agent command"))?;
+    let boot = polylogue_store::kernel_boot_id().map_err(|error| {
+        std::io::Error::new(error.kind(), format!("host boot identity: {error}"))
+    })?;
     if let Some(parent) = config.socket.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let listener = crate::socket::with_short_path(&config.socket, crate::socket::bind)?;
+    let listener = crate::socket::bind(&config.socket)?;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(&config.cwd)
@@ -511,7 +514,7 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
         stopping: Arc::clone(&stopping),
         tracker: Tracker::new(config.protocol),
         spool: crate::live_events::PendingLines::new("registry", "host", Default::default()),
-        boot: crate::live_events::boot_id().unwrap_or_else(|| "unknown".into()),
+        boot,
         session: config
             .session_id
             .as_deref()
@@ -720,9 +723,7 @@ fn start_host(
     let (exited, notify_exit) = UnixStream::pair()?;
     let mut child = command.process_group(0).spawn()?;
     let pid = child.id();
-    let pidfd = rustix::process::Pid::from_raw(pid as i32).and_then(|pid| {
-        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
-    });
+    let pidfd = crate::live_events::pidfd(pid);
     let exited: OwnedFd = pidfd.unwrap_or_else(|| exited.into());
     // This is also the normal host reaper. On kernels without pidfds, closing
     // its pipe reports the exit to the same poll without a timed fallback.
@@ -760,8 +761,9 @@ fn wait_for_host_socket(
     exited: &std::os::fd::OwnedFd,
     until: Instant,
 ) -> std::io::Result<HostSocket> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let mut probe = true;
+    use crate::socket::Wake;
+    use std::os::fd::AsFd as _;
+    let exited = Some(exited.as_fd());
     loop {
         if Instant::now() >= until {
             return Err(std::io::Error::new(
@@ -769,36 +771,18 @@ fn wait_for_host_socket(
                 "polylogue internal host did not open its socket before the deadline",
             ));
         }
-        let mut events = [
-            PollFd::new(watch, PollFlags::IN),
-            PollFd::new(exited, PollFlags::IN),
-        ];
         // An already exited child wins over a simultaneously published socket.
-        match poll(&mut events, Some(&Timespec::default())) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        if !events[1].revents().is_empty() {
+        if matches!(watch.wait(exited, Some(Duration::ZERO))?, Wake::Woken) {
             return Ok(HostSocket::Exited);
         }
-        if !events[0].revents().is_empty() {
-            probe |= watch.changed()?;
-        }
-        if probe {
-            match crate::socket::connect(socket) {
-                Ok(stream) => return Ok(HostSocket::Listening(stream)),
-                Err(error) if crate::client::is_down(&error) => {}
-                Err(error) => return Err(error),
-            }
-            probe = false;
+        match crate::socket::connect(socket) {
+            Ok(stream) => return Ok(HostSocket::Listening(stream)),
+            Err(error) if crate::client::is_down(&error) => {}
+            Err(error) => return Err(error),
         }
         let remaining = until.saturating_duration_since(Instant::now());
-        let timeout = Timespec::try_from(remaining).map_err(std::io::Error::other)?;
-        match poll(&mut events, Some(&timeout)) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
+        if matches!(watch.wait(exited, Some(remaining))?, Wake::Woken) {
+            return Ok(HostSocket::Exited);
         }
     }
 }

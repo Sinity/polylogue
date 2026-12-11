@@ -71,6 +71,9 @@ pub(super) fn slot(
                 SlotContent::Absent { state, reason } => {
                     aside class="indicator" { (absent_line(&item.source.reference, *state, reason.as_deref())) }
                 },
+                SlotContent::Unsupported { reason } => {
+                    aside class="indicator" { "Unsupported slot: " (reason) }
+                },
             }
             p class="slot-reference" { code { (&slot.slot) } }
         } },

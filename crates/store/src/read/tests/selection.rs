@@ -20,7 +20,7 @@ fn a_first_read_cannot_see_states_separated_by_two_commits() {
         // a pause that never comes fails the test instead of waiting.
         gap.recv_timeout(std::time::Duration::from_secs(30))
             .expect("the first read paused between the index and inputs.db");
-        let probe = File::open(location.paths.inputs_db()).unwrap();
+        let probe = File::open(location.paths.archive_dir()).unwrap();
         let guarded = match probe.try_lock() {
             Ok(()) => {
                 probe.unlock().unwrap();
@@ -111,7 +111,7 @@ fn started_reads_do_not_hold_the_write_lock() {
 fn an_unused_slot_refuses_after_close_with_or_without_waiting_for_the_lock() {
     for contended in [false, true] {
         let fixture = crate::fixture::writer::WriterArchive::new();
-        let lock = File::open(fixture.archive.paths.inputs_db()).unwrap();
+        let lock = File::open(fixture.archive.paths.archive_dir()).unwrap();
         if contended {
             lock.lock().unwrap();
         }
@@ -135,7 +135,9 @@ fn an_unused_slot_refuses_after_close_with_or_without_waiting_for_the_lock() {
 #[test]
 fn an_interrupted_first_read_does_not_wait_for_the_lock() {
     let fixture = crate::fixture::writer::WriterArchive::new();
-    let lock = File::open(fixture.archive.paths.inputs_db()).unwrap();
+    // An independently opened descriptor exercises contention instead of
+    // the store's same-thread reentrancy guard.
+    let lock = File::open(fixture.archive.paths.archive_dir()).unwrap();
     lock.lock().unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();

@@ -12,12 +12,12 @@ pub(super) struct SavedQuery {
 }
 
 fn seed(operation: &Context) -> Result<BlobHash, Error> {
-    if let Some(request) = operation.accepted_request() {
+    if let Some(request) = operation.invocation().accepted_request() {
         let hash = canonical_json::canonical_hash(
             "saved-query-reading",
             &(
-                &operation.machine,
-                &operation.authorship,
+                &operation.invocation().machine,
+                &operation.invocation().authorship,
                 &request.request_id,
             ),
         )

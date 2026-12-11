@@ -9,15 +9,18 @@ use std::path::{Path, PathBuf};
 /// The terminal this process talks to (`pts-3`), from the first standard
 /// stream that is one.
 fn terminal() -> Option<String> {
+    let mut path = [0u8; libc::PATH_MAX as usize];
     for fd in [2, 0, 1] {
-        let Ok(target) = fs::read_link(format!("/proc/self/fd/{fd}")) else {
+        // SAFETY: the buffer is writable and its size is supplied to ttyname_r.
+        #[allow(unsafe_code)]
+        if unsafe { libc::ttyname_r(fd, path.as_mut_ptr().cast(), path.len()) } != 0 {
             continue;
-        };
-        let t = target.to_string_lossy();
-        if let Some(rest) = t.strip_prefix("/dev/")
-            && (rest.starts_with("pts/") || rest.starts_with("tty"))
+        }
+        if let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&path)
+            && let Ok(name) = name.to_str()
+            && let Some(device) = name.strip_prefix("/dev/")
         {
-            return Some(rest.replace('/', "-"));
+            return Some(device.replace('/', "-"));
         }
     }
     None

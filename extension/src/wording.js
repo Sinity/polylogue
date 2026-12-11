@@ -39,8 +39,12 @@
       case states.HOST_DID_NOT_ANSWER:
         return said("bad", "Polylogue did not answer", lastOrFailureLine);
       case states.IN_ARCHIVE:
-      case states.IN_ARCHIVE_FILES_DOWNLOADING:
+        if (page.rendered_turns) return said("warn", "Rendered turns archived", lastOrFailureLine);
         return said(failed ? "warn" : "ok", `In the archive: ${page.messages} message${page.messages === 1 ? "" : "s"}`, lastOrFailureLine);
+      case states.IN_ARCHIVE_FILES_DOWNLOADING:
+        return said("warn", "Conversation archived; attachment downloads pending", lastOrFailureLine);
+      case states.IN_ARCHIVE_FILES_MISSING:
+        return said("warn", "Conversation archived; attachment bytes missing", lastOrFailureLine);
       case states.STORED_BEING_READ:
         return said(failed ? "warn" : "ok", "Stored; Polylogue is reading it", lastOrFailureLine);
       case states.STORED_DAEMON_NOT_ANSWERING:

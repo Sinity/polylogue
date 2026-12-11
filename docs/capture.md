@@ -101,6 +101,8 @@ Ignored, in the Codex home and in its SQLite home alike: `logs_*.sqlite` and `lo
 
 **Grok CLI** (root `~/.grok`): every file of each session directory `sessions/<cwd>/<id>/` (`chat_history.jsonl`, `updates.jsonl`, `events.jsonl`, `rewind_points.jsonl`, `usage.json`, `summary.json`, `signals.json`, `tool_definitions.json`, `prompt_context.json`, `resources_state.json`, `plan_mode.json`, `subagents/*/*.json`, `recap_requests/*.json`, `goal/*.md`, `terminal/*.log`); `sessions/*/prompt_history.jsonl`; `memory-v2/**` (Markdown, and SQLite as rows); `memtrace/**`; `worktrees.db` as rows. Rewind points are branch events, subagents are linked sessions, terminal logs are tool-output sidecars. Ignored: auth files, program and plugin directories, caches, docs, lock files.
 
+The opening `type` field identifies a Grok CLI `chat_history.jsonl` even when its value names a future record kind. A known record also establishes the format when earlier lines are malformed or its `type` field appears after its body. The history is stored in full. Malformed lines are counted as unreadable, and unknown record kinds are counted as skipped.
+
 **`llm` CLI** (`~/.config/io.datasette.llm/logs.db`, as rows): `conversations` names sessions. `responses` supplies the recorded system text, prompt and reply in response ID order, with the response time, model, duration and token counts when present. Request and response JSON and other tables, including attachments, fragments and tool data, remain in the captured rows.
 
 **Direct provider API calls** (origin `direct-llm-api`; root `$SINNIX_LLM_CAPTURE_DIR`, default `~/.local/state/sinnix-llm`): the `sinnix-llm` client's daily capture files, `*.jsonl`, sinnix-capture-v1 records with the call in `payload`. Ignored: the capture writer's `*-index.jsonl`, `*.hw`, `*.seq` and `*.lock`. The client writes one record before it sends a request (`phase: request`, with the serialized body) and one with what came back (`phase: result`: HTTP status, completeness, transport error, the complete or partial body); a retry repeats the call's `call_id` with the next `attempt`. Anthropic Messages, OpenAI Responses and OpenAI Decisions are read; a call to another endpoint is an unreadable record.
@@ -354,7 +356,9 @@ AI Studio chunk times belong to the chunks. The Drive listing's file time is fil
 
 ## Capture status
 
-`polylogue status` (CLI, MCP, HTTP and web) says whether everything is being captured, in one place. Its capture section holds:
+`polylogue status` (CLI, MCP, HTTP and web) reports the source observations it can substantiate. Its acquisition report is separate from the archive and index totals. A walk reports its roots, timestamp and accessible, absent, unavailable and incomplete scopes. Its discovery counts reflect matching files seen on the walk. The Drive collector reports whether a credential is missing and how many revision bodies Drive declined to serve in its recorded scope. Missing or unreadable observation state is explicit. None of these observations is a provider-wide inventory.
+
+The capture status design also includes:
 - **per origin:** state (`live`, `not authorized`, `no parser yet`), newest input time, input and session counts, and refusals;
 - **per root:** the file classes with their reasons and counts, from the last file walk;
 - **side files:** per origin and kind, linked to their sessions or not;
@@ -364,4 +368,4 @@ AI Studio chunk times belong to the chunks. The Drive listing's file time is fil
 - **imports:** packages imported and paths refused by the last import;
 - **field accounting:** `unused` paths per origin and parser version ([archive.md](archive.md#parsing)).
 
-Its figures and verdicts use the shared status format of [command-surface](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md); the rest of status is in [operations.md](operations.md#status). The health report raises an item for every non-empty `unrecognized` class, every refusal, every unwired hook event, and every origin silent for longer than its own usual gap. Status is computed on request from stored facts; nothing is checked on a schedule.
+Its figures and verdicts use the shared status format of [command-surface](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md); the rest of status is in [operations.md](operations.md#status). The health report raises an item for every non-empty `unrecognized` class, every refusal, every unwired hook event, and every origin silent for longer than its own usual gap. Status reads the latest daemon observations. A status request does not initiate a filesystem walk or contact a provider.
