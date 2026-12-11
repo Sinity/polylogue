@@ -601,28 +601,72 @@ impl Client {
         })
     }
 }
+#[cfg(not(target_os = "macos"))]
+fn host_identity() -> Result<Identity, Error> {
+    let read_line = |path: &str| -> Result<String, Error> {
+        let value = std::fs::read_to_string(path).map_err(|source| Error::File {
+            path: path.into(),
+            source,
+        })?;
+        if value.trim().is_empty() {
+            return Err(Error::Invalid(format!("identity file {path} is empty")));
+        }
+        Ok(value.trim().into())
+    };
+    Ok(Identity {
+        machine: read_line("/etc/machine-id")?,
+        host: read_line("/proc/sys/kernel/hostname")?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn host_identity() -> Result<Identity, Error> {
+    let mut bytes = [0; 16];
+    let timeout = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // gethostuuid writes a UUID into the 16-byte output buffer.
+    if unsafe { libc::gethostuuid(bytes.as_mut_ptr(), &timeout) } != 0 {
+        return Err(Error::Invalid(format!(
+            "cannot read the machine UUID: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let machine = uuid::Uuid::from_bytes(bytes);
+    if machine.is_nil() {
+        return Err(Error::Invalid("the machine UUID is empty".into()));
+    }
+    let mut hostname = [0_u8; 256];
+    // Darwin permits at most 255 hostname bytes, plus the terminating NUL.
+    if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } != 0 {
+        return Err(Error::Invalid(format!(
+            "cannot read the hostname: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let host = std::ffi::CStr::from_bytes_until_nul(&hostname)
+        .ok()
+        .and_then(|name| name.to_str().ok())
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| Error::Invalid("the hostname is empty or invalid UTF-8".into()))?;
+    Ok(Identity {
+        machine: machine.simple().to_string(),
+        host: host.into(),
+    })
+}
+
 impl Startup {
     /// Adds what only the daemon and the commands that run the engine in
     /// this process need: the machine identity, the HTTP listener and its
     /// token, the archive mode from `sinex.toml` and the outlets in
     /// `notices.toml`.
     pub fn extend(client: Client, process: &ProcessInputs) -> Result<Self, Error> {
-        let identity = process.identity.clone().map(Ok).unwrap_or_else(|| {
-            let read_line = |path: &str| -> Result<String, Error> {
-                let value = std::fs::read_to_string(path).map_err(|source| Error::File {
-                    path: path.into(),
-                    source,
-                })?;
-                if value.trim().is_empty() {
-                    return Err(Error::Invalid(format!("identity file {path} is empty")));
-                }
-                Ok(value.trim().into())
-            };
-            Ok(Identity {
-                machine: read_line("/etc/machine-id")?,
-                host: read_line("/proc/sys/kernel/hostname")?,
-            })
-        })?;
+        let identity = process
+            .identity
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(host_identity)?;
         let workers = process
             .allowance
             .worker_limit(None)

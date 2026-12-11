@@ -745,3 +745,14 @@ fn price_overrides_replace_rows_and_a_malformed_file_names_its_line_and_field() 
         "{error}"
     );
 }
+#[cfg(target_os = "macos")]
+#[test]
+fn native_host_identity_is_stable() {
+    let first = super::host_identity().expect("native host identity");
+    let second = super::host_identity().expect("native host identity");
+    let uuid = uuid::Uuid::parse_str(&first.machine).expect("machine UUID");
+    assert!(!uuid.is_nil());
+    assert!(!first.host.trim().is_empty());
+    assert_eq!(first.machine, second.machine);
+    assert_eq!(first.host, second.host);
+}
