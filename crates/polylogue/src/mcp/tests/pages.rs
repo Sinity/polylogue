@@ -264,6 +264,59 @@ fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
     assert!(!history.contains_key("multi-1"));
 }
 
+#[test]
+fn ordinary_save_rejects_an_alternative_population_under_the_same_intent() {
+    use polylogue_model::user::UserWrite;
+
+    let save = json!({"verb":"save"});
+    let kept = |name: &str| {
+        let pages = Pages::start();
+        pages.write(
+            name,
+            &format!("page:{name}"),
+            json!({"verb":"note","as":"page","text":name}),
+        );
+        pages.call(Tool::Write, "keep-pages", "pages", save.clone());
+        let rows = pages.rows("read-kept", "result:keep-pages-1");
+        assert_eq!(rows[0]["name"], name);
+        (recorded(&pages), rows)
+    };
+    let (original, expected_rows) = kept("first-board");
+    let (different, _) = kept("second-board");
+    let child = "keep-pages-1";
+    let mut altered = original[child].clone();
+    let (UserWrite::Save(body), UserWrite::Save(different_body)) =
+        (&mut altered.request.write, &different[child].request.write)
+    else {
+        panic!("the ordinary Save step must have a Save receipt");
+    };
+    body.rows_json.clone_from(&different_body.rows_json);
+    assert_eq!(
+        altered.request.write.intent(),
+        original[child].request.write.intent()
+    );
+
+    let target = Pages::start();
+    let writer = target.daemon.daemon.writer();
+    let restore = |request: &PreparedRequest| writer.archive().restore_authored(request.clone());
+    restore(&original["keep-pages"]).unwrap();
+    assert!(matches!(
+        restore(&altered),
+        Err(polylogue_store::StoreError::Conflict(_))
+    ));
+    assert!(!recorded(&target).contains_key(child));
+    restore(&original[child]).unwrap();
+    let (_, repeated) = target.call(Tool::Write, "keep-pages", "pages", save);
+    assert_eq!(
+        repeated["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
+        true
+    );
+    assert_eq!(
+        target.rows("read-restored", "result:keep-pages-1"),
+        expected_rows
+    );
+}
+
 struct Pages {
     daemon: test_daemon::TestDaemon,
 }
