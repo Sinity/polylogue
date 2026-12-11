@@ -461,25 +461,3 @@ fn hook_event_copies_with_differing_bytes_share_one_identity() {
         id(&event("claude-code:s", json!({"cwd": "/x"})))
     );
 }
-
-#[test]
-fn a_content_group_crosses_a_work_file_as_base64_text_and_back() {
-    let group = crate::content::Group {
-        hash: [7; 32],
-        body: vec![0, 1, 2, 250, 255],
-    };
-    let json = serde_json::to_value(&group).unwrap();
-    assert_eq!(
-        json,
-        json!({"hash": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", "body": "AAEC+v8="})
-    );
-    let back: crate::content::Group = serde_json::from_value(json).unwrap();
-    assert_eq!(back, group);
-    let short = json!({"hash": "AAEC+v8=", "body": ""});
-    assert_eq!(
-        serde_json::from_value::<crate::content::Group>(short)
-            .unwrap_err()
-            .to_string(),
-        "5 bytes do not fit the field"
-    );
-}

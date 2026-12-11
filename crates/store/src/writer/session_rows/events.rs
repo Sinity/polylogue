@@ -198,7 +198,14 @@ macro_rules! row_columns {
 }
 macro_rules! row_tables {
     () => {
-        "event e JOIN input_key i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk"
+        row_tables!("")
+    };
+    ($index:literal) => {
+        concat!(
+            "event e",
+            $index,
+            " JOIN input_key i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk"
+        )
     };
 }
 /// The statements on event rows: a condition on `e` follows.
@@ -334,7 +341,11 @@ fn stated_each(
         let mut query = conn.prepare_cached(&format!(
             "SELECT {}, e.stated_id IS NULL FROM {} WHERE {ROWS_WITH_KEYS}{own}",
             row_columns!(),
-            row_tables!(),
+            if source.is_some() {
+                row_tables!(" NOT INDEXED")
+            } else {
+                row_tables!()
+            },
         ))?;
         let keys = serde_json::to_string(&rows)?;
         let mut rows = match source {
@@ -355,7 +366,9 @@ fn stated_each(
         statements(
             conn,
             &format!(
-                "SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER} AND e.input_pk=?2 AND e.source_chain=?3"
+                "SELECT {} FROM {} WHERE {ROWS_STATED_UNDER} AND e.input_pk=?2 AND e.source_chain=?3",
+                row_columns!(),
+                row_tables!(" INDEXED BY event_stated_id"),
             ),
             params![list, input, chain],
             &mut others,

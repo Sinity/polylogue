@@ -213,7 +213,14 @@ macro_rules! row_columns {
 }
 macro_rules! row_tables {
     () => {
-        "message m JOIN input_key i ON i.pk=m.input_pk JOIN session s ON s.pk=m.session_pk"
+        row_tables!("")
+    };
+    ($index:literal) => {
+        concat!(
+            "message m",
+            $index,
+            " JOIN input_key i ON i.pk=m.input_pk JOIN session s ON s.pk=m.session_pk"
+        )
     };
 }
 /// The statements on message rows: a condition on `m` follows.
@@ -342,11 +349,21 @@ fn stated_each_in(
         ),
         None => ("", "", &[&list]),
     };
+    // The part's ID list drives the read. A source-index scan would visit
+    // the entire chain once for each part of its replacement.
+    let (shown_tables, stated_tables) = if source.is_some() {
+        (
+            row_tables!(" INDEXED BY message_id"),
+            row_tables!(" INDEXED BY message_stated_id"),
+        )
+    } else {
+        (row_tables!(), row_tables!())
+    };
     {
         let mut query = conn.prepare_cached(&format!(
             "SELECT {}, m.stated_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}{on_row}",
             row_columns!(),
-            row_tables!(),
+            shown_tables,
         ))?;
         let mut rows = query.query(values)?;
         while let Some(row) = rows.next()? {
@@ -361,7 +378,10 @@ fn stated_each_in(
     let mut others = Vec::new();
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}{on_row}"),
+        &format!(
+            "SELECT {} FROM {stated_tables} WHERE {ROWS_STATED_UNDER}{on_row}",
+            row_columns!()
+        ),
         values,
         &mut others,
     )?;
