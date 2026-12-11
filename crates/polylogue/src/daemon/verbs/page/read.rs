@@ -149,11 +149,12 @@ pub(crate) fn read(
         printed(&shown),
         &request.options,
         request.format,
-        &context.authorship,
+        &context.invocation().authorship,
         context
+            .invocation()
             .working_directory()
             .map(|path| path.as_os_str().as_encoded_bytes()),
-        context.calling_session(),
+        context.invocation().calling_session(),
         context.cursor_versions(),
     ));
     let cut = BlobHash::of(
@@ -164,7 +165,9 @@ pub(crate) fn read(
         .as_deref()
         .map(|cursor| PagePlace::open(cursor, &seal, &input, cut))
         .transpose()?;
-    let at = cursor.as_ref().map_or(context.ran_at, |cursor| cursor.at);
+    let at = cursor
+        .as_ref()
+        .map_or(context.invocation().at, |cursor| cursor.at);
     let clock = Clock::new(at.into(), context.clock.day.clone());
     let evaluation = Arc::new(context.rerun_clock(clock).map_err(Failure::from)?);
     let snapshot = ReadPageSnapshot {
@@ -244,9 +247,10 @@ pub(crate) fn read(
     }
     let services = crate::daemon::verbs::read::LineReads {
         daemon: call.daemon,
-        accepted: context.accepted_request(),
+        accepted: context.invocation().accepted_request(),
     };
     let deadline = context
+        .invocation()
         .accepted_request()
         .map_or(Default::default(), |r| r.deadline);
     let continue_at = |place: &ItemPlace, direction| {

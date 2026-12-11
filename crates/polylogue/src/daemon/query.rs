@@ -211,16 +211,18 @@ pub(crate) fn execution_options(
         page_size: ask.page_size,
         random_seed: Some(seed),
         embeddings: ask.embeddings,
-        self_session: ask
-            .session
-            .clone()
-            .or_else(|| ask.context.calling_session().map(str::to_owned)),
+        self_session: ask.session.clone().or_else(|| {
+            ask.context
+                .invocation()
+                .calling_session()
+                .map(str::to_owned)
+        }),
         here: ask
             .context
             .working_directory()
             .map(|cwd| super::here::scope(cwd, reader))
             .transpose()?,
-        seen_marks_of: Some(ask.context.authorship.author.to_string()),
+        seen_marks_of: Some(ask.context.invocation().authorship.author.to_string()),
         saved: Default::default(),
         saved_results: Default::default(),
         fields: ask.fields.to_vec(),

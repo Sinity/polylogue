@@ -6,6 +6,7 @@ use polylogue_model::{Reference, RunId, query_objects::*};
 
 fn accepted(operation: &crate::operation::Context) -> Result<Option<serde_json::Value>, Error> {
     operation
+        .invocation()
         .accepted_request()
         .map(serde_json::to_value)
         .transpose()
@@ -86,10 +87,10 @@ fn execute<T>(
     let begin = QueryRun {
         id: id.clone(),
         query_id: None,
-        at: operation.ran_at,
+        at: operation.invocation().at,
         read_position: positions.clone(),
-        machine: operation.machine.clone(),
-        authorship: operation.authorship.clone(),
+        machine: operation.invocation().machine.clone(),
+        authorship: operation.invocation().authorship.clone(),
         binding: RunBinding::OriginalObject {
             execution: Box::new(binding),
         },
@@ -101,7 +102,7 @@ fn execute<T>(
     scope.check()?;
     crate::execution::record(
         &writer,
-        operation.parent_lifetime(),
+        operation.invocation().parent_lifetime(),
         None,
         begin,
         hash,
@@ -113,11 +114,11 @@ fn execute<T>(
             let snapshot = ReadSnapshot {
                 query: run_reference.clone(),
                 query_text: reference.to_string(),
-                ran_at: operation.ran_at,
+                ran_at: operation.invocation().at,
                 read_position: positions,
                 missing: services.missing(reader)?,
                 enabled_alternates: vec![],
-                author: operation.authorship.author.clone(),
+                author: operation.invocation().authorship.author.clone(),
                 notes: vec![],
                 incomplete: vec![],
             };

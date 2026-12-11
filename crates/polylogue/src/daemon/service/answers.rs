@@ -231,12 +231,12 @@ pub(crate) fn context(
             Ok(None)
         } else {
             let settings = reader
-                .settings_snapshot(&operation.machine)
+                .settings_snapshot(&operation.invocation().machine)
                 .map_err(|error| Box::new(store_error(&error)))?;
             super::super::query::ranking_provider(
                 &settings,
                 &d.config,
-                operation.allows_model_calls(),
+                operation.invocation().allows_model_calls(),
             )
         };
         let near =
@@ -602,6 +602,7 @@ pub(crate) fn query_targets_in(
                 ranking_identity,
             )?;
             let accepted = operation
+                .invocation()
                 .accepted_request()
                 .map(serde_json::to_value)
                 .transpose()
@@ -619,20 +620,20 @@ pub(crate) fn query_targets_in(
             let run = QueryRun {
                 id: polylogue_reading::operation::new_run_id(),
                 query_id: Some(selection.query_id()),
-                at: operation.ran_at,
+                at: operation.invocation().at,
                 read_position: reader.read_position()?,
-                machine: operation.machine.clone(),
-                authorship: operation.authorship.clone(),
+                machine: operation.invocation().machine.clone(),
+                authorship: operation.invocation().authorship.clone(),
                 binding: RunBinding::Original {
                     execution: Box::new(binding),
                 },
             };
             let hash = run.binding_hash().map_err(Failure::internal)?;
             let writes = &d.writer();
-            operation.check_parent_lifetime()?;
+            operation.invocation().check_parent_lifetime()?;
             polylogue_reading::execution::record(
                 writes,
-                operation.parent_lifetime(),
+                operation.invocation().parent_lifetime(),
                 Some(object),
                 run,
                 hash,

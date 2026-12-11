@@ -130,7 +130,7 @@ pub(crate) fn resumable(
         &serde_json::json!([
             cwd,
             caller,
-            context.authorship.author,
+            context.invocation().authorship.author,
             options.here,
             reader.index_identity()?,
             reader.lineage_version()?,

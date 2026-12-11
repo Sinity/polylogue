@@ -104,7 +104,10 @@ pub(super) fn bind_seen(
         let targets: Vec<_> = owners.iter().cloned().map(Reference::Session).collect();
         let mut marks = std::collections::HashMap::new();
         if bound.from_seen {
-            for mark in reader.seen_marks(&operation.authorship.author.to_string(), &targets)? {
+            for mark in reader.seen_marks(
+                &operation.invocation().authorship.author.to_string(),
+                &targets,
+            )? {
                 if marks.insert(mark.target.clone(), mark.item).is_some() {
                     return Err(Error::conflict(format!(
                         "multiple current seen marks for {}",

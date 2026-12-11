@@ -1272,7 +1272,9 @@ fn takeover_prompt_times_match_records() {
     )
     .unwrap();
     let context = std::sync::Arc::new(polylogue_reading::operation::Context::standalone(
-        fixture_context(Timestamp::parse_rfc3339("2030-01-01T12:00:00Z").unwrap()).invocation(),
+        fixture_context(Timestamp::parse_rfc3339("2030-01-01T12:00:00Z").unwrap())
+            .invocation()
+            .clone(),
         day,
     ));
     let prepared = brief_of(

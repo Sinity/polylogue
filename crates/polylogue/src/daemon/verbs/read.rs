@@ -222,7 +222,7 @@ pub(crate) fn page(
         .map_err(|error| failure(error, &request))?;
     let services = &LineReads {
         daemon: call.daemon,
-        accepted: context.accepted_request(),
+        accepted: context.invocation().accepted_request(),
     };
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
         .map_err(|error| failure(error, &request))?;

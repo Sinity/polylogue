@@ -89,10 +89,10 @@ impl<'a> RecordedQuery<'a> {
         let run = QueryRun {
             id: polylogue_reading::operation::new_run_id(),
             query_id: Some(object.id),
-            at: ask.context.ran_at,
+            at: ask.context.invocation().at,
             read_position,
-            machine: ask.context.machine.clone(),
-            authorship: ask.context.authorship.clone(),
+            machine: ask.context.invocation().machine.clone(),
+            authorship: ask.context.invocation().authorship.clone(),
             binding: RunBinding::Original {
                 execution: Box::new(binding),
             },
@@ -122,11 +122,11 @@ impl<'a> RecordedQuery<'a> {
         let writer = &self.daemon.writer();
         let context = self.context;
         let hash = self.run.binding_hash().map_err(Failure::internal)?;
-        context.check_parent_lifetime()?;
+        context.invocation().check_parent_lifetime()?;
         writer.archive().begin_query_run(
             Some(self.object),
             self.run.clone(),
-            context.parent_lifetime(),
+            context.invocation().parent_lifetime(),
         )?;
         Ok(StartedQuery {
             daemon: self.daemon,

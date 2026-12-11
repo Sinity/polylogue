@@ -285,7 +285,7 @@ pub(super) fn figures(
     let tags: Vec<String> = super::layout_facts::annotations(
         reader,
         &polylogue_model::Reference::Session(session.clone()),
-        operation.ran_at,
+        operation.invocation().at,
         options.annotation_at(),
     )?
     .into_iter()
@@ -473,7 +473,7 @@ impl SessionReading {
                 layout_facts::annotations(
                     reader,
                     &Reference::Session(read_session.id.clone()),
-                    operation.ran_at,
+                    operation.invocation().at,
                     options.annotation_at(),
                 )?
             } else {
@@ -789,7 +789,7 @@ pub(super) fn stream(
             services,
             &shown,
             &window.entries,
-            operation.ran_at,
+            operation.invocation().at,
             &mut cache,
             true,
         )?;

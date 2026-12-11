@@ -540,7 +540,7 @@ pub(super) fn page(
     };
     let snapshot = ReadPageSnapshot {
         query: target.clone(),
-        ran_at: operation.ran_at,
+        ran_at: operation.invocation().at,
         read_position: reader.read_position()?,
         missing: services.missing(reader)?,
         incomplete: Vec::new(),
