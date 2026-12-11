@@ -24,8 +24,12 @@ fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
                 "{\"type\":\"user\",\"content\":\"ordinary question\"}\n".to_owned(),
             ),
             (
+                "future",
+                "{\"type\":\"future_event\",\"content\":\"future evidence\"}\n".to_owned(),
+            ),
+            (
                 "foreign",
-                "{\"type\":\"configuration\",\"content\":\"not a turn\"}\n".to_owned(),
+                "{\"category\":\"configuration\",\"content\":\"not a turn\"}\n".to_owned(),
             ),
         ];
         let paths: Vec<_> = files
@@ -53,11 +57,23 @@ fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
                 )
                 .unwrap();
             assert_eq!(report.refused.len(), 1, "{report:?}");
-            assert_eq!(report.refused[0].path, paths[3]);
+            assert_eq!(report.refused[0].path, paths[4]);
+            assert!(report.imported.contains(&paths[3]), "{report:?}");
             assert!(report.work.errors.is_empty(), "{report:?}");
-            assert_eq!(report.record_outcomes.len(), 1, "{report:?}");
-            assert_eq!(report.record_outcomes[0].path, paths[0]);
-            assert_eq!(report.record_outcomes[0].records.counts.unreadable, 1);
+            assert_eq!(report.record_outcomes.len(), 2, "{report:?}");
+            let outcome = |path: &std::path::Path| {
+                &report
+                    .record_outcomes
+                    .iter()
+                    .find(|row| row.path == path)
+                    .unwrap()
+                    .records
+            };
+            assert_eq!(outcome(&paths[0]).counts.unreadable, 1);
+            assert_eq!(
+                outcome(&paths[3]).skipped_reasons["future_event: record type future_event"],
+                1
+            );
         }
 
         let reader = e.reads.reader().unwrap();
@@ -74,16 +90,17 @@ fn grok_history_admission_uses_valid_records_beyond_the_first_line_and_field() {
         assert_eq!(
             reader
                 .query(
-                    "SELECT p.used, p.unreadable FROM parse_state p
+                    "SELECT p.used, p.skipped, p.unreadable FROM parse_state p
                      JOIN input_key i ON p.input_pk=i.pk
-                     WHERE i.origin='grok-cli' ORDER BY p.unreadable",
+                     WHERE i.origin='grok-cli' ORDER BY p.used, p.unreadable",
                     &[],
                 )
                 .unwrap(),
             [
-                json!({"used":1,"unreadable":0}),
-                json!({"used":1,"unreadable":0}),
-                json!({"used":1,"unreadable":1}),
+                json!({"used":0,"skipped":1,"unreadable":0}),
+                json!({"used":1,"skipped":0,"unreadable":0}),
+                json!({"used":1,"skipped":0,"unreadable":0}),
+                json!({"used":1,"skipped":0,"unreadable":1}),
             ]
         );
     }

@@ -630,13 +630,16 @@ impl OriginSpec {
     ) -> std::io::Result<bool> {
         use crate::document::rewind_past_byte_order_mark;
 
+        if (self.recognize)(path, head) {
+            return Ok(true);
+        }
         if let Some(recognize) = self.recognize_lines {
             rewind_past_byte_order_mark(file)?;
             let accepted = recognize(path, &mut std::io::BufReader::new(&mut *file));
             rewind_past_byte_order_mark(file)?;
             accepted
         } else {
-            Ok((self.recognize)(path, head))
+            Ok(false)
         }
     }
 
@@ -901,6 +904,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: "grok-cli",
         parts: parts!(crate::grok_cli::PART),
         locations: crate::grok_cli::LOCATIONS,
+        recognize: crate::grok_cli::recognize,
         recognize_lines: Some(crate::grok_cli::recognize_lines),
         open: crate::grok_cli::open,
         ..LIVE

@@ -101,7 +101,7 @@ Ignored, in the Codex home and in its SQLite home alike: `logs_*.sqlite` and `lo
 
 **Grok CLI** (root `~/.grok`): every file of each session directory `sessions/<cwd>/<id>/` (`chat_history.jsonl`, `updates.jsonl`, `events.jsonl`, `rewind_points.jsonl`, `usage.json`, `summary.json`, `signals.json`, `tool_definitions.json`, `prompt_context.json`, `resources_state.json`, `plan_mode.json`, `subagents/*/*.json`, `recap_requests/*.json`, `goal/*.md`, `terminal/*.log`); `sessions/*/prompt_history.jsonl`; `memory-v2/**` (Markdown, and SQLite as rows); `memtrace/**`; `worktrees.db` as rows. Rewind points are branch events, subagents are linked sessions, terminal logs are tool-output sidecars. Ignored: auth files, program and plugin directories, caches, docs, lock files.
 
-A known record establishes the format of a Grok CLI `chat_history.jsonl`, even if earlier lines are malformed or its `type` field appears after its body. Once admitted, the history is stored in full and malformed lines are counted as unreadable.
+The opening `type` field identifies a Grok CLI `chat_history.jsonl` even when its value names a future record kind. A known record also establishes the format when earlier lines are malformed or its `type` field appears after its body. The history is stored in full. Malformed lines are counted as unreadable, and unknown record kinds are counted as skipped.
 
 **`llm` CLI** (`~/.config/io.datasette.llm/logs.db`, as rows): `conversations` names sessions. `responses` supplies the recorded system text, prompt and reply in response ID order, with the response time, model, duration and token counts when present. Request and response JSON and other tables, including attachments, fragments and tool data, remain in the captured rows.
 

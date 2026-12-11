@@ -14,7 +14,7 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 1);
 
-use crate::document::{session_id, text_of};
+use crate::document::{Head, first_key, session_id, text_of};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use crate::lines::Record;
@@ -57,6 +57,11 @@ impl HistoryFilePlace {
             });
         Some(Self { session, cwd })
     }
+}
+
+pub(crate) fn recognize(path: &Path, head: &Head<'_>) -> bool {
+    // A history with this prefix can start with a future record type.
+    HistoryFilePlace::from_path(path).is_some() && first_key(head.bytes) == Some("type")
 }
 
 pub(crate) fn recognize_lines(path: &Path, reader: &mut dyn BufRead) -> io::Result<bool> {
