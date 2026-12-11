@@ -493,7 +493,7 @@ pub(crate) fn scan_with_known(
                     Ok(false) => (
                         Class::Declined,
                         pattern.to_owned(),
-                        Some(format!("not a {} file by its first bytes", origin.name)),
+                        Some(format!("content does not match the {} format", origin.name)),
                     ),
                     Err(error) => {
                         scan.unreadable.push(path.clone());
@@ -502,12 +502,12 @@ pub(crate) fn scan_with_known(
                                 path.display(),
                                 &crate::EngineError::from(error),
                             )
-                            .doing("reading its first bytes"),
+                            .doing("checking its format"),
                         );
                         (
                             Class::Declined,
                             pattern.to_owned(),
-                            Some("its first bytes could not be read".to_owned()),
+                            Some("could not read the input to identify its format".to_owned()),
                         )
                     }
                 }

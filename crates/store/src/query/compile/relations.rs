@@ -21,6 +21,8 @@ pub(super) struct Relation {
     pub open_fields: bool,
     /// Simple projections retain the source field of measures with evidence.
     projected_measures: std::collections::BTreeMap<String, String>,
+    /// Source row and field behind a projected timestamp.
+    projected_times: std::collections::BTreeMap<String, (RowSource, String)>,
     /// The step holding the rows, once a stage has read them.
     step: Option<String>,
 }
@@ -44,8 +46,24 @@ impl Relation {
             sources,
             open_fields,
             projected_measures: Default::default(),
+            projected_times: Default::default(),
             step: None,
         }
+    }
+    fn time_source(&self, name: &str) -> Option<(RowSource, String)> {
+        if self.program.column_slots.contains_key(name) {
+            let evidence = self.projected_times.get(name)?;
+            return self.sources.contains(&evidence.0).then(|| evidence.clone());
+        }
+        self.sources
+            .iter()
+            .rev()
+            .filter(|source| self.open_fields || source.prefix.starts_with("match."))
+            .find_map(|source| {
+                let field = name.strip_prefix(&source.prefix)?;
+                fields::stored_time(source.unit, field, &Aliases::plain())?;
+                Some((source.clone(), field.to_owned()))
+            })
     }
     fn measure_field<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         let [source] = self.sources.as_slice() else {
@@ -176,6 +194,7 @@ struct RelationOutput {
     sources: Vec<RowSource>,
     time_text_columns: std::collections::BTreeSet<String>,
     projected_measures: std::collections::BTreeMap<String, String>,
+    projected_times: std::collections::BTreeMap<String, (RowSource, String)>,
 }
 
 impl RelationOutput {
@@ -186,6 +205,7 @@ impl RelationOutput {
             sources: relation.sources.clone(),
             time_text_columns: relation.program.time_text_columns.clone(),
             projected_measures: relation.projected_measures.clone(),
+            projected_times: relation.projected_times.clone(),
         }
     }
     fn install(self, relation: &mut Relation) {
@@ -194,6 +214,7 @@ impl RelationOutput {
         relation.sources = self.sources;
         relation.program.time_text_columns = self.time_text_columns;
         relation.projected_measures = self.projected_measures;
+        relation.projected_times = self.projected_times;
     }
 }
 
@@ -445,6 +466,7 @@ impl<'a> Compiler<'a> {
                     }
                     self.fuse_pending(pending, &mut relation)?;
                     relation.projected_measures.clear();
+                    relation.projected_times.clear();
                 }
                 (TransformSpanKind::PerGroup, [group, then]) => {
                     let TransformKind::Group { keys } = &group.kind else {
@@ -569,7 +591,13 @@ impl<'a> Compiler<'a> {
                 let mut output = vec![];
                 let mut slots = std::collections::BTreeMap::new();
                 let mut projected_measures = std::collections::BTreeMap::new();
+                let mut projected_times = std::collections::BTreeMap::new();
                 for column in columns {
+                    if let Expression::Field { name } = &column.expression
+                        && let Some(source) = relation.time_source(name)
+                    {
+                        projected_times.insert(column.column(), source);
+                    }
                     if let Expression::Field { name } = &column.expression
                         && let Some(native) = relation.measure_field(name)
                     {
@@ -604,6 +632,7 @@ impl<'a> Compiler<'a> {
                 relation.program.time_text_columns.clear();
                 relation.open_fields = false;
                 relation.projected_measures = projected_measures;
+                relation.projected_times = projected_times;
             }
             TransformKind::Where { .. } => {
                 let TransformBinding::Where(condition) = binding else {
@@ -828,10 +857,32 @@ impl<'a> Compiler<'a> {
             )?,
             RelationLeaf::Compare {
                 left, op, right, ..
-            } => self.expression_comparison(left, *op, right, at, &mut |compiler, name, at| {
-                input.field(compiler, name, at)
-            })?,
+            } => {
+                if let Expression::Field { name } = left
+                    && let Expression::Value {
+                        value: Value::Scalar { text, .. },
+                    } = right
+                    && let Some((source, field)) = input.time_source(name)
+                {
+                    let value = self.time(text, Span { start: at, end: at })?;
+                    self.relation_time(&source, &field, Self::time_comparison(value, *op)?)
+                } else {
+                    self.expression_comparison(left, *op, right, at, &mut |compiler, name, at| {
+                        input.field(compiler, name, at)
+                    })?
+                }
+            }
             RelationLeaf::Between { left, from, to } => {
+                if let Expression::Field { name } = left
+                    && let (Value::Scalar { text: from, .. }, Value::Scalar { text: to, .. }) =
+                        (from, to)
+                    && let Some((source, field)) = input.time_source(name)
+                {
+                    let span = Span { start: at, end: at };
+                    let predicate =
+                        self.time_between(self.time(from, span)?, self.time(to, span)?, span)?;
+                    return Ok(self.relation_time(&source, &field, predicate));
+                }
                 let lo = self.expression_comparison(
                     left,
                     Op::Ge,
@@ -874,6 +925,27 @@ impl<'a> Compiler<'a> {
                 return Err(not_built("this condition on a derived relation"));
             }
         })
+    }
+
+    fn relation_time(
+        &mut self,
+        source: &RowSource,
+        field: &str,
+        test: time::TimePredicate,
+    ) -> String {
+        let context = RowContext {
+            unit: source.unit,
+            a: self.fresh(),
+        };
+        let stored = fields::stored_time(source.unit, field, &context.a)
+            .expect("a timestamp source names a stored time");
+        let predicate = self.time_test(&stored, test, false);
+        let key = context.a.expand(units::spec(context.unit).key);
+        format!(
+            "(SELECT ({predicate}) FROM {} WHERE {key} = r.{})",
+            base_from(source.unit, &context.a),
+            column_sql(&source.key)
+        )
     }
 }
 
@@ -1147,12 +1219,18 @@ impl Compiler<'_> {
         let mut select = vec![];
         let mut keys = vec![];
         let mut expressions = vec![];
+        let duplicate = |name: &str| QueryError::Invalid {
+            message: format!("duplicate aggregate output column {name:?}"),
+            position: at,
+        };
         if let Some(group) = group {
             let (group_keys, join) = self.group_keys(&input, group, at)?;
             input_from.push_str(&join);
             for (column, slot, expression) in group_keys {
                 select.push(format!("{expression} AS {}", column_sql(&slot)));
-                slots.insert(column.name.clone(), slot.clone());
+                if slots.insert(column.name.clone(), slot.clone()).is_some() {
+                    return Err(duplicate(&column.name));
+                }
                 columns.push(column);
                 keys.push(slot);
                 expressions.push(expression);
@@ -1164,7 +1242,13 @@ impl Compiler<'_> {
                 .iter()
                 .any(|a| matches!(a.function, AggregateFunction::Count))
         {
-            values.push(("count".into(), rows_count.into(), ColKind::Number, None));
+            values.push((
+                "count".into(),
+                rows_count.into(),
+                ColKind::Number,
+                None,
+                false,
+            ));
         }
         for aggregate in aggregates {
             let lineage = if matches!(
@@ -1208,19 +1292,36 @@ impl Compiler<'_> {
                 },
                 evidence,
             )?;
-            for (name, expression, kind) in values_for_aggregate {
+            for (index, (name, expression, kind)) in values_for_aggregate.into_iter().enumerate() {
                 let expression = if expression == "count(*)" {
                     rows_count.to_owned()
                 } else {
                     expression
                 };
-                values.push((name, expression, kind, lineage));
+                let evidence = index != 0;
+                values.push((
+                    name,
+                    expression,
+                    kind,
+                    if evidence { None } else { lineage },
+                    evidence,
+                ));
             }
         }
-        for (name, expression, kind, reference) in values {
+        let mut seen_evidence = std::collections::BTreeMap::new();
+        for (name, expression, kind, reference, evidence) in values {
+            if slots.contains_key(&name) {
+                if evidence && seen_evidence.get(&name) == Some(&(expression, kind)) {
+                    continue;
+                }
+                return Err(duplicate(&name));
+            }
             let slot = self.slot();
             select.push(format!("{expression} AS {}", column_sql(&slot)));
             slots.insert(name.clone(), slot);
+            if evidence {
+                seen_evidence.insert(name.clone(), (expression, kind));
+            }
             columns.push(Column {
                 name,
                 kind,
@@ -1274,6 +1375,7 @@ impl Compiler<'_> {
         relation.sources.clear();
         relation.open_fields = false;
         relation.projected_measures.clear();
+        relation.projected_times.clear();
         Ok(())
     }
 

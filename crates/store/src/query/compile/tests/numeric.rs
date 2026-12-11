@@ -356,3 +356,64 @@ fn money_answers_are_exact_decimal_dollars() {
     assert_eq!(one.len(), 1);
     assert_eq!(one[0]["seventh"].to_string(), "0.000007714");
 }
+
+#[test]
+fn money_average_can_fit_when_its_total_overflows() {
+    let fixture = fixture();
+    let amounts =
+        "sessions where repo:east | fields 9000000000usd as n, 0usd - 9000000000usd as negative";
+    assert_eq!(
+        rows(
+            &fixture,
+            &format!("{amounts} | agg avg(n) as mean, avg(negative) as negative_mean")
+        ),
+        [json!({
+            "mean": 9000000000_i64,
+            "unknown_n": 0,
+            "negative_mean": -9000000000_i64,
+            "unknown_negative": 0
+        })]
+    );
+
+    let sum = compile(&format!("{amounts} | agg sum(n)"), &opts(&[])).unwrap();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let error = reader.query_rows(&sum).unwrap_err();
+    assert!(
+        error.to_string().contains("outside the nano-USD range"),
+        "{error}"
+    );
+}
+
+#[test]
+fn money_total_and_average_do_not_depend_on_input_order() {
+    let fixture = fixture();
+    for order in ["id", "id desc"] {
+        // Sessions a, b, c, u contribute +5B, +5B, -5B and NULL.
+        let answer = &rows(
+            &fixture,
+            &format!(
+                "sessions | sort by {order} | fields output_tokens - 5 as delta \
+                 | fields delta * delta * 2 - 1 as sign \
+                 | fields sign * 5000000000usd as n \
+                 | agg sum(n) as total, avg(n) as mean"
+            ),
+        )[0];
+        assert_eq!(answer["total"].to_string(), "5000000000");
+        assert_eq!(answer["mean"].to_string(), "1666666666.666666667");
+    }
+
+    let only_unknown = &rows(
+        &fixture,
+        "sessions where id:claude-code:u | agg sum(cost) as total, avg(cost) as mean",
+    )[0];
+    assert!(only_unknown["total"].is_null());
+    assert!(only_unknown["mean"].is_null());
+
+    let no_rows = &rows(
+        &fixture,
+        "sessions where repo:north | agg sum(cost) as total, avg(cost) as mean",
+    )[0];
+    assert_eq!(no_rows["total"], 0);
+    assert!(no_rows["mean"].is_null());
+}

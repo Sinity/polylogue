@@ -470,8 +470,12 @@ impl ReadServices for LineReads<'_> {
         .map_err(|failure| Error::Operation(failure.error))?;
         Ok(ReadyCall { request })
     }
-    fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error> {
-        ReadServices::attachment_call(self.daemon, at)
+    fn attachment_call(
+        &self,
+        reader: &Reader<'_>,
+        at: &AttachmentPlace,
+    ) -> Result<ReadyCall, Error> {
+        ReadServices::attachment_call(self.daemon, reader, at)
     }
     fn writer(&self) -> Option<WriterSender> {
         ReadServices::writer(self.daemon)

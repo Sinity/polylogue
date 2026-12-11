@@ -1050,6 +1050,32 @@ fn saved_result(d: &TestDaemon, report: &Value) -> Value {
 }
 
 #[test]
+fn repeated_aggregate_evidence_can_be_saved_and_read() {
+    let d = test_daemon::start("Aggregate evidence");
+    let query = "sessions | agg sum(cost), avg(cost)";
+    let displayed = listing_value(&d, query);
+    let reports = steps(
+        &d,
+        "keep-aggregate-evidence",
+        json!({"selection":query,"steps":[{"verb":"save"}]}),
+    );
+    let kept = saved_result(&d, &reports[0]);
+    for name in ["unknown_cost", "partial_cost"] {
+        assert_eq!(
+            kept["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|column| column["name"] == name)
+                .count(),
+            1,
+            "{kept}"
+        );
+    }
+    assert_eq!(kept["rows"], displayed["rows"]);
+}
+
+#[test]
 fn empty_entity_population_stays_empty_across_two_saves_and_retry() {
     let mut d = test_daemon::start("fixed empty save population");
     let expected = listing_value(&d, "annotations");
