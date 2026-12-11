@@ -5,7 +5,7 @@
 //! each of these is an ordinary authored request (docs/pages.md).
 mod read;
 
-use super::annotate::wrote;
+use super::annotate::{AuthoredStep, write_once};
 use super::{Selection, StepDone};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -124,23 +124,11 @@ fn submit(
     call: &Call<'_>,
     statements: impl FnOnce(&Reader<'_>) -> Result<Vec<NewAnnotation>, Failure>,
 ) -> Result<StepDone, Failure> {
-    let reader = call.reader()?;
-    let scope = reader.scope_token();
-    let write = match reader.user_request(call.request_id)? {
-        Some(previous)
-            if previous.machine == call.invocation.machine
-                && previous.authorship == call.invocation.authorship
-                && matches!(previous.write, UserWrite::Assert { .. }) =>
-        {
-            previous.write
-        }
-        Some(_) => return Err(StoreError::Conflict(call.request_id.into()).into()),
-        None => UserWrite::Assert {
-            annotations: statements(&reader)?,
-        },
-    };
-    drop(reader);
-    wrote(write, call, Some(scope))
+    write_once(call, AuthoredStep::Assert, |reader| {
+        Ok(UserWrite::Assert {
+            annotations: statements(reader)?,
+        })
+    })
 }
 
 /// `note TITLE --as page` on `page:NAME`: the page record. It revises the
@@ -150,14 +138,9 @@ pub(crate) fn write_record(
     page: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    let statement = record_statement(step, page, &call.reader()?)?;
-    wrote(
-        UserWrite::Assert {
-            annotations: vec![statement],
-        },
-        call,
-        None,
-    )
+    submit(call, |reader| {
+        Ok(vec![record_statement(step, page, reader)?])
+    })
 }
 
 fn record_statement(
@@ -681,8 +664,8 @@ fn target(reader: &Reader<'_>, row: &Reference, fixed: bool) -> Result<Reference
 pub(crate) fn edit(
     step: &EditStep,
     page: &RevisionReference,
-    call: &Call<'_>,
-) -> Result<StepDone, Failure> {
+    reader: &Reader<'_>,
+) -> Result<UserWrite, Failure> {
     if step.text.is_none() && step.key.is_none() {
         return Err(Failure::bad_request(
             "edit on a page takes its new title, --key NAME to rename it, or both",
@@ -695,8 +678,7 @@ pub(crate) fn edit(
             "--key {name:?} is not a page name: use lowercase words joined by `-`, grouped by `/`"
         )));
     }
-    let reader = call.reader()?;
-    let current = stored(&reader, page)?
+    let current = stored(reader, page)?
         .and_then(|found| found.current)
         .ok_or_else(|| Failure::not_found(format!("no page {}", printed(page))))?;
     if let Some(name) = &step.key {
@@ -716,7 +698,6 @@ pub(crate) fn edit(
             )));
         }
     }
-    drop(reader);
     let value = match &step.text {
         None => Change::Keep,
         Some(title) => {
@@ -725,33 +706,22 @@ pub(crate) fn edit(
             Change::Set(value)
         }
     };
-    wrote(
-        UserWrite::ReviseAnnotations {
-            bases: vec![RevisionReference::exact(current.fact.root, current.fact.id)],
-            patch: AnnotationPatch {
-                key: step.key.clone().map_or(Change::Keep, Change::Set),
-                value,
-                ..AnnotationPatch::default()
-            },
+    Ok(UserWrite::ReviseAnnotations {
+        bases: vec![RevisionReference::exact(current.fact.root, current.fact.id)],
+        patch: AnnotationPatch {
+            key: step.key.clone().map_or(Change::Keep, Change::Set),
+            value,
+            ..AnnotationPatch::default()
         },
-        call,
-        None,
-    )
+    })
 }
 
 /// The rows a withdrawal names, with each page as its record: the family
 /// for a page, one revision for `page:ROOT@REVISION`.
 pub(crate) fn withdrawn(
     references: Vec<Reference>,
-    call: &Call<'_>,
+    reader: &Reader<'_>,
 ) -> Result<Vec<Reference>, Failure> {
-    if !references
-        .iter()
-        .any(|reference| matches!(reference, Reference::Page(_)))
-    {
-        return Ok(references);
-    }
-    let reader = call.reader()?;
     references
         .into_iter()
         .map(|reference| match reference {
