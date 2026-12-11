@@ -92,11 +92,14 @@ fn a_trial_write_leaves_no_trace_and_the_real_write_then_commits() {
     assert!(stored_request(&conn, "trial").unwrap().is_some());
 }
 
-/// Every authored row, by table, without the commit numbers that record
-/// only when this archive learned each one.
-fn rows_without_commits(conn: &Connection) -> Vec<(String, Vec<String>)> {
+/// Authored rows and their portable relations, excluding archive-local
+/// commit ordering and identity.
+fn authored_rows(conn: &Connection) -> Vec<(String, Vec<String>)> {
     let tables: Vec<String> = conn
-        .prepare("SELECT name FROM authored.sqlite_schema WHERE type='table' AND name<>'meta' ORDER BY name")
+        .prepare(
+            "SELECT name FROM authored.sqlite_schema
+             WHERE type='table' AND name NOT IN ('meta', 'commit_identity') ORDER BY name",
+        )
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -236,7 +239,7 @@ fn authored_state_is_independent_of_arrival_order() {
     let records = accepted();
     assert_eq!(records.len(), 7);
     let in_order: Vec<&PreparedRequest> = records.iter().collect();
-    let expected = rows_without_commits(&restored(&in_order));
+    let expected = authored_rows(&restored(&in_order));
     let count = |table: &str| {
         expected
             .iter()
@@ -259,7 +262,7 @@ fn authored_state_is_independent_of_arrival_order() {
     orders.push(interleaved);
     for order in orders {
         let ids: Vec<&str> = order.iter().map(|p| p.request.id.as_str()).collect();
-        assert_eq!(rows_without_commits(&restored(&order)), expected, "{ids:?}");
+        assert_eq!(authored_rows(&restored(&order)), expected, "{ids:?}");
     }
 }
 
