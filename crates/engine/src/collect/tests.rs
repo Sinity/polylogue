@@ -765,6 +765,23 @@ fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
     let scan = scan_with_file_counts(&config);
     assert!(scan.found.iter().any(|f| f.path == valid));
     assert!(scan.found.iter().all(|f| f.path != broken));
+    let recorded = scan
+        .roots
+        .iter()
+        .find(|walked| walked.path_bytes == root.as_os_str().as_encoded_bytes())
+        .unwrap();
+    let origins: Vec<_> = recorded
+        .entries
+        .iter()
+        .filter_map(|entry| entry.origin.as_deref().map(|origin| (entry.class, origin)))
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            (Class::Collected, "claude-code"),
+            (Class::Declined, "claude-code"),
+        ]
+    );
     let rows: Vec<_> = coverage(&scan)
         .into_iter()
         .filter(|row| row.root == root && row.class != Class::Ignored)

@@ -48,6 +48,9 @@ pub enum Classification {
 pub struct PatternFileCount {
     pub class: Classification,
     pub pattern: String,
+    /// The source declaration that matched at discovery, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub files: u64,
@@ -73,7 +76,7 @@ impl FileWalk {
             // differ by reason.
             let mut entries = std::collections::BTreeSet::new();
             for entry in &root.entries {
-                if !entries.insert((entry.class, &entry.pattern, &entry.reason)) {
+                if !entries.insert((entry.class, &entry.pattern, &entry.origin, &entry.reason)) {
                     return Err("coverage entries must be unique within a root");
                 }
                 if matches!(

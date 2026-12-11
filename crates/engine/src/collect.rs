@@ -467,8 +467,13 @@ pub(crate) fn scan_with_known(
                     && user_project(&root, &path))
                 .then_some(("**", "user project under tool home"))
             });
-            let (class, pattern, reason) = if let Some((pattern, reason)) = ignored {
-                (Class::Ignored, pattern.to_owned(), Some(reason.to_owned()))
+            let (class, pattern, origin, reason) = if let Some((pattern, reason)) = ignored {
+                (
+                    Class::Ignored,
+                    pattern.to_owned(),
+                    None,
+                    Some(reason.to_owned()),
+                )
             } else if let Some((origin, pattern)) = matched {
                 // One decision per file: what capture tracks is what the
                 // walk counts as collected. Reuse the classification when the
@@ -488,11 +493,17 @@ pub(crate) fn scan_with_known(
                             path: path.clone(),
                             origin,
                         });
-                        (Class::Collected, pattern.to_owned(), None)
+                        (
+                            Class::Collected,
+                            pattern.to_owned(),
+                            Some(origin.name),
+                            None,
+                        )
                     }
                     Ok(false) => (
                         Class::Declined,
                         pattern.to_owned(),
+                        Some(origin.name),
                         Some(format!("content does not match the {} format", origin.name)),
                     ),
                     Err(error) => {
@@ -507,6 +518,7 @@ pub(crate) fn scan_with_known(
                         (
                             Class::Declined,
                             pattern.to_owned(),
+                            Some(origin.name),
                             Some("could not read the input to identify its format".to_owned()),
                         )
                     }
@@ -515,15 +527,17 @@ pub(crate) fn scan_with_known(
                 (
                     Class::Unrecognized,
                     polylogue_sources::locations::unrecognized_pattern(relative),
+                    None,
                     Some("no declared collection or ignore pattern matched".into()),
                 )
             };
             {
                 let row = rows
-                    .entry((root.clone(), class, pattern.clone(), reason.clone()))
+                    .entry((root.clone(), class, pattern.clone(), origin, reason.clone()))
                     .or_insert(PatternFileCount {
                         class,
                         pattern,
+                        origin: origin.map(str::to_owned),
                         reason,
                         files: 0,
                         bytes: 0,

@@ -167,6 +167,11 @@ impl Archive {
         &self.paths
     }
 
+    /// The latest recorded discovery walk per machine, outside any index read.
+    pub fn source_walks(&self) -> Result<Vec<polylogue_model::capture::FileWalk>> {
+        crate::run_state::walks(&self.paths.run_state())
+    }
+
     pub fn memory_budget(&self) -> MemoryBudget {
         self.memory
     }

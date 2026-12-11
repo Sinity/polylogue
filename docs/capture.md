@@ -356,7 +356,9 @@ AI Studio chunk times belong to the chunks. The Drive listing's file time is fil
 
 ## Capture status
 
-`polylogue status` (CLI, MCP, HTTP and web) says whether everything is being captured, in one place. Its capture section holds:
+`polylogue status` (CLI, MCP, HTTP and web) reports the source observations it can substantiate. Its acquisition report is separate from the archive and index totals. A walk reports its roots, timestamp and accessible, absent, unavailable and incomplete scopes. Its discovery counts reflect matching files seen on the walk. The Drive collector reports whether a credential is missing and how many revision bodies Drive declined to serve in its recorded scope. Missing or unreadable observation state is explicit. None of these observations is a provider-wide inventory.
+
+The capture status design also includes:
 - **per origin:** state (`live`, `not authorized`, `no parser yet`), newest input time, input and session counts, and refusals;
 - **per root:** the file classes with their reasons and counts, from the last file walk;
 - **side files:** per origin and kind, linked to their sessions or not;
@@ -366,4 +368,4 @@ AI Studio chunk times belong to the chunks. The Drive listing's file time is fil
 - **imports:** packages imported and paths refused by the last import;
 - **field accounting:** `unused` paths per origin and parser version ([archive.md](archive.md#parsing)).
 
-Its figures and verdicts use the shared status format of [command-surface](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md); the rest of status is in [operations.md](operations.md#status). The health report raises an item for every non-empty `unrecognized` class, every refusal, every unwired hook event, and every origin silent for longer than its own usual gap. Status is computed on request from stored facts; nothing is checked on a schedule.
+Its figures and verdicts use the shared status format of [command-surface](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md); the rest of status is in [operations.md](operations.md#status). The health report raises an item for every non-empty `unrecognized` class, every refusal, every unwired hook event, and every origin silent for longer than its own usual gap. Status reads the latest daemon observations. A status request does not initiate a filesystem walk or contact a provider.
