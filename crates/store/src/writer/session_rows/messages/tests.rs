@@ -86,3 +86,110 @@ fn header_bytes_limit_eviction_independently_of_the_entry_count() {
     assert_eq!(headers.work.header_evictions, 2);
     assert!(headers.work.peak_header_charge <= 64 * 1024);
 }
+
+#[test]
+fn equivalent_claims_keep_both_parent_ranks_until_their_sources_withdraw() {
+    let source = |input: &str, hash: u8, start: i64| MessageStatement {
+        kept: Kept::Beside(None),
+        input_pk: i64::from(hash),
+        input: input.to_owned(),
+        chain: 1,
+        id: "claude-code:s-m".to_owned(),
+        session: "claude-code:s".to_owned(),
+        position: 1,
+        record_position: 1,
+        order_time: None,
+        at: None,
+        route: Route::Export,
+        completion: FinishState::Finished,
+        content_named: false,
+        hash: vec![hash],
+        blocks_hash: Some(vec![1]),
+        stored: range(1, start, 16),
+        layout: ParseLayout::Complete(1),
+        text_keys: None,
+        start: 0,
+        length: 16,
+        response_key: None,
+        content_name: None,
+    };
+    let standing = [
+        source("a", 1, 0),
+        source("b", 4, 0),
+        source("c", 3, 0),
+        source("z", 2, 16),
+    ];
+    let keys = std::array::from_fn::<_, 4, _>(|_| r#"{"0":1}"#.to_owned());
+    let facts = [
+        (0, None, Some(1)),
+        (1, None, Some(3)),
+        (2, None, Some(2)),
+        (3, None, Some(1)),
+    ];
+
+    let mut a = decode("m").unwrap().0;
+    a.parent = Some(MessageId::parse("claude-code:s-parent-a").unwrap());
+    let mut b = a.clone();
+    b.parent = Some(MessageId::parse("claude-code:s-parent-b").unwrap());
+    let reduce = |positions: &[usize]| {
+        let claims: Vec<_> = positions
+            .iter()
+            .map(|&i| {
+                let held = &standing[i];
+                compose::MessageClaim {
+                    input: &held.input,
+                    route: held.route,
+                    main: true,
+                    session: &held.session,
+                    observed: facts[i].2,
+                    completion: held.completion,
+                    hash: &held.hash,
+                    blocks: held.blocks_hash.as_deref(),
+                    has_content: true,
+                    message: if i == 3 { &b } else { &a },
+                }
+            })
+            .collect();
+        let composed = compose::message::<StoreError>(
+            &claims,
+            None,
+            |_| Ok(false),
+            |_| Ok(false),
+            |_, _| Ok(false),
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap()
+        .unwrap();
+        let groups: Vec<_> = composed
+            .groups
+            .into_iter()
+            .map(|(group, n)| (group, positions[n]))
+            .collect();
+        (positions[composed.main], groups, composed.message.parent)
+    };
+
+    let kept = equivalent_sources(&standing, &keys, &facts);
+    assert_eq!(kept, [0, 1, 3]);
+    let before = reduce(&kept);
+    assert_eq!(before, reduce(&[0, 1, 2, 3]));
+    assert_eq!(before.0, 1);
+    assert_eq!(before.2, a.parent);
+
+    let after_facts = &facts[1..];
+    let kept: Vec<_> = equivalent_sources(&standing, &keys, after_facts)
+        .into_iter()
+        .map(|n| after_facts[n].0)
+        .collect();
+    let after = reduce(&kept);
+    assert_eq!(after, reduce(&[1, 2, 3]));
+    assert_eq!(after.0, 1);
+    assert_eq!(after.1, [(FieldGroup::Parent, 3)]);
+    assert_eq!(after.2, b.parent);
+
+    let mut changed_texts = keys;
+    changed_texts[2] = r#"{"0":987}"#.to_owned();
+    assert_eq!(
+        equivalent_sources(&standing, &changed_texts, &facts),
+        [0, 1, 2, 3]
+    );
+}

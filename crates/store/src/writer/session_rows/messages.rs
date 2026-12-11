@@ -651,19 +651,31 @@ impl ParseFacts {
 /// conversation that could tie with another export's is composed. Other
 /// routes give none: two live files stating one message are an original
 /// and a copy, which recency does not rank.
-fn export_activity_at(tx: &Connection, held: &MessageStatement) -> Result<Option<i64>> {
-    if held.route != polylogue_model::Route::Export {
-        return Ok(None);
+impl ParseFacts {
+    fn export_activity_at(
+        &mut self,
+        tx: &Connection,
+        held: &MessageStatement,
+    ) -> Result<Option<i64>> {
+        if held.route != Route::Export {
+            return Ok(None);
+        }
+        let key = (held.input_pk, held.chain);
+        if let Some(&known) = self.export_observed.get(&key) {
+            return Ok(known);
+        }
+        let observed = tx
+            .prepare_cached(
+                "SELECT stated_activity_at FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
+            )?
+            .query_row(params![held.input_pk, held.chain], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten();
+        self.export_observed.insert(key, observed);
+        Ok(observed)
     }
-    Ok(tx
-        .prepare_cached(
-            "SELECT stated_activity_at FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
-        )?
-        .query_row(params![held.input_pk, held.chain], |r| {
-            r.get::<_, Option<i64>>(0)
-        })
-        .optional()?
-        .flatten())
 }
 
 /// Puts a statement beside the row `message_pk` of the message it states.
@@ -1987,6 +1999,75 @@ impl Candidate<'_> {
     }
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct EquivalentClaim<'a> {
+    extent: HeaderKey,
+    block_count: usize,
+    blocks: Option<&'a [u8]>,
+    texts: &'a str,
+    route: Route,
+    completion: FinishState,
+    main: bool,
+    explicit: bool,
+}
+
+/// Shrink the input to the pure field reducer. The caller certifies a
+/// single unchanged session and complete layouts at the accepted cut.
+/// Each class has the same payload and the same field and parent eligibility.
+/// Credit and structural rank may favor different occurrences of that
+/// payload. Preserve both and preserve the input's stable tie order.
+fn equivalent_sources(
+    standing: &[MessageStatement],
+    keys: &[String],
+    source_facts: &[(usize, Option<SessionKind>, Option<i64>)],
+) -> Vec<usize> {
+    let mut classes = HashMap::<EquivalentClaim<'_>, (usize, usize)>::new();
+    let credited = |n: usize| {
+        let (i, _, observed) = source_facts[n];
+        let source = &standing[i];
+        (
+            compose::credited_source_order(observed, &source.hash, &source.input),
+            n,
+        )
+    };
+    let structural = |n: usize| {
+        let (i, _, _) = source_facts[n];
+        let source = &standing[i];
+        (
+            compose::structural_source_order(&source.hash, &source.input),
+            n,
+        )
+    };
+    for (n, &(i, kind, _)) in source_facts.iter().enumerate() {
+        let source = &standing[i];
+        let ParseLayout::Complete(block_count) = &source.layout else {
+            unreachable!("only complete claims can share a reducer input");
+        };
+        let range = source.stored;
+        let key = EquivalentClaim {
+            extent: (range.group, range.start, range.length),
+            block_count: *block_count,
+            blocks: source.blocks_hash.as_deref(),
+            texts: &keys[i],
+            route: source.route,
+            completion: source.completion,
+            main: kind.is_none_or(|kind| kind == SessionKind::Main),
+            explicit: kind.is_some_and(|kind| kind != SessionKind::Compaction),
+        };
+        let (credit, structure) = classes.entry(key).or_insert((n, n));
+        if credited(n) < credited(*credit) {
+            *credit = n;
+        }
+        if structural(n) < structural(*structure) {
+            *structure = n;
+        }
+    }
+    let mut kept: Vec<usize> = classes.into_values().flat_map(|(a, b)| [a, b]).collect();
+    kept.sort_unstable();
+    kept.dedup();
+    kept
+}
+
 /// One composed value with its carrying statement and independent credits.
 /// References identify original evidence, irrespective of its layout.
 struct ReducedMessage<'a> {
@@ -2207,9 +2288,57 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.value(&standing[*only], &keys[*only], standing, keys)?,
             )
         } else {
-            let mut candidates = Vec::with_capacity(members.len());
-            for &i in members {
+            let session = &standing[members[0]].session;
+            // Small unrelated sets need no class table. Large sets can
+            // have repeats anywhere; let the linear grouping find them.
+            let can_compact = members.len() > 2
+                && (members.len() > 8
+                    || members.iter().enumerate().any(|(n, &i)| {
+                        members[..n]
+                            .iter()
+                            .any(|&j| standing[i].stored == standing[j].stored)
+                    }))
+                && members
+                    .iter()
+                    .all(|&i| standing[i].session == *session && standing[i].layout.is_complete())
+                && self.ids.session_unaliased(session)?;
+            let prepared = if can_compact {
+                let mut facts = Vec::with_capacity(members.len());
+                for &i in members {
+                    let held = &standing[i];
+                    facts.push((
+                        i,
+                        self.facts.kind(tx, held)?,
+                        self.facts.export_activity_at(tx, held)?,
+                    ));
+                }
+                let selected = equivalent_sources(standing, keys, &facts);
+                Some((facts, selected))
+            } else {
+                None
+            };
+            let capacity = prepared
+                .as_ref()
+                .map_or(members.len(), |(_, selected)| selected.len());
+            let mut candidates = Vec::with_capacity(capacity);
+            let mut selected = prepared
+                .as_ref()
+                .map(|(_, selected)| selected.iter().copied().peekable());
+            for (n, &i) in members.iter().enumerate() {
+                if let Some(selected) = &mut selected
+                    && selected.next_if_eq(&n).is_none()
+                {
+                    continue;
+                }
                 let held = &standing[i];
+                let (_, kind, observed) = match &prepared {
+                    Some((facts, _)) => facts[n],
+                    None => (
+                        i,
+                        self.facts.kind(tx, held)?,
+                        self.facts.export_activity_at(tx, held)?,
+                    ),
+                };
                 let value = if held.layout.is_complete() {
                     let header = self.headers.read(held.stored, || {
                         crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)
@@ -2223,9 +2352,9 @@ impl<'c> CompositionWork<'_, 'c> {
                     position: i,
                     statement: held,
                     value,
-                    kind: self.facts.kind(tx, held)?,
+                    kind,
                     session: self.ids.session(&held.session)?,
-                    observed: export_activity_at(tx, held)?,
+                    observed,
                 });
             }
             let owner = if id.starts_with("chatgpt:")

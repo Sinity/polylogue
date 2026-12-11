@@ -106,15 +106,25 @@ pub struct Composition {
     pub message: Message,
 }
 
-type FieldOrder<'a> = (
-    bool,
-    Reverse<bool>,
-    bool,
-    u8,
-    Reverse<Option<i64>>,
-    &'a [u8],
-    &'a str,
-);
+/// A source's tie-break order when its statement ranks a parent in the graph.
+/// Observation time never ranks parent identities.
+pub fn structural_source_order<'a>(hash: &'a [u8], input: &'a str) -> (&'a [u8], &'a str) {
+    (hash, input)
+}
+
+type CreditOrder<'a> = (Reverse<Option<i64>>, (&'a [u8], &'a str));
+
+/// A source's tie-break order when its statement receives field credit.
+/// A caller may use it to keep the best credit within equivalent statements.
+pub fn credited_source_order<'a>(
+    observed: Option<i64>,
+    hash: &'a [u8],
+    input: &'a str,
+) -> CreditOrder<'a> {
+    (Reverse(observed), structural_source_order(hash, input))
+}
+
+type FieldOrder<'a> = (bool, Reverse<bool>, bool, u8, CreditOrder<'a>);
 
 /// Source precedence after the content's explicit-session preference.
 /// A parse known to be in progress ranks after one that is not, ahead of
@@ -135,9 +145,7 @@ fn field_order<'a>(parse: &MessageClaim<'a>, group: FieldGroup) -> FieldOrder<'a
         Reverse(parse.main),
         parse.completion == FinishState::InProgress,
         group.rank(parse.route),
-        Reverse(parse.observed),
-        parse.hash,
-        parse.input,
+        credited_source_order(parse.observed, parse.hash, parse.input),
     )
 }
 
@@ -290,7 +298,10 @@ fn parent<E>(
     };
     let structural = |n: usize| {
         let claim = &parses[n];
-        (group.rank(claim.route), claim.hash, claim.input)
+        (
+            group.rank(claim.route),
+            structural_source_order(claim.hash, claim.input),
+        )
     };
     struct StatedParent<'a> {
         id: &'a MessageId,

@@ -189,6 +189,7 @@ fn in_content_order<T>(
 struct ParseFacts {
     recency: HashMap<(i64, i64), i64>,
     newest_complete: HashMap<i64, Option<i64>>,
+    export_observed: HashMap<(i64, i64), Option<i64>>,
     kinds: HashMap<(i64, i64), HashMap<String, Option<SessionKind>>>,
     chatgpt_starts: HashMap<(i64, i64, String), Option<Timestamp>>,
 }
