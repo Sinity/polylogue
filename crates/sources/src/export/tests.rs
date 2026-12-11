@@ -478,7 +478,8 @@ fn row_dump_propagates_an_io_failure_after_a_complete_line() {
         ranges.push(range);
         Ok(())
     });
-    assert_eq!(ranges, [0..3]);
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0], 0..3);
     assert!(
         matches!(result, Err(ScanError::Input(error)) if error.io_error_kind() == Some(io::ErrorKind::Other))
     );

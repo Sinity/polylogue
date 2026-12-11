@@ -82,17 +82,17 @@ impl<'a> Compiler<'a> {
     ) -> Vec<(String, String, ColKind)> {
         let mut out = vec![];
         let flat_field = column_name(argument);
-        if scope.unit == Unit::Sessions {
-            if let Some(name) = session_derivation(field) {
-                out.push((
-                    format!("pending_{flat_field}"),
-                    format!(
-                        "coalesce(sum(NOT ({})),0)",
-                        crate::session_sql::current(&scope.a.s, name)
-                    ),
-                    ColKind::Number,
-                ));
-            }
+        if scope.unit == Unit::Sessions
+            && let Some(name) = session_derivation(field)
+        {
+            out.push((
+                format!("pending_{flat_field}"),
+                format!(
+                    "coalesce(sum(NOT ({})),0)",
+                    crate::session_sql::current(&scope.a.s, name)
+                ),
+                ColKind::Number,
+            ));
         }
         if scope.unit == Unit::Sessions && matches!(field, "tool_time" | "tool_time_union") {
             out.push((
