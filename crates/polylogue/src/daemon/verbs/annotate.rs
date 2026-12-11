@@ -374,6 +374,11 @@ fn edit_write(
     let mut edited = None;
     for reference in &mut references {
         let fact = stored_annotation(&reader, reference)?.fact;
+        if fact.kind == AnnotationKind::Setting
+            && let Some(key) = fact.key.as_deref()
+        {
+            polylogue_model::settings::authorize_change(key, &call.invocation.authorship.author)?;
+        }
         let value = edited_value(&fact, text)?;
         if edited.as_ref().is_some_and(|previous| previous != &value) {
             return Err(Failure::bad_value(

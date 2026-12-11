@@ -42,20 +42,6 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
         .ok_or_else(|| StoreError::NotFound(reference.to_string()))
 }
 
-fn require_operator_for_setting(key: &str) -> Result<()> {
-    if let Some(reason) = polylogue_model::settings::declaration(key)
-        .ok()
-        .and_then(|spec| spec.operator_only)
-    {
-        return Err(Reason::OperatorOnlySetting {
-            key: key.into(),
-            reason: reason.into(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
 fn validate_value(
     conn: &Connection,
     request: &UserRequest,
@@ -416,11 +402,10 @@ fn accept(
                     });
                 }
             }
-            if !operator
-                && statement.kind == AnnotationKind::Setting
+            if statement.kind == AnnotationKind::Setting
                 && let Some(key) = statement.key.as_deref()
             {
-                require_operator_for_setting(key)?;
+                polylogue_model::settings::authorize_change(key, &request.authorship.author)?;
             }
             let (value, rubric) =
                 validate_value(conn, request, &mut statement, live_value, mode, saved)?;
@@ -565,7 +550,7 @@ fn accept(
         )?;
         for root in &planned.affected_roots {
             for key in settings.query_map([root], |row| row.get::<_, String>(0))? {
-                require_operator_for_setting(&key?)?;
+                polylogue_model::settings::authorize_change(&key?, &request.authorship.author)?;
             }
         }
     }

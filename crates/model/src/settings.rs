@@ -334,6 +334,19 @@ pub fn declaration(key: &str) -> Result<&'static Declaration, Error> {
         })
         .ok_or_else(|| Error::UnknownKey(key.to_string()))
 }
+/// Refuse changes to settings that require the operator. Unknown keys are
+/// reported separately when the setting value is validated.
+pub fn authorize_change(key: &str, author: &crate::Author) -> Result<(), crate::Reason> {
+    if author != &crate::Author::Operator
+        && let Some(reason) = declaration(key).ok().and_then(|spec| spec.operator_only)
+    {
+        return Err(crate::Reason::OperatorOnlySetting {
+            key: key.into(),
+            reason: reason.into(),
+        });
+    }
+    Ok(())
+}
 /// Resolve the authored destination from the declared scope. The accepting
 /// daemon supplies its captured machine; request text cannot change that fact.
 pub fn target_machine(
