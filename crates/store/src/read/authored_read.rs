@@ -213,7 +213,7 @@ impl Reader<'_> {
         }
         let selected = Reference::Request(id.into());
         let reference = selected.to_string();
-        let Some(prepared) = crate::authored_records::stored_request(conn, id)? else {
+        let Some(prepared) = crate::authored_records::portable_request(conn, id)? else {
             return Ok(Some(AuthoredRead::Incomplete {
                 issue: AuthoredReadIssue::MissingContent,
             }));

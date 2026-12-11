@@ -8,6 +8,25 @@ const SESSION: &str = "session:codex:01a20000-0005-7000-8000-000000000005";
 const MESSAGE: &str = "message:codex:msg_01a20000u2";
 const QUOTED: &str = "Review src/parse.rs for edge cases in weekday handling.";
 
+use polylogue_model::authored::PreparedRequest;
+use std::collections::BTreeMap;
+
+fn recorded(pages: &Pages) -> BTreeMap<String, PreparedRequest> {
+    let mut receipts = BTreeMap::new();
+    pages
+        .daemon
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .visit_authored(&mut |request| {
+            receipts.insert(request.request.id.clone(), request.clone());
+            Ok(())
+        })
+        .unwrap();
+    receipts
+}
+
 #[test]
 fn a_committed_page_edit_keeps_its_receipt_after_the_old_name_is_reused() {
     let pages = Pages::start();
@@ -41,25 +60,6 @@ fn a_committed_page_edit_keeps_its_receipt_after_the_old_name_is_reused() {
 
 #[test]
 fn restored_page_steps_replay_only_the_same_authored_intent() {
-    use polylogue_model::authored::PreparedRequest;
-    use std::collections::BTreeMap;
-
-    fn recorded(pages: &Pages) -> BTreeMap<String, PreparedRequest> {
-        let mut receipts = BTreeMap::new();
-        pages
-            .daemon
-            .daemon
-            .reads
-            .reader()
-            .unwrap()
-            .visit_authored(&mut |request| {
-                receipts.insert(request.request.id.clone(), request.clone());
-                Ok(())
-            })
-            .unwrap();
-        receipts
-    }
-
     let steps = |text: &str| {
         [
             (
@@ -125,8 +125,10 @@ fn restored_page_steps_replay_only_the_same_authored_intent() {
         for (id, _, _) in steps("Selected facts") {
             let child = format!("{id}-1");
             if altered {
-                // The unrelated child has the same author, ID and kind.
-                restore(&genuine[id]);
+                // Earlier editions have no explicit recorded association.
+                let mut historical = genuine[id].clone();
+                historical.effect.line_receipts = None;
+                restore(&historical);
                 restore(&splice[&child]);
             } else {
                 // Restoration order is local and supplies no causal proof.
@@ -152,6 +154,114 @@ fn restored_page_steps_replay_only_the_same_authored_intent() {
         }
         assert_eq!(recorded(&pages), before);
     }
+}
+
+#[test]
+fn recorded_placement_remains_bound_to_the_page_across_renames_and_restore_order() {
+    let step = json!({"verb":"note","as":"finding","text":"Same finding","section":"Evidence"});
+    let archive = |base| {
+        let pages = Pages::start();
+        pages.write(
+            base,
+            "page:plan",
+            json!({"verb":"note","as":"page","text":"Board"}),
+        );
+        let (_, initial) = pages.call(Tool::Write, "place", "page:plan", step.clone());
+        pages.write("move", "page:plan", json!({"verb":"edit","key":"moved"}));
+        pages.write(
+            "new-page",
+            "page:plan",
+            json!({"verb":"note","as":"page","text":"New board"}),
+        );
+        let (_, repeated) = pages.call(Tool::Write, "place", "page:plan", step.clone());
+        assert_eq!(
+            initial["reply"]["steps"][0]["outcome"]["undo"],
+            repeated["reply"]["steps"][0]["outcome"]["undo"]
+        );
+        assert_eq!(
+            repeated["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
+            true
+        );
+        recorded(&pages)
+    };
+    let original = archive("base");
+    let different_page = archive("other-base");
+    let pages = Pages::start();
+    let writer = pages.daemon.daemon.writer();
+    let restore = |request: &PreparedRequest| writer.archive().restore_authored(request.clone());
+    restore(&original["base-1"]).unwrap();
+    let mut earlier = original["place"].clone();
+    earlier.effect.line_receipts.as_mut().unwrap().steps.clear();
+    restore(&earlier).unwrap();
+    assert_eq!(
+        pages
+            .refused("place", "page:plan", step.clone())
+            .code
+            .as_deref(),
+        Some("not_found")
+    );
+    assert!(!recorded(&pages).contains_key("place-1"));
+
+    restore(&original["place"]).unwrap();
+    assert!(matches!(
+        restore(&different_page["place-1"]),
+        Err(polylogue_store::StoreError::Conflict(_))
+    ));
+    assert!(!recorded(&pages).contains_key("place-1"));
+    restore(&original["place-1"]).unwrap();
+    let (_, reply) = pages.call(Tool::Write, "place", "page:plan", step);
+    assert_eq!(
+        reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
+        true
+    );
+
+    let child_first = Pages::start();
+    let writer = child_first.daemon.daemon.writer();
+    let restore = |request: &PreparedRequest| writer.archive().restore_authored(request.clone());
+    restore(&different_page["other-base-1"]).unwrap();
+    restore(&different_page["place-1"]).unwrap();
+    assert!(matches!(
+        restore(&original["place"]),
+        Err(polylogue_store::StoreError::Conflict(_))
+    ));
+    assert!(!recorded(&child_first).contains_key("place"));
+}
+
+#[test]
+fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
+    let source = Pages::start();
+    let arguments = json!({"selection":SESSION, "steps":[
+        {"verb":"note","text":"First"}, {"verb":"note","text":"Second"}
+    ]});
+    let submit = |pages: &Pages| {
+        call_with_limit(
+            pages.daemon.daemon.archive.paths(),
+            Tool::Write.name(),
+            args(json!({"request_id":"multi","arguments":arguments})),
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap()
+    };
+    let (text, _, failed) = submit(&source);
+    assert!(!failed, "{text}");
+    let history = recorded(&source);
+    let target = Pages::start();
+    target
+        .daemon
+        .daemon
+        .writer()
+        .archive()
+        .restore_authored(history["multi-2"].clone())
+        .unwrap();
+    let (_, answer, failed) = submit(&target);
+    let answer: Answer<Value> = serde_json::from_value(answer).unwrap();
+    assert!(failed);
+    assert_eq!(answer.failure().unwrap().code.as_deref(), Some("conflict"));
+    let history = recorded(&target);
+    assert!(!history.contains_key("multi"));
+    assert!(!history.contains_key("multi-1"));
 }
 
 struct Pages {

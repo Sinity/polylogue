@@ -230,25 +230,34 @@ fn each(
         .query_text()
         .ok_or_else(|| Failure::bad_request("a write needs rows"))?;
     let reader = call.reader()?;
-    let resolved = super::page::stored_references(selection.references()?, &reader)?;
+    let accepted = call
+        .accepted_line
+        .ok_or_else(|| Failure::internal("annotation has no accepted line"))?;
+    let selected = selection.references()?;
+    if let Some(receipt) = accepted.receipt(&reader, call)? {
+        let UserWrite::AssertQuery {
+            query: stored_query,
+            annotation: stored,
+            resolved,
+        } = &receipt.request.write
+        else {
+            return Err(unproved_receipt(call));
+        };
+        if !receipt.bound
+            && (query != *stored_query
+                || annotation != *stored
+                || !super::page::recorded_references_match(&reader, selected, resolved)?)
+        {
+            return Err(unproved_receipt(call));
+        }
+        return query_annotation_reply(
+            call,
+            command_surface::Answer::ok(receipt.committed),
+            resolved.len(),
+        );
+    }
+    let resolved = super::page::stored_references(selected, &reader)?;
     let targets = resolved.len();
-    let all_tagged = if annotation.kind == AnnotationKind::Tag {
-        let value = annotation
-            .value
-            .as_ref()
-            .and_then(|value| value.get("value"));
-        reader
-            .tagged(
-                &resolved,
-                annotation.key.as_deref().expect("tag key checked"),
-                value,
-                &call.invocation.authorship.author,
-            )?
-            .len()
-            == targets
-    } else {
-        false
-    };
     let scope = reader.scope_token();
     drop(reader);
     let write = UserWrite::AssertQuery {
@@ -256,40 +265,34 @@ fn each(
         annotation,
         resolved,
     };
-    // The original accepted or pending write owns a retry, even when all
-    // of its targets are tagged now.
-    if all_tagged && crate::daemon::service::accepted_write(&write, call)?.is_none() {
-        let UserWrite::AssertQuery { resolved, .. } = write else {
-            return Err(Failure::internal(
-                "an annotation step constructed another write",
-            ));
-        };
-        let reply = StepAnswer::WroteEach(polylogue_model::user::AssertQueryOutcome::all_tagged(
-            resolved,
-        ));
-        return Ok(empty_without_targets(
-            StepDone::from(command_surface::Answer::ok(reply)),
+    query_annotation_reply(
+        call,
+        crate::daemon::service::submit_step_result(call, write, Some(scope)),
+        targets,
+    )
+}
+
+fn query_annotation_reply(
+    call: &Call<'_>,
+    answer: command_surface::Answer<
+        polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
+    >,
+    targets: usize,
+) -> Result<StepDone, Failure> {
+    let done = committed_step(answer, call.request_id, |result| {
+        use polylogue_model::user::AssertQueryOutcome;
+        if targets > 0 && result.written.is_empty() && result.already.len() == targets {
+            let mut reply = AssertQueryOutcome::all_tagged(result.already);
+            reply.repeat = result.outcome.repeat;
+            return StepAnswer::WroteEach(reply);
+        }
+        StepAnswer::WroteEach(AssertQueryOutcome::new(
+            result.outcome,
             targets,
-        ));
-    }
-    let done = committed_step(
-        crate::daemon::service::submit_result(
-            call.daemon,
-            call.invocation,
-            call.request_id.into(),
-            write,
-            Some(scope),
-        ),
-        call.request_id,
-        |result| {
-            StepAnswer::WroteEach(polylogue_model::user::AssertQueryOutcome::new(
-                result.outcome,
-                targets,
-                result.written.len(),
-                result.already,
-            ))
-        },
-    )?;
+            result.written.len(),
+            result.already,
+        ))
+    })?;
     Ok(empty_without_targets(done, targets))
 }
 
@@ -422,20 +425,24 @@ pub(super) fn write_once(
         .accepted_line
         .ok_or_else(|| Failure::internal("authored step has no accepted line"))?;
     let committed = |reader: &polylogue_store::Reader<'_>| {
-        let Some((previous, receipt)) = accepted_line.receipt(reader, call)? else {
+        let Some(receipt) = accepted_line.receipt(reader, call)? else {
             return Ok(None);
         };
+        if receipt.bound {
+            return Ok(Some(receipt.committed));
+        }
+        let previous = &receipt.request.write;
         let expected = prepare(
             reader,
             Some(PreviousWrite {
-                write: &previous,
-                written: &receipt.outcome.written,
+                write: previous,
+                written: &receipt.committed.outcome.written,
             }),
         )?;
         if expected.intent() != previous.intent() {
             return Err(unproved_receipt(call));
         }
-        Ok(Some(receipt))
+        Ok(Some(receipt.committed))
     };
     let reply = |receipt| {
         committed_step(
@@ -538,13 +545,7 @@ pub(super) fn wrote(
     scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Result<StepDone, Failure> {
     committed_step(
-        crate::daemon::service::submit_result(
-            call.daemon,
-            call.invocation,
-            call.request_id.into(),
-            write,
-            scope,
-        ),
+        crate::daemon::service::submit_step_result(call, write, scope),
         call.request_id,
         |result| StepAnswer::Wrote(result.outcome),
     )
@@ -631,35 +632,33 @@ impl Verb for Judge {
         let Reference::Annotation(reference) = note else {
             unreachable!("verdict checks the selection")
         };
-        let reader = call.reader()?;
-        let scope = reader.scope_token();
-        let found = stored_annotation(&reader, reference)?;
-        if !found.fact.author.is_agent() {
-            return Err(Failure::bad_request(
-                "only annotations agents wrote are accepted or rejected; revise or withdraw the operator's own",
-            ));
-        }
-        drop(reader);
-        let judgment = NewAnnotation {
-            kind: AnnotationKind::Judgment,
-            key: Some(if accepted { "accepted" } else { "rejected" }.into()),
-            value: step.reason.map(Value::String),
-            links: vec![NewAnnotationLink {
-                role: LinkRole::About,
-                reference: Reference::Annotation(RevisionReference::exact(
-                    found.fact.root,
-                    found.fact.id,
-                )),
-            }],
-            valid_until: None,
-        };
-        wrote(
-            UserWrite::Assert {
+        write_once(call, |reader, previous| {
+            if previous.is_some() && reference.revision.is_none() {
+                return Err(unproved_receipt(call));
+            }
+            let found = stored_annotation(reader, reference)?;
+            if !found.fact.author.is_agent() {
+                return Err(Failure::bad_request(
+                    "only annotations agents wrote are accepted or rejected; revise or withdraw the operator's own",
+                ));
+            }
+            let judgment = NewAnnotation {
+                kind: AnnotationKind::Judgment,
+                key: Some(if accepted { "accepted" } else { "rejected" }.into()),
+                value: step.reason.clone().map(Value::String),
+                links: vec![NewAnnotationLink {
+                    role: LinkRole::About,
+                    reference: Reference::Annotation(RevisionReference::exact(
+                        found.fact.root,
+                        found.fact.id,
+                    )),
+                }],
+                valid_until: None,
+            };
+            Ok(UserWrite::Assert {
                 annotations: vec![judgment],
-            },
-            call,
-            Some(scope),
-        )
+            })
+        })
     }
     fn would(step: &JudgeStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         let (note, accepted) = verdict(step, selection)?;

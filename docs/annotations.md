@@ -191,6 +191,8 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
 
 Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the saved result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.
 
+The archive commits each authored step and its association to the accepted line in the same transaction. The association records the exact effect, including its resolved targets or kept rows. A retry returns that receipt after changes to names, sections or annotation revisions. Imported lines can replay the receipts they carry once the corresponding effects have arrived. They cannot execute missing steps or resume live actions. Earlier records without an association remain readable. They can replay an older authored effect where the original intent and targets can be reconstructed, and otherwise the retry fails.
+
 ### note
 
 `note TEXT [--as KIND]` writes text about each selected row; `--as` names the kind (default `note`). `TEXT` is one shell argument, or `-` for standard input. It is Markdown with references: links, footnote citations, embeds and values, whose references become link rows in the same write ([page-text.md](page-text.md#markdown-with-references)).
@@ -221,8 +223,8 @@ The first colon separates the name from a text value, including any later
 colons; without a colon the value is absent.
 
 A tag the row already has with that value is skipped and the reply says
-"already tagged". If every row is already tagged, no annotation write request
-is created. A retry returns its original written and skipped rows, even if
+"already tagged". If every row is already tagged, the step records its outcome
+without creating an annotation. A retry returns its original written and skipped rows, even if
 the current tags have since changed.
 
 Completion after `tag` lists the tags in use with counts, so tags converge.

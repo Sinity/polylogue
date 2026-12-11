@@ -32,6 +32,8 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 | Table | One row is |
 |---|---|
 | `request` | one authored request, with its outcome and effect |
+| `line_receipt_owner` | one accepted line with portable receipt metadata, recording whether this archive accepted it for execution |
+| `line_step_receipt` | one ordinal of that line and the digest of its exact authored request, outcome and effect |
 | `annotation` | one annotation revision: a note, tag, setting, saved query name, rubric value or any other kind ([annotations](annotations.md)) |
 | `annotation_link` | one reference an annotation revision makes, in one role |
 | `annotation_current` | a revision's one state in its family (`current`, `superseded` or `withdrawn`), written with the links it follows from |

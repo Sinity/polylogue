@@ -33,18 +33,6 @@ fn restored(committed: Committed<Outcome>) -> Result<UserOutcome> {
     }
 }
 
-/// Whether the request is already stored; a different request under its ID
-/// is a conflict.
-fn stored_request(conn: &Connection, prepared: &PreparedRequest) -> Result<bool> {
-    let Some(known) = crate::authored_records::stored_request(conn, &prepared.request.id)? else {
-        return Ok(false);
-    };
-    if known != *prepared {
-        return Err(StoreError::Conflict(known.request.id));
-    }
-    Ok(true)
-}
-
 fn stored_annotation(conn: &Connection, fact: &AnnotationFact) -> Result<bool> {
     let Some(known) = crate::annotations::get(conn, &fact.id)? else {
         return Ok(false);
@@ -60,7 +48,7 @@ impl WriterThread {
         &mut self,
         prepared: PreparedRequest,
     ) -> Result<Committed<UserOutcome>> {
-        if stored_request(&self.conn, &prepared)? {
+        if crate::authored_records::already_restored(&self.conn, &prepared)? {
             let mut outcome = prepared.outcome;
             outcome.repeat = true;
             return Ok(Committed {

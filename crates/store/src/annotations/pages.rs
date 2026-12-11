@@ -363,6 +363,37 @@ impl Reader<'_> {
         Ok(found)
     }
 
+    /// Whether the name's archived editions all identify this exact Page family.
+    pub fn page_name_has_unique_root(&self, name: &str, root: &str) -> Result<bool> {
+        let roots = texts(
+            self.conn()?,
+            "SELECT DISTINCT root FROM authored.annotation WHERE kind='page' AND key=?1",
+            name,
+        )?;
+        self.check()?;
+        Ok(roots == [root])
+    }
+
+    /// All original and revised slot editions for historical placement checks.
+    pub fn page_slot_editions(&self, root: &str) -> Result<Vec<Annotation>> {
+        let conn = self.conn()?;
+        let page = polylogue_model::page::page_reference(root).to_string();
+        let editions = texts(
+            conn,
+            "SELECT annotation FROM authored.annotation_link WHERE ref=?1 AND role='slot_of'",
+            &page,
+        )?;
+        let found = editions
+            .iter()
+            .map(|id| {
+                get(conn, id)?
+                    .ok_or_else(|| StoreError::stored_data("a slot link names no annotation"))
+            })
+            .collect::<Result<_>>()?;
+        self.check()?;
+        Ok(found)
+    }
+
     /// The slots a page places now, in no particular order.
     pub fn page_slots(&self, root: &str) -> Result<Vec<Annotation>> {
         let found = slots(self.conn()?, root)?;

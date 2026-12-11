@@ -288,7 +288,9 @@ fn recorded_page_base(
         .filter(|link| link.role == LinkRole::Revises);
     match (bases.next(), bases.next()) {
         (None, None)
-            if selected.revision.is_none() && edition.fact.key.as_ref() == Some(&selected.root) =>
+            if selected.revision.is_none()
+                && edition.fact.key.as_ref() == Some(&selected.root)
+                && reader.page_name_has_unique_root(&selected.root, &edition.fact.root)? =>
         {
             Ok(None)
         }
@@ -300,7 +302,7 @@ fn recorded_page_base(
                 .annotation(base)?
                 .filter(|ann| ann.fact.kind == AnnotationKind::Page)
                 .ok_or_else(|| unproved_receipt(call))?;
-            if selected.revision.is_some() || !named_record(&selected.root, &base) {
+            if selected.revision.is_some() || !recorded_name(reader, &selected.root, &base)? {
                 return Err(unproved_receipt(call));
             }
             Ok(Some(base))
@@ -312,6 +314,11 @@ fn recorded_page_base(
 fn named_record(name: &str, page: &Annotation) -> bool {
     page.fact.kind == AnnotationKind::Page
         && (page.fact.root == name || page.fact.key.as_deref() == Some(name))
+}
+
+fn recorded_name(reader: &Reader<'_>, name: &str, page: &Annotation) -> Result<bool, Failure> {
+    Ok(named_record(name, page)
+        && (page.fact.root == name || reader.page_name_has_unique_root(name, &page.fact.root)?))
 }
 
 /// Where one request's slots go: the page (made by this request when no
@@ -600,10 +607,20 @@ fn recorded_heading(
     }) {
         return Ok(false);
     }
-    Ok(PlacedSlot::new(annotation).is_ok_and(|slot| {
-        matches!(slot.body(), Ok(SlotBody::Heading(heading))
-            if heading.text.to_lowercase() == title.to_lowercase())
-    }))
+    let title = title.to_lowercase();
+    let titled = |annotation| {
+        PlacedSlot::new(annotation).is_ok_and(|slot| {
+            matches!(slot.body(), Ok(SlotBody::Heading(heading))
+            if heading.text.to_lowercase() == title)
+        })
+    };
+    if !titled(annotation) {
+        return Ok(false);
+    }
+    Ok(!reader
+        .page_slot_editions(&page.root)?
+        .into_iter()
+        .any(|edition| edition.fact.root != id && titled(edition)))
 }
 
 /// How a new slot shows what it holds.
@@ -933,12 +950,15 @@ pub(crate) fn edit(
         )));
     }
     let current = match bases {
-        Some([base]) if page.revision.is_none() && base.revision.is_some() => reader
-            .annotation(base)?
-            .filter(|ann| named_record(&page.root, ann))
-            .ok_or_else(|| {
-                Failure::conflict("the recorded edit base does not identify this page")
-            })?,
+        Some([base]) if page.revision.is_none() && base.revision.is_some() => {
+            let missing =
+                || Failure::conflict("the recorded edit base does not identify this page");
+            let annotation = reader.annotation(base)?.ok_or_else(missing)?;
+            if !recorded_name(reader, &page.root, &annotation)? {
+                return Err(missing());
+            }
+            annotation
+        }
         Some(_) => {
             return Err(Failure::conflict(
                 "the recorded edit has no exact page base",
@@ -1003,9 +1023,18 @@ fn recorded_target(
             .clone()
             .unwrap_or_else(|| target.root.clone()),
     );
-    Ok(reader
-        .annotation(&exact)?
-        .is_some_and(|ann| named_record(&selected.root, &ann)))
+    match reader.annotation(&exact)? {
+        Some(annotation) => recorded_name(reader, &selected.root, &annotation),
+        None => Ok(false),
+    }
+}
+
+pub(super) fn recorded_references_match(
+    reader: &Reader<'_>,
+    selected: &[Reference],
+    targets: &[Reference],
+) -> Result<bool, Failure> {
+    match_recorded_references(reader, selected, targets, false)
 }
 
 pub(super) fn withdrawal_matches(
@@ -1013,12 +1042,24 @@ pub(super) fn withdrawal_matches(
     selected: &[Reference],
     targets: &[Reference],
 ) -> Result<bool, Failure> {
+    match_recorded_references(reader, selected, targets, true)
+}
+
+fn match_recorded_references(
+    reader: &Reader<'_>,
+    selected: &[Reference],
+    targets: &[Reference],
+    withdrawal: bool,
+) -> Result<bool, Failure> {
     if selected.len() != targets.len() {
         return Ok(false);
     }
     for (selected, target) in selected.iter().zip(targets) {
         let matches = match (selected, target) {
-            (Reference::Page(page), Reference::Annotation(target)) => {
+            (Reference::Page(page), Reference::Page(target)) if !withdrawal && page != target => {
+                recorded_target(reader, page, target)?
+            }
+            (Reference::Page(page), Reference::Annotation(target)) if withdrawal => {
                 recorded_target(reader, page, target)?
             }
             _ => selected == target,

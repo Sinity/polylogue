@@ -197,7 +197,11 @@ type WriteOutcome = Result<Committed<crate::user_writes::WriteResult>>;
 /// A message on the authored writer's queue (user requests) or the query
 /// writer's queue (the rest).
 enum UserMsg {
-    Request(Box<CheckedRequest>, SyncSender<WriteOutcome>),
+    Request(
+        Box<CheckedRequest>,
+        Option<polylogue_model::authored::LineStep>,
+        SyncSender<WriteOutcome>,
+    ),
     QueryObject(
         Box<polylogue_model::query_objects::QueryObject>,
         Option<Arc<ParentLifetime>>,
@@ -520,9 +524,27 @@ impl ArchiveSender {
         submission: impl Into<CheckedRequest>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
+        self.submit_user(submission.into(), None, limit)
+    }
+
+    /// Commits a line step and its exact receipt association together.
+    pub fn submit_step(
+        &self,
+        submission: CheckedRequest,
+        step: polylogue_model::authored::LineStep,
+    ) -> WriteOutcome {
+        self.submit_user(submission, Some(step), None)
+    }
+
+    fn submit_user(
+        &self,
+        submission: CheckedRequest,
+        step: Option<polylogue_model::authored::LineStep>,
+        limit: Option<&crate::read::limit::ReadLimit>,
+    ) -> WriteOutcome {
         let slot = self.0.users.reserve(limit)?;
         let (reply, wait) = sync_channel(1);
-        slot.push(UserMsg::Request(Box::new(submission.into()), reply))?;
+        slot.push(UserMsg::Request(Box::new(submission), step, reply))?;
         self.wake(Queue::Authored);
         wait.recv().map_err(|_| StoreError::WriterGone)?
     }
@@ -540,13 +562,13 @@ impl ArchiveSender {
         match self
             .0
             .users
-            .try_push(UserMsg::Request(Box::new(submission.into()), reply))
+            .try_push(UserMsg::Request(Box::new(submission.into()), None, reply))
         {
             Ok(()) => {
                 self.wake(Queue::Authored);
                 Ok(SubmitOutcome::Committing(wait))
             }
-            Err(Some(UserMsg::Request(submission, _))) => Ok(SubmitOutcome::Full(submission)),
+            Err(Some(UserMsg::Request(submission, _, _))) => Ok(SubmitOutcome::Full(submission)),
             Err(_) => Err(StoreError::WriterGone),
         }
     }
@@ -570,7 +592,7 @@ impl ArchiveSender {
         let mut pending = self.0.pending.locked();
         self.0
             .users
-            .push_unbounded(UserMsg::Request(Box::new(submission), reply))
+            .push_unbounded(UserMsg::Request(Box::new(submission), None, reply))
             .map_err(|_| StoreError::WriterGone)?;
         pending.push(request);
         drop(pending);
@@ -981,7 +1003,7 @@ impl WriterThread {
                 break;
             };
             match message {
-                UserMsg::Request(submission, reply) => {
+                UserMsg::Request(submission, step, reply) => {
                     let CheckedRequest {
                         request,
                         scope,
@@ -995,7 +1017,13 @@ impl WriterThread {
                                 index = Some(self.index_reads()?);
                             }
                             let (index, _) = index.as_ref().expect("opened index reads");
-                            self.write_user(index, &request, scope.as_ref(), preparation.as_ref())
+                            self.write_user(
+                                index,
+                                &request,
+                                scope.as_ref(),
+                                preparation.as_ref(),
+                                step.as_ref(),
+                            )
                         });
                     if is_delivery(&request.write) {
                         let mut pending = self.shared.pending.locked();
@@ -1094,10 +1122,28 @@ impl WriterThread {
         request: &UserRequest,
         scope: Option<&crate::ReadScopeToken>,
         preparation: Option<&crate::user_writes::PreparationContext>,
+        step: Option<&polylogue_model::authored::LineStep>,
     ) -> WriteOutcome {
+        use crate::authored_records::lines::{self, Step};
         let location = self.shared.location.clone();
         crate::fault::check("write.user", &request.id)?;
         scoped::require_current(&location, scope)?;
+        if let Some(step) = step {
+            if step.request_id() != request.id
+                || matches!(request.write, UserWrite::ResolveLine { .. })
+            {
+                return Err(StoreError::Conflict(request.id.clone()));
+            }
+            match lines::step(&self.conn, step, &request.machine, &request.authorship)? {
+                Step::Bound(receipt) => {
+                    return crate::user_state::committed(&self.conn, &receipt);
+                }
+                Step::Historical(_) => return Err(StoreError::Conflict(request.id.clone())),
+                Step::Missing => {}
+            }
+        } else {
+            lines::require_independent(&self.conn, request)?;
+        }
         let prepared_scope = self.preflight_saved(index, request, preparation, scope)?;
         let scope = scope.or(prepared_scope.as_ref());
         let tx = self.begin()?;
@@ -1111,7 +1157,12 @@ impl WriterThread {
             .optional()?;
         let number = match previous {
             Some(number) => number,
-            None => self.bump(&tx)?,
+            None => {
+                if matches!(request.write, UserWrite::ResolveLine { .. }) {
+                    lines::require_clear(&tx, request)?;
+                }
+                self.bump(&tx)?
+            }
         };
         let outcome = {
             let source_snapshot = rusqlite::Transaction::new_unchecked(
@@ -1140,6 +1191,11 @@ impl WriterThread {
                 position: self.position()?,
                 outcome,
             });
+        }
+        if let Some(step) = step {
+            lines::bind(&tx, step, &request.id)?;
+        } else if matches!(request.write, UserWrite::ResolveLine { .. }) {
+            lines::begin(&tx, &request.id)?;
         }
         let position = self.commit(tx, number, crate::completion::CommittedParts::AUTHORED)?;
         Ok(Committed { position, outcome })

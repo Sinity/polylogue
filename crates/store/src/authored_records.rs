@@ -4,6 +4,7 @@
 //! ([`trial`]); literal deliveries come directly from their committed body;
 //! restored records apply recorded effects without selecting targets,
 //! families or claims again.
+pub(crate) mod lines;
 mod records;
 #[cfg(test)]
 pub(crate) mod test_db;
@@ -63,6 +64,12 @@ pub(crate) fn stored_request(conn: &Connection, id: &str) -> Result<Option<Prepa
     Ok(Some(prepared))
 }
 
+pub(crate) fn portable_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequest>> {
+    stored_request(conn, id)?
+        .map(|receipt| lines::portable(conn, receipt))
+        .transpose()
+}
+
 /// The existing request row owns the original outcome and immutable effect.
 pub(crate) fn known_request(
     conn: &Connection,
@@ -94,6 +101,7 @@ pub(crate) fn trial<T>(
 
 /// Checks a recorded request's internal consistency without applying it.
 pub fn validate(prepared: &PreparedRequest) -> Result<()> {
+    lines::validate(prepared)?;
     if let UserWrite::Save(save) = &prepared.request.write {
         let parts = save
             .outcomes
@@ -270,9 +278,15 @@ pub(crate) fn restore(
     prepared: &PreparedRequest,
     counter: i64,
 ) -> Result<UserOutcome> {
-    if let Some(known) = stored_request(tx, &prepared.request.id)? {
-        if known != *prepared {
-            return Err(StoreError::Conflict(prepared.request.id.clone()));
+    lines::validate_restore(tx, prepared)?;
+    if let Some(known) = portable_request(tx, &prepared.request.id)? {
+        if lines::extends(&known, prepared)? {
+            let receipts = prepared
+                .effect
+                .line_receipts
+                .as_ref()
+                .ok_or_else(|| StoreError::Conflict(prepared.request.id.clone()))?;
+            lines::restore(tx, &prepared.request.id, receipts)?;
         }
         let mut outcome = known.outcome;
         outcome.repeat = true;
@@ -280,8 +294,23 @@ pub(crate) fn restore(
     }
     validate(prepared)?;
     records::apply(tx, &prepared.effect, counter, true)?;
-    insert_request(tx, prepared, counter)?;
+    if let Some(receipts) = &prepared.effect.line_receipts {
+        let mut native = prepared.clone();
+        native.effect.line_receipts = None;
+        insert_request(tx, &native, counter)?;
+        lines::restore(tx, &prepared.request.id, receipts)?;
+    } else {
+        insert_request(tx, prepared, counter)?;
+    }
     Ok(prepared.outcome.clone())
+}
+
+pub(crate) fn already_restored(conn: &Connection, prepared: &PreparedRequest) -> Result<bool> {
+    lines::validate_restore(conn, prepared)?;
+    Ok(match portable_request(conn, &prepared.request.id)? {
+        Some(known) => !lines::extends(&known, prepared)?,
+        None => false,
+    })
 }
 
 fn insert_request(conn: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
@@ -301,7 +330,7 @@ pub(crate) fn visit(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         let prepared =
-            stored_request(conn, &id)?.ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            portable_request(conn, &id)?.ok_or_else(|| StoreError::NotFound(id.clone()))?;
         accept(&prepared)?;
     }
     Ok(())
