@@ -78,6 +78,8 @@ pub const INPUTS: ArchiveFile = ArchiveFile {
         // The subqueries name this file's own tables: no other file has them.
         "ALTER TABLE observation ADD COLUMN host TEXT;
 UPDATE observation SET host = (SELECT m.host FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) WHERE (SELECT count(*) FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) = 1;",
+        // Establish the source cut while the existing index can still serve.
+        crate::archive::commit_identity::SCHEMA,
         "CREATE TABLE hook_original_admission (
             input TEXT PRIMARY KEY REFERENCES input(id),
             commit_number INTEGER NOT NULL
@@ -89,7 +91,6 @@ CREATE TABLE hook_carrier_selection (
             commit_number INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
 CREATE INDEX hook_carrier_selection_commit_number ON hook_carrier_selection(commit_number);",
-        crate::archive::commit_identity::SCHEMA,
     ],
     conversions: &[],
 };
