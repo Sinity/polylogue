@@ -2,21 +2,26 @@
 //! client's request is inside SQLite, and cancels that client's reads.
 use polylogue_model::LockExt as _;
 use polylogue_store::cancellation::Cancellation;
-use rustix::event::epoll;
 use std::collections::HashMap;
-use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+#[cfg(not(target_os = "macos"))]
+#[path = "hangup/epoll.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "hangup/kqueue.rs"]
+mod platform;
+
 /// The event data of the watcher's own stop signal.
 const STOP: u64 = u64::MAX;
 
 struct HangupShared {
-    epoll: OwnedFd,
-    watched: Mutex<HashMap<u64, Cancellation>>,
+    events: platform::Queue,
+    watched: Mutex<Option<HashMap<u64, Cancellation>>>,
     next: AtomicU64,
 }
 
@@ -35,17 +40,12 @@ pub(crate) struct WatchedConnection {
 
 impl Watcher {
     pub(crate) fn start() -> std::io::Result<Self> {
-        let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+        let events = platform::Queue::new()?;
         let (stop, stopped) = UnixStream::pair()?;
-        epoll::add(
-            &epoll,
-            &stopped,
-            epoll::EventData::new_u64(STOP),
-            epoll::EventFlags::IN,
-        )?;
+        events.watch(&stopped, STOP)?;
         let shared = Arc::new(HangupShared {
-            epoll,
-            watched: Mutex::default(),
+            events,
+            watched: Mutex::new(Some(HashMap::new())),
             next: AtomicU64::new(0),
         });
         let thread = {
@@ -70,17 +70,13 @@ impl Watcher {
     ) -> std::io::Result<WatchedConnection> {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         let fd = socket.as_fd().try_clone_to_owned()?;
-        self.shared.watched.locked().insert(id, cancellation);
-        // Level-triggered: a peer that hung up before registration is seen.
-        if let Err(error) = epoll::add(
-            &self.shared.epoll,
-            &fd,
-            epoll::EventData::new_u64(id),
-            epoll::EventFlags::HUP | epoll::EventFlags::ERR | epoll::EventFlags::ONESHOT,
-        ) {
-            self.shared.watched.locked().remove(&id);
-            return Err(error.into());
-        }
+        let mut watched = self.shared.watched.locked();
+        let connections = watched
+            .as_mut()
+            .ok_or(std::io::Error::other("hang-up watcher stopped"))?;
+        // A peer that hung up before registration is seen at registration.
+        self.shared.events.watch(&fd, id)?;
+        connections.insert(id, cancellation);
         Ok(WatchedConnection {
             shared: Arc::clone(&self.shared),
             id,
@@ -93,32 +89,31 @@ impl HangupShared {
     fn run(&self) {
         let mut events = Vec::with_capacity(64);
         loop {
-            events.clear();
-            match epoll::wait(
-                &self.epoll,
-                rustix::buffer::spare_capacity(&mut events),
-                None,
-            ) {
+            match self.events.wait(&mut events) {
                 Ok(_) => {}
-                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     polylogue_store::log!(error, "hang-up watcher: {error}");
                     // Without a watcher no read could notice its client
                     // leave; cancel what is watched rather than leave it.
-                    for cancellation in self.watched.locked().values() {
-                        cancellation.cancel();
+                    if let Some(connections) = self.watched.locked().take() {
+                        for cancellation in connections.into_values() {
+                            cancellation.cancel();
+                        }
                     }
                     return;
                 }
             }
-            for event in &events {
-                let id = event.data.u64();
+            for id in events.iter().filter_map(platform::hangup_id) {
                 if id == STOP {
                     return;
                 }
-                // A one-shot registration fires once; the entry stays until
-                // its connection drops it.
-                if let Some(cancellation) = self.watched.locked().get(&id) {
+                if let Some(cancellation) = self
+                    .watched
+                    .locked()
+                    .as_mut()
+                    .and_then(|connections| connections.remove(&id))
+                {
                     cancellation.cancel();
                 }
             }
@@ -128,14 +123,16 @@ impl HangupShared {
 
 impl Drop for WatchedConnection {
     fn drop(&mut self) {
-        let _ = epoll::delete(&self.shared.epoll, &self.fd);
-        self.shared.watched.locked().remove(&self.id);
+        self.shared.events.remove(&self.fd);
+        if let Some(connections) = self.shared.watched.locked().as_mut() {
+            connections.remove(&self.id);
+        }
     }
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        let _ = self.stop.write_all(&[1]);
+        let _ = self.stop.shutdown(std::net::Shutdown::Write);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
