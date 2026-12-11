@@ -117,16 +117,20 @@ selection writes nothing. Ordinary catch-up replaces the affected parses,
 including withdrawal of carrier statements that have lost their contribution.
 Only selected original and carrier identities receive an interpretation version.
 
-Catch-up commits index work in parts. Qualify the replacement index on the
-copied archive before selecting the archive and index together for service.
-The ordinary prepared-index handoff checks the native identities of the
-inputs and authored commits the index has taken in. An independent write
-can give a copy the same commit number with different evidence. Prepare the
-copy after the source archive has recorded its initial commit identities,
-then build a new generation from that copy. The owner can accept later writes
-while the build runs. The handoff verifies the prepared prefix, then takes in
-the owner's later commits before selecting the generation. Preserve the
-previous matched cut until replacement and independent restore pass readback.
+Catch-up commits index work in parts. A replacement run on a disposable copy
+qualifies the source mapping and resulting interpretation. Publication on
+the serving archive requires the hook transaction in that archive's writer
+history. The same archive ID and commit number can refer to different
+evidence after a copy accepts its own writes.
+
+Take the construction copy after the serving archive has recorded native
+commit identities for inputs and authored state. It can keep accepting writes
+while the new generation is built. The prepared-index handoff checks the
+native identities of the prefix the new index has taken in and applies the
+serving archive's later commits before selecting the generation. If the hook
+transaction comes after the copy, tail qualification must include its
+captures and interpretation changes. Preserve the previous matched cut until
+replacement and independent restore pass readback.
 
 ## Parses
 
