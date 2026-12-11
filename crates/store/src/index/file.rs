@@ -288,7 +288,8 @@ pub(crate) fn record_start(
     crate::meta_set(index, INDEX_START, serde_json::to_string(start)?)?;
     crate::meta_set(index, ARCHIVE_ID, &archive.0)?;
     crate::meta_set(index, INPUTS_COMMIT, "0")?;
-    crate::meta_set(index, AUTHORED_COMMIT, "0")
+    crate::meta_set(index, AUTHORED_COMMIT, "0")?;
+    crate::archive::commit_identity::start(index)
 }
 
 /// Forgets why `index` started empty once its first fill has finished: a

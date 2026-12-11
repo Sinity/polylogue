@@ -542,34 +542,37 @@ pub(crate) struct AcceptedLine<'a> {
     request_id: &'a str,
 }
 
-pub(crate) type AuthoredReceipt =
-    polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>;
-
 impl AcceptedLine<'_> {
-    /// A receipt must belong to the same caller and follow the accepted line.
+    pub(crate) fn association(
+        self,
+        step: &Call<'_>,
+    ) -> Result<polylogue_model::authored::LineStep, Failure> {
+        let ordinal = step
+            .request_id
+            .strip_prefix(self.request_id)
+            .and_then(|tail| tail.strip_prefix('-'))
+            .and_then(|number| number.parse().ok())
+            .ok_or_else(|| Failure::internal("invalid accepted line step identity"))?;
+        let association = polylogue_model::authored::LineStep {
+            line: self.request_id.into(),
+            ordinal,
+        };
+        if association.request_id() != step.request_id {
+            return Err(Failure::internal("invalid accepted line step identity"));
+        }
+        Ok(association)
+    }
+
     pub(crate) fn receipt(
         self,
         reader: &polylogue_store::Reader<'_>,
         step: &Call<'_>,
-    ) -> Result<Option<(UserWrite, AuthoredReceipt)>, Failure> {
-        let Some((previous, receipt)) = reader.user_receipt(step.request_id)? else {
-            return Ok(None);
-        };
-        let Some((line, parent)) = reader.user_receipt(self.request_id)? else {
-            return Err(Failure::internal(
-                "the accepted line has no committed receipt",
-            ));
-        };
-        if !matches!(line.write, UserWrite::ResolveLine { .. })
-            || line.machine != step.invocation.machine
-            || line.authorship != step.invocation.authorship
-            || previous.machine != line.machine
-            || previous.authorship != line.authorship
-            || receipt.position.authored <= parent.position.authored
-        {
-            return Err(polylogue_store::StoreError::Conflict(step.request_id.into()).into());
-        }
-        Ok(Some((previous.write, receipt)))
+    ) -> Result<Option<polylogue_store::StepReceipt>, Failure> {
+        Ok(reader.line_step_receipt(
+            &self.association(step)?,
+            &step.invocation.machine,
+            &step.invocation.authorship,
+        )?)
     }
 }
 
@@ -997,6 +1000,13 @@ fn execute_steps(
         let work = || {
             if let Some(limit) = limit {
                 limit.check()?;
+            }
+            if step.access() == ToolAccess::Act
+                && !step_call.reader()?.owns_line_execution(call.request_id)?
+            {
+                return Err(Failure::conflict(
+                    "this archive did not accept the live line",
+                ));
             }
             match (&mut stream, &step) {
                 (Some(stream), Step::Read(read)) if read.follow || read.delivery.streams() => {

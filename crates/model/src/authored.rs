@@ -3,8 +3,9 @@
 use crate::user::{
     ChatAction, ChatEvent, Delivery, ImportJob, ImportJobEvent, UserOutcome, UserRequest,
 };
-use crate::{Author, DeliveryOutcome, Timestamp};
+use crate::{Author, BlobHash, DeliveryOutcome, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 stored_names! {
     /// Whether an action may run here. Actions restored from another archive keep
@@ -50,6 +51,44 @@ pub struct AuthoredEffect {
     pub deliveries: Vec<DeliveryChange>,
     pub chats: Vec<ChatChange>,
     pub import_jobs: Vec<ImportJobChange>,
+    /// The line owner's exact accepted child receipts. Only a ResolveLine
+    /// carries these portable associations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_receipts: Option<LineReceipts>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineReceipts {
+    /// Digests of complete prepared requests by one-based step ordinal.
+    pub steps: BTreeMap<u32, BlobHash>,
+}
+
+/// The accepted line position of one authored step, supplied by the
+/// trusted line executor. The writer independently verifies its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineStep {
+    pub line: String,
+    pub ordinal: u32,
+}
+
+impl LineStep {
+    pub fn id_for(line: &str, ordinal: u32) -> String {
+        format!("{line}-{ordinal}")
+    }
+
+    pub fn request_id(&self) -> String {
+        Self::id_for(&self.line, self.ordinal)
+    }
+
+    pub fn of_id(id: &str) -> Option<Self> {
+        let (line, ordinal) = id.rsplit_once('-')?;
+        let step = Self {
+            line: line.into(),
+            ordinal: ordinal.parse().ok()?,
+        };
+        (step.ordinal != 0 && step.request_id() == id).then_some(step)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SavedResult {

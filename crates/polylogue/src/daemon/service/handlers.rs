@@ -555,8 +555,6 @@ pub(crate) fn save_selection(
     selection: &crate::daemon::verbs::Selection,
     call: &Call<'_>,
 ) -> Result<Answer<Committed<WriteResult>>, Failure> {
-    let (d, invocation) = (call.daemon, call.invocation);
-    let request_id: String = call.request_id.into();
     let reader = call.reader()?;
     let selected_scope = reader.scope_token();
     let mut save = polylogue_model::user::Save {
@@ -571,21 +569,6 @@ pub(crate) fn save_selection(
             notify: step.notify,
         }),
     };
-    let intended = UserWrite::Save(Box::new(save.clone()));
-    match repeated_request(&reader, &request_id, &intended, invocation) {
-        Ok(Some(previous)) => {
-            drop(reader);
-            return Ok(super::answers::submit_result(
-                d,
-                invocation,
-                request_id,
-                previous,
-                Some(selected_scope),
-            ));
-        }
-        Err(failure) => return Err(failure),
-        Ok(None) => {}
-    }
     let context = call.context()?;
     let mut kept = super::super::query::save_selected(
         &reader,
@@ -609,10 +592,8 @@ pub(crate) fn save_selection(
         serde_json::json!({ "now": kept["now"], "position":kept["read_position"] }).to_string();
     save.rows_json = kept.to_string();
     save.read_position = read_position;
-    Ok(super::answers::submit_result(
-        d,
-        invocation,
-        request_id,
+    Ok(super::answers::submit_step_result(
+        call,
         UserWrite::Save(Box::new(save)),
         Some(selected_scope),
     ))

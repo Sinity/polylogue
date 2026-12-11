@@ -408,7 +408,7 @@ fn killing_the_test_parent_stops_its_real_daemon() {
         }
     }
     let running = crate::command(dir.path())
-        .args(["--json", "status"])
+        .args(["--json", "--deadline", "10000", "status"])
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .output()
         .unwrap();

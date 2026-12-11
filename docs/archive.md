@@ -32,6 +32,8 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 | Table | One row is |
 |---|---|
 | `request` | one authored request, with its outcome and effect |
+| `line_receipt_owner` | one accepted line with portable receipt metadata, recording whether this archive accepted it for execution |
+| `line_step_receipt` | one ordinal of that line and the digest of its exact authored request, outcome and effect |
 | `annotation` | one annotation revision: a note, tag, setting, saved query name, rubric value or any other kind ([annotations](annotations.md)) |
 | `annotation_link` | one reference an annotation revision makes, in one role |
 | `annotation_current` | a revision's one state in its family (`current`, `superseded` or `withdrawn`), written with the links it follows from |
@@ -117,9 +119,14 @@ Only selected original and carrier identities receive an interpretation version.
 
 Catch-up commits index work in parts. Qualify the replacement index on the
 copied archive before selecting the archive and index together for service.
-An index from an independently modified archive is ineligible for the ordinary
-prepared-index handoff to the serving archive. Preserve the previous matched
-cut until the replacement and independent restore have passed readback.
+The ordinary prepared-index handoff checks the native identities of the
+inputs and authored commits the index has taken in. An independent write
+can give a copy the same commit number with different evidence. Prepare the
+copy after the source archive has recorded its initial commit identities,
+then build a new generation from that copy. The owner can accept later writes
+while the build runs. The handoff verifies the prepared prefix, then takes in
+the owner's later commits before selecting the generation. Preserve the
+previous matched cut until replacement and independent restore pass readback.
 
 ## Parses
 

@@ -18,6 +18,17 @@ impl Verb for Save {
         if on_page(&step)? {
             return super::page::save(&step, selection, call);
         }
+        let accepted = call
+            .accepted_line
+            .ok_or_else(|| Failure::internal("Save has no accepted line"))?;
+        if let Some(receipt) = accepted.receipt(&call.reader()?, call)? {
+            if !receipt.bound {
+                // An old Save receipt does not establish the accepted retained rows
+                // and values. Its frozen result remains readable through its own ID.
+                return Err(super::annotate::unproved_receipt(call));
+            }
+            return reply(command_surface::Answer::ok(receipt.committed), call);
+        }
         check(&step, selection)?;
         let rows = selection
             .query_text()
@@ -50,16 +61,9 @@ impl Verb for Save {
             .map_err(|error| Failure::internal(error.to_string()))?;
             query = value.text;
         }
-        super::committed_step(
+        reply(
             handlers::save_selection(step, query, selection, call)?,
-            call.request_id,
-            |result| {
-                let mut report = result
-                    .save
-                    .expect("Save transaction returns its resolved outcomes");
-                report.repeat |= result.outcome.repeat;
-                StepAnswer::Saved(report)
-            },
+            call,
         )
     }
 
@@ -87,6 +91,21 @@ impl Verb for Save {
             None => format!("would keep {}", selection.described()),
         })
     }
+}
+
+fn reply(
+    answer: command_surface::Answer<
+        polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
+    >,
+    call: &Call<'_>,
+) -> Result<StepDone, Failure> {
+    super::committed_step(answer, call.request_id, |result| {
+        let mut report = result
+            .save
+            .expect("Save transaction returns its resolved outcomes");
+        report.repeat |= result.outcome.repeat;
+        StepAnswer::Saved(report)
+    })
 }
 
 /// Whether the step places rows on a page (`save page:NAME`). The options

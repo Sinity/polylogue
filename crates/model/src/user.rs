@@ -326,7 +326,7 @@ pub struct UserOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssertQueryOutcome {
-    /// Absent when every row was already tagged and no write was submitted.
+    /// Absent when every row was already tagged and the step changed no tags.
     pub id: Option<String>,
     pub repeat: bool,
     pub targets: usize,

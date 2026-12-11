@@ -89,6 +89,7 @@ CREATE TABLE hook_carrier_selection (
             commit_number INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
 CREATE INDEX hook_carrier_selection_commit_number ON hook_carrier_selection(commit_number);",
+        crate::archive::commit_identity::SCHEMA,
     ],
     conversions: &[],
 };
@@ -112,6 +113,19 @@ UPDATE delivery SET execution = 'live';",
 ALTER TABLE delivery ADD COLUMN control TEXT;
 ALTER TABLE delivery_event ADD COLUMN channel TEXT;
 ALTER TABLE delivery_event ADD COLUMN reason TEXT;",
+        // New line requests require an owner receipt from acceptance.
+        // Each bound step is committed with its concrete authored effect.
+        "CREATE TABLE line_receipt_owner (
+  line TEXT PRIMARY KEY REFERENCES request(id),
+  continues_here INTEGER NOT NULL CHECK(continues_here IN (0, 1))
+) STRICT, WITHOUT ROWID;
+CREATE TABLE line_step_receipt (
+  line TEXT NOT NULL REFERENCES line_receipt_owner(line),
+  ordinal INTEGER NOT NULL CHECK(ordinal > 0 AND ordinal <= 4294967295),
+  digest BLOB NOT NULL CHECK(length(digest) = 32),
+  PRIMARY KEY(line, ordinal)
+) STRICT, WITHOUT ROWID;",
+        crate::archive::commit_identity::SCHEMA,
     ],
     conversions: &[Conversion {
         format: 3,
