@@ -117,7 +117,7 @@ fn tag_value_maps_to_key_and_value() {
 }
 
 #[test]
-fn all_tagged_rows_create_no_step_request_and_retries_keep_the_original_result() {
+fn all_tagged_rows_keep_the_original_skip_even_after_withdrawal() {
     let d = test_daemon::start("synthetic tag target");
     let targets = vec!["session:claude-code:s1".into()];
     let original = tag("tag-original", &targets, "status:ready");
@@ -130,15 +130,19 @@ fn all_tagged_rows_create_no_step_request_and_retries_keep_the_original_result()
         text,
         "tagged 0 rows\nalready tagged: session:claude-code:s1\n"
     );
-    assert!(
-        d.daemon
-            .reads
-            .reader()
-            .unwrap()
-            .user_request("tag-already-1")
-            .unwrap()
-            .is_none()
-    );
+    let id = first.id.as_deref().unwrap();
+    let withdrawn = command(
+        "withdraw-tag",
+        &[format!("annotation:{id}@{id}")],
+        json!({"verb":"withdraw"}),
+    )
+    .answer(&d.daemon);
+    assert_eq!(withdrawn.exit_code(), 0, "{withdrawn:?}");
+    let (still_skipped, _) = wrote(&d, tag("tag-already", &targets, "status:ready"));
+    assert_eq!(still_skipped.id, None);
+    assert_eq!((still_skipped.targets, still_skipped.written), (1, 0));
+    assert_eq!(still_skipped.already, targets);
+    assert!(still_skipped.repeat);
     let (repeated, text) = wrote(&d, original);
     assert!(repeated.repeat);
     assert_eq!(repeated.id, first.id);
@@ -226,7 +230,7 @@ fn tag_skips_rows_already_tagged_and_reports_the_accepted_population() {
 }
 
 #[test]
-fn a_tag_over_no_matching_rows_keeps_the_empty_outcome_without_a_step_write() {
+fn a_tag_over_no_matching_rows_keeps_an_empty_receipt_without_an_annotation() {
     let d = test_daemon::start("synthetic tag target");
     let answer = Call::new(
         "rows",
@@ -250,14 +254,16 @@ fn a_tag_over_no_matching_rows_keeps_the_empty_outcome_without_a_step_write() {
     assert_eq!((report.targets, report.written), (0, 0));
     assert_eq!(report.id, None);
     assert!(report.already.is_empty() && undo.is_empty());
+    let request = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .user_request("tag-no-matches-1")
+        .unwrap()
+        .unwrap();
     assert!(
-        d.daemon
-            .reads
-            .reader()
-            .unwrap()
-            .user_request("tag-no-matches-1")
-            .unwrap()
-            .is_none()
+        matches!(request.write, UserWrite::AssertQuery { resolved, .. } if resolved.is_empty())
     );
 }
 

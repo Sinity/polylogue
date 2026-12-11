@@ -229,6 +229,52 @@ fn web_chat_answer_retry_keeps_the_original_turn() {
 }
 
 #[test]
+fn restored_web_chat_answer_cannot_decide_a_local_held_turn() {
+    let source = daemon();
+    let session = "session:chatgpt:conv-9";
+    let answer = || {
+        Call::new(
+            "rows",
+            json!({"selection": session, "steps": [{"verb": "answer", "value": "deny"}]}),
+        )
+        .authorship(operator())
+        .channel(Via::Cli)
+        .id("portable-answer")
+    };
+    send(&source, session, "source turn");
+    crate::test_answers::step(answer().answer(&source.daemon));
+    let mut parent = None;
+    source
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .visit_authored(&mut |request| {
+            if request.request.id == "portable-answer" {
+                parent = Some(request.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let target = daemon();
+    let held = send(&target, session, "different local turn");
+    target
+        .daemon
+        .writer()
+        .archive()
+        .restore_authored(parent.unwrap())
+        .unwrap();
+    let refusal = crate::test_answers::refusal(answer().answer(&target.daemon));
+    assert_eq!(refusal.code.as_deref(), Some("conflict"));
+    assert_eq!(refusal.message, "this archive did not accept the live line");
+    assert_eq!(
+        action(&target, held["id"].as_str().unwrap()).status(0).0,
+        polylogue_model::user::ChatStatus::AwaitingApproval
+    );
+}
+
+#[test]
 fn web_chat_previews_check_eligibility_without_writing() {
     let d = test_daemon::start("web chat previews");
     let session = "session:chatgpt:conv-9";

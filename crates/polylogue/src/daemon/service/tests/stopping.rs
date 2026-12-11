@@ -4,6 +4,15 @@ use polylogue_model::SessionId;
 use polylogue_store::fault::{self, Action};
 use std::time::{Duration, Instant};
 
+/// Lets the runtime join a deliberately held worker if an assertion fails.
+struct ReleaseFault;
+
+impl Drop for ReleaseFault {
+    fn drop(&mut self) {
+        fault::release();
+    }
+}
+
 /// One session is parsed, then five more are written together and the
 /// parse of the first of them is held. A stop then discards the held
 /// parse's private reading, keeps its stored bytes and starts no queued
@@ -243,9 +252,8 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     resumed.shutdown().unwrap();
 }
 
-/// On a new archive, files are stored and parsed newest first, whatever
-/// tool wrote them (docs/capture.md, Discovery): while the parse of one
-/// file is held, every file newer than it can be read and no older one.
+/// A new archive submits captures newest first across tools and serves
+/// already completed reads while the declared parent's parse is held.
 #[test]
 fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     use polylogue_model::read::{
@@ -287,12 +295,15 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     ] {
         claude(name, name, modified, &text);
     }
-    for (name, modified) in [("gemini-new", 2), ("gemini-old", 1)] {
+    for (name, modified, text) in [
+        ("gemini-new", 2, "recent needle"),
+        ("gemini-old", 1, "earlier conversation"),
+    ] {
         let file = format!(
             r#"{{"sessionId":"{name}","projectHash":"abc","startTime":"2026-03-14T18:01:43Z",
                 "lastUpdated":"2026-03-14T18:01:43Z","messages":[{{"id":"{name}",
                 "timestamp":"2026-03-14T18:01:43Z","type":"user",
-                "content":[{{"text":"recent needle"}}]}}]}}"#
+                "content":[{{"text":"{text}"}}]}}]}}"#
         );
         write_at(
             &chats.join(format!("session-{name}.json")),
@@ -321,9 +332,21 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     let mut engine = crate::test_daemon::engine_config(home);
     engine.workers = 1;
     fault::clear();
-    // The file held is one of the two of time 2. The other, a Gemini
-    // session, may be parsed before or after it and is not looked at.
-    fault::arm("parse", "rollout-codex-next", Action::Hold, 0, 1);
+    let startup_files = [
+        ("claude-new.jsonl", 4),
+        ("claude-old.jsonl", 3),
+        ("rollout-codex-new.jsonl.zst", 3),
+        ("session-gemini-new.json", 2),
+        ("rollout-codex-next.jsonl.zst", 2),
+        ("session-gemini-old.json", 1),
+        ("rollout-codex-old.jsonl.zst", 1),
+    ];
+    for (name, _) in startup_files {
+        fault::arm("capture.writer_taken", name, Action::Record, 0, 1);
+    }
+    // Hold the parent itself to observe the fork before its parent is
+    // published. Capture order is checked separately below.
+    fault::arm("parse", "rollout-codex-old", Action::Hold, 0, 1);
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&engine, &root),
         engine,
@@ -331,7 +354,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         &Default::default(),
     )
     .unwrap();
-    let _release = runtime.daemon.archive.stop().on_cancel(fault::release);
+    let release = ReleaseFault;
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     // What the worker handed over before the held parse is stored and
     // committed by the writer's own threads; wait for them, not the pool.
@@ -341,13 +364,21 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         ("claude-code:claude-new", 1),
         ("claude-code:claude-old", 1),
         ("codex:codex-new", 1),
-        ("codex:codex-next", 0),
-        ("gemini-cli:gemini-old", 0),
         ("codex:codex-old", 0),
     ] {
         let id = SessionId::parse(id).unwrap();
         assert_eq!(reader.messages(&id, false).unwrap().len(), shown, "{id}");
     }
+    let gemini_messages = |id| {
+        reader
+            .messages(&SessionId::parse(id).unwrap(), false)
+            .unwrap()
+    };
+    assert!(
+        gemini_messages("gemini-cli:gemini-old").is_empty()
+            || gemini_messages("gemini-cli:gemini-new").len() == 1,
+        "the older Gemini export appeared before the newer one"
+    );
     let codex_new = SessionId::parse("codex:codex-new").unwrap();
     assert!(
         reader
@@ -398,13 +429,19 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
             "rows",
             json!({"selection": "sessions where needle since:2026-03-01"}),
         );
-        if reply.value().is_some_and(|value| {
-            // The newest Claude Code session, and the Gemini session of
-            // the held file's time when it was parsed first.
-            value["reply"]["rows"]
-                .as_array()
-                .is_some_and(|rows| (1..=2).contains(&rows.len()))
-        }) {
+        if let Some(rows) = reply
+            .value()
+            .and_then(|value| value["reply"]["rows"].as_array())
+            && rows.iter().any(|row| row["id"] == "claude-code:claude-new")
+        {
+            assert!(
+                (1..=2).contains(&rows.len())
+                    && rows.iter().all(|row| matches!(
+                        row["id"].as_str(),
+                        Some("claude-code:claude-new" | "gemini-cli:gemini-new")
+                    )),
+                "{reply:?}"
+            );
             assert_eq!(reply.exit_code(), 5, "{reply:?}");
             break;
         }
@@ -456,7 +493,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     }
 
     claude("claude-late", "claude-new", 5, "late recent needle");
-    fault::release();
+    drop(release);
     let deadline = Instant::now() + Duration::from_secs(30);
     let claude_new = SessionId::parse("claude-code:claude-new").unwrap();
     let codex_old = SessionId::parse("codex:codex-old").unwrap();
@@ -468,15 +505,18 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         );
         if [
             "claude-code:claude-old",
+            "gemini-cli:gemini-new",
             "gemini-cli:gemini-old",
+            "codex:codex-next",
             "codex:codex-old",
         ]
         .iter()
         .all(|id| {
-            !reader
+            reader
                 .messages(&SessionId::parse(id).unwrap(), false)
                 .unwrap()
-                .is_empty()
+                .len()
+                == 1
         }) && reader
             .messages(&claude_new, false)
             .unwrap()
@@ -516,6 +556,18 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         )
     )));
     runtime.shutdown().unwrap();
+    let captures = fault::recorded("capture.writer_taken");
+    let order: Vec<_> = captures
+        .iter()
+        .map(|(path, _)| {
+            startup_files
+                .iter()
+                .find(|(name, _)| std::path::Path::new(path).ends_with(name))
+                .unwrap()
+                .1
+        })
+        .collect();
+    assert_eq!(order, [4, 3, 3, 2, 2, 1, 1], "{captures:?}");
     fault::clear();
 }
 
@@ -683,14 +735,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         &Default::default(),
     )
     .unwrap();
-    // Release before dropping the runtime even if a read or assertion fails.
-    struct ReleaseWalk;
-    impl Drop for ReleaseWalk {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
-    let release_walk = ReleaseWalk;
+    let release_walk = ReleaseFault;
     assert!(
         fault::wait_held_within(Duration::from_secs(30)),
         "the walk did not reach the last file"

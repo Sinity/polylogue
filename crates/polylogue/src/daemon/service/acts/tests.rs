@@ -552,19 +552,25 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
         .release_host(&SessionId::parse("codex:t1").unwrap());
     let request = polylogue_store::user_writes::new_request_id();
     let send = || {
-        crate::test_answers::json(
-            super::send(
-                &d.daemon,
-                &invocation(&d),
-                &request,
-                "@[role:reviewer]",
-                "review my diff",
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
+        let answer = crate::test_daemon::Call::new(
+            "rows",
+            json!({
+                "references": ["role:reviewer"],
+                "steps": [{"verb": "send", "text": "review my diff"}]
+            }),
         )
+        .id(&request)
+        .authorship(invocation(&d).authorship)
+        .wake(polylogue_reading::operation::Wake::Operator)
+        .answer(&d.daemon);
+        let crate::protocol::line::StepAnswer::Sent(sent) = crate::test_answers::step(answer)
+        else {
+            panic!("expected a send report");
+        };
+        let [crate::protocol::acts::SendTarget::Session(reply)] = sent.reached.as_slice() else {
+            panic!("expected a hosted role recipient: {sent:?}");
+        };
+        serde_json::to_value(reply).unwrap()
     };
     let first = send();
     assert_eq!(first["deliveries"][0]["session"], "codex:t2");

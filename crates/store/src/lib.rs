@@ -88,6 +88,7 @@ pub mod timing;
 pub mod tool_databases;
 mod unit;
 pub(crate) mod user_state;
+pub use user_state::StepReceipt;
 pub mod user_writes;
 pub mod vectors;
 pub mod verify;

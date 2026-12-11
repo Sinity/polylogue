@@ -1,5 +1,6 @@
 //! The archive directory, its single-writer lock and connection settings.
 
+pub(crate) mod commit_identity;
 pub mod index_build;
 pub(crate) mod index_instance;
 pub(crate) mod metadata;
@@ -28,7 +29,9 @@ pub(crate) fn bump_file_counter(
     tx: &Transaction<'_>,
     schema: crate::source::ArchiveSchema,
 ) -> Result<u64> {
-    raise_commit_number(tx, schema.name())
+    let number = raise_commit_number(tx, schema.name())?;
+    commit_identity::record(tx, schema, number)?;
+    Ok(number)
 }
 
 fn raise_commit_number(tx: &Connection, schema: &str) -> Result<u64> {

@@ -446,6 +446,38 @@ pub(crate) fn submit_result(
     w: UserWrite,
     selected_scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
+    submit_authored(d, invocation, request_id, w, selected_scope, None)
+}
+
+pub(crate) fn submit_step_result(
+    call: &crate::daemon::handler::Call<'_>,
+    write: UserWrite,
+    scope: Option<polylogue_store::ReadScopeToken>,
+) -> Answer<Committed<user_writes::WriteResult>> {
+    let Some(line) = call.accepted_line else {
+        return Failure::internal("authored step has no accepted line").answer();
+    };
+    match line.association(call) {
+        Ok(step) => submit_authored(
+            call.daemon,
+            call.invocation,
+            call.request_id.into(),
+            write,
+            scope,
+            Some(step),
+        ),
+        Err(failure) => failure.answer(),
+    }
+}
+
+fn submit_authored(
+    d: &Daemon,
+    invocation: &Invocation,
+    request_id: String,
+    w: UserWrite,
+    selected_scope: Option<polylogue_store::ReadScopeToken>,
+    step: Option<polylogue_model::authored::LineStep>,
+) -> Answer<Committed<user_writes::WriteResult>> {
     if let Err(failure) = invocation
         .check_parent_lifetime()
         .map_err(Failure::from)
@@ -456,15 +488,17 @@ pub(crate) fn submit_result(
     let writes = d.writer();
     let request = invocation.request(request_id, w);
     let preparation = authored_preparation();
-    match writes.archive().submit(
-        polylogue_store::writer::CheckedRequest {
-            request,
-            scope: selected_scope,
-            preparation: Some(preparation),
-            parent: invocation.parent_lifetime(),
-        },
-        None,
-    ) {
+    let submission = polylogue_store::writer::CheckedRequest {
+        request,
+        scope: selected_scope,
+        preparation: Some(preparation),
+        parent: invocation.parent_lifetime(),
+    };
+    let committed = match step {
+        Some(step) => writes.archive().submit_step(submission, step),
+        None => writes.archive().submit(submission, None),
+    };
+    match committed {
         Ok(committed) => Answer::ok(committed),
         Err(error) => store_error(&error),
     }

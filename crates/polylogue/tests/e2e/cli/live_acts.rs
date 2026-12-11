@@ -121,13 +121,12 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     assert_eq!(event["kind"], "registry_hosted_ended");
     assert_eq!(event["data"]["detail"], "exit status: 3: sign-in required");
     let session = format!("session:{}", event["session"].as_str().unwrap());
-    let out = cli(&env, &[&session, "read", "--view", "live"]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .contains("exit status: 3: sign-in required")
-    );
+    // The event can be visible before the session fold reaches it.
+    wait_for("the live view to show the recorded harness exit", || {
+        let out = cli(&env, &[&session, "read", "--view", "live"]);
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("exit status: 3: sign-in required")
+    });
 }
 
 #[test]
