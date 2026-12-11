@@ -10,6 +10,7 @@ pub struct CapturedSession {
     pub messages: u64,
     pub downloading: bool,
     pub files_missing: bool,
+    pub rendered_turns: bool,
     /// When the latest stored capture of it was taken (ms): the provider's
     /// conversation at that moment is in the archive.
     pub last_captured_at: Option<i64>,
@@ -55,9 +56,11 @@ impl Reader<'_> {
                         last_captured_at: state.last_captured_at,
                         downloading: false,
                         files_missing: false,
+                        rendered_turns: false,
                     });
                 if let Some(held) = &mut held {
-                    (held.downloading, held.files_missing) = self.capture_file_state(id)?;
+                    (held.downloading, held.files_missing, held.rendered_turns) =
+                        self.capture_file_state(id)?;
                 }
                 Ok(held)
             })
@@ -67,11 +70,14 @@ impl Reader<'_> {
     /// Whether the newest capture is still waiting for attachment bytes.
     pub fn downloading_files(&self, session: &polylogue_model::SessionId) -> Result<bool> {
         self.capture_file_state(session)
-            .map(|(downloading, _)| downloading)
+            .map(|(downloading, _, _)| downloading)
     }
 
     /// Whether a download was pending, and whether any file lacks bytes.
-    fn capture_file_state(&self, session: &polylogue_model::SessionId) -> Result<(bool, bool)> {
+    fn capture_file_state(
+        &self,
+        session: &polylogue_model::SessionId,
+    ) -> Result<(bool, bool, bool)> {
         let data: Option<Vec<u8>> = self.conn()?.scalar_optional(
             &format!(
                 "SELECT {} FROM event e JOIN session s ON s.pk = e.session_pk
@@ -82,11 +88,14 @@ impl Reader<'_> {
             [session.to_string()],
         )?;
         let Some(data) = data else {
-            return Ok((false, false));
+            return Ok((false, false, false));
         };
         let data: polylogue_model::Json = crate::encoding::read_json(&data)?;
         let mut downloading = false;
-        let mut missing = false;
+        let mut missing = data
+            .pointer("/provenance/files_unlisted")
+            .and_then(polylogue_model::Json::as_bool)
+            == Some(true);
         for reason in data["attachments"]
             .as_array()
             .into_iter()
@@ -96,7 +105,11 @@ impl Reader<'_> {
             missing = true;
             downloading |= reason == "downloading";
         }
-        Ok((downloading, missing))
+        let rendered_turns = data
+            .pointer("/provenance/capture_content")
+            .and_then(polylogue_model::Json::as_str)
+            == Some("rendered_turns");
+        Ok((downloading, missing, rendered_turns))
     }
 
     /// The files of `session` whose bytes are stored, by the provider's

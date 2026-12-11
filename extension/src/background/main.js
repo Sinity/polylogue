@@ -113,7 +113,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     const delay = state ? Math.max(0, state.last + SPACING_MS - now) : 0;
     try {
       await new Promise((resolve) => setTimeout(resolve, delay));
-      await captureTab(tabId, reason);
+      if ((await settings()).automatic) await captureTab(tabId, reason);
     } finally {
       next.busy = false;
       next.last = Date.now();
@@ -144,6 +144,8 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       provider, conversation, panel, last, host: hostState,
       state: held?.state || "unknown", messages: held?.messages ?? null, daemon: held?.daemon || "no_answer",
       downloading: held?.downloading === true,
+      files_missing: held?.files_missing === true,
+      rendered_turns: held?.rendered_turns === true,
     };
   }
 

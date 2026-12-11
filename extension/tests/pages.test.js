@@ -405,9 +405,9 @@ describe("the shared page script", () => {
     const tab = { id: 1, url };
     const nativeUrl = "https://chatgpt.com/backend-api/conversation/c1";
     const tail = "z".repeat(2100);
-    const snapshot = (text) => ({ conversation_id: "c1", mapping: {
+    const snapshot = (text) => ({ conversation_id: "c1", current_node: "second", mapping: {
       first: { message: { id: "m1", author: { role: "user" }, content: { parts: [text] } } },
-      second: { message: { id: "m2", author: { role: "assistant" }, content: { parts: [tail] } } },
+      second: { parent: "first", message: { id: "m2", author: { role: "assistant" }, content: { parts: [tail] } } },
     } });
     const routes = Object.fromEntries([chatgptSession, [nativeUrl, [200, snapshot("first")]]]);
     const menu = '<div role="menu" id="menu"></div>';
@@ -454,7 +454,7 @@ describe("the shared page script", () => {
       const opened = await extension.captureTab(tab.id, "opened");
       const { problems } = await chrome.storage.session.get({ problems: [] });
       expect(opened, problems.map(({ text }) => text).join("\n")).toMatchObject({ outcome: "stored" });
-      const shown = "shown chatgpt:c1";
+      const shown = "covered page chatgpt:c1";
       const original = (await chrome.storage.local.get(shown))[shown];
 
       routes[nativeUrl][1] = snapshot("other");

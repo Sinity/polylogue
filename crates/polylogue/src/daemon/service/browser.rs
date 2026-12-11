@@ -480,6 +480,7 @@ browser!(
                     messages: held.as_ref().map(|h| h.messages),
                     downloading: held.as_ref().map(|h| h.downloading),
                     files_missing: held.as_ref().map(|h| h.files_missing),
+                    rendered_turns: held.as_ref().and_then(|h| h.rendered_turns.then_some(true)),
                     last_captured_at: held.and_then(|h| h.last_captured_at),
                 }
             })

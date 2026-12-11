@@ -89,6 +89,7 @@ describe("a conversation's capture state", () => {
       [{ ...page, state: "archived" }, "in_archive"],
       [{ ...page, state: "archived", last: failed }, "in_archive"],
       [{ ...page, state: "archived", downloading: true }, "in_archive_files_downloading"],
+      [{ ...page, state: "archived", files_missing: true }, "in_archive_files_missing"],
       [{ ...page, state: "spooled" }, "stored_being_read"],
       [{ ...page, state: "spooled", last: failed }, "stored_being_read"],
       [{ ...page, state: "spooled", daemon: "no_answer" }, "stored_daemon_not_answering"],
@@ -105,7 +106,8 @@ describe("a conversation's capture state", () => {
     const facts = { ...page, error: undefined, messages: 2 };
     for (const [given] of [
       [{ error: "x" }], [null], [{ provider: "grok" }], [{ ...facts, host: "missing" }], [{ ...facts, host: "failed" }],
-      [{ ...facts, state: "archived" }], [{ ...facts, state: "archived", downloading: true }], [{ ...facts, state: "spooled" }],
+      [{ ...facts, state: "archived" }], [{ ...facts, state: "archived", downloading: true }],
+      [{ ...facts, state: "archived", files_missing: true }], [{ ...facts, state: "spooled" }],
       [{ ...facts, state: "spooled", daemon: "no_answer" }], [{ ...facts, state: "missing", last: { outcome: "failed", at: now(), text: "x" } }],
       [{ ...facts, state: "missing" }], [{ ...facts, state: "unknown", daemon: "no_answer" }],
     ]) {

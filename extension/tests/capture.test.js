@@ -6,10 +6,11 @@ import { fakeChrome, json, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
 
 const CONVERSATION = {
-  conversation_id: "c1", title: "Synthetic", mapping: {
+  conversation_id: "c1", current_node: "n1", title: "Synthetic", mapping: {
     n1: { id: "n1", message: { id: "m1", author: { role: "user" }, content: { parts: ["hello"] } } },
   },
 };
+const HELLO_PROOF = [["m1", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]];
 
 /** A host that stores captures by their bytes, as the real one does. */
 function storingHost(files = []) {
@@ -25,6 +26,7 @@ function storingHost(files = []) {
     },
     "internal conversations": () => ({ json: { daemon: "running", conversations: [{ id: "c1", state: "archived", messages: 1,
       downloading: stored.length > 0 && JSON.parse(stored.at(-1)).session.attachments.some((a) => a.not_fetched === "downloading"),
+      files_missing: stored.length > 0 && JSON.parse(stored.at(-1)).session.attachments.some((a) => a.not_fetched),
     }] } }),
     "set": () => ({ json: { value: { type: "boolean", value: false } } }),
     "rows": () => ({ json: { reply: { rows: [] } } }),
@@ -130,7 +132,7 @@ describe("a capture", () => {
     const capture = JSON.parse(await body.text());
     expect(capture.polylogue_capture_kind).toBe("browser_llm_session");
     expect(capture.raw_provider_payload).toEqual(CONVERSATION);
-    expect(capture.provenance).toEqual({ captured_at: "2026-10-26T00:00:00.000Z", source_url: "https://chatgpt.com/c/c1", extension_version: "1.0", reason: "changed" });
+    expect(capture.provenance).toEqual({ captured_at: "2026-10-26T00:00:00.000Z", source_url: "https://chatgpt.com/c/c1", extension_version: "1.0", reason: "changed", capture_content: "provider" });
     expect(capture.session).toMatchObject({ provider: "chatgpt", provider_session_id: "c1", session_kind: "standard" });
     expect(capture.session.attachments[0]).toMatchObject({ provider_attachment_id: "file-1", message_provider_id: "m1", content_base64: "AQID" });
     expect(capture.session.attachments[1]).toMatchObject({ provider_attachment_id: "file-2", not_fetched: "gone" });
@@ -408,6 +410,11 @@ describe("a capture", () => {
     expect(JSON.parse(host.stored[1]).session.attachments[0].not_fetched).toBe("gone");
     const { problems } = await chrome.storage.session.get({ problems: [] });
     expect(problems[0].text).toContain("could not be downloaded");
+    expect((await extension.captureTab(1, "sweep")).outcome).toBe("unchanged");
+    expect(page.asked.filter(({ type }) => type === "file")).toHaveLength(1);
+    await extension.captureTab(1, "asked", true);
+    await extension.capturer.downloads();
+    expect(page.asked.filter(({ type }) => type === "file")).toHaveLength(2);
   });
 
   it("is not stored again over several cycles when the provider only reorders its JSON or adds null keys", async () => {
@@ -692,7 +699,7 @@ it("an_unchanged_conversation_is_not_fetched_on_a_sweep, while an explicit captu
   const page = chatgptPage();
   let shown = "https://chatgpt.com/c/c1\n5\nhello";
   const answer = (request) => (request.type === "page"
-    ? { status: 200, info: { id: "c1", temporary: false }, shown }
+    ? { status: 200, info: { id: "c1", temporary: false }, shown, proof: shown.endsWith("\nhello") ? HELLO_PROOF : [["new", "unknown"]] }
     : page.answer(request));
   const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
   const fetches = () => page.asked.filter((request) => request.type === "conversation").length;
@@ -708,8 +715,54 @@ it("an_unchanged_conversation_is_not_fetched_on_a_sweep, while an explicit captu
   shown = "https://chatgpt.com/c/c1\n11\nhello again";
   expect((await extension.captureTab(1, "sweep")).outcome).toBe("unchanged");
   expect(fetches()).toBe(3);
+  expect((await extension.captureTab(1, "sweep")).outcome).toBe("unchanged");
+  expect(fetches()).toBe(4);
   // Only the explicit capture was stored again.
   expect(host.stored).toHaveLength(2);
+});
+
+it("retries attachment discovery when the provider and page still show the same conversation", async () => {
+  const host = storingHost([]);
+  let listings = 0;
+  host.operations["internal capture-files"] = () => {
+    if (++listings === 1) return { status: 503, json: { error: "temporarily_unavailable" } };
+    return { json: { conversation: { provider: "chatgpt", id: "c1" }, files: [] } };
+  };
+  const page = chatgptPage();
+  const answer = (request) => request.type === "page"
+    ? { status: 200, info: { id: "c1" }, shown: "one turn", proof: HELLO_PROOF } : page.answer(request);
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+  const extension = start(chrome, { indexedDB: new IDBFactory() });
+  await extension.captureTab(1, "changed");
+  expect(JSON.parse(host.stored[0]).provenance.files_unlisted).toBe(true);
+  await extension.captureTab(1, "sweep");
+  await extension.captureTab(1, "sweep");
+  expect(listings).toBe(2);
+  expect(JSON.parse(host.stored.at(-1)).provenance.files_unlisted).toBeUndefined();
+});
+
+it("downloads same-name files independently across turns and retries a timeout once", async () => {
+  const files = [
+    { id: "result", message: "one", name: "result", url: "/a/result" },
+    { id: "result", message: "one", name: "result", url: "/b/result" },
+    { id: "result", message: "two", name: "result", url: "/a/result" },
+  ];
+  const host = storingHost(files);
+  const page = chatgptPage();
+  let downloads = 0;
+  const answer = (request) => {
+    if (request.type !== "file") return page.answer(request);
+    if (++downloads === 1) return { status: 408 };
+    return { status: 200, body: new Blob([request.file.message, request.file.url]) };
+  };
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+  const extension = start(chrome, { indexedDB: new IDBFactory() });
+  await extension.captureTab(1, "changed");
+  await extension.capturer.downloads();
+  const attachments = JSON.parse(host.stored.at(-1)).session.attachments;
+  expect(attachments.map((file) => [file.message_provider_id, file.url, atob(file.content_base64)]))
+    .toEqual(files.map((file) => [file.message, file.url, file.message + file.url]));
+  expect(downloads).toBe(4);
 });
 
 it.each(["missing", "unknown"])("captures cached content when the daemon reports it as %s", async (state) => {
