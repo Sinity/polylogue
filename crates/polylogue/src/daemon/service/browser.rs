@@ -246,7 +246,7 @@ fn wait_for_job(
             observation.job = Some(id.into());
             observation.since = None;
             let arguments = serde_json::to_value(observation).map_err(Failure::internal)?;
-            let again = match call.context()?.accepted_request() {
+            let again = match call.context()?.invocation().accepted_request() {
                 Some(request) => command_surface::RunnableRequest {
                     arguments,
                     ..request.clone()

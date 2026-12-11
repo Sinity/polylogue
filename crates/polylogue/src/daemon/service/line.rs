@@ -408,20 +408,20 @@ fn plural_kind(references: &[Reference]) -> String {
 /// The request to continue this line, retaining its envelope options.
 fn repeated(rows: &Rows, call: &Call<'_>) -> Result<command_surface::RunnableRequest, Failure> {
     let context = call.context()?;
-    let mut request =
-        context
-            .accepted_request()
-            .cloned()
-            .unwrap_or_else(|| command_surface::RunnableRequest {
-                operation: "rows".into(),
-                arguments: serde_json::Value::Null,
-                request_id: call.request_id.into(),
-                deadline: Default::default(),
-                budget_tokens: call.budget,
-                cursor: call.cursor.map(str::to_owned),
-                fresh: false,
-                format: Default::default(),
-            });
+    let mut request = context
+        .invocation()
+        .accepted_request()
+        .cloned()
+        .unwrap_or_else(|| command_surface::RunnableRequest {
+            operation: "rows".into(),
+            arguments: serde_json::Value::Null,
+            request_id: call.request_id.into(),
+            deadline: Default::default(),
+            budget_tokens: call.budget,
+            cursor: call.cursor.map(str::to_owned),
+            fresh: false,
+            format: Default::default(),
+        });
     if request.operation == "rows"
         && serde_json::from_value::<Rows>(request.arguments.clone())
             .is_ok_and(|original| original == *rows)
@@ -966,7 +966,7 @@ impl Stream<'_> {
             self.output,
             &LineReads {
                 daemon: call.daemon,
-                accepted: self.context.accepted_request(),
+                accepted: self.context.invocation().accepted_request(),
             },
         )?;
         Ok(answer
@@ -1136,7 +1136,7 @@ fn rows_page<'daemon>(
                 let next = answer
                     .value
                     .next()
-                    .zip(context.accepted_request())
+                    .zip(context.invocation().accepted_request())
                     .map(|(cursor, request)| {
                         let mut request = request.clone();
                         request.cursor = Some(cursor.to_owned());

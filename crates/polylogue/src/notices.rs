@@ -119,7 +119,7 @@ fn local_attention(
     reader: &polylogue_store::Reader<'_>,
     context: &polylogue_reading::operation::Context,
 ) -> Result<LocalAttention, HeldNoticeBody> {
-    let catalog = reader.settings_catalog(&context.machine)?;
+    let catalog = reader.settings_catalog(&context.invocation().machine)?;
     let (quiet, budget) = polylogue_model::settings::Snapshot::new(catalog)
         .standalone_attention()
         .map_err(|e| e.to_string())?;
@@ -149,7 +149,7 @@ fn initial(
         )
     });
     Ok(Checkpoint {
-        owner: context.machine.clone(),
+        owner: context.invocation().machine.clone(),
         evaluator: Evaluator::new(context.clock.now.as_millisecond(), vec![], &calendar)
             .map_err(|e| e.to_string())?,
         rules: vec![],
@@ -170,7 +170,7 @@ fn load_or_initial(
     reader: &polylogue_store::Reader<'_>,
     context: &polylogue_reading::operation::Context,
 ) -> Result<(Option<polylogue_model::BlobHash>, Checkpoint), HeldNoticeBody> {
-    let previous = reader.notice_checkpoint(&context.machine)?;
+    let previous = reader.notice_checkpoint(&context.invocation().machine)?;
     let prior = previous
         .as_ref()
         .map(Checkpoint::identity)
@@ -212,7 +212,9 @@ fn persist(
     let id = canonical_json::canonical_hash("polylogue-signal-commit", &commit)
         .map_err(|e| e.to_string())?;
     let id = format!("signal:{}", id.to_hex());
-    let request = context.request(id, UserWrite::NoticeCommit(Box::new(commit)));
+    let request = context
+        .invocation()
+        .request(id, UserWrite::NoticeCommit(Box::new(commit)));
     writes.archive().user(request)?;
     Ok(true)
 }

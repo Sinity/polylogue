@@ -318,7 +318,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
     let context = operation(&fixture.daemon).unwrap();
     writes
         .archive()
-        .user(context.request("authored-wake".into(), write))
+        .user(context.invocation().request("authored-wake".into(), write))
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     fixture.wait_for(|status| {
@@ -382,7 +382,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
     assert_eq!(context.clock.now.as_millisecond(), FIXED);
     let outcome = writes
         .archive()
-        .user(context.request("cue:rule".into(), write))
+        .user(context.invocation().request("cue:rule".into(), write))
         .unwrap();
     assert!(!outcome.repeat);
     let reader = fixture.daemon.reads.reader().unwrap();
@@ -529,7 +529,7 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
         .daemon
         .writer()
         .archive()
-        .user(context.request(
+        .user(context.invocation().request(
             "asserted:signal".into(),
             UserWrite::Assert {
                 annotations: vec![polylogue_model::annotation::NewAnnotation {

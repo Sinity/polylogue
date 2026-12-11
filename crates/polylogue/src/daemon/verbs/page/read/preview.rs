@@ -17,7 +17,7 @@ pub(super) fn live(
     limit: &ReadLimit,
     query: &str,
 ) -> Result<SlotContent, Failure> {
-    let here = if context.working_directory().is_none() {
+    let here = if context.invocation().working_directory().is_none() {
         ValueState::Unavailable {
             reason: "the viewer supplied no working directory".into(),
         }

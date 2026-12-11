@@ -139,7 +139,7 @@ pub fn resolve_start(
         let after = if from_seen && !logical {
             let target = polylogue_model::Reference::Session(scope.session.clone());
             let mut marks = reader.seen_marks(
-                &operation.authorship.author.to_string(),
+                &operation.invocation().authorship.author.to_string(),
                 std::slice::from_ref(&target),
             )?;
             if marks.len() > 1 {
@@ -367,11 +367,11 @@ fn prepared<T>(
         let snapshot = ReadSnapshot {
             query: format!("query:{}", selection.query_id()),
             query_text: reading.target.clone(),
-            ran_at: operation.ran_at,
+            ran_at: operation.invocation().at,
             read_position: reader.read_position()?,
             missing: services.missing(reader)?,
             enabled_alternates: reading.alternates.clone(),
-            author: operation.authorship.author.clone(),
+            author: operation.invocation().authorship.author.clone(),
             notes: selection.program().notes.clone(),
             incomplete: selection.program().incomplete.clone(),
         };
@@ -565,6 +565,7 @@ fn compiled_run(
         ranking_identity.clone(),
     )?;
     let accepted = operation
+        .invocation()
         .accepted_request()
         .map(serde_json::to_value)
         .transpose()
@@ -588,10 +589,10 @@ fn compiled_run(
     let run = QueryRun {
         id: crate::operation::new_run_id(),
         query_id: Some(selection.query_id()),
-        at: operation.ran_at,
+        at: operation.invocation().at,
         read_position: reader.read_position()?,
-        machine: operation.machine.clone(),
-        authorship: operation.authorship.clone(),
+        machine: operation.invocation().machine.clone(),
+        authorship: operation.invocation().authorship.clone(),
         binding: RunBinding::Original {
             execution: Box::new(binding),
         },
@@ -616,7 +617,7 @@ fn record_read<T>(
     let hash = run.binding_hash().map_err(Error::internal)?;
     execution::record(
         &writer,
-        operation.parent_lifetime(),
+        operation.invocation().parent_lifetime(),
         Some(object),
         run,
         hash,
@@ -712,6 +713,7 @@ pub fn seed(target: &str) -> u64 {
 /// The deadline the caller asked for, carried to every continuation.
 fn deadline(operation: &crate::operation::Context) -> command_surface::Deadline {
     operation
+        .invocation()
         .accepted_request()
         .map_or(command_surface::Deadline::Default, |request| {
             request.deadline
@@ -1048,7 +1050,7 @@ fn rows_page(
     };
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
-        at: operation.ran_at,
+        at: operation.invocation().at,
         target: &reading.target,
         options: &reading.options,
         near,
