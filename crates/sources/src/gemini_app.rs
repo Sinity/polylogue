@@ -1,7 +1,8 @@
 //! The Gemini app, from Google Takeout: `My Activity/Gemini Apps/
 //! MyActivity.html`, one activity cell per prompt. A cell reads
 //! `Prompted <prompt><br>[notes<br>]<date><br><response html>`; its caption
-//! names the conversation (`https://gemini.google.com/app/<id>`). `Used …`
+//! or an adjacent anchor names the conversation
+//! (`https://gemini.google.com/app/<id>`). `Used …`
 //! and `Created …` cells are other activity (a Gem, a canvas) and become
 //! events.
 //!
@@ -249,9 +250,9 @@ fn message(
     }
 }
 
-/// One activity cell and the conversation link in its sibling caption.
+/// One activity cell and its conversation link.
 fn entry(cell: &str) -> Option<GeminiActivity> {
-    let (body, caption) = activity_divs(cell)?;
+    let (body, conversation) = activity_content(cell)?;
     let segments: Vec<&str> = body.split("<br>").collect();
     let first = text_of(segments.first()?);
     let (verb, prompt) = match first.split_once([' ', '\u{a0}']) {
@@ -290,12 +291,6 @@ fn entry(cell: &str) -> Option<GeminiActivity> {
         .get(response_start..)
         .map(|r| html_text(&r.join("<br>")))
         .unwrap_or_default();
-    let conversation = caption.find(APP).map(|i| {
-        caption[i + APP.len()..]
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .collect::<String>()
-    });
     Some(GeminiActivity {
         verb,
         prompt,
@@ -304,11 +299,11 @@ fn entry(cell: &str) -> Option<GeminiActivity> {
         notes,
         files,
         response,
-        conversation: conversation.filter(|c| !c.is_empty()),
+        conversation: conversation.map(str::to_owned),
     })
 }
 
-fn activity_divs(cell: &str) -> Option<(&str, &str)> {
+fn activity_content(cell: &str) -> Option<(&str, Option<&str>)> {
     let mut depth = 0usize;
     let mut divs = tags(cell).filter_map(|(range, tag)| {
         let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
@@ -328,14 +323,13 @@ fn activity_divs(cell: &str) -> Option<(&str, &str)> {
     });
     let has_class = |attrs: Option<&str>, class| {
         attrs
-            .and_then(|attrs| attrs.split_once(" class=\""))
-            .and_then(|(_, value)| value.split_once('"'))
-            .is_some_and(|(value, _)| value.split_ascii_whitespace().any(|word| word == class))
+            .and_then(|attrs| attribute(attrs, "class"))
+            .is_some_and(|value| value.split_ascii_whitespace().any(|word| word == class))
     };
     let (body, level, _) = divs.find(|(_, _, attrs)| has_class(*attrs, BODY))?;
     let Some((end, _, _)) = divs.find(|(_, depth, attrs)| *depth == level && attrs.is_none())
     else {
-        return Some((&cell[body.end..], ""));
+        return Some((&cell[body.end..], None));
     };
     let body = &cell[body.end..end.start];
     let caption = divs
@@ -347,7 +341,77 @@ fn activity_divs(cell: &str) -> Option<(&str, &str)> {
             Some(&cell[caption.end..end.start])
         })
         .unwrap_or_default();
-    Some((body, caption))
+    // Some exports put the conversation anchor directly after the body.
+    // Only the caption and those adjacent anchors can identify this turn.
+    let caption_ids = caption
+        .match_indices(APP)
+        .filter_map(|(at, _)| conversation_id(&caption[at..]));
+    let mut ids = adjacent_conversation_links(&cell[end.end..]).chain(caption_ids);
+    let conversation = ids.next().filter(|first| ids.all(|id| id == *first));
+    Some((body, conversation))
+}
+
+fn conversation_id(url: &str) -> Option<&str> {
+    let native = url.strip_prefix(APP)?;
+    let end = native
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(native.len());
+    (end > 0).then(|| &native[..end])
+}
+
+fn adjacent_conversation_links(tail: &str) -> impl Iterator<Item = &str> {
+    let mut cursor = 0;
+    let mut tags = tags(tail);
+    std::iter::from_fn(move || {
+        loop {
+            let (range, tag) = tags.next()?;
+            if !tail[cursor..range.start].trim().is_empty() {
+                return None;
+            }
+            cursor = range.end;
+            if tag.is_empty() {
+                continue;
+            }
+            let name_end = tag.find(char::is_whitespace).unwrap_or(tag.len());
+            if &tag[..name_end] != "a" {
+                return None;
+            }
+            let (end, close) = tags.find(|(_, tag)| matches!(*tag, "/a" | "/div"))?;
+            if close != "/a" {
+                return None;
+            }
+            cursor = end.end;
+            if let Some(id) = attribute(&tag[name_end..], "href").and_then(conversation_id) {
+                return Some(id);
+            }
+        }
+    })
+}
+
+fn attribute<'a>(mut attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    while !attrs.trim_start().is_empty() {
+        attrs = attrs.trim_start();
+        let end = attrs
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(attrs.len());
+        let (name, rest) = attrs.split_at(end);
+        attrs = rest.trim_start();
+        let Some(value) = attrs.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let quote = value.chars().next()?;
+        let (value, rest) = if matches!(quote, '"' | '\'') {
+            value[1..].split_once(quote)?
+        } else {
+            value.split_once(char::is_whitespace).unwrap_or((value, ""))
+        };
+        if name == wanted {
+            return Some(value);
+        }
+        attrs = rest;
+    }
+    None
 }
 
 /// Tags in a Takeout cell. A quoted attribute or comment can contain angle
