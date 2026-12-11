@@ -168,7 +168,7 @@ fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
         (&source, "claude-code:source-only", "claude-code:fork-only"),
         (&fork, "claude-code:fork-only", "claude-code:source-only"),
     ] {
-        let pool = crate::ReadPool::observe(paths).unwrap();
+        let pool = crate::ReadPool::open(&Archive::at(paths.home())).unwrap();
         let reader = pool.reader().unwrap();
         let rows = reader
             .query("SELECT id FROM session ORDER BY id", &[])
@@ -189,9 +189,8 @@ fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
     append(&source, "legitimate-tail");
     assert!(file::archive_position(&source).unwrap().inputs > cut.inputs);
 
-    let open = |paths: &HomePaths| {
-        Archive::open_with_prepared_index(paths.home(), Some(name), |_| {})
-    };
+    let open =
+        |paths: &HomePaths| Archive::open_with_prepared_index(paths.home(), Some(name), |_| {});
     let (opened, lock, candidate) = open(&source).unwrap();
     assert!(candidate.is_some());
     assert_eq!(opened.index_db().canonicalize().unwrap(), built);

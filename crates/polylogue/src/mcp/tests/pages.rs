@@ -235,7 +235,7 @@ fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
     ]});
     let submit = |pages: &Pages| {
         call_with_limit(
-            pages.daemon.daemon.archive.paths(),
+            &pages.daemon.daemon.archive,
             Tool::Write.name(),
             args(json!({"request_id":"multi","arguments":arguments})),
             None,
