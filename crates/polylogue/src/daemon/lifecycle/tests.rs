@@ -166,6 +166,8 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             .unwrap();
         let root = dir.path().join("archive");
         let mut process = spawn("daemon", &root, Some(&notify), false);
+        let stderr = process.0.stderr.take().unwrap();
+        let log = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap());
         until(&receiver, "READY=1");
         let daemon = daemon_address(&root);
         let call = command_surface::Request {
@@ -194,6 +196,20 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
         send(&process, signal);
         until(&receiver, "STOPPING=1");
         assert!(process.0.wait().unwrap().success());
+        let log = log.join().unwrap();
+        let position = |line| {
+            log.find(line)
+                .unwrap_or_else(|| panic!("missing {line:?} in {log}"))
+        };
+        let watcher = position("stopping: storage watcher took ");
+        let archive = position("stopping: closing readers and releasing the archive lock took ");
+        let resources = position("stopping: releasing daemon resources took ");
+        let stopped = position("stopped in ");
+        assert!(
+            watcher < archive && archive < resources && resources < stopped,
+            "{log}"
+        );
+        assert!(log.rfind("stopping: started").unwrap() < watcher, "{log}");
         polylogue_store::log!(
             info,
             "{signal:?} shutdown_seconds={:.6}",
@@ -369,6 +385,29 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
             .all(|message| message.starts_with("STATUS=Stopping: ")),
         "{stopping:?}"
     );
+}
+
+#[test]
+fn finishing_a_step_only_clears_its_own_progress() {
+    let progress = Progress::default();
+    let mut watched = progress.subscribe();
+    let mut first = progress.steps(LifecycleStage::Stopping);
+    first.next("storage watcher");
+    let step = watched.borrow_and_update().clone().unwrap();
+    assert!(slow_stage(&step, step.since + REPORT_EVERY, &[]).is_some());
+    first.finish();
+    assert!(watched.has_changed().unwrap());
+    assert!(watched.borrow_and_update().is_none());
+
+    first.next("storage watcher");
+    let mut second = progress.steps(LifecycleStage::Stopping);
+    second.next("storage watcher");
+    let later = watched.borrow_and_update().clone().unwrap();
+    drop(first);
+    assert!(!watched.has_changed().unwrap());
+    assert!(Arc::ptr_eq(watched.borrow().as_ref().unwrap(), &later));
+    drop(second);
+    assert!(watched.borrow().is_none());
 }
 
 #[test]

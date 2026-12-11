@@ -124,16 +124,18 @@ impl Runtime {
     }
 
     pub fn shutdown(&mut self) -> std::io::Result<()> {
+        // Releasing the archive lock completes shutdown, including when
+        // a worker failed during the drain. Drop has no work to repeat.
+        if self.lock.is_none() {
+            return Ok(());
+        }
         self.stop_accepting();
         let mut steps = self.progress.steps(LifecycleStage::Stopping);
         // Transports have stopped; queued requests are refused and running
         // ones end (the closed reader pool ends any still waiting for a read).
         // Work that ignores its cancellation is left behind after the bound,
         // so a stop never hangs on it.
-        // A second call (from drop, after the stop) has nothing left to report.
-        if self.lock.is_some() {
-            steps.next("waiting for running requests");
-        }
+        steps.next("waiting for running requests");
         let running = self.daemon.requests.wait();
         if running > 0 {
             polylogue_store::log!(
@@ -216,9 +218,10 @@ impl Runtime {
                 failure.get_or_insert_with(|| std::io::Error::other("storage watcher panicked"));
             }
         }
-        steps.finish();
+        steps.next("closing readers and releasing the archive lock");
         self.daemon.reads.close();
         self.lock.take();
+        steps.finish();
         failure.map_or(Ok(()), Err)
     }
 }
