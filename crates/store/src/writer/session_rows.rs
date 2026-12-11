@@ -3,10 +3,9 @@
 //! (docs/architecture.md, composition). The row of a message or event
 //! carries the statement it is shown from ([`messages`], [`events`]). A transaction collects what its
 //! parses changed ([`ChangedNames`]); before it commits, the session rows of
-//! those things are computed again by the composition functions of
-//! [`super::compose`] and written where they differ from what is stored.
-//! Nothing is corrected by the difference a step made: each shown row is a
-//! function of the parses present, so it does not depend on the order or
+//! those things are reduced using the rules of [`super::compose`] and
+//! written where they differ. Each shown row is a function of the
+//! statements present, so it does not depend on the order or
 //! division of the steps that brought them. Names stay as the source wrote
 //! them: a message's parent and a link's ends are joined when read, a tool
 //! result is joined to its call by call ID within the session, and an event
@@ -446,11 +445,9 @@ impl<'c> CompositionWork<'_, 'c> {
             whole_sessions.insert(self.ids.session(stated)?);
         }
         let mut message_ids = BTreeMap::<String, WithContentPlace<()>>::new();
-        let mut withdrawn = BTreeSet::<(String, i64, i64, String)>::new();
+        let mut withdrawn = BTreeSet::<messages::StatementKey>::new();
         for (message, change) in messages {
-            for (input_pk, chain, session) in change.withdrawn {
-                withdrawn.insert((message.clone(), input_pk, chain, session));
-            }
+            withdrawn.extend(change.withdrawn);
             // A stated ID is shown as itself or, for a copy's statement of
             // it, under the ID it has in the session that records the copy.
             for shown in [self.ids.message(&message)?, message] {

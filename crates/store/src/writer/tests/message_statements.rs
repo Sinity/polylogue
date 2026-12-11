@@ -170,6 +170,84 @@ fn replace(w: &TestArchive, mut read: Batch) {
         .unwrap();
 }
 
+#[test]
+fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
+    use polylogue_model::TimeQuality;
+
+    let native = |session: &str| SessionId::parse(&format!("chatgpt:{session}")).unwrap();
+    let shared = MessageId::parse("chatgpt:shared").unwrap();
+    let reading = |input: &str, session: &str, start: i64, offset: u64, model: Option<&str>| {
+        let mut message = said("shared", "identical text", 1_000);
+        message.id = shared.clone();
+        message.session = native(session);
+        message.model = model.map(str::to_owned);
+        let mut source = batch(input, Route::Live, 0, Vec::new(), &[]);
+        source.input.format = "chatgpt".into();
+        let mut record = row(offset, message);
+        record.end = offset + 5;
+        let mut facts = Session::new(native(session), SessionKind::Main);
+        facts.started = Timestamp::from_unix_ms(start);
+        facts.started_quality = TimeQuality::Intrinsic;
+        source.parse[0].output.messages.push(record);
+        source.parse[0].output.sessions.push(facts);
+        source
+    };
+    let first = reading("branch-capture", "branch", 3_000, 20, None);
+    let mut original = reading("original-capture", "original", 0, 45, Some("source-model"));
+    // A lower-ranked route still supplies the model and the owner evidence.
+    original.input.route = Route::Capture;
+    let w = test_archive();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let shown = |reader: &crate::Reader<'_>, session: &str| {
+        assert_eq!(
+            reader.message_session(&shared).unwrap(),
+            Some(native(session))
+        );
+        let messages = reader.messages(&native(session), false).unwrap();
+        let message = messages
+            .into_iter()
+            .find(|message| message.id == shared)
+            .unwrap();
+        assert_eq!(message.text(), "identical text");
+        message.model
+    };
+    let provenance = |reader: &crate::Reader<'_>| {
+        reader
+            .query(
+                "SELECT i.id AS input,m.source_start,m.source_length,
+                (SELECT k.id FROM message_route r JOIN input_key k ON k.pk=r.input_pk
+                 WHERE r.message_pk=m.pk AND r.field_group='model') AS model_source
+             FROM message m JOIN input_key i ON i.pk=m.input_pk WHERE m.id='chatgpt:shared'",
+                &[],
+            )
+            .unwrap()
+    };
+
+    w.store_reading(first.clone(), Some(&[b'b'; 100])).unwrap();
+    w.writer.flush().unwrap();
+    assert_eq!(shown(&pool.reader().unwrap(), "branch"), None);
+    w.store_reading(original, Some(&[b'o'; 100])).unwrap();
+    w.writer.flush().unwrap();
+    let before = pool.reader().unwrap();
+    assert_eq!(shown(&before, "original").as_deref(), Some("source-model"));
+    let branch_credit = json!({
+        "input":"branch-capture", "source_start":20, "source_length":5, "model_source":"original-capture"
+    });
+    assert_eq!(provenance(&before), [branch_credit.clone()]);
+    let mut branch_without_shared = first;
+    branch_without_shared.parse[0].output.messages.clear();
+    replace(&w, branch_without_shared);
+    let after = pool.reader().unwrap();
+    assert_eq!(shown(&after, "original").as_deref(), Some("source-model"));
+    assert_eq!(
+        provenance(&after),
+        [json!({
+            "input":"original-capture", "source_start":45, "source_length":5, "model_source":null
+        })]
+    );
+    assert_eq!(provenance(&before), [branch_credit]);
+}
+
 fn with_call() -> Vec<Message> {
     let mut call = call_message("call", "c1");
     call.at = Timestamp::from_unix_ms(2_000);

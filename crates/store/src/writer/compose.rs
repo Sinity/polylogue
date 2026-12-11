@@ -1,12 +1,67 @@
 //! The shown value of an item seen through several routes: a pure function of
 //! each input's latest reading and the route precedence (docs/sessions.md, one
-//! conversation through several routes). [`super::shown`] gathers the
-//! parses and writes the result.
-use polylogue_model::{FieldGroup, FinishState, Message, MessageId, Route, Timestamp};
+//! conversation through several routes). Session rows gathers retained
+//! statements and writes the result.
+use polylogue_model::{
+    FieldGroup, FinishState, Message, MessageId, Precision, Route, TimeQuality, Timestamp,
+};
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque},
 };
+
+/// Evidence that a native ChatGPT node belongs in one conversation.
+pub(super) struct ChatGptPlacement<'a> {
+    pub session: &'a str,
+    pub message: &'a Message,
+    pub start: Option<Timestamp>,
+}
+
+/// Infer ownership only if exactly one candidate survives recorded copy
+/// facts and intrinsic time. Chronology alone establishes no session link.
+pub(super) fn chatgpt_owner<'a>(
+    claims: impl IntoIterator<Item = ChatGptPlacement<'a>>,
+    copies: impl IntoIterator<Item = crate::Result<(String, String)>>,
+) -> crate::Result<Option<String>> {
+    let mut possible = BTreeMap::new();
+    for claim in claims {
+        let accuracy = claim.message.time_accuracy();
+        let before = claim
+            .message
+            .at
+            .zip(claim.start)
+            .is_some_and(|(at, start)| {
+                accuracy.quality == TimeQuality::Intrinsic
+                    && match accuracy.precision {
+                        Some(Precision::Instant) => at < start,
+                        Some(Precision::Second) => at.unix_ns() + 1_000_000_000 <= start.unix_ns(),
+                        _ => accuracy.until.is_some_and(|until| until <= start),
+                    }
+            });
+        *possible.entry(claim.session).or_insert(false) |= !before;
+    }
+    let eligible = |session: &str| possible.get(session) == Some(&true);
+    let mut by_child = BTreeMap::<String, BTreeSet<String>>::new();
+    for copy in copies {
+        let (child, parent) = copy?;
+        if eligible(&child) && eligible(&parent) {
+            by_child.entry(child).or_default().insert(parent);
+        }
+    }
+    let mut owners = possible
+        .iter()
+        .filter(|(session, eligible)| {
+            **eligible
+                && by_child
+                    .get(**session)
+                    .is_none_or(|parents| parents.len() != 1)
+        })
+        .map(|(&session, _)| session);
+    Ok(owners
+        .next()
+        .filter(|_| owners.next().is_none())
+        .map(str::to_owned))
+}
 
 /// One input's latest reading of a message.
 pub(super) struct ComposeMessageParse<'a> {

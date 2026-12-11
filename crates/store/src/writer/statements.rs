@@ -7,11 +7,11 @@
 //! chain and the sessions a row is about, and whether a replaced parse's
 //! rows are removed. A change that is not an append to the end of a chain
 //! (its parse replaced by one that states something else, or which of an
-//! input's chains is the most recent changed) goes through [`Named`]:
-//! every session its statements name is composed whole, and what its
-//! statements state outside sessions is named for composition by kind. A
-//! replacement that states what the parse before it stated changes
-//! nothing ([`stated_outside_rows`]). The readers that ask which sessions an input
+//! input's chains is the most recent changed) goes through [`Named`].
+//! Its stored statement names supply the composition scope alongside the
+//! new statements and the affected dependencies. An unchanged statement
+//! does not itself require recomposition ([`stated_outside_rows`]).
+//! The readers that ask which sessions an input
 //! states read the same declaration ([`sessions_of_selected_inputs`]). A
 //! test reads the schema and fails for a table that refers to an input or
 //! to a declared table and is not declared.
