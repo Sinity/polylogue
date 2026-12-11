@@ -869,7 +869,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: crate::hook_spool::ORIGIN,
-        parts: parts!(crate::hook_spool::PART),
+        parts: parts!(crate::hook_spool::PART, crate::hook_spool::ENVELOPE_PART),
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,
