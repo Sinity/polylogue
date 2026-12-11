@@ -39,6 +39,11 @@ fn original(body: &str, ordinal: u64, second_path: bool) -> HookOriginal {
         format!("/historical/{ordinal}.json").into_bytes(),
     )];
     if second_path {
+        observations.push(observation(
+            42,
+            ordinal + 10,
+            b"/historical/capture.json".to_vec(),
+        ));
         observations.push(observation(43, ordinal, b"/historical/other.json".to_vec()));
     }
     HookOriginal {
@@ -143,6 +148,9 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         let mut admit: Vec<_> = mappings().collect();
         if reverse {
             admit.reverse();
+            for original in &mut admit {
+                original.observations.reverse();
+            }
         }
         let restored = sender.restore_hook_originals(admit).unwrap();
         assert!(
@@ -166,7 +174,7 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
     let red = mappings().nth(1).unwrap();
     let id = red.hash.to_string();
     let sightings = observations(&home, &id);
-    assert_eq!(sightings.len(), 2);
+    assert_eq!(sightings.len(), 3);
     for (row, original) in sightings.iter().zip(&red.observations) {
         assert_eq!(row["id"], original.id);
         assert_eq!(
@@ -175,8 +183,29 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         );
         assert_eq!(row["seen_at"], original.seen_at);
         assert!(row["host"].is_null());
-        assert_eq!(row["commit_number"], capture_position.inputs);
+        assert_eq!(
+            row["commit_number"],
+            capture_position.inputs - u64::from(original.seen_at == 42),
+        );
     }
+    let captured = &red.observations[1];
+    let read_revision = home
+        .read(|reader| reader.schema_input(&id, Some(1)))
+        .unwrap();
+    assert_eq!(read_revision.path, "/historical/capture.json");
+    let parsed_from = home.read(|reader| {
+        reader.query(
+            "SELECT DISTINCT occurrence ->> '$.observation' AS observation,
+                             occurrence ->> '$.observed_at' AS seen_at
+             FROM field_shape_occurrence o JOIN input_key k ON k.pk=o.input_pk
+             WHERE k.id=?1",
+            &[polylogue_store::read::SqlValue::Text(id.clone())],
+        )
+    });
+    assert_eq!(
+        parsed_from,
+        vec![serde_json::json!({"observation":captured.id,"seen_at":captured.seen_at})]
+    );
     let sender = engine.writer();
     let repeated = sender
         .archive()
@@ -184,6 +213,15 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         .unwrap();
     assert_eq!(repeated.position.inputs, capture_position.inputs);
     assert!(repeated.outcome.iter().all(|row| row.already_stored));
+    let mut duplicate = mappings().nth(1).unwrap();
+    duplicate.observations[2] = duplicate.observations[0].clone();
+    assert!(duplicate.validate().is_err());
+    assert!(
+        sender
+            .archive()
+            .restore_hook_originals(vec![duplicate])
+            .is_err()
+    );
     let mut conflicting = red;
     conflicting.observations[0].path_bytes = b"/historical/mismatch.json".to_vec();
     assert!(

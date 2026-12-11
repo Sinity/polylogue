@@ -83,13 +83,24 @@ impl WriterThread {
             });
         }
         let tx = self.begin()?;
-        let seq = self.bump(&tx)?;
+        let captured = self.bump(&tx)?;
+        let published = if originals
+            .iter()
+            .zip(&stored)
+            .any(|(original, input)| !input.already_stored && original.has_later_sightings())
+        {
+            // Preserve the revision's source cutoff. Later sightings belong
+            // after it, but the entire remapping becomes durable together.
+            self.bump(&tx)?
+        } else {
+            captured
+        };
         for (original, input) in originals.into_iter().zip(&stored) {
             if !input.already_stored {
-                original.insert(&tx, seq, &input.input)?;
+                original.insert(&tx, captured, published, &input.input)?;
             }
         }
-        let position = self.commit_capture(tx, seq)?;
+        let position = self.commit_capture(tx, published)?;
         Ok(Committed {
             position,
             outcome: stored,
@@ -112,6 +123,7 @@ impl HookOriginal {
             return Err(invalid());
         }
         let mut first = None;
+        let mut sighting_ids = BTreeSet::new();
         for observation in &self.observations {
             let id = &observation.id;
             let Some((commit, ordinal)) = observation_position(id, &input) else {
@@ -127,6 +139,7 @@ impl HookOriginal {
                 || observation.path_bytes.is_empty()
                 || observation.host.is_some()
                 || observation.container.is_some()
+                || !sighting_ids.insert(id)
             {
                 return Err(invalid());
             }
@@ -171,6 +184,7 @@ impl HookOriginal {
         if origin != ORIGIN || !same {
             return Err(StoreError::Conflict(input.into()));
         }
+        let captured = self.capture_prefix();
         for observation in &self.observations {
             let same: bool = conn.scalar(
                 "SELECT EXISTS(SELECT 1 FROM inputs.observation WHERE id=?1 AND input=?2
@@ -178,11 +192,14 @@ impl HookOriginal {
                     AND file_device IS ?5 AND file_inode IS ?6 AND file_length IS ?7
                     AND file_mtime_ns IS ?8 AND file_ctime_ns IS ?9
                     AND polylogue_version=?10 AND seen_at=?11 AND details_json IS ?12
-                    AND path_bytes=?13 AND host IS NULL)",
+                    AND path_bytes=?13 AND host IS NULL
+                    AND (commit_number <= (SELECT commit_number FROM inputs.revision
+                                          WHERE input=?2 AND number=1)) = ?14)",
                 params![observation.id, input, observation.machine, revision.length,
                     observation.device, observation.inode, observation.size, observation.mtime_ns,
                     observation.ctime_ns, observation.polylogue_version, observation.seen_at,
-                    observation.details_json, observation.path_bytes],
+                    observation.details_json, observation.path_bytes,
+                    observation.id.starts_with(&captured)],
             )?;
             if !same {
                 return Err(StoreError::Conflict(observation.id.clone()));
@@ -191,7 +208,27 @@ impl HookOriginal {
         Ok(true)
     }
 
-    fn insert(self, tx: &Connection, seq: i64, input: &str) -> Result<()> {
+    fn capture_prefix(&self) -> String {
+        format!("{:016x}-", self.original_commit)
+    }
+
+    fn has_later_sightings(&self) -> bool {
+        let captured = self.capture_prefix();
+        self.observations
+            .iter()
+            .any(|observation| !observation.id.starts_with(&captured))
+    }
+
+    fn insert(mut self, tx: &Connection, captured: i64, published: i64, input: &str) -> Result<()> {
+        let prefix = self.capture_prefix();
+        let first = self
+            .observations
+            .iter()
+            .position(|row| row.id.starts_with(&prefix))
+            .ok_or_else(|| {
+                StoreError::internal("validated hook original has no capture sighting")
+            })?;
+        self.observations.swap(0, first);
         let length = self.revision.length;
         let mut rows = InputRows {
             input: input.into(),
@@ -209,6 +246,11 @@ impl HookOriginal {
             observation: None,
         };
         for observation in self.observations {
+            let seq = if observation.id.starts_with(&prefix) {
+                captured
+            } else {
+                published
+            };
             rows.observation = Some(observation);
             rows.insert_historical(tx, seq)?;
             rows.revision = None;
@@ -225,7 +267,13 @@ fn observation_position(id: &str, input: &str) -> Option<(u64, u64)> {
     let (commit, rest) = id.split_at_checked(16)?;
     let (ordinal, rest) = rest.strip_prefix('-')?.split_at_checked(16)?;
     let (uuid, rest) = rest.strip_prefix('-')?.split_at_checked(36)?;
-    if rest.strip_prefix('-')? != input || uuid::Uuid::parse_str(uuid).is_err() {
+    if rest.strip_prefix('-')? != input
+        || uuid::Uuid::parse_str(uuid).is_err()
+        || commit
+            .bytes()
+            .chain(ordinal.bytes())
+            .any(|byte| byte.is_ascii_uppercase())
+    {
         return None;
     }
     let commit = u64::from_str_radix(commit, 16).ok()?;
