@@ -30,8 +30,8 @@ impl SpanSource<'_, '_> {
         };
         container
     }
-    /// The original coordinates of the selected source. Tool-output aliases
-    /// are bound to their result block here before source evidence is stored.
+    /// The original coordinates of the selected source, bound to the concrete
+    /// message or tool result block before source evidence is stored.
     pub fn origin(&self) -> &TextSpanOrigin {
         &self.origin
     }
@@ -122,15 +122,27 @@ impl<'pool> Reader<'pool> {
         else {
             return Err(StoreError::internal("a span source needs a Span reference"));
         };
-        let result;
-        let container = if let Reference::ToolCall(session, call) = container.as_ref() {
-            let Some(block) = super::tool_result_reference(self.conn()?, session, call)? else {
-                return Ok(None);
-            };
-            result = block;
-            &result
-        } else {
-            container.as_ref()
+        let bound;
+        let container = match container.as_ref() {
+            Reference::Message(id) => {
+                bound = Reference::Message(crate::chain_names::resolved_message(self.conn()?, id)?);
+                &bound
+            }
+            Reference::Block { message, n } => {
+                bound = Reference::Block {
+                    message: crate::chain_names::resolved_message(self.conn()?, message)?,
+                    n: *n,
+                };
+                &bound
+            }
+            Reference::ToolCall(session, call) => {
+                let Some(block) = super::tool_result_reference(self.conn()?, session, call)? else {
+                    return Ok(None);
+                };
+                bound = block;
+                &bound
+            }
+            other => other,
         };
         let Some((version, committed)) = self.span_identity(container)? else {
             return Ok(None);

@@ -4,7 +4,7 @@ use super::{ReferenceText, unavailable};
 use crate::ConnExt as _;
 use crate::{Reader, Result, StoreError};
 use polylogue_model::{
-    Block, Reference, TEXT_BODY_SEPARATOR,
+    Block, MessageId, Reference, TEXT_BODY_SEPARATOR,
     bundle::fragments::seek::{SourceTextBody, SourceTextPiece, SourceTextPosition, TextField},
     text_body,
 };
@@ -111,6 +111,12 @@ impl Reader<'_> {
     }
 }
 impl ReferenceText<'_> {
+    fn source_message_pk(&self, id: &MessageId) -> Result<Option<i64>> {
+        let conn = self.original;
+        let id = crate::chain_names::resolved_message(conn, id)?;
+        conn.scalar_optional("SELECT pk FROM message WHERE id=?1", [id.to_string()])
+    }
+
     pub(crate) fn source_text_while(
         &self,
         reference: &Reference,
@@ -132,9 +138,9 @@ impl ReferenceText<'_> {
         let conn = self.original;
         match reference {
             Reference::Message(id) => {
-                let pk: Option<i64> =
-                    conn.scalar_optional("SELECT pk FROM message WHERE id=?1", [id.to_string()])?;
-                let Some(pk) = pk else { return Ok(false) };
+                let Some(pk) = self.source_message_pk(id)? else {
+                    return Ok(false);
+                };
                 let selection = self.source_block_selection(pk, reference)?;
                 if complete {
                     self.require_complete_message(pk, reference)?;
@@ -197,9 +203,9 @@ impl ReferenceText<'_> {
                 }
             }
             Reference::Block { message, n } => {
-                let pk: Option<i64> = conn
-                    .scalar_optional("SELECT pk FROM message WHERE id=?1", [message.to_string()])?;
-                let Some(pk) = pk else { return Ok(false) };
+                let Some(pk) = self.source_message_pk(message)? else {
+                    return Ok(false);
+                };
                 let selection = self.source_block_selection(pk, reference)?;
                 let block: Option<i64> = conn.scalar_optional(
                     concat!(
