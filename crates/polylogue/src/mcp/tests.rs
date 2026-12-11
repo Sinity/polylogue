@@ -677,6 +677,12 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
         reply["result"]["structuredContent"]["value"]["reply"]["count"], 1,
         "{reply}"
     );
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{reply}"
+    );
     assert_eq!(
         crate::commands::declarations()
             .mcp_call(&ready.request)
@@ -722,6 +728,7 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
             );
         } else {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(reply["result"]["content"], json!([]), "{reply}");
             let answer =
                 serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
             let listing = crate::test_answers::ok(crate::test_answers::listing(answer));
@@ -962,10 +969,18 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
             Some("synthetic-mcp-call")
         );
         assert_eq!(incoming.request, request);
-        let refusal = command_surface::Answer::<Value>::error(command_surface::Failure::new(
-            command_surface::FailureKind::Refused,
-            "synthetic refusal",
-        ));
+        let mut refusal = command_surface::Answer::from(command_surface::Outcome::ErrorAfter {
+            value: json!({"text": "synthetic partial value"}),
+            error: command_surface::Failure::new(
+                command_surface::FailureKind::Refused,
+                "synthetic refusal",
+            ),
+        });
+        refusal.envelope.notes.push("synthetic note".into());
+        refusal.envelope.next.push(command_surface::Next {
+            label: "continue".into(),
+            request,
+        });
         write!(
             stream,
             "event: answer\ndata: {}\n\n",
@@ -973,7 +988,7 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
         )
         .unwrap();
     });
-    let (text, _, failed) = call_with_limit(
+    let (text, structured, failed) = call_with_limit(
         &archive,
         projected["name"].as_str().unwrap(),
         projected["arguments"].as_object().unwrap().clone(),
@@ -984,6 +999,10 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
     .unwrap();
     assert!(failed, "{text}");
     assert!(text.contains("synthetic refusal"), "{text}");
+    assert!(text.contains("note: synthetic note"), "{text}");
+    assert!(text.contains("next: polylogue_read"), "{text}");
+    assert!(!text.contains("synthetic partial value"), "{text}");
+    assert_eq!(structured["value"]["text"], "synthetic partial value");
     peer.join().unwrap();
 }
 

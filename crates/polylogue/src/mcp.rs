@@ -2,9 +2,9 @@
 //! over MCP are grouped by access; a call names the operation (the
 //! command) and carries its arguments, which are checked against the table
 //! and sent as the same request the CLI sends. Answers are the daemon's
-//! structured answers; reads use the shared Markdown renderer, and context
-//! (briefs of a directory, a session or search words) is answered with its text and
-//! recorded as a delivery from `mcp`. Refusals are tool errors. The rmcp
+//! structured answers. In text mode, reads use the shared Markdown renderer
+//! and context is answered with its prepared text. Context is recorded as a
+//! delivery from `mcp`. Refusals are tool errors. The rmcp
 //! crate owns the protocol: framing, versions, lifecycle and cancellation.
 
 mod completion;
@@ -74,11 +74,12 @@ fn bad_request(message: &str) -> String {
     polylogue_render::terminal::escape(&format!("error (bad_request): {message}"))
 }
 
-/// The text content beside the structured answer: shared Markdown for reads,
-/// prepared text for context, and JSON for other values. A failure names its notes.
+/// The text content beside the structured answer. In JSON mode the value
+/// travels only as structured data, with diagnostics still available as text.
 fn format_answer(
     command: &Command,
     answer: Result<&Answer<Value>, &std::io::Error>,
+    format: command_surface::Format,
 ) -> Result<String, String> {
     // An unreachable daemon is an answer with its reason; what is left is a
     // failed exchange.
@@ -90,6 +91,12 @@ fn format_answer(
     let notes = crate::protocol::notes(answer)
         .map(|note| format!("\nnote: {}", polylogue_render::terminal::escape(note)))
         .collect::<String>();
+    if format == command_surface::Format::Json {
+        return match answer.failure() {
+            Some(error) => Err(format!("{}{notes}", error_text(error))),
+            None => Ok(notes.strip_prefix('\n').unwrap_or(&notes).to_owned()),
+        };
+    }
     match answer {
         command_surface::Answer {
             outcome: command_surface::Outcome::Error(error),
@@ -359,12 +366,15 @@ async fn run(
             ..
         }) | Err(_)
     );
-    let mut text = match format_answer(command, answer.as_ref()) {
+    let mut text = match format_answer(command, answer.as_ref(), request.format) {
         Ok(text) | Err(text) => text,
     };
     if let Ok(answer) = &answer {
         for next in &answer.envelope.next {
-            text.push_str(&format!("\nnext: {}", call_text(&next.request)));
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("next: {}", call_text(&next.request)));
         }
     }
     Ok((text, structured, failed))
@@ -385,7 +395,11 @@ fn tool_result(answer: Result<(String, Value, bool), String>) -> CallToolResult 
             true,
         )
     });
-    let content = vec![ContentBlock::text(text)];
+    let content = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![ContentBlock::text(text)]
+    };
     let mut result = if failed {
         CallToolResult::error(content)
     } else {

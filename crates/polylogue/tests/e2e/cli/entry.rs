@@ -4,6 +4,41 @@
 use std::process::Stdio;
 
 #[test]
+fn malformed_utf8_in_cli_lookaheads_is_a_bad_request() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (prefix, invalid) in [
+        (
+            &["sessions", "read", "--request-id"][..],
+            b"id\xff".as_slice(),
+        ),
+        (
+            &["sessions", "read", "--request-id"][..],
+            b"id\xfe".as_slice(),
+        ),
+        (&["sessions", "note", "--"][..], b"note\xff".as_slice()),
+    ] {
+        let out = crate::command(dir.path())
+            .args(prefix)
+            .arg(OsStr::from_bytes(invalid))
+            .args(["--explain", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{prefix:?}: {out:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["outcome"], "error", "{answer}");
+        assert_eq!(answer["error"]["kind"], "bad_request", "{answer}");
+        assert_eq!(
+            answer["error"]["message"], "command arguments must be UTF-8",
+            "{answer}"
+        );
+    }
+}
+
+#[test]
 fn startup_without_working_directory_exits_4() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = crate::Fixture::new(
