@@ -178,7 +178,11 @@ impl Pending {
         let path = self.path();
         match &self.hook {
             HookInterpretation::Original => {
-                return polylogue_sources::hook_spool::open_archived(path, true, Default::default());
+                return polylogue_sources::hook_spool::open_archived(
+                    path,
+                    true,
+                    Default::default(),
+                );
             }
             HookInterpretation::Carrier { excluded, .. } => {
                 return polylogue_sources::hook_spool::open_archived(
