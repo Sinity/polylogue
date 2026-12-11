@@ -1,8 +1,10 @@
 name: Darwin core
-run-name: Darwin core ${{ inputs.rev }}
+run-name: Darwin core ${{ inputs.rev || github.sha }}
 
-# GitHub only enables dispatch after this workflow exists on the default branch.
 on:
+  # A validation ref can run a candidate before dispatch is available on master.
+  push:
+    branches: [validation/darwin-core]
   workflow_dispatch:
     inputs:
       rev:
@@ -31,11 +33,11 @@ jobs:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      POLYLOGUE_REVISION: ${{ inputs.rev }}
+      POLYLOGUE_REVISION: ${{ inputs.rev || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.rev }}
+          ref: ${{ inputs.rev || github.sha }}
           persist-credentials: false
       - name: Verify source and native toolchain
         env:
