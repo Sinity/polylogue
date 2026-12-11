@@ -10,7 +10,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 /// Positions on event lines stay at the previous completed batch. Only
 /// `Complete` gives a new position, after every preceding line.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Line {
     Begin {
@@ -31,7 +31,7 @@ pub(crate) enum Line {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Component {
     Archive,
