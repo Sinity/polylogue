@@ -181,6 +181,9 @@ impl<'a> Compiler<'a> {
             AggregateFunction::CountDistinct => {
                 (format!("count(DISTINCT {expr})"), ColKind::Number)
             }
+            AggregateFunction::Sum if kind == ColKind::Money => {
+                (format!("pl_money_sum({expr})"), kind)
+            }
             // A sum over no rows is 0; a sum whose members are all unknown
             // stays unknown and the unknown count says so.
             AggregateFunction::Sum => (
@@ -193,10 +196,9 @@ impl<'a> Compiler<'a> {
                 kind,
             ),
             // An average amount is integer nano-USD, rounded once.
-            AggregateFunction::Avg if kind == ColKind::Money => (
-                format!("pl_rounded_quotient(sum({expr}), count({expr}))"),
-                kind,
-            ),
+            AggregateFunction::Avg if kind == ColKind::Money => {
+                (format!("pl_money_avg({expr})"), kind)
+            }
             AggregateFunction::Avg => (
                 value(
                     format!("pl_finite_aggregate(avg({expr}), count({expr}))"),
