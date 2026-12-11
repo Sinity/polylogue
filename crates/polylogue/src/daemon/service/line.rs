@@ -86,11 +86,6 @@ impl Operation for Line {
         let saved = saved_word(&rows, call)?;
         if let Some(text) = query_selection(&rows, saved.as_deref()) {
             call.runs_query(text);
-            // A non-waiting listing prefetches after it resolves its subject
-            // to the query it will run.
-            if !rows.explain && (rows.wait.is_some() || !rows.steps.is_empty()) {
-                crate::daemon::query::prefetch_ranking(call, text);
-            }
         }
         if let Some(failure) = refused_surface(&rows, call)? {
             let next = match failure.suggestion() {
@@ -622,15 +617,11 @@ fn prepare<'a>(
     }
     let given = expand_sessions(given, exact_send, call)?;
     let selection = resolve(given, &rows.steps, rows.return_selection, call)?;
-    let acts_on_rows = !rows
-        .steps
-        .iter()
-        .all(|step| matches!(step, Step::Save(save) if save.places() && save.live));
     if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
         && rows.access() > ToolAccess::Read
-        && acts_on_rows
+        && !live_page_slots(&rows.steps)
     {
         // The refusal carries this same line with `all` set, ready to run.
         let mut retry = repeated(rows, call)?;
@@ -688,6 +679,13 @@ fn prepare<'a>(
     Ok((selection, None))
 }
 
+/// A live slot binds the question without reading its current population.
+fn live_page_slots(steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .all(|step| matches!(step, Step::Save(save) if save.places() && save.live))
+}
+
 /// Resolves the rows when the line has two or more steps, a step that
 /// writes or acts, or a one-row step. A single read-only step is not
 /// resolved: it reads the selection as it streams.
@@ -732,6 +730,13 @@ fn resolve(
         selection.query = Some(text.clone());
         selection.given = given;
         return Ok(selection);
+    }
+    // This is a new resolution. A journaled line has already chosen its
+    // rows and cannot request another vector for that selection.
+    if let LineSubject::Query(text) = &given
+        && (return_selection || !live_page_slots(steps))
+    {
+        crate::daemon::query::prefetch_ranking(call, text);
     }
     let query = match &given {
         LineSubject::Query(text) => Some(text.clone()),
@@ -1162,12 +1167,16 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
     }
     .query_text()
     .ok_or_else(|| Failure::refusal(polylogue_model::Reason::ListingNeedsSelection {}))?;
-    let Some(wait) = rows.wait.as_deref() else {
-        call.runs_query(&query);
-        crate::daemon::query::prefetch_ranking(call, &query);
+    let wait = rows
+        .wait
+        .as_deref()
+        .map(|wait| listing_wait(wait, call.caller.channel()))
+        .transpose()?;
+    call.runs_query(&query);
+    crate::daemon::query::prefetch_ranking(call, &query);
+    let Some(duration) = wait else {
         return rows_page(call, &rows, &query, None).map(|completed| completed.value.0);
     };
-    let duration = listing_wait(wait, call.caller.channel())?;
     // Subscribe before starting the run. A recheck only reads, so even waits
     // over the run history cannot generate further commits by waking each other.
     let commits = super::wait::Commits::every(call.daemon);
