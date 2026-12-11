@@ -1,8 +1,10 @@
 //! Relational stage boundaries. Logical output names are independent of SQL slots.
 use super::*;
 use polylogue_query::bound::{RelationCondition, RelationLeaf, RelationTest, TransformBinding};
-use polylogue_query::filter::Filter;
+use polylogue_query::filter::{Filter, TimeTest};
+use polylogue_query::predicate::{ScalarComparison, ScalarPredicate, expression_reads};
 use polylogue_query::transform_spans::{TransformSpan, TransformSpanKind};
+use query_language::catalog::NaturalMatch;
 
 mod order;
 mod summary_counts;
@@ -756,7 +758,7 @@ impl<'a> Compiler<'a> {
             let at = condition.span.start;
             if input.open_fields
                 && !condition.has_order
-                && !materialized_condition(condition, &input.program.column_slots)
+                && !condition.reads(&|name| input.program.column_slots.contains_key(name))
                 && input
                     .sources
                     .iter()
@@ -843,61 +845,14 @@ impl<'a> Compiler<'a> {
         at: usize,
     ) -> Result<String, QueryError> {
         Ok(match leaf {
-            RelationLeaf::Compare {
-                left,
-                right,
-                subtree: true,
-                ..
-            } => self.natural_comparison(
-                left,
-                right,
-                query_language::catalog::NaturalMatch::Subtree,
-                at,
-                &mut |compiler, name, at| input.field(compiler, name, at),
-            )?,
-            RelationLeaf::Compare {
-                left, op, right, ..
-            } => {
-                if let Expression::Field { name } = left
-                    && let Expression::Value {
-                        value: Value::Scalar { text, .. },
-                    } = right
-                    && let Some((source, field)) = input.time_source(name)
-                {
-                    let value = self.time(text, Span { start: at, end: at })?;
-                    self.relation_time(&source, &field, Self::time_comparison(value, *op)?)
+            RelationLeaf::Scalar(predicate) => {
+                if let Some(period) = self.projected_period_test(input, predicate, at)? {
+                    period
                 } else {
-                    self.expression_comparison(left, *op, right, at, &mut |compiler, name, at| {
+                    self.scalar_predicate(predicate, at, &mut |compiler, name, at| {
                         input.field(compiler, name, at)
                     })?
                 }
-            }
-            RelationLeaf::Between { left, from, to } => {
-                if let Expression::Field { name } = left
-                    && let (Value::Scalar { text: from, .. }, Value::Scalar { text: to, .. }) =
-                        (from, to)
-                    && let Some((source, field)) = input.time_source(name)
-                {
-                    let span = Span { start: at, end: at };
-                    let predicate =
-                        self.time_between(self.time(from, span)?, self.time(to, span)?, span)?;
-                    return Ok(self.relation_time(&source, &field, predicate));
-                }
-                let lo = self.expression_comparison(
-                    left,
-                    Op::Ge,
-                    &Expression::value(from.clone()),
-                    at,
-                    &mut |compiler, name, at| input.field(compiler, name, at),
-                )?;
-                let hi = self.expression_comparison(
-                    left,
-                    Op::Le,
-                    &Expression::value(to.clone()),
-                    at,
-                    &mut |compiler, name, at| input.field(compiler, name, at),
-                )?;
-                format!("({lo}) AND ({hi})")
             }
             RelationLeaf::Presence { field, known } => {
                 let (sql, _) = input.field(self, field, at)?;
@@ -911,6 +866,17 @@ impl<'a> Compiler<'a> {
             }
             RelationLeaf::Match {
                 field,
+                value: Value::Scalar { text, .. },
+                natural: NaturalMatch::Period,
+                ..
+            } if let Some((source, field)) = input.time_source(field) => {
+                let span = Span { start: at, end: at };
+                let test = TimeTest::Within(self.resolve_time_literal(text, span)?);
+                let predicate = self.period_predicate(&test, span)?;
+                self.relation_time(&source, &field, predicate)
+            }
+            RelationLeaf::Match {
+                field,
                 value,
                 natural,
                 ..
@@ -921,10 +887,48 @@ impl<'a> Compiler<'a> {
                 at,
                 &mut |compiler, name, at| input.field(compiler, name, at),
             )?,
-            RelationLeaf::Other(_) => {
+            RelationLeaf::Native { .. } => {
                 return Err(not_built("this condition on a derived relation"));
             }
         })
+    }
+
+    /// A projection of a stored timestamp retains its source period.
+    /// Comparisons on a computed timestamp only see its scalar value.
+    fn projected_period_test(
+        &mut self,
+        input: &Relation,
+        predicate: &ScalarPredicate,
+        at: usize,
+    ) -> Result<Option<String>, QueryError> {
+        let span = Span { start: at, end: at };
+        let (source, field, test) = match predicate {
+            ScalarPredicate::Compare {
+                left: Expression::Field { name },
+                op: ScalarComparison::Value(op),
+                right:
+                    Expression::Value {
+                        value: Value::Scalar { text, .. },
+                    },
+            } if let Some((source, field)) = input.time_source(name) => {
+                let test = TimeTest::Compare(*op, self.resolve_time_literal(text, span)?);
+                (source, field, test)
+            }
+            ScalarPredicate::Between {
+                value: Expression::Field { name },
+                from: Value::Scalar { text: from, .. },
+                to: Value::Scalar { text: to, .. },
+            } if let Some((source, field)) = input.time_source(name) => {
+                let test = TimeTest::Between(
+                    self.resolve_time_literal(from, span)?,
+                    self.resolve_time_literal(to, span)?,
+                );
+                (source, field, test)
+            }
+            _ => return Ok(None),
+        };
+        let predicate = self.period_predicate(&test, span)?;
+        Ok(Some(self.relation_time(&source, &field, predicate)))
     }
 
     fn relation_time(
@@ -1277,7 +1281,9 @@ impl Compiler<'_> {
             let native = unit_rows.as_ref().filter(|_| {
                 input.open_fields
                     && !aggregate.arguments.iter().any(|argument| {
-                        materialized_expression(argument, &input.program.column_slots)
+                        expression_reads(argument, &mut |name| {
+                            input.program.column_slots.contains_key(name)
+                        })
                     })
             });
             let values_for_aggregate = self.agg_with(
@@ -1727,54 +1733,6 @@ impl Compiler<'_> {
         *relation = Relation::new(program);
         Ok(())
     }
-}
-
-fn materialized_expression(
-    value: &Expression,
-    columns: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    query_language::depth::deeper(|| match value {
-        Expression::Field { name } => columns.contains_key(name),
-        Expression::Function { arguments, .. } => arguments
-            .iter()
-            .any(|value| materialized_expression(value, columns)),
-        Expression::Arithmetic { left, right, .. } => {
-            materialized_expression(left, columns) || materialized_expression(right, columns)
-        }
-        Expression::Value { .. } => false,
-    })
-}
-/// A condition naming a column the relation's own rows hold, which their
-/// unit's fields cannot answer.
-fn materialized_condition(
-    condition: &RelationCondition,
-    columns: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    query_language::depth::deeper(|| match &condition.kind {
-        RelationTest::All(parts) | RelationTest::Any(parts) => parts
-            .iter()
-            .any(|part| materialized_condition(part, columns)),
-        RelationTest::Not(inner) => materialized_condition(inner, columns),
-        RelationTest::Order { .. } => false,
-        RelationTest::Leaf { leaf, .. } => match leaf {
-            RelationLeaf::Presence { field, .. } | RelationLeaf::Match { field, .. } => {
-                columns.contains_key(field)
-            }
-            RelationLeaf::Compare { left, right, .. } => {
-                materialized_expression(left, columns) || materialized_expression(right, columns)
-            }
-            RelationLeaf::Between { left, .. } => materialized_expression(left, columns),
-            RelationLeaf::Other(condition) => match &condition.kind {
-                ConditionKind::Since { field, .. } | ConditionKind::Until { field, .. } => {
-                    columns.contains_key(field)
-                }
-                ConditionKind::TimeRange { left, .. } | ConditionKind::In { left, .. } => {
-                    materialized_expression(left, columns)
-                }
-                _ => false,
-            },
-        },
-    })
 }
 
 /// Whether `transforms` keep every row they read and name each field as

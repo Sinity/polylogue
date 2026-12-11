@@ -82,6 +82,18 @@ fn projected_time_comparisons_keep_the_source_period() {
             "claude-code:late",
         ),
         (
+            "messages where at:1970-01-01T00:00:01.125Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | where stamp:1970-01-01T00:00:01.125Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id, at as stamp | where NOT (stamp:1970-01-01T00:00:01.125Z) | fields id",
+            "claude-code:late",
+        ),
+        (
             "messages | fields id, at as stamp | where stamp:unknown | fields id",
             "claude-code:unknown",
         ),
@@ -89,6 +101,29 @@ fn projected_time_comparisons_keep_the_source_period() {
         assert_eq!(
             rows(&fixture, query),
             vec![json!({"id": expected})],
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn scalar_predicates_keep_their_meaning_in_saved_and_projected_reads() {
+    let fixture = fixture();
+    let options = opts(&[(
+        "saved-token-counts",
+        "sessions | fields id, input_tokens as used",
+    )]);
+    for query in [
+        "sessions where abs(input_tokens - 3) between 1 and 3 AND abs(input_tokens - 3) != 1 | sort by id | fields id",
+        "sessions | fields id, input_tokens as used | where abs(used - 3) between 1 and 3 AND abs(used - 3) != 1 | sort by id | fields id",
+        "query:saved-token-counts | where abs(used - 3) between 1 and 3 AND abs(used - 3) != 1 | sort by id | fields id",
+    ] {
+        assert_eq!(
+            rows_with(&fixture, query, &options),
+            [
+                json!({"id": "claude-code:a"}),
+                json!({"id": "claude-code:c"})
+            ],
             "{query}"
         );
     }

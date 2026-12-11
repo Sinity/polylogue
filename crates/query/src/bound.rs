@@ -9,6 +9,7 @@ use crate::{
     QueryError,
     ast::*,
     filter::{Binder, Filter, bind_unit},
+    predicate::{ScalarPredicate, expression_reads},
     selection::{Selection, contains_order, top_level_refs},
 };
 use query_language::{
@@ -76,30 +77,21 @@ pub enum RelationTest {
         /// the whole condition.
         exposed: bool,
     },
-    /// A leaf, and the leaf bound to the relation's unit.
+    /// A leaf with a native unit alternative where its contract differs.
     Leaf {
         leaf: RelationLeaf,
-        unit: Result<Filter, QueryError>,
+        unit: UnitLeaf,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelationLeaf {
-    /// A comparison of computed values; `subtree` when it is a path prefix
-    /// over a field matched by directory.
-    Compare {
-        left: Expression,
-        op: Op,
-        right: Expression,
-        subtree: bool,
-    },
-    Between {
-        left: Expression,
-        from: Value,
-        to: Value,
-    },
+    Scalar(ScalarPredicate),
     /// `F:known` or `F:unknown`.
-    Presence { field: String, known: bool },
+    Presence {
+        field: String,
+        known: bool,
+    },
     /// `F:VALUE`, matched as the relation's field declares; `list` when the
     /// field holds a list.
     Match {
@@ -108,8 +100,18 @@ pub enum RelationLeaf {
         natural: NaturalMatch,
         list: bool,
     },
-    /// Another condition, which only the unit's rows can answer.
-    Other(Condition),
+    /// A native condition with no interpretation over arbitrary derived values.
+    Native {
+        fields: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnitLeaf {
+    /// Unit rows and relation columns use the same scalar predicate.
+    Scalar,
+    /// Native-field binding, or its diagnostic if this unit cannot answer it.
+    Bound(Result<Filter, QueryError>),
 }
 
 impl RelationCondition {
@@ -133,7 +135,39 @@ impl RelationCondition {
             RelationTest::Order { .. } => Err(QueryError::NotBuilt {
                 what: "this shared condition".into(),
             }),
-            RelationTest::Leaf { unit, .. } => unit.clone(),
+            RelationTest::Leaf {
+                leaf: RelationLeaf::Scalar(predicate),
+                unit: UnitLeaf::Scalar,
+            } => Ok(Filter::Scalar {
+                predicate: predicate.clone(),
+                span: self.span,
+            }),
+            RelationTest::Leaf {
+                unit: UnitLeaf::Bound(filter),
+                ..
+            } => filter.clone(),
+            RelationTest::Leaf {
+                unit: UnitLeaf::Scalar,
+                ..
+            } => {
+                unreachable!("shared unit predicate must be a scalar relation leaf")
+            }
+        })
+    }
+    /// Whether the predicate needs one of the columns supplied by its relation.
+    pub fn reads(&self, field: &impl Fn(&str) -> bool) -> bool {
+        query_language::depth::deeper(|| match &self.kind {
+            RelationTest::All(parts) | RelationTest::Any(parts) => {
+                parts.iter().any(|part| part.reads(field))
+            }
+            RelationTest::Not(inner) => inner.reads(field),
+            RelationTest::Order { .. } => false,
+            RelationTest::Leaf { leaf, .. } => match leaf {
+                RelationLeaf::Scalar(predicate) => predicate.reads(&mut |name| field(name)),
+                RelationLeaf::Presence { field: name, .. }
+                | RelationLeaf::Match { field: name, .. } => field(name),
+                RelationLeaf::Native { fields } => fields.iter().any(|name| field(name)),
+            },
         })
     }
 }
@@ -371,16 +405,19 @@ fn relation_condition(
     binder: &Binder<'_>,
 ) -> RelationCondition {
     query_language::depth::deeper(|| {
-        let leaf = |leaf: RelationLeaf| RelationTest::Leaf {
-            leaf,
-            unit: match scope.unit {
-                Some(unit) => {
-                    binder.bind(condition, unit, scope.typing.map(|typing| typing.at(&path)))
-                }
-                None => Err(QueryError::NotBuilt {
-                    what: "conditions on these rows".into(),
-                }),
-            },
+        let typing = scope.typing.map(|typing| typing.at(&path));
+        let no_unit = || QueryError::NotBuilt {
+            what: "conditions on these rows".into(),
+        };
+        let leaf = |leaf: RelationLeaf| {
+            let unit = scope
+                .unit
+                .ok_or_else(no_unit)
+                .and_then(|unit| binder.bind(condition, unit, typing.clone()));
+            RelationTest::Leaf {
+                leaf,
+                unit: UnitLeaf::Bound(unit),
+            }
         };
         let parts = |conditions: &[Condition]| {
             conditions
@@ -432,19 +469,23 @@ fn relation_condition(
                     binder,
                 )))
             }
-            ConditionKind::Compare { left, op, right } => leaf(RelationLeaf::Compare {
-                left: left.clone(),
-                op: *op,
-                right: right.clone(),
-                subtree: scope.typing.is_some_and(|typing| {
-                    typing.subtree_prefix(*op, &path.field("kind").field("left"))
-                }),
-            }),
-            ConditionKind::Between { left, from, to } => leaf(RelationLeaf::Between {
-                left: left.clone(),
-                from: from.clone(),
-                to: to.clone(),
-            }),
+            ConditionKind::Compare { .. } | ConditionKind::Between { .. } => {
+                let predicate = ScalarPredicate::bind(&condition.kind, typing.as_ref())
+                    .expect("a scalar comparison");
+                let unit = match scope
+                    .unit
+                    .ok_or_else(no_unit)
+                    .and_then(|unit| binder.bind_native_scalar(condition, unit))
+                {
+                    Ok(None) => UnitLeaf::Scalar,
+                    Ok(Some(filter)) => UnitLeaf::Bound(Ok(filter)),
+                    Err(error) => UnitLeaf::Bound(Err(error)),
+                };
+                RelationTest::Leaf {
+                    leaf: RelationLeaf::Scalar(predicate),
+                    unit,
+                }
+            }
             ConditionKind::Match {
                 field,
                 value: value @ (Value::Unknown | Value::Known),
@@ -465,7 +506,9 @@ fn relation_condition(
                     }),
                 })
             }
-            _ => leaf(RelationLeaf::Other(condition.clone())),
+            _ => leaf(RelationLeaf::Native {
+                fields: native_condition_fields(&condition.kind),
+            }),
         };
         let has_order = match &kind {
             RelationTest::Order { .. } => true,
@@ -481,6 +524,23 @@ fn relation_condition(
             kind,
         }
     })
+}
+
+fn native_condition_fields(condition: &ConditionKind) -> Vec<String> {
+    match condition {
+        ConditionKind::Since { field, .. } | ConditionKind::Until { field, .. } => {
+            vec![field.clone()]
+        }
+        ConditionKind::TimeRange { left, .. } | ConditionKind::In { left, .. } => {
+            let mut fields = Vec::new();
+            expression_reads(left, &mut |name| {
+                fields.push(name.to_owned());
+                false
+            });
+            fields
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

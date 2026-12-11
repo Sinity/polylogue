@@ -12,6 +12,7 @@ pub mod filter;
 pub mod money;
 pub mod parse;
 pub mod plan;
+pub mod predicate;
 mod reads;
 pub mod search;
 pub mod selection;
