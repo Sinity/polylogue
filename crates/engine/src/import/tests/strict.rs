@@ -190,3 +190,76 @@ fn a_directory_import_skips_links_that_lead_to_no_file() {
     files_under(&dir, &mut found).unwrap();
     assert_eq!(found, [dir.join("real.txt")]);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn import_refuses_unwritten_pipes_and_keeps_regular_links() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::symlink;
+
+    let fixture = ClaudeHome::new();
+    let dir = fixture.dir.path().join("export");
+    std::fs::create_dir(&dir).unwrap();
+    let fifo = dir.join("unwritten");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let linked_fifo = dir.join("linked-pipe");
+    symlink(&fifo, &linked_fifo).unwrap();
+    let source = fixture.dir.path().join("source.json");
+    std::fs::write(
+        &source,
+        br#"[{"conversation_id":"example","current_node":null,"mapping":{}}]"#,
+    )
+    .unwrap();
+    let linked_file = dir.join("conversations.json");
+    symlink(&source, &linked_file).unwrap();
+
+    let (done, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let (mut engine, _lock) = engine(&fixture, 64);
+        let direct = engine.import(std::slice::from_ref(&fifo)).unwrap();
+        assert_eq!(direct.refused.len(), 1);
+        assert_eq!(direct.refused[0].path, fifo);
+        assert!(direct.imported.is_empty());
+        assert_eq!(fixture.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
+        let directory = engine.import(&[dir]).unwrap();
+        assert_eq!(directory.imported, [linked_file]);
+        assert_eq!(directory.refused.len(), 2);
+        assert_eq!(directory.refused[0].path, linked_fifo);
+        assert_eq!(directory.refused[1].path, fifo);
+        for refusal in direct.refused.into_iter().chain(directory.refused) {
+            assert_eq!(refusal.code, polylogue_model::Code::Refused);
+            assert_eq!(refusal.reason, "import source is not a regular file");
+        }
+        done.send(()).unwrap();
+    });
+    match result.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(()) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("an unwritten pipe held import"),
+    }
+}
+
+#[test]
+fn cancelled_import_does_not_admit_a_new_source() {
+    use polylogue_store::cancellation::{Cancellation, under};
+
+    let fixture = ClaudeHome::new();
+    let path = fixture.dir.path().join("conversations.json");
+    std::fs::write(
+        &path,
+        br#"[{"conversation_id":"example","current_node":null,"mapping":{}}]"#,
+    )
+    .unwrap();
+    let (mut engine, _lock) = engine(&fixture, 64);
+    let cancellation = Cancellation::default();
+    cancellation.cancel();
+    let outcome = under(&cancellation, || engine.import(&[path]));
+    assert!(matches!(
+        outcome,
+        Err(EngineError::Store(
+            polylogue_store::StoreError::ReadCancelled
+        ))
+    ));
+    assert_eq!(fixture.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
+}
