@@ -6,6 +6,7 @@ use polylogue_store::staging::{PreparedBatch, StoredInput};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct AssistantReceipt {
+    pub request: AssistantCoordinate,
     pub session: polylogue_model::Reference,
     pub input: String,
     pub chain: i64,
@@ -13,6 +14,14 @@ pub struct AssistantReceipt {
     pub hash: polylogue_model::BlobHash,
     pub position: Position,
     pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AssistantCoordinate {
+    pub session: String,
+    pub turn: String,
+    pub attempt: String,
+    pub sequence: u64,
 }
 
 impl Engine {
@@ -44,6 +53,12 @@ impl Engine {
         }
         let hash = polylogue_model::BlobHash::of(&bytes);
         let receipt = |stored: Committed<StoredInput>| AssistantReceipt {
+            request: AssistantCoordinate {
+                session: frame.session.clone(),
+                turn: frame.turn.clone(),
+                attempt: frame.attempt.clone(),
+                sequence: frame.sequence,
+            },
             session: polylogue_model::Reference::Session(original.session()),
             input: stored.outcome.input,
             chain: stored.outcome.chain,

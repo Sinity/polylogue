@@ -593,6 +593,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "internal assistant-event",
+        reason: "The first-party shell assistant records a model attempt event",
         help: "Admit a local shell assistant event",
         run: CommandRunner::Daemon(daemon::<H::AssistantEvent>()),
         cli: Cli::Hidden,

@@ -60,6 +60,10 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     };
     let first = accepted(&request);
     assert_eq!(first["duplicate"], false);
+    assert_eq!(
+        first["request"],
+        json!({"session":"shell-example", "turn":"turn-1", "attempt":"attempt-1", "sequence":0})
+    );
     assert!(
         !submit(&env, &terminal).status.success(),
         "gap must be refused"
@@ -96,7 +100,7 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     let _resumed = start_daemon(&env);
     let replay = accepted(&chunk);
     assert_eq!(replay["duplicate"], true);
-    for field in ["input", "chain", "position", "hash", "session"] {
+    for field in ["request", "input", "chain", "position", "hash", "session"] {
         assert_eq!(replay[field], first_chunk[field], "{field}");
     }
     accepted(&terminal);
