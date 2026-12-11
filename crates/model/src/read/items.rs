@@ -587,6 +587,19 @@ pub struct RawRecord {
     pub input: String,
     pub media_type: String,
     pub bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_source: Option<DocumentRawSource>,
+}
+
+/// The original input interval and parsed version behind a document reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentRawSource {
+    pub chain: i64,
+    pub start: u64,
+    pub end: u64,
+    pub version: String,
+    pub shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -415,6 +415,7 @@ fn specialized_views_need_prepared_layout_facts() {
             input: "input:abc".into(),
             media_type: "application/octet-stream".into(),
             bytes: vec![0, 255, 10],
+            document_source: None,
         }],
         ..Default::default()
     };

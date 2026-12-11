@@ -552,6 +552,7 @@ pub(super) fn decorate(
                             input: stored.input,
                             media_type: media_type.into(),
                             bytes: stored.bytes,
+                            document_source: None,
                         }),
                     },
                 });

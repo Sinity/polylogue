@@ -4,7 +4,7 @@ use crate::ConnExt as _;
 use crate::encoding::{restore_text, unpack_block, unpack_json};
 use crate::row::{Rows as _, Statement, row};
 use crate::{Reader, Result};
-use polylogue_model::{Block, Document, DocumentId, Json};
+use polylogue_model::{Block, Document, DocumentId, Json, read::DocumentRawSource};
 use rusqlite::params;
 use serde::Serialize;
 
@@ -43,6 +43,10 @@ row! {
         shown: bool,
     }
     statements {
+        const SHOWN = "SELECT r.id AS input, d.source_chain AS chain, d.source_start,
+            d.source_start + d.source_length AS source_end, d.version_hash AS hash, 1 AS shown
+            FROM document d JOIN input_key r ON r.pk=d.input_pk
+            WHERE d.pk=?1 AND d.source_length>0";
         const OF_DOCUMENT = "SELECT r.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.hash,
             (s.input_pk=d.input_pk AND s.chain=d.source_chain) AS shown
             FROM document d JOIN document_parse s ON s.document_id=d.id JOIN input_key r ON r.pk=s.input_pk
@@ -158,6 +162,42 @@ impl DocumentRead<'_, '_> {
             "SELECT EXISTS(SELECT 1 FROM document_block WHERE document_pk=?1 AND position=?2)",
             params![self.pk, ordinal],
         )
+    }
+
+    /// Reads the original bytes of the shown revision from its exact source range.
+    pub fn original(&self) -> Result<Option<(crate::items::StoredRecord, DocumentRawSource)>> {
+        let Some(source) = self
+            .reader
+            .conn()?
+            .maybe(&DocumentParse::SHOWN, [self.pk])?
+        else {
+            return Ok(None);
+        };
+        let (Ok(start), Ok(end)) = (
+            u64::try_from(source.source_start),
+            u64::try_from(source.source_end),
+        ) else {
+            return Err(crate::StoreError::stored_data(
+                "negative document source range",
+            ));
+        };
+        let store = self.reader.blob_reader()?;
+        let bytes = self
+            .reader
+            .stored_range(&source.input, source.chain, start, end, &store)?;
+        Ok(Some((
+            crate::items::StoredRecord {
+                input: source.input,
+                bytes,
+            },
+            DocumentRawSource {
+                chain: source.chain,
+                start,
+                end,
+                version: self.version(),
+                shown: true,
+            },
+        )))
     }
 
     pub fn sources(&self) -> Result<Vec<DocumentSource>> {

@@ -351,7 +351,7 @@ impl Walk<'_, '_, '_, '_> {
                 Some(0),
             );
         }
-        if self.rendering.page
+        if (self.rendering.page || options.view == View::Raw)
             && let ReadTarget::Document(id) = &target
         {
             let selected = |_: &Source| Ok(false);

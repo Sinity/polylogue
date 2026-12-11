@@ -268,8 +268,9 @@ follows the provider's reported source-record time. An explicitly returned
 content sequence breaks a same-time tie. Metadata sequence and projection
 counters remain evidence and do not supply an absent content guard.
 
-The trace and raw reading retain separate captured versions. A selected or
-excerpt read, a stale or conflicting content projection, a metadata-only or
+The archive retains separate captured versions. The raw reading returns the
+original response for the shown document, with its input and exact byte
+range. A selected or excerpt read, a stale or conflicting content projection, a metadata-only or
 deleted Page read, a native document without canonical text, or a denied
 request is separate evidence and cannot replace a complete Page. A missing
 Page from an inventory does not establish deletion. Follow a listing's
@@ -305,6 +306,7 @@ polylogue import capture.chatgpt-space.json
 polylogue 'documents where origin:chatgpt-space'
 polylogue document:chatgpt-space:page_notebook:content read
 polylogue document:chatgpt-space:page_notebook:content read --view raw
+polylogue document:chatgpt-space:page_notebook:content read --format jsonl --to bundle/
 ```
 
 The imported documents are provider evidence. They do not change the
