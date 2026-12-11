@@ -2061,6 +2061,11 @@ impl IndexWriterThread {
             } else {
                 tx.execute("DELETE FROM meta WHERE key = ?1", [INPUTS_TAKING_IN])?;
                 crate::meta_set(&tx, INPUTS_COMMIT, through.to_string())?;
+                crate::archive::commit_identity::follow(
+                    &tx,
+                    crate::source::ArchiveSchema::Inputs,
+                    through,
+                )?;
             }
         }
         self.archive_behind = !done;
@@ -2074,6 +2079,11 @@ impl IndexWriterThread {
                 crate::alternates::project(&tx)?;
             }
             crate::meta_set(&tx, AUTHORED_COMMIT, followed.authored.to_string())?;
+            crate::archive::commit_identity::follow(
+                &tx,
+                crate::source::ArchiveSchema::Authored,
+                followed.authored,
+            )?;
         }
         let changed = tx.total_changes() != before;
         if changed && counter.is_none() {
@@ -2890,7 +2900,7 @@ const INPUTS_TAKING_IN: &str = "inputs_taking_in";
 
 /// The commits being taken in newest first, `(through, below)`
 /// ([`INPUTS_TAKING_IN`]).
-fn taking_in(index: &Connection) -> Result<Option<(u64, u64)>> {
+pub(crate) fn taking_in(index: &Connection) -> Result<Option<(u64, u64)>> {
     let Some(value) = crate::meta_get(index, INPUTS_TAKING_IN)? else {
         return Ok(None);
     };

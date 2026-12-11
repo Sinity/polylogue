@@ -89,6 +89,7 @@ CREATE TABLE hook_carrier_selection (
             commit_number INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
 CREATE INDEX hook_carrier_selection_commit_number ON hook_carrier_selection(commit_number);",
+        crate::archive::commit_identity::SCHEMA,
     ],
     conversions: &[],
 };
@@ -124,6 +125,7 @@ CREATE TABLE line_step_receipt (
   digest BLOB NOT NULL CHECK(length(digest) = 32),
   PRIMARY KEY(line, ordinal)
 ) STRICT, WITHOUT ROWID;",
+        crate::archive::commit_identity::SCHEMA,
     ],
     conversions: &[Conversion {
         format: 3,

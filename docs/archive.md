@@ -119,9 +119,14 @@ Only selected original and carrier identities receive an interpretation version.
 
 Catch-up commits index work in parts. Qualify the replacement index on the
 copied archive before selecting the archive and index together for service.
-An index from an independently modified archive is ineligible for the ordinary
-prepared-index handoff to the serving archive. Preserve the previous matched
-cut until the replacement and independent restore have passed readback.
+The ordinary prepared-index handoff checks the native identities of the
+inputs and authored commits the index has taken in. An independent write
+can give a copy the same commit number with different evidence. Prepare the
+copy after the source archive has recorded its initial commit identities,
+then build a new generation from that copy. The owner can accept later writes
+while the build runs. The handoff verifies the prepared prefix, then takes in
+the owner's later commits before selecting the generation. Preserve the
+previous matched cut until replacement and independent restore pass readback.
 
 ## Parses
 

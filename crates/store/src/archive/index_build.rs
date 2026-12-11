@@ -336,15 +336,21 @@ pub(super) fn open_prepared(
         .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
         .archive_id;
     let position = file::archive_position(paths)?;
-    if !file::installed(&path, Some((&archive_id, position)))?.is_current() {
+    let InstalledIndex::Current {
+        position: index_position,
+        ..
+    } = file::installed(&path, Some((&archive_id, position)))?
+    else {
         return Err(StoreError::invalid(
             "the prepared index does not match this archive",
         ));
-    }
+    };
     let files = archive.index_files_at(&path)?;
     {
         let index = super::open_read_connection(&path, Arc::clone(&archive.state.prices))?;
-        if !crate::schema::groups::prepared(&index)? {
+        super::commit_identity::verify(&index, paths, index_position)?;
+        if !crate::schema::groups::prepared(&index)? || crate::writer::taking_in(&index)?.is_some()
+        {
             return Err(StoreError::invalid(
                 "the prepared index does not match this release",
             ));
