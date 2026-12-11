@@ -567,7 +567,7 @@ fn observe_file_import(
             loop {
                 let ready = call
                     .reader()
-                    .and_then(|reader| Ok(admission.observe(&reader)?));
+                    .and_then(|reader| Ok(admission.observe_for_reply(&reader)?));
                 if !matches!(ready, Ok(false)) || Instant::now() >= until {
                     break;
                 }

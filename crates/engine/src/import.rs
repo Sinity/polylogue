@@ -276,6 +276,22 @@ impl AcceptedImport {
         })
     }
 
+    /// Observe under the request's read limit. If derived summaries
+    /// are pending, use the ordinary summary worker's exact-input priority path.
+    pub fn observe_for_reply(
+        &mut self,
+        reader: &polylogue_store::Reader<'_>,
+    ) -> polylogue_store::Result<bool> {
+        let settled = self.observe(reader)?;
+        if self.report.work.summaries_pending
+            && let Some(inputs) = self.parsed_inputs()
+        {
+            self.report.work.sessions_summarized += reader.summarize_import(&inputs)?;
+            return self.observe(reader);
+        }
+        Ok(settled)
+    }
+
     /// Refreshes this receipt from one read-only snapshot. Returns true when
     /// no accepted member still needs parsing or summaries.
     pub fn observe(
