@@ -655,9 +655,23 @@ fn protocol_send(
     hosted_before: Option<polylogue_model::Timestamp>,
 ) -> Result<Waiting, Failure> {
     let channel = Some(Channel::Protocol);
+    let check = |before| {
+        invocation
+            .check_parent_lifetime()
+            .map_err(std::io::Error::other)?;
+        check_send_deadline(d, before)
+    };
     if let Some(before) = hosted_before {
-        let reach = session_state(d, session, now(d))?;
-        if let Err(reason) = check_hosted_send(d, session, reach.as_ref(), before) {
+        let eligible = check(before)
+            .map_err(Failure::io)
+            .and_then(|()| session_state(d, session, now(d)))
+            .map_err(|failure| NotSentReason::Failed {
+                message: failure.error.message,
+            })
+            .and_then(|reach| check_hosted_send(d, session, reach.as_ref(), before));
+        // The delivery is already accepted, but no transport has taken
+        // it. Even a cancelled eligibility read has a known outcome.
+        if let Err(reason) = eligible {
             record_outcome(
                 d,
                 invocation,
@@ -667,14 +681,7 @@ fn protocol_send(
             return Ok(Waiting::Nowhere);
         }
     }
-    let before_submit = hosted_before.map(|before| {
-        move || {
-            invocation
-                .check_parent_lifetime()
-                .map_err(std::io::Error::other)?;
-            check_send_deadline(d, before)
-        }
-    });
+    let before_submit = hosted_before.map(|before| move || check(before));
     let check = before_submit
         .as_ref()
         .map(|check| check as &crate::hosting::BeforeSend<'_>);
