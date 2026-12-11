@@ -1196,7 +1196,7 @@ fn a_session_reading_shows_times_in_the_logical_day_zone() {
 
 #[test]
 fn accepted_fixed_read_keeps_family_revision_and_population_identity() {
-    let d = test_daemon::start("Another captured message.");
+    let mut d = test_daemon::start("Another captured message.");
     d.pause_notices();
     write(
         &d.daemon,
