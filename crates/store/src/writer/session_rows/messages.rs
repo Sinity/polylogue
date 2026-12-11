@@ -1946,7 +1946,7 @@ impl MessageHeaders {
 
 enum MessageCandidate {
     Fields(Rc<MessageHeader>),
-    Sparse(ParsedMessage),
+    Sparse(Box<ParsedMessage>),
 }
 
 impl MessageCandidate {
@@ -2217,7 +2217,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     held.layout.check_count(header.blocks)?;
                     MessageCandidate::Fields(header)
                 } else {
-                    MessageCandidate::Sparse(self.value(held, &keys[i], standing, keys)?)
+                    MessageCandidate::Sparse(Box::new(self.value(held, &keys[i], standing, keys)?))
                 };
                 candidates.push(Candidate {
                     position: i,
@@ -2298,7 +2298,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 MessageCandidate::Fields(..) => {
                     self.value(content.statement, &keys[main], standing, keys)?
                 }
-                MessageCandidate::Sparse(value) => value,
+                MessageCandidate::Sparse(value) => *value,
             };
             composed.message.blocks = std::mem::take(&mut value.message.blocks);
             value.message = composed.message;
