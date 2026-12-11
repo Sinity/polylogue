@@ -14,7 +14,7 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 1);
 
-use crate::document::{first_key, session_id, text_of};
+use crate::document::{session_id, text_of};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use crate::lines::Record;
@@ -25,6 +25,7 @@ use polylogue_model::{
     ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead};
 use std::path::Path;
 
 pub const ORIGIN: &str = "grok-cli";
@@ -58,9 +59,24 @@ impl HistoryFilePlace {
     }
 }
 
-pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
-    let head = head.bytes;
-    HistoryFilePlace::from_path(path).is_some() && first_key(head) == Some("type")
+pub(crate) fn recognize_lines(path: &Path, reader: &mut dyn BufRead) -> io::Result<bool> {
+    if HistoryFilePlace::from_path(path).is_none() {
+        return Ok(false);
+    }
+    // The captured history retains bad records. Any known record can
+    // establish the format; a malformed line cannot hide its neighbors.
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if let Ok(value) = serde_json::from_slice::<Json>(&line)
+            && value
+                .str("type")
+                .is_some_and(|kind| RECORD_TYPES.contains(&kind))
+        {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
@@ -82,6 +98,15 @@ pub(crate) struct ParserState {
     /// The session's facts were sent.
     announced: bool,
 }
+
+const RECORD_TYPES: &[&str] = &[
+    "user",
+    "assistant",
+    "tool_result",
+    "system",
+    "reasoning",
+    "backend_tool_call",
+];
 
 static FIELDS: Fields = Fields::new(
     "unlisted_record",
@@ -123,14 +148,7 @@ static FIELDS: Fields = Fields::new(
     &[],
     &[crate::fields::KnownKinds {
         path: "type",
-        values: &[
-            "user",
-            "assistant",
-            "tool_result",
-            "system",
-            "reasoning",
-            "backend_tool_call",
-        ],
+        values: RECORD_TYPES,
     }],
 );
 

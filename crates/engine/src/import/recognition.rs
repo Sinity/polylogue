@@ -1,6 +1,5 @@
-//! Recognition of a file on its own: each origin's one rule
-//! ([`OriginSpec::recognize`]), given the whole document's top-level
-//! structure, so field order and a long first value do not matter.
+//! Recognition of a file on its own using the origin's declared prefix,
+//! document shape or record probe.
 use super::*;
 use polylogue_sources::document::{Head, Shape, read_head, rewind_past_byte_order_mark};
 use polylogue_sources::origin::StandaloneRule;
@@ -52,9 +51,13 @@ pub(super) fn declared(
         shape: shape.as_ref(),
     };
     if let Some(name) = named_origin {
-        return Ok(polylogue_sources::origin::by_name(name).filter(|o| {
-            o.importable() && ((o.recognize)(path, &head) || o.arrival == Arrival::Import)
-        }));
+        let Some(origin) = polylogue_sources::origin::by_name(name).filter(|o| o.importable())
+        else {
+            return Ok(None);
+        };
+        return Ok((origin.arrival == Arrival::Import
+            || origin.recognizes_input(path, &head, file)?)
+        .then_some(origin));
     }
     // A declared structure wherever it lies; then a tool's file outside its
     // root, by its preserved layout.
@@ -79,8 +82,11 @@ pub(super) fn declared(
     rewind_past_byte_order_mark(file)?;
     // A path that keeps the tool's own directory with the location
     // (`.codex/history.jsonl`) names that tool before a bare location match.
-    let layout = |rooted: bool| {
-        ORIGINS.iter().find(|o| {
+    if structure.is_some() {
+        return Ok(structure);
+    }
+    for rooted in [true, false] {
+        for o in ORIGINS.iter().filter(|o| {
             matches!(
                 o.import.alone,
                 StandaloneRule::Layout | StandaloneRule::LayoutOrRecordedId(_)
@@ -93,10 +99,13 @@ pub(super) fn declared(
                         polylogue_sources::locations::ends_in(path, "", p)
                     }
                 })
-                && (o.recognize)(path, &head)
-        })
-    };
-    Ok(structure.or_else(|| layout(true)).or_else(|| layout(false)))
+        }) {
+            if o.recognizes_input(path, &head, file)? {
+                return Ok(Some(o));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn refuse(report: &mut ImportReport, path: &Path, reason: impl Into<String>) {

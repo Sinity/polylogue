@@ -428,6 +428,8 @@ macro_rules! parts {
     };
 }
 
+type RecognizeLines = fn(&Path, &mut dyn std::io::BufRead) -> std::io::Result<bool>;
+
 /// One origin's whole declaration: where its files live, how they are
 /// recognized, parsed, resumed and collected.
 pub struct OriginSpec {
@@ -452,6 +454,8 @@ pub struct OriginSpec {
     /// after the location pattern matched and before the file is tracked; a
     /// suffix alone never decides it.
     pub recognize: fn(&Path, &crate::document::Head<'_>) -> bool,
+    /// For line formats whose valid records may follow unreadable ones.
+    recognize_lines: Option<RecognizeLines>,
     /// For JSON documents, inspect their shape when the prefix is inconclusive.
     pub recognize_shape: bool,
     /// The parser for one input, which also says whether the input is read
@@ -585,8 +589,8 @@ impl OriginSpec {
     /// Whether this origin claims a file found at one of its locations: a
     /// row dump, or a file its provider names by the ID it records, by the
     /// location alone (capture names or refuses it); any other file when
-    /// `recognize` accepts its first bytes or declared document shape. An
-    /// error when the prefix cannot be read. Discovery and capture both use it.
+    /// its content identifies the declared format. A read failure is returned
+    /// to the caller. Discovery and capture both use it.
     pub fn claims(&self, path: &Path) -> std::io::Result<bool> {
         if self.is_row_dump(path)
             || matches!(self.input_identity, InputIdentity::ProviderId(id) if (id.named)(path))
@@ -599,7 +603,7 @@ impl OriginSpec {
         let mut file = std::fs::File::open(path)?;
         let bytes = read_head(&mut file)?;
         let head = Head::new(&bytes);
-        if (self.recognize)(path, &head) {
+        if self.recognizes_input(path, &head, &mut file)? {
             return Ok(true);
         }
         if self.recognize_shape && head.top() == Some(Kind::Object) {
@@ -614,6 +618,26 @@ impl OriginSpec {
             ));
         }
         Ok(false)
+    }
+
+    /// Test a document's prefix, shape or records. A record probe reads
+    /// from the beginning and leaves the input ready for another reader.
+    pub fn recognizes_input(
+        &self,
+        path: &Path,
+        head: &crate::document::Head<'_>,
+        file: &mut (impl std::io::Read + std::io::Seek),
+    ) -> std::io::Result<bool> {
+        use crate::document::rewind_past_byte_order_mark;
+
+        if let Some(recognize) = self.recognize_lines {
+            rewind_past_byte_order_mark(file)?;
+            let accepted = recognize(path, &mut std::io::BufReader::new(&mut *file));
+            rewind_past_byte_order_mark(file)?;
+            accepted
+        } else {
+            Ok((self.recognize)(path, head))
+        }
     }
 
     /// Whether the file at `path` is one this origin's provider names by
@@ -690,6 +714,7 @@ const LIVE: OriginSpec = OriginSpec {
     locations: &[],
     capture: Capture::Bytes,
     recognize: recognizes_nothing,
+    recognize_lines: None,
     recognize_shape: false,
     open: opens_nothing,
     bare_uuid_ids: false,
@@ -876,7 +901,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         name: "grok-cli",
         parts: parts!(crate::grok_cli::PART),
         locations: crate::grok_cli::LOCATIONS,
-        recognize: crate::grok_cli::recognize,
+        recognize_lines: Some(crate::grok_cli::recognize_lines),
         open: crate::grok_cli::open,
         ..LIVE
     },
