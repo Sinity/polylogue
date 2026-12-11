@@ -109,7 +109,15 @@ record!(ReplyTo {
     page: Reference,
     section: String
 });
-record!(SentMessage {text:String,subject:Option<Reference>,reply_to:Option<ReplyTo>});
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SentMessage {
+    pub text: String,
+    pub subject: Option<Reference>,
+    pub reply_to: Option<ReplyTo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_before: Option<Timestamp>,
+}
 
 crate::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

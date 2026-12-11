@@ -392,6 +392,30 @@ done
         assert_eq!(out.status.code(), Some(expected_exit), "{out:?}");
         step(&json(&out))["reached"][0]["deliveries"][0].clone()
     };
+    let before = (jiff::Timestamp::now() + std::time::Duration::from_secs(300)).to_string();
+    let hosted = |id: &str, target: &str, deadline: &str, expected_exit: i32| {
+        let out = cli(
+            &env,
+            &[
+                "--json",
+                "--request-id",
+                id,
+                target,
+                "send",
+                "continue immediately",
+                "--hosted-before",
+                deadline,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(expected_exit), "{out:?}");
+        json(&out)
+    };
+    let exact = "session:gemini-cli:morrow";
+    let no_send = |answer: Value| {
+        let row = &step(&answer)["reached"][0]["deliveries"][0];
+        assert_eq!(row["outcome"], "not_sent", "{row}");
+        row["reason"].clone()
+    };
     let release_prompt = || {
         let result =
             env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
@@ -416,6 +440,30 @@ done
         });
         wait_for_state("waiting");
     };
+
+    wait_for_prompt(1);
+    assert_eq!(
+        no_send(hosted("busy-immediate", exact, &before, 5))["message"],
+        "the hosted session cannot accept an immediate prompt"
+    );
+    assert_eq!(
+        no_send(hosted(
+            "expired-immediate",
+            exact,
+            "2000-01-01T00:00:00Z",
+            5
+        ))["message"],
+        "hosted send deadline expired"
+    );
+    assert_eq!(
+        no_send(hosted(
+            "prefix-immediate",
+            "session:gemini-cli:morr",
+            &before,
+            5
+        ))["kind"],
+        "session_missing"
+    );
 
     let queued = sent("queued", 0);
     assert_eq!(queued["outcome"], "prepared");
@@ -458,7 +506,7 @@ done
     }
     drop(daemon);
     drop(locked);
-    let _daemon = start_daemon_with(&env, env.command());
+    let daemon = start_daemon_with(&env, env.command());
     let replay = sent("lost", 5);
     assert_eq!(replay["outcome"], "unknown");
     assert_eq!(replay["delivery"], lost["delivery"]);
@@ -482,15 +530,72 @@ done
     let completed = sent("queued", 0);
     assert_eq!(completed["outcome"], "delivered");
     assert_eq!(completed["delivery"], queued["delivery"]);
-    let intentional = sent("new", 0);
-    assert_eq!(intentional["outcome"], "delivered");
-    assert_ne!(intentional["delivery"], completed["delivery"]);
-    let repeated = sent("new", 0);
-    assert_eq!(
-        (&repeated["delivery"], &repeated["outcome"]),
-        (&intentional["delivery"], &intentional["outcome"])
+    // Lose the daemon's outcome after transport submission. The running
+    // ACP prompt retains the delivery ID in its relay's reattach hello.
+    archive
+        .execute_batch(
+            "CREATE TRIGGER lose_scoped_outcome BEFORE INSERT ON delivery_event
+             WHEN NEW.delivery GLOB 'new-*'
+             BEGIN SELECT RAISE(ABORT, 'fixture lost the scoped outcome'); END;",
+        )
+        .unwrap();
+    let lost_response = cli(
+        &env,
+        &[
+            "--json",
+            "--request-id",
+            "new",
+            exact,
+            "send",
+            "continue immediately",
+            "--hosted-before",
+            &before,
+        ],
+    );
+    assert!(!lost_response.status.success(), "{lost_response:?}");
+    assert!(
+        String::from_utf8_lossy(&lost_response.stdout).contains("fixture lost the scoped outcome"),
+        "{lost_response:?}"
     );
     wait_for_prompt(3);
+    assert_eq!(prompt_count(), 3);
+    drop(daemon);
+    archive
+        .execute_batch("DROP TRIGGER lose_scoped_outcome")
+        .unwrap();
+    let _daemon = start_daemon_with(&env, env.command());
+    let replay = hosted("new", exact, &before, 0);
+    let intentional = &step(&replay)["reached"][0]["deliveries"][0];
+    assert_eq!(intentional["outcome"], "delivered");
+    assert_ne!(intentional["delivery"], completed["delivery"]);
+    assert!(
+        intentional["note"]
+            .as_str()
+            .unwrap()
+            .contains("repeats the act"),
+        "{intentional}"
+    );
+    let evidence: String = archive
+        .query_row(
+            "SELECT detail FROM delivery_event WHERE delivery = ?1 AND outcome = 'delivered'",
+            [intentional["delivery"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        evidence,
+        "the reattached host identified the accepted delivery"
+    );
+    let conflict = hosted("new", exact, "2000-01-01T00:00:00Z", 4);
+    assert!(
+        conflict.to_string().contains("\"kind\":\"conflict\""),
+        "{conflict}"
+    );
+    wait_for_prompt(3);
+    assert_eq!(
+        no_send(hosted("busy-immediate", exact, &before, 5))["message"],
+        "the hosted session cannot accept an immediate prompt"
+    );
     release_prompt();
     wait_for_state("idle");
 

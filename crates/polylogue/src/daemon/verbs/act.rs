@@ -37,6 +37,15 @@ impl Verb for Send {
             .map(|target| {
                 let d = call.daemon;
                 let now = d.config.requests.now().unix_ms();
+                if let Some(before) = step.hosted_before {
+                    let session = session_id(target)?;
+                    let reach = acts::session_state(d, &session, now)?;
+                    let delivery = match acts::check_hosted_send(d, &session, reach.as_ref(), before) {
+                        Ok(()) => "hosted (immediate submission required)".to_owned(),
+                        Err(reason) => format!("refused: {reason}"),
+                    };
+                    return Ok(format!("would send {:?} to {target}: {delivery}", step.text));
+                }
                 let session = if let Some(name) = target.strip_prefix("role:") {
                     acts::role(d, call.invocation, name)?;
                     match acts::role_instance(d, name, now)? {
@@ -187,7 +196,7 @@ fn send(
         let web_chat = SessionId::parse(target)
             .ok()
             .filter(|session| acts::web_chat::conversation(session).is_some());
-        let reached = if let Some(session) = web_chat {
+        let reached = if let Some(session) = web_chat.filter(|_| step.hosted_before.is_none()) {
             acts::web_chat::send(one, &session, &step.text, &step.attach)?.map(SendTarget::WebChat)
         } else {
             if !step.attach.is_empty() {
@@ -205,6 +214,7 @@ fn send(
                 &step.text,
                 several,
                 step.about.clone(),
+                step.hosted_before,
             )?
             .map(SendTarget::Session)
         };

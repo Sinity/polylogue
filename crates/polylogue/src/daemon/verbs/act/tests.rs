@@ -31,6 +31,22 @@ fn send_many_reaches_running_only() {
         1,
         2,
     );
+    let scoped = Call::new(
+        "rows",
+        json!({
+            "selection": "session:claude-code:s",
+            "steps": [{
+                "verb": "send", "text": "continue", "hosted_before": "2099-01-01T00:00:00Z"
+            }],
+        }),
+    )
+    .answer(&d.daemon);
+    let (reply, _) = crate::test_answers::degraded(scoped);
+    let row =
+        &reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["reached"][0]["deliveries"][0];
+    assert_eq!(row["session"], "claude-code:s");
+    assert_eq!(row["reason"]["kind"], "session_missing", "{row}");
+
     let answer = Call::new(
         "rows",
         json!({

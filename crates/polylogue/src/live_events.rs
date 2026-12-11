@@ -796,7 +796,11 @@ impl CodexConnection {
     /// to a ping, the close) would send it after it was reported failed.
     /// Such a message may have reached the app-server ([`CodexUnsure`]); one
     /// refused before anything was written did not.
-    fn send(&mut self, message: &Value) -> std::io::Result<()> {
+    fn send(
+        &mut self,
+        message: &Value,
+        before: Option<&crate::hosting::BeforeSend<'_>>,
+    ) -> std::io::Result<()> {
         use std::sync::atomic::Ordering;
         let text = serde_json::to_string(message)?;
         self.writers.fetch_add(1, Ordering::AcqRel);
@@ -807,6 +811,9 @@ impl CodexConnection {
                 std::io::ErrorKind::NotConnected,
                 self.why_closed("the connection to Codex's app-server is closed"),
             ));
+        }
+        if let Some(before) = before {
+            before()?;
         }
         let Err(error) = socket.send(tungstenite::Message::text(text)) else {
             return Ok(());
@@ -846,15 +853,27 @@ impl CodexConnection {
         if !params.is_null() {
             message["params"] = params;
         }
-        self.send(&message)
+        self.send(&message, None)
     }
 
     /// Sends a request and waits for its answer; messages that arrive
     /// meanwhile are kept for [`Self::take_pending`].
     pub(crate) fn call(&mut self, method: &str, params: Value) -> std::io::Result<Value> {
+        self.call_before(method, params, None)
+    }
+
+    pub(crate) fn call_before(
+        &mut self,
+        method: &str,
+        params: Value,
+        before: Option<&crate::hosting::BeforeSend<'_>>,
+    ) -> std::io::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            before,
+        )?;
         let deadline = Instant::now() + CODEX_ANSWER;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -883,7 +902,7 @@ impl CodexConnection {
 
     /// Answers a request the app-server sent.
     pub(crate) fn answer(&mut self, id: &Value, result: Value) -> std::io::Result<()> {
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}), None)
     }
 
     /// The next notification or server request, waiting up to `timeout`

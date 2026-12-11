@@ -715,6 +715,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                     page: reference("page:project"),
                     section: "Discussion".into(),
                 }),
+                hosted_before: None,
             })),
             K::Setting => Value::Setting(Box::new(Setting {
                 machine: None,

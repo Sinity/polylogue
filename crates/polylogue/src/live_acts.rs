@@ -4,7 +4,7 @@
 //! protocol and holds a connection to. The acts themselves are in
 //! `daemon::service::acts`.
 
-use crate::hosting::SendFailure;
+use crate::hosting::{BeforeSend, SendFailure};
 use crate::live_events::{CodexConnection, CodexRefusal, CodexUnsure};
 use polylogue_model::JsonExt as _;
 use polylogue_model::LockExt as _;
@@ -184,24 +184,33 @@ impl HostedCodex {
     /// Steers the running turn, or starts a turn when none runs: `Unknown`
     /// when the request may have reached the app-server, else `NotSent`.
     pub(crate) fn send(&mut self, text: &str) -> Result<(), SendFailure> {
-        self.submit(text).map_err(act_failure)
+        self.send_before(text, None)
     }
 
-    fn submit(&mut self, text: &str) -> std::io::Result<()> {
-        self.connect_again()?;
+    fn send_before(
+        &mut self,
+        text: &str,
+        before: Option<&BeforeSend<'_>>,
+    ) -> Result<(), SendFailure> {
+        if before.is_none() {
+            self.connect_again().map_err(act_failure)?;
+        }
         self.absorb();
         let input = json!([{"type": "text", "text": text}]);
         match self.turn.clone() {
-            Some(turn) => self.connection.call(
+            Some(turn) => self.connection.call_before(
                 "turn/steer",
                 json!({"threadId": self.thread, "expectedTurnId": turn, "input": input}),
+                before,
             ),
-            None => self.connection.call(
+            None => self.connection.call_before(
                 "turn/start",
                 json!({"threadId": self.thread, "input": input}),
+                before,
             ),
         }
         .map(drop)
+        .map_err(act_failure)
     }
 
     /// The oldest pending request, as an answer will name it.
@@ -324,10 +333,15 @@ pub(crate) enum HostedSession {
 impl HostedSession {
     /// `true` when written now; `false` when it waits for the running
     /// ACP prompt, its outcome then reported when it is written.
-    fn send(&mut self, text: &str, delivery: Option<&str>) -> Result<bool, SendFailure> {
+    fn send(
+        &mut self,
+        text: &str,
+        delivery: Option<&str>,
+        before: Option<&BeforeSend<'_>>,
+    ) -> Result<bool, SendFailure> {
         match self {
-            Self::Codex(h) => h.send(text).map(|()| true),
-            Self::Stdio(h) => h.send(text, delivery),
+            Self::Codex(h) => h.send_before(text, before).map(|()| true),
+            Self::Stdio(h) => h.send_before(text, delivery, before),
         }
     }
 
@@ -962,11 +976,31 @@ impl LiveActs {
         session: &SessionId,
         text: &str,
         delivery: Option<&str>,
+        before: Option<&BeforeSend<'_>>,
     ) -> Result<bool, SendFailure> {
         let handle = self
             .handle(session)
             .ok_or_else(|| SendFailure::NotSent("the session is not hosted".into()))?;
-        handle.locked().send(text, delivery)
+        let Some(before) = before else {
+            return handle.locked().send(text, delivery, None);
+        };
+        let connected = || {
+            if !self
+                .handle(session)
+                .is_some_and(|current| Arc::ptr_eq(&current, &handle))
+            {
+                return Err(std::io::Error::other("the hosted connection was released"));
+            }
+            before()
+        };
+        let mut hosted = match handle.try_lock() {
+            Ok(hosted) => hosted,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(SendFailure::NotSent("the hosted connection is busy".into()));
+            }
+        };
+        hosted.send(text, delivery, Some(&connected))
     }
 
     pub(crate) fn host_queued(&self, session: &SessionId, delivery: &str) -> bool {
