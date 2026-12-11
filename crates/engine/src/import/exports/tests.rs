@@ -266,6 +266,66 @@ fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports(
 }
 
 #[test]
+fn chatgpt_shared_messages_recompose_after_an_equal_replacement() {
+    use polylogue_model::{MessageId, SessionId};
+
+    let w = ClaudeHome::new();
+    let mut original = conversation(
+        "original",
+        1,
+        &[("shared", "Old"), ("original-leaf", "Original")],
+    );
+    original["update_time"] = json!(50);
+    let mut branch = conversation(
+        "branch",
+        100,
+        &[("shared", "New"), ("branch-leaf", "Branch")],
+    );
+    branch["mapping"]["branch-leaf"]["message"]["create_time"] = json!(150);
+    branch["update_time"] = json!(200);
+    {
+        let (mut e, _lock) = engine(&w, 16);
+        for (number, value) in [original, branch].into_iter().enumerate() {
+            let path = w.dir.path().join(format!("conversations-{number:03}.json"));
+            fs::write(&path, serde_json::to_vec(&[value]).unwrap()).unwrap();
+            assert!(e.import(&[path]).unwrap().work.errors.is_empty());
+        }
+    }
+    // The predecessor put the row in the content winner's conversation.
+    // Its source statement was already there in full, so a reread can be
+    // identical even though the composed owner must change.
+    {
+        let db = rusqlite::Connection::open(w.index_db()).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE message SET
+                     session_pk=(SELECT pk FROM session WHERE id=message.stated_session),
+                     stated_session=NULL
+                 WHERE id='chatgpt:shared' AND stated_session='chatgpt:branch'",
+                [],
+            )
+            .unwrap(),
+            1,
+        );
+    }
+    let id = MessageId::parse("chatgpt:shared").unwrap();
+    let owner = || w.read(|reader| reader.message_session(&id)).unwrap();
+    assert_eq!(owner(), SessionId::parse("chatgpt:branch").unwrap());
+    {
+        let (mut e, _lock) = engine(&w, 16);
+        assert_eq!(
+            polylogue_store::fixture::older_parse(&e.archive, "chatgpt")
+                .unwrap()
+                .0,
+            2
+        );
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+    }
+    assert_eq!(owner(), SessionId::parse("chatgpt:original").unwrap());
+    assert_eq!(texts(&w, "chatgpt:original"), ["New", "Original"]);
+}
+
+#[test]
 fn malformed_array_suffix_commits_one_refusal_and_no_prefix_conversations() {
     for suffix in [",]", "] false", ""] {
         let w = ClaudeHome::new();
