@@ -407,6 +407,45 @@ impl Operation for SchemaUnread {
     }
 }
 
+pub(crate) struct AssistantEvent;
+impl Operation for AssistantEvent {
+    type Arguments = polylogue_sources::assistant::Frame;
+    type Reply = polylogue_engine::AssistantReceipt;
+
+    fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
+        if channel != Channel::Cli {
+            return Err(Failure::bad_request(
+                "assistant event admission requires the local producer",
+            ));
+        }
+        Ok(Policy::WRITE)
+    }
+
+    fn run(frame: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        call.invocation.check_parent_lifetime()?;
+        let (reply, received) = sync_channel(1);
+        let message = polylogue_engine::LoopMsg::AssistantEvent {
+            frame: Box::new(frame),
+            author: call.invocation.authorship.clone(),
+            parent: call.invocation.parent_lifetime(),
+            reply,
+        };
+        let sent = call
+            .daemon
+            .loop_tx
+            .lock()
+            .is_ok_and(|sender| sender.send(message).is_ok());
+        if !sent {
+            return Ok(loop_stopped());
+        }
+        Ok(match received.recv() {
+            Ok(Ok(receipt)) => Answer::ok(receipt),
+            Ok(Err(error)) => store_error(&error),
+            Err(_) => loop_stopped(),
+        })
+    }
+}
+
 pub(crate) struct Import;
 impl Operation for Import {
     type Arguments = protocol::import::Arguments;

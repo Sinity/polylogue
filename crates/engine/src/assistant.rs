@@ -1,0 +1,130 @@
+use super::*;
+use polylogue_model::authorship::Authorship;
+use polylogue_sources::assistant::{EventKind, Frame, MAX_FRAME, ORIGIN, Original};
+use polylogue_store::archive::writer::{Committed, Position};
+use polylogue_store::staging::{PreparedBatch, StoredInput};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct AssistantReceipt {
+    pub session: polylogue_model::Reference,
+    pub input: String,
+    pub chain: i64,
+    pub bytes: u64,
+    pub hash: polylogue_model::BlobHash,
+    pub position: Position,
+    pub duplicate: bool,
+}
+
+impl Engine {
+    /// Runs on the existing owning loop. Only this entry point admits the
+    /// native origin, so predecessor validation and admission are serialized.
+    pub(crate) fn admit_assistant(
+        &self,
+        frame: Frame,
+        author: Authorship,
+    ) -> polylogue_store::Result<AssistantReceipt> {
+        use polylogue_store::StoreError;
+        frame
+            .validate()
+            .map_err(|reason| StoreError::Invalid(reason.into()))?;
+        let namespace = serde_json::to_vec(&(&self.config.machine, &author.author))?;
+        let scope = polylogue_model::BlobHash::of(&namespace).to_string();
+        let original = Original {
+            scope,
+            author,
+            frame,
+        };
+        let frame = &original.frame;
+        let input = original.input(&frame.attempt, frame.sequence);
+        let bytes = serde_json::to_vec(&original)?;
+        if bytes.len() > MAX_FRAME {
+            return Err(StoreError::Invalid(
+                "assistant frame exceeds 512 KiB".into(),
+            ));
+        }
+        let hash = polylogue_model::BlobHash::of(&bytes);
+        let receipt = |stored: Committed<StoredInput>| AssistantReceipt {
+            session: polylogue_model::Reference::Session(original.session()),
+            input: stored.outcome.input,
+            chain: stored.outcome.chain,
+            bytes: stored.outcome.length,
+            hash,
+            position: Position {
+                inputs: stored.position.inputs,
+                ..Position::default()
+            },
+            duplicate: stored.outcome.already_stored,
+        };
+        if let Some(stored) = self.archive.assistant_event(&input)? {
+            let old = self.assistant_body(&stored.outcome)?;
+            if old != bytes {
+                return Err(StoreError::Conflict(
+                    "assistant attempt sequence already has different bytes".into(),
+                ));
+            }
+            return Ok(receipt(stored));
+        }
+
+        if let Some(sequence) = frame.sequence.checked_sub(1) {
+            let previous = self.assistant_predecessor(&original.input(&frame.attempt, sequence))?;
+            if !frame.event.follows(&previous) {
+                return Err(StoreError::Conflict(
+                    "assistant event cannot follow its predecessor".into(),
+                ));
+            }
+        } else if let EventKind::Request {
+            retry_of: Some(prior),
+            ..
+        } = &frame.event
+        {
+            let previous =
+                self.assistant_predecessor(&original.input(&prior.attempt, prior.sequence))?;
+            if !previous.terminal() {
+                return Err(StoreError::Conflict(
+                    "assistant retry needs a terminal predecessor attempt".into(),
+                ));
+            }
+        }
+
+        let (blob, prepared) = self.archive.prepare_blob(&bytes)?;
+        let mut batch = crate::capture::batch(
+            polylogue_store::InputKey {
+                id: input.clone(),
+                format: ORIGIN.into(),
+                route: polylogue_model::Route::Recorded,
+            },
+            polylogue_store::Change::First,
+            bytes.len() as u64,
+        );
+        let path = std::path::PathBuf::from(format!("native-assistant/{input}.json"));
+        batch.observation = Some(self.observation(&path, None));
+        batch.new_blob = Some(blob);
+        let admitted = self.writer.admit_group(vec![PreparedBatch {
+            batch,
+            files: prepared.into_iter().collect(),
+        }])?;
+        let stored = admitted
+            .outcome
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::internal("assistant admission returned no receipt"))??;
+        Ok(receipt(Committed {
+            position: admitted.position,
+            outcome: stored,
+        }))
+    }
+
+    fn assistant_body(&self, stored: &StoredInput) -> polylogue_store::Result<Vec<u8>> {
+        self.archive
+            .stored_chain(&stored.input, stored.chain, stored.length)?
+            .read_range(&self.blobs, 0, stored.length)
+    }
+
+    fn assistant_predecessor(&self, input: &str) -> polylogue_store::Result<EventKind> {
+        let previous = self.archive.assistant_event(input)?.ok_or_else(|| {
+            polylogue_store::StoreError::Conflict("assistant predecessor was not admitted".into())
+        })?;
+        let bytes = self.assistant_body(&previous.outcome)?;
+        Ok(serde_json::from_slice::<Original>(&bytes)?.frame.event)
+    }
+}

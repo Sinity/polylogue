@@ -719,6 +719,19 @@ impl Engine {
                 self.build_new_index(serving, parent, reply);
                 true
             }
+            LoopMsg::AssistantEvent {
+                frame,
+                author,
+                parent,
+                reply,
+            } => {
+                let outcome = parent
+                    .as_ref()
+                    .map_or(Ok(()), |parent| parent.check())
+                    .and_then(|()| self.admit_assistant(*frame, author));
+                let _ = reply.send(outcome);
+                true
+            }
             LoopMsg::Import {
                 paths,
                 format,

@@ -12,6 +12,7 @@ extern crate self as polylogue_sources;
 pub mod ai_studio;
 pub mod aider;
 pub mod antigravity;
+pub mod assistant;
 pub mod browser_capture;
 pub mod chain_names;
 pub mod chatgpt;

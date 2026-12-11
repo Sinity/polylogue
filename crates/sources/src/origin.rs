@@ -756,6 +756,15 @@ const CLAUDE_CODE: OriginSpec = OriginSpec {
 pub static ORIGINS: &[OriginSpec] = &[
     CLAUDE_CODE,
     OriginSpec {
+        name: crate::assistant::ORIGIN,
+        parts: parts!(crate::assistant::PART),
+        arrival: Arrival::Spool,
+        route: Route::Recorded,
+        import: Import::NOT_IMPORTED,
+        open: crate::assistant::open,
+        ..LIVE
+    },
+    OriginSpec {
         name: "claude-code-side",
         parts: parts!(
             crate::claude_code::PART,

@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
+mod assistant;
 pub mod limit;
 pub mod scope;
 
