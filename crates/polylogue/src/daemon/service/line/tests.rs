@@ -130,6 +130,64 @@ fn selection_resolved_once_across_steps() {
 }
 
 #[test]
+fn accepted_ranked_save_replays_without_calling_a_new_provider() {
+    const TEXT: &str = "A parser prompt";
+    const QUERY: &str = "messages where similar:parser";
+    let d = test_daemon::start(TEXT);
+    let first_provider = d.local_embeddings();
+    let save = json!({"selection": QUERY, "steps": [{"verb":"save","name":"ranked-example"}]});
+    let first = steps(&d, "ranked-save", save.clone());
+    assert_eq!(first[0]["outcome"]["status"], "done", "{first:?}");
+    assert_eq!(
+        first[0]["outcome"]["reply"]["reply"]["saved_rows"]["rows"],
+        1
+    );
+    first_provider.join().unwrap();
+
+    let unavailable = test_daemon::embeddings::SyntheticProvider::answering(|_| 503);
+    d.set("embed.endpoint", &unavailable.origin);
+    d.set("embed.model", "replacement-model");
+    {
+        let reader = d.daemon.reads.reader().unwrap();
+        reader
+            .vectors_writer()
+            .unwrap()
+            .put(
+                "local/replacement-model/2/document/unit",
+                &[polylogue_store::vectors::Vector {
+                    text_hash: polylogue_model::BlobHash::of(TEXT.as_bytes()).0.to_vec(),
+                    chunk: 0,
+                    values: vec![1.0, 0.0],
+                }],
+                &polylogue_model::WallClock::new(jiff::Timestamp::now),
+            )
+            .unwrap();
+    }
+    let replay = steps(&d, "ranked-save", save);
+    assert_eq!(replay[0]["outcome"]["status"], "done", "{replay:?}");
+    assert_eq!(replay[0]["outcome"]["reply"]["reply"]["repeat"], true);
+    assert_eq!(
+        replay[0]["outcome"]["reply"]["reply"]["saved_rows"],
+        first[0]["outcome"]["reply"]["reply"]["saved_rows"]
+    );
+    assert_eq!(replay[0]["outcome"]["undo"], first[0]["outcome"]["undo"]);
+    assert!(unavailable.requests().is_empty());
+
+    let _ = line(
+        &d,
+        "fresh-ranked-wait",
+        json!({"selection": QUERY, "wait": "50ms"}),
+    );
+    assert!(
+        unavailable
+            .requests()
+            .iter()
+            .any(|request| request["input"] == json!(["parser"])),
+        "a fresh ranking reaches the replacement provider"
+    );
+}
+
+#[test]
 fn failing_step_stops_line_and_prints_undo() {
     let d = test_daemon::start("first prompt");
     let answer = line(
