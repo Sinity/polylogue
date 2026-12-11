@@ -249,7 +249,7 @@ impl<'a> Compiler<'a> {
         for (argument, (sql, _)) in f.arguments.iter().zip(&inputs) {
             if let Expression::Field { .. } = argument {
                 let name = format!("unknown_{}", argument.column());
-                if !out.iter().any(|(prior, _, _)| prior == &name) {
+                if !out.iter().skip(1).any(|(prior, _, _)| prior == &name) {
                     out.push((name, format!("count(*) - count({sql})"), ColKind::Number));
                 }
             }
