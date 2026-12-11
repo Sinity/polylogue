@@ -4,10 +4,10 @@ use crate::Result;
 use rusqlite::Connection;
 
 pub(crate) fn create(index: &Connection) -> Result<()> {
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let boot = crate::kernel_boot_id()?;
     index.execute(
         "INSERT INTO meta(key,value) VALUES ('index_instance',?1),('boot_id',?2)",
-        [uuid::Uuid::now_v7().to_string(), boot.trim().to_owned()],
+        [uuid::Uuid::now_v7().to_string(), boot],
     )?;
     Ok(())
 }
@@ -20,8 +20,7 @@ pub(super) fn open(
     index: &Connection,
     scope: Option<&crate::read::scope::ReadScopeState>,
 ) -> Result<()> {
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    begin(index, boot.trim(), scope)
+    begin(index, &crate::kernel_boot_id()?, scope)
 }
 
 fn begin(

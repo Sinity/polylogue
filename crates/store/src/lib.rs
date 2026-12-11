@@ -42,6 +42,8 @@ pub mod index;
 pub mod index_rows;
 pub mod input_rows;
 pub mod items;
+mod kernel_boot;
+pub use kernel_boot::kernel_boot_id;
 pub mod lineage;
 mod live;
 pub mod log;
