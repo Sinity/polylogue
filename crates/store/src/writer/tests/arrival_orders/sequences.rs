@@ -1621,10 +1621,16 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
     };
     let read = || crate::archive::open_read(&w.archive.index_db()).unwrap();
     let count = |conn: &rusqlite::Connection| {
-        conn.scalar::<i64>("SELECT count(*) FROM message WHERE words=2", [])
-            .unwrap()
+        conn.query_row("SELECT count(*) FROM message WHERE words=2", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
     };
-    for fail in [true, false] {
+    for (reject_commit, reject_first, old_rows, published_rows) in [
+        (true, false, 0, 0),
+        (false, true, 0, 4),
+        (false, false, 4, 8),
+    ] {
         fault::clear();
         fault::arm("reparse.commit", "gate", Action::Hold, 0, 1);
         let gate = send("gate", "original");
@@ -1633,21 +1639,27 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let second = send("second", "new text");
         let pinned = read();
         pinned.execute_batch("BEGIN").unwrap();
-        assert_eq!(count(&pinned), 0);
+        assert_eq!(count(&pinned), old_rows);
         let before = crate::writer::record::record().sessions_composed_whole;
-        if fail {
+        if reject_commit {
             fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+        }
+        if reject_first {
+            fault::arm("reparse.commit", "first", Action::Fail, 0, 1);
         }
         fault::release();
         gate.recv().unwrap().unwrap();
-        assert_eq!(first.recv().unwrap().is_err(), fail);
-        assert_eq!(second.recv().unwrap().is_err(), fail);
+        assert_eq!(
+            first.recv().unwrap().is_err(),
+            reject_commit || reject_first
+        );
+        assert_eq!(second.recv().unwrap().is_err(), reject_commit);
         assert_eq!(
             crate::writer::record::record().sessions_composed_whole - before,
             1
         );
-        assert_eq!(count(&pinned), 0);
-        assert_eq!(count(&read()), if fail { 0 } else { 8 });
+        assert_eq!(count(&pinned), old_rows);
+        assert_eq!(count(&read()), published_rows);
     }
     fault::clear();
 }
