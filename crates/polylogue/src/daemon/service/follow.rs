@@ -147,6 +147,7 @@ fn select(
     };
     let query_options = polylogue_store::query::execute::options_snapshot(&options, false, None)?;
     let accepted = operation
+        .invocation()
         .accepted_request()
         .map(serde_json::to_value)
         .transpose()

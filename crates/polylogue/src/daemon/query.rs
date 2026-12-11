@@ -219,6 +219,7 @@ pub(crate) fn execution_options(
         }),
         here: ask
             .context
+            .invocation()
             .working_directory()
             .map(|cwd| super::here::scope(cwd, reader))
             .transpose()?,
@@ -430,6 +431,7 @@ pub(crate) fn capture_selection(
     let prepared = reader.prepare_query_selection(ask.text, &options)?;
     let accepted = ask
         .context
+        .invocation()
         .accepted_request()
         .map(serde_json::to_value)
         .transpose()
