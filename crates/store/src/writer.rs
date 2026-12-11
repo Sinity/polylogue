@@ -1111,12 +1111,23 @@ impl IndexWriterThread {
         let started = std::time::Instant::now();
         let whole = std::mem::take(&mut batch.whole);
         let whole_at = batch.whole_at;
+        let mut compose_time = std::time::Duration::ZERO;
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
             if !whole.is_empty() {
                 record::composed_whole(whole.len());
+                let started = std::time::Instant::now();
+                let before = crate::activity::writer_statements();
+                let changes = self.index.total_changes();
                 let unit = crate::unit::Unit::begin(&self.index)?;
-                rows::compose_whole(&unit, whole, whole_at)?;
+                let composed = rows::compose_whole(&unit, whole, whole_at)?;
                 unit.commit()?;
+                compose_time = started.elapsed();
+                record::batch_composed(
+                    compose_time,
+                    composed,
+                    self.index.total_changes() - changes,
+                    before,
+                );
             }
             crate::fault::check("write.batch_commit", "")?;
             crate::timing::time(crate::timing::TimedStage::Commit, || {
@@ -1127,7 +1138,7 @@ impl IndexWriterThread {
             Ok(()) => {
                 let pages = record::committed(
                     &self.index,
-                    started.elapsed(),
+                    started.elapsed().saturating_sub(compose_time),
                     if batch.rows > 0 {
                         record::Wrote::Batch
                     } else {
@@ -1358,6 +1369,8 @@ impl IndexWriterThread {
         let mut idle_truncated = false;
         // Work nobody waits for, held back while the index log is copied.
         let mut held_back = std::collections::VecDeque::new();
+        // A message examined while gathering consecutive replacements.
+        let mut next_in_queue = None;
         loop {
             if self
                 .copying
@@ -1365,7 +1378,9 @@ impl IndexWriterThread {
             {
                 self.copying = None;
             }
-            let first = if self.copying.is_none()
+            let first = if let Some(first) = next_in_queue.take() {
+                first
+            } else if self.copying.is_none()
                 && let Some(first) = held_back.pop_front()
             {
                 first
@@ -1764,17 +1779,79 @@ impl IndexWriterThread {
                     ));
                 }
             }
+            if !replacements.is_empty() && !stopping && self.copying.is_none() {
+                let mut rows: usize = replacements.iter().map(|(_, _, _, r, _)| r.weight()).sum();
+                let mut bytes: u64 = replacements.iter().map(|(_, _, length, _, _)| length).sum();
+                let row_limit = if self.log_per_row > 0.0 {
+                    BATCH_ROWS.min((BATCH_LOG_BYTES as f64 / self.log_per_row) as usize)
+                } else {
+                    BATCH_ROWS
+                };
+                // Only take work already waiting in order. A request or
+                // live batch behind these replacements still runs next.
+                while rows < row_limit && bytes < BATCH_BYTES {
+                    let fits = |message: &IndexWriterMessage| {
+                        matches!(message,
+                            IndexWriterMessage::ReplaceChain(_, _, length, replacement, _)
+                                if rows.saturating_add(replacement.weight()) <= row_limit
+                                    && bytes.saturating_add(*length) <= BATCH_BYTES)
+                    };
+                    let next = match held_back.front() {
+                        Some(next) if fits(next) => held_back.pop_front(),
+                        Some(_) => None,
+                        None => rx.try_recv().ok(),
+                    };
+                    match next {
+                        Some(next) if !fits(&next) => {
+                            next_in_queue = Some(next);
+                            break;
+                        }
+                        Some(IndexWriterMessage::ReplaceChain(
+                            input,
+                            chain,
+                            length,
+                            replacement,
+                            reply,
+                        )) => {
+                            rows += replacement.weight();
+                            bytes += length;
+                            replacements.push((input, chain, length, *replacement, reply));
+                        }
+                        Some(_) => unreachable!("only replacements fit in a replacement batch"),
+                        None => break,
+                    }
+                }
+            }
+            if replacements.len() > 1
+                && let Err(error) = self.begin_batch()
+            {
+                crate::log!(error, "writer: opening a replacement batch: {error}");
+            }
             let replaced = !replacements.is_empty();
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
                 let _doing = crate::activity::doing("replacing a chain's parse");
-                let _ = reply.send(crate::timing::time(crate::timing::TimedStage::Rows, || {
+                let weight = replacement.weight();
+                let result = crate::timing::time(crate::timing::TimedStage::Rows, || {
                     self.replace_chain(input, chain, length, replacement)
-                }));
+                });
+                if result.is_ok()
+                    && let Some(batch) = &mut self.batch
+                {
+                    batch.rows += weight;
+                    batch.bytes += length;
+                    batch.owed.push(Box::new(move |lost| {
+                        let result = match lost {
+                            Some(error) => Err(error.for_group_member()),
+                            None => result,
+                        };
+                        let _ = reply.send(result);
+                    }));
+                } else {
+                    let _ = reply.send(result);
+                }
             }
             if replaced {
-                // A parser version change is replacements alone, with no
-                // batch between them and a writer that is never idle: the
-                // log is copied after them as it is after a batch.
+                self.commit_batch(record::Ended::Request);
                 self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
@@ -2513,15 +2590,12 @@ impl IndexWriterThread {
         };
         write(&tx, archive, &changes, &mut touched)?;
         meter.parse_rows_written();
-        let (stated, messages) = rows::finish(
+        let (stated, messages, whole) = rows::finish(
             &tx,
             touched,
             &changes,
             counter,
-            self.batch.as_mut().map(|batch| {
-                batch.whole_at = counter;
-                &mut batch.whole
-            }),
+            self.batch.as_ref().map(|batch| &batch.whole),
         )?;
         let foreground = crate::summary::settle(
             &tx,
@@ -2543,6 +2617,8 @@ impl IndexWriterThread {
         });
         let commit_time = if let Some(batch) = &mut self.batch {
             tx.commit()?;
+            batch.whole.extend(whole);
+            batch.whole_at = counter;
             batch.parsed.extend(parsed);
             std::time::Duration::ZERO
         } else {
@@ -2682,18 +2758,16 @@ fn input_bytes(b: &Batch) -> u64 {
 }
 
 fn weight(b: &Batch) -> usize {
-    1 + b
-        .parse
-        .iter()
-        .map(|p| {
-            p.output.messages.len()
-                + p.output.documents.len()
-                + p.output.events.len()
-                + p.output.links.len()
-                + p.output.prefix_copies.len()
-                + p.output.prefix_members.len()
-        })
-        .sum::<usize>()
+    1 + b.parse.iter().map(part_weight).sum::<usize>()
+}
+
+fn part_weight(part: &ParsePart) -> usize {
+    part.output.messages.len()
+        + part.output.documents.len()
+        + part.output.events.len()
+        + part.output.links.len()
+        + part.output.prefix_copies.len()
+        + part.output.prefix_members.len()
 }
 
 #[cfg(test)]

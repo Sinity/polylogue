@@ -263,8 +263,8 @@ pub(crate) fn finish(
     mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
-    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
-) -> Result<(u64, u64)> {
+    batch_whole: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(u64, u64, std::collections::BTreeSet<String>)> {
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
     for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
@@ -296,15 +296,11 @@ pub(crate) fn finish(
     }
     let inserted = touched.inserted;
     super::record::inserted(inserted);
-    let none = std::collections::BTreeSet::new();
-    let waiting = match batch_whole {
-        Some(waiting) => {
-            waiting.append(&mut touched.whole);
-            &*waiting
-        }
+    let whole = match batch_whole {
+        Some(_) => std::mem::take(&mut touched.whole),
         None => {
             super::record::composed_whole(touched.whole.len());
-            &none
+            std::collections::BTreeSet::new()
         }
     };
     let (composed, written) = super::session_rows::compose(
@@ -314,11 +310,13 @@ pub(crate) fn finish(
             changes,
         },
         touched,
-        waiting,
+        |session| {
+            whole.contains(session) || batch_whole.is_some_and(|pending| pending.contains(session))
+        },
     )?;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
-    Ok((inserted + composed, written))
+    Ok((inserted + composed, written, whole))
 }
 
 /// Composes whole the sessions the units of a batch named
@@ -341,7 +339,7 @@ pub(crate) fn compose_whole(
             whole,
             ..Default::default()
         },
-        &std::collections::BTreeSet::new(),
+        |_| false,
     )?;
     finish_summaries(tx, &changes, counter)?;
     Ok(composed)

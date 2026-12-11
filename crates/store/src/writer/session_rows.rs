@@ -122,7 +122,7 @@ pub(crate) fn text_words(message: &Message) -> i64 {
 pub(crate) fn compose(
     context: &Context<'_>,
     touched: ChangedNames,
-    waiting: &BTreeSet<String>,
+    waiting: impl Fn(&str) -> bool,
 ) -> Result<(u64, u64)> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
     work.run(touched, waiting)?;
@@ -410,7 +410,7 @@ impl<'c> CompositionWork<'_, 'c> {
         self.context.tx
     }
 
-    fn run(&mut self, touched: ChangedNames, waiting: &BTreeSet<String>) -> Result<()> {
+    fn run(&mut self, touched: ChangedNames, waiting: impl Fn(&str) -> bool) -> Result<()> {
         let ChangedNames {
             sessions,
             whole,
@@ -522,7 +522,7 @@ impl<'c> CompositionWork<'_, 'c> {
         for session in session_work {
             // A session waiting to be composed whole may show rows under
             // names it no longer has: it is settled when it is composed.
-            if !waiting.contains(&session) {
+            if !waiting(&session) {
                 self.settle_session(&session)?;
             }
         }

@@ -317,6 +317,23 @@ pub(super) fn composed_whole(sessions: usize) {
     RECORD.locked().sessions_composed_whole += sessions as u64;
 }
 
+/// Work deferred until the outer batch commits.
+pub(super) fn batch_composed(
+    time: Duration,
+    messages: u64,
+    rows: u64,
+    before: crate::activity::WriterStatements,
+) {
+    let after = crate::activity::writer_statements();
+    let mut record = RECORD.locked();
+    record.compose += time;
+    record.messages += messages;
+    record.composed_messages += messages;
+    record.rows += rows;
+    record.statements += after.statements - before.statements;
+    record.vm_steps += after.vm_steps - before.vm_steps;
+}
+
 pub(super) fn batch_ended(by: Ended) {
     RECORD.locked().batches_ended[by as usize] += 1;
 }

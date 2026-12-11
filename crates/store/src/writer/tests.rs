@@ -96,7 +96,10 @@ fn write_test_rows_as_a_unit(
         },
         &mut touched,
     )?;
-    let (written, _) = rows::finish(tx, touched, &changes, counter, batch_whole)?;
+    let (written, _, whole) = rows::finish(tx, touched, &changes, counter, batch_whole.as_deref())?;
+    if let Some(batch_whole) = batch_whole {
+        batch_whole.extend(whole);
+    }
     Ok(written)
 }
 

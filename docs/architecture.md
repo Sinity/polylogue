@@ -394,6 +394,9 @@ store's module documentation, not of this page.
   competing message claims recomposes only its changed messages and
   events. Its summary folds still restart at the first row.
   Changes to capture counts invalidate capture diagnostics on their own.
+  Consecutive ready replacements can share the existing index batch so
+  shared sessions are composed once at its end. Each replacement owns a
+  unit inside the batch and its reply waits for the outer commit.
 
 ### Parsers
 

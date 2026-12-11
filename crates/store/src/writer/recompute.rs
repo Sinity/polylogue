@@ -145,7 +145,7 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
             changes: &changes,
         },
         touched,
-        &std::collections::BTreeSet::new(),
+        |_| false,
     )?;
     for pk in input_pks {
         let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;

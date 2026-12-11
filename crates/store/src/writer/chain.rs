@@ -24,6 +24,7 @@ struct PartFacts {
     failed: bool,
     /// Some part is not an export's delivery.
     local_parts: bool,
+    rows: usize,
     /// Whether the last part read to the end of its bytes, and to where.
     last: Option<(bool, u64)>,
     /// The stored bytes its attachments name.
@@ -104,6 +105,7 @@ impl Replacement {
             .get_or_insert_with(|| step.parse_version.clone());
         facts.failed |= step.failure.is_some();
         facts.local_parts |= step.delivery.is_none();
+        facts.rows = facts.rows.saturating_add(super::part_weight(step));
         facts.last = Some((step.at_end, step.parsed_upto));
         facts.input_events.add(step.input_events());
         for block in step
@@ -135,6 +137,10 @@ impl Replacement {
     }
     pub fn decoded(&mut self, batch: crate::staging::PreparedBatch) {
         self.decoded.push(batch);
+    }
+
+    pub(super) fn weight(&self) -> usize {
+        self.facts.rows.saturating_add(1)
     }
 
     /// Complete parse steps are read without resolving local cache keys first.

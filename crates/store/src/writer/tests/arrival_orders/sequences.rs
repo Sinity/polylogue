@@ -1597,6 +1597,59 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
     );
 }
 
+#[cfg(feature = "faults")]
+#[test]
+fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() {
+    use crate::fault::{self, Action};
+    let w = test_archive();
+    for input in ["gate", "first", "second"] {
+        w.store_reading(four_messages(input, "original"), Some(&bytes(input, 0)))
+            .unwrap();
+    }
+    flushed(&w);
+    w.writer.summarize().unwrap();
+    let send = |input, content| {
+        let mut batch = four_messages(input, content);
+        let mut parse = Replacement::new().unwrap();
+        parse.push(&mut batch.parse[0]).unwrap();
+        let (reply, ready) = std::sync::mpsc::sync_channel(1);
+        w.writer
+            .sender()
+            .send_chain(batch.input, 1, batch.length, parse, reply)
+            .unwrap();
+        ready
+    };
+    let count = || {
+        crate::archive::open_read(&w.archive.index_db())
+            .unwrap()
+            .scalar::<i64>("SELECT count(*) FROM message WHERE words=2", [])
+            .unwrap()
+    };
+    for fail in [true, false] {
+        fault::clear();
+        fault::arm("reparse.commit", "gate", Action::Hold, 0, 1);
+        let gate = send("gate", "original");
+        fault::wait_held();
+        let first = send("first", "new text");
+        let second = send("second", "new text");
+        assert_eq!(count(), 0);
+        let before = crate::writer::record::record().sessions_composed_whole;
+        if fail {
+            fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+        }
+        fault::release();
+        gate.recv().unwrap().unwrap();
+        assert_eq!(first.recv().unwrap().is_err(), fail);
+        assert_eq!(second.recv().unwrap().is_err(), fail);
+        assert_eq!(
+            crate::writer::record::record().sessions_composed_whole - before,
+            1
+        );
+        assert_eq!(count(), if fail { 0 } else { 8 });
+    }
+    fault::clear();
+}
+
 /// A chain that recorded a copy as its session's alias is parsed again and
 /// no longer does: the copy's message, which was shown in the session, is
 /// shown in the copy again.
