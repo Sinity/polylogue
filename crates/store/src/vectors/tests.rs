@@ -3,6 +3,56 @@ use crate::fixture::writer::WriterArchive;
 use std::sync::Arc;
 
 #[test]
+fn vector_writes_hold_the_native_owner_only_through_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+    let stale = Vectors::writer(&archive, 1024).unwrap();
+    let clock = polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH);
+    let key = "synthetic/model/1/query/unit";
+    archive.stop().cancel();
+    stale
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO vectors.query_vector(embedding_key, text_hash, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    key,
+                    query_text_hash("in flight"),
+                    1.0f32.to_le_bytes(),
+                    clock.now_ms()
+                ],
+            )?;
+            drop(lock);
+            assert!(matches!(
+                Archive::open_or_create(dir.path()),
+                Err(StoreError::Locked { .. })
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+    let (renewed, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let current = Vectors::writer(&renewed, 1024).unwrap();
+    assert!(matches!(
+        stale.put_query_vector(key, "retired", &[2.0], &clock),
+        Err(StoreError::Stopped)
+    ));
+    current
+        .put_query_vector(key, "renewed", &[3.0], &clock)
+        .unwrap();
+    let begins = [key.to_owned()];
+    assert_eq!(
+        current.query_vector(&begins, "in flight").unwrap(),
+        Some(vec![1.0])
+    );
+    assert_eq!(
+        current.query_vector(&begins, "renewed").unwrap(),
+        Some(vec![3.0])
+    );
+    assert_eq!(current.query_vector(&begins, "retired").unwrap(), None);
+}
+
+#[test]
 fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
     use crate::fixture::writer::{WriterArchive, prose, sid};
     use polylogue_model::LinkKind;

@@ -10,10 +10,12 @@ pub use writer::Position;
 use crate::ConnExt as _;
 use crate::OptionExt as _;
 use crate::{Result, StoreError, schema};
+use polylogue_model::LockExt as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Raises the index's commit number (`main.meta.commit_number`); one value
 /// per transaction.
@@ -151,6 +153,15 @@ pub(crate) struct OpenState {
     pub(crate) scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     pub(crate) index: index_build::State,
     pub(crate) prices: std::sync::Arc<Prices>,
+    owner: Mutex<Option<Arc<File>>>,
+}
+
+impl OpenState {
+    /// Pins the native owner lock through one writable operation. Paid writes
+    /// already in flight may finish while the daemon drains its workers.
+    pub(crate) fn write_lease(&self) -> Result<Arc<File>> {
+        self.owner.locked().clone().ok_or(StoreError::Stopped)
+    }
 }
 
 /// The catalog and summary versions fixed when this archive is opened.
@@ -180,13 +191,13 @@ impl Prices {
 /// Held by the daemon for as long as it runs. Only the holder writes.
 #[derive(Debug)]
 pub struct ArchiveLock {
-    _file: File,
     state: std::sync::Arc<OpenState>,
     stop: crate::cancellation::Cancellation,
 }
 
 impl Drop for ArchiveLock {
     fn drop(&mut self) {
+        let _file = self.state.owner.locked().take();
         self.stop.cancel();
         // Nothing can renew a scope after this owner's lock is released.
         let _ = self.state.scope.begin_reset();
@@ -293,6 +304,7 @@ impl Archive {
                 scope: Default::default(),
                 index: Default::default(),
                 prices: std::sync::Arc::new(Prices::new(catalog)),
+                owner: Mutex::default(),
             }),
         }
     }
@@ -432,8 +444,8 @@ impl Archive {
         // The holder's pid, so a refused second start can name it.
         file.set_len(0)?;
         file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+        *self.state.owner.locked() = Some(Arc::new(file));
         Ok(ArchiveLock {
-            _file: file,
             state: std::sync::Arc::clone(&self.state),
             stop: self.stop.clone(),
         })
