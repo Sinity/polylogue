@@ -13,6 +13,7 @@ An act's reply reports what its recipient or channel acknowledged. An act outcom
 ## Send
 
 `send TEXT` sends text to each selected session; the rows are the recipients. It covers agent sessions, roles and web chats.
+The message's recipient link names the session identity. It can address a session whose transcript includes unavailable text.
 
 ```console
 $ polylogue @2 send 'rebase on master first'

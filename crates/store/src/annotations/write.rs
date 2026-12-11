@@ -576,8 +576,13 @@ fn accept(
             )
         {
             let (role, reference) = link;
+            // A sent message addresses a session identity. Its recipient's
+            // changing transcript is not evidence for the message.
+            let recipient = statement.kind == AnnotationKind::Message
+                && role == LinkRole::About
+                && matches!(reference, Reference::Session(_));
             links.push(AnnotationLink {
-                seen_hash: if role.uses_text_hash() {
+                seen_hash: if role.uses_text_hash() && !recipient {
                     hash(&reference)?
                 } else {
                     None

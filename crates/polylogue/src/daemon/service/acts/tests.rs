@@ -1696,6 +1696,8 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
             "\n",
             r#"{"timestamp":"2026-03-01T10:04:59Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"begin"}]}}"#,
             "\n",
+            r#"{"timestamp":"2026-03-01T10:04:59Z","type":"response_item","payload":{"type":"reasoning","id":"opaque","summary":[],"encrypted_content":"neutral-fixture"}}"#,
+            "\n",
         ),
     )
     .unwrap();
@@ -1709,6 +1711,17 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
             .unwrap()
             .is_some_and(|reach| reach.settled && reach.state.active())
     });
+    let recipient = polylogue_model::Reference::parse("session:codex:t1").unwrap();
+    assert!(
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .reference_hash(&recipient)
+            .unwrap_err()
+            .to_string()
+            .contains("thinking text was not recorded")
+    );
     for (id, revoke, reason) in [
         ("scope-revoked", true, "cancel"),
         ("scope-expired", false, "hosted send deadline expired"),
@@ -1749,6 +1762,20 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
         );
         assert_eq!(turns(fixture.path()).len(), 1);
     }
+    expired.store(false, Ordering::Release);
+    let send = Call::new("rows", json!({
+        "selection": "session:codex:t1",
+        "steps": [{"verb": "send", "text": "continue", "hosted_before": "2026-03-01T10:06:00Z"}],
+    }))
+    .id("scope-open")
+    .by_operator();
+    for _ in 0..2 {
+        let reply = crate::test_answers::ok(send.clone().answer(&d.daemon));
+        let row =
+            &reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["reached"][0]["deliveries"][0];
+        assert_eq!(row["outcome"], "delivered", "{row}");
+    }
+    assert_eq!(turns(fixture.path()).len(), 2);
 }
 
 /// A send during a recompute of the live tables to a session running by
