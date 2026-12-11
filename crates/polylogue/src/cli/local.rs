@@ -235,6 +235,8 @@ pub fn mcp(
     };
     let relaunch = crate::mcp::relaunch::Relaunch {
         arguments: std::env::args_os().skip(1).collect(),
+        #[cfg(not(target_os = "linux"))]
+        scratch: Some(client.paths.runtime_dir(&client.archive)),
         ..client.mcp_relaunch.clone()
     };
     match crate::mcp::serve_stdio(target, relaunch) {

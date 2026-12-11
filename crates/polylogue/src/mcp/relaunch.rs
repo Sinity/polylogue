@@ -8,7 +8,7 @@
 //! later one is not written, and its request is handed over), then executes the program its environment
 //! names now (`polylogue` on its `PATH`, or `POLYLOGUE_MCP_COMMAND`),
 //! keeping its standard input and output, and hands the new process what
-//! continues the session through an inherited memory file: the client's
+//! continues the session through an inherited anonymous file: the client's
 //! `initialize` request under an id of its own, the `initialized`
 //! notification, every request not yet answered (the refused ones among
 //! them, which the daemon did not read), and the input bytes read but not
@@ -26,7 +26,8 @@
 //! answered once its reply is written, not when it is handed over.
 use serde_json::Value;
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::fs::File;
+use std::io::{self, Seek as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -37,7 +38,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 /// The id the handed-over `initialize` request carries in the new process.
 pub(super) const RELAUNCH_ID: &str = "polylogue-relaunch";
-/// The variable naming the inherited memory file's descriptor.
+/// The variable naming the inherited file descriptor.
 const HANDOFF: &str = "POLYLOGUE_MCP_HANDOFF";
 /// Set in a relaunched process: it never relaunches again.
 const RELAUNCHED: &str = "POLYLOGUE_MCP_RELAUNCHED";
@@ -51,10 +52,14 @@ pub(crate) struct Relaunch {
     pub arguments: Vec<OsString>,
     /// `PATH`, searched for the program.
     pub path: Option<OsString>,
-    /// The memory file a previous process handed over, by descriptor.
+    /// The file a previous process handed over, by descriptor.
     pub handoff: Option<i32>,
     /// This process is a relaunch.
     pub relaunched: bool,
+    /// The explicitly configured private runtime directory for a handoff
+    /// on systems without an anonymous memory file.
+    #[cfg(not(target_os = "linux"))]
+    pub scratch: Option<PathBuf>,
 }
 
 impl Relaunch {
@@ -73,6 +78,8 @@ impl Relaunch {
                 .get_os(HANDOFF)
                 .and_then(|fd| fd.to_str()?.parse().ok()),
             relaunched: environment.get_os(RELAUNCHED).is_some(),
+            #[cfg(not(target_os = "linux"))]
+            scratch: None,
         }
     }
 
@@ -362,6 +369,31 @@ pub(super) fn tools_changed() -> rmcp::service::TxJsonRpcMessage<rmcp::RoleServe
     .expect("the tool list notification is a server message")
 }
 
+#[cfg(target_os = "linux")]
+fn handoff_file(_relaunch: &Relaunch) -> io::Result<File> {
+    let fd = rustix::fs::memfd_create("polylogue-mcp-handoff", rustix::fs::MemfdFlags::CLOEXEC)?;
+    Ok(File::from(fd))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn handoff_file(relaunch: &Relaunch) -> io::Result<File> {
+    let directory = relaunch
+        .scratch
+        .as_ref()
+        .ok_or_else(|| io::Error::other("MCP relaunch has no private runtime directory"))?;
+    crate::config::create_private_dir(directory)?;
+    let (file, path) = tempfile::NamedTempFile::new_in(directory)?.into_parts();
+    path.close()?;
+    Ok(file)
+}
+
+fn prepare_handoff(relaunch: &Relaunch, bytes: &[u8]) -> io::Result<File> {
+    let mut file = handoff_file(relaunch)?;
+    file.write_all(bytes)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Replaces this process with the relaunch target, continuing the session;
 /// returns only when it cannot, saying why, and the caller writes the
 /// refusal instead.
@@ -378,26 +410,24 @@ pub(super) fn replace(relaunch: &Relaunch, session: &Mutex<Session>) -> io::Erro
     let Some(bytes) = session.handoff() else {
         return io::Error::other("the session has no initialize request to hand over");
     };
-    let memory =
-        match rustix::fs::memfd_create("polylogue-mcp-handoff", rustix::fs::MemfdFlags::empty()) {
-            Ok(memory) => memory,
-            Err(error) => return error.into(),
-        };
-    let mut file = std::fs::File::from(memory);
-    if let Err(error) = file
-        .write_all(&bytes)
-        .and_then(|()| std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).map(drop))
-    {
-        return error;
+    let file = match prepare_handoff(relaunch, &bytes) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(arguments)
+        .env(HANDOFF, file.as_raw_fd().to_string())
+        .env(RELAUNCHED, "1");
+    // Keep the descriptor private through preparation and give it to the
+    // replacement image only once the handoff is ready.
+    if let Err(error) = rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()) {
+        return error.into();
     }
     if let Some(flags) = session.stdin_flags {
         let _ = rustix::fs::fcntl_setfl(std::io::stdin(), flags);
     }
-    let error = std::process::Command::new(&program)
-        .args(arguments)
-        .env(HANDOFF, file.as_raw_fd().to_string())
-        .env(RELAUNCHED, "1")
-        .exec();
+    let error = command.exec();
     if let Some(flags) = session.stdin_flags {
         let _ = rustix::fs::fcntl_setfl(std::io::stdin(), flags | rustix::fs::OFlags::NONBLOCK);
     }

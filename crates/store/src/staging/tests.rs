@@ -1,6 +1,41 @@
 use super::*;
 use crate::{Archive, Batch, Change, InputKey, Observation, Writer};
 
+#[test]
+fn encoding_scratch_is_seekable_and_unlinked() {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    let bytes = b"source bytes stay readable through the seekable encoding";
+
+    let mut spool = encoding_file(&archive.root).unwrap();
+    assert_eq!(spool.metadata().unwrap().nlink(), 0);
+    spool.write_all(bytes).unwrap();
+    spool.rewind().unwrap();
+    let mut body = Vec::new();
+    spool.read_to_end(&mut body).unwrap();
+    assert_eq!(body, bytes);
+
+    let (prepared, ()) = archive
+        .prepare_stream(&bytes[..], |reader| {
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(prepared.hash(), BlobHash::of(bytes));
+    drop(prepared);
+    assert!(
+        std::fs::read_dir(archive.staging_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
 /// The writer copies a staged encoding into the segment as it is: it checks
 /// the encoding's length and digest against the descriptor its preparation
 /// computed, and never reads the staged bytes back to decode them. A staged
