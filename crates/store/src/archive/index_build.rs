@@ -367,7 +367,8 @@ pub(super) fn open_prepared(
     {
         let index = super::open_read_connection(&path)?;
         super::commit_identity::verify(&index, paths, index_position)?;
-        if !crate::schema::groups::prepared(&index)? || crate::writer::taking_in(&index)?.is_some() {
+        if !crate::schema::groups::prepared(&index)? || crate::writer::taking_in(&index)?.is_some()
+        {
             return Err(StoreError::invalid(
                 "the prepared index does not match this release",
             ));
