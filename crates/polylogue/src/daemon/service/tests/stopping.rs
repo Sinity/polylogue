@@ -683,21 +683,35 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         &Default::default(),
     )
     .unwrap();
-    let release_on_stop = runtime.daemon.archive.stop().on_cancel(fault::release);
+    // Release before dropping the runtime even if a read or assertion fails.
+    struct ReleaseWalk;
+    impl Drop for ReleaseWalk {
+        fn drop(&mut self) {
+            fault::release();
+        }
+    }
+    let release_walk = ReleaseWalk;
     assert!(
         fault::wait_held_within(Duration::from_secs(30)),
         "the walk did not reach the last file"
     );
+    let call = |operation, arguments| {
+        let mut request = test_daemon::Call::new(operation, arguments);
+        // The fixture checks observations during a held walk, independent
+        // of the host's scheduling within the interactive latency budget.
+        request.deadline = command_surface::Deadline::Milliseconds(10_000);
+        request.answer(&runtime.daemon)
+    };
     let read_status = || {
-        let answer = test_daemon::call(&runtime.daemon, "status", json!({}));
+        let answer = call("status", json!({}));
         answer
             .value()
             .unwrap_or_else(|| panic!("status: {answer:?}"))
             .clone()
     };
     let held = read_status();
-    let partial = test_daemon::call(&runtime.daemon, "rows", json!({"selection": "sessions"}));
-    fault::release();
+    let partial = call("rows", json!({"selection": "sessions"}));
+    drop(release_walk);
     assert_eq!(partial.exit_code(), 5, "{partial:?}");
     assert_eq!(held["missing"][0], json!({"kind": "folders_being_checked"}));
     let threads: Vec<polylogue_store::activity::Thread> =
@@ -758,11 +772,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         0
     );
     drop(reader);
-    let hits = test_daemon::call(
-        &runtime.daemon,
-        "rows",
-        json!({"selection": "sessions where walrus"}),
-    );
+    let hits = call("rows", json!({"selection": "sessions where walrus"}));
     let rows = hits.value().unwrap()["reply"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{hits:?}");
     assert!(
@@ -774,7 +784,6 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         pass.seconds,
         pass.stages.iter().map(|(_, seconds)| seconds).sum::<f64>()
     );
-    drop(release_on_stop);
     runtime.shutdown().unwrap();
     fault::clear();
 }
