@@ -339,7 +339,7 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
 
 /// Exact accepted positions can be presented without an executable program.
 enum ReadSelection<'a> {
-    Query(PreparedSelection<'a>),
+    Query(Box<PreparedSelection<'a>>),
     Fixed(FixedSelection<'a>),
 }
 
@@ -427,18 +427,18 @@ fn prepared<T>(
     services.compiled(reader, operation, &reading.target, |compile| {
         polylogue_store::read::limit::ReadLimit::set_stage("read preparation");
         let mut selection = match reading.references.as_deref() {
-            Some([reference]) => ReadSelection::Query(
+            Some([reference]) => ReadSelection::Query(Box::new(
                 reader.prepare_selection(&reference.to_string(), &compile.options)?,
-            ),
+            )),
             Some(references) => ReadSelection::Fixed(reader.prepare_fixed_selection(
                 &reading.target,
                 references,
                 &compile.options,
                 reading.accepted_question.as_ref(),
             )?),
-            None => {
-                ReadSelection::Query(reader.prepare_selection(&reading.target, &compile.options)?)
-            }
+            None => ReadSelection::Query(Box::new(
+                reader.prepare_selection(&reading.target, &compile.options)?,
+            )),
         };
         let similarity = match &mut selection {
             ReadSelection::Query(selection) => selection.ranking(reader, Some(compile.near))?,
@@ -772,7 +772,9 @@ fn record_addressed_page(
     }
     let target = reference.to_string();
     services.compiled(reader, operation, &target, |compile| {
-        let selection = ReadSelection::Query(reader.prepare_selection(&target, &compile.options)?);
+        let selection = ReadSelection::Query(Box::new(
+            reader.prepare_selection(&target, &compile.options)?,
+        ));
         record_compiled(
             reader,
             services,
