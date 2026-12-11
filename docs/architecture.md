@@ -439,8 +439,12 @@ store's module documentation, not of this page.
   its inputs and rules still agree. A scope that cannot be proved smaller
   can be recomposed as a whole. The current writer has both a changed-row
   path and a whole-session fallback.
-- **Give all execution strategies the same composition rules.** A
-  transactional update can reconcile changed keys, defer shared work to
+- **Give all execution strategies the same composition rules.** The
+  model selects message placement, field provenance and the winning
+  document, event or link statement from supplied claims. The store
+  supplies retained claims and supporting facts from the accepted cut
+  and publishes the result. A transactional update can reconcile
+  changed keys, defer shared work to
   the end of a bounded batch, or consume results prepared in parallel.
   An empty generation can build through bounded ordered runs and resolve
   shared keys before publication. The work commits its results and the

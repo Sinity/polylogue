@@ -43,7 +43,6 @@ mod attachments;
 mod batch;
 mod capture;
 pub(crate) mod chain;
-mod compose;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
 pub(crate) mod fragment;

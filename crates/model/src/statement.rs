@@ -1,8 +1,8 @@
-//! The shown value of an item seen through several routes: a pure function of
-//! each input's latest reading and the route precedence (docs/sessions.md, one
-//! conversation through several routes). Session rows gathers retained
-//! statements and writes the result.
-use polylogue_model::{
+//! How retained statements determine shown values and field provenance.
+//! A caller supplies the retained claims and looks up supporting facts on
+//! demand, from the same input cut. The rules do not depend on how the
+//! claims were stored or when the result is written.
+use crate::{
     FieldGroup, FinishState, Message, MessageId, Precision, Route, TimeQuality, Timestamp,
 };
 use std::{
@@ -11,7 +11,7 @@ use std::{
 };
 
 /// Evidence that a native ChatGPT node belongs in one conversation.
-pub(super) struct ChatGptPlacement<'a> {
+pub struct ChatGptPlacement<'a> {
     pub session: &'a str,
     pub message: &'a Message,
     pub start: Option<Timestamp>,
@@ -19,10 +19,10 @@ pub(super) struct ChatGptPlacement<'a> {
 
 /// Infer ownership only if exactly one candidate survives recorded copy
 /// facts and intrinsic time. Chronology alone establishes no session link.
-pub(super) fn chatgpt_owner<'a>(
+pub fn chatgpt_owner<'a, E>(
     claims: impl IntoIterator<Item = ChatGptPlacement<'a>>,
-    copies: impl IntoIterator<Item = crate::Result<(String, String)>>,
-) -> crate::Result<Option<String>> {
+    copies: impl IntoIterator<Item = Result<(String, String), E>>,
+) -> Result<Option<String>, E> {
     let mut possible = BTreeMap::new();
     for claim in claims {
         let accuracy = claim.message.time_accuracy();
@@ -64,7 +64,7 @@ pub(super) fn chatgpt_owner<'a>(
 }
 
 /// One input's latest reading of a message.
-pub(super) struct ComposeMessageParse<'a> {
+pub struct MessageClaim<'a> {
     /// The input's ID: between parses with the same content, the main
     /// route is the one whose input ID sorts first, which changes nothing
     /// shown but where the message's parse is stored.
@@ -86,7 +86,7 @@ pub(super) struct ComposeMessageParse<'a> {
     pub message: &'a Message,
 }
 
-impl ComposeMessageParse<'_> {
+impl MessageClaim<'_> {
     /// Whether this parse states the content `main` shows: it holds the
     /// same blocks, or none. Only such a parse supplies another field group
     /// to the message `main` shows, so no shown message combines fields of
@@ -98,7 +98,7 @@ impl ComposeMessageParse<'_> {
 
 /// The shown message composed from several parses.
 #[derive(Debug, PartialEq)]
-pub(super) struct Composition {
+pub struct Composition {
     /// The parse whose content is shown: the main route.
     pub main: usize,
     /// Each other field group whose value comes from another parse.
@@ -125,7 +125,7 @@ type FieldOrder<'a> = (
 /// yields to one that does. Between parses of equal rank the later export
 /// wins (a newer export of the conversation over an older one), and only
 /// then the content hash, so the result never depends on arrival order.
-fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldOrder<'a> {
+fn field_order<'a>(parse: &MessageClaim<'a>, group: FieldGroup) -> FieldOrder<'a> {
     let present = match group {
         FieldGroup::Content => parse.has_content,
         _ => group.present(parse.message),
@@ -146,7 +146,7 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 /// not known to be in progress, then the route precedence, then the later
 /// observed input, and last the content hash. Each other field group comes
 /// from a parse that states the same content
-/// ([`ComposeMessageParse::agrees_with`]), by the same order; the parent
+/// ([`MessageClaim::agrees_with`]), by the same order; the parent
 /// also from any parse of the shown session,
 /// whatever its blocks, and from another session's parse of the same
 /// content only when its parent resolves in a session that states the
@@ -155,14 +155,14 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 /// nearest one is shown ([`parent`]); `parents_of(session, id)` gives the
 /// parents the session's statements of message `id` state. `None` without
 /// parses.
-pub(super) fn message(
-    parses: &[ComposeMessageParse<'_>],
+pub fn message<E>(
+    parses: &[MessageClaim<'_>],
     owner: Option<&str>,
-    mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
-    mut parent_resolves: impl FnMut(usize) -> crate::Result<bool>,
-    mut same_texts: impl FnMut(usize, usize) -> crate::Result<bool>,
-    parents_of: impl FnMut(&str, &str) -> crate::Result<Vec<String>>,
-) -> crate::Result<Option<Composition>> {
+    mut explicit_session: impl FnMut(usize) -> Result<bool, E>,
+    mut parent_resolves: impl FnMut(usize) -> Result<bool, E>,
+    mut same_texts: impl FnMut(usize, usize) -> Result<bool, E>,
+    parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
+) -> Result<Option<Composition>, E> {
     // Build in linear time, then inspect possible explicit winners only
     // until the first one is confirmed. The input index preserves stable ties.
     let mut order = BinaryHeap::from(
@@ -274,12 +274,12 @@ pub(super) fn message(
 /// of the parent it shows; then route precedence and the content hash.
 /// Among the parses stating the chosen parent, the usual order picks the
 /// one recorded as its source, which changes nothing shown.
-fn parent(
-    parses: &[ComposeMessageParse<'_>],
+fn parent<E>(
+    parses: &[MessageClaim<'_>],
     eligible: &[bool],
     session: &str,
-    mut parents_of: impl FnMut(&str, &str) -> crate::Result<Vec<String>>,
-) -> crate::Result<Option<usize>> {
+    mut parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
+) -> Result<Option<usize>, E> {
     let group = FieldGroup::Parent;
     let credited = |n: usize| {
         (
@@ -336,7 +336,7 @@ fn parent(
 
 /// Which of two parents stated for one message is nearer to it.
 #[derive(Debug, PartialEq)]
-pub(super) enum Nearer {
+enum Nearer {
     /// The second is an ancestor of the first.
     First,
     /// The first is an ancestor of the second.
@@ -355,11 +355,11 @@ pub(super) enum Nearer {
 /// the stated parents end the walk. When one parent lies `d` steps above
 /// the other, the walk reads about `2d` messages; only unrelated parents
 /// are walked to their roots.
-pub(super) fn nearer(
+fn nearer<E>(
     first: &str,
     second: &str,
-    mut parents_of: impl FnMut(&str) -> crate::Result<Vec<String>>,
-) -> crate::Result<Nearer> {
+    mut parents_of: impl FnMut(&str) -> Result<Vec<String>, E>,
+) -> Result<Nearer, E> {
     let starts = [first, second];
     let mut queues = starts.map(|start| VecDeque::from([start.to_owned()]));
     let mut seen = starts.map(|start| HashSet::from([start.to_owned()]));
@@ -393,7 +393,7 @@ pub(super) fn nearer(
 }
 
 /// One input's latest reading of a document.
-pub(super) struct DocumentParse<'a> {
+pub struct DocumentClaim<'a> {
     pub input: &'a str,
     pub source_order: Option<u64>,
     pub time: Option<Timestamp>,
@@ -404,7 +404,7 @@ pub(super) struct DocumentParse<'a> {
 /// The shown document follows reported source time, then the provider's
 /// order within that time, then route and hash. Later observations may
 /// arrive without an order or cursor.
-pub(super) fn document(parses: &[DocumentParse<'_>]) -> Option<usize> {
+pub fn document(parses: &[DocumentClaim<'_>]) -> Option<usize> {
     (0..parses.len()).min_by_key(|&n| {
         let r = &parses[n];
         (
@@ -419,7 +419,7 @@ pub(super) fn document(parses: &[DocumentParse<'_>]) -> Option<usize> {
 
 /// The shown reading of an event or link value: route precedence, then the
 /// value's hash; between equal values, the first input ID.
-pub(super) fn value(parses: &[(Route, &[u8], &str)]) -> Option<usize> {
+pub fn value(parses: &[(Route, &[u8], &str)]) -> Option<usize> {
     (0..parses.len()).min_by_key(|&n| {
         let (route, hash, input) = parses[n];
         (FieldGroup::Content.rank(route), hash, input)

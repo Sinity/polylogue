@@ -1,6 +1,43 @@
 use super::*;
-use crate::fixture::writer::message as source_message;
-use polylogue_model::{Block, Role, Timestamp};
+use crate::{Block, PromptKind, Role, SessionId, Usage};
+
+fn source_message(id: &str, session: &str, role: Role, at: i64, blocks: Vec<Block>) -> Message {
+    message_in(
+        &format!("claude-code:{session}"),
+        &format!("claude-code:{session}-{id}"),
+        role,
+        at,
+        blocks,
+    )
+}
+
+/// A message of the session `session` (a full session ID, `codex:s`) under
+/// the full message ID `id`.
+fn message_in(session: &str, id: &str, role: Role, at: i64, blocks: Vec<Block>) -> Message {
+    let at = Timestamp::from_unix_ms(at);
+    let accuracy = at.map_or(crate::TimeAccuracy::UNKNOWN, |_| {
+        crate::TimeAccuracy::intrinsic(crate::Precision::Instant)
+    });
+    Message {
+        at_quality: accuracy.quality,
+        at_precision: accuracy.precision,
+        at_until: accuracy.until,
+        id: MessageId::parse(id).unwrap(),
+        session: SessionId::parse(session).unwrap(),
+        parent: None,
+        role,
+        at,
+        model: None,
+        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+        blocks,
+        usage: Usage::default(),
+        stop_reason: None,
+        reported_cost_usd: None,
+        duration_ms: None,
+        production: Default::default(),
+        attrs: Default::default(),
+    }
+}
 
 #[test]
 fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_groups() {
@@ -26,7 +63,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
     );
     let empty = source_message("shared", "session", Role::Assistant, 20, vec![]);
     let parses = [
-        ComposeMessageParse {
+        MessageClaim {
             input: "capture",
             route: Route::Capture,
             main: true,
@@ -38,7 +75,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             has_content: true,
             message: &capture,
         },
-        ComposeMessageParse {
+        MessageClaim {
             input: "live",
             route: Route::Live,
             main: true,
@@ -50,7 +87,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             has_content: true,
             message: &live,
         },
-        ComposeMessageParse {
+        MessageClaim {
             input: "sparse",
             route: Route::Live,
             main: false,
@@ -68,7 +105,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         header.blocks.clear();
         header
     });
-    let headers: [_; 3] = std::array::from_fn(|n| ComposeMessageParse {
+    let headers: [_; 3] = std::array::from_fn(|n| MessageClaim {
         message: &fields[n],
         ..parses[n]
     });
@@ -80,7 +117,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
     let winners = [1, 0, 1, 1, 2, 0, 1, 1];
     for (mask, expected) in winners.into_iter().enumerate() {
         let mut inspected = Vec::new();
-        let result = message(
+        let result = message::<&str>(
             &parses,
             None,
             |n| {
@@ -103,7 +140,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             result.message.at,
             Timestamp::from_unix_ms(if expected == 1 { 30 } else { 20 })
         );
-        let from_headers = message(
+        let from_headers = message::<&str>(
             &headers,
             None,
             |n| Ok(mask & (1 << n) != 0),
@@ -128,7 +165,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
 
 #[test]
 fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
-    let body = crate::fixture::writer::message(
+    let body = source_message(
         "same",
         "session",
         Role::Assistant,
@@ -138,7 +175,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         }],
     );
     let parses = [
-        ComposeMessageParse {
+        MessageClaim {
             input: "first",
             route: Route::Live,
             main: true,
@@ -150,7 +187,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             has_content: true,
             message: &body,
         },
-        ComposeMessageParse {
+        MessageClaim {
             input: "second",
             route: Route::Live,
             main: true,
@@ -163,14 +200,14 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             message: &body,
         },
     ];
-    let result = message(
+    let result = message::<&str>(
         &parses,
         None,
         |n| {
             if n == 0 {
                 Ok(true)
             } else {
-                Err(crate::StoreError::Invalid("unneeded fact".into()))
+                Err("unneeded fact")
             }
         },
         |_| unreachable!(),
@@ -181,15 +218,18 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     .unwrap();
     assert_eq!(result.main, 0);
     assert!(matches!(
-        message(
+        message::<&str>(
             &parses,
             None,
-            |_| Err(crate::StoreError::Invalid("needed fact".into())),
-            |_| unreachable!(), |_, _| Ok(false), |_, _| unreachable!()),
-        Err(crate::StoreError::Invalid(reason)) if reason == "needed fact"
+            |_| Err("needed fact"),
+            |_| unreachable!(),
+            |_, _| Ok(false),
+            |_, _| unreachable!()
+        ),
+        Err("needed fact")
     ));
     assert!(
-        message(
+        message::<&str>(
             &[],
             None,
             |_| unreachable!(),
@@ -201,7 +241,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
         .is_none()
     );
     assert_eq!(
-        message(
+        message::<&str>(
             std::slice::from_ref(&parses[0]),
             None,
             |_| unreachable!(),
@@ -223,9 +263,9 @@ fn parse<'a>(
     observed: Option<i64>,
     completion: FinishState,
     blocks: Option<&'a [u8]>,
-    message: &'a polylogue_model::Message,
-) -> ComposeMessageParse<'a> {
-    ComposeMessageParse {
+    message: &'a crate::Message,
+) -> MessageClaim<'a> {
+    MessageClaim {
         input,
         route,
         main: true,
@@ -249,7 +289,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
     let mut shown = source_message("m", "s", Role::User, 0, vec![]);
     shown.parent = None;
     let mut sibling = shown.clone();
-    sibling.parent = Some(polylogue_model::MessageId::parse("claude-code:p").unwrap());
+    sibling.parent = Some(crate::MessageId::parse("claude-code:p").unwrap());
     let a: &[u8] = &[1; 32];
     let b: &[u8] = &[2; 32];
     // The same session, other blocks: the parent is taken.
@@ -273,7 +313,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
             &sibling,
         ),
     ];
-    let composed = message(
+    let composed = message::<&str>(
         &same_session,
         None,
         |_| Ok(false),
@@ -311,7 +351,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
                 &sibling,
             ),
         ];
-        let composed = message(
+        let composed = message::<&str>(
             &parses,
             None,
             |_| Ok(false),
@@ -361,7 +401,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
             &text,
         ),
     ];
-    let by_route = message(
+    let by_route = message::<&str>(
         &parses,
         None,
         |_| Ok(false),
@@ -395,7 +435,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
             &text,
         ),
     ];
-    let newer = message(
+    let newer = message::<&str>(
         &exports,
         None,
         |_| Ok(false),
@@ -439,7 +479,7 @@ fn an_export_shows_the_model_and_stop_reason_its_capture_recorded() {
             &captured,
         ),
     ];
-    let composed = message(
+    let composed = message::<&str>(
         &parses,
         None,
         |_| Ok(false),
@@ -490,7 +530,7 @@ fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blo
     // The streaming record is the main session's, the finished one a
     // sidechain's copy: the main session's content is shown.
     parses[1].main = false;
-    let composed = message(
+    let composed = message::<&str>(
         &parses,
         None,
         |_| Ok(false),
@@ -513,9 +553,9 @@ fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blo
 fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
     let content = source_message("m", "s", Role::User, 0, vec![]);
     let mut own = content.clone();
-    own.parent = Some(polylogue_model::MessageId::parse("claude-code:own-parent").unwrap());
+    own.parent = Some(crate::MessageId::parse("claude-code:own-parent").unwrap());
     let mut copy = content.clone();
-    copy.parent = Some(polylogue_model::MessageId::parse("claude-code:copy-parent").unwrap());
+    copy.parent = Some(crate::MessageId::parse("claude-code:copy-parent").unwrap());
     let a: &[u8] = &[1; 32];
     let parses = [
         parse(
@@ -546,7 +586,7 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
             &copy,
         ),
     ];
-    let composed = message(
+    let composed = message::<&str>(
         &parses,
         None,
         |_| Ok(false),
@@ -563,7 +603,7 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
 /// The parents each message states, as `parents_of` gives them.
 fn graph<'a>(
     edges: &'a [(&'a str, &'a str)],
-) -> impl FnMut(&str) -> crate::Result<Vec<String>> + 'a {
+) -> impl FnMut(&str) -> Result<Vec<String>, &'static str> + 'a {
     move |id| {
         Ok(edges
             .iter()
@@ -626,7 +666,7 @@ fn the_nearer_parent_is_the_one_the_other_is_an_ancestor_of() {
 /// the one with more ancestors, whatever the route and hash order.
 #[test]
 fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
-    let id = |name: &str| Some(polylogue_model::MessageId::parse(name).unwrap());
+    let id = |name: &str| Some(crate::MessageId::parse(name).unwrap());
     let mut fuller = source_message("answer", "s", Role::Assistant, 0, vec![]);
     fuller.parent = id("chatgpt:result");
     let mut cut = fuller.clone();
@@ -663,7 +703,7 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
                 parses.reverse();
             }
             let mut walked = 0;
-            let composed = message(
+            let composed = message::<&str>(
                 &parses,
                 None,
                 |_| Ok(false),
@@ -719,7 +759,7 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
             &deep,
         ),
     ];
-    let composed = message(
+    let composed = message::<&str>(
         &parses,
         None,
         |_| Ok(false),

@@ -3,19 +3,19 @@
 //! (docs/architecture.md, composition). The row of a message or event
 //! carries the statement it is shown from ([`messages`], [`events`]). A transaction collects what its
 //! parses changed ([`ChangedNames`]); before it commits, the session rows of
-//! those things are reduced using the rules of [`super::compose`] and
+//! those things are reduced using the rules of [`polylogue_model::statement`] and
 //! written where they differ. Each shown row is a function of the
 //! statements present, so it does not depend on the order or
 //! division of the steps that brought them. Names stay as the source wrote
 //! them: a message's parent and a link's ends are joined when read, a tool
 //! result is joined to its call by call ID within the session, and an event
 //! names the message it follows by ID.
-use super::compose;
 use super::identity::Identities;
 use super::parses::{self, ChangedNames};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
+use polylogue_model::statement as compose;
 use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -917,7 +917,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     } else {
                         parses::DocumentSourceOrder::default()
                     };
-                    Ok(compose::DocumentParse {
+                    Ok(compose::DocumentClaim {
                         input: &r.0,
                         source_order: order.revision(),
                         time: order.source_time,

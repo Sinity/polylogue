@@ -1872,9 +1872,9 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    fn parse(&self) -> compose::ComposeMessageParse<'_> {
+    fn parse(&self) -> compose::MessageClaim<'_> {
         let (message, has_content) = self.value.fields();
-        compose::ComposeMessageParse {
+        compose::MessageClaim {
             input: &self.statement.input,
             route: self.statement.route,
             main: self.kind.is_none_or(|kind| kind == SessionKind::Main),

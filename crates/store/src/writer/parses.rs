@@ -7,7 +7,7 @@
 //! collected in [`ChangedNames`]; the session rows of those things are
 //! computed afterwards from the statements present.
 use super::*;
-use polylogue_model::Route;
+use polylogue_model::{Route, statement as compose};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The things whose statements a transaction changed, by the names their
@@ -618,14 +618,14 @@ fn write_documents(
                 .ok_or_else(|| StoreError::stored(0, "unknown stored route"))?;
             let order = document_source_order(body)?;
             let parses = [
-                compose::DocumentParse {
+                compose::DocumentClaim {
                     input: chain.input,
                     source_order: order.revision(),
                     time: order.source_time,
                     route: stored_route,
                     hash: stored_hash,
                 },
-                compose::DocumentParse {
+                compose::DocumentClaim {
                     input: chain.input,
                     source_order: row
                         .document
