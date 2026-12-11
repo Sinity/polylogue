@@ -165,11 +165,11 @@ macro_rules! polylogue_field_declarations {
             SlotsShowsKind = f(Slots,"shows_kind",Match,"the kind of reference it shows: session, message, annotation, page, …")
                 => Rule::NONE.sql_fn(super::units::slot_shows_kind),
             SlotsHeading = f(Slots,"heading",Substring,"a heading slot's title")
-                => Rule::NONE.sql("json_extract({r}.value,'$.heading.text')"),
+                => Rule::NONE.sql_fn(super::units::slot_heading),
             SlotsIsQuery = f(Slots,"is_query",Bool,"it holds a query")
-                => Rule::NONE.sql("(json_extract({r}.value,'$.query') IS NOT NULL)"),
+                => Rule::NONE.sql_fn(super::units::slot_is_query),
             SlotsQuery = f(Slots,"query",Substring,"the query it holds")
-                => Rule::NONE.sql("json_extract({r}.value,'$.query')"),
+                => Rule::NONE.sql_fn(super::units::slot_query),
             SlotsAuthor = f(Slots,"author",Match,"who placed it") => Rule::NONE.sql("{r}.author"),
             SlotsCreatedAt = f(Slots,"created_at",Time,"when its current revision was written")
                 => Rule::NONE.sql("{r}.created_at"),

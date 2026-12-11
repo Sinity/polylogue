@@ -18,7 +18,7 @@ use polylogue_model::annotation::{
     AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
 };
 use polylogue_model::page::{
-    OrderKey, PlacedSlot, headings_titled, order_suffix, page_reference, page_statement,
+    OrderKey, PlacedSlot, SlotBody, headings_titled, order_suffix, page_reference, page_statement,
     position_at_end, slot_reference, slot_statement, write_id,
 };
 use polylogue_model::user::UserWrite;
@@ -333,14 +333,11 @@ impl Place {
             // A title no heading has makes the section at the end of the page.
             Some(None) => {
                 let statement = place.slot(
-                    None,
-                    Shown {
-                        heading: Some(Heading {
-                            text: section.unwrap_or_default().into(),
-                            level: 2,
-                        }),
-                        ..Shown::default()
-                    },
+                    SlotBody::Heading(&Heading {
+                        text: section.unwrap_or_default().into(),
+                        level: 2,
+                    }),
+                    Shown::default(),
                 );
                 place.made.push(statement);
                 place.last = None;
@@ -361,7 +358,7 @@ impl Place {
     }
 
     /// A slot after every slot under the place's heading.
-    fn slot(&mut self, about: Option<Reference>, shown: Shown) -> NewAnnotation {
+    fn slot(&mut self, body: SlotBody<'_>, shown: Shown) -> NewAnnotation {
         let position = position_at_end(
             &self.slots,
             self.parent.as_deref(),
@@ -372,20 +369,20 @@ impl Place {
         let number = |value: Option<i64>| value.map(serde_json::Number::from);
         slot_statement(
             &self.page,
-            &Slot {
+            Slot {
                 parent: self.parent.as_deref().map(slot_reference),
                 position,
                 mode: shown.mode.unwrap_or(SlotMode::Current),
                 form: shown.form,
-                heading: shown.heading,
-                query: shown.query,
+                heading: None,
+                query: None,
                 caption: None,
                 x: number(shown.x),
                 y: number(shown.y),
                 w: number(shown.w),
                 h: number(shown.h),
             },
-            about,
+            body,
         )
     }
 
@@ -395,13 +392,11 @@ impl Place {
     }
 }
 
-/// What a new slot holds besides its `about` link, and how it shows it.
+/// How a new slot shows what it holds.
 #[derive(Default)]
 struct Shown {
     mode: Option<SlotMode>,
     form: Option<SlotForm>,
-    heading: Option<Heading>,
-    query: Option<String>,
     x: Option<i64>,
     y: Option<i64>,
     w: Option<i64>,
@@ -429,14 +424,11 @@ pub(crate) fn write_heading(
     submit(call, |reader| {
         let mut place = Place::new(reader, call, page, step.section.as_deref(), 1)?;
         let heading = place.slot(
-            None,
-            Shown {
-                heading: Some(Heading {
-                    text: step.text.clone(),
-                    level,
-                }),
-                ..Shown::default()
-            },
+            SlotBody::Heading(&Heading {
+                text: step.text.clone(),
+                level,
+            }),
+            Shown::default(),
         );
         Ok(place.statements(vec![heading]))
     })
@@ -459,7 +451,8 @@ pub(crate) fn write_note(
                 reference: home.clone(),
             });
         }
-        let slot = place.slot(Some(slot_reference(&place.own_id(1))), Shown::default());
+        let note_reference = slot_reference(&place.own_id(1));
+        let slot = place.slot(SlotBody::for_reference(&note_reference), Shown::default());
         Ok(place.statements(vec![note, slot]))
     })
 }
@@ -562,7 +555,6 @@ pub(crate) fn save(
         y: step.y,
         w: step.w,
         h: step.h,
-        ..Shown::default()
     };
     let question = match (&selection.given, step.live) {
         (super::LineSubject::Query(text), true) => Some(text.clone()),
@@ -588,13 +580,7 @@ pub(crate) fn save(
         )?;
         return submit(call, |reader| {
             let mut place = Place::new(reader, call, &page, step.section.as_deref(), 1)?;
-            let slot = place.slot(
-                None,
-                Shown {
-                    query: Some(question),
-                    ..shown(form)
-                },
-            );
+            let slot = place.slot(SlotBody::Live(&question), shown(form));
             Ok(place.statements(vec![slot]))
         });
     }
@@ -617,7 +603,7 @@ pub(crate) fn save(
         let mut place = Place::new(reader, call, &page, step.section.as_deref(), targets.len())?;
         let slots = targets
             .into_iter()
-            .map(|(form, target)| place.slot(Some(target), shown(form)))
+            .map(|(form, target)| place.slot(SlotBody::for_reference(&target), shown(form)))
             .collect();
         Ok(place.statements(slots))
     })

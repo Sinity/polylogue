@@ -385,6 +385,8 @@ pub enum SlotContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Stored claims about the slot's body conflict.
+    Unsupported { reason: String },
 }
 
 /// A live preview uses the reader's scope. A saved result refers to already

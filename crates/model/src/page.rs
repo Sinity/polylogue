@@ -1,7 +1,7 @@
 //! A page as its annotations: the page record, the slots placed on it, the
 //! order they read in and where a new slot goes. Resolving names and reading
 //! the records belong to the store; nothing here reads an archive.
-use crate::annotation::values::{self, Page, Slot};
+use crate::annotation::values::{self, Heading, Page, Slot};
 use crate::annotation::{Annotation, AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
 use crate::{Reference, RevisionReference};
 pub use authored::{OrderKey, write_id};
@@ -12,6 +12,68 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct PlacedSlot {
     pub annotation: Annotation,
     pub slot: Slot,
+}
+
+/// The content of one placement. The wire slot fields and its About link
+/// describe one body together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlotBody<'a> {
+    Heading(&'a Heading),
+    Live(&'a str),
+    Referent(&'a Reference),
+    Kept(&'a Reference),
+    Empty,
+}
+
+impl<'a> SlotBody<'a> {
+    pub fn for_reference(reference: &'a Reference) -> Self {
+        match reference {
+            Reference::Result { row: None, .. } => Self::Kept(reference),
+            _ => Self::Referent(reference),
+        }
+    }
+
+    pub fn target(self) -> Option<&'a Reference> {
+        match self {
+            Self::Referent(reference) | Self::Kept(reference) => Some(reference),
+            Self::Heading(_) | Self::Live(_) | Self::Empty => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SlotBodyError {
+    #[error("a slot is a heading or a query, not both")]
+    HeadingAndQuery,
+    #[error("a stored target and a heading or live query both describe this slot")]
+    TargetAndContent,
+    #[error("more than one target describes this slot")]
+    MultipleTargets,
+}
+
+impl Slot {
+    /// Interpret the stored fields and all About links without preferring
+    /// one conflicting claim or resolving a target in the archive.
+    pub fn body<'a>(
+        &'a self,
+        targets: impl IntoIterator<Item = &'a Reference>,
+    ) -> Result<SlotBody<'a>, SlotBodyError> {
+        let mut targets = targets.into_iter();
+        let target = targets.next();
+        if targets.next().is_some() {
+            return Err(SlotBodyError::MultipleTargets);
+        }
+        Ok(match (&self.heading, self.query.as_deref(), target) {
+            (Some(_), Some(_), _) => return Err(SlotBodyError::HeadingAndQuery),
+            (None, Some(_), Some(_)) | (Some(_), None, Some(_)) => {
+                return Err(SlotBodyError::TargetAndContent);
+            }
+            (Some(heading), None, None) => SlotBody::Heading(heading),
+            (None, Some(query), None) => SlotBody::Live(query),
+            (None, None, Some(reference)) => SlotBody::for_reference(reference),
+            (None, None, None) => SlotBody::Empty,
+        })
+    }
 }
 
 impl PlacedSlot {
@@ -38,9 +100,8 @@ impl PlacedSlot {
         slot_reference(self.root())
     }
 
-    /// What the slot shows; a heading and a live query show nothing else.
-    pub fn about(&self) -> Option<&Reference> {
-        self.annotation.fact.about().next()
+    pub fn body(&self) -> Result<SlotBody<'_>, SlotBodyError> {
+        self.slot.body(self.annotation.fact.about())
     }
 
     fn parent(&self) -> Option<&str> {
@@ -114,10 +175,7 @@ pub fn headings_titled<'a>(slots: &'a [PlacedSlot], title: &str) -> Vec<&'a Plac
     slots
         .iter()
         .filter(|slot| {
-            slot.slot
-                .heading
-                .as_ref()
-                .is_some_and(|heading| heading.text.to_lowercase() == title)
+            matches!(slot.body(), Ok(SlotBody::Heading(heading)) if heading.text.to_lowercase() == title)
         })
         .collect()
 }
@@ -158,16 +216,24 @@ pub fn page_statement(name: &str, page: &Page) -> NewAnnotation {
     }
 }
 
-/// A slot of the page `page` showing `about`.
-pub fn slot_statement(page: &str, slot: &Slot, about: Option<Reference>) -> NewAnnotation {
+/// An annotation with one chosen body, using the slot's placement and display.
+pub fn slot_statement(page: &str, mut slot: Slot, body: SlotBody<'_>) -> NewAnnotation {
     let mut links = vec![NewAnnotationLink {
         role: LinkRole::SlotOf,
         reference: page_reference(page),
     }];
-    links.extend(about.map(|reference| NewAnnotationLink {
+    links.extend(body.target().map(|reference| NewAnnotationLink {
         role: LinkRole::About,
-        reference,
+        reference: reference.clone(),
     }));
+    slot.heading = match body {
+        SlotBody::Heading(heading) => Some(heading.clone()),
+        _ => None,
+    };
+    slot.query = match body {
+        SlotBody::Live(query) => Some(query.into()),
+        _ => None,
+    };
     NewAnnotation {
         kind: AnnotationKind::Slot,
         key: None,

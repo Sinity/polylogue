@@ -4,15 +4,16 @@ use crate::annotation::values::{Heading, SlotMode};
 use crate::{Author, authorship::Channel};
 
 fn slot(root: &str, position: &str, parent: Option<&str>, heading: Option<&str>) -> PlacedSlot {
+    let heading = heading.map(|text| Heading {
+        text: text.into(),
+        level: 2,
+    });
     let value = Slot {
         parent: parent.map(slot_reference),
         position: OrderKey::parse(position).unwrap(),
         mode: SlotMode::Current,
         form: None,
-        heading: heading.map(|text| Heading {
-            text: text.into(),
-            level: 2,
-        }),
+        heading: None,
         query: None,
         caption: None,
         x: None,
@@ -20,7 +21,8 @@ fn slot(root: &str, position: &str, parent: Option<&str>, heading: Option<&str>)
         w: None,
         h: None,
     };
-    let statement = slot_statement("page-root", &value, None);
+    let body = heading.as_ref().map_or(SlotBody::Empty, SlotBody::Heading);
+    let statement = slot_statement("page-root", value, body);
     PlacedSlot::new(Annotation {
         fact: AnnotationFact {
             id: root.into(),

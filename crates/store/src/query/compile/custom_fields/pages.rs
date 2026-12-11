@@ -2,7 +2,7 @@
 //! can be on many pages, so these ask whether one of them matches rather
 //! than comparing one value.
 use super::*;
-use crate::query::units::shown_reference;
+use crate::query::units::{shown_reference, slot_target};
 
 /// `pages where shows:REF`: one of the page's current slots shows the
 /// reference, written as stored or as replies print it (a page by name).
@@ -16,9 +16,12 @@ pub(crate) fn shows(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             "EXISTS(SELECT 1 FROM authored.annotation_link sl \
              JOIN authored.annotation_current sc ON sc.id=sl.annotation AND sc.state='current' \
              JOIN authored.annotation_link sa ON sa.annotation=sl.annotation AND sa.role='about' \
-             WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{row}.root) AND (sa.ref={p} OR {shown}={p}))",
+             JOIN authored.annotation slot ON slot.id=sl.annotation AND slot.kind='slot' \
+             WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{row}.root) \
+               AND CASE WHEN sa.ref={p} OR {shown}={p} THEN {target} IS NOT NULL ELSE 0 END)",
             row = x.row(),
             shown = shown_reference("sa.ref"),
+            target = slot_target("slot"),
         ));
     }
     any_of(x, clauses)
@@ -42,7 +45,10 @@ pub(crate) fn link_page(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<St
              OR EXISTS(SELECT 1 FROM authored.annotation_link pa \
                JOIN authored.annotation_current pac ON pac.id=pa.annotation AND pac.state='current' \
                JOIN authored.annotation_link ps ON ps.annotation=pa.annotation AND ps.role='slot_of' \
-               WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{row}a.root),pl_reference('annotation',{row}a.root,{row}a.id)) AND ps.ref IN {named}))"
+               JOIN authored.annotation slot ON slot.id=pa.annotation AND slot.kind='slot' \
+               WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{row}a.root),pl_reference('annotation',{row}a.root,{row}a.id)) \
+                 AND ps.ref IN {named} AND {} IS NOT NULL))",
+            slot_target("slot"),
         ));
     }
     any_of(x, clauses)
