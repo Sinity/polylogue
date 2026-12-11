@@ -269,6 +269,7 @@ fn compose_once(
         start,
         end,
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     });
     composed.indexes.push(own);
@@ -339,6 +340,7 @@ fn children(
                     start: 0,
                     end: child_index.entries as usize,
                     inherited: false,
+                    inherited_branch: None,
                     joined_by: Some(link.kind.clone()),
                 });
                 composed.indexes.push(child_index);
@@ -468,6 +470,7 @@ fn inline_spawns(
                     start: 0,
                     end,
                     inherited: false,
+                    inherited_branch: None,
                     joined_by: Some(link.kind.clone()),
                 },
                 child_index,

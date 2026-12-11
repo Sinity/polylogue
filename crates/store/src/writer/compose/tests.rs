@@ -82,6 +82,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         let mut inspected = Vec::new();
         let result = message(
             &parses,
+            None,
             |n| {
                 inspected.push(n);
                 Ok(mask & (1 << n) != 0)
@@ -104,6 +105,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         );
         let from_headers = message(
             &headers,
+            None,
             |n| Ok(mask & (1 << n) != 0),
             |_| unreachable!(),
             |_, _| Ok(false),
@@ -163,6 +165,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     ];
     let result = message(
         &parses,
+        None,
         |n| {
             if n == 0 {
                 Ok(true)
@@ -180,6 +183,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     assert!(matches!(
         message(
             &parses,
+            None,
             |_| Err(crate::StoreError::Invalid("needed fact".into())),
             |_| unreachable!(), |_, _| Ok(false), |_, _| unreachable!()),
         Err(crate::StoreError::Invalid(reason)) if reason == "needed fact"
@@ -187,6 +191,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     assert!(
         message(
             &[],
+            None,
             |_| unreachable!(),
             |_| unreachable!(),
             |_, _| Ok(false),
@@ -198,6 +203,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     assert_eq!(
         message(
             std::slice::from_ref(&parses[0]),
+            None,
             |_| unreachable!(),
             |_| unreachable!(),
             |_, _| Ok(false),
@@ -269,6 +275,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
     ];
     let composed = message(
         &same_session,
+        None,
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -306,6 +313,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
         ];
         let composed = message(
             &parses,
+            None,
             |_| Ok(false),
             |n| {
                 assert_eq!(n, 1);
@@ -355,6 +363,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
     ];
     let by_route = message(
         &parses,
+        None,
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -388,6 +397,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
     ];
     let newer = message(
         &exports,
+        None,
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -431,6 +441,7 @@ fn an_export_shows_the_model_and_stop_reason_its_capture_recorded() {
     ];
     let composed = message(
         &parses,
+        None,
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(true),
@@ -481,6 +492,7 @@ fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blo
     parses[1].main = false;
     let composed = message(
         &parses,
+        None,
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
@@ -536,6 +548,7 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
     ];
     let composed = message(
         &parses,
+        None,
         |_| Ok(false),
         |_| Ok(true),
         |_, _| Ok(false),
@@ -652,6 +665,7 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
             let mut walked = 0;
             let composed = message(
                 &parses,
+                None,
                 |_| Ok(false),
                 |_| unreachable!(),
                 |_, _| Ok(false),
@@ -707,6 +721,7 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
     ];
     let composed = message(
         &parses,
+        None,
         |_| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),

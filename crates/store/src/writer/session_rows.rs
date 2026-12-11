@@ -188,6 +188,7 @@ struct ParseFacts {
     recency: HashMap<(i64, i64), i64>,
     newest_complete: HashMap<i64, Option<i64>>,
     kinds: HashMap<(i64, i64), HashMap<String, Option<SessionKind>>>,
+    chatgpt_starts: HashMap<(i64, i64, String), Option<Timestamp>>,
 }
 
 impl ParseFacts {
@@ -445,10 +446,10 @@ impl<'c> CompositionWork<'_, 'c> {
             whole_sessions.insert(self.ids.session(stated)?);
         }
         let mut message_ids = BTreeMap::<String, WithContentPlace<()>>::new();
-        let mut withdrawn = BTreeSet::<(String, i64, i64)>::new();
+        let mut withdrawn = BTreeSet::<(String, i64, i64, String)>::new();
         for (message, change) in messages {
-            for (input_pk, chain) in change.withdrawn {
-                withdrawn.insert((message.clone(), input_pk, chain));
+            for (input_pk, chain, session) in change.withdrawn {
+                withdrawn.insert((message.clone(), input_pk, chain, session));
             }
             // A stated ID is shown as itself or, for a copy's statement of
             // it, under the ID it has in the session that records the copy.

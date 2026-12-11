@@ -387,6 +387,12 @@ store's module documentation, not of this page.
   transaction; a chain that grows commits record by record, each record whole
   and together with the length it advances. A session is never shown half
   through one parse and half through its replacement.
+- **Replacement follows the changed statements.** The writer compares events
+  against the same chain's saved statements before looking at competing
+  claims. When session facts and links agree and a session has no aliases,
+  links or competing message claims, only its changed messages and events
+  need composition. Its summary folds still restart at the first row.
+  Changes to capture counts invalidate capture diagnostics on their own.
 
 ### Parsers
 
@@ -753,10 +759,12 @@ What a change costs:
 |---|---|---|
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
-| a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first; a stored group is never converted in place | the other groups serve; replies name what is missing |
+| a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are ordinarily emptied and recomputed, newest first | the other groups serve; replies name what is missing |
 | the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
+
+The ChatGPT statement-key transition recognizes the exact previous parse layout and expands the key of its alternate message statements in one transaction. It preserves the other tables and queues ordinary catch-up for ChatGPT exports and multiplexed chains that recorded ChatGPT sessions.
 
 Every group but `base` and `capture_facts` depends on `parse`, so a changed
 `parse` group would leave only rows computed again from inputs.db, at the
@@ -784,6 +792,12 @@ required rate. For example, 150 GB in ten minutes requires 250 MB/s.
 Time the daemon from an empty index until the expected messages are visible
 and search and session summaries have drained. Recent sessions and incoming
 live work stay readable during the rebuild.
+
+For parser changes that invalidate a substantial population, compare ordinary
+replacement from a complete predecessor index against fresh construction
+over the same originals. Check stable rows, source ranges, search and
+summaries. Report the measured costs of composing, committing and copying
+the log separately, with the population and limits of the comparison.
 
 The [benchmarks](testing.md#benchmarks) exercise both paths. Report CPU
 seconds per logical input GB, physical reads and writes per input byte on

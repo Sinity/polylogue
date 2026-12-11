@@ -347,13 +347,75 @@ pub fn triage_score(s: &str) -> String {
     )
 }
 
+/// A listed copy (`p`) can reach the canonical row (`m`) when the
+/// recorded parent owns it, states it, or itself has an exact copy from
+/// its owner.
+macro_rules! listed_copy_evidence {
+    () => {
+        "(m.session_pk=(SELECT pk FROM session WHERE id=p.parent_id)
+          OR (m.stated_session=p.parent_id AND m.stated_id IS NULL)
+          OR EXISTS(SELECT 1 FROM message_other_parse o
+                    WHERE o.message_pk=m.pk AND o.message_id=p.message_id AND o.session_id=p.parent_id)
+          OR EXISTS(SELECT 1 FROM shared_prefix_message prior JOIN session owner ON owner.pk=m.session_pk
+                    WHERE prior.child_id=p.parent_id AND prior.parent_id=owner.id
+                      AND prior.message_id=p.message_id))"
+    };
+}
+pub(crate) use listed_copy_evidence;
+
 /// The message population of the reader's recorded parent prefixes, including own rows.
 /// Limits compare the position of a branch point in the composed ancestry rather
 /// than treating an ancestor's entire history as inherited.
 pub fn parent_prefix_messages(s: &str) -> String {
+    let listed = listed_copy_evidence!();
+    let own = own_messages("m", None);
     format!(
-        "WITH RECURSIVE ancestors(pk,id,depth,path,child_id,point,copied) AS (SELECT {s}.pk,{s}.id,0,'/'||{s}.pk||'/',NULL,NULL,0 UNION ALL SELECT p.pk,p.id,a.depth+1,a.path||p.pk||'/',a.id,l.branch_point,(EXISTS(SELECT 1 FROM shared_prefix pc WHERE pc.child_id=a.id AND pc.parent_id=p.id AND pc.explicit_members=1) OR l.copies_prefix=1 AND l.branch_point IS NULL) FROM ancestors a JOIN session_prefix l ON l.child_id=a.id JOIN session p ON p.id=l.parent_id AND p.has_transcript=1 WHERE a.copied=0 AND instr(a.path,'/'||p.pk||'/')=0 AND (l.branch_point IS NULL OR (SELECT count(*) FROM session_prefix conflicting WHERE conflicting.child_id=a.id AND conflicting.branch_point IS NOT NULL)=1)), candidates AS (SELECT a.*,m.pk AS message_pk,m.id AS message_id,m.session_order FROM ancestors a JOIN message m ON m.session_pk=a.pk WHERE {}) SELECT DISTINCT c.message_pk FROM candidates c WHERE c.depth=0 OR NOT EXISTS(SELECT 1 FROM ancestors edge WHERE edge.depth>0 AND instr(c.path,edge.path)=1 AND ((edge.copied=1 AND NOT(EXISTS(SELECT 1 FROM shared_prefix_message pm WHERE pm.child_id=edge.child_id AND pm.parent_id=edge.id AND pm.message_id=c.message_id) OR EXISTS(SELECT 1 FROM message_parse ms JOIN shared_prefix pc ON pc.input_pk=ms.input_pk AND pc.chain=ms.chain AND pc.explicit_members=0 WHERE ms.message_id=(SELECT id FROM message WHERE pk=c.message_pk) AND pc.child_id=edge.child_id AND pc.parent_id=edge.id AND NOT EXISTS(SELECT 1 FROM shared_prefix explicit WHERE explicit.child_id=pc.child_id AND explicit.parent_id=pc.parent_id AND explicit.input_pk=pc.input_pk AND explicit.chain=pc.chain AND explicit.explicit_members=1)))) OR (edge.copied=0 AND NOT EXISTS(SELECT 1 FROM candidates point WHERE point.message_id=edge.point AND instr(point.path,edge.path)=1 AND (c.depth>point.depth OR c.depth=point.depth AND (c.session_order,c.message_id)<=(point.session_order,point.message_id))))))",
-        own_messages("m", None)
+        "WITH RECURSIVE ancestors(pk,id,depth,path,child_id,point,copied) AS (
+           SELECT {s}.pk,{s}.id,0,'/'||{s}.pk||'/',NULL,NULL,0
+           UNION ALL
+           SELECT p.pk,p.id,a.depth+1,a.path||p.pk||'/',a.id,l.branch_point,
+                  (EXISTS(SELECT 1 FROM shared_prefix pc WHERE pc.child_id=a.id
+                          AND pc.parent_id=p.id AND pc.explicit_members=1)
+                   OR l.copies_prefix=1 AND l.branch_point IS NULL)
+           FROM ancestors a JOIN session_prefix l ON l.child_id=a.id
+           JOIN session p ON p.id=l.parent_id AND p.has_transcript=1
+           WHERE a.copied=0 AND instr(a.path,'/'||p.pk||'/')=0
+             AND (l.branch_point IS NULL OR (SELECT count(*) FROM session_prefix conflicting
+                   WHERE conflicting.child_id=a.id AND conflicting.branch_point IS NOT NULL)=1)),
+         candidates AS (
+           SELECT a.*,m.pk AS message_pk,m.id AS message_id,m.session_order
+           FROM ancestors a JOIN message m ON m.session_pk=a.pk WHERE {own}
+           UNION ALL
+           SELECT a.*,m.pk,m.id,m.session_order
+           FROM ancestors a JOIN shared_prefix_message p ON p.child_id=a.child_id AND p.parent_id=a.id
+           JOIN message m ON m.id=p.message_id
+           WHERE a.copied=1 AND m.session_pk<>a.pk AND m.duplicate_of IS NULL AND {listed}
+           UNION ALL
+           SELECT a.*,m.pk,m.id,m.session_order FROM ancestors a
+           JOIN message m ON m.stated_session=a.id AND m.stated_id IS NULL
+           WHERE a.depth=0 AND a.id LIKE 'chatgpt:%' AND m.session_pk<>a.pk AND m.duplicate_of IS NULL
+           UNION ALL
+           SELECT a.*,m.pk,m.id,m.session_order FROM ancestors a
+           JOIN message_other_parse o ON o.session_id=a.id JOIN message m ON m.pk=o.message_pk
+           WHERE a.depth=0 AND a.id LIKE 'chatgpt:%' AND o.message_id=m.id
+             AND m.session_pk<>a.pk AND m.duplicate_of IS NULL)
+         SELECT DISTINCT c.message_pk FROM candidates c
+         WHERE c.depth=0 OR NOT EXISTS(
+           SELECT 1 FROM ancestors edge WHERE edge.depth>0 AND instr(c.path,edge.path)=1
+           AND ((edge.copied=1 AND NOT(
+             EXISTS(SELECT 1 FROM shared_prefix_message p WHERE p.child_id=edge.child_id
+                    AND p.parent_id=edge.id AND p.message_id=c.message_id)
+             OR EXISTS(SELECT 1 FROM message_parse ms
+                       JOIN shared_prefix pc ON pc.input_pk=ms.input_pk AND pc.chain=ms.chain
+                         AND pc.explicit_members=0
+                       WHERE ms.message_id=c.message_id AND pc.child_id=edge.child_id AND pc.parent_id=edge.id
+                         AND NOT EXISTS(SELECT 1 FROM shared_prefix explicit WHERE explicit.child_id=pc.child_id
+                           AND explicit.parent_id=pc.parent_id AND explicit.input_pk=pc.input_pk
+                           AND explicit.chain=pc.chain AND explicit.explicit_members=1))))
+           OR (edge.copied=0 AND NOT EXISTS(
+             SELECT 1 FROM candidates point WHERE point.message_id=edge.point AND instr(point.path,edge.path)=1
+               AND (c.depth>point.depth OR c.depth=point.depth
+                    AND (c.session_order,c.message_id)<=(point.session_order,point.message_id))))))"
     )
 }
 pub fn cost_with_parents(s: &str) -> String {

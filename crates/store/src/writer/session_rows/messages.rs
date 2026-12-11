@@ -17,6 +17,16 @@ use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
 
+/// ChatGPT exports and capture streams can state one native node in
+/// several conversations in the same chain.
+fn statement_session<'a>(id: &str, session: &'a str) -> &'a str {
+    if id.starts_with("chatgpt:") {
+        session
+    } else {
+        ""
+    }
+}
+
 /// What a message's row shows besides the statement it carries.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ShownMessage {
@@ -80,8 +90,20 @@ impl MessageStatement {
         self.input_pk == input_pk && self.chain == chain
     }
 
-    pub(crate) fn key(&self) -> (String, i64, i64) {
-        (self.id.clone(), self.input_pk, self.chain)
+    fn session_key(&self) -> (String, String) {
+        (
+            self.id.clone(),
+            statement_session(&self.id, &self.session).to_owned(),
+        )
+    }
+
+    pub(super) fn key(&self) -> (String, i64, i64, String) {
+        (
+            self.id.clone(),
+            self.input_pk,
+            self.chain,
+            self.session.clone(),
+        )
     }
 
     pub(crate) fn place(&self) -> (i64, i64) {
@@ -274,11 +296,10 @@ impl Stated {
     /// The statement `chain` of `input_pk` makes. While a changed
     /// statement waits beside the row that still carries the one it
     /// replaces, it is the one beside.
-    pub(crate) fn of(&self, input_pk: i64, chain: i64) -> Option<&MessageStatement> {
-        let mut own = self
-            .statements
-            .iter()
-            .filter(|held| held.of(input_pk, chain));
+    fn of(&self, input_pk: i64, chain: i64, session: &str) -> Option<&MessageStatement> {
+        let mut own = self.statements.iter().filter(|held| {
+            held.of(input_pk, chain) && (session.is_empty() || held.session == session)
+        });
         let first = own.next()?;
         Some(match own.next() {
             Some(second) if first.row().is_some() => second,
@@ -476,7 +497,15 @@ pub(crate) fn one(
     chain: i64,
     id: &str,
 ) -> Result<Option<MessageStatement>> {
-    Ok(stated(conn, id)?.of(input_pk, chain).cloned())
+    let found = stated(conn, id)?;
+    if id.starts_with("chatgpt:") {
+        // A source lookup for the shown message uses its main route's
+        // stated conversation, even when another conversation owns it.
+        if let Some(main) = found.statements.iter().find(|held| held.row().is_some()) {
+            return Ok(found.of(input_pk, chain, &main.session).cloned());
+        }
+    }
+    Ok(found.of(input_pk, chain, "").cloned())
 }
 
 /// The texts a statement's text blocks hold, in block order, whatever its
@@ -507,7 +536,7 @@ fn stated_parents(
     let mut read = BTreeSet::new();
     for held in stated(tx, id)?.statements {
         // Statements of one version state the same parent.
-        if !read.insert(held.hash.clone()) || ids.session(&held.session)? != session {
+        if ids.session(&held.session)? != session || !read.insert(held.hash.clone()) {
             continue;
         }
         let (message, _) = crate::encoding::read_message_fields(reader.bytes(tx, held.stored)?)?;
@@ -518,6 +547,30 @@ fn stated_parents(
         }
     }
     Ok(parents)
+}
+
+impl ParseFacts {
+    fn chatgpt_start(
+        &mut self,
+        tx: &Connection,
+        held: &MessageStatement,
+    ) -> Result<Option<Timestamp>> {
+        let key = (held.input_pk, held.chain, held.session.clone());
+        if let Some(&start) = self.chatgpt_starts.get(&key) {
+            return Ok(start);
+        }
+        let record: Option<String> = tx.scalar_optional(
+            "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
+            params![held.input_pk, held.chain, held.session],
+        )?;
+        let start = record
+            .map(|record| serde_json::from_str::<Session>(&record))
+            .transpose()?
+            .filter(|session| session.started_quality == polylogue_model::TimeQuality::Intrinsic)
+            .and_then(|session| session.started);
+        self.chatgpt_starts.insert(key, start);
+        Ok(start)
+    }
 }
 
 /// For a statement of an export, the newest message time its export
@@ -556,7 +609,7 @@ pub(super) fn put_beside(
              content_name,content_group,content_start,content_length,text_keys,block_shape,message_pk,
              blocks_hash)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
-         ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
+         ON CONFLICT(input_pk,chain,message_id,session_id) DO UPDATE SET
              source_start=excluded.source_start,source_length=excluded.source_length,
              position=excluded.position,record_position=excluded.record_position,
              order_time=excluded.order_time,at=excluded.at,route=excluded.route,
@@ -597,9 +650,9 @@ pub(super) fn put_beside(
 
 pub(super) fn take_from_beside(tx: &Connection, held: &MessageStatement) -> Result<()> {
     tx.prepare_cached(
-        "DELETE FROM message_other_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+        "DELETE FROM message_other_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3 AND session_id=?4",
     )?
-    .execute(params![held.input_pk, held.chain, held.id])?;
+    .execute(params![held.input_pk, held.chain, held.id, held.session])?;
     Ok(())
 }
 
@@ -610,10 +663,10 @@ pub(super) fn set_beside(
     message_pk: Option<i64>,
 ) -> Result<()> {
     tx.prepare_cached(
-        "UPDATE message_other_parse SET message_pk=?4
-         WHERE input_pk=?1 AND chain=?2 AND message_id=?3 AND message_pk IS NOT ?4",
+        "UPDATE message_other_parse SET message_pk=?5
+         WHERE input_pk=?1 AND chain=?2 AND message_id=?3 AND session_id=?4 AND message_pk IS NOT ?5",
     )?
-    .execute(params![held.input_pk, held.chain, held.id, message_pk])?;
+    .execute(params![held.input_pk, held.chain, held.id, held.session, message_pk])?;
     Ok(())
 }
 
@@ -624,10 +677,16 @@ fn set_order_time(tx: &Connection, held: &MessageStatement, order_time: Option<i
             .execute(params![row.pk, order_time])?,
         _ => tx
             .prepare_cached(
-                "UPDATE message_other_parse SET order_time=?4
-                 WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+                "UPDATE message_other_parse SET order_time=?5
+                 WHERE input_pk=?1 AND chain=?2 AND message_id=?3 AND session_id=?4",
             )?
-            .execute(params![held.input_pk, held.chain, held.id, order_time])?,
+            .execute(params![
+                held.input_pk,
+                held.chain,
+                held.id,
+                held.session,
+                order_time
+            ])?,
     };
     Ok(())
 }
@@ -641,7 +700,7 @@ pub(crate) struct ChangedMessage {
     /// Chains whose statement of it is withdrawn while it still sits on the
     /// message's row: composition hands the row to another statement or
     /// removes it.
-    pub withdrawn: Vec<(i64, i64)>,
+    pub withdrawn: Vec<(i64, i64, String)>,
 }
 
 /// A chain whose parse is being replaced: what the parse before it named
@@ -658,7 +717,7 @@ pub(crate) struct Restated {
     /// parse says otherwise is judged from its last statement of each,
     /// once the replacement has made them all: a chain that restates
     /// whole conversations states a message many times on its way there.
-    pub messages: HashMap<String, Option<Said>>,
+    pub messages: HashMap<(String, String), Option<Said>>,
     pub events: HashMap<String, Option<Said>>,
 }
 
@@ -712,7 +771,7 @@ pub(super) fn withdraw(
             .entry(held.id.clone())
             .or_default()
             .withdrawn
-            .push((held.input_pk, held.chain)),
+            .push((held.input_pk, held.chain, held.session.clone())),
         _ => take_from_beside(tx, held)?,
     }
     tx.prepare_cached(
@@ -735,7 +794,7 @@ pub(in crate::writer) fn withdraw_unrestated(
 ) -> Result<bool> {
     let mut differ = false;
     for held in of_chain(tx, input_pk, chain)? {
-        match restated.messages.get(&held.id) {
+        match restated.messages.get(&held.session_key()) {
             None => {
                 withdraw(tx, &held, touched)?;
                 differ = true;
@@ -1017,13 +1076,28 @@ pub(in crate::writer) fn read(
     }
     let places = message_places(step)?;
     let restates = step.repeats_whole_conversations;
-    // A message ID the step states more than once is one statement: a
+    // A statement the step makes more than once is reduced to one: a
     // chain that restates whole conversations keeps its last, any other
     // its first. Statements of one version that each select some of its
     // blocks (a bundle's partial views) are taken in turn and merged.
-    let mut by_id = BTreeMap::<&polylogue_model::MessageId, Vec<usize>>::new();
+    let mut by_id = BTreeMap::<(&polylogue_model::MessageId, &str), Vec<usize>>::new();
+    let ids: Vec<String> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| row.message.id.to_string())
+        .collect();
+    let sessions: Vec<String> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| row.message.session.to_string())
+        .collect();
     for (i, row) in step.output.messages.iter().enumerate() {
-        by_id.entry(&row.message.id).or_default().push(i);
+        by_id
+            .entry((&row.message.id, statement_session(&ids[i], &sessions[i])))
+            .or_default()
+            .push(i);
     }
     let mut taken = Vec::with_capacity(by_id.len());
     for of_id in by_id.values() {
@@ -1043,13 +1117,12 @@ pub(in crate::writer) fn read(
         }
     }
     taken.sort_unstable();
-    let ids: Vec<String> = step
-        .output
-        .messages
-        .iter()
-        .map(|row| row.message.id.to_string())
+    let distinct: Vec<&str> = by_id
+        .values()
+        .map(|of_id| ids[of_id[0]].as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let distinct: Vec<&str> = by_id.values().map(|of_id| ids[of_id[0]].as_str()).collect();
     // What is stored under the step's IDs, read once; an ID the step takes
     // a second time is read again, after its first statement is written.
     let mut stored = stated_each(tx, &distinct)?;
@@ -1063,7 +1136,13 @@ pub(in crate::writer) fn read(
     let own_of = |stored: &HashMap<String, Stated>, i: usize| {
         stored
             .get(&ids[i])
-            .and_then(|found| found.of(chain.input_pk, chain.chain))
+            .and_then(|found| {
+                found.of(
+                    chain.input_pk,
+                    chain.chain,
+                    statement_session(&ids[i], &sessions[i]),
+                )
+            })
             .cloned()
     };
     let mut keeps = vec![false; ids.len()];
@@ -1076,9 +1155,9 @@ pub(in crate::writer) fn read(
             !replacing
                 || touched.replaced[&(chain.input_pk, chain.chain)]
                     .messages
-                    .contains_key(&own.id)
+                    .contains_key(&own.session_key())
         });
-        keeps[i] = once.insert(&ids[i])
+        keeps[i] = once.insert((&ids[i], statement_session(&ids[i], &sessions[i])))
             && !own.is_some_and(|own| {
                 if restates {
                     offset < own.start
@@ -1138,7 +1217,11 @@ pub(in crate::writer) fn read(
             standing.retain(|held| {
                 !(matches!(held.kept, Kept::OnRow(_))
                     && touched.messages.get(&held.id).is_some_and(|change| {
-                        change.withdrawn.contains(&(chain.input_pk, chain.chain))
+                        change.withdrawn.contains(&(
+                            chain.input_pk,
+                            chain.chain,
+                            held.session.clone(),
+                        ))
                     }))
             });
             chain_statements = Some(standing);
@@ -1151,7 +1234,7 @@ pub(in crate::writer) fn read(
                 || (replacing
                     && !touched.replaced[&(chain.input_pk, chain.chain)]
                         .messages
-                        .contains_key(&held.id))
+                        .contains_key(&held.session_key()))
             {
                 continue;
             }
@@ -1193,7 +1276,9 @@ pub(in crate::writer) fn read(
                     // is written from below: it takes the time too.
                     if let Some(found) = stored.get_mut(&held.id) {
                         for stated in &mut found.statements {
-                            if stated.of(chain.input_pk, chain.chain) {
+                            if stated.of(chain.input_pk, chain.chain)
+                                && stated.session == held.session
+                            {
                                 stated.order_time = time;
                             }
                         }
@@ -1217,7 +1302,11 @@ pub(in crate::writer) fn read(
             continue;
         }
         if let Some(found) = stored.get(&ids[i]) {
-            let own = found.of(chain.input_pk, chain.chain);
+            let own = found.of(
+                chain.input_pk,
+                chain.chain,
+                statement_session(&ids[i], &sessions[i]),
+            );
             if let Some(own) = own
                 && same_bytes(tx, &mut reader, step, i, own, true, &mut decoded)?
             {
@@ -1317,6 +1406,13 @@ pub(in crate::writer) fn write(
     let mut sessions = BTreeMap::<String, i64>::new();
     let mut new_messages = Vec::new();
     let mut met = std::collections::HashSet::new();
+    let mut first = std::collections::HashSet::new();
+    let mut repeated = std::collections::HashSet::new();
+    for &i in &written {
+        if !first.insert(ids[i].as_str()) {
+            repeated.insert(ids[i].as_str());
+        }
+    }
     for &i in &taken {
         let row = &step.output.messages[i];
         let prepared = &step.prepared.messages[i];
@@ -1326,14 +1422,16 @@ pub(in crate::writer) fn write(
         } else {
             stated(tx, id)?
         };
-        let own = found.of(chain.input_pk, chain.chain);
+        let session = row.message.session.to_string();
+        let own = found.of(chain.input_pk, chain.chain, statement_session(id, &session));
         // The message is more than this chain's appended statement of it:
         // another chain states it, a row under its ID carries another
         // message's statement, or its session's names are a copy's.
-        let more_than_an_append = found
-            .statements
-            .iter()
-            .any(|other| !other.of(chain.input_pk, chain.chain))
+        let more_than_an_append = repeated.contains(id.as_str())
+            || found
+                .statements
+                .iter()
+                .any(|other| !other.of(chain.input_pk, chain.chain) || own.is_none())
             || found.shown.as_ref().is_some_and(|row| {
                 !found
                     .statements
@@ -1350,7 +1448,7 @@ pub(in crate::writer) fn write(
                     && (!replacing
                         || touched.replaced[&(chain.input_pk, chain.chain)]
                             .messages
-                            .contains_key(&own.id)) =>
+                            .contains_key(&own.session_key())) =>
             {
                 let previous = parses::read_known_parse(
                     tx,
@@ -1384,7 +1482,7 @@ pub(in crate::writer) fn write(
                 .get_mut(&(chain.input_pk, chain.chain))
                 .expect("a replacement")
                 .messages
-                .entry(id.clone())
+                .entry((id.clone(), statement_session(id, &session).to_owned()))
                 .or_insert_with(|| own.map(MessageStatement::said));
         }
         // A merge is a new value: its content and texts are prepared here.
@@ -1456,7 +1554,7 @@ pub(in crate::writer) fn write(
             input: chain.input.to_owned(),
             chain: chain.chain,
             id: id.clone(),
-            session: row.message.session.to_string(),
+            session,
             position: kept_place.map_or(places[i].0, |own| own.position),
             record_position: kept_place.map_or(places[i].1, |own| own.record_position),
             order_time: kept_place.map_or(order_times[i], |own| own.order_time),
@@ -1505,7 +1603,11 @@ pub(in crate::writer) fn write(
                         .entry(id.clone())
                         .or_default()
                         .withdrawn
-                        .push((chain.input_pk, chain.chain));
+                        .push((chain.input_pk, chain.chain, own.session.clone()));
+                } else if own.session != held.session {
+                    // Other origins let a later statement change the session
+                    // a chain names for this ID.
+                    take_from_beside(tx, own)?;
                 }
                 put_beside(
                     tx,
@@ -1683,7 +1785,7 @@ impl<'c> CompositionWork<'_, 'c> {
     pub(super) fn compose_message(
         &mut self,
         shown: &str,
-        withdrawn: &mut BTreeSet<(String, i64, i64)>,
+        withdrawn: &mut BTreeSet<(String, i64, i64, String)>,
     ) -> Result<Vec<String>> {
         let tx = self.context.tx;
         // The statements that stand, and the rows that carry one of the
@@ -1772,14 +1874,20 @@ impl<'c> CompositionWork<'_, 'c> {
                 held.content_named && self.facts.newer_complete(tx, held.input_pk, held.chain)?;
         }
         candidates.retain(|&i| !retracted[i]);
-        // One chain can state a message twice under two IDs (a copy's and
-        // the session's own): the stated ID orders those.
+        // One chain can state a message under two IDs or in two sessions.
         candidates.sort_by(|&a, &b| {
-            (&standing[a].input, standing[a].chain, &standing[a].id).cmp(&(
-                &standing[b].input,
-                standing[b].chain,
-                &standing[b].id,
-            ))
+            (
+                &standing[a].input,
+                standing[a].chain,
+                &standing[a].id,
+                &standing[a].session,
+            )
+                .cmp(&(
+                    &standing[b].input,
+                    standing[b].chain,
+                    &standing[b].id,
+                    &standing[b].session,
+                ))
         });
         let mut shown_row = None;
         let mut main = None;
@@ -1825,6 +1933,7 @@ impl<'c> CompositionWork<'_, 'c> {
         row: Option<ShownMessage>,
     ) -> Result<(i64, usize, String)> {
         let tx = self.context.tx;
+        let mut owner = None;
         let (main, groups, mut value) = if let [only] = members {
             (
                 *only,
@@ -1854,6 +1963,14 @@ impl<'c> CompositionWork<'_, 'c> {
                     MessageCandidate::Sparse(self.value(held, &keys[i], standing, keys)?)
                 };
                 candidates.push(candidate);
+            }
+            if id.starts_with("chatgpt:") && sessions.iter().any(|session| session != &sessions[0])
+            {
+                let times = candidates.iter().map(|candidate| match candidate {
+                    MessageCandidate::Fields(message, _) => message,
+                    MessageCandidate::Sparse(value) => &value.message,
+                });
+                owner = self.chatgpt_owner(id, standing, members, &sessions, times)?;
             }
             let mut composed = {
                 let inputs: Vec<_> = members
@@ -1889,6 +2006,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 let known = &mut self.stated_parents;
                 compose::message(
                     &inputs,
+                    owner.as_deref(),
                     |n| Ok(kinds[n].is_some_and(|kind| kind != SessionKind::Compaction)),
                     |n| {
                         let Some(parent) = &inputs[n].message.parent else {
@@ -1938,7 +2056,10 @@ impl<'c> CompositionWork<'_, 'c> {
             (main, groups, value)
         };
         let held = &standing[main];
-        let session = self.ids.session(&held.session)?;
+        let session = match &owner {
+            Some(owner) => owner.clone(),
+            None => self.ids.session(&held.session)?,
+        };
         let session_pk = self.session_row(&session)?;
         // A copy's message is shown in its session, under its name there.
         value.message.id = MessageId::parse(id).map_err(StoreError::invalid)?;
@@ -2134,6 +2255,60 @@ impl<'c> CompositionWork<'_, 'c> {
             self.written += 1;
         }
         Ok((pk, main, session))
+    }
+
+    /// Rule out a conversation when all its statements place the node
+    /// before its recorded start, or a copy observation names another
+    /// remaining candidate as its parent. Only use a unique remaining
+    /// candidate. Chronology alone establishes no session link.
+    fn chatgpt_owner<'b>(
+        &mut self,
+        id: &str,
+        standing: &[MessageStatement],
+        members: &[usize],
+        sessions: &[String],
+        messages: impl Iterator<Item = &'b Message>,
+    ) -> Result<Option<String>> {
+        let tx = self.context.tx;
+        let mut possible = BTreeMap::new();
+        for ((&i, session), message) in members.iter().zip(sessions).zip(messages) {
+            let start = self.facts.chatgpt_start(tx, &standing[i])?;
+            let accuracy = message.time_accuracy();
+            let before = message.at.zip(start).is_some_and(|(at, start)| {
+                use polylogue_model::{Precision, TimeQuality};
+                accuracy.quality == TimeQuality::Intrinsic
+                    && match accuracy.precision {
+                        Some(Precision::Instant) => at < start,
+                        Some(Precision::Second) => at.unix_ns() + 1_000_000_000 <= start.unix_ns(),
+                        _ => accuracy.until.is_some_and(|until| until <= start),
+                    }
+            });
+            *possible.entry(session.as_str()).or_insert(false) |= !before;
+        }
+        let eligible = |session: &str| possible.get(session) == Some(&true);
+        let mut copies = BTreeMap::<String, BTreeSet<String>>::new();
+        for copy in tx
+            .prepare_cached(
+                "SELECT DISTINCT child_id, parent_id FROM shared_prefix_message WHERE message_id=?1",
+            )?
+            .query_map([id], |row| <(String, String)>::try_from(row))?
+        {
+            let (child, parent) = copy?;
+            if eligible(&child) && eligible(&parent) {
+                copies.entry(child).or_default().insert(parent);
+            }
+        }
+        let mut owners = possible
+            .iter()
+            .filter(|(session, eligible)| {
+                **eligible
+                    && copies
+                        .get(**session)
+                        .is_none_or(|parents| parents.len() != 1)
+            })
+            .map(|(&session, _)| session);
+        let owner = owners.next().filter(|_| owners.next().is_none());
+        Ok(owner.map(str::to_owned))
     }
 
     /// What is computed from a composed message and so computed again with

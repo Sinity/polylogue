@@ -102,6 +102,7 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 /// parses.
 pub(super) fn message(
     parses: &[ComposeMessageParse<'_>],
+    owner: Option<&str>,
     mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
     mut parent_resolves: impl FnMut(usize) -> crate::Result<bool>,
     mut same_texts: impl FnMut(usize, usize) -> crate::Result<bool>,
@@ -129,6 +130,7 @@ pub(super) fn message(
         }
     }
     let shown = &parses[main];
+    let parent_session = owner.unwrap_or(shown.session);
     let mut eligible = Vec::with_capacity(parses.len());
     let mut parent_eligible = Vec::with_capacity(parses.len());
     for (n, parse) in parses.iter().enumerate() {
@@ -140,8 +142,7 @@ pub(super) fn message(
         // when the parent resolves in a session that states the message, so
         // a path that runs through this row from that session finds it.
         parent_eligible.push(
-            n == main
-                || parse.session == shown.session
+            parse.session == parent_session
                 || (agrees && FieldGroup::Parent.present(parse.message) && parent_resolves(n)?),
         );
     }
@@ -172,18 +173,25 @@ pub(super) fn message(
             })
             .min_by_key(|&n| field_order(&parses[n], group))
     };
-    let parent_from = parent(parses, &parent_eligible, shown.session, parents_of)?;
+    let parent_from = parent(parses, &parent_eligible, parent_session, parents_of)?;
     let mut message = parses[main].message.clone();
+    if owner.is_some() {
+        message.parent = None;
+        if let Some(from) = parent_from {
+            message.parent.clone_from(&parses[from].message.parent);
+        }
+    }
     let mut groups = Vec::new();
     for &group in FieldGroup::ALL {
         if group == FieldGroup::Content {
             continue;
         }
-        let winner = match group {
+        let Some(winner) = (match group {
             FieldGroup::Parent => parent_from,
             _ => best(group),
-        }
-        .expect("the main parse is always allowed");
+        }) else {
+            continue;
+        };
         if winner != main && group.present(parses[winner].message) {
             group.take(&mut message, parses[winner].message);
             groups.push((group, winner));

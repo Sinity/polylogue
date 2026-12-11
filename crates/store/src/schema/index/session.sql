@@ -214,7 +214,7 @@ CREATE TABLE message_other_parse (
   text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
   block_shape       ANY NOT NULL DEFAULT 0,
   message_pk        INTEGER REFERENCES message(pk),
-  PRIMARY KEY (input_pk, chain, message_id)
+  PRIMARY KEY (input_pk, chain, message_id, session_id)
 ) STRICT;
 CREATE INDEX message_other_parse_id ON message_other_parse(message_id);
 CREATE INDEX message_other_parse_message ON message_other_parse(message_pk) WHERE message_pk IS NOT NULL;

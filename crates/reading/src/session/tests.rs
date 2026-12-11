@@ -75,6 +75,7 @@ fn transcript_and_store_compose_the_same_copied_prefix() {
         start: 0,
         end: reader.item_state(&id).unwrap().unwrap().entries as usize,
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     });
     let mut actual = Vec::new();

@@ -20,6 +20,8 @@ use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 6);
+pub const EXPORT_PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("chatgpt-export", 1);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -434,10 +436,9 @@ fn conversation_with_sessions(
         }
     }
     rows.sort_by_key(|row| (row.0, row.1));
-    // Messages an earlier conversation holds are that conversation's: this
-    // one is a branch of it. It keeps only its own tail and a fork link at
-    // the last message they share.
-    let mut branch: Option<(polylogue_model::SessionId, Message)> = None;
+    // Retain the package's copy observations as well as every conversation's
+    // statement. A copied node still has its own bytes and parent in this graph.
+    let mut branch = None;
     for (position, (_, _, message)) in rows.into_iter().enumerate() {
         let native = message.id.native().as_str().to_owned();
         match first_sessions.claim_native_id(&native, &sid)? {
@@ -461,10 +462,11 @@ fn conversation_with_sessions(
                     source: None,
                     position: [0, position as u64],
                 });
-                branch = Some((first_session, message));
+                branch = Some((first_session, message.id.clone()));
             }
-            _ => sink.push_message(polylogue_model::IdKind::Native, message),
+            _ => {}
         }
+        sink.push_message(polylogue_model::IdKind::Native, message);
     }
     if let Some((parent, at)) = branch {
         sink.out.links.push(Link {
@@ -473,7 +475,7 @@ fn conversation_with_sessions(
             reason: None,
             parent,
             child: sid.clone(),
-            branch_point: Some(at.id),
+            branch_point: Some(at),
             call_id: None,
             evidence: "message IDs repeated from the parent conversation".into(),
         });

@@ -1,10 +1,9 @@
 //! The index's table groups. Each group's identity is its normalized SQL and
 //! its rule version, kept in meta `group_versions`. Opening compares them
 //! and drops and recreates a group whose identity differs, with the groups
-//! that depend on it, queueing their recompute in meta `recompute_queue`;
-//! a changed `base` or `parse` group starts an empty index instead.
-//! A stored index is never converted in place: what a group holds is
-//! computed again from the archive.
+//! that depend on it, queueing their recompute in meta `recompute_queue`.
+//! A changed `base` or `parse` group starts an empty index unless its exact
+//! previous layout has a scoped migration.
 //!
 //! The session rows are in the `parse` group: the row of a message or event
 //! holds the statement it is shown from, so the rows cannot be made again
@@ -25,7 +24,7 @@ pub const BASE_VERSION: u32 = 1;
 /// the layout of parse rows and content groups, and how session rows are
 /// composed from them. A parser change for one origin moves that origin's
 /// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 8;
+pub const PARSE_ROWS_VERSION: u32 = 9;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/active_path.rs`: what a session's active path read outside its rows.
@@ -200,6 +199,15 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     if stored.get(base.name) != Some(&identity(base)) {
         return Ok(GroupCheck::StartEmpty);
     }
+    let parse = group("parse");
+    if parse.rule == 9 && stored.get(parse.name) == Some(&before_chatgpt_statements()) {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        expand_message_statement_key(&tx, parse)?;
+        stored.insert(parse.name.to_owned(), identity(parse));
+        crate::meta_set(&tx, GROUP_VERSIONS, serde_json::to_string(&stored)?)?;
+        tx.commit()?;
+    }
     if GROUPS
         .iter()
         .all(|g| stored.get(g.name) == Some(&identity(g)))
@@ -262,6 +270,59 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     } else {
         GroupCheck::Recompute(recompute)
     })
+}
+
+/// The installed predecessor's exact parse group. This transition preserves
+/// statements and their row keys and changes composition only for ChatGPT.
+pub(super) fn before_chatgpt_statements() -> GroupIdentity {
+    identity(&Group {
+        name: "parse",
+        sql: include_str!("snapshots/25/index/parse.sql"),
+        rule: 8,
+        depends_on: &["base"],
+    })
+}
+
+fn expand_message_statement_key(conn: &Connection, parse: &Group) -> Result<()> {
+    let objects = group_objects(parse)?;
+    conn.execute_batch(
+        "DROP VIEW current_message_parse;
+         DROP VIEW message_parse;
+         ALTER TABLE message_other_parse RENAME TO old_message_other_parse;",
+    )?;
+    let sql = |name: &str| {
+        objects
+            .iter()
+            .find(|object| object.1 == name)
+            .map(|object| object.2.as_str())
+            .ok_or_else(|| crate::StoreError::internal(format!("missing schema object {name}")))
+    };
+    conn.execute_batch(sql("message_other_parse")?)?;
+    // Text holds already account for every row being transferred. Install
+    // the triggers after copying the statements and dropping the old table.
+    conn.execute_batch(
+        "INSERT INTO message_other_parse SELECT * FROM old_message_other_parse;
+         DROP TABLE old_message_other_parse;",
+    )?;
+    for (kind, name, sql) in &objects {
+        if matches!(kind.as_str(), "index" | "trigger") && name.starts_with("message_other_parse_")
+        {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.execute_batch(sql("message_parse")?)?;
+    conn.execute_batch(sql("current_message_parse")?)?;
+    // The export has its own parser version. A multiplexed input (such as
+    // a browser capture or bundle) uses the ordinary reparse sentinel only
+    // for chains whose known session statements include ChatGPT.
+    conn.execute_batch(
+        "UPDATE parse_state SET parser_version=''
+         WHERE (input_pk,chain) IN (
+           SELECT input_pk,chain FROM session_parse
+           WHERE session_id >= 'chatgpt:' AND session_id < 'chatgpt;')
+         AND input_pk IN (SELECT pk FROM input_key WHERE origin IS NOT 'chatgpt');",
+    )?;
+    Ok(())
 }
 
 fn group(name: &str) -> &'static Group {

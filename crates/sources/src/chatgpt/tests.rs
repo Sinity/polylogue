@@ -294,7 +294,7 @@ fn images_and_uploads_keep_their_file_ids() {
 }
 
 #[test]
-fn a_chat_branched_into_a_new_conversation_keeps_only_its_tail() {
+fn a_chat_branched_into_a_new_conversation_states_its_copied_messages() {
     let shared = || {
         vec![
             node("n-q", None, msg("q", "user", 1.0, text(&["question"]))),
@@ -333,6 +333,8 @@ fn a_chat_branched_into_a_new_conversation_keeps_only_its_tail() {
         [
             ("orig".into(), "q".into()),
             ("orig".into(), "a".into()),
+            ("fork".into(), "q".into()),
+            ("fork".into(), "a".into()),
             ("fork".into(), "b".into())
         ]
     );
@@ -341,7 +343,7 @@ fn a_chat_branched_into_a_new_conversation_keeps_only_its_tail() {
     assert_eq!(link.parent.native().as_str(), "orig");
     assert_eq!(link.child.native().as_str(), "fork");
     assert_eq!(link.branch_point.as_ref().unwrap().native().as_str(), "a");
-    let tail = &step.output.messages[2].message;
+    let tail = &step.output.messages[4].message;
     assert_eq!(tail.parent.as_ref().unwrap().native().as_str(), "a");
     let [copy] = &step.output.prefix_copies[..] else {
         panic!("one copied prefix")

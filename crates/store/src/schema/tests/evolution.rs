@@ -358,7 +358,17 @@ fn moved_groups(snapshot: &Snapshot) -> BTreeSet<&'static str> {
             .groups
             .iter()
             .find(|(name, _, _)| name == group.name)
-            .is_none_or(|(_, rule, _)| *rule != group.rule);
+            .is_none_or(|(_, rule, sql)| {
+                let scoped_migration = group.name == "parse"
+                    && group.rule == 9
+                    && identity(&Group {
+                        name: "parse",
+                        sql: Box::leak(sql.clone().into_boxed_str()),
+                        rule: *rule,
+                        depends_on: &[],
+                    }) == crate::schema::groups::before_chatgpt_statements();
+                *rule != group.rule && !scoped_migration
+            });
         if rule_moved || group.depends_on.iter().any(|d| moved.contains(d)) {
             moved.insert(group.name);
         }
