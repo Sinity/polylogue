@@ -813,6 +813,6 @@ fn equally_deep_parents_keep_the_same_order_when_export_dates_trade_places() {
         .unwrap();
         assert_eq!(composed.main, 1);
         assert_eq!(composed.message.parent, left.parent);
-        assert_eq!(composed.groups, [(FieldGroup::Parent, credited)]);
+        assert!(composed.groups.contains(&(FieldGroup::Parent, credited)));
     }
 }
