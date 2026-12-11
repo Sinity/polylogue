@@ -37,6 +37,12 @@ Alt-p runs `NAME recent pick` and inserts each chosen reference as one quoted sh
 
 **Drive.** `install drive` runs Google's one-time consent for read access to the operator's AI Studio prompts, through a loopback redirect, and stores the refresh token in a file readable only by the user at `$XDG_STATE_HOME/polylogue/drive/token.json`. The loopback flow uses PKCE and requests offline access. It uses the Desktop OAuth client the operator registered with Google: its ID from the setting `drive.client_id`, and its secret from `drive.client_secret`, which the code exchange and every token refresh send beside PKCE (Google treats a Desktop client's secret as not confidential, and its token endpoint asks for it). Until the ID is set it refuses with the lines that set both (`polylogue set drive.client_id ID`). The secret is kept in the token file with the refresh token. The Drive collector starts once the token exists; `install drive --remove` revokes the token and deletes the file. Failed authorization leaves no token; failed revocation keeps the existing file. Repeating installation keeps the authorized token unchanged.
 
+### macOS standalone
+
+Build the native executable with `cargo build --locked -p polylogue --bin polylogue` from the checkout. Run `target/debug/polylogue --archive DIR --listen off daemon` in the foreground. Use the same archive and runtime settings on the client. A sourced daemon ingests supported files it watches. `--no-sources` opens the archive without watching provider directories.
+
+The local socket verifies the peer's account. It serves status, lexical search and reads without attributing them to a harness or operator. Explicit imports, authored writes and controls that need process attribution are refused on this platform. TCP web access and Linux descendant observation require Linux. The NixOS deployment modules are for Linux.
+
 ## Configuration
 
 Configuration exists only where the operator's choice is genuinely open. Deployment configuration is loaded once by `main`, from the config file, then flags, then environment where meaningful, into one typed value ([architecture.md#configuration-and-clocks](architecture.md#configuration-and-clocks)). It is set through the Nix module options, the files under `$XDG_CONFIG_HOME/polylogue/`, or environment variables. Settings any author may change at run time are annotations written with `set`.
