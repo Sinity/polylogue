@@ -620,13 +620,14 @@ fn host_identity() -> Result<Identity, Error> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn host_identity() -> Result<Identity, Error> {
     let mut bytes = [0; 16];
     let timeout = libc::timespec {
         tv_sec: 1,
         tv_nsec: 0,
     };
-    // gethostuuid writes a UUID into the 16-byte output buffer.
+    // SAFETY: gethostuuid receives a writable 16-byte UUID buffer and a valid timeout.
     if unsafe { libc::gethostuuid(bytes.as_mut_ptr(), &timeout) } != 0 {
         return Err(Error::Invalid(format!(
             "cannot read the machine UUID: {}",
@@ -638,7 +639,7 @@ fn host_identity() -> Result<Identity, Error> {
         return Err(Error::Invalid("the machine UUID is empty".into()));
     }
     let mut hostname = [0_u8; 256];
-    // Darwin permits at most 255 hostname bytes, plus the terminating NUL.
+    // SAFETY: The output pointer is writable for the supplied 256-byte length.
     if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } != 0 {
         return Err(Error::Invalid(format!(
             "cannot read the hostname: {}",
