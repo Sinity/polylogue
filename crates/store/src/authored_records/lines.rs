@@ -154,15 +154,14 @@ pub(crate) fn bind(conn: &Connection, association: &LineStep, id: &str) -> Resul
 }
 
 pub(super) fn validate(receipt: &PreparedRequest) -> Result<()> {
-    if let Some(line) = &receipt.effect.line_receipts {
-        if !matches!(receipt.request.write, UserWrite::ResolveLine { .. })
+    if let Some(line) = &receipt.effect.line_receipts
+        && (!matches!(receipt.request.write, UserWrite::ResolveLine { .. })
             || !line
                 .steps
                 .keys()
-                .all(|n| contains_step(&receipt.request.write, *n))
-        {
-            return Err(StoreError::Conflict(receipt.request.id.clone()));
-        }
+                .all(|n| contains_step(&receipt.request.write, *n)))
+    {
+        return Err(StoreError::Conflict(receipt.request.id.clone()));
     }
     Ok(())
 }
