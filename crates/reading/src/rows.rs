@@ -351,7 +351,7 @@ impl Walk<'_, '_, '_, '_> {
                 Some(0),
             );
         }
-        if (self.rendering.page || options.view == View::Raw)
+        if self.rendering.page
             && let ReadTarget::Document(id) = &target
         {
             let selected = |_: &Source| Ok(false);
@@ -410,6 +410,14 @@ impl Walk<'_, '_, '_, '_> {
                     clock.now.as_millisecond(),
                     clock.day.zone(),
                 )?);
+            }
+            if options.view == View::Raw
+                && let records::SelectedRecord::Original(original) = &record
+                && let polylogue_model::bundle::Record::Document(row) = original.as_ref()
+            {
+                facts
+                    .raw
+                    .push(documents::raw_record(reader, &row.document.id)?);
             }
             if options.annotations()
                 && let records::SelectedRecord::Original(original) = &record

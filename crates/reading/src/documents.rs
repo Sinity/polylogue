@@ -118,6 +118,30 @@ fn block_items(
     Ok(items)
 }
 
+pub(super) fn raw_record(reader: &Reader<'_>, id: &DocumentId) -> Result<RawRecord, Error> {
+    still_wanted(reader)?;
+    let reference = format!("document:{id}");
+    let (original, source) = reader
+        .select_document(id)?
+        .ok_or_else(|| Error::not_found(format!("no document {id}")))?
+        .original()?
+        .ok_or_else(|| {
+            Error::not_yet_available(format!("{reference} has no stored original input bytes"))
+        })?;
+    let media_type = if original.bytes.first() == Some(&b'{') {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    Ok(RawRecord {
+        reference,
+        input: original.input,
+        media_type: media_type.into(),
+        bytes: original.bytes,
+        document_source: Some(source),
+    })
+}
+
 pub(super) fn visit(
     reader: &Reader<'_>,
     id: &DocumentId,
@@ -145,24 +169,10 @@ pub(super) fn visit(
         if start.is_some_and(|start| start.selection.record.ordinal != 0 || start.item != 0) {
             return Err(stale());
         }
-        let (original, source) = selected.original()?.ok_or_else(|| {
-            Error::not_yet_available(format!("{reference} has no stored original input bytes"))
-        })?;
-        let media_type = if original.bytes.first() == Some(&b'{') {
-            "application/json"
-        } else {
-            "application/octet-stream"
-        };
         let item = ReadItem {
             source: Source::record(&reference),
             kind: ItemKind::Raw {
-                record: Box::new(RawRecord {
-                    reference,
-                    input: original.input,
-                    media_type: media_type.into(),
-                    bytes: original.bytes,
-                    document_source: Some(source),
-                }),
+                record: Box::new(raw_record(reader, id)?),
             },
         };
         return emit_items(reader, row, 0, vec![item], start, layout, emit);

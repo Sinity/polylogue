@@ -61,7 +61,7 @@ A view chooses content. A view exists only where its output is not a list of row
 | `tree` | sessions | the session's continuations, subagents and forks as a tree ([transcripts.md](transcripts.md#the-tree-view)) |
 | `changes` | sessions | per file, the cumulative diff of edits in order (failed edits counted, not made); commands run with outcomes; commits and pull requests captured for the session; check runs |
 | `live` | sessions | live state, what it waits on, the open call, the task, peers, the process tree ([live-sessions.md](live-sessions.md#live-state)) |
-| `raw` | messages, sessions, documents | the stored input records of the selected messages as the provider wrote them |
+| `raw` | messages, sessions, documents | the stored input bytes of the selected messages or the shown document as the provider wrote them |
 | `compare` | two or more rows | side by side, aligned by prompt (`--align lineage\|time\|file` for the others); with `--blind`, labelled `A`, `B`, … ([Compare and blind](#compare-and-blind)) |
 | `contents` | a page | the generated table of contents ([pages.md](pages.md#reading)) |
 | `trace` | a message, span, block, tool call, or a file line (`file:PATH#Ln`) | where it came from ([Trace](#trace)) |
