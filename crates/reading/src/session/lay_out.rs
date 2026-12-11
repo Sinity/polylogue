@@ -8,7 +8,7 @@ use super::still_wanted;
 use crate::records::SelectedRecord;
 use crate::{Error, ReadRequest, ReadServices};
 use crate::{layout_facts, output};
-use polylogue_model::{MessageId, SessionId, bundle::Record, read::*};
+use polylogue_model::{SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::items::ItemLookup;
 use polylogue_store::requests::{RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence};

@@ -47,7 +47,7 @@ fn projected_time_comparisons_keep_the_source_period() {
     let late = plain(session, "claude-code:late", Role::Assistant, 1_875);
     let mut coarse = plain(session, "claude-code:coarse", Role::Assistant, 1_000);
     coarse.at_precision = Some(polylogue_model::Precision::Second);
-    coarse.at_until = Some("1970-01-01T00:00:02Z".parse().unwrap());
+    coarse.at_until = polylogue_model::Timestamp::from_unix_seconds(2);
     let mut unknown = plain(session, "claude-code:unknown", Role::Assistant, 0);
     unknown.at = None;
     unknown.at_quality = polylogue_model::TimeQuality::Unknown;
