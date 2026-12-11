@@ -1104,31 +1104,44 @@ impl IndexWriterThread {
 
     /// Commits the open batch, tells those who wait for it, and starts the
     /// index log over when it has grown.
-    fn commit_batch(&mut self, ended: record::Ended) {
+    fn commit_batch(&mut self, ended: record::Ended, replacement_batch: bool) {
         let Some(mut batch) = self.batch.take() else {
             return;
         };
-        let started = std::time::Instant::now();
         let whole = std::mem::take(&mut batch.whole);
         let whole_at = batch.whole_at;
-        let mut compose_time = std::time::Duration::ZERO;
-        let committed = self.files.census.commit_parsing(&batch.parsed, || {
-            if !whole.is_empty() {
+        if !whole.is_empty() {
+            // Composition stays in the open transaction. The census locks
+            // protect its publication, which starts only at the outer commit.
+            let compose = |writer: &mut Self| {
                 record::composed_whole(whole.len());
                 let started = std::time::Instant::now();
                 let before = crate::activity::writer_statements();
-                let changes = self.index.total_changes();
-                let unit = crate::unit::Unit::begin(&self.index)?;
+                let changes = writer.index.total_changes();
+                let unit = crate::unit::Unit::begin(&writer.index)?;
                 let composed = rows::compose_whole(&unit, whole, whole_at)?;
                 unit.commit()?;
-                compose_time = started.elapsed();
                 record::batch_composed(
-                    compose_time,
+                    started.elapsed(),
                     composed,
-                    self.index.total_changes() - changes,
+                    writer.index.total_changes() - changes,
                     before,
                 );
+                Ok(())
+            };
+            let composed = if replacement_batch {
+                self.until_stopped(compose)
+                    .and_then(|done| done.ok_or(StoreError::Stopped))
+            } else {
+                compose(self)
+            };
+            if let Err(error) = composed {
+                self.lose_batch(batch, &error);
+                return;
             }
+        }
+        let started = std::time::Instant::now();
+        let committed = self.files.census.commit_parsing(&batch.parsed, || {
             crate::fault::check("write.batch_commit", "")?;
             crate::timing::time(crate::timing::TimedStage::Commit, || {
                 Ok(self.index.execute_batch("COMMIT")?)
@@ -1138,7 +1151,7 @@ impl IndexWriterThread {
             Ok(()) => {
                 let pages = record::committed(
                     &self.index,
-                    started.elapsed().saturating_sub(compose_time),
+                    started.elapsed(),
                     if batch.rows > 0 {
                         record::Wrote::Batch
                     } else {
@@ -1396,7 +1409,7 @@ impl IndexWriterThread {
                 match rx.recv_timeout(batch.wait()) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        self.commit_batch(record::Ended::Idle);
+                        self.commit_batch(record::Ended::Idle, false);
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1768,7 +1781,7 @@ impl IndexWriterThread {
                 }
             });
             if let Some(ended) = ended {
-                self.commit_batch(ended);
+                self.commit_batch(ended, false);
             }
             if follow_now {
                 following = false;
@@ -1857,11 +1870,11 @@ impl IndexWriterThread {
                     .as_ref()
                     .is_some_and(|batch| batch.full(self.log_per_row))
                 {
-                    self.commit_batch(record::Ended::Full);
+                    self.commit_batch(record::Ended::Full, true);
                 }
             }
             if replaced {
-                self.commit_batch(record::Ended::Request);
+                self.commit_batch(record::Ended::Request, true);
                 self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
@@ -1960,7 +1973,7 @@ impl IndexWriterThread {
                 break;
             }
         }
-        self.commit_batch(record::Ended::Reader);
+        self.commit_batch(record::Ended::Reader, false);
         self.log_copier.stop();
         // A summary pass waiting for a write this loop will not apply ends.
         drop(held_back);
