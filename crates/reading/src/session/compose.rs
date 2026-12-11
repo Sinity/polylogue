@@ -5,9 +5,10 @@
 use super::{Scope, still_wanted};
 use crate::Error;
 use polylogue_model::Reason;
-use polylogue_model::{MessageId, SessionId, read::*};
+use polylogue_model::{MessageId, Reference, SessionId, read::*};
 use polylogue_store::Reader;
 use polylogue_store::items::ItemVersions;
+use polylogue_store::requests::RequestAttribution;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -551,18 +552,16 @@ pub(super) struct Runs {
     /// A context difference: `evicted` is what left between the two places
     /// and the spans are what entered.
     pub left: bool,
-    /// The context view's place, as the session and time a recorded request
-    /// is looked up at; `None` outside the context view, for a difference,
-    /// and for an untimed place.
-    pub anchor: Option<(SessionId, i64)>,
-    /// The request recorded at the anchor, filled once the runs are known.
-    pub request: Option<polylogue_store::requests::RecordedRequest>,
+    /// Request attribution and the physical message used to establish it.
+    pub request: Option<(Source, RequestAttribution)>,
 }
 
 pub(super) fn runs(
     reader: &Reader<'_>,
     composed: &ComposedSession,
     options: &ReadOptions,
+    target: &str,
+    selected: Option<&Source>,
 ) -> Result<Runs, Error> {
     if options.view != View::Context || composed.parts.iter().all(|part| part.start == part.end) {
         return Ok(Runs {
@@ -576,7 +575,6 @@ pub(super) fn runs(
             evicted: Vec::new(),
             context: None,
             left: false,
-            anchor: None,
             request: None,
         });
     }
@@ -613,16 +611,57 @@ pub(super) fn runs(
     };
     let context = context_at(&composed.parts, entries, at);
     let Some(diff) = &options.diff else {
+        // Metadata and other events may follow the latest message in the
+        // transcript. Its original physical record still anchors attribution.
+        let anchor = composed
+            .parts
+            .iter()
+            .zip(&loaded)
+            .rev()
+            .find_map(|(part, entries)| {
+                entries
+                    .get(part.start..part.end)?
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.key.message())
+                    .map(|message| (part, message))
+            });
+        let request = if let Some((part, message)) = anchor {
+            let selected_part = match Reference::parse(target) {
+                Ok(Reference::Message(id))
+                    if &id != message && reader.canonical_message_id(&id)? == *message =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            };
+            let selected = selected.filter(|selected| selected.message.as_ref() == Some(message));
+            let source = selected.cloned().unwrap_or_else(|| {
+                let original = selected_part.as_ref().unwrap_or(message);
+                Source {
+                    reference: format!("message:{original}"),
+                    message: Some(original.clone()),
+                    block: None,
+                    source_session: Some(part.session.clone()),
+                    inherited: part.inherited,
+                }
+            });
+            let request = reader.recorded_request(
+                &part.session,
+                message,
+                selected_part.as_ref(),
+                source.block,
+            )?;
+            Some((source, request))
+        } else {
+            None
+        };
         return Ok(Runs {
             spans: spans(&context.members),
             evicted: keys(&context.evicted),
             context: Some((context.complete, context.reason)),
             left: false,
-            anchor: entries(at.part)
-                .get(at.entry)
-                .and_then(|entry| entry.at)
-                .map(|time| (composed.parts[at.part].session.clone(), time)),
-            request: None,
+            request,
         });
     };
     // The other place: a message, or just before the Nth-last boundary.
@@ -679,7 +718,6 @@ pub(super) fn runs(
         evicted: keys(&difference.left),
         context: Some((later.complete, later.reason)),
         left: true,
-        anchor: None,
         request: None,
     })
 }

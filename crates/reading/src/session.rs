@@ -16,6 +16,7 @@ use crate::{Error, ReadServices, still_wanted};
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, Reference, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
+use polylogue_store::requests::{RequestAttribution, ShapeEvidence};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -83,12 +84,15 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
             logical: false,
             selected: None,
         }),
-        Reference::Message(message) => Some(Scope {
-            session: session_of(&message)?,
-            range: Some((message.clone(), message)),
-            logical: false,
-            selected: None,
-        }),
+        Reference::Message(message) => {
+            let message = reader.canonical_message_id(&message)?;
+            Some(Scope {
+                session: session_of(&message)?,
+                range: Some((message.clone(), message)),
+                logical: false,
+                selected: None,
+            })
+        }
         Reference::MessageRange { first, last } => {
             let session = session_of(&first)?;
             if session_of(&last)? != session {
@@ -413,10 +417,13 @@ impl SessionReading {
         });
         let options = layout.as_ref().unwrap_or(options);
         polylogue_store::read::limit::ReadLimit::set_stage("read runs");
-        let mut runs = compose::runs(reader, &composed, options)?;
-        if let Some((session, at)) = &runs.anchor {
-            runs.request = reader.recorded_request(session, *at)?;
-        }
+        let mut runs = compose::runs(
+            reader,
+            &composed,
+            options,
+            &request.target,
+            scope.selected.as_ref(),
+        )?;
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
         still_wanted(reader)?;
         polylogue_store::read::limit::ReadLimit::set_stage("read header");
@@ -710,7 +717,8 @@ pub(super) fn stream(
     snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
-    let reading = SessionReading::open(reader, request, operation, scope, None)?;
+    let mut reading = SessionReading::open(reader, request, operation, scope, None)?;
+    let attribution = reading.runs.request.take();
     let shown = reading.shown(reader)?;
     let check = || still_wanted(reader);
     let mut header = reading.header.clone();
@@ -729,6 +737,22 @@ pub(super) fn stream(
                 record: Box::new(super::records::session_record(reader, id)?),
                 parts: vec![],
             })?;
+        }
+    }
+    if let Some((_, RequestAttribution::Recorded(request))) = attribution {
+        // The source records can follow the selected response in the
+        // transcript, so the ordinary context membership need not include them.
+        let shape = match request.shape {
+            ShapeEvidence::Recorded(shape) => Some(*shape),
+            _ => None,
+        };
+        for event in std::iter::once(request.request).chain(shape) {
+            if emitted.insert(event.reference.clone()) {
+                stream.record(&ReadRecord::Original {
+                    record: Box::new(Record::Event(event)),
+                    parts: vec![],
+                })?;
+            }
         }
     }
     for item in &reading.lead {

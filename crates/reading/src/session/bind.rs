@@ -21,10 +21,14 @@ pub(super) fn bind_context(
         Some(Reference::Message(message)) => Some(message),
         _ => None,
     };
+    let canonical = anchor
+        .as_ref()
+        .map(|anchor| reader.canonical_message_id(anchor))
+        .transpose()?;
     for part in (0..composed.parts.len()).rev() {
         let range = &composed.parts[part];
         let index = &composed.indexes[part];
-        let header = if let Some(anchor) = &anchor {
+        let header = if let Some(anchor) = &canonical {
             let Some(seq) = reader.item_place(index.pk, &EntryKey::header(anchor))? else {
                 continue;
             };
@@ -58,7 +62,7 @@ pub(super) fn bind_context(
         composed.indexes.truncate(part + 1);
         composed.parts[part].end = end;
         let mut bound = request.clone();
-        let reference = Reference::Message(message);
+        let reference = Reference::Message(anchor.unwrap_or(message));
         bound.target = reference.to_string();
         bound.references = Some(vec![reference]);
         return Ok(Some(bound));
