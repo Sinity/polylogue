@@ -123,13 +123,16 @@ fn a_replaced_index_file_never_uses_the_stale_connection() {
 }
 
 #[test]
-fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_selection() {
+fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_selection() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let old = archive.index_db().canonicalize().unwrap();
-    let pool = crate::ReadPool::open(&archive).unwrap();
-    let started = pool.reader().unwrap();
+    let serving = crate::ReadPool::open(&archive).unwrap();
+    let served = serving.reader().unwrap();
+    let observer = crate::ReadPool::observe(archive.paths()).unwrap();
+    let started = observer.reader().unwrap();
     let before = started.read_position().unwrap();
+    assert_eq!(served.read_position().unwrap(), before);
     let replacement = archive.prepare_replacement().unwrap();
     let candidate = replacement
         .path
@@ -153,6 +156,15 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     drop(conn);
     drop(lock);
     drop(replacement);
+    assert!(matches!(
+        served.read_position(),
+        Err(crate::StoreError::Stopped)
+    ));
+    assert!(matches!(
+        serving.reader(),
+        Err(crate::StoreError::ScopeChanged)
+    ));
+    drop((served, serving));
 
     let (selected, lock, prepared) = Archive::open_with_prepared_index(
         dir.path(),
@@ -182,7 +194,7 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     );
     assert!(writer.publish_prepared(replayed).is_err());
     drop(writer);
-    let next = pool.reader().unwrap().read_position().unwrap();
+    let next = observer.reader().unwrap().read_position().unwrap();
     assert_eq!(
         selected.index_db().canonicalize().unwrap(),
         replacement_path
@@ -202,5 +214,8 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     let writer = crate::Writer::start_prepared(&again, prepared.unwrap()).unwrap();
     assert!(writer.publish_prepared(writer.archive_position()).unwrap());
     assert_eq!(again.index_db().canonicalize().unwrap(), replacement_path);
-    assert_eq!(pool.reader().unwrap().read_position().unwrap(), next);
+    let renewed = crate::ReadPool::open(&again).unwrap();
+    assert_eq!(renewed.reader().unwrap().read_position().unwrap(), next);
+    assert_eq!(observer.reader().unwrap().read_position().unwrap(), next);
+    assert_eq!(started.read_position().unwrap(), before);
 }
