@@ -546,7 +546,9 @@ pub(crate) type AuthoredReceipt =
     polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>;
 
 impl AcceptedLine<'_> {
-    /// A receipt must belong to the same caller and follow the accepted line.
+    /// A receipt must belong to the same caller as the accepted line.
+    /// The step must separately prove its exact intent; importing committed
+    /// child and parent records may change their order in the local archive.
     pub(crate) fn receipt(
         self,
         reader: &polylogue_store::Reader<'_>,
@@ -555,7 +557,7 @@ impl AcceptedLine<'_> {
         let Some((previous, receipt)) = reader.user_receipt(step.request_id)? else {
             return Ok(None);
         };
-        let Some((line, parent)) = reader.user_receipt(self.request_id)? else {
+        let Some((line, _)) = reader.user_receipt(self.request_id)? else {
             return Err(Failure::internal(
                 "the accepted line has no committed receipt",
             ));
@@ -565,7 +567,6 @@ impl AcceptedLine<'_> {
             || line.authorship != step.invocation.authorship
             || previous.machine != line.machine
             || previous.authorship != line.authorship
-            || receipt.position.authored <= parent.position.authored
         {
             return Err(polylogue_store::StoreError::Conflict(step.request_id.into()).into());
         }

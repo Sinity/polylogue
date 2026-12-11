@@ -310,12 +310,29 @@ impl Verb for Edit {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        write_once(call, AuthoredStep::Revise, |reader| {
+        write_once(call, |reader, previous| {
+            let bases = match previous.map(|previous| previous.write) {
+                Some(UserWrite::ReviseAnnotations { bases, .. }) => Some(bases.as_slice()),
+                Some(_) => return Err(unproved_receipt(call)),
+                None => None,
+            };
             if let Some(page) = super::page::selected(selection)? {
-                return super::page::edit(&step, page, reader);
+                return super::page::edit(&step, page, reader, bases);
             }
             let text = text(&step, selection)?;
-            let annotations = annotations("edit", selection)?;
+            let mut annotations = annotations("edit", selection)?;
+            if let Some(bases) = bases {
+                if annotations.len() != bases.len()
+                    || !annotations.iter().zip(bases).all(|(selected, base)| {
+                        base.revision.is_some()
+                            && selected.root == base.root
+                            && (selected.revision.is_none() || selected == base)
+                    })
+                {
+                    return Err(unproved_receipt(call));
+                }
+                annotations.clone_from_slice(bases);
+            }
             edit_write(
                 annotations,
                 step.key,
@@ -379,45 +396,47 @@ fn edit_write(
     })
 }
 
-/// The durable writes that take their subjects from an accepted row line.
-pub(super) enum AuthoredStep {
-    Assert,
-    Revise,
-    Withdraw,
+pub(super) fn unproved_receipt(call: &Call<'_>) -> Failure {
+    polylogue_store::StoreError::Conflict(call.request_id.into()).into()
 }
 
-impl AuthoredStep {
-    fn matches(&self, write: &UserWrite) -> bool {
-        matches!(
-            (self, write),
-            (Self::Assert, UserWrite::Assert { .. })
-                | (Self::Revise, UserWrite::ReviseAnnotations { .. })
-                | (Self::Withdraw, UserWrite::WithdrawAnnotations { .. })
-        )
-    }
+#[derive(Clone, Copy)]
+pub(super) struct PreviousWrite<'a> {
+    pub(super) write: &'a UserWrite,
+    pub(super) written: &'a [Reference],
 }
 
-/// Resolve a new step's targets once. The line journal already compared
-/// the complete command or the same accepted line could not reach this step.
-/// A committed step returns the authored owner's original effect and undo.
+/// Resolve a new step's targets once. On retry, prove the complete stored
+/// write from the command and the original transaction's bound subjects
+/// before returning its immutable effect and undo.
 pub(super) fn write_once(
     call: &Call<'_>,
-    kind: AuthoredStep,
-    prepare: impl FnOnce(&polylogue_store::Reader<'_>) -> Result<UserWrite, Failure>,
+    prepare: impl Fn(
+        &polylogue_store::Reader<'_>,
+        Option<PreviousWrite<'_>>,
+    ) -> Result<UserWrite, Failure>,
 ) -> Result<StepDone, Failure> {
     let reader = call.reader()?;
     let scope = reader.scope_token();
     let accepted_line = call
         .accepted_line
         .ok_or_else(|| Failure::internal("authored step has no accepted line"))?;
-    let committed =
-        |reader: &polylogue_store::Reader<'_>| match accepted_line.receipt(reader, call)? {
-            Some((previous, receipt)) if kind.matches(&previous) => Ok(Some(receipt)),
-            Some(_) => Err(Failure::from(polylogue_store::StoreError::Conflict(
-                call.request_id.into(),
-            ))),
-            None => Ok(None),
+    let committed = |reader: &polylogue_store::Reader<'_>| {
+        let Some((previous, receipt)) = accepted_line.receipt(reader, call)? else {
+            return Ok(None);
         };
+        let expected = prepare(
+            reader,
+            Some(PreviousWrite {
+                write: &previous,
+                written: &receipt.outcome.written,
+            }),
+        )?;
+        if expected.intent() != previous.intent() {
+            return Err(unproved_receipt(call));
+        }
+        Ok(Some(receipt))
+    };
     let reply = |receipt| {
         committed_step(
             command_surface::Answer::ok(receipt),
@@ -428,7 +447,7 @@ pub(super) fn write_once(
     if let Some(receipt) = committed(&reader)? {
         return reply(receipt);
     }
-    let write = prepare(&reader)?;
+    let write = prepare(&reader, None)?;
     drop(reader);
     match wrote(write, call, Some(scope)) {
         Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
@@ -542,14 +561,24 @@ impl Verb for Withdraw {
         selection: &Selection,
         call: &Call<'_>,
     ) -> Result<StepDone, Failure> {
-        write_once(call, AuthoredStep::Withdraw, |reader| {
-            let targets = super::page::withdrawn(withdrawn(&step, selection)?, reader)?;
+        write_once(call, |reader, previous| {
+            let selected = withdrawn(&step, selection)?;
+            let targets = match previous.map(|previous| previous.write) {
+                Some(UserWrite::WithdrawAnnotations { targets, .. }) => {
+                    if !super::page::withdrawal_matches(reader, &selected, targets)? {
+                        return Err(unproved_receipt(call));
+                    }
+                    targets.clone()
+                }
+                Some(_) => return Err(unproved_receipt(call)),
+                None => super::page::withdrawn(selected, reader)?,
+            };
             if targets.is_empty() {
                 return Err(Failure::bad_request("targets must not be empty"));
             }
             Ok(UserWrite::WithdrawAnnotations {
                 targets,
-                reason: step.reason,
+                reason: step.reason.clone(),
             })
         })
     }

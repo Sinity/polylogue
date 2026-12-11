@@ -39,6 +39,121 @@ fn a_committed_page_edit_keeps_its_receipt_after_the_old_name_is_reused() {
     );
 }
 
+#[test]
+fn restored_page_steps_replay_only_the_same_authored_intent() {
+    use polylogue_model::authored::PreparedRequest;
+    use std::collections::BTreeMap;
+
+    fn recorded(pages: &Pages) -> BTreeMap<String, PreparedRequest> {
+        let mut receipts = BTreeMap::new();
+        pages
+            .daemon
+            .daemon
+            .reads
+            .reader()
+            .unwrap()
+            .visit_authored(&mut |request| {
+                receipts.insert(request.request.id.clone(), request.clone());
+                Ok(())
+            })
+            .unwrap();
+        receipts
+    }
+
+    let steps = |text: &str| {
+        [
+            (
+                "receipt-annotation-edit",
+                "annotation:receipt-annotation-1",
+                json!({
+                    "verb":"edit","text":text,
+                }),
+            ),
+            (
+                "receipt-edit",
+                "page:plan",
+                json!({"verb":"edit","text":text}),
+            ),
+            (
+                "receipt-place",
+                "page:plan",
+                json!({
+                    "verb":"note","as":"finding","text":text,"section":"Evidence",
+                }),
+            ),
+            (
+                "receipt-withdraw",
+                "page:plan",
+                json!({"verb":"withdraw","reason":text}),
+            ),
+            (
+                "receipt-page",
+                "page:other",
+                json!({"verb":"note","as":"page","text":text}),
+            ),
+        ]
+    };
+    let archive = |text: &str| {
+        let pages = Pages::start();
+        pages.write(
+            "receipt-base",
+            "page:plan",
+            json!({"verb":"note","as":"page","text":"Original"}),
+        );
+        pages.write(
+            "receipt-annotation",
+            SESSION,
+            json!({"verb":"note","text":"Original annotation"}),
+        );
+        for (id, selection, step) in steps(text) {
+            pages.write(id, selection, step);
+        }
+        recorded(&pages)
+    };
+    let genuine = archive("Selected facts");
+    let splice = archive("Different facts");
+
+    for altered in [false, true] {
+        let pages = Pages::start();
+        let daemon = &pages.daemon.daemon;
+        let writer = daemon.writer();
+        let restore = |request: &PreparedRequest| {
+            writer.archive().restore_authored(request.clone()).unwrap();
+        };
+        restore(&genuine["receipt-base-1"]);
+        restore(&genuine["receipt-annotation-1"]);
+        for (id, _, _) in steps("Selected facts") {
+            let child = format!("{id}-1");
+            if altered {
+                // The unrelated child has the same author, ID and kind.
+                restore(&genuine[id]);
+                restore(&splice[&child]);
+            } else {
+                // Restoration order is local and supplies no causal proof.
+                restore(&genuine[&child]);
+                restore(&genuine[id]);
+            }
+        }
+        let before = recorded(&pages);
+        for (id, selection, step) in steps("Selected facts") {
+            if altered {
+                assert_eq!(
+                    pages.refused(id, selection, step).code.as_deref(),
+                    Some("conflict"),
+                    "{id}"
+                );
+            } else {
+                let (_, answer) = pages.call(Tool::Write, id, selection, step);
+                assert_eq!(
+                    answer["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"], true,
+                    "{id}: {answer}",
+                );
+            }
+        }
+        assert_eq!(recorded(&pages), before);
+    }
+}
+
 struct Pages {
     daemon: test_daemon::TestDaemon,
 }

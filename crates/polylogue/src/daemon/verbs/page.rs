@@ -5,7 +5,7 @@
 //! each of these is an ordinary authored request (docs/pages.md).
 mod read;
 
-use super::annotate::{AuthoredStep, write_once};
+use super::annotate::{PreviousWrite, unproved_receipt, write_once};
 use super::{Selection, StepDone};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -15,7 +15,7 @@ use polylogue_model::annotation::values::{
     self, Brief, Heading, Layout, Page, Slot, SlotForm, SlotMode, valid_page_name,
 };
 use polylogue_model::annotation::{
-    AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
+    Annotation, AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
 };
 use polylogue_model::page::{
     OrderKey, PlacedSlot, SlotBody, headings_titled, order_suffix, page_reference, page_statement,
@@ -25,6 +25,7 @@ use polylogue_model::user::UserWrite;
 use polylogue_model::{Reference, RevisionReference};
 use polylogue_store::{Reader, StoreError, annotations::StoredPage};
 pub(crate) use read::read;
+use std::collections::VecDeque;
 
 /// The page a line selects, when its selection is one `page:` reference.
 pub(crate) fn selected(selection: &Selection) -> Result<Option<&RevisionReference>, Failure> {
@@ -122,13 +123,33 @@ fn named<T: polylogue_model::StoredName>(option: &str, value: &str) -> Result<T,
 /// write its first run accepted instead of computing another.
 fn submit(
     call: &Call<'_>,
-    statements: impl FnOnce(&Reader<'_>) -> Result<Vec<NewAnnotation>, Failure>,
+    statements: impl Fn(
+        &Reader<'_>,
+        Option<PreviousPageWrite<'_>>,
+    ) -> Result<Vec<NewAnnotation>, Failure>,
 ) -> Result<StepDone, Failure> {
-    write_once(call, AuthoredStep::Assert, |reader| {
+    write_once(call, |reader, previous| {
+        let previous = match previous {
+            Some(PreviousWrite {
+                write: UserWrite::Assert { annotations },
+                written,
+            }) => Some(PreviousPageWrite {
+                annotations,
+                written,
+            }),
+            Some(_) => return Err(unproved_receipt(call)),
+            None => None,
+        };
         Ok(UserWrite::Assert {
-            annotations: statements(reader)?,
+            annotations: statements(reader, previous)?,
         })
     })
+}
+
+#[derive(Clone, Copy)]
+struct PreviousPageWrite<'a> {
+    annotations: &'a [NewAnnotation],
+    written: &'a [Reference],
 }
 
 /// `note TITLE --as page` on `page:NAME`: the page record. It revises the
@@ -138,8 +159,8 @@ pub(crate) fn write_record(
     page: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    submit(call, |reader| {
-        Ok(vec![record_statement(step, page, reader)?])
+    submit(call, |reader, previous| {
+        Ok(vec![record_statement(step, page, reader, previous, call)?])
     })
 }
 
@@ -147,6 +168,8 @@ fn record_statement(
     step: &NoteStep,
     page: &RevisionReference,
     reader: &Reader<'_>,
+    previous: Option<PreviousPageWrite<'_>>,
+    call: &Call<'_>,
 ) -> Result<NewAnnotation, Failure> {
     let NoteStep {
         text,
@@ -200,12 +223,15 @@ fn record_statement(
     // rename, and the name of a withdrawn page, are free: a page record on
     // one makes another page, never a rename back or a restore. A withdrawn
     // page named by its root is that page, which takes no writes.
-    let current = match named_page(reader, page)? {
-        Some(found) if found.current.is_none() && found.root == page.root => {
-            return Err(withdrawn_page(&found));
-        }
-        Some(found) if found.earlier_name.is_none() => found.current,
-        _ => None,
+    let current = match previous.filter(|previous| !previous.written.is_empty()) {
+        Some(previous) => recorded_page_base(reader, page, previous, call)?,
+        None => match named_page(reader, page)? {
+            Some(found) if found.current.is_none() && found.root == page.root => {
+                return Err(withdrawn_page(&found));
+            }
+            Some(found) if found.earlier_name.is_none() => found.current,
+            _ => None,
+        },
     };
     let fresh = || Page {
         title: text.clone(),
@@ -240,6 +266,54 @@ fn record_statement(
     Ok(statement)
 }
 
+/// The written edition names the exact base from which the original Page
+/// record inherited its layout and other fields.
+fn recorded_page_base(
+    reader: &Reader<'_>,
+    selected: &RevisionReference,
+    previous: PreviousPageWrite<'_>,
+    call: &Call<'_>,
+) -> Result<Option<Annotation>, Failure> {
+    let [Reference::Annotation(written)] = previous.written else {
+        return Err(unproved_receipt(call));
+    };
+    let edition = reader
+        .annotation(written)?
+        .filter(|ann| ann.fact.kind == AnnotationKind::Page)
+        .ok_or_else(|| unproved_receipt(call))?;
+    let mut bases = edition
+        .fact
+        .links
+        .iter()
+        .filter(|link| link.role == LinkRole::Revises);
+    match (bases.next(), bases.next()) {
+        (None, None)
+            if selected.revision.is_none() && edition.fact.key.as_ref() == Some(&selected.root) =>
+        {
+            Ok(None)
+        }
+        (Some(link), None) => {
+            let Reference::Annotation(base) = &link.reference else {
+                return Err(unproved_receipt(call));
+            };
+            let base = reader
+                .annotation(base)?
+                .filter(|ann| ann.fact.kind == AnnotationKind::Page)
+                .ok_or_else(|| unproved_receipt(call))?;
+            if selected.revision.is_some() || !named_record(&selected.root, &base) {
+                return Err(unproved_receipt(call));
+            }
+            Ok(Some(base))
+        }
+        _ => Err(unproved_receipt(call)),
+    }
+}
+
+fn named_record(name: &str, page: &Annotation) -> bool {
+    page.fact.kind == AnnotationKind::Page
+        && (page.fact.root == name || page.fact.key.as_deref() == Some(name))
+}
+
 /// Where one request's slots go: the page (made by this request when no
 /// page has the name), the heading they sit under (made when no heading has
 /// the section's title) and the positions after what is already there.
@@ -255,6 +329,7 @@ struct Place {
     parent: Option<String>,
     slots: Vec<PlacedSlot>,
     last: Option<OrderKey>,
+    positions: VecDeque<OrderKey>,
 }
 
 impl Place {
@@ -266,7 +341,11 @@ impl Place {
         page: &RevisionReference,
         section: Option<&str>,
         own: usize,
+        previous: Option<PreviousPageWrite<'_>>,
     ) -> Result<Self, Failure> {
+        if let Some(previous) = previous {
+            return Self::from_recorded(reader, call, page, section, own, previous.annotations);
+        }
         let found = stored(reader, page)?;
         let slots = match &found {
             // A slot this build cannot read is no heading and holds no
@@ -308,22 +387,14 @@ impl Place {
             parent: None,
             slots,
             last: None,
+            positions: VecDeque::new(),
         };
         place.page = match found {
             Some(found) => found.root,
             // A page that does not exist is made with its name as its title.
             None => {
                 let name = new_name(page)?;
-                place.made.push(page_statement(
-                    name,
-                    &Page {
-                        title: name.into(),
-                        layout: Layout::Linear,
-                        template: None,
-                        params: None,
-                        brief: Brief::Contents,
-                    },
-                ));
+                place.made.push(new_page_statement(name));
                 place.id(1)
             }
         };
@@ -347,6 +418,93 @@ impl Place {
         Ok(place)
     }
 
+    /// Reconstruct an older placement from the exact recorded coordinates.
+    /// The destination and section must independently match the command;
+    /// the writer builds the slot bodies again from the incoming step.
+    fn from_recorded(
+        reader: &Reader<'_>,
+        call: &Call<'_>,
+        page: &RevisionReference,
+        section: Option<&str>,
+        own: usize,
+        statements: &[NewAnnotation],
+    ) -> Result<Self, Failure> {
+        let conflict = || unproved_receipt(call);
+        if page.revision.is_some() {
+            return Err(conflict());
+        }
+        let prefix_len = statements.len().checked_sub(own).ok_or_else(conflict)?;
+        let (mut prefix, own) = statements.split_at(prefix_len);
+        let first = own
+            .iter()
+            .find(|ann| ann.kind == AnnotationKind::Slot)
+            .ok_or_else(conflict)?;
+        let Some(Reference::Page(destination)) = statement_link(first, LinkRole::SlotOf) else {
+            return Err(conflict());
+        };
+        if destination.revision.is_some() {
+            return Err(conflict());
+        }
+        let recorded = slot_value(first).ok_or_else(conflict)?;
+        let mut place = Self {
+            request: call.request_id.into(),
+            total: statements.len(),
+            made: Vec::new(),
+            page: destination.root.clone(),
+            parent: None,
+            slots: Vec::new(),
+            last: None,
+            positions: own
+                .iter()
+                .filter(|ann| ann.kind == AnnotationKind::Slot)
+                .map(|ann| {
+                    slot_value(ann)
+                        .map(|slot| slot.position)
+                        .ok_or_else(conflict)
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        if prefix
+            .first()
+            .is_some_and(|ann| ann.kind == AnnotationKind::Page)
+        {
+            if place.page != place.id(1) {
+                return Err(conflict());
+            }
+            place.made.push(new_page_statement(new_name(page)?));
+            prefix = &prefix[1..];
+        } else if !recorded_target(reader, page, destination)? {
+            return Err(conflict());
+        }
+        match (prefix, section, recorded.parent) {
+            ([], None, None) => {}
+            ([], Some(title), Some(Reference::Annotation(parent))) => {
+                if !recorded_heading(reader, &parent.root, destination, title)? {
+                    return Err(conflict());
+                }
+                place.parent = Some(parent.root);
+            }
+            ([heading], Some(title), Some(Reference::Annotation(parent)))
+                if parent.root == place.id(place.made.len() + 1) =>
+            {
+                let position = slot_value(heading).ok_or_else(conflict)?.position;
+                place.positions.push_front(position);
+                let heading = place.slot(
+                    SlotBody::Heading(&Heading {
+                        text: title.into(),
+                        level: 2,
+                    }),
+                    Shown::default(),
+                );
+                place.made.push(heading);
+                place.last = None;
+                place.parent = Some(parent.root);
+            }
+            _ => return Err(conflict()),
+        }
+        Ok(place)
+    }
+
     /// The ID the request's `n`-th statement takes.
     fn id(&self, n: usize) -> String {
         write_id(&self.request, n, self.total)
@@ -359,12 +517,14 @@ impl Place {
 
     /// A slot after every slot under the place's heading.
     fn slot(&mut self, body: SlotBody<'_>, shown: Shown) -> NewAnnotation {
-        let position = position_at_end(
-            &self.slots,
-            self.parent.as_deref(),
-            self.last.as_ref(),
-            order_suffix(&self.request),
-        );
+        let position = self.positions.pop_front().unwrap_or_else(|| {
+            position_at_end(
+                &self.slots,
+                self.parent.as_deref(),
+                self.last.as_ref(),
+                order_suffix(&self.request),
+            )
+        });
         self.last = Some(position.clone());
         let number = |value: Option<i64>| value.map(serde_json::Number::from);
         slot_statement(
@@ -390,6 +550,60 @@ impl Place {
         debug_assert_eq!(self.made.len() + own.len(), self.total);
         self.made.into_iter().chain(own).collect()
     }
+}
+
+fn new_page_statement(name: &str) -> NewAnnotation {
+    page_statement(
+        name,
+        &Page {
+            title: name.into(),
+            layout: Layout::Linear,
+            template: None,
+            params: None,
+            brief: Brief::Contents,
+        },
+    )
+}
+
+fn statement_link(statement: &NewAnnotation, role: LinkRole) -> Option<&Reference> {
+    let mut links = statement.links.iter().filter(|link| link.role == role);
+    let link = links.next()?;
+    links.next().is_none().then_some(&link.reference)
+}
+
+fn slot_value(statement: &NewAnnotation) -> Option<Slot> {
+    match values::decode(
+        statement.kind,
+        statement.key.as_deref(),
+        statement.value.as_ref(),
+    )
+    .ok()?
+    {
+        values::Value::Slot(slot) => Some(*slot),
+        _ => None,
+    }
+}
+
+fn recorded_heading(
+    reader: &Reader<'_>,
+    id: &str,
+    page: &RevisionReference,
+    title: &str,
+) -> Result<bool, Failure> {
+    let Some(annotation) = reader.annotation(&RevisionReference::exact(id.into(), id.into()))?
+    else {
+        return Ok(false);
+    };
+    if !annotation.fact.links.iter().any(|link| {
+        link.role == LinkRole::SlotOf
+            && matches!(&link.reference, Reference::Page(found) if found == page)
+    }) {
+        return Ok(false);
+    }
+    Ok(PlacedSlot::new(annotation).is_ok_and(|slot| {
+        matches!(slot.body(), Ok(SlotBody::Heading(heading))
+            if heading.text.to_lowercase() == title.to_lowercase())
+    }))
 }
 
 /// How a new slot shows what it holds.
@@ -421,8 +635,8 @@ pub(crate) fn write_heading(
             "--layout and --brief belong to note --as page",
         ));
     }
-    submit(call, |reader| {
-        let mut place = Place::new(reader, call, page, step.section.as_deref(), 1)?;
+    submit(call, |reader, previous| {
+        let mut place = Place::new(reader, call, page, step.section.as_deref(), 1, previous)?;
         let heading = place.slot(
             SlotBody::Heading(&Heading {
                 text: step.text.clone(),
@@ -437,13 +651,14 @@ pub(crate) fn write_heading(
 /// `note TEXT --section S` on a page: the note, about the page and at home
 /// on it, and the slot that places it, in one request.
 pub(crate) fn write_note(
-    mut note: NewAnnotation,
+    note: NewAnnotation,
     section: &str,
     page: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    submit(call, |reader| {
-        let mut place = Place::new(reader, call, page, Some(section), 2)?;
+    submit(call, |reader, previous| {
+        let mut place = Place::new(reader, call, page, Some(section), 2, previous)?;
+        let mut note = note.clone();
         let home = page_reference(&place.page);
         for role in [LinkRole::About, LinkRole::Scope] {
             note.links.push(NewAnnotationLink {
@@ -578,8 +793,8 @@ pub(crate) fn save(
             },
             step.form.as_deref(),
         )?;
-        return submit(call, |reader| {
-            let mut place = Place::new(reader, call, &page, step.section.as_deref(), 1)?;
+        return submit(call, |reader, previous| {
+            let mut place = Place::new(reader, call, &page, step.section.as_deref(), 1, previous)?;
             let slot = place.slot(SlotBody::Live(&question), shown(form));
             Ok(place.statements(vec![slot]))
         });
@@ -592,21 +807,73 @@ pub(crate) fn save(
             ));
         }
     };
-    submit(call, |reader| {
+    submit(call, |reader, previous| {
+        let mut place = Place::new(
+            reader,
+            call,
+            &page,
+            step.section.as_deref(),
+            rows.len(),
+            previous,
+        )?;
+        let previous_slots =
+            previous.map(|old| &old.annotations[old.annotations.len() - rows.len()..]);
         let targets = rows
             .iter()
-            .map(|row| {
-                let target = target(reader, row, step.fixed)?;
+            .enumerate()
+            .map(|(index, row)| {
+                let target = match previous_slots {
+                    None => target(reader, row, step.fixed)?,
+                    Some(slots) => {
+                        let old = statement_link(&slots[index], LinkRole::About)
+                            .ok_or_else(|| unproved_receipt(call))?;
+                        if !placement_target_matches(reader, row, old, step.fixed)? {
+                            return Err(unproved_receipt(call));
+                        }
+                        old.clone()
+                    }
+                };
                 Ok((form_of(&target, step.form.as_deref())?, target))
             })
             .collect::<Result<Vec<_>, Failure>>()?;
-        let mut place = Place::new(reader, call, &page, step.section.as_deref(), targets.len())?;
         let slots = targets
             .into_iter()
             .map(|(form, target)| place.slot(SlotBody::for_reference(&target), shown(form)))
             .collect();
         Ok(place.statements(slots))
     })
+}
+
+fn placement_target_matches(
+    reader: &Reader<'_>,
+    selected: &Reference,
+    placed: &Reference,
+    fixed: bool,
+) -> Result<bool, Failure> {
+    match (selected, placed) {
+        (Reference::Query { .. }, _) => Ok(false),
+        (Reference::Annotation(selected), Reference::Annotation(placed)) => {
+            if selected.root != placed.root
+                || fixed != placed.revision.is_some()
+                || (fixed && selected.revision.is_some() && selected != placed)
+            {
+                return Ok(false);
+            }
+            let exact = selected
+                .revision
+                .as_ref()
+                .or(placed.revision.as_ref())
+                .unwrap_or(&placed.root);
+            let reference = RevisionReference::exact(placed.root.clone(), exact.clone());
+            Ok(reader
+                .annotation(&reference)?
+                .is_some_and(|ann| ann.fact.kind != AnnotationKind::Slot))
+        }
+        (Reference::Page(selected), Reference::Page(placed)) if selected != placed => {
+            recorded_target(reader, selected, placed)
+        }
+        _ => Ok(selected == placed),
+    }
 }
 
 /// What a slot placed for `row` shows. An annotation is held by its family,
@@ -651,6 +918,7 @@ pub(crate) fn edit(
     step: &EditStep,
     page: &RevisionReference,
     reader: &Reader<'_>,
+    bases: Option<&[RevisionReference]>,
 ) -> Result<UserWrite, Failure> {
     if step.text.is_none() && step.key.is_none() {
         return Err(Failure::bad_request(
@@ -664,10 +932,25 @@ pub(crate) fn edit(
             "--key {name:?} is not a page name: use lowercase words joined by `-`, grouped by `/`"
         )));
     }
-    let current = stored(reader, page)?
-        .and_then(|found| found.current)
-        .ok_or_else(|| Failure::not_found(format!("no page {}", printed(page))))?;
-    if let Some(name) = &step.key {
+    let current = match bases {
+        Some([base]) if page.revision.is_none() && base.revision.is_some() => reader
+            .annotation(base)?
+            .filter(|ann| named_record(&page.root, ann))
+            .ok_or_else(|| {
+                Failure::conflict("the recorded edit base does not identify this page")
+            })?,
+        Some(_) => {
+            return Err(Failure::conflict(
+                "the recorded edit has no exact page base",
+            ));
+        }
+        None => stored(reader, page)?
+            .and_then(|found| found.current)
+            .ok_or_else(|| Failure::not_found(format!("no page {}", printed(page))))?,
+    };
+    if let Some(name) = &step.key
+        && bases.is_none()
+    {
         let named = RevisionReference {
             root: name.clone(),
             revision: None,
@@ -700,6 +983,51 @@ pub(crate) fn edit(
             ..AnnotationPatch::default()
         },
     })
+}
+
+/// Match either a literal reference or a Page name witnessed by the exact
+/// written revision (or initial revision for a root target). Current name
+/// reuse cannot make a different root match.
+fn recorded_target(
+    reader: &Reader<'_>,
+    selected: &RevisionReference,
+    target: &RevisionReference,
+) -> Result<bool, Failure> {
+    if selected.revision != target.revision {
+        return Ok(false);
+    }
+    let exact = RevisionReference::exact(
+        target.root.clone(),
+        target
+            .revision
+            .clone()
+            .unwrap_or_else(|| target.root.clone()),
+    );
+    Ok(reader
+        .annotation(&exact)?
+        .is_some_and(|ann| named_record(&selected.root, &ann)))
+}
+
+pub(super) fn withdrawal_matches(
+    reader: &Reader<'_>,
+    selected: &[Reference],
+    targets: &[Reference],
+) -> Result<bool, Failure> {
+    if selected.len() != targets.len() {
+        return Ok(false);
+    }
+    for (selected, target) in selected.iter().zip(targets) {
+        let matches = match (selected, target) {
+            (Reference::Page(page), Reference::Annotation(target)) => {
+                recorded_target(reader, page, target)?
+            }
+            _ => selected == target,
+        };
+        if !matches {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The rows a withdrawal names, with each page as its record: the family
