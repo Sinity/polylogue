@@ -5,6 +5,17 @@ use polylogue_model::Json;
 use polylogue_model::JsonExt;
 use std::io::BufRead;
 
+/// Releases with observed overstated copied-fork boundaries. An unknown
+/// version or prerelease does not opt into inferred boundaries.
+pub(crate) fn legacy_fork_boundary(version: &str) -> bool {
+    let mut parts = version.split('.');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("0"), Some("144" | "145" | "146" | "147"), Some(patch), None)
+            if patch.parse::<u64>().is_ok()
+    )
+}
+
 /// Reads the first nonempty record. Only a rollout header establishes
 /// identity; file names and conversation text do not.
 pub(crate) fn rollout_id(mut reader: impl BufRead) -> std::io::Result<RecordedId> {

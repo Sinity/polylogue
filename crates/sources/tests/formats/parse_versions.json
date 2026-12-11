@@ -52,7 +52,7 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,codex-rollout=1,hook-spool=2,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=6,codex-rollout=2,hook-spool=2,inline-bytes=1",
     "31b1e08df9f4a5adfbe7ef2bbaadbf6d6c62e01de7136b2013a29f832332a1f0"
   ],
   "codex-cloud": [
