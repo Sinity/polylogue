@@ -9,7 +9,8 @@ use crate::protocol::line::StepAnswer;
 use crate::protocol::not_built;
 use crate::protocol::steps::{EditStep, JudgeStep, NoteStep, TagStep, WithdrawStep};
 use polylogue_model::annotation::{
-    AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation, NewAnnotationLink,
+    AnnotationFact, AnnotationKind, AnnotationPatch, Change, LinkRole, NewAnnotation,
+    NewAnnotationLink, ValueShape,
 };
 use polylogue_model::user::UserWrite;
 use polylogue_model::{Reference, RevisionReference, Timestamp};
@@ -314,28 +315,8 @@ impl Verb for Edit {
         }
         let text = text(&step, selection)?;
         let annotations = annotations("edit", selection)?;
-        let bases = {
-            let reader = call.reader()?;
-            annotations
-                .into_iter()
-                .map(|reference| match reference.revision {
-                    Some(_) => Ok(reference),
-                    None => {
-                        let found = stored_annotation(&reader, &reference)?;
-                        Ok(RevisionReference::exact(found.fact.root, found.fact.id))
-                    }
-                })
-                .collect::<Result<Vec<_>, Failure>>()?
-        };
-        let patch = AnnotationPatch {
-            key: step.key.map_or(Change::Keep, Change::Set),
-            value: Change::Set(Value::String(text)),
-            ..AnnotationPatch::default()
-        };
-        if bases.is_empty() {
-            return Err(Failure::bad_request("bases must not be empty"));
-        }
-        wrote(UserWrite::ReviseAnnotations { bases, patch }, call, None)
+        let write = edit_write(annotations, step.key, &text, call)?;
+        wrote(write, call, None)
     }
     fn would(step: &EditStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         if super::page::selected(selection)?.is_some() {
@@ -350,6 +331,97 @@ impl Verb for Edit {
             "would write a new revision of {}",
             selection.described()
         ))
+    }
+}
+
+fn edit_write(
+    mut references: Vec<RevisionReference>,
+    key: Option<String>,
+    text: &str,
+    call: &Call<'_>,
+) -> Result<UserWrite, Failure> {
+    if references.is_empty() {
+        return Err(Failure::bad_request("bases must not be empty"));
+    }
+    let key = key.map_or(Change::Keep, Change::Set);
+    let reader = call.reader()?;
+    // The line journals the selection as given. A root in that selection may
+    // have moved since this step accepted its exact bases.
+    if let Some(previous) = reader.user_request(call.request_id)? {
+        if let UserWrite::ReviseAnnotations { bases, patch } = &previous.write
+            && previous.machine == call.invocation.machine
+            && previous.authorship == call.invocation.authorship
+            && references.len() == bases.len()
+            && references.iter().zip(bases).all(|(selected, base)| {
+                selected.root == base.root && (selected.revision.is_none() || selected == base)
+            })
+        {
+            // A recorded string replacement has the complete text intent.
+            if *patch
+                == (AnnotationPatch {
+                    key: key.clone(),
+                    value: Change::Set(Value::String(text.to_owned())),
+                    ..AnnotationPatch::default()
+                })
+            {
+                return Ok(previous.write);
+            }
+            references.clone_from(bases);
+        } else {
+            return Err(polylogue_store::StoreError::Conflict(call.request_id.into()).into());
+        }
+    }
+    let mut edited = None;
+    for reference in &mut references {
+        let fact = stored_annotation(&reader, reference)?.fact;
+        let value = edited_value(&fact, text)?;
+        if edited.as_ref().is_some_and(|previous| previous != &value) {
+            return Err(Failure::bad_value(
+                "edit cannot merge bases with different authored fields",
+            ));
+        }
+        edited = Some(value);
+        *reference = RevisionReference::exact(fact.root, fact.id);
+    }
+    Ok(UserWrite::ReviseAnnotations {
+        bases: references,
+        patch: AnnotationPatch {
+            key,
+            value: Change::Set(edited.expect("the selection has at least one base")),
+            ..AnnotationPatch::default()
+        },
+    })
+}
+
+fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, Failure> {
+    let text = Value::String(text.to_owned());
+    let unsupported = || {
+        Failure::bad_value(format!(
+            "{} has no text that edit can replace",
+            fact.reference()
+        ))
+    };
+    match fact.value.as_ref() {
+        None | Some(Value::String(_) | Value::Null) => Ok(text),
+        Some(Value::Object(fields)) => {
+            let field = match fact.kind.spec().value {
+                ValueShape::Claim
+                | ValueShape::Finding
+                | ValueShape::Question
+                | ValueShape::Message => "text",
+                ValueShape::Decision if fields.contains_key("text") => "text",
+                ValueShape::Judgment => "reason",
+                ValueShape::Rubric | ValueShape::Role => "instructions",
+                ValueShape::SavedQuery => {
+                    return Err(Failure::bad_value("use save to change a saved query"));
+                }
+                _ => return Err(unsupported()),
+            };
+            let mut fields = fields.clone();
+            fields.insert(field.into(), text);
+            Ok(Value::Object(fields))
+        }
+        Some(_) => Err(unsupported()),
     }
 }
 
