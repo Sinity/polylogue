@@ -26,6 +26,8 @@ CREATE TABLE parse_state (
   -- activity time of its input in the catch-up order once it is parsed,
   -- which is its file's time until then.
   stated_activity_at   INTEGER,
+  -- A requested reread does not change which parser produced the visible rows.
+  force_reparse     INTEGER NOT NULL DEFAULT 0 CHECK (force_reparse IN (0, 1)),
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;

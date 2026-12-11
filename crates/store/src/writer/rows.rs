@@ -91,6 +91,17 @@ pub(crate) fn write_append(
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {
         parses::start_replacement(tx, w.changes, input_pk, chain, touched)?;
+        if previous.version().is_some_and(|prior| {
+            prior != p.parse_version
+                && (b.input.format == "chatgpt"
+                    || (prior.is_empty()
+                        && matches!(
+                            b.input.format.as_str(),
+                            "browser-capture" | "polylogue-bundle"
+                        )))
+        }) {
+            recompose_shared_chatgpt(tx, input_pk, chain, touched)?;
+        }
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
     parses::write(
@@ -207,9 +218,39 @@ pub(crate) fn write_append(
     Ok(next)
 }
 
+/// A parser-version transition can change which conversation owns a shared
+/// node even when both records state the same bytes as before. Name only
+/// nodes this chain already stated in more than one conversation's archive.
+fn recompose_shared_chatgpt(
+    tx: &Connection,
+    input_pk: i64,
+    chain: i64,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(
+        "SELECT m.id FROM message m JOIN session s ON s.pk=m.session_pk
+         WHERE m.input_pk=?1 AND m.source_chain=?2
+           AND m.id >= 'chatgpt:' AND m.id < 'chatgpt;' AND m.stated_id IS NULL
+           AND EXISTS(SELECT 1 FROM message_other_parse o
+                      WHERE o.message_pk=m.pk AND o.message_id=m.id
+                        AND o.session_id<>coalesce(m.stated_session,s.id))
+         UNION
+         SELECT m.id FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
+         JOIN session s ON s.pk=m.session_pk
+         WHERE o.input_pk=?1 AND o.chain=?2
+           AND o.message_id >= 'chatgpt:' AND o.message_id < 'chatgpt;' AND o.message_id=m.id
+           AND o.session_id<>coalesce(m.stated_session,s.id)",
+    )?;
+    for id in query.query_map(params![input_pk, chain], |row| row.get::<_, String>(0))? {
+        touched.messages.entry(id?).or_default();
+    }
+    Ok(())
+}
+
 /// Ends a unit that wrote parses: computes the session rows of what they
 /// state and marks the sessions it touched pending their summaries.
-/// Returns the messages stated and the message rows written.
+/// Returns the messages stated, the message rows written and the names
+/// this unit adds to the batch's whole composition after it commits.
 ///
 /// The sessions the unit names for whole composition are composed here
 /// when it is a transaction of its own. Inside the writer's open batch

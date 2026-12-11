@@ -46,18 +46,13 @@ pub enum Again {
     OriginWaiting(String),
 }
 
-/// The chains made pending by [`Again::Origin`]: no parser version is empty.
-const AGAIN: &str = "";
-
 impl IndexWriterThread {
     pub(super) fn again(&mut self, again: &Again) -> Result<u64> {
         let of_origin = "input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)";
         if let Again::OriginWaiting(origin) = again {
             return Ok(self.index.query_row(
-                &format!(
-                    "SELECT count(*) FROM parse_state WHERE parser_version = ?2 AND {of_origin}"
-                ),
-                params![origin, AGAIN],
+                &format!("SELECT count(*) FROM parse_state WHERE force_reparse=1 AND {of_origin}"),
+                [origin],
                 |row| row.get::<_, i64>(0),
             )? as u64);
         }
@@ -70,8 +65,8 @@ impl IndexWriterThread {
                 0
             }
             Again::Origin(origin) => tx.execute(
-                &format!("UPDATE parse_state SET parser_version = ?2 WHERE {of_origin}"),
-                params![origin, AGAIN],
+                &format!("UPDATE parse_state SET force_reparse=1 WHERE {of_origin}"),
+                [origin],
             )? as u64,
             Again::OriginWaiting(_) => unreachable!("answered above"),
         };

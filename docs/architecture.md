@@ -765,7 +765,7 @@ What a change costs:
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 
-The ChatGPT statement-key transition recognizes the exact previous parse layout and expands the key of its alternate message statements in one transaction. It preserves the other tables and queues ordinary catch-up for ChatGPT exports and multiplexed chains that recorded ChatGPT sessions.
+The ChatGPT statement-key transition recognizes the installed predecessor's parse layout and expands the key of its alternate message statements in one transaction. Ordinary catch-up replaces the affected ChatGPT exports and multiplexed chains that recorded ChatGPT sessions. A requested reread keeps the old parser's version on the visible reading until its replacement commits. The writer recomposes shared ChatGPT nodes at that transition even when the underlying source statements compare equal.
 
 Every group but `base` and `capture_facts` depends on `parse`, so a changed
 `parse` group would leave only rows computed again from inputs.db, at the

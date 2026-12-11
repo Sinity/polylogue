@@ -562,13 +562,16 @@ fn chatgpt_statement_upgrade_preserves_existing_rows_and_targets_catch_up() {
     for _ in 0..2 {
         assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
         let versions = conn
-            .prepare("SELECT parser_version FROM parse_state ORDER BY input_pk")
+            .prepare("SELECT parser_version,force_reparse FROM parse_state ORDER BY input_pk")
             .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| <(String, bool)>::try_from(row))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(versions, ["", "previous", "previous"]);
+        assert_eq!(
+            versions,
+            [true, false, false].map(|pending| ("previous".to_owned(), pending))
+        );
         let statement: (String, i64, i64, i64) = conn.query_row(
             "SELECT session_id,source_start,source_length,(SELECT parse_holds FROM text WHERE id=9)
              FROM message_other_parse",
@@ -584,6 +587,22 @@ fn chatgpt_statement_upgrade_preserves_existing_rows_and_targets_catch_up() {
                 .unwrap()
         );
     }
+    let recorded = crate::parse_state::state_of_input(&conn, "multiplexed", 1).unwrap();
+    assert_eq!(recorded.version(), Some("previous"));
+    let scheduled = crate::parse_state::state(&conn, 1, 1).unwrap();
+    assert_eq!(
+        polylogue_model::chain::parse_need(
+            &scheduled,
+            &polylogue_model::chain::ChainFacts {
+                stored: 50,
+                parser: Some("previous".to_owned()),
+                finished: true,
+            },
+        ),
+        polylogue_model::chain::ParseNeed::Whole,
+    );
+    crate::parse_state::write(&conn, 1, 1, &recorded, None).unwrap();
+    assert_eq!(crate::parse_state::state(&conn, 1, 1).unwrap(), recorded);
 }
 
 /// Appends a snapshot when the recorded declarations and versions change.

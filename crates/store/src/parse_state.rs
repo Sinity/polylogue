@@ -35,7 +35,8 @@ row! {
         pub failure_detail: Option<String>,
     }
     statements {
-        pub(crate) const OF_CHAIN = "SELECT input_pk, chain, state, parser_version, parsed_length,
+        pub(crate) const OF_CHAIN = "SELECT input_pk, chain, state,
+            CASE WHEN force_reparse=1 THEN '' ELSE parser_version END AS parser_version, parsed_length,
             waiting, used, skipped, unreadable, parser_state, failure_kind, failure_detail
             FROM parse_state WHERE input_pk = ?1 AND chain = ?2";
         pub(crate) const OF_INPUT_CHAIN = "SELECT p.input_pk, p.chain, p.state, p.parser_version,
@@ -49,14 +50,15 @@ row! {
             parser_version = excluded.parser_version, parsed_length = excluded.parsed_length,
             waiting = excluded.waiting, used = excluded.used, skipped = excluded.skipped,
             unreadable = excluded.unreadable, parser_state = excluded.parser_state,
-            failure_kind = excluded.failure_kind, failure_detail = excluded.failure_detail";
+            failure_kind = excluded.failure_kind, failure_detail = excluded.failure_detail, force_reparse = 0";
     }
 }
 
 /// The columns of a `parse_state` row aliased `p`, in [`ParseStateRow`]'s
 /// order, with the resume state read only as present or absent: what
 /// planning needs, without decoding every chain's parser state.
-pub(crate) const PLANNED_COLUMNS: &str = "p.input_pk, p.chain, p.state, p.parser_version,
+pub(crate) const PLANNED_COLUMNS: &str = "p.input_pk, p.chain, p.state,
+    CASE WHEN p.force_reparse=1 THEN '' ELSE p.parser_version END,
     p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
     p.failure_kind, p.failure_detail";
 
@@ -192,7 +194,8 @@ impl ParseStateRow {
     }
 }
 
-/// The state of chain `chain` of input `input_pk`.
+/// The writer's continuation state. A requested reread blocks an older
+/// continuation while leaving the recorded parser version available to readers.
 pub(crate) fn state(conn: &Connection, input_pk: i64, chain: i64) -> Result<ChainState> {
     conn.maybe(&ParseStateRow::OF_CHAIN, params![input_pk, chain])?
         .map_or(Ok(ChainState::Unparsed), ParseStateRow::state)

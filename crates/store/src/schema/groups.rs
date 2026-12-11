@@ -288,7 +288,9 @@ fn expand_message_statement_key(conn: &Connection, parse: &Group) -> Result<()> 
     conn.execute_batch(
         "DROP VIEW current_message_parse;
          DROP VIEW message_parse;
-         ALTER TABLE message_other_parse RENAME TO old_message_other_parse;",
+         ALTER TABLE message_other_parse RENAME TO old_message_other_parse;
+         ALTER TABLE parse_state ADD COLUMN force_reparse INTEGER NOT NULL DEFAULT 0
+           CHECK (force_reparse IN (0, 1));",
     )?;
     let sql = |name: &str| {
         objects
@@ -312,11 +314,13 @@ fn expand_message_statement_key(conn: &Connection, parse: &Group) -> Result<()> 
     }
     conn.execute_batch(sql("message_parse")?)?;
     conn.execute_batch(sql("current_message_parse")?)?;
-    // The export has its own parser version. A multiplexed input (such as
-    // a browser capture or bundle) uses the ordinary reparse sentinel only
-    // for chains whose known session statements include ChatGPT.
+    // The export has its own parser version. In multiplexed inputs such
+    // as browser captures and bundles, request a reread only where the
+    // recorded sessions include ChatGPT. Also carry forward pending
+    // requests written with the predecessor's empty version marker.
     conn.execute_batch(
-        "UPDATE parse_state SET parser_version=''
+        "UPDATE parse_state SET force_reparse=1 WHERE parser_version='';
+         UPDATE parse_state SET force_reparse=1
          WHERE (input_pk,chain) IN (
            SELECT input_pk,chain FROM session_parse
            WHERE session_id >= 'chatgpt:' AND session_id < 'chatgpt;')
