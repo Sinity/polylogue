@@ -58,6 +58,7 @@ impl<'a> RecordedQuery<'a> {
         )?;
         let accepted = ask
             .context
+            .invocation()
             .accepted_request()
             .map(serde_json::to_value)
             .transpose()

@@ -205,6 +205,7 @@ fn sessions(
     let context = call.context()?;
     let for_session = for_session.or_else(|| {
         context
+            .invocation()
             .calling_session()
             .and_then(|id| SessionId::parse(id).ok())
     });

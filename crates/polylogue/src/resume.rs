@@ -117,6 +117,7 @@ pub(crate) fn resumable(
 ) -> Result<(Vec<ResumableSession>, Option<String>), Failure> {
     let invocation = context
         .invocation()
+        .clone()
         .with_working_directory(Some(cwd.to_owned()))
         .with_calling_session(caller.map(ToString::to_string));
     let scoped = Arc::new(Context::standalone(invocation, context.clock.day.clone()));
