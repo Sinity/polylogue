@@ -276,7 +276,7 @@ fn schema_rows(conn: &Connection, schema: &str) -> Result<Vec<(String, String, S
 /// `CREATE TABLE|INDEX|UNIQUE INDEX|VIEW|TRIGGER` and `ALTER TABLE` at the
 /// start of a line names `schema`. The schema files start each statement on
 /// its own line.
-fn qualified(sql: &str, schema: &str) -> String {
+pub(crate) fn qualified(sql: &str, schema: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 64);
     for line in sql.lines() {
         let mut done = false;

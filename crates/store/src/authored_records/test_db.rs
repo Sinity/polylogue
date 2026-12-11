@@ -1,29 +1,8 @@
 //! Test connections laid out as the authored and query writers' are: main
 //! `:memory:`, with in-memory archive files attached under their schema names
 //! (`inputs`, `authored`, `queries`) and created from the shipped schema.
+use crate::schema::qualified;
 use rusqlite::Connection;
-
-/// The schema's statements with each created table and index named in
-/// `schema`, as a file attached under that name needs them.
-fn qualified(sql: &str, schema: &str) -> String {
-    sql.lines()
-        .map(|line| {
-            for prefix in [
-                "CREATE TABLE ",
-                "CREATE UNIQUE INDEX ",
-                "CREATE INDEX ",
-                "ALTER TABLE ",
-                "UPDATE ",
-            ] {
-                if let Some(rest) = line.strip_prefix(prefix) {
-                    return format!("{prefix}{schema}.{rest}");
-                }
-            }
-            line.to_owned()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 /// Attaches an empty in-memory file as `schema` and creates `sql` in it.
 pub(crate) fn attach(conn: &Connection, schema: &str, sql: &str) {
