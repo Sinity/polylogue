@@ -2,7 +2,9 @@
 //! `test_parsers_codex.py` and `test_codex_event_stream_contract.py`.
 
 use crate::support::{blocks, jsonl, messages, parse, sessions};
+use polylogue_model::Block;
 use serde_json::{Value, json};
+use std::path::Path;
 
 const PATH: &str = ".codex/sessions/2026/03/01/rollout-2026-03-01T10-00-00-019a0000-0000-7000-8000-000000000001.jsonl";
 const SID: &str = "019a0000-0000-7000-8000-000000000001";
@@ -99,6 +101,131 @@ fn a_still_running_command_has_no_verdict_yet() {
         ),
         json!({"kind": "unknown", "reason": "running_in_background"})
     );
+}
+
+#[test]
+fn repeated_polls_keep_the_background_result_on_the_starting_call() {
+    for (start, poll, args, running, terminal, expected) in [
+        (
+            "exec_command",
+            "write_stdin",
+            json!({"session_id": 31337, "chars": ""}),
+            "Process running with session ID 31337",
+            "Process exited with code 7",
+            json!({"kind": "error", "reason": {"kind": "exit_code", "detail": 7}}),
+        ),
+        (
+            "exec",
+            "wait",
+            json!({"cell_id": "4"}),
+            "Script running with cell ID 4",
+            "Script failed",
+            json!({"kind": "error"}),
+        ),
+    ] {
+        let poll_call = |id| {
+            let mut call = call(id, poll);
+            call["payload"]["arguments"] = json!(args.to_string());
+            call
+        };
+        let p = run(&[
+            meta(json!({})),
+            call("start", start),
+            output("start", running),
+            poll_call("intermediate"),
+            output("intermediate", running),
+            poll_call("terminal"),
+            output("terminal", terminal),
+        ]);
+        let updates = p["output"]["background"].as_array().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["call_id"], "start");
+        assert_eq!(updates[0]["outcome"], expected);
+        let result = blocks(&p)
+            .into_iter()
+            .find(|b| b["type"] == "tool_result" && b["call_id"] == "intermediate")
+            .unwrap();
+        assert_eq!(
+            result["outcome"],
+            json!({"kind": "unknown", "reason": "running_in_background"})
+        );
+    }
+}
+
+const INLINE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=";
+
+fn image_prompt(id: &str) -> Value {
+    let mut item = user("image probe");
+    item["payload"]["id"] = json!(id);
+    item["payload"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "input_image", "image_url": INLINE_PNG}));
+    item
+}
+
+#[test]
+fn prompt_mirrors_keep_inline_images_in_both_orders_across_appends() {
+    let event = record(
+        "event_msg",
+        json!({"type": "user_message", "message": "image probe", "images": []}),
+    );
+    let item = image_prompt("prompt-item");
+    let origin = polylogue_sources::origin::by_name("codex").unwrap();
+    let parser = (origin.open)(Path::new(PATH)).unwrap();
+    for (first, second) in [(event.clone(), item.clone()), (item, event)] {
+        let header = meta(json!({}));
+        let all = jsonl(&[header.clone(), first.clone(), second.clone()]);
+        let prefix = jsonl(&[header, first]);
+        let (whole, _) = parser.step(None, &all, 0).unwrap();
+        let (before, state) = parser.step(None, &prefix, 0).unwrap();
+        let (after, _) = parser
+            .step(Some(&state), &jsonl(&[second]), before.consumed)
+            .unwrap();
+
+        assert_eq!(whole.output.messages.len(), 1);
+        let rich = &whole.output.messages[0];
+        assert!(matches!(
+            rich.message.blocks.as_slice(),
+            [Block::Text { text }, Block::Image(image)]
+                if text == "image probe" && image.media_type.as_deref() == Some("image/png")
+        ));
+        assert_eq!(whole.output.blobs.len(), 1);
+        let blob = &whole.output.blobs[0];
+        assert_eq!(blob.size, 68);
+        assert!(blob.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert_eq!(before.output.messages.len(), 1);
+        let first_row = &before.output.messages[0];
+        if before.output.blobs.is_empty() {
+            // A mirror appended after a visible prompt updates the same row.
+            assert_eq!(rich.message.id, first_row.message.id);
+            assert_eq!(rich.offset, first_row.offset);
+            assert_eq!(after.output.messages, whole.output.messages);
+            assert_eq!(after.output.blobs, whole.output.blobs);
+        } else {
+            assert_eq!(rich, first_row);
+            assert!(after.output.messages.is_empty());
+            assert!(after.output.blobs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn distinct_equal_text_prompts_keep_each_occurrence() {
+    let p = run(&[
+        meta(json!({})),
+        image_prompt("first"),
+        image_prompt("second"),
+    ]);
+    let prompts = messages(&p);
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0]["id"], "codex:first");
+    assert_eq!(prompts[1]["id"], "codex:second");
+    for prompt in prompts {
+        assert_eq!(prompt["blocks"][0]["text"], "image probe");
+        assert_eq!(prompt["blocks"][1]["type"], "image");
+    }
 }
 
 #[test]
