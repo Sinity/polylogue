@@ -94,8 +94,8 @@ fn simultaneous_archive_owners_apply_distinct_prices_and_reopen_recomputes_only_
     let mut left = WriterArchive::priced_at(&left_root, Arc::clone(&first));
     let mut right = WriterArchive::priced_at(&right_root, Arc::clone(&second));
     let mut response = model_message(
-        "a",
-        "answer",
+        "claude-code:a",
+        "claude-code:answer",
         "synthetic-price",
         T0,
         &tokens(10, 0, None, 2),
