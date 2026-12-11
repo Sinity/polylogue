@@ -38,6 +38,178 @@ fn engine_of(
     crate::import::tests::engine(home, 64 << 20)
 }
 
+#[test]
+fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
+    use polylogue_store::source_read::SourceSelector;
+    use std::{fs, io::Write as _};
+
+    let home = polylogue_testkit::ClaudeHome::new();
+    let relative = ".gemini/tmp/project/chats/parent/child.jsonl";
+    let path = home.home.join(relative);
+    let copy = home.dir.path().join("recovered").join(relative);
+    let bytes = concat!(
+        "{\"sessionId\":\"side-recording\",\"projectHash\":\"example\",\"kind\":\"subagent\"}\n",
+        "{\"id\":\"u1\",\"type\":\"user\",\"content\":\"stored question\"}\n",
+    );
+    let length = bytes.len() as u64;
+    let digest = polylogue_model::BlobHash::of(bytes.as_bytes());
+    let session = polylogue_model::SessionId::parse("gemini-cli:side-recording").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, bytes).unwrap();
+
+    let side = polylogue_sources::origin::TOOL_CONTEXT;
+    let selector = |origin: &str, path: &Path| SourceSelector {
+        origin: origin.into(),
+        machine: "test-machine".into(),
+        path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
+    };
+    let original = {
+        let (mut engine, _lock) = engine_of(&home);
+        // Supply the predecessor's discovery verdict to the ordinary capture
+        // path. Its observation and bytes are written by the capture writer.
+        let found = FoundFile {
+            path: path.clone(),
+            origin: polylogue_sources::origin::by_name(side).unwrap(),
+        };
+        let facts = FileFacts::of(&fs::metadata(&path).unwrap());
+        let mut report = Report::default();
+        let Some(Queued::File(file)) = engine
+            .capture
+            .compare_file(&found, facts, false, &mut report)
+            .unwrap()
+        else {
+            panic!("the predecessor's observation should capture a side file");
+        };
+        let mut captured = file.run(&engine.worker_context(), engine.pool.shared());
+        captured.answered();
+        captured.result.unwrap();
+        home.read(|r| r.source_snapshot(selector(side, &path)))
+            .confirmed
+            .unwrap()
+    };
+    let known = || {
+        home.read(|r| r.known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes()))
+            .unwrap()
+    };
+    let before = known();
+    assert_eq!(before.input_id, original.input);
+    assert_eq!(before.format, side);
+    let chain = before.chain.unwrap();
+
+    {
+        let (mut engine, _lock) = engine_of(&home);
+        assert!(
+            collect::discover(&engine.config)
+                .iter()
+                .any(|file| file.path == path && file.origin == "gemini-cli")
+        );
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(known(), before);
+        assert!(home.read(|r| r.session(&session)).is_none());
+        assert!(
+            home.read(|r| r.source_snapshot(selector("gemini-cli", &path)))
+                .confirmed
+                .is_none()
+        );
+
+        let recovered =
+            home.read(|r| r.stored_range(&original.input, chain, 0, length, &engine.blobs));
+        assert_eq!(polylogue_model::BlobHash::of(&recovered), digest);
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, recovered).unwrap();
+
+        #[cfg(feature = "faults")]
+        {
+            use polylogue_store::fault::{self, Action};
+            fault::arm("capture.after_commit", "", Action::Fail, 0, 1);
+            let interrupted = engine.import(std::slice::from_ref(&copy));
+            fault::clear();
+            assert!(!interrupted.unwrap().work.errors.is_empty());
+        }
+    }
+
+    let (mut engine, _lock) = engine_of(&home);
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    #[cfg(feature = "faults")]
+    assert_eq!(home.read(|r| r.messages(&session, false)).len(), 1);
+    let report = engine.import(std::slice::from_ref(&copy)).unwrap();
+    assert!(
+        report.refused.is_empty() && report.work.errors.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.packages[0].original, Some(digest));
+    #[cfg(feature = "faults")]
+    assert_eq!(report.already_stored, [copy.clone()]);
+
+    let imported = home.read(|r| r.source_snapshot(selector("gemini-cli", &copy)));
+    assert_eq!(
+        imported.confirmed.as_ref().unwrap().input,
+        digest.to_string()
+    );
+    let repeated = engine.import(std::slice::from_ref(&copy)).unwrap();
+    assert_eq!(repeated.already_stored, [copy.clone()]);
+    let conflict = engine
+        .import_with_options(
+            std::slice::from_ref(&copy),
+            &crate::ImportOptions {
+                origin: Some("openai-chat".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        conflict
+            .work
+            .errors
+            .iter()
+            .any(|error| error.message.contains("already parsed as another origin")),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        home.read(|r| r.source_snapshot(selector("gemini-cli", &copy))),
+        imported
+    );
+
+    let suffix = b"{\"id\":\"a1\",\"type\":\"gemini\",\"content\":\"later answer\"}\n";
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(suffix)
+        .unwrap();
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    let messages = home.read(|r| r.messages(&session, false));
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.text())
+            .collect::<Vec<_>>(),
+        ["stored question"]
+    );
+
+    let after = known();
+    assert_eq!(after.input_id, original.input);
+    assert_eq!(after.format, side);
+    assert_eq!(after.chain, Some(chain));
+    assert_eq!(after.stored, length + suffix.len() as u64);
+    assert_eq!(
+        home.read(|r| r.source_snapshot(selector(side, &path)))
+            .confirmed,
+        Some(original.clone())
+    );
+    assert_eq!(
+        home.read(|r| r.stored_range(&original.input, chain, 0, length, &engine.blobs)),
+        bytes.as_bytes()
+    );
+    assert_eq!(
+        home.read(|r| r.stored_range(&original.input, chain, length, after.stored, &engine.blobs)),
+        suffix
+    );
+}
+
 fn failure(about: &str) -> Failure {
     Failure::bug(about, "a failure a test put there")
 }
