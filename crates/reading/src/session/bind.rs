@@ -17,10 +17,7 @@ pub(super) fn bind_context(
     request: &ReadRequest,
     composed: &mut ComposedSession,
 ) -> Result<Option<ReadRequest>, Error> {
-    let anchor = match Reference::parse(&request.target).ok() {
-        Some(Reference::Message(message)) => Some(message),
-        _ => None,
-    };
+    let anchor = super::context_message(&request.target);
     let canonical = anchor
         .as_ref()
         .map(|anchor| reader.canonical_message_id(anchor))

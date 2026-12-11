@@ -99,6 +99,64 @@ fn message(part: &str) -> String {
     format!("message:claude-code:{part}")
 }
 
+#[test]
+fn recorded_request_native_alias_ranges_use_canonical_transcript_endpoints() {
+    let home = ClaudeHome::new();
+    let mut foreign = prompt("foreign", "", EARLY);
+    foreign["sessionId"] = json!("foreign-session");
+    append(&home, "foreign-session.jsonl", &[foreign]);
+    append(
+        &home,
+        FILE,
+        &[
+            prompt("prompt-a", "", EARLY),
+            response("head", "prompt-a", "response-a", Some("q1"), Some(TIED)),
+            response("tail", "head", "response-a", Some("q2"), Some(TIED)),
+            prompt("later", "tail", LATE),
+            request(SESSION, "q1", "shape-a", "model-a", EARLY),
+            request(SESSION, "q2", "shape-b", "model-b", EARLY),
+        ],
+    );
+    catch_up(&home);
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let dialogue = |range: &str| {
+        let (services, operation, mut request) = typed_request(range);
+        request.options.view = View::Dialogue;
+        crate::page(&reader, &services, &request, &operation, None)
+            .map(|(page, _)| page.document.items)
+    };
+    let canonical = dialogue("message:claude-code:head..claude-code:later").unwrap();
+    item_with_text(&canonical, "Response part head");
+    item_with_text(&canonical, "Response part tail");
+    item_with_text(&canonical, "Synthetic prompt");
+    assert_eq!(
+        dialogue("message:claude-code:tail..claude-code:later").unwrap(),
+        canonical
+    );
+    assert_eq!(
+        dialogue("message:claude-code:prompt-a..claude-code:tail").unwrap(),
+        dialogue("message:claude-code:prompt-a..claude-code:head").unwrap(),
+    );
+    assert!(matches!(
+        dialogue("message:claude-code:later..claude-code:tail"),
+        Err(Error::BadRequest(Reason::RangeEndsBeforeStart {}))
+    ));
+    assert!(matches!(
+        dialogue("message:claude-code:tail..claude-code:foreign"),
+        Err(Error::BadRequest(Reason::RangeAcrossSessions {}))
+    ));
+    assert!(matches!(
+        dialogue("message:claude-code:tail..claude-code:missing"),
+        Err(Error::NotFound(_))
+    ));
+    let context = read(&reader, "message:claude-code:head..claude-code:tail");
+    item_with_text(
+        &context,
+        "Recorded request q2 by harness version 2.2.0: model model-b",
+    );
+}
+
 fn item_with_text<'a>(items: &'a [ReadItem], expected: &str) -> &'a ReadItem {
     items
         .iter()

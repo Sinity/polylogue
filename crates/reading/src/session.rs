@@ -94,6 +94,8 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
             })
         }
         Reference::MessageRange { first, last } => {
+            let first = reader.canonical_message_id(&first)?;
+            let last = reader.canonical_message_id(&last)?;
             let session = session_of(&first)?;
             if session_of(&last)? != session {
                 return Err(Reason::RangeAcrossSessions {}.into());
@@ -131,6 +133,17 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
         }
         _ => None,
     })
+}
+
+/// The original written endpoint of a message selection. A range's ending
+/// record names the context when both endpoints resolve to one message.
+fn context_message(target: &str) -> Option<MessageId> {
+    match Reference::parse(target).ok()? {
+        Reference::Message(message) | Reference::MessageRange { last: message, .. } => {
+            Some(message)
+        }
+        _ => None,
+    }
 }
 
 /// A stored session's display title and header kind.

@@ -5,7 +5,7 @@
 use super::{Scope, still_wanted};
 use crate::Error;
 use polylogue_model::Reason;
-use polylogue_model::{MessageId, Reference, SessionId, read::*};
+use polylogue_model::{MessageId, SessionId, read::*};
 use polylogue_store::Reader;
 use polylogue_store::items::ItemVersions;
 use polylogue_store::requests::RequestAttribution;
@@ -627,10 +627,8 @@ pub(super) fn runs(
                     .map(|message| (part, message))
             });
         let request = if let Some((part, message)) = anchor {
-            let selected_part = match Reference::parse(target) {
-                Ok(Reference::Message(id))
-                    if &id != message && reader.canonical_message_id(&id)? == *message =>
-                {
+            let selected_part = match super::context_message(target) {
+                Some(id) if &id != message && reader.canonical_message_id(&id)? == *message => {
                     Some(id)
                 }
                 _ => None,
