@@ -317,6 +317,7 @@ impl Vectors {
         writable: bool,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> Result<Self> {
+        archive.stop().check()?;
         // Main is `:memory:` and the file is attached as `vectors`, as on
         // every connection that names an archive table.
         let conn = Connection::open_with_flags(

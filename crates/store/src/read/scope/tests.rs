@@ -53,6 +53,12 @@ fn owner_pools_share_scope_across_a_replacement_but_local_observation_is_separat
         crate::Writer::start(&archive),
         Err(StoreError::Stopped)
     ));
+    assert!(matches!(
+        crate::vectors::Vectors::writer(&archive, 1024),
+        Err(StoreError::Stopped)
+    ));
+    let (renewed, _lock) = crate::Archive::open_or_create(dir.path()).unwrap();
+    assert!(crate::vectors::Vectors::writer(&renewed, 1024).is_ok());
     assert!(local.query("SELECT 1", &[]).is_ok());
 }
 
