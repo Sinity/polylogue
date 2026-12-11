@@ -720,9 +720,7 @@ fn start_host(
     let (exited, notify_exit) = UnixStream::pair()?;
     let mut child = command.process_group(0).spawn()?;
     let pid = child.id();
-    let pidfd = rustix::process::Pid::from_raw(pid as i32).and_then(|pid| {
-        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
-    });
+    let pidfd = crate::live_events::pidfd(pid);
     let exited: OwnedFd = pidfd.unwrap_or_else(|| exited.into());
     // This is also the normal host reaper. On kernels without pidfds, closing
     // its pipe reports the exit to the same poll without a timed fallback.

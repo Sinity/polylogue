@@ -6,14 +6,11 @@
 //! rebuild reads again.
 //!
 //! **Process watcher.** The roots are the harness processes that sessions'
-//! live events say are alive. Each root gets a pidfd, whose readiness is its
-//! exit; the exit is written as `RootGone` at once. A root whose process is
-//! already gone, or belongs to an earlier boot, is written gone when first
-//! seen (an earlier boot's roots at that boot's end). Descendants are read
-//! from `/proc/<pid>/task/*/children`, every second while the session has
-//! an open tool call and every fifteen seconds otherwise; only changes are
-//! written. With no roots nothing under `/proc` is read, and `environ` is
-//! never opened.
+//! live events say are alive. Linux uses pidfds for immediate root exit
+//! events and reads descendants from `/proc/<pid>/task/*/children`. macOS
+//! checks roots with native process records and confirmed absence. It has
+//! no descendant sampler. Earlier boots and proven exits produce
+//! `RootGone`; an unavailable native record alone leaves the root unknown.
 //!
 //! **Registry readers.** Claude Code keeps one `sessions/<pid>.json` per
 //! process with its own status word; each change of a file is written as
@@ -34,7 +31,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
 mod pending;
+mod platform;
 pub(crate) use pending::{PendingLines, SharedStatus};
+pub(crate) use platform::pidfd;
 
 #[cfg(test)]
 pub(crate) mod fake_codex;
@@ -99,12 +98,9 @@ fn stat(proc_root: &Path, pid: u32) -> Option<Stat> {
     parse_stat(&std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?)
 }
 
-/// This boot's identity; `None` where the kernel states none.
+/// This boot's identity; `None` if the kernel identity is unavailable.
 pub(crate) fn boot_id() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|id| !id.is_empty())
+    polylogue_store::kernel_boot_id().ok()
 }
 
 /// The process identity of `pid` now, on this boot.
@@ -112,18 +108,21 @@ pub(crate) fn identity(pid: u32) -> Option<ProcessIdentity> {
     Some(ProcessIdentity {
         boot: boot_id()?,
         pid,
-        start: stat(Path::new("/proc"), pid)?.start,
+        start: platform::process_start(pid)?.0,
     })
 }
 
 /// The process identity of `pid` now, on this boot, when it runs: a zombie
 /// has exited and answers nothing.
 pub(crate) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
-    let stat = stat(Path::new("/proc"), pid).filter(|stat| !stat.zombie)?;
+    let (start, zombie) = platform::process_start(pid)?;
+    if zombie {
+        return None;
+    }
     Some(ProcessIdentity {
         boot: boot_id()?,
         pid,
-        start: stat.start,
+        start,
     })
 }
 
@@ -230,7 +229,7 @@ struct WatchedRoot {
 
 /// The process watcher's state between steps.
 pub(crate) struct Watcher {
-    proc_root: PathBuf,
+    proc_root: Option<PathBuf>,
     boot: String,
     boot_time_ms: Option<i64>,
     watched: BTreeMap<String, WatchedRoot>,
@@ -243,7 +242,7 @@ pub(crate) struct Watcher {
 
 impl Watcher {
     pub(crate) fn new(
-        proc_root: PathBuf,
+        proc_root: Option<PathBuf>,
         boot: String,
         boot_time_ms: Option<i64>,
         status: SharedStatus,
@@ -296,16 +295,20 @@ impl Watcher {
                 continue;
             }
             self.watched.remove(&r.session);
-            if !self.alive(&r.root) {
+            let Some(running) = self.root_running(&r.root) else {
+                continue;
+            };
+            if !running {
                 self.reported_gone
                     .insert((r.session.clone(), r.root.clone()));
-            }
-            if r.root.boot != self.boot {
-                // The process belonged to an earlier boot: it ended then.
-                let at = self
-                    .boot_time_ms
-                    .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                    .unwrap_or(now);
+                let at = if r.root.boot != self.boot {
+                    // An earlier boot ended when this one began or before.
+                    self.boot_time_ms
+                        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                        .unwrap_or(now)
+                } else {
+                    now
+                };
                 out.push(line(
                     "process",
                     "RootGone",
@@ -315,22 +318,14 @@ impl Watcher {
                 ));
                 continue;
             }
-            if !self.alive(&r.root) {
-                out.push(line(
-                    "process",
-                    "RootGone",
-                    &session,
-                    now,
-                    identity_payload(&r.root),
-                ));
-                continue;
-            }
-            let pidfd = rustix::process::Pid::from_raw(r.root.pid as i32).and_then(|pid| {
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
-            });
+            let pidfd = pidfd(r.root.pid);
             let mut started = identity_payload(&r.root);
             started["role"] = json!("harness");
-            if let Some(s) = stat(&self.proc_root, r.root.pid) {
+            if let Some(s) = self
+                .proc_root
+                .as_deref()
+                .and_then(|root| stat(root, r.root.pid))
+            {
                 started["ppid"] = json!(s.ppid);
                 started["comm"] = json!(s.comm);
             }
@@ -349,11 +344,18 @@ impl Watcher {
         out
     }
 
-    /// Whether `root` runs now on this boot: same pid and start time, and
-    /// not an exited process waiting to be reaped.
-    fn alive(&self, root: &ProcessIdentity) -> bool {
-        root.boot == self.boot
-            && stat(&self.proc_root, root.pid).is_some_and(|s| s.start == root.start && !s.zombie)
+    /// Whether `root` still runs. An inaccessible native record leaves this
+    /// unknown and must not end the archived process interval.
+    fn root_running(&self, root: &ProcessIdentity) -> Option<bool> {
+        if root.boot != self.boot {
+            return Some(false);
+        }
+        if let Some(proc_root) = &self.proc_root {
+            return Some(
+                stat(proc_root, root.pid).is_some_and(|s| s.start == root.start && !s.zombie),
+            );
+        }
+        platform::root_running(root.pid, root.start)
     }
 
     /// Lines for roots whose pidfd reports an exit, or, without pidfd
@@ -364,7 +366,8 @@ impl Watcher {
             .watched
             .iter()
             .filter(|(session, w)| {
-                ready.contains(*session) || (w.pidfd.is_none() && !self.alive(&w.root))
+                ready.contains(*session)
+                    || (w.pidfd.is_none() && self.root_running(&w.root) == Some(false))
             })
             .map(|(s, _)| s.clone())
             .collect();
@@ -399,6 +402,9 @@ impl Watcher {
     /// lines for what changed.
     pub(crate) fn sample(&mut self, now: jiff::Timestamp, instant: Instant) -> Vec<Value> {
         let mut out = Vec::new();
+        let Some(proc_root) = &self.proc_root else {
+            return out;
+        };
         for (session_key, w) in &mut self.watched {
             if w.next_sample > instant {
                 continue;
@@ -412,13 +418,13 @@ impl Watcher {
             let Ok(session) = SessionId::parse(session_key) else {
                 continue;
             };
-            let found: BTreeMap<(u32, u64), Stat> = descendants(&self.proc_root, w.root.pid)
+            let found: BTreeMap<(u32, u64), Stat> = descendants(proc_root, w.root.pid)
                 .into_iter()
                 .map(|(pid, s)| ((pid, s.start), s))
                 .collect();
             for ((pid, start), s) in &found {
                 if !w.children.contains_key(&(*pid, *start)) {
-                    let base = self.proc_root.join(pid.to_string());
+                    let base = proc_root.join(pid.to_string());
                     let argv: Vec<String> = std::fs::read(base.join("cmdline"))
                         .map(|b| {
                             b.split(|c| *c == 0)
@@ -458,6 +464,9 @@ impl Watcher {
 
     /// The time until the next due sample.
     fn next_wake(&self) -> Duration {
+        if self.proc_root.is_none() {
+            return SAMPLE_OPEN_CALL;
+        }
         let now = Instant::now();
         self.watched
             .values()
@@ -1481,10 +1490,12 @@ pub(crate) fn run(
         })
         .map(Some)?
     };
+    let proc_root = cfg!(target_os = "linux").then(|| PathBuf::from("/proc"));
+    let boot_time = proc_root.as_ref().and_then(|_| boot_time_ms());
     let mut watcher = Watcher::new(
-        PathBuf::from("/proc"),
+        proc_root,
         boot.clone(),
-        boot_time_ms(),
+        boot_time,
         std::sync::Arc::clone(&daemon.live_spool),
     );
     let mut registry = Registry::new(paths.claude_sessions.clone());

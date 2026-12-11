@@ -78,7 +78,7 @@ fn the_watcher_writes_only_changes_and_nothing_without_roots() {
     let proc_root = dir.path().join("proc");
     // No roots: nothing is written.
     let mut w = Watcher::new(
-        dir.path().join("absent"),
+        Some(dir.path().join("absent")),
         "b1".into(),
         Some(0),
         Default::default(),
@@ -93,7 +93,12 @@ fn the_watcher_writes_only_changes_and_nothing_without_roots() {
             (12, 11, 700, "cargo"),
         ],
     );
-    let mut w = Watcher::new(proc_root.clone(), "b1".into(), Some(0), Default::default());
+    let mut w = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        Some(0),
+        Default::default(),
+    );
     let roots = [root("s", 10, 500, "b1")];
     assert_eq!(
         events(&w.update_roots(&roots, now())),
@@ -131,7 +136,12 @@ fn descendants_are_sampled_each_second_during_a_tool_call_and_each_fifteen_secon
     let dir = tempfile::tempdir().unwrap();
     let proc_root = dir.path().join("proc");
     fake_proc(&proc_root, &[(10, 1, 500, "claude")]);
-    let mut watcher = Watcher::new(proc_root.clone(), "b1".into(), Some(0), Default::default());
+    let mut watcher = Watcher::new(
+        Some(proc_root.clone()),
+        "b1".into(),
+        Some(0),
+        Default::default(),
+    );
     let mut live_root = root("s", 10, 500, "b1");
     live_root.open_call = false;
     assert_eq!(
@@ -190,7 +200,7 @@ fn a_root_from_another_boot_or_start_time_is_written_gone() {
     let proc_root = dir.path().join("proc");
     fake_proc(&proc_root, &[(10, 1, 999, "other")]);
     let mut w = Watcher::new(
-        proc_root,
+        Some(proc_root),
         "b2".into(),
         Some(1_700_000_000_000),
         Default::default(),
@@ -232,7 +242,7 @@ fn an_exited_root_waiting_to_be_reaped_is_gone() {
         .unwrap()
         .replace(") S ", ") Z ");
     std::fs::write(&stat, text).unwrap();
-    let mut w = Watcher::new(proc_root, "b1".into(), None, Default::default());
+    let mut w = Watcher::new(Some(proc_root), "b1".into(), None, Default::default());
     let roots = [root("s", 10, 500, "b1")];
     assert_eq!(
         events(&w.update_roots(&roots, now())),
@@ -249,7 +259,12 @@ fn root_gone_retries_after_the_process_spool_becomes_writable() {
         let proc_root = dir.path().join("proc");
         let spool = dir.path().join("spool");
         fake_proc(&proc_root, &[(10, 1, 500, "claude")]);
-        let mut watcher = Watcher::new(proc_root.clone(), "b1".into(), None, Default::default());
+        let mut watcher = Watcher::new(
+            Some(proc_root.clone()),
+            "b1".into(),
+            None,
+            Default::default(),
+        );
         let roots = [root("s", 10, 500, "b1")];
         if !already_gone {
             let started = watcher.update_roots(&roots, now());
@@ -320,7 +335,7 @@ fn a_partial_process_spool_write_retries_only_its_unwritten_suffix() {
     let spool = dir.path().join("spool");
     std::fs::write(&spool, b"blocked").unwrap();
     let mut watcher = Watcher::new(
-        dir.path().join("absent"),
+        Some(dir.path().join("absent")),
         "b1".into(),
         None,
         Default::default(),
@@ -364,6 +379,7 @@ fn a_partial_process_spool_write_retries_only_its_unwritten_suffix() {
     assert_eq!(lines, observed);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_root_exit_is_seen_through_its_pidfd() {
     let mut child = std::process::Command::new("sleep")
@@ -373,7 +389,7 @@ fn a_root_exit_is_seen_through_its_pidfd() {
     let pid = child.id();
     let me = identity(pid).expect("a live child has an identity");
     let mut w = Watcher::new(
-        PathBuf::from("/proc"),
+        Some(PathBuf::from("/proc")),
         me.boot.clone(),
         None,
         Default::default(),
@@ -393,6 +409,45 @@ fn a_root_exit_is_seen_through_its_pidfd() {
     child.wait().unwrap();
     let gone = w.exited(&ready, now());
     assert_eq!(events(&gone), [("RootGone".into(), u64::from(pid))]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_native_process_identity_matches_until_the_process_exits() {
+    let own = live_identity(std::process::id()).expect("current native process");
+    let uuid = uuid::Uuid::parse_str(&own.boot).expect("boot session UUID");
+    assert!(!uuid.is_nil());
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let running = live_identity(pid);
+    let identity = identity(pid);
+    let mut watcher = Watcher::new(None, own.boot.clone(), None, Default::default());
+    let roots = [root(
+        "child",
+        pid,
+        running.as_ref().map_or(0, |process| process.start),
+        &own.boot,
+    )];
+    let started = watcher.update_roots(&roots, now());
+    let sampled = watcher.sample(now(), Instant::now());
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let running = running.expect("live child has a native process identity");
+    assert_eq!(identity, Some(running.clone()));
+    assert_eq!(running.boot, own.boot);
+    assert_eq!(running.pid, pid);
+    assert!(running.start > 0);
+    assert_eq!(events(&started), [("Started".into(), u64::from(pid))]);
+    assert!(sampled.is_empty());
+    assert!(live_identity(pid).is_none());
+    let exited = watcher.exited(&BTreeSet::new(), now());
+    assert_eq!(events(&exited), [("RootGone".into(), u64::from(pid))]);
+    assert!(watcher.update_roots(&roots, now()).is_empty());
 }
 
 #[test]
