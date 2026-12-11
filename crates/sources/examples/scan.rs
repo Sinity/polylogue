@@ -176,7 +176,7 @@ fn scan_reader(parser: &Parse, mut reader: impl Read) -> ScannedInput {
                 )
                 .map(|_| ())
             } else {
-                names.settle(&mut step.output)
+                names.settle_from(&mut step.output, base + step.start)
             }
             .unwrap_or_else(|error| panic!("settling names: {error}"));
             counts.counts.merge(&step.counts);

@@ -204,7 +204,17 @@ impl<B: EarlierRows> ChainNames<B> {
 
     /// Settles a step and keeps what later steps of the run name it by.
     pub fn settle(&mut self, out: &mut Output) -> Result<(), SettleError<B::Error>> {
-        let written = settle(out, self)?;
+        self.settle_from(out, 0)
+    }
+
+    /// Settles a step beginning at `start`. A parser can re-emit an open
+    /// message from before this byte range as a same-position upsert.
+    pub fn settle_from(
+        &mut self,
+        out: &mut Output,
+        start: u64,
+    ) -> Result<(), SettleError<B::Error>> {
+        let written = settle_from(out, self, start)?;
         let entry = |new: bool| if new { ENTRY_BYTES } else { 0 };
         for row in &out.messages {
             let mut new_session = false;
@@ -316,6 +326,14 @@ pub fn settle<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
 ) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
+    settle_from(out, earlier, 0)
+}
+
+fn settle_from<E>(
+    out: &mut Output,
+    earlier: &mut dyn EarlierRows<Error = E>,
+    start: u64,
+) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
     // The parser types a message named by its content (`IdKind::Content`);
     // its name as written stays a name the step's references may use after
     // joining removes the row of a response's later record.
@@ -326,7 +344,7 @@ pub fn settle<E>(
         .map(|row| row.message.id.clone())
         .collect();
     join(out, earlier)?;
-    let written = number_content(out, &written, earlier)?;
+    let written = number_content(out, &written, earlier, start)?;
     let mut seen = std::collections::HashSet::new();
     out.links.retain(|link| seen.insert(link.clone()));
     dedup(&mut out.prefix_copies);
@@ -342,6 +360,7 @@ fn number_content<E>(
     out: &mut Output,
     written: &HashSet<MessageId>,
     earlier: &mut dyn EarlierRows<Error = E>,
+    start: u64,
 ) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
     let mut next: HashMap<String, u64> = HashMap::new();
     let mut given: HashMap<MessageId, MessageId> = HashMap::new();
@@ -353,23 +372,34 @@ fn number_content<E>(
         let Some((name, position)) = content_ids::as_written(&row.message.id) else {
             continue;
         };
-        let name = name.to_owned();
-        let number = match next.get_mut(&name) {
-            Some(number) => number,
-            None => {
-                let first = earlier.content_count(&name).map_err(SettleError::Lookup)?;
-                next.entry(name.clone()).or_insert(first)
-            }
+        let occurrence = if row.offset < start {
+            // The first record's name already has an occurrence. Its
+            // longer statement must neither consume nor record another.
+            earlier
+                .content_before(name, position)
+                .map_err(SettleError::Lookup)?
+        } else {
+            let number = match next.get_mut(name) {
+                Some(number) => number,
+                None => {
+                    let first = earlier.content_count(name).map_err(SettleError::Lookup)?;
+                    next.entry(name.to_owned()).or_insert(first)
+                }
+            };
+            let occurrence = *number;
+            *number += 1;
+            renumbered.push(RenumberedMessage {
+                name: name.to_owned(),
+                written_at: position,
+                source_start: row.offset,
+                occurrence,
+            });
+            occurrence
         };
-        let id = content_ids::numbered(row.message.id.origin().as_str(), &name, *number)
-            .ok_or("a content name does not form an ID")?;
-        renumbered.push(RenumberedMessage {
-            name,
-            written_at: position,
-            source_start: row.offset,
-            occurrence: *number,
-        });
-        *number += 1;
+        let Some(id) = content_ids::numbered(row.message.id.origin().as_str(), name, occurrence)
+        else {
+            return Err("a content name does not form an ID".into());
+        };
         given.insert(std::mem::replace(&mut row.message.id, id.clone()), id);
     }
     // A response part's provisional name identifies its record, not

@@ -13,6 +13,7 @@ use std::path::Path;
 #[cfg(feature = "faults")]
 mod capture_handoff;
 mod catch_up_order;
+mod codex_prompts;
 mod compaction;
 mod export_round_trip;
 mod export_turns;

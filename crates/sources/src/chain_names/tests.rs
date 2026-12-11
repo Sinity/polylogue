@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 /// Settles a run of steps over one chain in order, as the engine does.
 pub(crate) fn settled(steps: &[ParseStep]) -> Vec<ParseStep> {
     let mut names = ChainNames::new(NoEarlierRows);
+    let mut base = 0;
     steps
         .iter()
         .cloned()
@@ -15,8 +16,11 @@ pub(crate) fn settled(steps: &[ParseStep]) -> Vec<ParseStep> {
             if step.repeats_whole_conversations {
                 settle(&mut step.output, &mut NoEarlierRows).unwrap();
             } else {
-                names.settle(&mut step.output).unwrap();
+                names
+                    .settle_from(&mut step.output, base + step.start)
+                    .unwrap();
             }
+            base += step.consumed;
             step
         })
         .collect()
