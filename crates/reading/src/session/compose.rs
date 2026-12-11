@@ -606,7 +606,8 @@ pub(super) fn runs(
         entry: composed.parts[last].end.saturating_sub(1),
     };
     let place_of = |message: &MessageId| -> Result<CompositionPlace, Error> {
-        find(&composed.parts, entries, &EntryKey::header(message))
+        let canonical = reader.canonical_message_id(message)?;
+        find(&composed.parts, entries, &EntryKey::header(&canonical))
             .ok_or_else(|| Error::not_found(format!("message {message} is not in the reading")))
     };
     let context = context_at(&composed.parts, entries, at);

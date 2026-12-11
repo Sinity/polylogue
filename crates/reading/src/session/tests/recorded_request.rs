@@ -155,6 +155,19 @@ fn recorded_request_native_alias_ranges_use_canonical_transcript_endpoints() {
         &context,
         "Recorded request q2 by harness version 2.2.0: model model-b",
     );
+    let difference = |from: &str| {
+        let (services, operation, mut request) = typed_request(&message("later"));
+        request.options.diff = Some(from.into());
+        crate::page(&reader, &services, &request, &operation, None)
+            .map(|(page, _)| page.document.items)
+    };
+    let canonical = difference("claude-code:head").unwrap();
+    item_with_text(&canonical, "Response part tail");
+    assert_eq!(difference("claude-code:tail").unwrap(), canonical);
+    assert!(matches!(
+        difference("claude-code:foreign"),
+        Err(Error::NotFound(_))
+    ));
 }
 
 fn item_with_text<'a>(items: &'a [ReadItem], expected: &str) -> &'a ReadItem {
