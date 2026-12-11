@@ -13,7 +13,13 @@ use query_language::time::Clock;
 /// Exercise the same resolution and Keep producer used by a Save step.
 fn save_rows(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
     let (retained, references) = capture_selection(reader, &ask, None)?;
-    save_selected(reader, ask, &retained, references.as_deref())
+    save_selected(
+        reader,
+        ask.text,
+        &ask.context,
+        &retained,
+        references.as_deref(),
+    )
 }
 
 fn ask(text: &str) -> QueryRequest<'_> {
@@ -63,6 +69,94 @@ fn document(w: &WriterArchive, text: &str) -> Value {
 
 fn q(w: &WriterArchive, text: &str) -> Value {
     run_q(w, ask(text)).unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message))
+}
+
+#[test]
+fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
+    const FIRST: &str = "claude-code:7ea43111-0000-4000-8000-000000000001";
+    const SECOND: &str = "claude-code:7ea43222-0000-4000-8000-000000000002";
+    let mut archive = WriterArchive::new();
+    let write = |archive: &mut WriterArchive, session: &str| {
+        let message = polylogue_store::fixture::writer::message_in(
+            session,
+            &format!("{session}-message"),
+            Role::User,
+            OCT1,
+            vec![Block::Text {
+                text: "A prompt".into(),
+            }],
+        );
+        archive.write(session, vec![message]);
+    };
+    write(&mut archive, FIRST);
+    let text = "sessions where id:7ea43";
+    let mut ask = ask(text);
+    ask.fields = &["id"];
+    let (retained, references) = {
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        capture_selection(&reader, &ask, None).unwrap()
+    };
+    assert!(retained.relation.is_none());
+    assert_eq!(
+        references
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [format!("session:{FIRST}")]
+    );
+
+    write(&mut archive, SECOND);
+    assert_eq!(
+        run_q(&archive, ask.clone()).unwrap_err().code(),
+        "ambiguous"
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let result = save_selected(
+        &reader,
+        text,
+        &ask.context,
+        &retained,
+        references.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(result["rows"], json!([{ "id": FIRST }]));
+    assert_eq!(result["identities"], json!([[FIRST]]));
+}
+
+#[test]
+fn accepted_derived_rows_do_not_require_a_rerunnable_query() {
+    let archive = morrow();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let text = "sessions | count";
+    let mut ask = ask(text);
+    ask.ranking_identity = Some("historical-ranking-owner".into());
+    let displayed = run(&reader, ask.clone()).unwrap();
+    let (mut retained, references) = capture_selection(&reader, &ask, None).unwrap();
+    retained
+        .binding
+        .replay
+        .context
+        .versions
+        .insert("catalog".into(), "historical-catalog-edition".into());
+    assert!(matches!(
+        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        Err(polylogue_query::QueryError::StaleCursor { .. })
+    ));
+    let result = save_selected(
+        &reader,
+        text,
+        &ask.context,
+        &retained,
+        references.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(result["rows"], displayed["rows"]);
+    assert_eq!(result["columns"], displayed["columns"]);
 }
 
 /// A query that names no saved result reads none of their bodies: its SQLite

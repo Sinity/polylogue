@@ -898,7 +898,7 @@ impl Reader<'_> {
         program: &Program,
         references: &[polylogue_model::Reference],
     ) -> Result<Vec<Value>, SelectionError> {
-        self.validate_selection(program)?;
+        self.check()?;
         let hydrate = program
             .statements
             .hydrate(program.params.len())
