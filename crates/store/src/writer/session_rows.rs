@@ -470,7 +470,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut facts = BTreeSet::new();
         for stated in message_facts {
             let shown = self.ids.session(&stated)?;
-            if !whole_sessions.contains(&shown) && !waiting(&shown) {
+            if !whole_sessions.contains(&shown) && !waiting.contains(&shown) {
                 facts.insert(shown);
             }
         }
