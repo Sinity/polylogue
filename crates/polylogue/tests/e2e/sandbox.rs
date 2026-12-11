@@ -313,14 +313,20 @@ fn web_reader_line(stderr: &mut impl BufRead) -> String {
     }
 }
 
-/// The problems a `status` answer names.
-fn status_problems(env: &crate::Fixture) -> Vec<String> {
-    let out = crate::cli::cli(env, &["--json", "status"]);
-    let answer: command_surface::Answer<serde_json::Value> =
-        serde_json::from_slice(&out.stdout).unwrap();
+/// Read status with time for a loaded test runner to schedule the daemon.
+fn socket_status(env: &crate::Fixture) -> (serde_json::Value, Vec<String>) {
+    let out = crate::cli::cli(env, &["--deadline", "60000", "--json", "status"]);
+    let answer: command_surface::Answer<serde_json::Value> = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|error| panic!("invalid socket status: {error}: {out:?}"));
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(answer.exit_code())),
+        "{out:?}"
+    );
     match answer.outcome {
-        command_surface::Outcome::Degraded { missing, .. } => missing,
-        _ => Vec::new(),
+        command_surface::Outcome::Ok(value) => (value, Vec::new()),
+        command_surface::Outcome::Degraded { value, missing } => (value, missing),
+        outcome => panic!("socket status failed: {outcome:?}"),
     }
 }
 
@@ -346,10 +352,10 @@ fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_fre
         web_reader_line(&mut stderr),
         format!("<4>polylogue: web reader {reason}")
     );
+    let (_, problems) = socket_status(&env);
     assert!(
-        status_problems(&env).contains(&format!("web reader: {reason}")),
-        "{:?}",
-        status_problems(&env)
+        problems.contains(&format!("web reader: {reason}")),
+        "{problems:?}"
     );
 
     drop(holder);
@@ -364,19 +370,13 @@ fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_fre
     let mut reply = String::new();
     http.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
-    let out = crate::cli::cli(&env, &["--json", "status"]);
-    let status: command_surface::Answer<serde_json::Value> =
-        serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        status.value().unwrap()["web"]["origin"],
-        format!("http://{address}")
-    );
+    let (status, problems) = socket_status(&env);
+    assert_eq!(status["web"]["origin"], format!("http://{address}"));
     assert!(
-        !status_problems(&env)
+        !problems
             .iter()
             .any(|problem| problem.starts_with("web reader")),
-        "{:?}",
-        status_problems(&env)
+        "{problems:?}"
     );
 }
 
@@ -400,12 +400,10 @@ fn a_daemon_with_its_web_reader_off_serves_its_socket_without_it() {
     let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
     assert_eq!(web_reader_line(&mut stderr), "<6>polylogue: web reader off");
     std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
-    let out = crate::cli::cli(&env, &["--json", "status"]);
-    let status: command_surface::Answer<serde_json::Value> =
-        serde_json::from_slice(&out.stdout).unwrap();
+    let (status, _) = socket_status(&env);
     assert_eq!(
-        status.value().unwrap()["archive"],
+        status["archive"],
         root.path().join("archive").to_str().unwrap()
     );
-    assert_eq!(status.value().unwrap()["web"], serde_json::Value::Null);
+    assert_eq!(status["web"], serde_json::Value::Null);
 }

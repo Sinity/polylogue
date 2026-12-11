@@ -151,8 +151,8 @@ pub fn start(daemon: Arc<Daemon>) -> Option<Reader> {
         }
     };
     let reason = format!("waiting for {address} to come free ({error})");
+    *daemon.web_waiting.locked() = Some(reason.clone());
     polylogue_store::log!(warning, "web reader {reason}");
-    *daemon.web_waiting.locked() = Some(reason);
     let serving = Arc::new(std::sync::Mutex::new(None));
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let slot = Arc::clone(&serving);
@@ -162,8 +162,8 @@ pub fn start(daemon: Arc<Daemon>) -> Option<Reader> {
         while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(delay) {
             match start_on(Arc::clone(&daemon), address.port()) {
                 Ok(server) => {
-                    polylogue_store::log!(info, "web reader on {}/", server.origin);
                     *daemon.web_waiting.locked() = None;
+                    polylogue_store::log!(info, "web reader on {}/", server.origin);
                     *slot.locked() = Some(server);
                     return;
                 }
