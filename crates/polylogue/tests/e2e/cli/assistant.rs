@@ -189,8 +189,18 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     let feed = cli(&env, &["dev", "feed"]);
     assert!(feed.status.success(), "{feed:?}");
     let feed = String::from_utf8(feed.stdout).unwrap();
+    let session = session.strip_prefix("session:").unwrap();
+    let events: Vec<serde_json::Value> = feed
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert!(
-        feed.contains(session) && feed.contains("\"type\":\"complete\""),
+        events.iter().any(|event| {
+            event["type"] == "change"
+                && event["change"]["kind"] == "session"
+                && event["change"]["ref"] == session
+        }),
         "{feed}"
     );
+    assert_eq!(events.last().unwrap()["type"], "complete", "{feed}");
 }
