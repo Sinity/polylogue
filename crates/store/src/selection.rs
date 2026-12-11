@@ -363,8 +363,13 @@ impl Reader<'_> {
         let (query_id, saved_definition) = match (references.is_empty(), accepted) {
             (false, _) => (polylogue_query::plan::reference_union_id(references)?, None),
             (true, Some(accepted)) => {
-                let root = match &accepted.bound_ast.source {
-                    polylogue_query::ast::Source::Saved { name, .. } => Some(name.as_str()),
+                let ast = &accepted.bound_ast;
+                let root = match &ast.source {
+                    polylogue_query::ast::Source::Saved {
+                        name,
+                        condition: None,
+                        ..
+                    } if ast.attach.is_empty() && ast.transforms.is_empty() => Some(name.as_str()),
                     _ => None,
                 };
                 let definition = root

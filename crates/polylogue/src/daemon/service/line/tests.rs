@@ -882,6 +882,13 @@ fn fixed_empty_read_and_save_keep_the_accepted_question_after_name_withdrawal() 
             .unwrap()
             .starts_with("query:")
     );
+    let original_revision = &first_read["document"]["header"]["kind"]["selected_revision"];
+    assert!(
+        original_revision
+            .as_str()
+            .unwrap()
+            .starts_with("annotation:")
+    );
     steps(
         &d,
         "withdraw-empty",
@@ -890,6 +897,10 @@ fn fixed_empty_read_and_save_keep_the_accepted_question_after_name_withdrawal() 
     let repeated = steps(&d, "accepted-empty", arguments);
     let read = &repeated[1]["outcome"]["reply"]["reply"];
     assert_eq!(read["snapshot"]["query"], first_read["snapshot"]["query"]);
+    assert_eq!(
+        read["document"]["header"]["kind"]["selected_revision"],
+        *original_revision
+    );
     assert_eq!(saved_result(&d, &repeated[2])["rows"], json!([]));
     assert_eq!(
         repeated[2]["outcome"]["reply"]["reply"]["saved_rows"]["result"],
