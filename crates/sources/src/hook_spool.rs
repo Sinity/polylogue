@@ -30,7 +30,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
 
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;
@@ -54,6 +54,7 @@ const WRAPPER_FIELDS: &[&str] = &[
     "harness_pid",
     "harness_start",
     "git_identity",
+    "repo_state",
     "terminal_identity",
     "repository",
     "boot_id",
@@ -77,17 +78,63 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
-    is_spool_file(path).then(|| Parse::Lines(Box::new(HookSpool)))
+    let extension = path.extension()?.to_str()?;
+    let mut parser = HookSpool::default();
+    match extension {
+        "json" | "jsonl" => parser.legacy = true,
+        "ndjson" => {
+            parser.legacy = path.ancestors().any(|part| part.ends_with("carriers"));
+        }
+        _ => return None,
+    }
+    if parser.legacy {
+        parser.provider = legacy_provider(path);
+    }
+    Some(Parse::Lines(Box::new(parser)))
+}
+
+fn legacy_provider(path: &Path) -> Option<&'static str> {
+    let parent = path.parent()?;
+    let carrier_provider = parent.parent().filter(|directory| {
+        directory
+            .parent()
+            .is_some_and(|parent| parent.ends_with("carriers"))
+    });
+    let stem = path.file_stem()?.to_str()?;
+    crate::origin::ORIGINS
+        .iter()
+        .map(|origin| origin.name)
+        .filter(|name| {
+            if let Some(directory) = carrier_provider {
+                directory.ends_with(name)
+            } else {
+                parent.ends_with("hooks")
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "jsonl")
+                    && stem
+                        .strip_prefix(name)
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|session| !session.is_empty())
+            }
+        })
+        .max_by_key(|name| name.len())
 }
 
 #[derive(Default)]
-pub struct HookSpool;
+pub struct HookSpool {
+    legacy: bool,
+    provider: Option<&'static str>,
+}
 
 static FIELDS: Fields = Fields::new(
     "record",
     &[
         ("event_id", Rule::Read(T::String)),
         ("event", Rule::Read(T::String)),
+        ("event_type", Rule::Read(T::String)),
+        ("timestamp", Rule::Read(T::String)),
+        ("observed_at_ms", Rule::Read(T::Number)),
         ("at_ns", Rule::Read(T::Number)),
         ("harness_pid", Rule::Read(T::Number)),
         ("harness_start", Rule::Read(T::Number)),
@@ -156,15 +203,40 @@ pub(crate) fn snake_case(name: &str) -> String {
     snake
 }
 
-fn event_name(value: &Json) -> Option<&str> {
-    value.str("event").filter(|s| !s.is_empty())
+impl HookSpool {
+    fn event_name<'a>(&self, value: &'a Json) -> Option<&'a str> {
+        let event = value.str("event").filter(|s| !s.is_empty());
+        if self.legacy {
+            value.str("event_type").filter(|s| !s.is_empty()).or(event)
+        } else {
+            event
+        }
+    }
+
+    fn time(&self, value: &Json) -> Option<crate::time::SourceTime> {
+        let nanos = || value.get("at_ns").and_then(crate::time::epoch_nanos);
+        let time = if self.legacy {
+            value
+                .get("timestamp")
+                .and_then(crate::time::rfc3339)
+                .or_else(|| {
+                    value
+                        .get("observed_at_ms")
+                        .and_then(crate::time::epoch_millis)
+                })
+                .or_else(nanos)
+        } else {
+            nanos()
+        };
+        time.map(crate::time::SourceTime::captured)
+    }
 }
 
 impl Parser for HookSpool {
     type ParserState = NoState;
 
     fn kind(&self, value: &Json) -> String {
-        event_name(value).unwrap_or("?").to_owned()
+        self.event_name(value).unwrap_or("?").to_owned()
     }
 
     fn parse_record(
@@ -184,7 +256,7 @@ impl Parser for HookSpool {
                     .unwrap_or("unreadable hook payload has no reason"),
             );
         }
-        let Some(event_name) = event_name(value) else {
+        let Some(event_name) = self.event_name(value) else {
             return RecordOutcome::unreadable("no event");
         };
         let route = match value.get("route") {
@@ -200,7 +272,10 @@ impl Parser for HookSpool {
             Some(Json::String(provider)) => Some(provider.as_str()).filter(|s| !s.is_empty()),
             Some(_) => return RecordOutcome::unreadable("provider is not a string"),
         };
-        let Some(provider) = provider else {
+        let Some(provider) = provider
+            .or(self.provider)
+            .or_else(|| (self.legacy && value.get("at_ns").is_some()).then_some("claude-code"))
+        else {
             return RecordOutcome::unreadable("no provider");
         };
         let native = value
@@ -214,10 +289,7 @@ impl Parser for HookSpool {
         let Some(sid) = session_id(provider, native) else {
             return RecordOutcome::unreadable("unusable provider or session ID");
         };
-        let at = value
-            .get("at_ns")
-            .and_then(crate::time::epoch_nanos)
-            .map(crate::time::SourceTime::captured);
+        let at = self.time(value);
         let mut data = match value.get("payload") {
             Some(Json::Object(map)) => Json::Object(map.clone()),
             Some(Json::Null) | None => Json::Object(Default::default()),

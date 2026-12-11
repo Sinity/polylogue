@@ -1,0 +1,6 @@
+{"event_id":"local","event_type":"PreToolUse","provider":"claude-code","session_id":"blue","timestamp":"2026-02-01T00:00:00.123Z","repo_state":{"branch":"topic"},"payload":{"tool_name":"Read"}}
+{"event_id":"local","event_type":"PreToolUse","provider":"claude-code","session_id":"red","timestamp":"2026-02-01T00:00:00.123Z","repo_state":{"branch":"topic"},"payload":{"tool_name":"Read"}}
+{"event_id":"local","event_type":"PreToolUse","provider":"claude-code","session_id":"blue","timestamp":"2026-02-01T00:00:00.123Z","repo_state":{"branch":"topic"},"payload":{"tool_name":"Write"}}
+{"event_id":"later","event_type":"PreToolUse","provider":"claude-code","session_id":"red","timestamp":"2026-02-01T00:00:00.123Z","repo_state":{"branch":"topic"},"payload":{"tool_name":"Read"}}
+{"event_id":"refused","event_type":"Stop","provider":"claude-code","session_id":"red","unreadable_payload":{"bytes_base64":"/w==","reason":"fixture producer refused payload"}}
+{"event_id":"legacy-no-id-invalid",

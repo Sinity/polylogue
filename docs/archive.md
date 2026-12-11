@@ -84,6 +84,12 @@ Polylogue keeps every input, and can parse it again at any time; the deletion st
 - **Stored text is kept as written.** Polylogue stores and serves text like a text editor does, with no secret detection or masking. If a secret in history matters, the user (or an agent asked to) edits it out of the source file; both revisions of that file stay in the archive.
 - A conversation that disappears upstream (absent from a complete newer export, deleted in Drive) is marked `source: gone` and keeps its rows. Deleted in Drive is what the newest chain of the Drive collector's listing states ([capture.md](capture.md#ai-studio-through-drive)). A complete export is one that lists every conversation of its account (ChatGPT, claude.ai and Grok exports): one input, or every input of its import. It is newer than a conversation when it holds a message later than the conversation's last activity, so the mark depends on the exports' contents, never on the order they were imported.
 
+## Recovering the historical hook inputs
+
+The hook compaction's original maps describe immutable imports with one revision and one whole-blob extent. The offline `restore_hook_originals` example checks those maps with `--check MAPS` and can admit them to an existing, stopped archive with `--restore MAPS ARCHIVE_HOME`. Check the map files against their independent backup receipt before using them. The capture writer verifies each referenced body by size and digest before attaching it. It writes ordinary input rows, keeps the original observation IDs and paths, and assigns a local capture commit for catch-up. An exact retry writes nothing. Each batch commits together and an interrupted run can resume by reading the same maps again.
+
+The original hook layouts are parsed when the archive opens those inputs by origin and stored path. Live hook discovery still uses the canonical spool layout. Recovering original identities leaves the converted carriers in place. A decision about their retention or indexed contribution requires separate evidence about invocations with missing IDs and conflicting statements.
+
 ## Parses
 
 A *parse* is what a parser, at its parser version, makes of one chain: one row for each session, message, event, link, document and alias the chain's records state. The index is built from parses and from nothing else ([architecture.md](architecture.md#pipeline)).

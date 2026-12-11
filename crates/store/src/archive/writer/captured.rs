@@ -182,15 +182,7 @@ impl WriterThread {
                 outcome: stored,
             });
         }
-        crate::fault::check("write.archive_commit", "")?;
-        // The parsing census reads these input facts, independently of later
-        // commits that only add history or authored records.
-        tx.execute(
-            "INSERT INTO inputs.meta(key,value) VALUES ('capture_commit',?1)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [seq.to_string()],
-        )?;
-        let position = self.commit(tx, seq, crate::completion::CommittedParts::CONTENT)?;
+        let position = self.commit_capture(tx, seq)?;
         let seconds = committing.elapsed().as_secs_f64();
         let mut report = self.shared.report.locked();
         report.batches += batches.iter().filter(|b| b.parse.is_empty()).count() as u64;
@@ -200,6 +192,18 @@ impl WriterThread {
             position,
             outcome: stored,
         })
+    }
+
+    pub(super) fn commit_capture(&self, tx: Transaction<'_>, seq: i64) -> Result<Position> {
+        crate::fault::check("write.archive_commit", "")?;
+        // The parsing census reads these input facts, independently of later
+        // commits that only add history or authored records.
+        tx.execute(
+            "INSERT INTO inputs.meta(key,value) VALUES ('capture_commit',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [seq.to_string()],
+        )?;
+        self.commit(tx, seq, crate::completion::CommittedParts::CONTENT)
     }
 }
 

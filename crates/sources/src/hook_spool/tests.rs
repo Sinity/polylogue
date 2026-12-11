@@ -28,7 +28,7 @@ fn each_line_is_an_event_on_the_harness_session() {
                "payload": {"tool_name": "Bash", "tool_input": {"command": "ls"}}}),
         json!({"event_id": "e3", "event": "Stop", "provider": "codex", "payload": {}}),
     ]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     let kinds: Vec<&str> = step
         .output
         .events
@@ -65,7 +65,7 @@ fn unreadable_hook_payload_has_its_recorded_reason() {
         json!({"event_id":"e2", "event":"Stop", "provider":"claude-code",
             "session_id":"s1", "payload":{"cwd":"/repo"}}),
     ]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     assert_eq!(step.counts.unreadable["Stop: hook payload is not JSON"], 1);
     assert!(step.counts.unread_fields.is_empty());
     let [event] = &step.output.events[..] else {
@@ -112,7 +112,7 @@ fn the_hook_commands_lines_are_read() {
         &input[..40]
     ));
     let mut parser_state = NoState::default();
-    let step = run(&HookSpool, &mut parser_state, &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut parser_state, &input, 0).unwrap();
     let e = &step.output.events[0];
     assert_eq!(e.event.kind, "hook_pre_tool_use");
     assert_eq!(
@@ -136,7 +136,7 @@ fn each_invocation_carries_its_own_time_and_process() {
                "session_id": "s9", "payload": {"session_id": "s9", "tool_name": "Bash"}})
     };
     let input = lines(&[line("1792400000123456789"), line("1792400000123456790")]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     let [first, second] = &step.output.events[..] else {
         panic!("{:?}", step.output.events)
     };
@@ -166,7 +166,7 @@ fn work_live_events_keep_their_hook_record_range() {
         "unstated":["optional observation unavailable"],
         "payload":{"objectives":[{"kind":"task","reference":"demo-1","repository":"https://example.test/project.git"}]}}),
     ]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     let event = &step.output.events[0];
     assert_eq!(event.event.range, Some((0, input.len() as u64 - 1)));
     assert_eq!(event.event.data["git_identity"], git);
@@ -187,7 +187,7 @@ fn nanosecond_times_keep_quality_and_unknown_clock() {
         json!({"event":"Stop","provider":"codex","session_id":"s","at_ns":"1792400000123456789"}),
         json!({"event":"Stop","provider":"codex","session_id":"s"}),
     ]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     let event = &step.output.events[0];
     assert_eq!(event.event.at.unwrap().unix_ns(), 1792400000123456789);
     assert_eq!(event.event.at_quality, TimeQuality::Captured);
@@ -208,7 +208,7 @@ fn emission_line() -> Json {
 fn hook_emission_keeps_producer_references() {
     let line = emission_line();
     let bytes = lines(&[line]);
-    let step = run(&HookSpool, &mut NoState::default(), &bytes, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &bytes, 0).unwrap();
     let [event] = &step.output.events[..] else {
         panic!("one emission event")
     };
@@ -239,7 +239,7 @@ fn rollback_lines_from_the_next_build_are_read() {
             String::from_utf8_lossy(line)
         );
     }
-    let step = run(&HookSpool, &mut NoState::default(), input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), input, 0).unwrap();
     assert_eq!(step.counts.records, 6);
     assert!(
         step.counts.unreadable.is_empty(),
@@ -304,7 +304,7 @@ fn process_and_registry_lines_are_live_events() {
                "harness_start": 901, "boot_id": "b1", "provider": "claude-code",
                "session_id": "s1", "payload": {"tool_name": "Edit"}}),
     ]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     let kinds: Vec<&str> = step
         .output
         .events
@@ -332,10 +332,44 @@ fn a_provider_or_route_that_is_not_a_string_is_unreadable() {
         json!({"event": "Status", "session_id": "s", "provider": "claude-code", "route": 5}),
         json!({"event": "Stop", "session_id": "s", "at_ns": "1792400000123456789"}),
     ]);
-    let step = run(&HookSpool, &mut NoState::default(), &input, 0).unwrap();
+    let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
     assert!(step.output.events.is_empty());
     assert_eq!(step.counts.unreadable.len(), 3);
     assert_eq!(step.counts.unreadable["Stop: provider is not a string"], 1);
     assert_eq!(step.counts.unreadable["Status: route is not a string"], 1);
     assert_eq!(step.counts.unreadable["Stop: no provider"], 1);
+}
+
+#[test]
+fn archived_hook_layouts_read_stated_time_provider_and_source_range() {
+    let payload = lines(&[json!({
+        "event_type": "PreToolUse", "event": "Stop", "event_id": "invocation-1",
+        "timestamp": "2026-02-01T00:00:00.123Z", "observed_at_ms": 1769904001000u64,
+        "repo_state": {"branch": "topic"},
+        "payload": {"session_id": "red", "tool_name": "Read"},
+    })]);
+
+    for path in [
+        "/archive/hooks/claude-code-red.jsonl",
+        "/archive/hooks/carriers/claude-code/2026-02-01/part.ndjson",
+    ] {
+        let parser = open(Path::new(path)).unwrap();
+        let (step, _) = parser.step(None, &payload, 0).unwrap();
+        let [event] = step.output.events.as_slice() else {
+            panic!("expected one event from {path}");
+        };
+        assert_eq!(
+            event.event.session.as_ref().unwrap().to_string(),
+            "claude-code:red"
+        );
+        assert_eq!(event.event.kind, "hook_pre_tool_use");
+        assert_eq!(event.event.at.unwrap().unix_ms(), 1_769_904_000_123);
+        assert_eq!(event.event.range, Some((0, payload.len() as u64 - 1)));
+        assert_eq!(event.event.data["repo_state"]["branch"], "topic");
+    }
+
+    let parser = open(Path::new("/state/polylogue/hooks/123.ndjson")).unwrap();
+    let (step, _) = parser.step(None, &payload, 0).unwrap();
+    assert_eq!(step.counts.unreadable["Stop: no provider"], 1);
+    assert!(step.output.events.is_empty());
 }
