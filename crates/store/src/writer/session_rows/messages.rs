@@ -803,6 +803,7 @@ pub(super) fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
     let change = touched.messages.entry(held.id.clone()).or_default();
     change.place = Some(change.place.map_or(place, |before| before.min(place)));
     touched.sessions.insert(held.session.clone());
+    touched.message_facts.insert(held.session.clone());
 }
 
 /// Withdraws a statement: one beside its message's row is removed, one on
@@ -1825,6 +1826,7 @@ pub(in crate::writer) fn write(
                     blocks,
                 });
                 touched.sessions.insert(held.session.clone());
+                touched.message_facts.insert(held.session.clone());
             }
         }
     }

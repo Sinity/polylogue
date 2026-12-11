@@ -415,6 +415,7 @@ impl<'c> CompositionWork<'_, 'c> {
             sessions,
             whole,
             messages,
+            message_facts,
             events,
             newly_stated,
             links,
@@ -458,10 +459,43 @@ impl<'c> CompositionWork<'_, 'c> {
                 }
             }
         }
+        let tx = self.tx();
+        // A newly stated ancestor or a changed raw edge can change which
+        // claim supplies another message's parent. The affected session
+        // must hold an alternate claim: either it lends a parent to
+        // another session, or it offers competing parents of its own.
+        // Seek those claims by their stated session. This also reaches
+        // parents that were unresolved and lost the earlier composition.
+        let mut facts = BTreeSet::new();
+        for stated in message_facts {
+            let shown = self.ids.session(&stated)?;
+            if !whole_sessions.contains(&shown) && !waiting(&shown) {
+                facts.insert(shown);
+            }
+        }
+        if !facts.is_empty() {
+            let mut alternates = tx.prepare_cached(
+                "SELECT message_id,content_group,content_start FROM message_other_parse
+                 WHERE session_id=?1",
+            )?;
+            for shown in facts {
+                for stated in self.ids.stated(&shown)? {
+                    for row in
+                        alternates.query_map([stated], |row| <(String, i64, i64)>::try_from(row))?
+                    {
+                        let (id, group, offset) = row?;
+                        let shown = self.ids.named_in(&shown, &id)?;
+                        message_ids
+                            .entry(shown)
+                            .or_default()
+                            .record((group, offset));
+                    }
+                }
+            }
+        }
         // A session composed whole is read statement by statement, and only
         // the IDs of its messages are kept: each message is composed from
         // its own statements, read when it is composed.
-        let tx = self.tx();
         for session in &whole_sessions {
             for stated in self.ids.stated(session)? {
                 messages::each_of_session(tx, &stated, |held| {

@@ -28,6 +28,8 @@ pub(crate) struct ChangedNames {
     pub newly_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
+    /// Sessions whose stated message membership or ancestry has changed.
+    pub message_facts: BTreeSet<String>,
     /// Events whose statements changed, by stated event ID.
     pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
     /// Chains whose parse is being replaced, with what each has stated
