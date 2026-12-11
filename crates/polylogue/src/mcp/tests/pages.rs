@@ -8,6 +8,37 @@ const SESSION: &str = "session:codex:01a20000-0005-7000-8000-000000000005";
 const MESSAGE: &str = "message:codex:msg_01a20000u2";
 const QUOTED: &str = "Review src/parse.rs for edge cases in weekday handling.";
 
+#[test]
+fn a_committed_page_edit_keeps_its_receipt_after_the_old_name_is_reused() {
+    let pages = Pages::start();
+    let original = json!({"verb":"note", "as":"page", "text":"Original board"});
+    let edit = json!({"verb":"edit", "key":"moved", "text":"Moved board"});
+    let created = pages.write("create-original", "page:plan", original);
+    let (_, first) = pages.call(Tool::Write, "move-board", "page:plan", edit.clone());
+    let replacement = json!({"verb":"note", "as":"page", "text":"Replacement board"});
+    pages.write("reuse-name", "page:plan", replacement);
+
+    let (_, replay) = pages.call(Tool::Write, "move-board", "page:plan", edit);
+    let outcome = |value: &Value| value["reply"]["steps"][0]["outcome"].clone();
+    let (first, replay) = (outcome(&first), outcome(&replay));
+    assert_eq!(first["status"], "done");
+    assert_eq!(first["reply"]["reply"]["repeat"], false);
+    assert_eq!(first["undo"], replay["undo"]);
+    assert_eq!(replay["reply"]["reply"]["id"], "move-board-1");
+    assert_eq!(replay["reply"]["reply"]["repeat"], true);
+    assert_eq!(
+        pages
+            .rows("check-board-roots", "pages | sort by name")
+            .iter()
+            .map(|row| (row["name"].clone(), row["root"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!("moved"), json!(created[0])),
+            (json!("plan"), json!("reuse-name-1"))
+        ]
+    );
+}
+
 struct Pages {
     daemon: test_daemon::TestDaemon,
 }

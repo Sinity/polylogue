@@ -103,42 +103,34 @@ impl Operation for Line {
                 None => answer,
             });
         }
-        let given = match given(&rows, saved.as_deref())? {
-            exact if exact_send => {
-                match &exact {
-                    LineSubject::Reference(Reference::Session(_)) => {}
-                    LineSubject::References(references)
-                        if matches!(references.as_slice(), [Reference::Session(_)]) => {}
-                    _ => {
-                        return Err(Failure::bad_request(
-                            "send --hosted-before requires one exact session reference",
-                        ));
-                    }
+        let given = given(&rows, saved.as_deref())?;
+        if exact_send {
+            match &given {
+                LineSubject::Reference(Reference::Session(_)) => {}
+                LineSubject::References(references)
+                    if matches!(references.as_slice(), [Reference::Session(_)]) => {}
+                _ => {
+                    return Err(Failure::bad_request(
+                        "send --hosted-before requires one exact session reference",
+                    ));
                 }
-                // The ordinary prefix expansion can retarget a request as
-                // sessions are captured. This act uses the ID as written.
-                exact
             }
-            LineSubject::Reference(reference) => {
-                LineSubject::Reference(whole_session(reference, call)?)
-            }
-            LineSubject::References(references) => LineSubject::References(
-                references
-                    .into_iter()
-                    .map(|reference| whole_session(reference, call))
-                    .collect::<Result<_, _>>()?,
-            ),
-            other => other,
-        };
+        }
         if rows.explain {
+            let given = expand_sessions(given, exact_send, call)?;
             return explain(&rows, given, saved, call);
         }
         check(&rows, &given)?;
         if rows.steps.is_empty() {
+            let given = expand_sessions(given, exact_send, call)?;
             return listing(rows, given, call);
         }
         let limit = ReadLimit::current();
-        let selection = prepare(&rows, given, call)?;
+        let (selection, accepted_line) = prepare(&rows, given, exact_send, call)?;
+        let call = &Call {
+            accepted_line,
+            ..*call
+        };
         if streams(&rows) {
             let context = call.context()?;
             let mut events = call.events();
@@ -194,6 +186,28 @@ impl Operation for Line {
         }
         Ok(answer.map(LineAnswer::Steps))
     }
+}
+
+fn expand_sessions(
+    given: LineSubject,
+    exact: bool,
+    call: &Call<'_>,
+) -> Result<LineSubject, Failure> {
+    if exact {
+        return Ok(given);
+    }
+    Ok(match given {
+        LineSubject::Reference(reference) => {
+            LineSubject::Reference(whole_session(reference, call)?)
+        }
+        LineSubject::References(references) => LineSubject::References(
+            references
+                .into_iter()
+                .map(|reference| whole_session(reference, call))
+                .collect::<Result<_, _>>()?,
+        ),
+        other => other,
+    })
 }
 
 /// One streamed read makes the line an ordered stream; a follow remains last.
@@ -528,9 +542,50 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AcceptedLine<'a> {
+    request_id: &'a str,
+}
+
+pub(crate) type AuthoredReceipt =
+    polylogue_store::writer::Committed<polylogue_store::user_writes::WriteResult>;
+
+impl AcceptedLine<'_> {
+    /// A receipt must belong to the same caller and follow the accepted line.
+    pub(crate) fn receipt(
+        self,
+        reader: &polylogue_store::Reader<'_>,
+        step: &Call<'_>,
+    ) -> Result<Option<(UserWrite, AuthoredReceipt)>, Failure> {
+        let Some((previous, receipt)) = reader.user_receipt(step.request_id)? else {
+            return Ok(None);
+        };
+        let Some((line, parent)) = reader.user_receipt(self.request_id)? else {
+            return Err(Failure::internal(
+                "the accepted line has no committed receipt",
+            ));
+        };
+        if !matches!(line.write, UserWrite::ResolveLine { .. })
+            || line.machine != step.invocation.machine
+            || line.authorship != step.invocation.authorship
+            || previous.machine != line.machine
+            || previous.authorship != line.authorship
+            || receipt.position.authored <= parent.position.authored
+        {
+            return Err(polylogue_store::StoreError::Conflict(step.request_id.into()).into());
+        }
+        Ok(Some((previous.write, receipt)))
+    }
+}
+
 /// The selection resolved once, refused when a write or act would reach
 /// several rows of a query without `all`.
-fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection, Failure> {
+fn prepare<'a>(
+    rows: &Rows,
+    given: LineSubject,
+    exact_send: bool,
+    call: &Call<'a>,
+) -> Result<(Selection, Option<AcceptedLine<'a>>), Failure> {
     let durable = !rows.dry_run && rows.access() > ToolAccess::Read;
     let intended = UserWrite::ResolveLine {
         request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
@@ -542,10 +597,14 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
     } else {
         None
     };
-    let selection = match original {
-        Some(UserWrite::ResolveLine {
+    if let Some(original) = original {
+        let UserWrite::ResolveLine {
             resolved, retained, ..
-        }) => Selection {
+        } = original
+        else {
+            return Err(Failure::internal("accepted line has another request kind"));
+        };
+        let selection = Selection {
             query: match &given {
                 LineSubject::Query(text) => Some(text.clone()),
                 _ => None,
@@ -553,10 +612,16 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
             given,
             resolved,
             retained,
-        },
-        Some(_) => return Err(Failure::internal("accepted line has another request kind")),
-        None => resolve(given, &rows.steps, rows.return_selection, call)?,
-    };
+        };
+        return Ok((
+            selection,
+            Some(AcceptedLine {
+                request_id: call.request_id,
+            }),
+        ));
+    }
+    let given = expand_sessions(given, exact_send, call)?;
+    let selection = resolve(given, &rows.steps, rows.return_selection, call)?;
     let acts_on_rows = !rows
         .steps
         .iter()
@@ -583,7 +648,7 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
         .into());
     }
     if durable {
-        let UserWrite::ResolveLine { request, .. } = intended else {
+        let UserWrite::ResolveLine { request, .. } = &intended else {
             unreachable!()
         };
         let accepted = answers::write(
@@ -591,7 +656,7 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
             call.invocation,
             call.request_id.into(),
             UserWrite::ResolveLine {
-                request,
+                request: request.clone(),
                 resolved: selection.resolved.clone(),
                 retained: selection.retained.clone(),
             },
@@ -603,25 +668,24 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
         // Read back the journal's body rather than keeping our speculative rows.
         if let Some(UserWrite::ResolveLine {
             resolved, retained, ..
-        }) = answers::accepted_write(
-            &UserWrite::ResolveLine {
-                request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
-                resolved: None,
-                retained: None,
-            },
-            call,
-        )? {
-            return Ok(Selection {
-                resolved,
-                retained,
-                ..selection
-            });
+        }) = answers::accepted_write(&intended, call)?
+        {
+            return Ok((
+                Selection {
+                    resolved,
+                    retained,
+                    ..selection
+                },
+                Some(AcceptedLine {
+                    request_id: call.request_id,
+                }),
+            ));
         }
         return Err(Failure::internal(
             "accepted line is missing from the request journal",
         ));
     }
-    Ok(selection)
+    Ok((selection, None))
 }
 
 /// Resolves the rows when the line has two or more steps, a step that

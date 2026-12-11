@@ -5,6 +5,47 @@ use super::*;
 const FIRST: &str = "claude-code:7ea43111-0000-4000-8000-000000000001";
 const SECOND: &str = "claude-code:7ea43222-0000-4000-8000-000000000002";
 
+#[test]
+fn page_placement_retry_keeps_the_accepted_session_as_a_prefix_becomes_ambiguous() {
+    let write_session = |home: &std::path::Path, session: &str| {
+        let id = session.strip_prefix("claude-code:").unwrap();
+        std::fs::write(
+            home.join(format!(".claude/projects/-p/{id}.jsonl")),
+            polylogue_testkit::claude_user(&format!("{id}-u0"), id, "ordinary prompt"),
+        )
+        .unwrap();
+    };
+    let d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| write_session(home, FIRST),
+        1,
+        2,
+    );
+    let create = json!({"selection":"page:research","steps":[
+        {"verb":"note","as":"page","text":"Research"}
+    ]});
+    assert_eq!(
+        steps(&d, "make-research-page", create)[0]["outcome"]["status"],
+        "done"
+    );
+    let place = json!({"selection":"claude-code:7ea43","steps":[
+        {"verb":"save","name":"page:research"}
+    ]});
+    let first = steps(&d, "place-research-session", place.clone());
+    assert_eq!(first[0]["outcome"]["status"], "done");
+    assert_eq!(first[0]["outcome"]["reply"]["reply"]["repeat"], false);
+
+    write_session(&d.home, SECOND);
+    d.wait_for(|_| read(&d, SECOND).value().is_some());
+    assert_eq!(
+        refusal(read(&d, "claude-code:7ea43")).code.as_deref(),
+        Some("ambiguous")
+    );
+    let replay = steps(&d, "place-research-session", place);
+    assert_eq!(replay[0]["outcome"]["reply"]["reply"]["repeat"], true);
+    assert_eq!(replay[0]["outcome"]["undo"], first[0]["outcome"]["undo"]);
+}
+
 /// `s1` and two sessions whose native IDs share their first five
 /// characters.
 fn sessions_with_native_ids() -> TestDaemon {
