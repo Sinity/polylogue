@@ -6,8 +6,8 @@ use crate::{RecordOutcome, Records};
 use base64::Engine as _;
 use polylogue_model::authorship::Authorship;
 use polylogue_model::{
-    BlobHash, Block, Event, IdKind, Message, MessageRow, Output, PromptKind, ReadPosition,
-    Reference, Role, Session, SessionId, SessionKind, TimeQuality, Timestamp, Usage,
+    BlobHash, Block, Event, IdKind, Message, MessageRow, Output, Precision, PromptKind,
+    ReadPosition, Reference, Role, Session, SessionId, SessionKind, TimeQuality, Timestamp, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -351,7 +351,7 @@ impl DocumentParser for Assistant {
                     role,
                     at,
                     at_quality: quality,
-                    at_precision: None,
+                    at_precision: at.map(|_| Precision::Instant),
                     at_until: None,
                     model,
                     prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
@@ -372,7 +372,7 @@ impl DocumentParser for Assistant {
                 kind: kind.into(),
                 at,
                 at_quality: quality,
-                at_precision: None,
+                at_precision: at.map(|_| Precision::Instant),
                 at_until: None,
                 after: Some(request_message),
                 range: None,
