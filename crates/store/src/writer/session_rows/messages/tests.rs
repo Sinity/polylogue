@@ -28,15 +28,10 @@ fn repeated_headers_keep_values_separate_by_extent_and_after_eviction() {
         .read(first, || panic!("a retained header must not decode"))
         .unwrap();
     assert!(Rc::ptr_eq(&pinned, &shared));
+    let other = headers.read(second, || decode("b")).unwrap();
     assert_eq!(
-        headers
-            .read(second, || decode("b"))
-            .unwrap()
-            .message
-            .id
-            .native()
-            .as_str(),
-        "b"
+        other.message.id,
+        MessageId::parse("claude-code:s-b").unwrap(),
     );
     headers.read(third, || decode("c")).unwrap();
     let reread = headers.read(first, || decode("a")).unwrap();
