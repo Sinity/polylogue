@@ -46,6 +46,7 @@ pub fn files(bytes: &[u8]) -> Result<Json, String> {
                     "id": file
                         .source_id
                         .clone()
+                        .or_else(|| file.name.clone())
                         .or_else(|| file.url.clone())
                         .unwrap_or_else(|| format!("{message}:{}", files.len())),
                     "message": message,

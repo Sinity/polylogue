@@ -22,7 +22,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 6);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 2);
+    crate::origin::ParserPart::new("codex-rollout", 1);
 
 mod fields;
 mod header;
@@ -304,9 +304,6 @@ pub(crate) struct ParserState {
     /// ordinal where the subagent's own records begin.
     copied_from: Option<String>,
     copied_until: Option<u64>,
-    /// Some older forks counted child records in the inherited prefix.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    legacy_fork_boundary: bool,
     /// The relation that the copied history or a first compaction can locate.
     #[serde(default)]
     branch_relation: Option<Link>,
@@ -557,9 +554,6 @@ impl Rollout {
             parser_state.copied_until = Some(start);
             parser_state.copied_history_complete = false;
             parser_state.copied_from = forked.map(str::to_owned);
-            parser_state.legacy_fork_boundary = parent.is_some()
-                && p.str("cli_version")
-                    .is_some_and(header::legacy_fork_boundary);
         }
         // The thread this one branched from is its fork source. The header
         // states a plain fork; subsequent evidence can locate the branch
@@ -1482,24 +1476,6 @@ impl Parser for Rollout {
         let rec = unwrap(v);
         let p = rec.payload;
         parser_state.item_at = if std::ptr::eq(p, v) { "" } else { "/payload" };
-        // A native lifecycle event can name the thread that owns it. A
-        // copied event may name any other thread, including the fork source.
-        // An earlier ordinal here is an upper bound on the copied prefix,
-        // not proof of the exact last inherited item.
-        if parser_state.legacy_fork_boundary
-            && Self::copied(parser_state, rec.ordinal)
-            && rec.ty == "event_msg"
-            && matches!(
-                p.str("type"),
-                Some("task_started" | "task_complete" | "item_started" | "item_completed")
-            )
-            && let Some(thread) = p.str("thread_id")
-            && self
-                .own(parser_state)
-                .is_some_and(|id| id.native().as_str() == thread)
-        {
-            parser_state.copied_until = rec.ordinal;
-        }
         if rec.ty != "session_meta"
             && let (Some(until), Some(ordinal)) = (parser_state.copied_until, rec.ordinal)
             && ordinal >= until.saturating_sub(1)
@@ -1712,9 +1688,7 @@ impl Parser for Rollout {
         if parser_state.copied_history_complete
             && let Some(mut relation) = parser_state.branch_relation.take()
         {
-            if !parser_state.legacy_fork_boundary {
-                relation.branch_point = parser_state.branch_point.clone();
-            }
+            relation.branch_point = parser_state.branch_point.clone();
             out.links.push(relation);
         }
         out.sessions = parser_state.session.iter().cloned().collect();
