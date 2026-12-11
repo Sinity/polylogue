@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 fn terminal() -> Option<String> {
     let mut path = [0u8; libc::PATH_MAX as usize];
     for fd in [2, 0, 1] {
-        // ttyname_r verifies the descriptor refers to a terminal and writes
-        // its NUL-terminated device path into the caller's buffer.
+        // SAFETY: the buffer is writable and its size is supplied to ttyname_r.
+        #[allow(unsafe_code)]
         if unsafe { libc::ttyname_r(fd, path.as_mut_ptr().cast(), path.len()) } != 0 {
             continue;
         }
