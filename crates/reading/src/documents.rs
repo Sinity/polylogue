@@ -4,8 +4,8 @@ use super::{EmitRecord, Error, attachment_facts, layout_facts};
 use polylogue_model::{
     Block, DocumentId,
     read::{
-        ItemPlace, ReadItem, ReadPart, ReadRecord, ReadRecordKind, ReadRecordLocator,
-        SelectionLocator, Source, SourceBlock, View,
+        ItemKind, ItemPlace, RawRecord, ReadItem, ReadPart, ReadRecord, ReadRecordKind,
+        ReadRecordLocator, SelectionLocator, Source, SourceBlock, View,
     },
 };
 use polylogue_store::Reader;
@@ -118,6 +118,30 @@ fn block_items(
     Ok(items)
 }
 
+pub(super) fn raw_record(reader: &Reader<'_>, id: &DocumentId) -> Result<RawRecord, Error> {
+    still_wanted(reader)?;
+    let reference = format!("document:{id}");
+    let (original, source) = reader
+        .select_document(id)?
+        .ok_or_else(|| Error::not_found(format!("no document {id}")))?
+        .original()?
+        .ok_or_else(|| {
+            Error::not_yet_available(format!("{reference} has no stored original input bytes"))
+        })?;
+    let media_type = if original.bytes.first() == Some(&b'{') {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    Ok(RawRecord {
+        reference,
+        input: original.input,
+        media_type: media_type.into(),
+        bytes: original.bytes,
+        document_source: Some(source),
+    })
+}
+
 pub(super) fn visit(
     reader: &Reader<'_>,
     id: &DocumentId,
@@ -141,6 +165,18 @@ pub(super) fn visit(
     }) {
         return Err(stale());
     }
+    if layout.options.view == View::Raw {
+        if start.is_some_and(|start| start.selection.record.ordinal != 0 || start.item != 0) {
+            return Err(stale());
+        }
+        let item = ReadItem {
+            source: Source::record(&reference),
+            kind: ItemKind::Raw {
+                record: Box::new(raw_record(reader, id)?),
+            },
+        };
+        return emit_items(reader, row, 0, vec![item], start, layout, emit);
+    }
     let from = start.map(|start| start.selection.record.ordinal);
     if let Some(ordinal) = from.filter(|ordinal| *ordinal > 0)
         && !selected.has_block(ordinal - 1)?
@@ -156,12 +192,6 @@ pub(super) fn visit(
         .map_err(Error::from)?;
         Ok(items)
     };
-    if layout.options.view == View::Raw {
-        if from.is_some_and(|ordinal| ordinal != 0) {
-            return Err(stale());
-        }
-        return emit_items(reader, row, 0, root()?, start, layout, emit);
-    }
     if !layout.backwards
         && from.is_none_or(|ordinal| ordinal == 0)
         && !emit_items(reader, row, 0, root()?, start, layout, emit)?

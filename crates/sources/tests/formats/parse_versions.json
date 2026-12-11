@@ -27,6 +27,10 @@
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=5",
     "dbd313f396deeca36becede56cb1d4db8aa00b208538fafc34262ceea94b6403"
   ],
+  "chatgpt-space": [
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt-space=1,inline-bytes=1",
+    "9c31f532588be7e92c2313d51c5fd381b8534e2ded6141b52cadc56537ef02cc"
+  ],
   "claude-ai": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=3,inline-bytes=1",
     "f4877d5e80658a6721269caf97696afefb0da091bc35830fe471af1a4b8bd87f"

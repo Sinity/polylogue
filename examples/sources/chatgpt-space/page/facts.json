@@ -1,0 +1,5 @@
+{
+  "sessions": [],
+  "documents": [{"title":"Notebook","text":"A note with an [ordinary link](https://example.test/)."}],
+  "counts": {"records":1,"used":{"read_page":1},"skipped":{},"unreadable":{}}
+}

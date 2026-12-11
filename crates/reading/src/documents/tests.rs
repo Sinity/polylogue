@@ -88,6 +88,74 @@ fn expected(id: &DocumentId, ordinal: u64, text: &str) -> ReadItem {
 }
 
 #[test]
+fn raw_document_reads_only_the_shown_original_exact_range() {
+    let mut writer = WriterArchive::new();
+    let id = DocumentId::parse("chatgpt-space:page:content").unwrap();
+    let mut document = Document::new(id.clone(), DocumentPurpose::Context);
+    document.source_time = polylogue_model::Timestamp::from_unix_ms(2000);
+    document.source_time_quality = polylogue_model::TimeQuality::Intrinsic;
+    document.source_time_precision = Some(polylogue_model::Precision::Instant);
+    for (input, source_time, offset, end) in [("newer", 2000, 1, 3), ("stale", 1000, 0, 1)] {
+        document.source_time = polylogue_model::Timestamp::from_unix_ms(source_time);
+        writer.write_output(
+            input,
+            "chatgpt-space",
+            "/synthetic/native-chatgpt-space.json",
+            Output {
+                documents: vec![DocumentRow {
+                    offset,
+                    end,
+                    document: document.clone(),
+                }],
+                ..Default::default()
+            },
+            4,
+        );
+    }
+    writer.writer.summarize().unwrap();
+    let pool = ReadPool::open(&writer.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let options = ReadOptions {
+        view: View::Raw,
+        ..Default::default()
+    };
+    let facts = LayoutFacts::default();
+    let shown = reader.select_document(&id).unwrap().unwrap().version();
+    let mut items = Vec::new();
+    assert!(
+        visit(
+            &reader,
+            &id,
+            4,
+            None,
+            &layout(&options, &facts, false),
+            &mut |record, at, local| {
+                assert_eq!(at, position(4, 0));
+                assert_eq!(local, Some(0));
+                items.push(item(record));
+                Ok(true)
+            }
+        )
+        .unwrap()
+    );
+    let [
+        ReadItem {
+            kind: ItemKind::Raw { record },
+            ..
+        },
+    ] = items.as_slice()
+    else {
+        panic!("expected one raw record for the shown document")
+    };
+    assert_eq!(record.input, "newer");
+    assert_eq!(record.bytes, b"rr");
+    let source = record.document_source.as_ref().unwrap();
+    assert_eq!((source.start, source.end), (1, 3));
+    assert!(source.shown);
+    assert_eq!(source.version, shown);
+}
+
+#[test]
 fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses() {
     let (writer, id) = fixture();
     writer.corrupt_document_block(2);

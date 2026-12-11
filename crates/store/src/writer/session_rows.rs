@@ -881,13 +881,12 @@ impl<'c> CompositionWork<'_, 'c> {
             .transpose()
     }
 
-    /// Composes one shown document: the newest source time, then route
-    /// precedence, then the content hash.
+    /// Composes one shown document from the available source versions.
     fn compose_document(&mut self, id: &str) -> Result<()> {
         let mut found = self
             .tx()
             .prepare_cached(
-                "SELECT i.id,r.input_pk,r.chain,r.route,r.at,r.hash,r.source_start,r.source_start+r.source_length
+                "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.source_start,r.source_start+r.source_length,r.body
                  FROM document_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.document_id=?1",
             )?
             .query_map([id], |r| {
@@ -896,10 +895,10 @@ impl<'c> CompositionWork<'_, 'c> {
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                     r.name::<Route>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
+                    r.get::<_, Vec<u8>>(7)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -913,13 +912,21 @@ impl<'c> CompositionWork<'_, 'c> {
         let winner = compose::document(
             &found
                 .iter()
-                .map(|r| compose::DocumentParse {
-                    input: &r.0,
-                    time: r.4.and_then(Timestamp::from_unix_ms),
-                    route: r.3,
-                    hash: &r.5,
+                .map(|r| {
+                    let order = if found.len() > 1 {
+                        parses::document_source_order(&r.7)?
+                    } else {
+                        parses::DocumentSourceOrder::default()
+                    };
+                    Ok(compose::DocumentParse {
+                        input: &r.0,
+                        source_order: order.revision(),
+                        time: order.source_time,
+                        route: r.3,
+                        hash: &r.4,
+                    })
                 })
-                .collect::<Vec<_>>(),
+                .collect::<Result<Vec<_>>>()?,
         );
         let Some(winner) = winner.map(|n| &found[n]) else {
             if let Some((pk, _)) = stored {
@@ -930,9 +937,9 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             return Ok(());
         };
-        let (input_pk, chain, start, length) = (winner.1, winner.2, winner.6, winner.7 - winner.6);
+        let (input_pk, chain, start, length) = (winner.1, winner.2, winner.5, winner.6 - winner.5);
         if let Some((pk, hash)) = &stored
-            && *hash == winner.5
+            && *hash == winner.4
         {
             self.tx()
                 .prepare_cached(

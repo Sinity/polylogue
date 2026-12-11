@@ -629,6 +629,8 @@ impl RowPacker {
             source_time_quality: document.source_time_quality,
             source_time_precision: document.source_time_precision,
             source_time_until: document.source_time_until,
+            source_sequence: document.source_sequence,
+            source_revision: document.source_revision,
             authorship: document.authorship,
             blocks: Vec::new(),
             metadata: document.metadata.clone(),

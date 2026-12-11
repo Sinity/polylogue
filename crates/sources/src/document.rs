@@ -248,6 +248,7 @@ pub(crate) enum ShapeKey {
     Mapping,
     Messages,
     PromptTemplate,
+    Provider,
     #[serde(rename = "resourceSpans")]
     ResourceSpans,
     Responses,

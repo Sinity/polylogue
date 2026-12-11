@@ -332,18 +332,21 @@ pub(super) fn nearer(
 /// One input's latest reading of a document.
 pub(super) struct DocumentParse<'a> {
     pub input: &'a str,
+    pub source_order: Option<u64>,
     pub time: Option<Timestamp>,
     pub route: Route,
     pub hash: &'a [u8],
 }
 
-/// The shown document: the newest source time, then route precedence, then
-/// the content hash; between equal versions, the first input ID.
+/// The shown document follows reported source time, then the provider's
+/// order within that time, then route and hash. Later observations may
+/// arrive without an order or cursor.
 pub(super) fn document(parses: &[DocumentParse<'_>]) -> Option<usize> {
     (0..parses.len()).min_by_key(|&n| {
         let r = &parses[n];
         (
             Reverse(r.time),
+            Reverse(r.source_order),
             FieldGroup::Content.rank(r.route),
             Reverse(r.hash),
             r.input,

@@ -202,6 +202,7 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 |---|---|---|
 | ChatGPT export, every vintage | `conversations.json` or `conversations-NNN.json` shards, with `chat.html`, `user.json`, asset members, `conversation_asset_file_names.json`, `library_files.json`, `codex.json` | `chatgpt`, `codex-cloud` |
 | ChatGPT single conversation | the conversation API shape (`mapping`, `current_node`, `conversation_id`) | `chatgpt` |
+| ChatGPT Space connector capture | a `*.chatgpt-space.json` file with the versioned response envelope described below | `chatgpt-space` |
 | claude.ai export | `conversations.json`, `users.json`, `projects/`, `memories.json`, `design_chats/` | `claude-ai`, `claude-design` |
 | claude.ai single conversation | the `chat_messages` and `uuid` shape | `claude-ai` |
 | Grok account export | a top-level `conversations` array whose first element holds a `conversation` object and a `responses` array, under any file name; `prod-grok-backend.json` with an empty array | `grok` |
@@ -222,6 +223,96 @@ There is no importer for a store written by an earlier build of Polylogue or by 
 Aider's LLM log holds snapshots of the context sent and the response returned, with no native session or message IDs: the first recorded request fixes a content-derived session ID, messages are named by their content, and a prefix sent again is not read again. Its times carry no zone, so they stay unknown with the original strings kept. The paired Markdown is a companion document.
 
 Hand-made Markdown chat dumps are not a structure: a flattened transcript is a degraded form of a conversation that has a real source.
+
+## ChatGPT Spaces and Pages
+
+An authenticated ChatGPT Pages connector can export its accessible response
+objects to Polylogue. Save an ordinary `*.chatgpt-space.json` file and hand it
+to `polylogue import`. This is a file import. The importer reads the supplied
+capture and neither logs into ChatGPT nor mutates a Page. The archive keeps
+the exact file bytes and each document's source range identifies the response
+record. Connector data may expose a structured response without its HTTP
+encoding, so the archive keeps the returned structure in the capture file.
+The fixture in [examples/sources/chatgpt-space](../examples/sources/chatgpt-space)
+shows a complete example.
+
+```json
+{
+  "provider": "chatgpt-space",
+  "version": 1,
+  "responses": [
+    {
+      "tool": "read_page",
+      "arguments": {"page_id": "page_notebook", "view": "editing"},
+      "structured_content": {}
+    }
+  ]
+}
+```
+
+Replace the empty object in the example with the complete returned structured
+response. Keep the arguments that produced it. A connector that returns MCP
+content blocks can also preserve them in a response record's `content` array,
+with `is_error` when reported. No secrets belong in capture files. Importing
+the same file bytes reuses the input. The archive keeps different captures even
+when their projected document versions compare equal.
+
+A full canonical text Page read makes one ordinary document named by its
+provider Page ID and stream, such as
+`document:chatgpt-space:page_notebook:content`. A captured Back of page, when
+permission and the provider support it, has a separate `:scratch` document.
+The Page document keeps its title, ordered Markdown blocks, canonical
+block IDs and hashes, parent, native links and source metadata. Instructions
+returned by the provider are inert source blocks. The displayed document
+follows the provider's reported source-record time. A same-time tie uses the
+returned content sequence or, for a complete Front of page, an observed
+current revision whose projection counter agrees. Only an explicit content
+sequence establishes the captured content guard.
+
+The archive retains separate captured versions. The raw reading returns the
+original response for the shown document, with its input and exact byte
+range. The typed JSON read preserves bytes; follow its continuation when the
+record spans multiple pages. A selected or excerpt read, a stale or conflicting content projection, a metadata-only or
+deleted Page read, a native document without canonical text, or a denied
+request is separate evidence and cannot replace a complete Page. A missing
+Page from an inventory does not establish deletion. Follow a listing's
+cursor and each relevant parent outside Polylogue to capture every
+accessible inventory batch. Space IDs, root Page IDs, nested Page IDs and
+opaque sibling positions retain their provider meanings.
+
+Change batches, comment threads, automation listings, and reference reads
+are separate evidence records when supplied. A change batch records its
+actual cursor and any omissions or resync requirement. It does not invent
+snapshots or prove complete provider history. Native Sheets, Slides, Canvas
+and Docs front content remains outside the canonical text reader. Keep
+their accessible metadata or inspection evidence without calling it a
+complete file. A disabled or uncollected stream or attachment remains
+unavailable or unobserved according to the captured response.
+
+A reference response marked as source text stores its actual UTF-8 bytes
+and checks any reported size and SHA-256. HTML remains inert evidence.
+An extracted Office or PDF text response supplies text only. Retain the
+reference metadata and raw capture even if the provider withholds the
+original, or if the supplied bytes fail an integrity check. Captured MCP
+image and resource bodies can supply decoded bytes as distinct MCP evidence.
+The single image body in a native reference reply is checked against the
+same reference's reported integrity metadata before it becomes source bytes.
+Widget state and original native artifact files require their own returned
+evidence. A source HTML response alone does not establish them. Read the
+ordinary response document or use its raw record to recover the checked
+HTML. The generic attachment-open route currently addresses attachments
+in messages.
+
+```console
+polylogue import capture.chatgpt-space.json
+polylogue 'documents where origin:chatgpt-space'
+polylogue document:chatgpt-space:page_notebook:content read
+polylogue --json document:chatgpt-space:page_notebook:content read --view raw
+polylogue document:chatgpt-space:page_notebook:content read --format jsonl --to bundle/
+```
+
+The imported documents are provider evidence. They do not change the
+contents, ownership or history of Polylogue-authored Pages.
 
 ## AI Studio through Drive
 
