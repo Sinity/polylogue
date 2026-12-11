@@ -288,36 +288,49 @@ fn parent<E>(
             field_order(&parses[n], group),
         )
     };
-    // Each distinct parent the shown session's parses state, with the
-    // parse credited with it. All agreeing is the common case, and costs
-    // no walk.
-    let mut stated: Vec<(&MessageId, usize)> = Vec::new();
+    let structural = |n: usize| {
+        let claim = &parses[n];
+        (group.rank(claim.route), claim.hash, claim.input)
+    };
+    struct StatedParent<'a> {
+        id: &'a MessageId,
+        credited: usize,
+        structural: usize,
+    }
+    // Keep the source credited with a parent separate from the claim that
+    // ranks it among other parents. Changing export dates can change the
+    // former while the candidate graph and its structural order stay fixed.
+    let mut stated: Vec<StatedParent<'_>> = Vec::new();
     for n in (0..parses.len()).filter(|&n| eligible[n] && parses[n].session == session) {
         let Some(id) = &parses[n].message.parent else {
             continue;
         };
-        match stated.iter_mut().find(|(other, _)| *other == id) {
-            Some((_, by)) if credited(n) < credited(*by) => *by = n,
-            Some(_) => {}
-            None => stated.push((id, n)),
+        match stated.iter_mut().find(|other| other.id == id) {
+            Some(parent) => {
+                if credited(n) < credited(parent.credited) {
+                    parent.credited = n;
+                }
+                if structural(n) < structural(parent.structural) {
+                    parent.structural = n;
+                }
+            }
+            None => stated.push(StatedParent {
+                id,
+                credited: n,
+                structural: n,
+            }),
         }
     }
+    // All agreeing is the common case, and costs no walk.
     if stated.len() < 2 {
         return Ok((0..parses.len())
             .filter(|&n| eligible[n])
             .min_by_key(|&n| credited(n)));
     }
-    // An order of the stated parents that no export date enters, so the
-    // result does not depend on which export is newer.
-    let unranked = |n: usize| {
-        let parse = &parses[stated[n].1];
-        (group.rank(parse.route), parse.hash, parse.input)
-    };
-    let mut order: Vec<usize> = (0..stated.len()).collect();
-    order.sort_by_key(|&n| unranked(n));
-    let mut chosen = order[0];
-    for &next in &order[1..] {
-        let (first, second) = (stated[chosen].0.to_string(), stated[next].0.to_string());
+    stated.sort_by_key(|parent| (structural(parent.structural), parent.id));
+    let mut chosen = &stated[0];
+    for next in &stated[1..] {
+        let (first, second) = (chosen.id.to_string(), next.id.to_string());
         match nearer(&first, &second, |id| parents_of(session, id))? {
             Nearer::First => {}
             Nearer::Second => chosen = next,
@@ -331,7 +344,7 @@ fn parent<E>(
             }
         }
     }
-    Ok(Some(stated[chosen].1))
+    Ok(Some(chosen.credited))
 }
 
 /// Which of two parents stated for one message is nearer to it.

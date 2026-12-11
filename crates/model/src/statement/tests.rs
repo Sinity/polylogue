@@ -773,3 +773,46 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
     assert_eq!(composed.message.parent, deep.parent);
     assert_eq!(composed.groups, [(FieldGroup::Parent, 1)]);
 }
+
+#[test]
+fn equally_deep_parents_keep_the_same_order_when_export_dates_trade_places() {
+    let mut left = source_message("answer", "s", Role::Assistant, 0, vec![]);
+    left.parent = Some(MessageId::parse("chatgpt:left").unwrap());
+    let mut right = left.clone();
+    right.parent = Some(MessageId::parse("chatgpt:right").unwrap());
+    let branches = [
+        ("chatgpt:left", "chatgpt:root"),
+        ("chatgpt:right", "chatgpt:root"),
+    ];
+    for (older_hash_date, newer_hash_date, credited) in [(1, 3, 2), (3, 1, 0)] {
+        let claims = [
+            ("a", older_hash_date, &left),
+            ("b", 2, &right),
+            ("c", newer_hash_date, &left),
+        ]
+        .map(|(input, observed, message)| {
+            parse(
+                input,
+                Route::Export,
+                "chatgpt:s",
+                Some(observed),
+                FinishState::Unknown,
+                None,
+                message,
+            )
+        });
+        let composed = message::<&str>(
+            &claims,
+            None,
+            |n| Ok(n == 1),
+            |_| unreachable!("all claims are in the shown session"),
+            |_, _| Ok(false),
+            |_, of| graph(&branches)(of),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(composed.main, 1);
+        assert_eq!(composed.message.parent, left.parent);
+        assert_eq!(composed.groups, [(FieldGroup::Parent, credited)]);
+    }
+}
