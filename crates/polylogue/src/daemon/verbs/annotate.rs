@@ -335,7 +335,7 @@ impl Verb for Edit {
             }
             edit_write(
                 annotations,
-                step.key,
+                step.key.clone(),
                 &text,
                 reader,
                 &call.invocation.authorship,
