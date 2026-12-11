@@ -1619,10 +1619,9 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
             .unwrap();
         ready
     };
-    let count = || {
-        crate::archive::open_read(&w.archive.index_db())
-            .unwrap()
-            .scalar::<i64>("SELECT count(*) FROM message WHERE words=2", [])
+    let read = || crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let count = |conn: &rusqlite::Connection| {
+        conn.scalar::<i64>("SELECT count(*) FROM message WHERE words=2", [])
             .unwrap()
     };
     for fail in [true, false] {
@@ -1632,7 +1631,9 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         fault::wait_held();
         let first = send("first", "new text");
         let second = send("second", "new text");
-        assert_eq!(count(), 0);
+        let pinned = read();
+        pinned.execute_batch("BEGIN").unwrap();
+        assert_eq!(count(&pinned), 0);
         let before = crate::writer::record::record().sessions_composed_whole;
         if fail {
             fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
@@ -1645,7 +1646,8 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
             crate::writer::record::record().sessions_composed_whole - before,
             1
         );
-        assert_eq!(count(), if fail { 0 } else { 8 });
+        assert_eq!(count(&pinned), 0);
+        assert_eq!(count(&read()), if fail { 0 } else { 8 });
     }
     fault::clear();
 }

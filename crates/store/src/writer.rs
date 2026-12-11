@@ -1849,6 +1849,13 @@ impl IndexWriterThread {
                 } else {
                     let _ = reply.send(result);
                 }
+                if self
+                    .batch
+                    .as_ref()
+                    .is_some_and(|batch| batch.full(self.log_per_row))
+                {
+                    self.commit_batch(record::Ended::Full);
+                }
             }
             if replaced {
                 self.commit_batch(record::Ended::Request);
