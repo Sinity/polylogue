@@ -79,7 +79,10 @@ fn trace_header(
         .selection
         .direct_target()
         .ok_or_else(|| Error::internal("trace has no concrete message selection"))?;
-    if !reader.selection_contains(compiled.selection, &target.reference(), near)? {
+    if !compiled
+        .selection
+        .contains(reader, &target.reference(), near)?
+    {
         return Err(Error::not_found(&request.target));
     }
     header.target = request.target.clone();

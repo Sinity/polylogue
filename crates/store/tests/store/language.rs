@@ -162,7 +162,7 @@ impl From<SelectionError> for Failure {
 }
 
 /// The options the daemon runs a request under: every origin, the
-/// provider catalog, the request's clock, caller, columns and ranking, and
+/// conversation resolver, the request's clock, caller, columns and ranking, and
 /// the request's author as the reader of seen marks.
 pub fn options(request: &QueryRequest<'_>) -> Options {
     Options {
@@ -180,7 +180,7 @@ pub fn options(request: &QueryRequest<'_>) -> Options {
         saved: Default::default(),
         saved_results: Default::default(),
         fields: request.fields.to_vec(),
-        provider_catalog: Some(polylogue_sources::origin::conversation_catalog()),
+        conversation_session: Some(polylogue_sources::origin::conversation_query_session),
     }
 }
 

@@ -11,6 +11,7 @@ fn first_page(daemon: &Daemon) -> String {
     let answer = test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
         target: SESSION.into(),
         options: ReadOptions::default(),
         delivery: ReadDelivery::Page,

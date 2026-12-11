@@ -169,8 +169,20 @@ pub(super) fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
 
 /// The reading a step asks for over the line's rows.
 pub(crate) fn request(step: ReadStep, selection: &Selection) -> Result<ReadRequest, Failure> {
-    let mut request = request_for(step, target(selection)?)?;
+    let target = match selection.resolved.as_deref() {
+        Some(references) if references.len() > 1 => {
+            format!("{} selected references", references.len())
+        }
+        _ => target(selection)?,
+    };
+    let mut request = request_for(step, target)?;
     request.references = selection.resolved.clone();
+    if request.references.as_ref().is_some_and(Vec::is_empty) {
+        request.accepted_question = selection
+            .retained
+            .as_ref()
+            .map(|retained| retained.binding.replay.clone());
+    }
     Ok(request)
 }
 

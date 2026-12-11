@@ -811,22 +811,24 @@ fn resolve(
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
                 || step.rows() == RowRule::One
         });
-    let resolved = match &given {
-        LineSubject::None => None,
-        LineSubject::Reference(reference) => Some(vec![reference.clone()]),
-        LineSubject::References(references) => Some(references.clone()),
-        LineSubject::Query(_) if !needed => None,
+    let (resolved, retained) = match &given {
+        LineSubject::None => (None, None),
+        LineSubject::Reference(reference) => (Some(vec![reference.clone()]), None),
+        LineSubject::References(references) => (Some(references.clone()), None),
+        LineSubject::Query(_) if !needed => (None, None),
         LineSubject::Query(text) => {
             let reader = call.reader()?;
             if selects_rows(call, &reader, text)? {
-                Some(query_targets(call.daemon, &reader, text, call.invocation)?)
+                let (targets, retained) =
+                    query_targets(call.daemon, &reader, text, call.invocation)?;
+                (Some(targets), retained)
             } else if let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any) {
                 return Err(Failure::bad_request(format!(
                     "{} needs archive rows; the selection is grouped or measured",
                     step.verb()
                 )));
             } else {
-                None
+                (None, None)
             }
         }
     };
@@ -834,7 +836,7 @@ fn resolve(
         given,
         resolved,
         query,
-        retained: None,
+        retained,
     })
 }
 

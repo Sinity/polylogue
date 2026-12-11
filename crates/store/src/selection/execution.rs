@@ -24,20 +24,14 @@ impl PreparedSelection<'_> {
             ));
         }
         let direct = self.direct.as_ref().map(ReadTarget::reference);
-        let references = self
-            .fixed
-            .as_ref()
-            .map(|fixed| fixed.iter().map(ReadTarget::reference).collect())
-            .or_else(|| direct.clone().map(|reference| vec![reference]));
+        let references = direct.clone().map(|reference| vec![reference]);
         if query_options.references.is_some() && query_options.references != references {
             return Err(SelectionError::invalid(
                 polylogue_model::Code::Conflict,
                 "direct presentation differs from the accepted selection",
             ));
         }
-        if (self.direct.is_some() || self.fixed.is_some())
-            && matches!(presentation, ExecutionPresentation::Query)
-        {
+        if self.direct.is_some() && matches!(presentation, ExecutionPresentation::Query) {
             return Err(SelectionError::invalid(
                 polylogue_model::Code::Conflict,
                 "query execution requires query rows, not direct read presentation",

@@ -860,6 +860,44 @@ fn empty_fixed_selection_streams_no_records_and_keeps_empty_outcome() {
 }
 
 #[test]
+fn fixed_empty_read_and_save_keep_the_accepted_question_after_name_withdrawal() {
+    let d = test_daemon::start("not part of the accepted population");
+    steps(
+        &d,
+        "define-empty",
+        json!({"selection":"sessions where 0 = 1","steps":[{"verb":"save","name":"empty-scope"}]}),
+    );
+    let arguments = json!({"selection":"query:empty-scope","steps":[
+        {"verb":"tag","name":"no-target"},
+        {"verb":"read"},
+        {"verb":"save","name":"kept-empty"},
+    ]});
+    let first = steps(&d, "accepted-empty", arguments.clone());
+    let kept = saved_result(&d, &first[2]);
+    assert_eq!(kept["rows"], json!([]));
+    let first_read = &first[1]["outcome"]["reply"]["reply"];
+    assert!(
+        first_read["snapshot"]["query"]
+            .as_str()
+            .unwrap()
+            .starts_with("query:")
+    );
+    steps(
+        &d,
+        "withdraw-empty",
+        json!({"selection":"annotations where kind:saved_query key:empty-scope","steps":[{"verb":"withdraw"}]}),
+    );
+    let repeated = steps(&d, "accepted-empty", arguments);
+    let read = &repeated[1]["outcome"]["reply"]["reply"];
+    assert_eq!(read["snapshot"]["query"], first_read["snapshot"]["query"]);
+    assert_eq!(saved_result(&d, &repeated[2])["rows"], json!([]));
+    assert_eq!(
+        repeated[2]["outcome"]["reply"]["reply"]["saved_rows"]["result"],
+        first[2]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+    );
+}
+
+#[test]
 fn streamed_read_keeps_the_fixed_query_order() {
     let d = two_sessions();
     let events = socket_events(

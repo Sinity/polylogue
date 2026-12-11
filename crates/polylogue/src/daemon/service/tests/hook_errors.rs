@@ -124,6 +124,7 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
     let ordinary = (crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
         target: "session:claude-code:s1".into(),
         options: ReadOptions {
             view: View::Transcript,

@@ -1365,7 +1365,7 @@ pub fn options_from_snapshot(
         saved: Default::default(),
         fields: options.fields.clone(),
         saved_results: Default::default(),
-        provider_catalog: None,
+        conversation_session: None,
     }
 }
 

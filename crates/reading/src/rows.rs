@@ -3,11 +3,8 @@ use super::*;
 use polylogue_store::selection::SelectionRow;
 
 pub(crate) enum Rows<'a> {
-    Selection(&'a PreparedSelection<'a>),
-    SavedQuery(
-        &'a PreparedSelection<'a>,
-        &'a crate::saved_query::SavedQuery,
-    ),
+    Selection(&'a ReadSelection<'a>),
+    SavedQuery(&'a ReadSelection<'a>, &'a crate::saved_query::SavedQuery),
     Object(&'a ReadRecord, ReadRecordKind),
 }
 
@@ -113,8 +110,8 @@ pub(crate) fn visit_rows(
         .map_or(u64::from(prefix_start), |place| place.selection.row);
     if backwards {
         let mut current = None;
-        reader.visit_selection::<Error>(
-            selection,
+        selection.visit(
+            reader,
             start.row.as_ref().map_or(
                 polylogue_store::read::VisitFrom::First,
                 polylogue_store::read::VisitFrom::At,
@@ -139,8 +136,8 @@ pub(crate) fn visit_rows(
             return Ok(());
         }
         let mut full = false;
-        reader.visit_selection::<Error>(
-            selection,
+        selection.visit(
+            reader,
             polylogue_store::read::VisitFrom::Before(&row_position),
             rendering.near,
             |row| {
@@ -163,8 +160,8 @@ pub(crate) fn visit_rows(
             visit_history(reader, history, rendering, None, row, true, emit)?;
         }
     } else {
-        reader.visit_selection::<Error>(
-            selection,
+        selection.visit(
+            reader,
             start.row.as_ref().map_or(
                 polylogue_store::read::VisitFrom::First,
                 polylogue_store::read::VisitFrom::At,
@@ -286,7 +283,7 @@ fn missing_row(target: &str) -> Error {
 
 struct Walk<'a, 'pool, 'read, 'emit> {
     reader: &'a Reader<'pool>,
-    selection: &'a PreparedSelection<'read>,
+    selection: &'a ReadSelection<'read>,
     rendering: &'a Rendering<'a>,
     footer: &'a mut ReadFooter,
     emit: &'a mut EmitRecord<'emit>,
@@ -316,7 +313,7 @@ impl Walk<'_, '_, '_, '_> {
         };
         let options = self.rendering.options;
         let mixed = self.selection.direct_target().is_none();
-        let clock = &self.selection.cursor_context().clock;
+        let clock = self.selection.clock();
         if options.view == View::Live
             && let ReadTarget::Session(id) = &target
             && self.reader.session_commit(id)?.is_none()
@@ -493,7 +490,7 @@ impl Walk<'_, '_, '_, '_> {
     }
 }
 
-fn presentation(selection: &PreparedSelection<'_>, values: &serde_json::Value) -> ReadRecord {
+fn presentation(selection: &ReadSelection<'_>, values: &serde_json::Value) -> ReadRecord {
     ReadRecord::Presentation {
         parts: vec![ReadPart::Item(ReadItem {
             source: Source::record(format!("query:{}", selection.query_id())),

@@ -76,7 +76,7 @@ fn matched(home: &ClaudeHome, text: &str) -> u64 {
         saved: Default::default(),
         fields: vec!["id".into()],
         saved_results: Default::default(),
-        provider_catalog: None,
+        conversation_session: None,
     };
     let program =
         polylogue_store::query::compile(&format!("messages where {text}"), &options).unwrap();

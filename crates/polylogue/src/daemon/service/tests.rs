@@ -54,6 +54,7 @@ fn read(
         crate::test_daemon::read_call(polylogue_reading::ReadRequest {
             start: Default::default(),
             references: None,
+            accepted_question: None,
             target: "session:claude-code:s1".into(),
             options: polylogue_model::read::ReadOptions {
                 view,
@@ -184,6 +185,7 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
     let originals = crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
         target: "session:claude-code:s1".into(),
         options: polylogue_model::read::ReadOptions {
             alternate: Some("none".into()),

@@ -963,6 +963,7 @@ pub(super) fn context_stream(
     let request = polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
         target: target.into(),
         options,
         delivery: ReadDelivery::Stream,
@@ -1127,6 +1128,7 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
                 &polylogue_reading::ReadRequest {
                     start: Default::default(),
                     references: None,
+                    accepted_question: None,
                     target: "session:claude-code:s1".into(),
                     options: ReadOptions {
                         view: View::Context,

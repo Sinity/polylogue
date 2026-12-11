@@ -32,22 +32,25 @@ fn seed(operation: &Context) -> Result<BlobHash, Error> {
 
 pub(super) fn prepare(
     reader: &Reader<'_>,
-    selection: &PreparedSelection<'_>,
+    selection: &ReadSelection<'_>,
     operation: &Context,
 ) -> Result<Option<SavedQuery>, Error> {
-    let Some(pinned_name) = selection.plan().saved_source() else {
+    let definition = match selection {
+        ReadSelection::Query(selection) => selection.plan().saved_source().and_then(|name| {
+            selection
+                .definitions()
+                .iter()
+                .find(|definition| definition.name == name)
+        }),
+        ReadSelection::Fixed(selection) => selection.saved_definition(),
+    };
+    let Some(definition) = definition else {
         return Ok(None);
     };
-    let Some(definition) = selection
-        .definitions()
-        .iter()
-        .find(|definition| definition.name == pinned_name)
-    else {
-        return Ok(None);
-    };
-    let bare_name = pinned_name
+    let bare_name = definition
+        .name
         .rsplit_once('@')
-        .map_or(pinned_name, |(name, _)| name);
+        .map_or(definition.name.as_str(), |(name, _)| name);
     let Some(mut query) = reader.saved_query_record(bare_name)? else {
         return Ok(None);
     };

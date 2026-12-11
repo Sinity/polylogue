@@ -49,6 +49,7 @@ fn read_target(
         None => test_daemon::read_call(polylogue_reading::ReadRequest {
             start: Default::default(),
             references: None,
+            accepted_question: None,
             target: target.into(),
             options: ReadOptions {
                 view: View::Tree,

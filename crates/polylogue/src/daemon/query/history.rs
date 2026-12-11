@@ -209,9 +209,7 @@ pub(super) fn rerun_inputs(
         ask.page_size,
     );
     options.origins.clone_from(&current_options.origins);
-    options
-        .provider_catalog
-        .clone_from(&current_options.provider_catalog);
+    options.conversation_session = current_options.conversation_session;
     Ok((
         polylogue_query::plan::rerun_binding(&binding.replay)?,
         options,

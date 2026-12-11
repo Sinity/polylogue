@@ -560,8 +560,8 @@ pub(crate) fn query_targets(
     reader: &polylogue_store::Reader<'_>,
     query: &str,
     invocation: &polylogue_reading::operation::Invocation,
-) -> Result<Vec<polylogue_model::Reference>, Failure> {
-    query_targets_in(d, reader, query, invocation, None)
+) -> Result<ResolvedTargets, Failure> {
+    resolve_targets(d, reader, query, invocation, None)
 }
 
 /// A browser selection additionally requires one stored row in its supplied
@@ -574,6 +574,21 @@ pub(crate) fn query_targets_in(
     invocation: &polylogue_reading::operation::Invocation,
     container: Option<&polylogue_model::Reference>,
 ) -> Result<Vec<polylogue_model::Reference>, Failure> {
+    resolve_targets(d, reader, query, invocation, container).map(|(targets, _)| targets)
+}
+
+type ResolvedTargets = (
+    Vec<polylogue_model::Reference>,
+    Option<Box<polylogue_model::user::LineSelection>>,
+);
+
+fn resolve_targets(
+    d: &Daemon,
+    reader: &polylogue_store::Reader<'_>,
+    query: &str,
+    invocation: &polylogue_reading::operation::Invocation,
+    container: Option<&polylogue_model::Reference>,
+) -> Result<ResolvedTargets, Failure> {
     use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
     crate::daemon::query::with_ranking(
         reader,
@@ -631,14 +646,17 @@ pub(crate) fn query_targets_in(
             let hash = run.binding_hash().map_err(Failure::internal)?;
             let writes = &d.writer();
             operation.invocation().check_parent_lifetime()?;
-            polylogue_reading::execution::record(
-                writes,
-                operation.invocation().parent_lifetime(),
+            writes.archive().begin_query_run(
                 Some(object),
-                run,
+                run.clone(),
+                operation.invocation().parent_lifetime(),
+            )?;
+            polylogue_reading::execution::finish(
+                writes,
+                &run,
                 hash,
                 || d.config.requests.now(),
-                || (|| {
+                (|| {
                     if !selection.program().incomplete.is_empty() {
                         return Err(Failure::not_yet_available(
                             "the query population is incomplete; no annotation was written",
@@ -706,7 +724,25 @@ pub(crate) fn query_targets_in(
                         next: None,
                     })
                 })().map_err(|failure: Failure| polylogue_reading::Error::Operation(failure.error)),
-            ).map_err(Failure::from)
+            )
+            .map(|completed| {
+                let targets = completed.value;
+                let retained = if targets.is_empty() {
+                    let RunBinding::Original { execution } = run.binding else {
+                        unreachable!("target resolution recorded its original execution");
+                    };
+                    Some(Box::new(polylogue_model::user::LineSelection {
+                        run: Some(run.id),
+                        binding: *execution,
+                        relation: None,
+                        matches: None,
+                    }))
+                } else {
+                    None
+                };
+                (targets, retained)
+            })
+            .map_err(Failure::from)
         },
     )
 }
