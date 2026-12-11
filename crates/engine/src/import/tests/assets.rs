@@ -23,6 +23,65 @@ fn message_id() -> polylogue_model::MessageId {
 }
 
 #[test]
+fn admitted_package_resolves_sidecars_in_an_already_caught_up_index() {
+    let w = ClaudeHome::new();
+    let directory = w.dir.path().join("account");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("conversations.json"), conversation()).unwrap();
+    std::fs::write(directory.join("file-Native.dat"), b"native bytes").unwrap();
+    std::fs::write(
+        directory.join("conversation_asset_file_names.json"),
+        br#"{"file-Native.dat":"named.png"}"#,
+    )
+    .unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    engine.run_until_idle().unwrap();
+
+    let mut accepted = engine
+        .admit_import(&[directory], &ImportOptions::default())
+        .unwrap();
+    assert!(matches!(
+        &accepted.report.readable,
+        Readable::Incomplete { .. }
+    ));
+    assert_eq!(
+        accepted
+            .report
+            .members
+            .iter()
+            .filter(|member| member.accepted.is_some())
+            .count(),
+        3
+    );
+    let mut work = Report::default();
+    let through = accepted.report.position.inputs;
+    engine
+        .drive_catch_up(
+            &mut work,
+            Some(Instant::now() + Duration::from_secs(10)),
+            |engine| engine.catch_up.caught_up(through),
+        )
+        .unwrap();
+    engine.flush(&mut work).unwrap();
+    engine.writer.summarize().unwrap();
+    assert!(work.errors.is_empty(), "{work:?}");
+
+    let reader = engine.reads.reader().unwrap();
+    assert!(accepted.observe(&reader).unwrap());
+    assert_eq!(accepted.into_report().readable, Readable::Now);
+    let resolution = reader.attachment(&message_id(), 0, 0).unwrap();
+    assert_eq!(
+        resolution.state,
+        polylogue_store::assets::AttachmentState::Available
+    );
+    assert_eq!(resolution.matches[0].names, ["named.png"]);
+    assert_eq!(
+        resolution.matches[0].blob,
+        Some(polylogue_model::BlobHash::of(b"native bytes"))
+    );
+}
+
+#[test]
 fn source_scoped_assets_survive_provider_removal_and_rebuild_without_changing_messages() {
     let w = ClaudeHome::new();
     let directory = w.dir.path().join("account");

@@ -191,6 +191,14 @@ impl WriterSender {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    /// Commits original bytes and their observations without waiting for
+    /// the index to follow. Only groups without derived rows can use this.
+    pub fn admit_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
+        self.enqueue(group, true, Waits::Archive)?
+            .recv()
+            .map_err(|_| StoreError::WriterGone)
+    }
+
     /// Puts the group's files and commits its archive rows, then hands its
     /// parsed rows to the index writer; the receiver answers once they are
     /// committed, with where each batch is stored. ParsedGroup rows of independent
@@ -234,6 +242,11 @@ impl WriterSender {
         live: bool,
         waits: Waits,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
+        if waits == Waits::Archive && group.iter().any(|item| !item.batch.parse.is_empty()) {
+            return Err(StoreError::internal(
+                "archive admission cannot carry parsed rows",
+            ));
+        }
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
         prepare_batches(&self.index, &mut batches)?;
         let (reply, wait) = sync_channel(1);
@@ -271,6 +284,8 @@ pub(super) struct CaptureJob {
 /// Who waits for a group's rows to commit in the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waits {
+    /// Only source custody and observations must be committed.
+    Archive,
     /// A caller that reads them at once: the index writer's open batch
     /// commits with the group.
     Reader,
@@ -526,6 +541,20 @@ impl CaptureWriter {
             waits,
             reply,
         } = job;
+        if waits == Waits::Archive {
+            let _ = reply.send(
+                stored
+                    .into_iter()
+                    .map(|stored| {
+                        Ok(Committed {
+                            stored,
+                            parse: None,
+                        })
+                    })
+                    .collect(),
+            );
+            return;
+        }
         let mut parsed = Vec::new();
         let mut positions = Vec::new();
         for (position, (item, stored)) in group.into_iter().zip(&stored).enumerate() {

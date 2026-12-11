@@ -42,9 +42,7 @@ fn a_watched_file_is_read_while_an_export_delivery_is_held() {
     let export = w.dir.path().join("conversations.json");
     fs::write(&export, chatgpt_export(60)).unwrap();
     // Small batches: the export takes several deliveries.
-    let mut config = w.config(4096);
-    // The import answers at once and leaves its parse to catch-up.
-    config.live_every = std::time::Duration::ZERO;
+    let config = w.config(4096);
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
     let mut engine = Engine::new(config, archive).unwrap();
@@ -77,8 +75,23 @@ fn a_watched_file_is_read_while_an_export_delivery_is_held() {
         .recv_timeout(std::time::Duration::from_secs(60))
         .unwrap()
         .map_err(|_| "the import failed")
-        .unwrap();
+        .unwrap()
+        .into_report();
     assert_eq!(report.imported, std::slice::from_ref(&export));
+    let member = report.members[0].accepted.as_ref().unwrap();
+    assert_eq!(
+        member.input,
+        blake3::hash(&fs::read(&export).unwrap()).to_hex().as_str()
+    );
+    assert_eq!(member.bytes, fs::metadata(&export).unwrap().len());
+    assert!(report.position.inputs > 0);
+    assert_eq!(report.work.bytes_read, 0);
+    assert_eq!(report.work.messages_written, 0);
+    assert!(matches!(
+        report.readable,
+        polylogue_engine::Readable::Incomplete { pending, failed }
+            if pending == [export] && failed.is_empty()
+    ));
     let exported =
         |w: &ClaudeHome| w.count("SELECT count(*) AS n FROM session WHERE id LIKE 'chatgpt:%'");
     assert!(

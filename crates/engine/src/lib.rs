@@ -50,6 +50,7 @@ pub mod collectors;
 mod databases;
 mod file_capture;
 mod import;
+pub use import::AcceptedImport;
 mod retry;
 mod source_read;
 
@@ -639,6 +640,16 @@ pub struct ImportClassification {
     pub origin: Option<String>,
     pub class: String,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<ImportMemberReceipt>,
+}
+
+/// Custody of one classified member, independent of its derived rows.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ImportMemberReceipt {
+    pub input: String,
+    pub chain: i64,
+    pub bytes: u64,
 }
 
 /// The entry's original position in its container, including when names repeat.
@@ -740,7 +751,7 @@ pub enum LoopMsg {
         dry_run: bool,
         authorship: polylogue_model::authorship::Authorship,
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
-        reply: SyncSender<Result<ImportReport, ImportFailure>>,
+        reply: SyncSender<Result<AcceptedImport, ImportFailure>>,
     },
     /// Chains were made pending outside the loop (`dev reparse`): the
     /// walk reads every input again.

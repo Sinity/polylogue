@@ -523,8 +523,10 @@ fn import_files(
         return Ok(loop_stopped());
     }
     Ok(match wait.recv() {
-        Ok(Ok(report)) => super::import_answer(report, arguments.dry_run)
-            .map(|r| protocol::import::Answer::Files(Box::new(r))),
+        Ok(Ok(admission)) => {
+            super::import_answer(observe_file_import(admission, call), arguments.dry_run)
+                .map(|r| protocol::import::Answer::Files(Box::new(r)))
+        }
         Ok(Err(polylogue_engine::ImportFailure::Parent(error))) => store_error(&error),
         Ok(Err(polylogue_engine::ImportFailure::Import(polylogue_engine::EngineError::Store(
             error,
@@ -546,6 +548,34 @@ fn import_files(
         }
         Err(_) => loop_stopped(),
     })
+}
+
+/// Give the normal scheduler a short chance to make these exact inputs
+/// readable. The engine has already answered and owns no request-side wait.
+fn observe_file_import(
+    mut admission: polylogue_engine::AcceptedImport,
+    call: &Call<'_>,
+) -> polylogue_engine::ImportReport {
+    use polylogue_store::read::limit::ReadLimit;
+    use std::time::{Duration, Instant};
+
+    if admission.has_members() {
+        let until = super::wait::until(Duration::from_secs(2), Some(call.limit));
+        let limit = ReadLimit::at(until, call.limit.cancellation.child());
+        limit.scope(|| {
+            let commits = super::wait::Commits::every(call.daemon);
+            loop {
+                let ready = call
+                    .reader()
+                    .and_then(|reader| Ok(admission.observe(&reader)?));
+                if !matches!(ready, Ok(false)) || Instant::now() >= until {
+                    break;
+                }
+                call.waiting(|| commits.next(Some(until), "waiting for imported inputs"));
+            }
+        });
+    }
+    admission.into_report()
 }
 
 /// Submit the complete Save as one authored write and one retry receipt.

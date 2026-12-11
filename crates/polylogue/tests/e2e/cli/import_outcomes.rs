@@ -33,12 +33,18 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
         .original
         .expect("original bytes")
         .to_string();
+    let accepted = report.members[0].accepted.as_ref().unwrap();
+    assert_eq!(accepted.input, digest);
+    assert_eq!(accepted.bytes, std::fs::metadata(&first).unwrap().len());
+    assert_eq!(report.work.bytes_read, 0);
+    assert_eq!(report.work.messages_written, 0);
     let out = cli(&env, &["--json", "dev", "import-status", &digest]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let report = json(&out);
     assert_eq!(report["inputs"][0]["input"], digest);
     let stored = &report["inputs"][0]["stored"];
     assert_eq!(stored["state"], "done");
+    assert_eq!(stored["chain"], accepted.chain);
     assert_eq!(stored["readable"], true);
     assert!(stored["parser_version"].is_string());
     assert_eq!(stored["parser_version"], stored["checkpoint_version"]);
