@@ -95,7 +95,10 @@ fn relation_stages_are_bound() {
     assert!(parts.iter().any(|part| matches!(
         &part.kind,
         RelationTest::Leaf {
-            leaf: RelationLeaf::Compare { op: Op::Gt, .. },
+            leaf: RelationLeaf::Scalar(ScalarPredicate::Compare {
+                op: crate::predicate::ScalarComparison::Value(Op::Gt),
+                ..
+            }),
             ..
         }
     )));

@@ -16,6 +16,7 @@ use crate::{
     bound::{QueryBinding, TypingAt},
     defaults::Defaults,
     fields::{self, Field, FieldId, Kind},
+    predicate::ScalarPredicate,
     selection::top_level_refs,
     time::{Clock, ResolvedTime},
 };
@@ -108,19 +109,9 @@ pub enum Filter {
         query: std::sync::Arc<QueryBinding>,
         span: Span,
     },
-    /// A comparison of computed values; `subtree` when it is a path prefix
-    /// over a field matched by directory.
-    Compare {
-        left: Expression,
-        op: Op,
-        right: Expression,
-        subtree: bool,
-        span: Span,
-    },
-    Between {
-        left: Expression,
-        from: Value,
-        to: Value,
+    /// A comparison of expressions without a field-specific condition.
+    Scalar {
+        predicate: ScalarPredicate,
         span: Span,
     },
 }
@@ -337,32 +328,12 @@ impl Binder<'_> {
                 ConditionKind::Match { field, value } => {
                     self.field(unit, field, Comparison::Match(value.clone()), c.span)?
                 }
-                ConditionKind::Compare {
-                    left: Expression::Field { name },
-                    op,
-                    right:
-                        Expression::Value {
-                            value: Value::Scalar { text, .. },
-                        },
-                } if !matches!(op, Op::Contains | Op::Prefix) && compares_as_field(unit, name) => {
-                    self.field(unit, name, Comparison::Compare(*op, text.clone()), c.span)?
-                }
                 ConditionKind::Since { value, .. } => {
                     self.field(unit, "since", Comparison::Match(value.clone()), c.span)?
                 }
                 ConditionKind::Until { value, .. } => {
                     self.field(unit, "until", Comparison::Match(value.clone()), c.span)?
                 }
-                ConditionKind::Between {
-                    left: Expression::Field { name },
-                    from,
-                    to,
-                } => self.field(
-                    unit,
-                    name,
-                    Comparison::Between(value_text(from)?.into(), value_text(to)?.into()),
-                    c.span,
-                )?,
                 ConditionKind::Rank {
                     list: RankList::Similar,
                     value,
@@ -426,26 +397,52 @@ impl Binder<'_> {
                 ConditionKind::In { left, query } => {
                     self.membership(left, query, c.span, child(kind.field("query")))?
                 }
-                ConditionKind::Compare { left, op, right } => Filter::Compare {
-                    left: left.clone(),
-                    op: *op,
-                    right: right.clone(),
-                    subtree: typing
-                        .as_ref()
-                        .is_some_and(|typing| typing.subtree_prefix(*op, &kind.field("left"))),
-                    span: c.span,
-                },
-                ConditionKind::Between { left, from, to } => Filter::Between {
-                    left: left.clone(),
-                    from: from.clone(),
-                    to: to.clone(),
-                    span: c.span,
-                },
+                ConditionKind::Compare { .. } | ConditionKind::Between { .. } => {
+                    match self.bind_native_scalar(c, unit)? {
+                        Some(filter) => filter,
+                        None => Filter::Scalar {
+                            predicate: ScalarPredicate::bind(&c.kind, typing.as_ref())
+                                .expect("a scalar comparison"),
+                            span: c.span,
+                        },
+                    }
+                }
                 // An order condition's matching row is read by the relation
                 // holding it, never inside one unit's rows.
                 _ => return Err(not_built("this shared condition")),
             })
         })
+    }
+
+    /// The declared field's condition when it supplies more than scalar SQL
+    /// semantics, for example a period comparison or an indexed numeric test.
+    pub(crate) fn bind_native_scalar(
+        &self,
+        condition: &Condition,
+        unit: Unit,
+    ) -> Result<Option<Filter>, QueryError> {
+        let (name, comparison) = match &condition.kind {
+            ConditionKind::Compare {
+                left: Expression::Field { name },
+                op,
+                right:
+                    Expression::Value {
+                        value: Value::Scalar { text, .. },
+                    },
+            } if !matches!(op, Op::Contains | Op::Prefix) && compares_as_field(unit, name) => {
+                (name, Comparison::Compare(*op, text.clone()))
+            }
+            ConditionKind::Between {
+                left: Expression::Field { name },
+                from,
+                to,
+            } => (
+                name,
+                Comparison::Between(value_text(from)?.into(), value_text(to)?.into()),
+            ),
+            _ => return Ok(None),
+        };
+        self.field(unit, name, comparison, condition.span).map(Some)
     }
 
     /// The rows of `unit_name` a condition reads, `condition` bound to them.

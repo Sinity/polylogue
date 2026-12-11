@@ -159,10 +159,12 @@ fn fields_resolve_through_the_session_and_relations() {
     ));
     assert!(matches!(
         filter("messages where session.cost > 1").unwrap(),
-        Filter::Compare {
-            left: Expression::Field { ref name },
-            op: Op::Gt,
-            right: Expression::Value { value: Value::Scalar { ref text, .. } },
+        Filter::Scalar {
+            predicate: ScalarPredicate::Compare {
+                left: Expression::Field { ref name },
+                op: crate::predicate::ScalarComparison::Value(Op::Gt),
+                right: Expression::Value { value: Value::Scalar { ref text, .. } },
+            },
             ..
         } if name == "session.cost" && text == "1"
     ));

@@ -95,53 +95,10 @@ impl<'a> Compiler<'a> {
                 Filter::Sequence { steps, gaps, span } => {
                     self.seq(steps, gaps, scope, *span, cx.inner())?
                 }
-                Filter::Compare {
-                    left,
-                    right,
-                    subtree: true,
-                    span,
-                    ..
-                } => self.natural_comparison(
-                    left,
-                    right,
-                    query_language::catalog::NaturalMatch::Subtree,
-                    span.start,
-                    &mut |compiler, name, at| compiler.expr(name, scope, at),
-                )?,
-                Filter::Compare {
-                    left,
-                    op,
-                    right,
-                    span,
-                    ..
-                } => self.expression_comparison(
-                    left,
-                    *op,
-                    right,
-                    span.start,
-                    &mut |compiler, name, at| compiler.expr(name, scope, at),
-                )?,
-                Filter::Between {
-                    left,
-                    from,
-                    to,
-                    span,
-                } => {
-                    let lower = self.expression_comparison(
-                        left,
-                        Op::Ge,
-                        &Expression::value(from.clone()),
-                        span.start,
-                        &mut |compiler, name, at| compiler.expr(name, scope, at),
-                    )?;
-                    let upper = self.expression_comparison(
-                        left,
-                        Op::Le,
-                        &Expression::value(to.clone()),
-                        span.start,
-                        &mut |compiler, name, at| compiler.expr(name, scope, at),
-                    )?;
-                    format!("({lower}) AND ({upper})")
+                Filter::Scalar { predicate, span } => {
+                    self.scalar_predicate(predicate, span.start, &mut |compiler, name, at| {
+                        compiler.expr(name, scope, at)
+                    })?
                 }
             })
         })
@@ -830,7 +787,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    pub(super) fn time_comparison(value: Time, op: Op) -> Result<time::TimePredicate, QueryError> {
+    fn time_comparison(value: Time, op: Op) -> Result<time::TimePredicate, QueryError> {
         use query_language::time::{TimeCondition as C, TimeRange};
         use time::TimePredicate as P;
         let (condition, invert) = match (op, value) {
@@ -866,17 +823,29 @@ impl<'a> Compiler<'a> {
                 return Ok(format!("NOT ({})", self.time_test(stored, P::Known, top)));
             }
             Test::Known => return Ok(self.time_test(stored, P::Known, top)),
-            Test::Time(TimeTest::Within(at)) => Self::time_comparison(self.resolved(at), Op::Eq)?,
-            Test::Time(TimeTest::Compare(op, at)) => Self::time_comparison(self.resolved(at), *op)?,
-            Test::Time(TimeTest::Between(from, to)) => {
-                self.time_between(self.resolved(from), self.resolved(to), span)?
-            }
+            Test::Time(test) => self.period_predicate(test, span)?,
             _ => return Err(not_built("this time field condition")),
         };
         Ok(self.time_test(stored, predicate, top))
     }
 
-    pub(super) fn time_between(
+    /// A time test keeps the same period semantics on the native field and
+    /// on a simple projection of that field.
+    pub(super) fn period_predicate(
+        &mut self,
+        test: &TimeTest,
+        span: Span,
+    ) -> Result<time::TimePredicate, QueryError> {
+        match test {
+            TimeTest::Within(at) => Self::time_comparison(self.resolved(at), Op::Eq),
+            TimeTest::Compare(op, at) => Self::time_comparison(self.resolved(at), *op),
+            TimeTest::Between(from, to) => {
+                self.time_between(self.resolved(from), self.resolved(to), span)
+            }
+        }
+    }
+
+    fn time_between(
         &self,
         from: Time,
         to: Time,
@@ -1119,12 +1088,19 @@ impl<'a> Compiler<'a> {
     /// fixed by the shared binder, so its literals take their stored form
     /// here, where its expression is lowered.
     pub(super) fn time(&self, text: &str, span: Span) -> Result<Time, QueryError> {
-        let resolved =
-            polylogue_query::time::resolve(text, &self.opts.clock).map_err(|mut error| {
-                error.position = span.start;
-                QueryError::language(error, self.text)
-            })?;
+        let resolved = self.resolve_time_literal(text, span)?;
         Ok(self.resolved(&resolved))
+    }
+
+    pub(super) fn resolve_time_literal(
+        &self,
+        text: &str,
+        span: Span,
+    ) -> Result<time::ResolvedTime, QueryError> {
+        polylogue_query::time::resolve(text, &self.opts.clock).map_err(|mut error| {
+            error.position = span.start;
+            QueryError::language(error, self.text)
+        })
     }
 
     /// `path` and the directories below it, by whole components, as a key
