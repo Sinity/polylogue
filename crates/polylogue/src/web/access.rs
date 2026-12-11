@@ -13,6 +13,17 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+pub(super) fn verify_platform() -> io::Result<()> {
+    if cfg!(target_os = "linux") {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the web reader requires Linux TCP owner and peer process evidence",
+        ))
+    }
+}
+
 /// A fresh random token, 32 bytes as hex.
 pub fn new_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
@@ -88,6 +99,7 @@ pub fn reader_url(paths: &crate::config::Paths, root: &Path) -> io::Result<Strin
 }
 
 pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
+    verify_platform()?;
     let token = fs::read_to_string(dir.join("token"))?;
     let port = fs::read_to_string(dir.join("port"))?
         .trim()
