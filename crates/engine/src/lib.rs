@@ -45,6 +45,9 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod assistant;
+pub use assistant::AssistantReceipt;
+
 mod chain_names;
 pub mod collectors;
 mod databases;
@@ -741,6 +744,12 @@ pub enum LoopMsg {
         authorship: polylogue_model::authorship::Authorship,
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
         reply: SyncSender<Result<ImportReport, ImportFailure>>,
+    },
+    AssistantEvent {
+        frame: Box<polylogue_sources::assistant::Frame>,
+        author: polylogue_model::authorship::Authorship,
+        parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
+        reply: SyncSender<polylogue_store::Result<AssistantReceipt>>,
     },
     /// Chains were made pending outside the loop (`dev reparse`): the
     /// walk reads every input again.

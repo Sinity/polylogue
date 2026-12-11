@@ -81,6 +81,10 @@ An unanswered prompt is the last active message written by a human, excluding co
 15. **Machine section**, in primary mode only: read from a stored Sinex context under a 100 ms deadline, within a declared share of the budget. Standalone, the section is absent.
 16. **Left out:** each group with the line that lists it.
 
+### A compact directory brief
+
+`polylogue --json brief --cwd DIR --compact --budget 512` returns a bounded list of recent session references with the archive read position and any missing coverage. It leaves conversation text and annotations to separate, scoped reads. The assistant can keep these references in the local interface and expand only the information the operator chose to send.
+
 ### Pages here
 
 Not built yet: no page enters the brief for a directory today.

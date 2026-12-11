@@ -269,6 +269,68 @@ pub fn hook(
     crate::hook::run(arguments.harness, &arguments.event, startup)
 }
 
+pub fn assistant_event(
+    _: &Command,
+    parsed: &command_surface::ParsedCommand,
+    client: &crate::config::Client,
+    json: bool,
+) -> ExitCode {
+    use polylogue_model::Code;
+    use std::io::Read as _;
+    let args: arguments::AssistantEvent =
+        serde_json::from_value(parsed.request.arguments.clone()).expect("validated arguments");
+    if !args.stdin {
+        return fail(
+            client.output,
+            json,
+            Code::BadRequest,
+            "assistant-event requires --stdin",
+        );
+    }
+    let mut bytes = Vec::new();
+    let max = polylogue_sources::assistant::MAX_FRAME;
+    if let Err(error) = std::io::stdin()
+        .lock()
+        .take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
+        return fail(client.output, json, Code::Io, &error.to_string());
+    }
+    if bytes.len() > max {
+        return fail(
+            client.output,
+            json,
+            Code::BadRequest,
+            "assistant frame exceeds 512 KiB",
+        );
+    }
+    let arguments = match serde_json::from_slice::<polylogue_sources::assistant::Frame>(&bytes) {
+        Ok(frame) => serde_json::to_value(frame).expect("assistant frame serializes"),
+        Err(error) => return fail(client.output, json, Code::BadRequest, &error.to_string()),
+    };
+    let request = command_surface::RunnableRequest {
+        operation: "internal assistant-event".into(),
+        arguments,
+        ..parsed.request.clone()
+    };
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
+    match crate::client::call_ready(&daemon, &request) {
+        Ok(answer) if answer.is_error() => super::fail_answer(client.output, json, &answer),
+        Ok(answer) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&answer).expect("answer serializes")
+                );
+            } else if let Some(receipt) = answer.value() {
+                println!("{}", receipt);
+            }
+            ExitCode::from(answer.exit_code())
+        }
+        Err(error) => fail(client.output, json, Code::Io, &error.to_string()),
+    }
+}
+
 pub fn web(
     _: &Command,
     _: &command_surface::ParsedCommand,
