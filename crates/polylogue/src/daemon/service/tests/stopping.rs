@@ -253,7 +253,7 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
 }
 
 /// A new archive submits captures newest first across tools and serves
-/// already completed reads while a recent file's parse is held.
+/// already completed reads while the declared parent's parse is held.
 #[test]
 fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     use polylogue_model::read::{
@@ -344,9 +344,9 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     for (name, _) in startup_files {
         fault::arm("capture.writer_taken", name, Action::Record, 0, 1);
     }
-    // Capturing files and parsing available chains take turns. The Gemini
-    // exports can both finish before this ordinary range reaches its parse.
-    fault::arm("parse", "rollout-codex-next", Action::Hold, 0, 1);
+    // Hold the parent itself to observe the fork before its parent is
+    // published. Capture order is checked separately below.
+    fault::arm("parse", "rollout-codex-old", Action::Hold, 0, 1);
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&engine, &root),
         engine,
@@ -364,7 +364,6 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         ("claude-code:claude-new", 1),
         ("claude-code:claude-old", 1),
         ("codex:codex-new", 1),
-        ("codex:codex-next", 0),
         ("codex:codex-old", 0),
     ] {
         let id = SessionId::parse(id).unwrap();
