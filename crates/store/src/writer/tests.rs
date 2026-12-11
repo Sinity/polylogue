@@ -33,7 +33,6 @@ mod event_statements;
 mod extent_checkpoint;
 mod hook_catch_up;
 mod index_writer;
-#[cfg(all(feature = "faults", target_os = "linux"))]
 mod input_events;
 mod items;
 mod message_statements;
