@@ -168,14 +168,13 @@ impl Frame {
             }
             _ => None,
         };
-        if let Some(raw) = raw {
-            if raw.len() > MAX_FRAME
+        if let Some(raw) = raw
+            && (raw.len() > MAX_FRAME
                 || base64::engine::general_purpose::STANDARD
                     .decode(raw)
-                    .is_err()
-            {
-                return Err("assistant original bytes must be bounded standard base64");
-            }
+                    .is_err())
+        {
+            return Err("assistant original bytes must be bounded standard base64");
         }
         Ok(())
     }
