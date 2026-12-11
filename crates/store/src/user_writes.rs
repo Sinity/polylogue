@@ -367,7 +367,17 @@ pub(crate) fn apply_resolving(
                     repeat: false,
                 })
             } else {
-                crate::annotations::write_preparing(tx, &statements, context, &mut resolve_saved)
+                let mut outcome = crate::annotations::write_preparing(
+                    tx,
+                    &statements,
+                    context,
+                    &mut resolve_saved,
+                )?;
+                if annotation.kind == polylogue_model::annotation::AnnotationKind::Tag {
+                    // Every tag can already exist while this request is new.
+                    outcome.repeat = false;
+                }
+                Ok(outcome)
             }
         }
         UserWrite::ReviseAnnotations { bases, patch } => {

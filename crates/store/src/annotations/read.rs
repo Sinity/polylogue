@@ -7,6 +7,32 @@ use crate::Reader;
 use std::ops::ControlFlow;
 
 impl Reader<'_> {
+    /// Whether an old root-only write has exactly the one known archived base.
+    /// Its own emitted revisions could never have been inputs to that write.
+    pub fn historical_annotation_base_is_unique(
+        &self,
+        base: &RevisionReference,
+        written: &[Reference],
+    ) -> Result<bool> {
+        let Some(base_id) = base.revision.as_deref() else {
+            return Ok(false);
+        };
+        let mut known = vec![base_id];
+        known.extend(written.iter().filter_map(|effect| match effect {
+            Reference::Annotation(effect) if effect.root == base.root => effect.revision.as_deref(),
+            _ => None,
+        }));
+        let unique = self.conn()?.scalar(
+            "SELECT NOT EXISTS (
+               SELECT 1 FROM authored.annotation
+               WHERE root=?1 AND id NOT IN (SELECT value FROM json_each(?2))
+             )",
+            params![base.root, serde_json::to_string(&known)?],
+        )?;
+        self.check()?;
+        Ok(unique)
+    }
+
     /// Uses the write's declared uniqueness slots, so reads and acceptance
     /// agree on a tag's value and author semantics.
     pub fn tagged(

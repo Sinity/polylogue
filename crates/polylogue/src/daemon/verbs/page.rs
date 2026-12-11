@@ -302,7 +302,13 @@ fn recorded_page_base(
                 .annotation(base)?
                 .filter(|ann| ann.fact.kind == AnnotationKind::Page)
                 .ok_or_else(|| unproved_receipt(call))?;
-            if selected.revision.is_some() || !recorded_name(reader, &selected.root, &base)? {
+            if selected.revision.is_some()
+                || !recorded_name(reader, &selected.root, &base)?
+                || !reader.historical_annotation_base_is_unique(
+                    &RevisionReference::exact(base.fact.root.clone(), base.fact.id.clone()),
+                    previous.written,
+                )?
+            {
                 return Err(unproved_receipt(call));
             }
             Ok(Some(base))

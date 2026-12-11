@@ -226,6 +226,7 @@ fn each(
     selection: &Selection,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
+    let tag = annotation.kind == AnnotationKind::Tag;
     let query = selection
         .query_text()
         .ok_or_else(|| Failure::bad_request("a write needs rows"))?;
@@ -254,6 +255,7 @@ fn each(
             call,
             command_surface::Answer::ok(receipt.committed),
             resolved.len(),
+            tag,
         );
     }
     let resolved = super::page::stored_references(selected, &reader)?;
@@ -269,6 +271,7 @@ fn each(
         call,
         crate::daemon::service::submit_step_result(call, write, Some(scope)),
         targets,
+        tag,
     )
 }
 
@@ -278,10 +281,11 @@ fn query_annotation_reply(
         polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
     >,
     targets: usize,
+    tag: bool,
 ) -> Result<StepDone, Failure> {
     let done = committed_step(answer, call.request_id, |result| {
         use polylogue_model::user::AssertQueryOutcome;
-        if targets > 0 && result.written.is_empty() && result.already.len() == targets {
+        if tag && result.written.is_empty() && result.already.len() == targets {
             let mut reply = AssertQueryOutcome::all_tagged(result.already);
             reply.repeat = result.outcome.repeat;
             return StepAnswer::WroteEach(reply);
@@ -314,17 +318,25 @@ impl Verb for Edit {
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         write_once(call, |reader, previous| {
-            let bases = match previous.map(|previous| previous.write) {
-                Some(UserWrite::ReviseAnnotations { bases, .. }) => Some(bases.as_slice()),
+            let recorded = match previous {
+                Some(PreviousWrite {
+                    write: UserWrite::ReviseAnnotations { bases, .. },
+                    written,
+                }) => Some((bases.as_slice(), written)),
                 Some(_) => return Err(unproved_receipt(call)),
                 None => None,
             };
             if let Some(page) = super::page::selected(selection)? {
-                return super::page::edit(&step, page, reader, bases);
+                if let Some(([base], written)) = recorded
+                    && !reader.historical_annotation_base_is_unique(base, written)?
+                {
+                    return Err(unproved_receipt(call));
+                }
+                return super::page::edit(&step, page, reader, recorded.map(|(bases, _)| bases));
             }
             let text = text(&step, selection)?;
             let mut annotations = annotations("edit", selection)?;
-            if let Some(bases) = bases {
+            if let Some((bases, written)) = recorded {
                 if annotations.len() != bases.len()
                     || !annotations.iter().zip(bases).all(|(selected, base)| {
                         base.revision.is_some()
@@ -333,6 +345,13 @@ impl Verb for Edit {
                     })
                 {
                     return Err(unproved_receipt(call));
+                }
+                for (selected, base) in annotations.iter().zip(bases) {
+                    if selected.revision.is_none()
+                        && !reader.historical_annotation_base_is_unique(base, written)?
+                    {
+                        return Err(unproved_receipt(call));
+                    }
                 }
                 annotations.clone_from_slice(bases);
             }

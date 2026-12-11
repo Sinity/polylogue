@@ -191,7 +191,7 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
 
 Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the saved result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.
 
-The archive commits each authored step and its association to the accepted line in the same transaction. The association records the exact effect, including its resolved targets or kept rows. A retry returns that receipt after changes to names, sections or annotation revisions. Imported lines can replay the receipts they carry once the corresponding effects have arrived. They cannot execute missing steps or resume live actions. Earlier records without an association remain readable. They can replay an older authored effect where the original intent and targets can be reconstructed, and otherwise the retry fails.
+The archive commits each authored step and its association to the accepted line in the same transaction. The association records the exact effect, including its resolved targets or kept rows. A retry returns that receipt after changes to names, sections or annotation revisions. Imported lines can replay the receipts they carry once the corresponding effects have arrived. They cannot execute missing authored steps or resume live actions. Earlier records without an association remain readable. They can replay an older authored effect where the original intent and targets can be reconstructed, and otherwise the retry fails.
 
 ### note
 
