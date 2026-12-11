@@ -620,17 +620,21 @@ fn a_hidden_copy_of_an_answers_end_is_not_a_second_message() {
         [("chatgpt:tail", "chatgpt:a")]
     );
 
-    // Hidden text of another turn exchange is a message of its own.
-    let p = run(conversation(
-        vec![
-            final_message("a", answer, json!({"turn_exchange_id": "x1"})),
-            final_message(
-                "next",
-                tail,
-                json!({"turn_exchange_id": "x2", "is_visually_hidden_from_conversation": true}),
-            ),
-        ],
-        json!({}),
-    ));
-    assert_eq!(messages(&p).len(), 2);
+    for (body, exchange) in [("Independent final answer.", "x1"), (tail, "x2")] {
+        let p = run(conversation(
+            vec![
+                final_message("a", answer, x1()),
+                final_message(
+                    "next",
+                    body,
+                    json!({"turn_exchange_id": exchange, "is_visually_hidden_from_conversation": true}),
+                ),
+            ],
+            json!({"current_node": "next"}),
+        ));
+        assert_eq!(messages(&p).len(), 2);
+        assert_eq!(message(&p, ":next")["blocks"][0]["text"], body);
+        assert_eq!(events(&p, "active_leaf")[0]["after"], "chatgpt:next");
+        assert!(p["output"].get("aliases").is_none());
+    }
 }

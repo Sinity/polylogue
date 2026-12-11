@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 5);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 6);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -337,6 +337,7 @@ fn conversation_with_sessions(
     }
     sink.out.sessions.push(session);
     sink.records.record("conversation", &RecordOutcome::Used);
+    let (at, time_accuracy) = crate::time::parts(conv.get("update_time").and_then(time_of));
 
     // The conversation's own settings (custom GPT, archive and star state,
     // memory scope) are kept whole as one event.
@@ -349,7 +350,6 @@ fn conversation_with_sessions(
         ("conversation_settings", Json::Object(settings)),
         ("conversation_facts", conversation_facts(conv, native)),
     ] {
-        let (at, time_accuracy) = crate::time::parts(conv.get("update_time").and_then(time_of));
         sink.out.push_event(Event {
             session: Some(sid.clone()),
             kind: kind.into(),
@@ -392,19 +392,22 @@ fn conversation_with_sessions(
             .unwrap_or("?")
             .to_owned();
         sink.records.fields(&kind, msg, &MESSAGE_FIELDS);
-        if let Some(answer) = tree.streamed_tail_of(node_id) {
+        let m = match message(&sid, node_id, msg, &tree, default_model.as_deref()) {
+            Ok(m) => m,
+            Err(outcome) => {
+                sink.records.record(&kind, &outcome);
+                continue;
+            }
+        };
+        if let Some(answer) = tree.streamed_tail_of(node_id, msg, &m.blocks) {
             // The node stands for the answer whose end it repeats, for any
             // child or leaf that names it.
-            if let (Some(name), Some(target)) = (
-                tree.message_native(node_id)
-                    .and_then(|name| message_id(ORIGIN, name)),
-                message_id(ORIGIN, answer),
-            ) {
+            if let Some(target) = message_id(ORIGIN, answer) {
                 let offset = sink.position();
                 sink.out.aliases.push(polylogue_model::Alias {
                     offset,
                     end: offset + 1,
-                    name,
+                    name: m.id,
                     target: Some(target),
                 });
             }
@@ -414,19 +417,11 @@ fn conversation_with_sessions(
             );
             continue;
         }
-        match message(&sid, node_id, msg, &tree, default_model.as_deref()) {
-            Ok(m) => {
-                // The same parse as the stored time, so a string time
-                // orders a message where it is stored.
-                let time = msg
-                    .get("create_time")
-                    .and_then(time_of)
-                    .map_or(i128::MIN, |time| time.unix_ns());
-                rows.push((time, index, m));
-                sink.records.record(&kind, &RecordOutcome::Used);
-            }
-            Err(d) => sink.records.record(&kind, &d),
-        }
+        // The same parse as the stored time, so a string time
+        // orders a message where it is stored.
+        let time = m.at.map_or(i128::MIN, |time| time.unix_ns());
+        rows.push((time, index, m));
+        sink.records.record(&kind, &RecordOutcome::Used);
     }
     // A message without a time keeps its place in the tree among its
     // neighbours: it takes the time of the message before it.
@@ -490,19 +485,16 @@ fn conversation_with_sessions(
         .and_then(|n| tree.nearest_message(n))
         && let Some(id) = message_id(ORIGIN, leaf)
     {
-        sink.out.push_event({
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(sid),
-                kind: "active_leaf".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: Some(id),
-                range: None,
-                data: Json::Null,
-            }
+        sink.out.push_event(Event {
+            session: Some(sid),
+            kind: "active_leaf".into(),
+            at,
+            at_quality: time_accuracy.quality,
+            at_precision: time_accuracy.precision,
+            at_until: time_accuracy.until,
+            after: Some(id),
+            range: None,
+            data: Json::Null,
         });
     }
     Ok(())
@@ -615,12 +607,13 @@ impl<'a> Tree<'a> {
     /// while it streams a long answer: an assistant message on the `final`
     /// channel, hidden from the conversation, below the answer it copies, the
     /// nearest visible assistant message on the `final` channel above it in
-    /// the same turn exchange. Once the answer is finished the copy is its
+    /// the same turn exchange. Its only content is the repeated text, or
+    /// an empty placeholder while streaming. Once finished the copy is its
     /// child; while it streams, the copy can hang, still empty, below the
     /// answer's later steps (tool calls, a reasoning summary), and the
     /// answer moves below them when it finishes. Later captures of the
     /// conversation no longer hold the copy.
-    fn streamed_tail_of(&self, node: &str) -> Option<&str> {
+    fn streamed_tail_of(&self, node: &str, copy: &Json, blocks: &[Block]) -> Option<&str> {
         let message = |n: &str| self.nodes.get(n)?.get("message").filter(|m| !m.is_null());
         fn exchange_of(m: &Json) -> Option<&str> {
             m.pointer("/metadata/turn_exchange_id")
@@ -633,11 +626,17 @@ impl<'a> Tree<'a> {
         let final_answer = |m: &Json| {
             m.pointer("/author/role").and_then(Json::as_str) == Some("assistant")
                 && m.str("channel") == Some("final")
+                && matches!(m.str("recipient"), None | Some("" | "all"))
+                && m.pointer("/content/content_type").and_then(Json::as_str) == Some("text")
         };
-        let copy = message(node)?;
         if !final_answer(copy) || !hidden(copy) {
             return None;
         }
+        let tail = match blocks {
+            [Block::Text { text }] => text,
+            [] if copy.str("status") == Some("in_progress") => "",
+            _ => return None,
+        };
         let exchange = exchange_of(copy)?;
         let mut seen = HashSet::from([node]);
         let mut at = self.parent(node);
@@ -650,7 +649,12 @@ impl<'a> Tree<'a> {
                     return None;
                 }
                 if final_answer(m) && !hidden(m) {
-                    return self.message_native(n);
+                    return self.message_native(n).filter(|_| {
+                        tail.is_empty()
+                            || m.get("content")
+                                .and_then(content_text)
+                                .is_some_and(|text| text.ends_with(tail))
+                    });
                 }
             }
             at = self.parent(n);

@@ -85,6 +85,8 @@ impl Reader<'_> {
             .into());
         };
         let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
+        let chatgpt = message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN;
+        let declared_size = if chatgpt { source.size } else { None };
         let mut scopes = attachment_scopes(conn, &source_input, source_chain, is_ai_studio)?;
         let mut matches = BTreeMap::new();
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
@@ -105,12 +107,14 @@ impl Reader<'_> {
                     block: block as u64,
                     attachment: attachment_index as u64,
                     source_id: source_id.to_owned(),
+                    size: source.size,
                 };
                 let candidates: BTreeSet<_> = self
                     .bundle_bindings(message, &version)?
                     .into_iter()
                     .filter(|claim| binding_matches_slot(claim, &slot))
                     .flat_map(|claim| claim.candidates.into_iter().map(|c| (c.hash, c.size)))
+                    .filter(|&(_, size)| declared_size.is_none_or(|expected| size == expected))
                     .collect();
                 for &(hash, size) in &candidates {
                     for scope in &scopes {
@@ -124,12 +128,19 @@ impl Reader<'_> {
                     if is_ai_studio {
                         takeout_matches(conn, scope, &source_input, source_id, &mut matches)?;
                     } else {
-                        scope_matches(conn, scope, source_id, &mut known, &mut matches)?;
+                        scope_matches(
+                            conn,
+                            scope,
+                            source_id,
+                            declared_size,
+                            &mut known,
+                            &mut matches,
+                        )?;
                     }
                 }
                 if matches.is_empty()
                     && source.blob.is_none()
-                    && message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN
+                    && chatgpt
                     && matches!(
                         origin.as_str(),
                         polylogue_sources::chatgpt::ORIGIN
@@ -138,10 +149,14 @@ impl Reader<'_> {
                 {
                     let alternatives = matching_chatgpt_export_scopes(conn, message)?;
                     for scope in &alternatives {
-                        scope_matches(conn, scope, source_id, &mut known, &mut matches)?;
-                    }
-                    if let Some(size) = source.size {
-                        matches.retain(|_, asset| asset.size == size);
+                        scope_matches(
+                            conn,
+                            scope,
+                            source_id,
+                            declared_size,
+                            &mut known,
+                            &mut matches,
+                        )?;
                     }
                     if !matches.is_empty() {
                         scopes.extend(alternatives);
@@ -161,7 +176,7 @@ impl Reader<'_> {
         let captured_origin = match origin.as_str() {
             "claude-design" => Some("claude-design"),
             polylogue_sources::chatgpt::ORIGIN | polylogue_sources::browser_capture::ORIGIN
-                if message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN =>
+                if chatgpt =>
             {
                 Some(polylogue_sources::browser_capture::ORIGIN)
             }
@@ -520,6 +535,7 @@ pub(super) fn scope_matches(
     conn: &Connection,
     scope: &str,
     source_id: &str,
+    size: Option<u64>,
     known: &mut std::collections::HashMap<String, Option<AssetSource>>,
     matches: &mut std::collections::BTreeMap<String, AssetMatch>,
 ) -> Result<()> {
@@ -539,6 +555,9 @@ pub(super) fn scope_matches(
         let Some(mut current) = known[&input].clone() else {
             continue;
         };
+        if size.is_some_and(|size| current.length != size) {
+            continue;
+        }
         if current.length == 0 {
             let Some(bound) =
                 super::empty::source(conn, conn, &input, current.chain, Some(&observation), None)?
@@ -668,7 +687,20 @@ impl Reader<'_> {
                     if is_ai_studio {
                         takeout_matches(conn, &scope, &input, &slot.source_id, &mut matches)?;
                     } else {
-                        scope_matches(conn, &scope, &slot.source_id, &mut known, &mut matches)?;
+                        let size =
+                            if message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN {
+                                slot.size
+                            } else {
+                                None
+                            };
+                        scope_matches(
+                            conn,
+                            &scope,
+                            &slot.source_id,
+                            size,
+                            &mut known,
+                            &mut matches,
+                        )?;
                     }
                     let mut candidates =
                         std::collections::BTreeMap::<([u8; 32], u64), AttachmentCandidate>::new();
