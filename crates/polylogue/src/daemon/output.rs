@@ -25,7 +25,7 @@ pub(crate) trait Output {
 /// The final answer as the server-sent-event frame that ends a reply.
 pub(crate) fn answer_frame(answer: &Answer<Value>) -> io::Result<Vec<u8>> {
     let mut frame = Vec::new();
-    crate::protocol::stream::event(&mut frame, "answer", answer)?;
+    crate::protocol::stream::event(&mut frame, crate::protocol::stream::ANSWER_EVENT, answer)?;
     Ok(frame)
 }
 

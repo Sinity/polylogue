@@ -1,9 +1,10 @@
 //! Printing the change feed. A completion line is forwarded only after every
 //! preceding line has been validated and written, then stdout is flushed.
 use super::fail;
-use crate::daemon::query::feed::Line;
+use crate::protocol::feed::Line;
 use polylogue_model::JsonExt as _;
 use polylogue_model::ReadPosition;
+use serde::Deserialize;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -76,13 +77,8 @@ fn consume(
     let result = run(&mut |frame| {
         let value: serde_json::Value =
             serde_json::from_str(&frame.data).map_err(io::Error::other)?;
-        let line: Line = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
-        let expected = match &line {
-            Line::Begin { .. } => "begin",
-            Line::Change { .. } => "record",
-            Line::Complete { .. } => "complete",
-        };
-        if frame.event != expected {
+        let line = Line::deserialize(&value).map_err(io::Error::other)?;
+        if frame.event != line.event_name() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the stream event does not match its payload",

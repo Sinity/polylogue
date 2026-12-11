@@ -90,7 +90,6 @@ pub fn identity() -> &'static str {
         fingerprint(
             crate::commands::declarations().descriptions(),
             schemars::schema_for!(OutgoingRequest<'static>).to_value(),
-            schemars::schema_for!(command_surface::Answer<Value>).to_value(),
             native_events(),
             accepted_options(),
         )
@@ -109,7 +108,6 @@ fn accepted_options() -> Vec<&'static str> {
 fn fingerprint(
     descriptions: &[command_surface::OperationDescription],
     request: Value,
-    answer: Value,
     events: Value,
     options: Vec<&str>,
 ) -> String {
@@ -131,7 +129,6 @@ fn fingerprint(
         .collect();
     let protocol = json!({
         "request": shape(request),
-        "answer": shape(answer),
         "operations": operations,
         "options": options,
         "events": events,
@@ -142,13 +139,17 @@ fn fingerprint(
         .to_owned()
 }
 
-/// Frames emitted directly by native operations. They travel beside the
-/// final answer and never appear in its schema.
+/// The final answer and native frames that are sent before it.
 fn native_events() -> Value {
+    use super::{feed, stream};
     use polylogue_model::read::{ReadBlobChunk, ReadFooter, ReadHeader, ReadRecord};
     use schemars::schema_for;
 
     json!({
+        "final": {
+            "event": stream::ANSWER_EVENT,
+            "payload": shape(schema_for!(command_surface::Answer<Value>).to_value()),
+        },
         "rows": {
             "read": {
                 "begin": shape(schema_for!(ReadHeader).to_value()),
@@ -159,7 +160,12 @@ fn native_events() -> Value {
             "follow": { "record": shape(schema_for!(crate::protocol::follow::Line).to_value()) },
             "steps": shape(schema_for!(command_surface::Answer<crate::protocol::line::LineAnswer>).to_value()),
         },
-        "dev feed": shape(schema_for!(crate::daemon::query::feed::Line).to_value()),
+        "dev feed": {
+            "begin": feed::BEGIN_EVENT,
+            "change": feed::CHANGE_EVENT,
+            "complete": feed::COMPLETE_EVENT,
+            "payload": shape(schema_for!(feed::Line).to_value()),
+        },
     })
 }
 

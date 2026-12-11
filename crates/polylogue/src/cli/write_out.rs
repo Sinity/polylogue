@@ -460,7 +460,10 @@ fn write_read_stream(
                 )
             )?;
         }
-        if matches!(frame.event.as_str(), "steps" | "answer") {
+        if matches!(
+            frame.event.as_str(),
+            "steps" | crate::protocol::stream::ANSWER_EVENT
+        ) {
             let answer: command_surface::Answer<crate::protocol::line::LineAnswer> =
                 serde_json::from_str(&frame.data).map_err(io::Error::other)?;
             if let Some(crate::protocol::line::LineAnswer::Steps(steps)) = answer.value() {
@@ -483,7 +486,7 @@ fn write_read_stream(
                 state.accept(&answer);
                 state.offset += steps.steps.len();
             }
-            if frame.event == "answer" {
+            if frame.event == crate::protocol::stream::ANSWER_EVENT {
                 if sink.is_some() {
                     return Err(io::Error::other("line ended inside a read"));
                 }
@@ -708,7 +711,7 @@ fn write_read_stream(
             .and_then(|data| {
                 on_frame(command_surface::SseEvent {
                     id: None,
-                    event: "answer".into(),
+                    event: crate::protocol::stream::ANSWER_EVENT.into(),
                     data,
                     retry: None,
                 })
