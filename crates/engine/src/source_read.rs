@@ -12,9 +12,6 @@ pub(crate) struct SourceReadContext {
     pub source: SourceSelector,
     pub route: ReadRoute,
     pub clock: polylogue_model::WallClock,
-    /// The facts of the file version capture compared. Growth during capture
-    /// needs a fresh proof of the archive prefix.
-    pub facts: Option<FileFacts>,
 }
 impl SourceReadContext {
     pub(crate) fn finish(&self, range: RawRange, hash: polylogue_model::BlobHash) -> SourceRead {
@@ -96,7 +93,6 @@ impl SourceReadContext {
             },
             route,
             clock: config.clock.clone(),
-            facts: None,
         }
     }
 }

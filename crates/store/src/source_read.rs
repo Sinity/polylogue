@@ -87,18 +87,6 @@ pub struct SourceSelector {
     pub path_bytes: Vec<u8>,
 }
 
-/// Ready means the source's identity is known: one stored input observed at
-/// the location, with a commit position.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceStatus {
-    Ready,
-    #[default]
-    MissingEvidence,
-}
-
 /// Original decoded source interval physically acquired, before overlap trim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -112,20 +100,6 @@ impl RawRange {
             .checked_sub(self.start)
             .or_internal("reversed captured source range")
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ConfirmedSource {
-    pub input: String,
-    pub observation: crate::input_rows::ObservationRow,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SourceSnapshot {
-    pub status: SourceStatus,
-    pub confirmed: Option<ConfirmedSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

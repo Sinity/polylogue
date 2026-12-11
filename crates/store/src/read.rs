@@ -61,7 +61,8 @@ mod span;
 mod status_totals;
 pub use span::SpanSource;
 pub use status_totals::{OriginSessions, SideFiles};
-mod source_snapshot;
+#[cfg(any(test, feature = "fixture"))]
+mod source_observation;
 use order::RecordOrder;
 
 pub(crate) use parents::compare_session_messages;
