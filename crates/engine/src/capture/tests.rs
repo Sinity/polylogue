@@ -83,8 +83,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         let mut captured = file.run(&engine.worker_context(), engine.pool.shared());
         captured.answered();
         captured.result.unwrap();
-        home.read(|r| r.source_snapshot(selector(side, &path)))
-            .confirmed
+        home.read(|r| r.last_source_observation(selector(side, &path)))
             .unwrap()
     };
     let known = || {
@@ -92,7 +91,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
             .unwrap()
     };
     let before = known();
-    assert_eq!(before.input_id, original.input);
+    assert_eq!(before.input_id, original.0);
     assert_eq!(before.format, side);
     let chain = before.chain.unwrap();
 
@@ -108,13 +107,11 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         assert_eq!(known(), before);
         assert!(home.read(|r| r.session(&session)).is_none());
         assert!(
-            home.read(|r| r.source_snapshot(selector("gemini-cli", &path)))
-                .confirmed
+            home.read(|r| r.last_source_observation(selector("gemini-cli", &path)))
                 .is_none()
         );
 
-        let recovered =
-            home.read(|r| r.stored_range(&original.input, chain, 0, length, &engine.blobs));
+        let recovered = home.read(|r| r.stored_range(&original.0, chain, 0, length, &engine.blobs));
         assert_eq!(polylogue_model::BlobHash::of(&recovered), digest);
         fs::create_dir_all(copy.parent().unwrap()).unwrap();
         fs::write(&copy, recovered).unwrap();
@@ -143,11 +140,8 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     #[cfg(feature = "faults")]
     assert_eq!(report.already_stored, [copy.clone()]);
 
-    let imported = home.read(|r| r.source_snapshot(selector("gemini-cli", &copy)));
-    assert_eq!(
-        imported.confirmed.as_ref().unwrap().input,
-        digest.to_string()
-    );
+    let imported = home.read(|r| r.last_source_observation(selector("gemini-cli", &copy)));
+    assert_eq!(imported.as_ref().unwrap().0, digest.to_string());
     let repeated = engine.import(std::slice::from_ref(&copy)).unwrap();
     assert_eq!(repeated.already_stored, [copy.clone()]);
     let conflict = engine
@@ -168,7 +162,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         "{conflict:?}"
     );
     assert_eq!(
-        home.read(|r| r.source_snapshot(selector("gemini-cli", &copy))),
+        home.read(|r| r.last_source_observation(selector("gemini-cli", &copy))),
         imported
     );
 
@@ -191,21 +185,20 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     );
 
     let after = known();
-    assert_eq!(after.input_id, original.input);
+    assert_eq!(after.input_id, original.0);
     assert_eq!(after.format, side);
     assert_eq!(after.chain, Some(chain));
     assert_eq!(after.stored, length + suffix.len() as u64);
     assert_eq!(
-        home.read(|r| r.source_snapshot(selector(side, &path)))
-            .confirmed,
+        home.read(|r| r.last_source_observation(selector(side, &path))),
         Some(original.clone())
     );
     assert_eq!(
-        home.read(|r| r.stored_range(&original.input, chain, 0, length, &engine.blobs)),
+        home.read(|r| r.stored_range(&original.0, chain, 0, length, &engine.blobs)),
         bytes.as_bytes()
     );
     assert_eq!(
-        home.read(|r| r.stored_range(&original.input, chain, length, after.stored, &engine.blobs)),
+        home.read(|r| r.stored_range(&original.0, chain, length, after.stored, &engine.blobs)),
         suffix
     );
 }
