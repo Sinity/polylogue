@@ -24,6 +24,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::Transport;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io;
 use tokio_util::sync::CancellationToken;
@@ -80,6 +81,7 @@ fn format_answer(
     command: &Command,
     answer: Result<&Answer<Value>, &std::io::Error>,
     format: command_surface::Format,
+    failed: bool,
 ) -> Result<String, String> {
     // An unreachable daemon is an answer with its reason; what is left is a
     // failed exchange.
@@ -92,10 +94,18 @@ fn format_answer(
         .map(|note| format!("\nnote: {}", polylogue_render::terminal::escape(note)))
         .collect::<String>();
     if format == command_surface::Format::Json {
-        return match answer.failure() {
-            Some(error) => Err(format!("{}{notes}", error_text(error))),
-            None => Ok(notes.strip_prefix('\n').unwrap_or(&notes).to_owned()),
-        };
+        if let Some(error) = answer.failure() {
+            return Err(format!("{}{notes}", error_text(error)));
+        }
+        if failed
+            && command.name == "rows"
+            && let Some(value) = answer.value()
+            && let Ok(line) = LineAnswer::deserialize(value)
+            && let Some(error) = line.failed_step()
+        {
+            return Err(format!("{}{notes}", error_text(error)));
+        }
+        return Ok(notes.strip_prefix('\n').unwrap_or(&notes).to_owned());
     }
     match answer {
         command_surface::Answer {
@@ -353,20 +363,14 @@ async fn run(
         .expect("failure serializes"),
     };
     let failed = answer.as_ref().is_ok_and(|answer| {
-        answer.value().is_some_and(|value| {
-            command
-                .operation()
-                .is_some_and(|row| row.failure_inside(value).is_some())
-        })
-    }) || matches!(
-        answer,
-        Ok(command_surface::Answer {
-            outcome: command_surface::Outcome::Error(_)
-                | command_surface::Outcome::ErrorAfter { .. },
-            ..
-        }) | Err(_)
-    );
-    let mut text = match format_answer(command, answer.as_ref(), request.format) {
+        answer.is_error()
+            || answer.value().is_some_and(|value| {
+                command
+                    .operation()
+                    .is_some_and(|row| row.failure_inside(value).is_some())
+            })
+    }) || answer.is_err();
+    let mut text = match format_answer(command, answer.as_ref(), request.format, failed) {
         Ok(text) | Err(text) => text,
     };
     if let Ok(answer) = &answer {

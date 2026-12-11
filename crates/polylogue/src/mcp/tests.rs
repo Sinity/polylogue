@@ -801,6 +801,53 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
 }
 
 #[test]
+fn json_mode_reports_a_failed_step_in_the_reply() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let daemon = test_daemon::start("successful read marker");
+    let arguments = json!({
+        "selection": "session:claude-code:s1",
+        "steps": [{"verb": "read", "view": "dialogue"}, {"verb": "edit", "text": "edit"}]
+    });
+    let actual = structured_call_as(
+        &daemon.daemon.archive,
+        "rows",
+        args(arguments.clone()),
+        "read-then-invalid-edit",
+    );
+    let value = actual.value().unwrap().clone();
+    let steps = &value["reply"]["steps"];
+    assert_eq!(steps[0]["outcome"]["status"], "done");
+    assert!(steps[0].to_string().contains("successful read marker"));
+    assert_eq!(steps[1]["outcome"]["status"], "failed");
+    let message = steps[1]["outcome"]["error"]["message"].as_str().unwrap();
+
+    // Exercise the case where the step report alone carries the failure.
+    let reply = serde_json::to_string(&Answer::ok(value.clone())).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let archive = Archive::at(directory.path());
+    let listener = stand_in_daemon(&archive);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        write!(stream, "event: answer\ndata: {reply}\n\n").unwrap();
+    });
+    let mut params = tool_call("rows", arguments, "nested-failure");
+    params["arguments"]["format"] = json!("json");
+    let reply = Peer::initialized(&archive)
+        .request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}));
+    server.join().unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(result["structuredContent"]["value"], value, "{reply}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("error (bad_request):"), "{text}");
+    assert!(text.contains(message), "{text}");
+    assert!(!text.contains("successful read marker"), "{text}");
+}
+
+#[test]
 fn typed_acceptance_failure_answers_without_a_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let archive = Archive::at(directory.path());
