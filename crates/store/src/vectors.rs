@@ -351,10 +351,15 @@ impl Vectors {
         }
         conn.pragma_update(Some("vectors"), "cache_size", -cache_kib)?;
         conn.pragma_update(Some("vectors"), "mmap_size", 0)?;
+        let vectors = Self { conn, owner };
         if !writable {
-            conn.execute_batch("BEGIN")?;
+            vectors.conn.execute_batch("BEGIN")?;
+            // A deferred transaction takes its cut at the first read of the
+            // attached database. Pin it before this archive owner can retire.
+            vectors.archive_id()?;
+            archive.stop().check()?;
         }
-        Ok(Self { conn, owner })
+        Ok(vectors)
     }
 
     fn write<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
