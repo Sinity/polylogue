@@ -473,45 +473,17 @@ impl<'c> CompositionWork<'_, 'c> {
                 facts.insert(shown);
             }
         }
-        if !facts.is_empty() {
-            let mut alternates = tx.prepare_cached(
-                "SELECT message_id,content_group,content_start FROM message_other_parse
-                 WHERE session_id=?1",
-            )?;
-            for shown in facts {
-                for stated in self.ids.stated(&shown)? {
-                    for row in
-                        alternates.query_map([stated], |row| <(String, i64, i64)>::try_from(row))?
-                    {
-                        let (id, group, offset) = row?;
-                        let shown = self.ids.named_in(&shown, &id)?;
-                        message_ids
-                            .entry(shown)
-                            .or_default()
-                            .record((group, offset));
-                    }
-                }
-            }
+        for shown in facts {
+            self.name_stated_messages(&shown, true, &mut message_ids)?;
         }
-        // A session composed whole is read statement by statement, and only
-        // the IDs of its messages are kept: each message is composed from
-        // its own statements, read when it is composed.
         for session in &whole_sessions {
-            for stated in self.ids.stated(session)? {
-                messages::each_of_session(tx, &stated, |held| {
-                    message_ids
-                        .entry(self.shown_message(&held)?)
-                        .or_default()
-                        .record((held.stored.group, held.stored.start));
-                    Ok(())
-                })?;
-            }
+            self.name_stated_messages(session, false, &mut message_ids)?;
             if let Some(pk) = self.session_pk(session)? {
-                messages::each_shown_in(tx, pk, |held| {
-                    if let Some(row) = held.row() {
-                        message_ids.entry(row.id.clone()).or_default();
-                    }
-                    message_ids.entry(self.shown_message(&held)?).or_default();
+                messages::visit_shown_carriers(tx, pk, |shown, id, stated| {
+                    let owner = self.ids.session(stated.unwrap_or(session))?;
+                    let next = self.ids.named_in(&owner, id)?;
+                    message_ids.entry(shown).or_default();
+                    message_ids.entry(next).or_default();
                     Ok(())
                 })?;
             }
@@ -573,6 +545,36 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         parses::remove_released_texts(self.tx(), &self.released_texts)?;
         parses::remove_released_groups(self.tx(), &released_groups)?;
+        Ok(())
+    }
+
+    fn name_stated_messages(
+        &mut self,
+        session: &str,
+        alternates_only: bool,
+        messages: &mut BTreeMap<String, WithContentPlace<()>>,
+    ) -> Result<()> {
+        let stated = self.ids.stated(session)?;
+        let renamed = stated.iter().any(|name| name != session);
+        for name in stated {
+            messages::visit_stated_keys(self.context.tx, &name, alternates_only, |id, place| {
+                if renamed {
+                    let shown = self.ids.named_in(session, id)?;
+                    messages.entry(shown).or_default().record(place);
+                } else if let Some(work) = messages.get_mut(id) {
+                    work.record(place);
+                } else {
+                    messages.insert(
+                        id.to_owned(),
+                        WithContentPlace {
+                            at: Some(place),
+                            value: (),
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 

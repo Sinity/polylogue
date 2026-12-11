@@ -247,12 +247,20 @@ const ON_ROW: &str = concat!(row_columns!(), " FROM ", row_tables!());
 
 /// The statements beside message rows, in the columns of [`ON_ROW`]: a
 /// condition on `o` follows.
-const BESIDE: &str =
-    "o.input_pk,i.id,o.chain,o.message_id,o.session_id,o.position,o.record_position,
+macro_rules! beside_columns {
+    () => {
+        "o.input_pk,i.id,o.chain,o.message_id,o.session_id,o.position,o.record_position,
     o.order_time,o.at,o.route,o.finish_state,o.id_kind='content',o.hash,o.content_group,
     o.content_start,o.content_length,o.block_shape,o.text_keys,o.source_start,o.source_length,
-    o.response_key,o.content_name,NULL,NULL,NULL,NULL,NULL,NULL,o.message_pk,o.blocks_hash
- FROM message_other_parse o JOIN input_key i ON i.pk=o.input_pk";
+    o.response_key,o.content_name,NULL,NULL,NULL,NULL,NULL,NULL,o.message_pk,o.blocks_hash"
+    };
+}
+macro_rules! beside_tables {
+    () => {
+        "message_other_parse o JOIN input_key i ON i.pk=o.input_pk"
+    };
+}
+const BESIDE: &str = concat!(beside_columns!(), " FROM ", beside_tables!());
 
 fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
     let kept = match r.get::<_, Option<i64>>(22)? {
@@ -334,11 +342,40 @@ impl Stated {
     }
 }
 
+// Direct seeks for one key. The row shown under the key may carry an
+// entirely different claim. Keep that row and read claims under both storage
+// forms with the same decoder as part-wide lookup.
+const STATED_ID: &str = concat!(
+    "SELECT ",
+    row_columns!(),
+    ", true, m.stated_id IS NULL FROM ",
+    row_tables!(),
+    " WHERE m.id=?1 UNION ALL SELECT ",
+    row_columns!(),
+    ", false, true FROM ",
+    row_tables!(),
+    " WHERE m.stated_id=?1 UNION ALL SELECT ",
+    beside_columns!(),
+    ", false, true FROM ",
+    beside_tables!(),
+    " WHERE o.message_id=?1"
+);
+
 /// Every statement of the stated ID `id`.
 pub(crate) fn stated(conn: &Connection, id: &str) -> Result<Stated> {
-    Ok(stated_each(conn, std::slice::from_ref(&id))?
-        .remove(id)
-        .unwrap_or_default())
+    let mut found = Stated::default();
+    let mut query = conn.prepare_cached(STATED_ID)?;
+    let mut rows = query.query([id])?;
+    while let Some(row) = rows.next()? {
+        let held = statement(row)?;
+        if row.get::<_, bool>(30)? {
+            found.shown = held.row().cloned();
+        }
+        if row.get::<_, bool>(31)? {
+            found.statements.push(held);
+        }
+    }
+    Ok(found)
 }
 
 /// Every statement of each of the stated IDs `ids`, read together: an ID
@@ -425,10 +462,6 @@ fn stated_each_in(
 /// them.
 const ROWS_OF_CHAIN: &str = "m.input_pk=?1 AND m.source_chain=?2";
 const BESIDE_OF_CHAIN: &str = "o.input_pk=?1 AND o.chain=?2";
-const ROWS_SHOWN_IN_THEIR_STATED_SESSION: &str =
-    "m.session_pk=(SELECT pk FROM session WHERE id=?1) AND m.stated_session IS NULL";
-const ROWS_STATED_IN_ANOTHER_SESSION: &str = "m.stated_session=?1";
-const BESIDE_OF_SESSION: &str = "o.session_id=?1";
 const ROWS_SHOWN_UNDER: &str = "m.id IN (SELECT value FROM json_each(?1))";
 const ROWS_STATED_UNDER: &str = "m.stated_id IS NOT NULL
     AND m.stated_id IN (SELECT value FROM json_each(?1))";
@@ -441,19 +474,22 @@ const SESSION_END: &str = "SELECT position,record_position,order_time FROM chain
 /// of their plans.
 #[cfg(test)]
 pub(crate) fn statement_reads() -> Vec<String> {
-    let rows = [
-        ROWS_OF_CHAIN,
-        ROWS_SHOWN_IN_THEIR_STATED_SESSION,
-        ROWS_STATED_IN_ANOTHER_SESSION,
-        ROWS_SHOWN_UNDER,
-        ROWS_STATED_UNDER,
-    ]
-    .map(|found_by| format!("SELECT {ON_ROW} WHERE {found_by}"));
-    let beside = [BESIDE_OF_CHAIN, BESIDE_OF_SESSION, BESIDE_STATED_UNDER]
+    let rows = [ROWS_OF_CHAIN, ROWS_SHOWN_UNDER, ROWS_STATED_UNDER]
+        .map(|found_by| format!("SELECT {ON_ROW} WHERE {found_by}"));
+    let beside = [BESIDE_OF_CHAIN, BESIDE_STATED_UNDER]
         .map(|found_by| format!("SELECT {BESIDE} WHERE {found_by}"));
     rows.into_iter()
         .chain(beside)
-        .chain([SESSION_END.to_owned()])
+        .chain(
+            [
+                STATED_ID,
+                STATED_CARRIER_KEYS,
+                STATED_ALTERNATE_KEYS,
+                SHOWN_CARRIER_KEYS,
+                SESSION_END,
+            ]
+            .map(str::to_owned),
+        )
         .collect()
 }
 
@@ -484,51 +520,60 @@ pub(crate) fn of_chain(
     Ok(found)
 }
 
-/// Visits every message statement made under the stated session ID
-/// `session`, one at a time: a session's statements are never held at once.
-pub(crate) fn each_of_session(
+const STATED_CARRIER_KEYS: &str =
+    "SELECT coalesce(m.stated_id,m.id),m.content_group,m.content_start FROM message m
+     WHERE m.session_pk=(SELECT pk FROM session WHERE id=?1) AND m.stated_session IS NULL
+     UNION ALL SELECT coalesce(m.stated_id,m.id),m.content_group,m.content_start FROM message m
+     WHERE m.stated_session=?1";
+const STATED_ALTERNATE_KEYS: &str =
+    "SELECT o.message_id,o.content_group,o.content_start FROM message_other_parse o
+     WHERE o.session_id=?1";
+const SHOWN_CARRIER_KEYS: &str =
+    "SELECT m.id,coalesce(m.stated_id,m.id),m.stated_session FROM message m
+     WHERE m.session_pk=?1";
+
+/// Visit just the keys needed to schedule a reduction. The reducer loads
+/// the full statements when it evaluates each key.
+pub(super) fn visit_stated_keys(
     conn: &Connection,
     session: &str,
-    visit: impl FnMut(MessageStatement) -> Result<()>,
+    alternates_only: bool,
+    mut visit: impl FnMut(&str, ContentPlace) -> Result<()>,
 ) -> Result<()> {
-    each(
-        conn,
-        &[
-            format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
-            format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
-            format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
-        ],
-        session,
-        visit,
-    )
+    let sql = [STATED_ALTERNATE_KEYS, STATED_CARRIER_KEYS];
+    for sql in &sql[..if alternates_only { 1 } else { 2 }] {
+        let mut query = conn.prepare_cached(sql)?;
+        let mut rows = query.query([session])?;
+        while let Some(row) = rows.next()? {
+            let id = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|error| StoreError::stored(0, error.to_string()))?;
+            visit(id, (row.get(1)?, row.get(2)?))?;
+        }
+    }
+    Ok(())
 }
 
-/// Visits the statements on the rows a shown session holds, one at a time.
-pub(crate) fn each_shown_in(
+/// Visit the shown row IDs as well as the names their claims actually
+/// state. An alias can move a claim elsewhere and leave its old row due.
+pub(super) fn visit_shown_carriers(
     conn: &Connection,
     session_pk: i64,
-    visit: impl FnMut(MessageStatement) -> Result<()>,
+    mut visit: impl FnMut(String, &str, Option<&str>) -> Result<()>,
 ) -> Result<()> {
-    each(
-        conn,
-        &[format!("SELECT {ON_ROW} WHERE m.session_pk=?1")],
-        session_pk,
-        visit,
-    )
-}
-
-fn each(
-    conn: &Connection,
-    reads: &[String],
-    param: impl rusqlite::ToSql,
-    mut visit: impl FnMut(MessageStatement) -> Result<()>,
-) -> Result<()> {
-    for sql in reads {
-        let mut query = conn.prepare_cached(sql)?;
-        let mut rows = query.query([&param])?;
-        while let Some(row) = rows.next()? {
-            visit(statement(row)?)?;
-        }
+    let mut query = conn.prepare_cached(SHOWN_CARRIER_KEYS)?;
+    let mut rows = query.query([session_pk])?;
+    while let Some(row) = rows.next()? {
+        visit(
+            row.get(0)?,
+            row.get_ref(1)?
+                .as_str()
+                .map_err(|error| StoreError::stored(1, error.to_string()))?,
+            row.get_ref(2)?
+                .as_str_or_null()
+                .map_err(|error| StoreError::stored(2, error.to_string()))?,
+        )?;
     }
     Ok(())
 }
