@@ -367,7 +367,12 @@ fn money_average_can_fit_when_its_total_overflows() {
             &fixture,
             &format!("{amounts} | agg avg(n) as mean, avg(negative) as negative_mean")
         ),
-        [json!({"mean":9000000000_i64, "negative_mean":-9000000000_i64})]
+        [json!({
+            "mean": 9000000000_i64,
+            "unknown_n": 0,
+            "negative_mean": -9000000000_i64,
+            "unknown_negative": 0
+        })]
     );
 
     let sum = compile(&format!("{amounts} | agg sum(n)"), &opts(&[])).unwrap();
@@ -388,7 +393,10 @@ fn money_total_and_average_do_not_depend_on_input_order() {
         let answer = &rows(
             &fixture,
             &format!(
-                "sessions | sort by {order} | fields ((output_tokens - 5) * (output_tokens - 5) * 2 - 1) * 5000000000usd as n | agg sum(n) as total, avg(n) as mean"
+                "sessions | sort by {order} | fields output_tokens - 5 as delta \
+                 | fields delta * delta * 2 - 1 as sign \
+                 | fields sign * 5000000000usd as n \
+                 | agg sum(n) as total, avg(n) as mean"
             ),
         )[0];
         assert_eq!(answer["total"].to_string(), "5000000000");
