@@ -530,7 +530,10 @@ fn form_of(target: &Reference, asked: Option<&str>) -> Result<Option<SlotForm>, 
             target,
             Reference::Message(_) | Reference::Block { .. } | Reference::Span { .. }
         ),
-        SlotForm::Table => matches!(target, Reference::Query { .. }),
+        SlotForm::Table => matches!(
+            target,
+            Reference::Query { .. } | Reference::Result { row: None, .. }
+        ),
         _ => false,
     };
     if !rendered {

@@ -355,6 +355,12 @@ fn work_within_steps_is_deferred_past_its_allowance_and_whole_without_a_deadline
     let lifted = ReadLimit::without_deadline(Default::default());
     let whole = lifted.scope(|| {
         let reader = pool.reader().unwrap();
+        assert!(
+            lifted
+                .with_step_budget(10_000, || reader.query(COUNTED, &[]))
+                .unwrap()
+                .is_none()
+        );
         lifted
             .within_steps(10_000, || reader.query(COUNTED, &[]))
             .unwrap()

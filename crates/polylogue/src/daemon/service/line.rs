@@ -673,7 +673,13 @@ fn resolve(
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
+    // A fixed Page placement binds the exact saved result itself.
+    let places_result = matches!(
+        &given,
+        LineSubject::Reference(Reference::Result { row: None, .. })
+    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
+        && !places_result
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.

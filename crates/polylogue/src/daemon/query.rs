@@ -758,6 +758,8 @@ const COUNT_MOMENT: std::time::Duration = std::time::Duration::from_millis(25);
 pub struct PreparedQuery<'read, 'pool> {
     reader: &'read Reader<'pool>,
     answer: QueryAnswer,
+    query_id: query_language::identity::QueryId,
+    here: Option<polylogue_model::query_objects::HereScope>,
     count_program: Option<Program>,
     /// The program whose explanation counts `--why` asked for.
     why_program: Option<Program>,
@@ -807,6 +809,7 @@ impl PreparedQuery<'_, '_> {
             count_program,
             why_program,
             similarity,
+            ..
         } = self;
         if let Some(program) = &why_program {
             explain_counts(reader, program, similarity.as_ref(), &mut answer)?;
@@ -896,6 +899,27 @@ pub fn page(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, F
     prepare(reader, ask)?.without_exact_count()
 }
 
+/// Preview identity is the resolved question and binding. It has no recorded
+/// run and exposes no listing continuation.
+pub(crate) struct QueryPreview {
+    pub answer: QueryAnswer,
+    pub query_id: query_language::identity::QueryId,
+    pub here: Option<polylogue_model::query_objects::HereScope>,
+}
+
+pub(crate) fn preview(
+    reader: &Reader<'_>,
+    ask: QueryRequest<'_>,
+    seed: u64,
+) -> Result<QueryPreview, Failure> {
+    let prepared = prepare_internal(reader, ask, Some(seed))?;
+    Ok(QueryPreview {
+        query_id: prepared.query_id,
+        here: prepared.here.clone(),
+        answer: prepared.without_exact_count()?,
+    })
+}
+
 /// A stale cursor names the query to run again from its first page, in
 /// words and as a ready query; this is the one place that says so.
 fn cursor_failure(mut failure: Failure, text: &str) -> Failure {
@@ -915,7 +939,15 @@ fn prepare<'read, 'pool>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_with(reader, ask, None, None, |page| {
+    prepare_internal(reader, ask, None)
+}
+
+fn prepare_internal<'read, 'pool>(
+    reader: &'read Reader<'pool>,
+    ask: QueryRequest<'_>,
+    preview_seed: Option<u64>,
+) -> Result<PreparedQuery<'read, 'pool>, Failure> {
+    prepare_with(reader, ask, None, None, preview_seed, |page| {
         Ok(polylogue_reading::execution::InvocationResult {
             value: page,
             count: None,
@@ -936,7 +968,7 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
 ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure> {
-    prepare_with(reader, ask, Some(call), waiting, finish)
+    prepare_with(reader, ask, Some(call), waiting, None, finish)
 }
 
 fn prepare_with<'read, 'pool, 'daemon, T>(
@@ -944,6 +976,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     ask: QueryRequest<'_>,
     call: Option<&super::handler::Call<'daemon>>,
     waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
+    preview_seed: Option<u64>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
@@ -1019,6 +1052,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         || {
             opts.random_seed
                 .filter(|_| waiting_run.is_some())
+                .or(preview_seed)
                 .unwrap_or_else(|| uuid::Uuid::now_v7().as_u128() as u64)
         },
         |cursor| cursor.context.random_seed,
@@ -1145,6 +1179,8 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         finish(PreparedQuery {
             reader,
             answer,
+            query_id,
+            here: preview_seed.and_then(|_| opts.here.clone()),
             count_program,
             why_program,
             similarity,

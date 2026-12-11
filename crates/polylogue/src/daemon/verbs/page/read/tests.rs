@@ -1,0 +1,349 @@
+use super::*;
+use crate::protocol::line::StepAnswer;
+use crate::test_answers::{listing, ok, read, step};
+use crate::test_daemon::{self, Call, TestDaemon};
+use polylogue_model::read::{SlotQueryEvaluation, SlotRow, SlotTable};
+use serde_json::{Value, json};
+use std::path::Path;
+
+fn line(selection: &str, verb: Value) -> Call {
+    Call::new("rows", json!({"selection": selection, "steps": [verb]}))
+}
+
+fn page(budget: u64) -> Call {
+    line("page:triage", json!({"verb": "read", "budget": budget}))
+}
+
+fn cursor_call(call: &polylogue_model::read::ReadyCall) -> Call {
+    Call::from_request(&call.request)
+}
+
+#[test]
+fn authored_page_obeys_a_one_token_budget_and_resumes_the_slot() {
+    let test = test_daemon::start("seed");
+    let daemon = &test.daemon;
+    let note = "Check the next line against the original. Æ\n".repeat(45);
+    for verb in [
+        json!({"verb": "note", "text": "Triage", "as": "page"}),
+        json!({"verb": "note", "text": note, "section": "Evidence"}),
+        json!({"verb": "note", "text": "After the note", "as": "heading"}),
+    ] {
+        step(line("page:triage", verb).answer(daemon));
+    }
+    test.wait_for_notice_checkpoint();
+
+    // Evidence heading takes a page at one token. Its next page resumes
+    // with the remainder, then eventually reaches the text in order.
+    let first = read(page(1).answer(daemon));
+    let [
+        ReadItem {
+            kind:
+                ItemKind::Fragment {
+                    text,
+                    position,
+                    until,
+                    ..
+                },
+            source,
+        },
+    ] = first.document.items.as_slice()
+    else {
+        panic!("expected one bounded fragment: {:?}", first.document.items);
+    };
+    assert_eq!(position.character, 0);
+    assert!((1..=8).contains(until));
+    assert!(text.starts_with('{'));
+    let first_until = *until;
+    assert!(source.reference.starts_with("page:"));
+    let next = first.document.footer.next.as_ref().unwrap();
+
+    let mut follow = cursor_call(next);
+    follow.arguments["steps"][0]["budget"] = json!(4000);
+    let continued = read(follow.answer(daemon));
+    let ItemKind::Fragment {
+        text: remaining,
+        position,
+        until,
+        total,
+    } = &continued.document.items[0].kind
+    else {
+        panic!("expected the rest of the original fragment");
+    };
+    assert_eq!(position.character, first_until);
+    assert_eq!(until, total);
+    let reassembled: ReadItem = serde_json::from_str(&format!("{text}{remaining}")).unwrap();
+    let ItemKind::Slot { slot } = reassembled.kind else {
+        panic!("expected a slot");
+    };
+    assert!(matches!(slot.shows, SlotContent::Heading { ref text, .. } if text == "Evidence"));
+    assert_eq!(continued.document.items.len(), 3);
+    let ItemKind::Slot { slot } = &continued.document.items[1].kind else {
+        panic!("expected the authored note");
+    };
+    assert!(matches!(&slot.shows, SlotContent::Text { text, .. } if text == &note));
+    let previous = continued.document.footer.previous.as_ref().unwrap();
+    let previous = read(cursor_call(previous).answer(daemon));
+    assert_eq!(previous.document.items, first.document.items);
+
+    step(
+        line(
+            "page:triage",
+            json!({"verb": "note", "text": "New slot", "as": "heading"}),
+        )
+        .answer(daemon),
+    );
+    let stale = cursor_call(next).answer(daemon);
+    assert_eq!(
+        stale.failure().and_then(|failure| failure.code.as_deref()),
+        Some("stale_cursor")
+    );
+}
+
+fn session(home: &Path, workspace: &str, id: &str, title: &str) {
+    let directory = home.join(".claude/projects/neutral");
+    let cwd = home.join(workspace);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut prompt: Value =
+        serde_json::from_str(&polylogue_testkit::claude_user(id, id, "Review input")).unwrap();
+    prompt["cwd"] = json!(cwd);
+    let title = json!({"type": "custom-title", "customTitle": title, "sessionId": id});
+    std::fs::write(
+        directory.join(format!("{id}.jsonl")),
+        format!("{prompt}\n{title}\n"),
+    )
+    .unwrap();
+}
+
+fn slots(page: &ReadPage) -> Vec<&SlotContent> {
+    page.document
+        .items
+        .iter()
+        .map(|item| {
+            let ItemKind::Slot { slot } = &item.kind else {
+                panic!("expected complete slots, got {item:?}");
+            };
+            &slot.shows
+        })
+        .collect()
+}
+
+fn shown(table: &ValueState<SlotTable>) -> Vec<(String, String)> {
+    table
+        .value()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|SlotRow { reference, cells }| {
+            (
+                reference.as_ref().unwrap().to_string(),
+                cells[0].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn place(test: &TestDaemon, query: &str, live: bool) {
+    step(
+        line(
+            query,
+            json!({"verb":"save","name":"page:triage","live":live,"fixed":!live}),
+        )
+        .answer(&test.daemon),
+    );
+}
+
+#[test]
+fn authored_page_keeps_viewer_scope_and_saved_rows_after_source_changes() {
+    let test = test_daemon::start_over_morrow(&|home| {
+        session(home, "alpha", "alpha-one", "Same title");
+        session(home, "alpha", "alpha-two", "Same title");
+        session(home, "beta", "beta-one", "Beta title");
+    });
+    let daemon = &test.daemon;
+    let alpha = test.home.join("alpha");
+    let beta = test.home.join("beta");
+    let query = "sessions where repo:here | sort by id | fields title";
+    place(&test, query, true);
+    let StepAnswer::Saved(saved) = step(
+        Call::new(
+            "rows",
+            json!({"selection":query,"all":true,"steps":[{"verb":"save"}]}),
+        )
+        .cwd(alpha.clone())
+        .answer(daemon),
+    ) else {
+        panic!("expected kept rows");
+    };
+    let result = &saved.saved_rows.result;
+    place(&test, result, false);
+
+    let query_position = || {
+        daemon
+            .reads
+            .reader()
+            .unwrap()
+            .read_position()
+            .unwrap()
+            .queries
+    };
+    let before = query_position();
+    let from_alpha = read(page(4000).cwd(alpha.clone()).answer(daemon));
+    let shown_alpha = [
+        ("session:claude-code:alpha-one".into(), "Same title".into()),
+        ("session:claude-code:alpha-two".into(), "Same title".into()),
+    ];
+    let contents = slots(&from_alpha);
+    let [
+        SlotContent::Query {
+            evaluation: SlotQueryEvaluation::Live { here, query_id },
+            table,
+            open,
+            ..
+        },
+        SlotContent::Query {
+            evaluation: SlotQueryEvaluation::Saved { result: source },
+            table: kept,
+            ..
+        },
+    ] = contents.as_slice()
+    else {
+        panic!("expected live and saved slots: {contents:?}");
+    };
+    assert!(query_id.is_some());
+    assert!(
+        here.value()
+            .unwrap()
+            .paths
+            .iter()
+            .any(|path| Path::new(path) == alpha)
+    );
+    assert_eq!(shown(table), shown_alpha);
+    assert_eq!(shown(kept), shown_alpha);
+    assert_eq!(source.to_string(), *result);
+    assert!(open.request.fresh);
+    assert_eq!(open.request.arguments, json!({"selection": query}));
+    assert!(open.request.cursor.is_none());
+    let html = polylogue_render::html::reader_items(
+        &from_alpha.document,
+        Some(crate::commands::declarations()),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|item| item.into_string())
+    .collect::<String>();
+    assert!(html.contains("session:claude-code:alpha-one</a>"), "{html}");
+    assert!(html.contains("session:claude-code:alpha-two</a>"), "{html}");
+    assert!(
+        html.contains("Run a fresh search using your context</a>"),
+        "{html}"
+    );
+    assert!(html.contains("Open saved result</a>"), "{html}");
+
+    let from_beta = read(
+        page(4000)
+            .cwd(beta.clone())
+            .channel(command_surface::Via::Mcp)
+            .answer(daemon),
+    );
+    let contents = slots(&from_beta);
+    let [
+        SlotContent::Query {
+            evaluation: SlotQueryEvaluation::Live { here, .. },
+            table,
+            ..
+        },
+        SlotContent::Query { table: kept, .. },
+    ] = contents.as_slice()
+    else {
+        panic!("expected live and saved slots: {contents:?}");
+    };
+    assert!(
+        here.value()
+            .unwrap()
+            .paths
+            .iter()
+            .any(|path| Path::new(path) == beta)
+    );
+    assert_eq!(
+        shown(table),
+        [("session:claude-code:beta-one".into(), "Beta title".into())]
+    );
+    assert_eq!(shown(kept), shown_alpha);
+
+    let from_web = read(page(4000).channel(command_surface::Via::Web).answer(daemon));
+    let contents = slots(&from_web);
+    assert!(
+        matches!(
+            contents[0], SlotContent::Query {
+                evaluation: SlotQueryEvaluation::Live { here: ValueState::Unavailable { .. }, .. },
+                table: ValueState::Error { reason }, ..
+            } if reason.contains("working directory")
+        ),
+        "{contents:?}"
+    );
+    assert!(matches!(contents[1], SlotContent::Query { table, .. } if shown(table) == shown_alpha));
+    assert_eq!(
+        query_position(),
+        before,
+        "passive previews write no public runs"
+    );
+
+    // Change a selected title and grow the source beyond the preview.
+    session(&test.home, "alpha", "alpha-one", "Updated title");
+    for index in 0..8 {
+        session(&test.home, "alpha", &format!("alpha-z{index}"), "New title");
+    }
+    let last = polylogue_model::SessionId::parse("claude-code:alpha-z7").unwrap();
+    let first = polylogue_model::SessionId::parse("claude-code:alpha-one").unwrap();
+    test.wait_for(|_| {
+        let reader = daemon.reads.reader().unwrap();
+        reader.session(&last).unwrap().is_some()
+            && reader
+                .session(&first)
+                .unwrap()
+                .and_then(|session| session.title)
+                .is_some_and(|title| title.text == "Updated title")
+    });
+    let changed = read(page(4000).cwd(alpha.clone()).answer(daemon));
+    let contents = slots(&changed);
+    let [
+        SlotContent::Query { table: current, .. },
+        SlotContent::Query {
+            table: kept,
+            open: saved_action,
+            ..
+        },
+    ] = contents.as_slice()
+    else {
+        panic!("expected live and saved slots: {contents:?}");
+    };
+    let preview = shown(current);
+    assert_eq!(preview.len(), 8);
+    assert_eq!(
+        preview[0],
+        (shown_alpha[0].0.clone(), "Updated title".into())
+    );
+    assert_eq!(preview[1], shown_alpha[1]);
+    assert_eq!(
+        preview[2],
+        ("session:claude-code:alpha-z0".into(), "New title".into())
+    );
+    assert!(current.value().unwrap().more);
+    assert_eq!(shown(kept), shown_alpha);
+
+    let fresh = ok(listing(cursor_call(open).cwd(alpha).answer(daemon)));
+    assert_eq!(fresh["count"], 10);
+    assert!(
+        fresh["resolved"]["run"]
+            .as_str()
+            .unwrap()
+            .starts_with("run:")
+    );
+    let stored = ok(listing(cursor_call(saved_action).answer(daemon)));
+    assert_eq!(stored["count"], 2);
+    assert_eq!(
+        stored["rows"],
+        json!([{"title": "Same title"}, {"title": "Same title"}])
+    );
+}

@@ -301,18 +301,20 @@ pub struct ItemPlace {
     pub item_hash: BlobHash,
 }
 
-/// Fragments cite an acknowledged query or the actual exact-object run.
+/// Fragments cite the reading that produced them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadFraming {
     Query { query_id: QueryId },
     Object { run: crate::RunId },
+    Page { reference: String },
 }
 impl ReadFraming {
     pub fn source(&self) -> super::Source {
         super::Source::record(match self {
             Self::Query { query_id } => format!("query:{query_id}"),
             Self::Object { run } => format!("run:{run}"),
+            Self::Page { reference } => reference.clone(),
         })
     }
 }

@@ -213,8 +213,11 @@ fn build_a_page_and_read_it_back() {
              \n"
         )
     );
+    let (body, action) = after
+        .split_once("Run a fresh search using your context: ")
+        .expect("the query has a fresh listing action");
     assert_eq!(
-        after,
+        body,
         format!(
             "slot annotation:embed-1 · placed by {a} · board x=0 y=2 w=4 h=3\n\
              \n\
@@ -228,13 +231,19 @@ fn build_a_page_and_read_it_back() {
              ## Recent work\n\
              slot annotation:question-1.1 · placed by {a}\n\
              \n\
-             query: sessions where origin:codex | fields id,origin\n\
-             | id | origin |\n\
-             | --- | --- |\n\
-             | codex:01a20000-0005-7000-8000-000000000005 | codex |\n\
-             slot annotation:question-1.2 · placed by {a}\n\
-             \n"
+             Live query: sessions where origin:codex | fields id,origin\n\
+             | id | origin | Reference |\n\
+             | --- | --- | --- |\n\
+             | codex:01a20000-0005-7000-8000-000000000005 | codex | {SESSION} |\n"
         )
+    );
+    assert!(
+        action.contains("sessions where origin:codex | fields id,origin"),
+        "{action}"
+    );
+    assert!(
+        action.ends_with(&format!("slot annotation:question-1.2 · placed by {a}\n\n")),
+        "{action}"
     );
     // The board's place is stored and returned; the linear layout draws
     // nothing from it.

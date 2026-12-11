@@ -374,7 +374,9 @@ pub enum SlotContent {
     /// A question asked at this read, with the rows of its first page.
     Query {
         query: String,
+        evaluation: SlotQueryEvaluation,
         table: ValueState<SlotTable>,
+        open: Box<ReadyCall>,
     },
     /// The target cannot be shown: it is not stored yet (for a page, a red
     /// link), it was withdrawn, or reading it failed for the stated reason.
@@ -385,15 +387,44 @@ pub enum SlotContent {
     },
 }
 
-/// The first page of a query slot's rows.
+/// A live preview uses the reader's scope. A saved result refers to already
+/// kept values even when its original source changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SlotQueryEvaluation {
+    Live {
+        here: ValueState<crate::query_objects::HereScope>,
+        /// Resolved question identity, available after binding. No run is kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query_id: Option<query_language::identity::QueryId>,
+    },
+    Saved {
+        result: crate::Reference,
+    },
+}
+
+/// The bounded projection of a query answer, with native row identity even
+/// when the displayed columns do not include it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SlotTable {
     pub unit: String,
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<serde_json::Value>>,
-    /// The query has rows after these.
+    pub rows: Vec<SlotRow>,
+    /// Values after these were left out of the preview.
     pub more: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlotRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<crate::Reference>,
+    pub cells: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

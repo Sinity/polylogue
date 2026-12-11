@@ -196,8 +196,11 @@ fn the_command_line_and_mcp_build_the_same_page() {
              \n"
         )
     );
+    let (body, action) = after
+        .split_once("Run a fresh search using your context: ")
+        .expect("the query has a fresh listing action");
     assert_eq!(
-        after,
+        body,
         format!(
             "slot annotation:c-embed-1 · placed by {a} · board x=0 y=2 w=4 h=3\n\
              \n\
@@ -211,13 +214,19 @@ fn the_command_line_and_mcp_build_the_same_page() {
              ## Recent work\n\
              slot annotation:c-question-1.1 · placed by {a}\n\
              \n\
-             query: {QUESTION}\n\
-             | id | origin |\n\
-             | --- | --- |\n\
-             | codex:01a20000-0005-7000-8000-000000000005 | codex |\n\
-             slot annotation:c-question-1.2 · placed by {a}\n\
-             \n"
+             Live query: {QUESTION}\n\
+             | id | origin | Reference |\n\
+             | --- | --- | --- |\n\
+             | codex:01a20000-0005-7000-8000-000000000005 | codex | {SESSION} |\n"
         )
+    );
+
+    assert!(action.contains(QUESTION), "{action}");
+    assert!(
+        action.ends_with(&format!(
+            "slot annotation:c-question-1.2 · placed by {a}\n\n"
+        )),
+        "{action}"
     );
 
     // A slot row is its annotation: the listing's row withdraws it.

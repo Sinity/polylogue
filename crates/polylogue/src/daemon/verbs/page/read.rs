@@ -1,7 +1,5 @@
-//! `read` of a page: its record, then its slots in the linear layout's
-//! order, each with what it shows at this read. Everything shown is read
-//! from the archive now; a query slot runs its query. Nothing here calls a
-//! model.
+//! Read an authored page in layout order, resolving only the slots the pager visits.
+mod preview;
 use super::printed;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
@@ -13,13 +11,18 @@ use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
 use polylogue_model::annotation::{Annotation, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, reading_order};
 use polylogue_model::read::{
-    Card, Figure, HeaderKind, ItemKind, ReadDocument, ReadFooter, ReadHeader, ReadItem,
-    ReadOptions, ReadPage, ReadPageSnapshot, SlotContent, SlotItem, SlotTable, Source, TimeValue,
-    ValueState, View,
+    Card, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace, PageBudget,
+    ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPage,
+    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionLocator, SlotContent, SlotItem,
+    Source, TimeValue, ValueState, View, options_digest,
 };
-use polylogue_model::{BlobHash, Code, Reference, RevisionReference, WrittenBy};
-use polylogue_reading::operation::Context;
+use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
+use polylogue_reading::{ReadServices, operation::Context};
+use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::Reader;
+use polylogue_store::read::limit::ReadLimit;
+use query_language::time::Clock;
+use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -31,10 +34,7 @@ fn figure(name: &str, value: impl Into<serde_json::Value>) -> Figure {
     }
 }
 
-/// The options a page read takes: the document encoding. A page reads whole,
-/// in the linear layout.
-fn check(step: &ReadStep) -> Result<polylogue_model::read::Format, Failure> {
-    let format = crate::daemon::verbs::read::check(step)?;
+fn check(step: &ReadStep) -> Result<(), Failure> {
     match step.options.view {
         View::Transcript => {}
         View::Changes => {
@@ -54,14 +54,14 @@ fn check(step: &ReadStep) -> Result<polylogue_model::read::Format, Failure> {
         view: step.options.view,
         ..ReadOptions::default()
     };
-    if step.options != plain || step.cursor.is_some() || step.delivery.streams() {
+    if step.options != plain || step.delivery.streams() {
         return Err(not_built(
-            "ranges, past states, show and hide words, cursors and streams of a page read (it reads whole)",
+            "ranges, past states, show and hide words, and streams of a page read",
             "pages.md#reading",
         )
         .into());
     }
-    Ok(format.unwrap_or(polylogue_model::read::Format::Json))
+    Ok(())
 }
 
 pub(crate) fn read(
@@ -69,7 +69,8 @@ pub(crate) fn read(
     reference: &RevisionReference,
     call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
-    let format = check(&step)?;
+    check(&step)?;
+    let mut request = crate::daemon::verbs::read::request_for(step, printed(reference))?;
     let reader = call.reader()?;
     let context = call.context()?;
     let page = reader.page(reference)?.ok_or_else(|| {
@@ -133,82 +134,157 @@ pub(crate) fn read(
         figures.push(figure("renamed", renamed.clone()));
         notes.push(renamed);
     }
-    let mut items = slots
-        .iter()
-        .map(|slot| item(&reader, &context, slot))
-        .collect::<Result<Vec<_>, Failure>>()?;
-    // Where an unreadable slot sits is part of what cannot be read: it
-    // follows the slots that can.
-    items.extend(unreadable.into_iter().map(|(slot, error)| {
-        let own = polylogue_model::page::slot_reference(&slot.fact.root).to_string();
-        ReadItem {
-            source: Source::record(own.clone()),
-            kind: ItemKind::Slot {
-                slot: Box::new(SlotItem {
-                    slot: own,
-                    parent: None,
-                    position: slot
-                        .fact
-                        .value
-                        .as_ref()
-                        .and_then(|value| value["position"].as_str())
-                        .unwrap_or_default()
-                        .to_owned(),
-                    mode: SlotMode::Current,
-                    form: None,
-                    caption: None,
-                    x: None,
-                    y: None,
-                    w: None,
-                    h: None,
-                    author: slot.fact.author,
-                    shows: SlotContent::Absent {
-                        state: TargetState::Missing,
-                        reason: Some(format!("the stored slot cannot be read: {error}")),
-                    },
-                }),
-            },
-        }
-    }));
     let target = if reference.revision.is_some() {
         printed(&shown)
     } else {
         format!("page:{}", page.name())
     };
-    let document = ReadDocument {
-        header: ReadHeader {
-            target: target.clone(),
-            view: step.options.view,
-            title: match record["title"].as_str() {
-                Some(title) => ValueState::known(title.to_owned()),
-                None => ValueState::Unavailable {
-                    reason: "the stored page record has no title".into(),
-                },
-            },
-            kind: HeaderKind::Record {
-                record_type: "page".into(),
-            },
-            figures,
-            zone: Some(context.clock.day.zone_name().to_owned()),
-            snapshot: None,
-            options: None,
-        },
-        footer: ReadFooter {
-            shown: items.len() as u64,
-            count: ValueState::known(items.len() as u64),
-            ..ReadFooter::default()
-        },
-        items,
+    request.target.clone_from(&target);
+    let position = reader.read_position()?;
+    let seal = CursorSeal {
+        key: reader.cursor_key()?,
+        index_instance: position.index_instance.clone(),
     };
-    let page = ReadPage {
-        format,
-        snapshot: ReadPageSnapshot {
-            query: target,
-            ran_at: context.ran_at,
-            read_position: reader.read_position()?,
-            missing: Vec::new(),
-            incomplete: Vec::new(),
+    let input = options_digest(&(
+        printed(&shown),
+        &request.options,
+        request.format,
+        &context.authorship,
+        context
+            .working_directory()
+            .map(|path| path.as_os_str().as_encoded_bytes()),
+        context.calling_session(),
+        context.cursor_versions(),
+    ));
+    let cut = BlobHash::of(
+        &serde_json::to_vec(&(&position, reader.search_position()?)).map_err(Failure::internal)?,
+    );
+    let cursor = request
+        .cursor
+        .as_deref()
+        .map(|cursor| PagePlace::open(cursor, &seal, &input, cut))
+        .transpose()?;
+    let at = cursor.as_ref().map_or(context.ran_at, |cursor| cursor.at);
+    let clock = Clock::new(at.into(), context.clock.day.clone());
+    let evaluation = Arc::new(context.rerun_clock(clock).map_err(Failure::from)?);
+    let snapshot = ReadPageSnapshot {
+        query: target.clone(),
+        ran_at: at,
+        read_position: position,
+        missing: Vec::new(),
+        incomplete: Vec::new(),
+    };
+    let header = ReadHeader {
+        target,
+        view: request.options.view,
+        title: match record["title"].as_str() {
+            Some(title) => ValueState::known(title.to_owned()),
+            None => ValueState::Unavailable {
+                reason: "the stored page record has no title".into(),
+            },
         },
+        kind: HeaderKind::Record {
+            record_type: "page".into(),
+        },
+        figures,
+        zone: Some(context.clock.day.zone_name().to_owned()),
+        snapshot: None,
+        options: None,
+    };
+    let start = cursor.as_ref().map(|cursor| cursor.place);
+    let backwards = cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.direction == ReadDirection::Before);
+    let mut budget = PageBudget::default().with_tokens(request.budget);
+    let snapshot_bytes = polylogue_render::json_bytes(&snapshot)
+        .map_err(Failure::internal)?
+        .len();
+    budget.bytes = std::num::NonZeroUsize::new(budget.bytes.get().saturating_sub(snapshot_bytes))
+        .ok_or(polylogue_model::Reason::BudgetBelowFraming {})?;
+    let framing = ReadFraming::Page {
+        reference: printed(&shown),
+    };
+    let mut pager = if let Some(start) = start.filter(|_| backwards) {
+        PageBuilder::new_before(header, budget, start, framing)
+    } else {
+        PageBuilder::new(header, budget, start, framing)
+    }
+    .map_err(page_failure)?;
+    let count = slots.len() + unreadable.len();
+    let first = start.map_or(0, |place| place.selection.record.ordinal as usize);
+    if start.is_some() && first >= count {
+        return Err(Failure::stale_cursor(
+            "the slot no longer exists; read the page again",
+        ));
+    }
+    let remaining = if backwards { first + 1 } else { count - first };
+    for offset in 0..remaining {
+        reader.check()?;
+        let index = if backwards {
+            first - offset
+        } else {
+            first + offset
+        };
+        let shown = if let Some(slot) = slots.get(index) {
+            item(&reader, &evaluation, call.limit, slot)?
+        } else {
+            let (slot, error) = &unreadable[index - slots.len()];
+            unreadable_item(slot, error)
+        };
+        let at = SelectionLocator {
+            row: 0,
+            record: ReadRecordLocator {
+                kind: ReadRecordKind::Presentation,
+                ordinal: index as u64,
+            },
+        };
+        if pager.push_at(at, 0, shown).map_err(page_failure)? == PagerPush::Full {
+            break;
+        }
+    }
+    let services = crate::daemon::verbs::read::LineReads {
+        daemon: call.daemon,
+        accepted: context.accepted_request(),
+    };
+    let deadline = context
+        .accepted_request()
+        .map_or(Default::default(), |r| r.deadline);
+    let continue_at = |place: &ItemPlace, direction| {
+        let cursor = PagePlace {
+            input: input.clone(),
+            cut,
+            place: *place,
+            direction,
+            at,
+        };
+        services
+            .continuation(&request, Some(seal.seal(CURSOR_DOMAIN, &cursor)), deadline)
+            .map_err(|error| PageError::Serialization(error.to_string()))
+    };
+    let upper = pager.upper_position().copied();
+    let document = pager
+        .finish_with(|position| {
+            let (next, previous) = if let Some(upper) = upper.as_ref() {
+                (Some(upper), position)
+            } else {
+                (position, start.as_ref())
+            };
+            Ok(ReadFooter {
+                count: ValueState::known(count as u64),
+                next: next
+                    .map(|place| continue_at(place, ReadDirection::After))
+                    .transpose()?,
+                previous: previous
+                    .map(|place| continue_at(place, ReadDirection::Before))
+                    .transpose()?,
+                ..ReadFooter::default()
+            })
+        })
+        .map_err(page_failure)?;
+    reader.check()?;
+    let page = ReadPage {
+        format: request.format,
+        snapshot,
         document,
     };
     let mut answer = command_surface::Answer::ok(StepAnswer::Read(Box::new(page)));
@@ -216,9 +292,85 @@ pub(crate) fn read(
     Ok(answer.into())
 }
 
+const CURSOR_DOMAIN: &[u8] = b"polylogue.authored-page\0";
+
+#[derive(Serialize, Deserialize)]
+struct PagePlace {
+    input: String,
+    cut: BlobHash,
+    place: ItemPlace,
+    direction: ReadDirection,
+    at: Timestamp,
+}
+
+impl PagePlace {
+    fn open(text: &str, seal: &CursorSeal, input: &str, cut: BlobHash) -> Result<Self, Failure> {
+        let cursor: Self = seal
+            .open(CURSOR_DOMAIN, text)
+            .map_err(|error| match error {
+                CursorError::Stale | CursorError::EarlierBuild => {
+                    Failure::stale_cursor("the reading changed; read the page again")
+                }
+                _ => Failure::bad_request(error.to_string()),
+            })?;
+        if cursor.cut != cut {
+            return Err(Failure::stale_cursor(
+                "the archive changed; read the page again",
+            ));
+        }
+        if cursor.input != input {
+            return Err(Failure::bad_request(
+                "the Page cursor belongs to different read options or viewer bindings",
+            ));
+        }
+        Ok(cursor)
+    }
+}
+
+fn page_failure(error: PageError) -> Failure {
+    match error {
+        PageError::ItemChanged => Failure::stale_cursor("the slot changed; read the page again"),
+        error => polylogue_reading::Error::from(error).into(),
+    }
+}
+
+fn unreadable_item(slot: &Annotation, error: &str) -> ReadItem {
+    // Where an unreadable slot sits is part of what cannot be read.
+    let own = polylogue_model::page::slot_reference(&slot.fact.root).to_string();
+    ReadItem {
+        source: Source::record(own.clone()),
+        kind: ItemKind::Slot {
+            slot: Box::new(SlotItem {
+                slot: own,
+                parent: None,
+                position: slot
+                    .fact
+                    .value
+                    .as_ref()
+                    .and_then(|value| value["position"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                mode: SlotMode::Current,
+                form: None,
+                caption: None,
+                x: None,
+                y: None,
+                w: None,
+                h: None,
+                author: slot.fact.author.clone(),
+                shows: SlotContent::Absent {
+                    state: TargetState::Missing,
+                    reason: Some(format!("the stored slot cannot be read: {error}")),
+                },
+            }),
+        },
+    }
+}
+
 fn item(
     reader: &Reader<'_>,
     context: &Arc<Context>,
+    limit: &ReadLimit,
     slot: &PlacedSlot,
 ) -> Result<ReadItem, Failure> {
     let fact = &slot.annotation.fact;
@@ -244,7 +396,7 @@ fn item(
                 w: value.w.clone(),
                 h: value.h.clone(),
                 author: fact.author.clone(),
-                shows: match shows(reader, context, slot) {
+                shows: match shows(reader, context, limit, slot) {
                     Ok(shows) => shows,
                     Err(failure) if ends_the_read(&failure) => return Err(failure),
                     // One slot whose target cannot be read leaves the rest
@@ -276,6 +428,7 @@ fn ends_the_read(failure: &Failure) -> bool {
 fn shows(
     reader: &Reader<'_>,
     context: &Arc<Context>,
+    limit: &ReadLimit,
     slot: &PlacedSlot,
 ) -> Result<SlotContent, Failure> {
     if let Some(heading) = &slot.slot.heading {
@@ -285,10 +438,7 @@ fn shows(
         });
     }
     if let Some(query) = &slot.slot.query {
-        return Ok(SlotContent::Query {
-            query: query.clone(),
-            table: rows(reader, context, query)?,
-        });
+        return preview::live(reader, context, limit, query);
     }
     let Some(target) = slot.about() else {
         return Ok(SlotContent::Absent {
@@ -298,6 +448,7 @@ fn shows(
     };
     let card = slot.slot.form == Some(SlotForm::Card);
     match target {
+        Reference::Result { row: None, .. } => preview::saved(reader, context, limit, target),
         Reference::Annotation(revision) => annotation(reader, revision, card),
         Reference::Message(_) | Reference::Block { .. } | Reference::Span { .. } if !card => {
             excerpt(reader, &slot.annotation, target)
@@ -462,45 +613,5 @@ fn excerpt(
     })
 }
 
-/// The first page of a query slot's rows, asked at this read. A query that
-/// is refused shows its refusal in the slot; the rest of the page still
-/// reads. Only the read's own deadline or cancellation ends the page.
-fn rows(
-    reader: &Reader<'_>,
-    context: &Arc<Context>,
-    query: &str,
-) -> Result<ValueState<SlotTable>, Failure> {
-    let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(context));
-    let answer = match crate::daemon::query::page(reader, ask) {
-        Ok(answer) => answer,
-        Err(failure) if ends_the_read(&failure) => return Err(failure),
-        Err(failure) => {
-            return Ok(ValueState::Error {
-                reason: failure.error.message,
-            });
-        }
-    };
-    Ok(match answer.value {
-        crate::protocol::query::Answer::Rows(rows) => {
-            let columns: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
-            ValueState::known(SlotTable {
-                unit: rows.unit,
-                rows: rows
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        columns
-                            .iter()
-                            .map(|column| row.get(column).cloned().unwrap_or_default())
-                            .collect()
-                    })
-                    .collect(),
-                columns,
-                more: rows.next.is_some(),
-            })
-        }
-        _ => ValueState::Unavailable {
-            reason: "the query measures; a measure on a page is not built".into(),
-        },
-    })
-}
+#[cfg(test)]
+mod tests;

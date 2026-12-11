@@ -38,8 +38,16 @@ fn table(unit: &str, rows: Vec<Vec<serde_json::Value>>, more: bool) -> ValueStat
     ValueState::known(SlotTable {
         unit: unit.into(),
         columns: vec!["id".into(), "title".into()],
-        rows,
+        rows: rows
+            .into_iter()
+            .map(|cells| SlotRow {
+                reference: None,
+                cells,
+            })
+            .collect(),
         more,
+        notes: vec![],
+        incomplete: vec![],
     })
 }
 
@@ -120,6 +128,17 @@ fn page() -> ReadDocument {
             operator(),
             SlotContent::Query {
                 query: "sessions where origin:codex".into(),
+                evaluation: SlotQueryEvaluation::Live {
+                    here: ValueState::NotApplicable,
+                    query_id: None,
+                },
+                open: Box::new(ReadyCall {
+                    request: command_surface::RunnableRequest::new(
+                        "rows",
+                        json!({"selection": "sessions where origin:codex"}),
+                        "preview",
+                    ),
+                }),
                 table: table(
                     "sessions",
                     vec![
@@ -136,6 +155,17 @@ fn page() -> ReadDocument {
             operator(),
             SlotContent::Query {
                 query: "sessions where nope:1".into(),
+                evaluation: SlotQueryEvaluation::Live {
+                    here: ValueState::NotApplicable,
+                    query_id: None,
+                },
+                open: Box::new(ReadyCall {
+                    request: command_surface::RunnableRequest::new(
+                        "rows",
+                        json!({"selection": "sessions where nope:1"}),
+                        "preview",
+                    ),
+                }),
                 table: ValueState::Error {
                     reason: "unknown field nope".into(),
                 },
@@ -147,6 +177,17 @@ fn page() -> ReadDocument {
             operator(),
             SlotContent::Query {
                 query: "messages where role:system".into(),
+                evaluation: SlotQueryEvaluation::Live {
+                    here: ValueState::NotApplicable,
+                    query_id: None,
+                },
+                open: Box::new(ReadyCall {
+                    request: command_surface::RunnableRequest::new(
+                        "rows",
+                        json!({"selection": "messages where role:system"}),
+                        "preview",
+                    ),
+                }),
                 table: table("messages", vec![], false),
             },
         ),
@@ -204,20 +245,20 @@ slots: 2
 shows page:plan
 slot annotation:s3 · placed by operator · as card · board x=1 y=2 w=3 h=4
 
-query: sessions where origin:codex
+Live query: sessions where origin:codex
 | id | title |
 | --- | --- |
 | codex:s | a\\|b c |
 |  | 3 |
-… more sessions match; list them all with the query
+The preview leaves out more rows.
 slot annotation:s4 · placed by operator
 
-query: sessions where nope:1
-the query did not run: unknown field nope
+Live query: sessions where nope:1
+Preview unavailable: unknown field nope
 slot annotation:s5 · placed by operator
 
-query: messages where role:system
-no messages match now
+Live query: messages where role:system
+No rows.
 slot annotation:s6 · placed by operator
 
 page:not-yet · ? waiting: not stored yet
@@ -293,6 +334,6 @@ fn a_page_in_html_keeps_archived_markup_inert() {
     );
     assert_eq!(
         slots[4].split("</div>").next().unwrap(),
-        " data-slot=\"annotation:s4\" data-position=\"V\"><p class=\"query\"><code>sessions where origin:codex</code></p><table><thead><tr><th>id</th><th>title</th></tr></thead><tbody><tr><td>codex:s</td><td>a|b c</td></tr><tr><td></td><td>3</td></tr></tbody></table><p class=\"omission\">… more sessions match; list them all with the query</p><p class=\"slot-reference\"><code>annotation:s4</code></p>"
+        " data-slot=\"annotation:s4\" data-position=\"V\"><p class=\"query\">Live query <code>sessions where origin:codex</code></p><table><thead><tr><th>id</th><th>title</th></tr></thead><tbody><tr><td>codex:s</td><td>a|b c</td></tr><tr><td></td><td>3</td></tr></tbody></table><p class=\"omission\">The preview leaves out more rows.</p><p class=\"slot-reference\"><code>annotation:s4</code></p>"
     );
 }
