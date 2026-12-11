@@ -1046,8 +1046,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         )?,
     };
     if program.uses_search_postings() {
-        page::bind_search_position(&mut context, reader, continuing, program.order_uses_rank)
-            .map_err(|failure| cursor_failure(failure, ask.text))?;
+        page::bind_search_position(
+            &mut context,
+            reader,
+            continuing,
+            program.cursor_depends_on_search_rank(),
+        )
+        .map_err(|failure| cursor_failure(failure, ask.text))?;
     }
     context.versions.extend(operation_versions);
     let evaluation = ask.context.rerun_clock(program.clock.clone())?;

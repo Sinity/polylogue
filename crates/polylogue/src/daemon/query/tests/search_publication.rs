@@ -180,6 +180,14 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
 
     let (first, _) = crate::test_answers::degraded(listing(ordered, None));
     let (ranked_first, _) = crate::test_answers::degraded(listing(ranked, None));
+    let derived_cursors = [
+        "sessions where curlewnest | first 2 | sort by id",
+        "sessions where curlewnest | first 2 | fields id as label | sort by label",
+    ]
+    .map(|query| {
+        let (first, _) = crate::test_answers::degraded(listing(query, None));
+        (query, first["next"].as_str().unwrap().to_owned())
+    });
     assert_ids(&first, &["claude-code:s1"]);
     assert_eq!(first["count"], 2);
     assert_eq!(first["count_exact"], false);
@@ -217,6 +225,14 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         failure.failure().unwrap().code.as_deref(),
         Some("stale_cursor")
     );
+    for (query, cursor) in derived_cursors {
+        let answer = listing(query, Some(&cursor));
+        assert_eq!(
+            answer.failure().and_then(|failure| failure.code.as_deref()),
+            Some("stale_cursor"),
+            "{query}: {answer:?}",
+        );
+    }
     let mcp = crate::mcp::tests::structured_call_as(
         &daemon.daemon.archive,
         "rows",

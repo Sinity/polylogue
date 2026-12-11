@@ -62,6 +62,11 @@ pub(crate) fn reads_postings(sql: &str) -> bool {
     sql.contains("search_0.")
 }
 
+/// Whether a compiled relation can consume corpus-wide relevance scores.
+pub(crate) fn ranks_postings(sql: &str) -> bool {
+    sql.contains("pl_bm25(")
+}
+
 /// The archive publication lock keeps the shard commits out of snapshot
 /// acquisition. Tokenization and checkpoints stay outside it.
 pub(crate) fn commit(tx: Transaction<'_>, paths: &HomePaths) -> Result<()> {
