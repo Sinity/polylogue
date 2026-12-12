@@ -82,10 +82,6 @@ impl Served {
             return Err(format!("{} already exists", run.display()));
         }
         fs::create_dir_all(&run).map_err(|e| format!("{}: {e}", run.display()))?;
-        // An archive's database files are kept without copy-on-write, and a
-        // reflink needs the same of the directory it copies into; where
-        // that cannot be set the copy is a full one.
-        let _ = Command::new("chattr").arg("+C").arg(&run).status();
         let copy = tempfile::tempdir_in(&run).map_err(|e| e.to_string())?;
         let archive = copy.path().join("archive");
         let index = super::cold::copy_archive(

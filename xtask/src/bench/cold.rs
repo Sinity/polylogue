@@ -162,6 +162,37 @@ pub fn index_entry(name: &str, pattern: &str) -> bool {
     }
 }
 
+/// The daemon sets +C on Btrfs when it creates its archive. A benchmark
+/// that creates it first must do the same before copying any databases.
+/// This also lets cp reflink files from a +C source on the same filesystem.
+fn database_directory(directory: &Path) {
+    let _ = Command::new("chattr")
+        .args(["+C", "--"])
+        .arg(directory)
+        .output();
+}
+
+fn create_archive(directory: &Path) -> Result<(), String> {
+    fs::create_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+    database_directory(directory);
+    Ok(())
+}
+
+/// Inspect the actual files, since a split index may live on another
+/// filesystem. Leave the flag unknown if the host cannot report it.
+pub(super) fn no_cow_flag(file: &Path) -> Option<bool> {
+    let result = Command::new("lsattr")
+        .args(["-d", "--"])
+        .arg(file.canonicalize().ok()?)
+        .output()
+        .ok()?;
+    let flags = result
+        .stdout
+        .split(|byte| byte.is_ascii_whitespace())
+        .next()?;
+    (result.status.success() && !flags.is_empty()).then(|| flags.contains(&b'C'))
+}
+
 /// Copies the archive without its derived index, returning the omitted names
 /// (none when the archive was kept without its index).
 pub fn copy_without_index(
@@ -180,7 +211,7 @@ pub fn copy_without_index(
             retained.push(entry.path());
         }
     }
-    fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+    create_archive(destination)?;
     let output = Command::new("cp")
         .args(["-a", "--reflink=auto", "--"])
         .args(retained)
@@ -636,7 +667,7 @@ pub fn copy_archive(
         copy(&source.join("index/."), index.path())?;
         return Ok(Some(index));
     }
-    fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+    create_archive(destination)?;
     copy(&source.join("."), destination)?;
     let index = destination.join("index");
     if index.is_symlink() {
@@ -664,7 +695,10 @@ pub(super) fn place_index(
         .prefix(run)
         .tempdir_in(root)
         .map_err(|e| e.to_string())?;
-    fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+    database_directory(index.path());
+    if !archive.exists() {
+        create_archive(archive)?;
+    }
     std::os::unix::fs::symlink(index.path(), archive.join("index")).map_err(|e| e.to_string())?;
     Ok(index)
 }
@@ -791,6 +825,10 @@ impl Run {
         let mut conditions = json!({
             "memory_max": self.limits.memory_max, "cpus": self.limits.cpus,
             "priority": self.limits.priority.to_json(), "wrapper": self.wrapper.name(),
+            "no_cow_flag": {
+                "archive": no_cow_flag(&self.archive.join("archive/queries.db")),
+                "index": no_cow_flag(&self.archive.join("index/index.db")),
+            },
         });
         if let (Some(base), Some(extra)) = (conditions.as_object_mut(), extra.as_object()) {
             base.extend(extra.clone());
@@ -1001,6 +1039,7 @@ impl ReadTiming {
             json!({
                 "exit_code": reply.code,
                 "error": reply.value.as_ref().and_then(|v| v.get("error")),
+                "notes": reply.value.as_ref().and_then(|v| v.get("notes")),
                 "stderr": reply.error,
             })
         });
