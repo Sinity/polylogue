@@ -521,6 +521,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
     )
+    .result
     .unwrap()
     .expect("a run until idle reports what it did");
     assert!(sourceless.work.errors.is_empty(), "{sourceless:?}");
@@ -539,6 +540,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
     )
+    .result
     .unwrap()
     .expect("a run until idle reports what it did");
     assert!(read.work.errors.is_empty(), "{read:?}");
