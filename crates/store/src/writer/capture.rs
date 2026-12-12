@@ -1,10 +1,17 @@
-//! Producers prepare bytes and parsed rows. The inputs writer admits source
-//! units and passes only durable receipts and their parses to the index.
-//! An ordinary replay can use a checked, already durable snapshot directly.
+//! The index accepts interpretations of already committed chains.
+//! Source receipts and queueing belong to the archive writer.
 use super::*;
-use crate::archive::writer::{Committed as ArchiveCommit, Handoff};
-use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
+use crate::staging::PreparedBytes;
+#[cfg(any(test, feature = "fixture"))]
+use crate::staging::StoredInput;
 use std::collections::BTreeMap;
+
+#[cfg(any(test, feature = "fixture"))]
+mod fixtures;
+#[cfg(test)]
+use fixtures::read_replay_receipts;
+#[cfg(any(test, feature = "fixture"))]
+pub(super) use fixtures::stored_answer;
 
 /// Prepared callbacks travel with the source batch (and its memory charge).
 pub(super) struct ParsedBatch {
@@ -42,53 +49,29 @@ fn prepare_parts(
         .collect()
 }
 
-/// ParsedGroup rows of bytes the archive has committed, handed to the index
-/// writer together. An atomic group's rows commit together or not at all.
-/// A group with no rows waits for the index to take in its archive commit.
+/// Parsed rows submitted together. A parse may cover several callbacks.
 pub(super) struct ParsedGroup {
     pub batches: Vec<ParsedBatch>,
     pub atomic: bool,
-    /// Every batch only parses bytes stored before (no capture of new bytes
-    /// or a new observation): its rows can be made again from stored bytes,
-    /// so a stop may drop them.
     pub replay: bool,
-    /// Nobody waits to read its rows at once (catch-up, or a group sent
-    /// without a reply): the writer's open batch may stay open after it.
-    pub held: bool,
-    /// Its sender hands over its next group only after this one commits.
-    pub sender_waits: bool,
+    pub waits: Waits,
     pub reply: Reply,
-    /// Release pressure when the index takes or drops this group.
-    pub from_capture: Option<Arc<Handoff>>,
 }
 
 impl ParsedGroup {
     pub(super) fn checkpoint(&self) -> Option<&ParseCheckpoint> {
         match &self.reply {
             Reply::Parse { checkpoint, .. } => Some(checkpoint),
+            #[cfg(any(test, feature = "fixture"))]
             Reply::Nobody | Reply::Stored { .. } => None,
         }
-    }
-
-    /// The index writer has taken the group into a transaction it forms.
-    pub(super) fn taken(&mut self) {
-        if let Some(capture) = self.from_capture.take() {
-            capture.taken();
-        }
-    }
-}
-
-impl Drop for ParsedGroup {
-    /// A group dropped before it was taken in (a stop, a writer gone) no
-    /// longer keeps the inputs writer forming its next commit.
-    fn drop(&mut self) {
-        self.taken();
     }
 }
 
 /// Who waits for a [`ParsedGroup`] group.
 pub(super) enum Reply {
     /// Nobody: a failure is reported at the next flush.
+    #[cfg(any(test, feature = "fixture"))]
     Nobody,
     /// One group of parser callbacks, admitted as a single unit.
     Parse {
@@ -98,35 +81,12 @@ pub(super) enum Reply {
     /// A capture group, answered with where each of its batches is stored:
     /// `stored` for every batch of the group, `positions` naming the batches
     /// whose rows these are.
+    #[cfg(any(test, feature = "fixture"))]
     Stored {
         stored: Vec<Result<StoredInput>>,
         positions: Vec<usize>,
         reply: SyncSender<Vec<Result<Committed>>>,
     },
-}
-
-// A package or one consistent database read is one capture group. A pool
-// flush may contain several independent file samples.
-fn is_atomic_capture_group(items: &[PreparedBatch]) -> bool {
-    items.iter().any(|item| {
-        crate::container_members::container_of(item.batch()).is_some()
-            || item
-                .batch()
-                .observation
-                .as_ref()
-                .is_some_and(|observation| observation.import.is_some())
-            || item
-                .batch()
-                .capture_read
-                .as_ref()
-                .is_some_and(|capture_read| {
-                    capture_read.route == crate::source_read::ReadRoute::ExplicitImport
-                        || matches!(
-                            capture_read.file_state,
-                            Some(crate::source_read::SourceFileState::Database { .. })
-                        )
-                })
-    })
 }
 
 impl Batch {
@@ -139,175 +99,9 @@ impl Batch {
             && self.blobs.is_empty()
             && self.capture_read.is_none()
     }
-
-    /// The batch as parsed rows of the stored chain `chain`.
-    fn into_parsed(mut self, chain: i64) -> Self {
-        self.change = Change::Reparse { chain };
-        self.continues = false;
-        self.new_blob = None;
-        self.observation = None;
-        self.blobs.clear();
-        self
-    }
-}
-
-/// The archive commit and the outcome of each original in submission order.
-pub type Admission = ArchiveCommit<Vec<Result<StoredInput>>>;
-
-impl crate::archive::writer::ArchiveSender {
-    /// Commits original bytes and their observations without waiting for
-    /// the index to follow. Only groups without derived rows can use this.
-    pub fn admit_group(&self, group: Vec<PreparedBatch>) -> Result<Admission> {
-        self.admit_groups(vec![group])
-    }
-
-    /// Admit independent paths in one flush. Each path is indivisible and
-    /// its replies occupy its original places even when it is refused.
-    pub fn admit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<Admission> {
-        self.enqueue_originals(units, true)?
-            .recv()
-            .map_err(|_| StoreError::WriterGone)
-    }
-
-    /// Queue original observations without occupying a worker while they
-    /// commit. A live change closes the inputs batch as soon as it arrives.
-    pub fn enqueue_originals(
-        &self,
-        mut units: Vec<Vec<PreparedBatch>>,
-        live: bool,
-    ) -> Result<Receiver<Admission>> {
-        units.retain(|unit| !unit.is_empty());
-        if units
-            .iter()
-            .flatten()
-            .any(|item| !item.batch().parse.is_empty() || !item.parts.is_empty())
-        {
-            return Err(StoreError::internal(
-                "archive admission cannot carry parsed rows",
-            ));
-        }
-        let (reply, wait) = sync_channel(1);
-        if units.is_empty() {
-            let _ = reply.send(ArchiveCommit {
-                position: self.committed_position(),
-                outcome: Vec::new(),
-            });
-            return Ok(wait);
-        }
-        self.admit(CaptureJob {
-            units,
-            // Each unit keeps its own savepoint. Independent originals can
-            // share the segment sync and inputs commit.
-            atomic: false,
-            replay: false,
-            live,
-            reply: CaptureReply::Archive(reply),
-        })?;
-        Ok(wait)
-    }
 }
 
 impl WriterSender {
-    /// A failure after handover is reported at the next flush.
-    pub fn send(&self, batch: Batch) -> Result<()> {
-        if batch.new_blob.is_some() || !batch.blobs.is_empty() {
-            return Err(StoreError::invalid("source bytes require a prepared batch"));
-        }
-        let parsed = ParsedBatch::prepare(self, batch, &[])?;
-        if !parsed.source.replays_stored_bytes() {
-            let mut item = PreparedBatch::new(parsed.source, Vec::new());
-            item.parts = parsed.parts;
-            return self.archive.admit(CaptureJob {
-                atomic: false,
-                live: false,
-                replay: caught_up_input(item.batch()),
-                units: vec![vec![item]],
-                reply: CaptureReply::Nobody {
-                    index: self.index.clone(),
-                    report: self.archive.report().clone(),
-                },
-            });
-        }
-        self.index
-            .send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: vec![parsed],
-                atomic: false,
-                replay: true,
-                held: true,
-                sender_waits: false,
-                reply: Reply::Nobody,
-                from_capture: None,
-            }))
-            .map_err(|_| StoreError::WriterGone)
-    }
-
-    /// Stores a group of batches and their prepared files and waits for
-    /// their parsed rows to commit; answers, per batch, where its bytes are
-    /// stored and what its parse committed.
-    pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
-        self.enqueue_group(group, Waits::Reader)?
-            .recv()
-            .map_err(|_| StoreError::WriterGone)
-    }
-
-    /// Puts the group's files and commits its archive rows, then hands its
-    /// parsed rows to the index writer; the receiver answers once they are
-    /// committed, with where each batch is stored. Independent inputs have separate
-    /// refusal boundaries; one capture group (a package, one
-    /// consistent database read) succeeds or fails as a whole. `waits` says
-    /// who waits for the commit, which decides when the index writer's open
-    /// batch commits (docs/architecture.md, index commits).
-    pub fn enqueue_group(
-        &self,
-        mut group: Vec<PreparedBatch>,
-        waits: Waits,
-    ) -> Result<Receiver<Vec<Result<Committed>>>> {
-        let mut snapshot = attachments::Snapshot::default();
-        snapshot.pending(group.iter().flat_map(PreparedBatch::files));
-        for item in &mut group {
-            item.parts = prepare_parts(self, item.batch_mut(), &mut snapshot)?;
-        }
-        drop(snapshot);
-        let (reply, wait) = sync_channel(1);
-        if group.is_empty() {
-            let _ = reply.send(Vec::new());
-            return Ok(wait);
-        }
-        let atomic = is_atomic_capture_group(&group);
-        let replay = group.iter().all(|item| caught_up_input(item.batch()));
-        let position = self.archive.committed_position();
-        let receipts = if group
-            .iter()
-            .all(|item| item.files().is_empty() && item.batch().replays_stored_bytes())
-        {
-            let conn = open_archive_reads(&self.index.location)?;
-            read_replay_receipts(&conn, position.inputs, &group)?
-        } else {
-            None
-        };
-        let job = CaptureJob {
-            units: if atomic || receipts.is_some() {
-                vec![group]
-            } else {
-                group.into_iter().map(|item| vec![item]).collect()
-            },
-            atomic,
-            replay,
-            live: false,
-            reply: CaptureReply::Index {
-                index: self.index.clone(),
-                waits,
-                reply,
-            },
-        };
-        if let Some(stored) = receipts {
-            job.finish(position, stored.into_iter().map(Ok).collect(), None);
-        } else {
-            self.archive.admit(job)?;
-        }
-        Ok(wait)
-    }
-
     /// Tells the index writer that its senders have nothing more on the
     /// way: an open batch commits now instead of waiting for more.
     pub fn nothing_coming(&self) {
@@ -340,35 +134,12 @@ impl WriterSender {
                 batches: vec![parsed],
                 atomic: true,
                 replay: true,
-                held: waits != Waits::Reader,
-                sender_waits: waits == Waits::Sender,
+                waits,
                 reply: Reply::Parse { checkpoint, reply },
-                from_capture: None,
             }))
             .map_err(|_| StoreError::WriterGone)?;
         Ok(wait)
     }
-}
-
-pub(crate) struct CaptureJob {
-    pub(crate) units: Vec<Vec<PreparedBatch>>,
-    pub(crate) atomic: bool,
-    pub(crate) live: bool,
-    replay: bool,
-    reply: CaptureReply,
-}
-
-enum CaptureReply {
-    Nobody {
-        index: Arc<WriterQueue>,
-        report: Arc<Mutex<WriteReport>>,
-    },
-    Archive(SyncSender<Admission>),
-    Index {
-        index: Arc<WriterQueue>,
-        waits: Waits,
-        reply: SyncSender<Vec<Result<Committed>>>,
-    },
 }
 
 /// Who waits for a group's rows to commit in the index.
@@ -384,139 +155,6 @@ pub enum Waits {
     /// Nobody (catch-up): they commit with the batch, and the group is
     /// answered after admission. Catch-up tracks publication on its receipt.
     Nobody,
-}
-
-impl CaptureJob {
-    pub(crate) fn finish(
-        self,
-        position: Position,
-        stored: Vec<Result<StoredInput>>,
-        handoff: Option<&Arc<Handoff>>,
-    ) {
-        let Self {
-            units,
-            atomic,
-            replay,
-            reply,
-            ..
-        } = self;
-        let (index, waits, reply) = match reply {
-            CaptureReply::Archive(reply) => {
-                // Release encodings and in-flight charges before waking the producer.
-                drop(units);
-                let _ = reply.send(ArchiveCommit {
-                    position,
-                    outcome: stored,
-                });
-                return;
-            }
-            CaptureReply::Nobody { index, report } => {
-                for result in &stored {
-                    if let Err(error) = result {
-                        report
-                            .locked()
-                            .errors
-                            .push(polylogue_model::Failure::new("storing input", error));
-                    }
-                }
-                (index, Waits::Nobody, None)
-            }
-            CaptureReply::Index {
-                index,
-                waits,
-                reply,
-            } => (index, waits, Some(reply)),
-        };
-        let mut parsed = Vec::new();
-        let mut positions = Vec::new();
-        // Free the encodings and release each charge exactly once. Only a
-        // successful batch with parse work transfers its charge to the index.
-        for (at, (mut item, receipt)) in units.into_iter().flatten().zip(&stored).enumerate() {
-            if let Ok(receipt) = receipt
-                && !item.parts.is_empty()
-            {
-                let parts = std::mem::take(&mut item.parts);
-                parsed.push(ParsedBatch {
-                    source: item.into_batch().into_parsed(receipt.chain),
-                    parts,
-                });
-                positions.push(at);
-            }
-        }
-        let reply = if let Some(reply) = reply {
-            if stored.iter().all(Result::is_err) {
-                let _ = reply.send(stored_answer(stored, &[], Vec::new(), atomic));
-                return;
-            }
-            Reply::Stored {
-                stored,
-                positions,
-                reply,
-            }
-        } else if parsed.is_empty() {
-            return;
-        } else {
-            Reply::Nobody
-        };
-        let _ = index.send(IndexWriterMessage::Batch(ParsedGroup {
-            batches: parsed,
-            atomic,
-            replay,
-            held: waits != Waits::Reader,
-            sender_waits: waits == Waits::Sender,
-            reply,
-            from_capture: handoff.map(Handoff::sent),
-        }));
-    }
-}
-
-impl WriterSender {
-    /// Stores one import's bytes: a batch with an observation and no parsed
-    /// rows.
-    pub fn store_bytes(&self, file: PreparedBytes, batch: Batch) -> Result<StoredInput> {
-        if file.owner != self.index.location.root
-            || batch.new_blob.is_some()
-            || !batch.blobs.is_empty()
-            || !batch.parse.is_empty()
-            || batch.observation.is_none()
-        {
-            return Err(StoreError::Invalid(
-                "storing bytes takes one private file of this archive and a batch without rows"
-                    .into(),
-            ));
-        }
-        self.store_group(vec![PreparedBatch::new(batch, vec![file])])?
-            .pop()
-            .or_internal("a stored group answered nothing")?
-            .map(|committed| committed.stored)
-    }
-
-    /// Store an unattached body on this archive's inputs writer.
-    pub fn store_blob(&self, file: PreparedBytes) -> Result<BlobHash> {
-        let hash = file.hash();
-        self.archive.store_blobs(vec![file])?;
-        Ok(hash)
-    }
-}
-
-/// A transaction can be visible in SQLite before the writer syncs its log.
-/// Validate every range in one read snapshot covered by the durable position.
-fn read_replay_receipts(
-    conn: &Connection,
-    durable_inputs: u64,
-    group: &[PreparedBatch],
-) -> Result<Option<Vec<StoredInput>>> {
-    let snapshot = conn.unchecked_transaction()?;
-    if crate::source::commit_number(&snapshot, crate::source::ArchiveSchema::Inputs)?
-        > durable_inputs
-    {
-        return Ok(None);
-    }
-    crate::archive::writer::captured::replay_receipts(
-        &snapshot,
-        group.iter().map(|item| item.batch()),
-    )
-    .map(Some)
 }
 
 /// The activity time an observation or a revision states, as SQL over its
@@ -767,60 +405,6 @@ pub(super) fn write_stage_runs(tx: &Connection, runs: &[crate::activity::StageRu
         [],
     )?;
     Ok(())
-}
-
-/// The answer for a batch whose bytes are `stored` and whose rows `error`
-/// lost: a refusal of the rows' content keeps where the bytes are.
-fn rows_refused(stored: &StoredInput, error: StoreError) -> Result<StoredInput> {
-    if polylogue_model::HasCause::cause(&error).recurs() {
-        return Err(StoreError::RowsRefused {
-            stored: stored.clone(),
-            reason: error.to_string(),
-            cause: polylogue_model::HasCause::cause(&error),
-        });
-    }
-    Err(error)
-}
-
-/// Where each batch of a capture group is stored and what its parse
-/// committed, given what became of the parsed rows of the batches at
-/// `positions`. When the rows of an atomic group fail, every batch of the
-/// group answers with the failure.
-pub(super) fn stored_answer(
-    stored: Vec<Result<StoredInput>>,
-    positions: &[usize],
-    rows: Vec<Result<Option<ParseCommitted>>>,
-    atomic: bool,
-) -> Vec<Result<Committed>> {
-    let mut answers: Vec<_> = stored.iter().map(|_| None).collect();
-    if atomic && let Some(at) = rows.iter().position(Result::is_err) {
-        let error = rows.into_iter().nth(at).unwrap().unwrap_err();
-        for answer in answers.iter_mut().skip(1) {
-            *answer = Some(Err(error.for_group_member()));
-        }
-        answers[0] = Some(Err(error));
-    } else {
-        for (position, row) in positions.iter().zip(rows) {
-            answers[*position] = Some(row);
-        }
-    }
-    stored
-        .into_iter()
-        .zip(answers)
-        .map(|(stored, row)| {
-            let stored = stored?;
-            match row {
-                Some(Err(error)) => rows_refused(&stored, error).map(|stored| Committed {
-                    stored,
-                    parse: None,
-                }),
-                answer => Ok(Committed {
-                    stored,
-                    parse: answer.transpose()?.flatten(),
-                }),
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

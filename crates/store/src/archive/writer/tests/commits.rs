@@ -1095,7 +1095,7 @@ fn standalone_bodies_waiting_together_share_one_sync_and_one_identity() {
         let (reply, wait) = sync_channel(1);
         w.writer
             .archive()
-            .send_capture(Capture::Admit(captured::Admission::Blobs(
+            .send_capture(Capture::Admit(captured::Submission::Blobs(
                 vec![body],
                 reply,
             )))

@@ -134,7 +134,7 @@ pub(crate) enum RolloutStep {
 }
 
 struct RolloutReply {
-    receiver: Receiver<polylogue_store::writer::Admission>,
+    receiver: Receiver<polylogue_store::archive::writer::Admission>,
     queued_at: std::time::Instant,
 }
 

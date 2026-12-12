@@ -27,18 +27,17 @@ use crate::source::ArchiveSchema;
 use crate::staging::PreparedBytes;
 use crate::staging::StoredInput;
 use crate::user_writes::{MailRequest, Taken};
-use crate::writer::capture::CaptureJob;
 use crate::{Batch, Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
 use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 pub mod agreement;
 pub(crate) mod captured;
+pub use captured::Admission;
 mod hook_originals;
 pub(crate) use hook_originals::hook_version;
 pub use hook_originals::{
@@ -224,8 +223,7 @@ const CAPTURE_QUEUE: usize = 256;
 type Reply = SyncSender<Result<Committed<Outcome>>>;
 
 enum Capture {
-    Admit(captured::Admission),
-    Taken,
+    Admit(captured::Submission),
     /// Restore previously acquired hook data.
     Commit(Box<Group>, Reply),
     /// Answered once every group sent before it is committed.
@@ -244,7 +242,6 @@ enum Signal {
 
 struct WriterShared {
     capture: Mutex<Option<SyncSender<Capture>>>,
-    handoff: Arc<Handoff>,
     /// Wakes the authored writer; the senders of restored records use it too.
     authored: Mutex<Option<SyncSender<Signal>>>,
     queries: Mutex<Option<SyncSender<Signal>>>,
@@ -339,10 +336,6 @@ impl ArchiveWriter {
         let (authored_tx, authored_rx) = sync_channel(USER_QUEUE);
         let (queries_tx, queries_rx) = sync_channel(USER_QUEUE);
         let shared = Arc::new(WriterShared {
-            handoff: Arc::new(Handoff {
-                wake: capture_tx.clone(),
-                pending: AtomicUsize::new(0),
-            }),
             capture: Mutex::new(Some(capture_tx)),
             authored: Mutex::new(Some(authored_tx)),
             queries: Mutex::new(Some(queries_tx)),
@@ -420,10 +413,6 @@ impl ArchiveSender {
             .map_err(|_| StoreError::WriterGone)
     }
 
-    pub(crate) fn admit(&self, job: CaptureJob) -> Result<()> {
-        self.send_capture(Capture::Admit(captured::Admission::Group(job)))
-    }
-
     /// Store unattached bodies through the same queue as observations.
     pub fn store_blobs(&self, files: Vec<PreparedBytes>) -> Result<()> {
         if files.is_empty() {
@@ -438,7 +427,7 @@ impl ArchiveSender {
             crate::to_i64(file.len(), "blob exceeds archive address space")?;
         }
         let (reply, wait) = sync_channel(1);
-        self.send_capture(Capture::Admit(captured::Admission::Blobs(files, reply)))?;
+        self.send_capture(Capture::Admit(captured::Submission::Blobs(files, reply)))?;
         wait.recv().map_err(|_| StoreError::WriterGone)?
     }
 
@@ -782,27 +771,6 @@ impl Drop for WriterThread {
     }
 }
 
-/// Acknowledgements never take the producer mutex. It can be held by a
-/// sender waiting for room while the inputs writer hands work to the index.
-/// A full queue already wakes the writer to recheck the count.
-pub(crate) struct Handoff {
-    pending: AtomicUsize,
-    wake: SyncSender<Capture>,
-}
-
-impl Handoff {
-    pub(crate) fn sent(self: &Arc<Self>) -> Arc<Self> {
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        Arc::clone(self)
-    }
-
-    pub(crate) fn taken(&self) {
-        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _ = self.wake.try_send(Capture::Taken);
-        }
-    }
-}
-
 impl WriterThread {
     fn run_capture(&mut self, rx: &Receiver<Capture>, mut segments: crate::bytes::SegmentHome) {
         let mut idle = crate::archive::Idle::default();
@@ -817,32 +785,22 @@ impl WriterThread {
                 Capture::Admit(first) => {
                     let mut bytes = first.size();
                     let mut jobs = vec![first];
-                    // A live change or an atomic source closes a pending turn.
-                    // A pure blob put can share a sync but never waits for the index.
-                    while jobs.len() < CAPTURE_QUEUE && bytes < 64 << 20 && !jobs[0].alone() {
-                        let message = match rx.try_recv() {
-                            Ok(message) => message,
-                            Err(_)
-                                if jobs.iter().any(captured::Admission::standalone)
-                                    || self.shared.handoff.pending.load(Ordering::Acquire) == 0 =>
-                            {
-                                break;
-                            }
-                            Err(_) => match rx.recv() {
-                                Ok(message) => message,
-                                Err(_) => break,
-                            },
-                        };
-                        match message {
-                            Capture::Taken => continue,
-                            Capture::Admit(job) if !job.alone() => {
+                    // Share one sync across queued originals and decoded bodies.
+                    // Never wait on a reader or another submission to form a turn.
+                    while jobs.len() < CAPTURE_QUEUE
+                        && bytes < 64 << 20
+                        && !jobs.last().is_some_and(captured::Submission::live)
+                    {
+                        match rx.try_recv() {
+                            Ok(Capture::Admit(job)) => {
                                 bytes = bytes.saturating_add(job.size());
                                 jobs.push(job);
                             }
-                            other => {
+                            Ok(other) => {
                                 next = Some(other);
                                 break;
                             }
+                            Err(_) => break,
                         }
                     }
                     if !self.admit(&mut segments, jobs) {
@@ -853,7 +811,6 @@ impl WriterThread {
                 Capture::Flush(reply) => {
                     let _ = reply.send(());
                 }
-                Capture::Taken => continue,
                 Capture::Stop => return,
             }
             self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);

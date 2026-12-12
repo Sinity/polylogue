@@ -1,4 +1,5 @@
 use super::*;
+use crate::staging::PreparedBatch;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

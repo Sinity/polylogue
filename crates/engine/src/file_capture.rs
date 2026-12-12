@@ -68,7 +68,7 @@ pub(crate) struct CapturedFile {
 
 struct CaptureWrite {
     queued: std::time::Instant,
-    reply: std::sync::mpsc::Receiver<polylogue_store::writer::Admission>,
+    reply: std::sync::mpsc::Receiver<polylogue_store::archive::writer::Admission>,
 }
 
 impl CaptureWrite {

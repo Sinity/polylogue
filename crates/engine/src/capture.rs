@@ -873,7 +873,7 @@ impl Capture {
                     location.stored,
                 );
                 batch.observation = Some(self.config.observation(&path, None));
-                self.writer.send(batch)?;
+                self.writer.archive().observe(batch)?;
                 self.locations.get_mut(&path).expect("known").facts = None;
             }
         }
@@ -1070,7 +1070,7 @@ impl Capture {
             length,
         );
         batch.observation = Some(self.config.observation(path, Some(now)));
-        self.writer.send(batch)?;
+        self.writer.archive().observe(batch)?;
         let known = self.locations.get_mut(path).expect("a tracked location");
         known.facts = Some(now);
         known.unread = None;

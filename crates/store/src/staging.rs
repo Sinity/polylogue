@@ -39,7 +39,6 @@ impl PreparedBody {
             batch,
             files: self.files,
             head: Head::Unspecified,
-            parts: Vec::new(),
         }
     }
 }
@@ -56,7 +55,6 @@ pub struct PreparedBatch {
     batch: Batch,
     files: Vec<PreparedBytes>,
     head: Head,
-    pub(crate) parts: Vec<crate::writer::PreparedPart>,
 }
 
 impl PreparedBatch {
@@ -76,7 +74,6 @@ impl PreparedBatch {
             batch,
             files,
             head: Head::Unspecified,
-            parts: Vec::new(),
         }
     }
 
@@ -109,6 +106,7 @@ impl PreparedBatch {
         &mut self.batch
     }
 
+    #[cfg(test)]
     pub(crate) fn into_batch(self) -> Batch {
         self.batch
     }

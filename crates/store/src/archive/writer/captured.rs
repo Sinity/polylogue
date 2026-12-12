@@ -55,25 +55,92 @@ row! {
     }
 }
 
-pub(super) enum Admission {
-    Group(CaptureJob),
+/// The durable archive position and one answer per original, in submission order.
+pub type Admission = Committed<Vec<Result<StoredInput>>>;
+
+impl ArchiveSender {
+    /// Store one indivisible source unit. No derived writer participates.
+    pub fn admit_group(&self, group: Vec<PreparedBatch>) -> Result<Admission> {
+        self.admit_groups(vec![group])
+    }
+
+    /// Share a commit without sharing the fate of independent source units.
+    pub fn admit_groups(&self, units: Vec<Vec<PreparedBatch>>) -> Result<Admission> {
+        self.enqueue_originals(units, true)?
+            .recv()
+            .map_err(|_| StoreError::WriterGone)
+    }
+
+    /// Queue a path-only observation. A refusal is reported at the next flush.
+    pub fn observe(&self, batch: Batch) -> Result<()> {
+        if batch.observation.is_none()
+            || batch.new_blob.is_some()
+            || !batch.blobs.is_empty()
+            || !batch.parse.is_empty()
+        {
+            return Err(StoreError::invalid(
+                "an observation cannot carry bytes or parsed rows",
+            ));
+        }
+        self.send_capture(Capture::Admit(Submission::Originals {
+            units: vec![vec![PreparedBatch::new(batch, Vec::new())]],
+            live: false,
+            reply: None,
+        }))
+    }
+
+    /// Queue originals without occupying a worker while they commit.
+    /// A live change closes the current turn at its own position.
+    pub fn enqueue_originals(
+        &self,
+        mut units: Vec<Vec<PreparedBatch>>,
+        live: bool,
+    ) -> Result<Receiver<Admission>> {
+        units.retain(|unit| !unit.is_empty());
+        if units
+            .iter()
+            .flatten()
+            .any(|item| !item.batch().parse.is_empty())
+        {
+            return Err(StoreError::internal(
+                "archive admission cannot carry parsed rows",
+            ));
+        }
+        let (reply, wait) = sync_channel(1);
+        if units.is_empty() {
+            let _ = reply.send(Committed {
+                position: self.committed_position(),
+                outcome: Vec::new(),
+            });
+        } else {
+            self.send_capture(Capture::Admit(Submission::Originals {
+                units,
+                live,
+                reply: Some(reply),
+            }))?;
+        }
+        Ok(wait)
+    }
+}
+
+pub(super) enum Submission {
+    Originals {
+        units: Vec<Vec<PreparedBatch>>,
+        live: bool,
+        reply: Option<SyncSender<Admission>>,
+    },
     Blobs(Vec<PreparedBytes>, SyncSender<Result<()>>),
 }
 
-impl Admission {
-    pub(super) fn standalone(&self) -> bool {
-        matches!(self, Self::Blobs(..))
-    }
-
-    pub(super) fn alone(&self) -> bool {
-        matches!(self, Self::Group(job) if job.live || job.atomic)
+impl Submission {
+    pub(super) fn live(&self) -> bool {
+        matches!(self, Self::Originals { live: true, .. })
     }
 
     pub(super) fn size(&self) -> u64 {
         match self {
             Self::Blobs(files, _) => files.iter().map(PreparedBytes::len).sum(),
-            Self::Group(job) => job
-                .units
+            Self::Originals { units, .. } => units
                 .iter()
                 .flatten()
                 .flat_map(PreparedBatch::files)
@@ -98,7 +165,7 @@ struct Unit<'a> {
 }
 
 impl WriterThread {
-    pub(super) fn admit(&self, home: &mut SegmentHome, mut jobs: Vec<Admission>) -> bool {
+    pub(super) fn admit(&self, home: &mut SegmentHome, mut jobs: Vec<Submission>) -> bool {
         let result = self.store(home, &mut jobs);
         let mut running = true;
         let (position, mut receipts, mut failure) = match result {
@@ -126,17 +193,32 @@ impl WriterThread {
                 failure.as_ref().map(StoreError::for_group_member)
             };
             match job {
-                Admission::Blobs(files, reply) => {
+                Submission::Blobs(files, reply) => {
                     drop(files);
                     let _ = reply.send(error.map_or(Ok(()), Err));
                 }
-                Admission::Group(job) => {
-                    let count = job.units.iter().map(Vec::len).sum();
+                Submission::Originals { units, reply, .. } => {
+                    let count = units.iter().map(Vec::len).sum();
                     let stored = match error {
                         Some(error) => errors(count, error),
                         None => receipts.by_ref().take(count).collect(),
                     };
-                    job.finish(position, stored, Some(&self.shared.handoff));
+                    // Release encodings and memory charges before the receipt.
+                    drop(units);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Committed {
+                            position,
+                            outcome: stored,
+                        });
+                    } else {
+                        for result in stored {
+                            if let Err(error) = result {
+                                self.shared.report.locked().errors.push(
+                                    polylogue_model::Failure::new("storing observation", &error),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -146,14 +228,16 @@ impl WriterThread {
     fn store(
         &self,
         home: &mut SegmentHome,
-        jobs: &mut [Admission],
+        jobs: &mut [Submission],
     ) -> Result<Committed<Vec<Result<StoredInput>>>> {
         let mut units = Vec::new();
         let mut standalone = Vec::new();
         for job in jobs {
             match job {
-                Admission::Group(job) => {
-                    for items in &mut job.units {
+                Submission::Originals {
+                    units: submitted, ..
+                } => {
+                    for items in submitted {
                         let agreements = match items
                             .iter()
                             .try_for_each(|item| item.validate(&self.shared.location.root))
@@ -164,7 +248,7 @@ impl WriterThread {
                         units.push(Unit { items, agreements });
                     }
                 }
-                Admission::Blobs(files, _) => standalone.extend(files.iter()),
+                Submission::Blobs(files, _) => standalone.extend(files.iter()),
             }
         }
         let mut work = WriteReport::default();
@@ -270,7 +354,7 @@ impl WriterThread {
                             .filter(|file| added.remove(&file.hash()))
                             .map(PreparedBytes::len)
                             .sum();
-                        work.batches += u64::from(item.parts.is_empty());
+                        work.batches += 1;
                         outcome.push(Ok(stored));
                     }
                 }
@@ -330,6 +414,7 @@ impl WriterThread {
 }
 
 /// Validates the entire group before looking up any chain, as capture does.
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn replay_receipts<'a>(
     conn: &Connection,
     batches: impl Iterator<Item = &'a Batch> + Clone,
@@ -446,7 +531,6 @@ fn store_item(
             b.observation = None;
         }
     }
-    let parsed = !item.parts.is_empty();
     let b = item.batch_mut();
     let latest = latest
         .map(|row| {
@@ -457,7 +541,7 @@ fn store_item(
                 })
         })
         .transpose()?;
-    let (chain, mut rows) = input_rows_at(tx, b, parsed, latest, agreement)?;
+    let (chain, mut rows) = input_rows_at(tx, b, latest, agreement)?;
     let chain = chain.or_invalid("stored bytes produced no chain")?;
     if let (Some(read), Some(blob)) = (&mut rows.capture_read, &mut b.new_blob) {
         read.chunks = std::mem::take(&mut blob.chunks);
@@ -536,7 +620,6 @@ pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64
 fn input_rows_at(
     tx: &Connection,
     b: &Batch,
-    parsed: bool,
     latest: Option<(i64, i64, i64, RevisionKind)>,
     agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, InputRows)> {
@@ -563,12 +646,10 @@ fn input_rows_at(
                         && capture_read.range.length().ok() == Some(blob.size)
                 })
             })
-            || parsed
             || b.observation.is_none()
         {
             return Err(StoreError::Invalid(
-                "a recorded revision observation cannot create source extents or parsed rows"
-                    .into(),
+                "a recorded revision observation cannot create source extents".into(),
             ));
         }
         let length = b.length as i64;
@@ -588,12 +669,7 @@ fn input_rows_at(
     if let Change::Shorter { chain } = b.change {
         // The capture proved every byte the file holds equal to the stored
         // byte at its place; the chain must hold more than that.
-        if b.continues
-            || b.new_blob.is_some()
-            || !b.blobs.is_empty()
-            || parsed
-            || b.observation.is_none()
-        {
+        if b.continues || b.new_blob.is_some() || !b.blobs.is_empty() || b.observation.is_none() {
             return Err(StoreError::Invalid(
                 "a file seen holding a prefix of its chain stores no bytes or rows".into(),
             ));

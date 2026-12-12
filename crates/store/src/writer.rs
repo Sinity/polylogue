@@ -2,14 +2,14 @@
 //! connection to `index.db`, and writes what is parsed from stored bytes in
 //! large transactions: sessions, messages and their versions, blocks, search
 //! entries, tool calls, events and links, together with the parse position
-//! they cover. It never writes `archive.db`, which it reads attached
+//! they cover. It never writes `inputs.db`, which it reads attached
 //! read-only.
 //!
 //! The index follows the archive: it receives only parses of bytes the
 //! archive has already committed. Captured bytes are put
 //! ([`crate::bytes`]) and their rows committed by the archive writer
-//! ([`crate::archive::writer`]) before their parsed rows reach this writer
-//! ([`WriterSender::store_group`] does both in order). A crash between the
+//! ([`crate::archive::writer`]) before their parsed rows reach this writer.
+//! A crash between the
 //! two leaves the index behind its bytes; each chain stays pending from the
 //! state the index stored, and a step planned from any other state is
 //! refused (`rows/state.rs`). What follows from
@@ -72,7 +72,7 @@ pub use batch::{
     InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome, Receipt, WriteReport,
 };
 use capture::ParsedBatch;
-pub use capture::{Admission, Waits};
+pub use capture::Waits;
 use search::*;
 
 enum IndexWriterMessage {
@@ -1069,9 +1069,7 @@ struct OpenBatch {
     held: bool,
     waited_for: bool,
     /// A group in it has a sender that waits for this commit before its
-    /// next group ([`capture::Waits::Sender`]), or brought no rows and is
-    /// answered once the archive is followed after this commit: the batch
-    /// commits once the writer has taken everything that was waiting.
+    /// next group ([`capture::Waits::Sender`]). Commit after draining the queue.
     continues: bool,
     after: AfterCommit,
     owed: Vec<Owed>,
@@ -1195,8 +1193,7 @@ impl IndexWriterThread {
                 // The archive is followed between batches, in a transaction
                 // of its own: inside a batch nothing reads the attached
                 // archive files, whose state the batch would then keep for
-                // its whole length. A group that brought no rows is
-                // answered once this has taken in its archive commit.
+                // its whole length.
                 if let Err(error) = self.follow_archive() {
                     self.report.errors.push(polylogue_model::Failure::new(
                         "following the archive",
@@ -1534,7 +1531,7 @@ impl IndexWriterThread {
                     held_back.push_back(fence);
                     false
                 }
-                IndexWriterMessage::Batch(parsed) if copying && parsed.held => {
+                IndexWriterMessage::Batch(parsed) if copying && parsed.waits != Waits::Reader => {
                     held_back.push_back(IndexWriterMessage::Batch(parsed));
                     false
                 }
@@ -1584,8 +1581,7 @@ impl IndexWriterThread {
                     nothing_coming = true;
                     false
                 }
-                IndexWriterMessage::Batch(mut parsed) => {
-                    parsed.taken();
+                IndexWriterMessage::Batch(parsed) => {
                     for b in &parsed.batches {
                         *rows += weight(b);
                         *bytes += input_bytes(b);
@@ -2298,19 +2294,7 @@ impl IndexWriterThread {
     /// batch is retried alone, so one bad batch costs only itself.
     fn write_group(&mut self, group: Vec<capture::ParsedGroup>) {
         let _doing = crate::activity::doing("writing parsed rows");
-        if group.iter().all(|parsed| parsed.batches.is_empty()) {
-            // Groups that bring no rows are answered once the index has
-            // taken in the archive commit that stored them: after the open
-            // batch, or at once when none is open.
-            if self.batch.is_none()
-                && let Err(error) = self.follow_archive()
-            {
-                self.report.errors.push(polylogue_model::Failure::new(
-                    "following the archive",
-                    &error,
-                ));
-            }
-        } else if let Err(error) = self.begin_batch() {
+        if let Err(error) = self.begin_batch() {
             // Every write below then fails on its own and is answered so.
             crate::log!(error, "writer: opening an index batch: {error}");
         }
@@ -2319,7 +2303,7 @@ impl IndexWriterThread {
                 parsed
                     .batches
                     .iter()
-                    .map(move |batch| (batch, parsed.held, parsed.checkpoint()))
+                    .map(move |batch| (batch, parsed.waits != Waits::Reader, parsed.checkpoint()))
             })
         };
         let replay = group.iter().all(|parsed| parsed.replay)
@@ -2333,9 +2317,7 @@ impl IndexWriterThread {
         // The batches lost by the time each group was written.
         let mut lost_at = Vec::with_capacity(group.len());
         for parsed in &group {
-            if parsed.batches.is_empty() {
-                answers.push(Vec::new());
-            } else if let Some(reports) = &mut together {
+            if let Some(reports) = &mut together {
                 answers.push(
                     parsed
                         .batches
@@ -2349,7 +2331,7 @@ impl IndexWriterThread {
                     parsed
                         .batches
                         .iter()
-                        .map(|batch| (batch, parsed.held, parsed.checkpoint())),
+                        .map(|batch| (batch, parsed.waits != Waits::Reader, parsed.checkpoint())),
                     replay,
                 );
                 answers.push(match answer {
@@ -2369,7 +2351,11 @@ impl IndexWriterThread {
                     .iter()
                     .map(|b| {
                         self.write(
-                            std::iter::once((b, parsed.held, parsed.checkpoint())),
+                            std::iter::once((
+                                b,
+                                parsed.waits != Waits::Reader,
+                                parsed.checkpoint(),
+                            )),
                             parsed.replay && cancellable_catch_up(b),
                         )
                         .map(|mut reports| reports.pop().flatten())
@@ -2398,17 +2384,17 @@ impl IndexWriterThread {
                     }
                 }
             }
-            let mut parsed = parsed;
-            let batches = std::mem::take(&mut parsed.batches);
+            let batches = parsed.batches;
+            let held = parsed.waits != Waits::Reader;
+            let continues = parsed.waits == Waits::Sender;
+            #[cfg(any(test, feature = "fixture"))]
             let atomic = parsed.atomic;
-            let held = parsed.held;
-            let reply = std::mem::replace(&mut parsed.reply, capture::Reply::Nobody);
-            let inputs: Vec<String> = batches.iter().map(|b| b.source.input.id.clone()).collect();
-            // A part that stops before the end of its input's stored
-            // bytes: the input's next part is parsed from the state this
-            // one commits.
-            let brought_rows = !batches.is_empty();
-            let continues = parsed.sender_waits || !brought_rows;
+            #[cfg(any(test, feature = "fixture"))]
+            let inputs: Vec<_> = if matches!(&parsed.reply, capture::Reply::Nobody) {
+                batches.iter().map(|b| b.source.input.id.clone()).collect()
+            } else {
+                Vec::new()
+            };
             let (rows, bytes) = batches.iter().fold((0, 0), |(rows, bytes), b| {
                 (rows + weight(b), bytes + input_bytes(b))
             });
@@ -2423,7 +2409,7 @@ impl IndexWriterThread {
                 open.continues |= continues;
                 open.written = std::time::Instant::now();
             }
-            match reply {
+            match parsed.reply {
                 capture::Reply::Parse { checkpoint, reply } => {
                     let result = answer.pop().expect("one parse unit");
                     let receipt = self
@@ -2431,7 +2417,7 @@ impl IndexWriterThread {
                         .as_ref()
                         .map(|open| open.publisher.receipt.clone());
                     let answer = result.map(|parse| checkpoint.admitted(parse, receipt));
-                    if parsed.sender_waits
+                    if continues
                         && let Ok(next) = &answer
                         && next
                             .receipt()
@@ -2454,6 +2440,7 @@ impl IndexWriterThread {
                         self.published.wake();
                     }
                 }
+                #[cfg(any(test, feature = "fixture"))]
                 capture::Reply::Stored {
                     stored,
                     positions,
@@ -2477,6 +2464,7 @@ impl IndexWriterThread {
                         _ => owed(None),
                     }
                 }
+                #[cfg(any(test, feature = "fixture"))]
                 capture::Reply::Nobody => {
                     for (input, answer) in inputs.iter().zip(answer) {
                         match answer {
@@ -2852,6 +2840,7 @@ impl ParseCommitted {
     }
 }
 
+#[cfg(any(test, feature = "fixture"))]
 /// What the writer acknowledges for one batch of a stored group: where its
 /// bytes are stored and, for a batch with parsed rows, what its parse
 /// committed.
@@ -2907,6 +2896,7 @@ mod tests;
 
 /// Whether a batch only parses bytes stored before: no new bytes and no
 /// new observation, so its rows can be made again from stored bytes.
+#[cfg(any(test, feature = "fixture"))]
 fn caught_up_input(batch: &Batch) -> bool {
     matches!(batch.change, Change::Reparse { .. })
         && batch.new_blob.is_none()

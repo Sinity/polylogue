@@ -258,7 +258,7 @@ impl Drop for Databases {
     }
 }
 
-type Acknowledgment = Receiver<polylogue_store::writer::Admission>;
+type Acknowledgment = Receiver<polylogue_store::archive::writer::Admission>;
 struct InputWriter<'a> {
     archive: &'a Archive,
     writer: &'a polylogue_store::archive::writer::ArchiveSender,
