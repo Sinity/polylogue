@@ -422,7 +422,8 @@ fn refuse_events(_: SseEvent) -> io::Result<bool> {
     ))
 }
 
-/// Reads one reply's frames until its answer.
+/// Reads a reply without sending display acknowledgements.
+#[cfg(test)]
 pub(crate) fn receive(
     input: &mut impl DeadlineRead,
     until: Option<Instant>,
