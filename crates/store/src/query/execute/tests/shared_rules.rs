@@ -34,13 +34,11 @@ fn an_idle_live_root_is_running_in_every_live_read() {
     f.write_session(session, vec![prompt("test:idle", "test:idle-prompt", at)]);
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
-    assert_eq!(
-        r.running_candidates(now).unwrap().at(now)[0].state,
-        live::LiveState::Idle
-    );
-    assert_eq!(r.live_roots().unwrap()[0].session, "test:idle");
-    assert_eq!(r.live_edited_files(now).unwrap()[0].files, ["src/main.rs"]);
-    assert!(r.live_untils(now).unwrap().is_empty());
+    let candidates = r.running_candidates(now).unwrap();
+    assert_eq!(candidates.at(now)[0].state, live::LiveState::Idle);
+    assert_eq!(candidates.roots()[0].session, "test:idle");
+    assert_eq!(candidates.edited_files(now)[0].files, ["src/main.rs"]);
+    assert!(candidates.untils(now).is_empty());
     assert_eq!(
         group_rows(&r, "sessions where running:true | count")[0]["count"],
         1

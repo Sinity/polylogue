@@ -31,6 +31,45 @@ fn deployment(root: &Path, text: &str) {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("polylogue.toml"), text).unwrap();
 }
+
+#[test]
+fn a_configured_state_home_follows_its_archive_unless_the_caller_selects_a_state_home() {
+    let root = tempfile::tempdir().unwrap();
+    deployment(
+        root.path(),
+        "archive = 'main'\nstate_home = 'pending'\n[day]\nzone = 'UTC'\n",
+    );
+    let process = process(root.path());
+    let home = |overrides| loaded(&process, overrides).unwrap().engine.state_dir();
+    let configured_state = root.path().join("config/polylogue/pending/polylogue");
+    assert_eq!(home(Overrides::default()), configured_state);
+
+    let deployed = root.path().join("config/polylogue/main");
+    std::fs::create_dir(&deployed).unwrap();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&deployed, &alias).unwrap();
+    assert_eq!(
+        home(Overrides {
+            archive: Some(alias),
+            ..Overrides::default()
+        }),
+        configured_state
+    );
+
+    let alternate = Overrides {
+        archive: Some("alternate".into()),
+        ..Overrides::default()
+    };
+    assert_ne!(home(alternate.clone()), configured_state);
+    assert_eq!(
+        home(Overrides {
+            state_home: Some("explicit-state".into()),
+            ..alternate
+        }),
+        root.path().join("explicit-state/polylogue")
+    );
+}
+
 #[test]
 fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths() {
     let root = tempfile::tempdir().unwrap();

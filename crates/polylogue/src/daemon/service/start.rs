@@ -311,6 +311,7 @@ pub(crate) fn start_with_prepared_index(
     }));
     let mail = crate::mailbox::dir(&deployment.paths, &archive.root);
     let hosts = crate::hosting::dir(&deployment.paths, &archive.root);
+    let spool = settings.spool_dir(polylogue_sources::hook_spool::ORIGIN);
     let warm = crate::daemon::daemon_cache::DaemonCache::new(&archive, settings.clock.clone());
     let daemon = Arc::new(Daemon {
         clock: settings.clock.clone(),
@@ -318,9 +319,7 @@ pub(crate) fn start_with_prepared_index(
         archive,
         reads,
         requests: Default::default(),
-        callers: crate::hook::open_calls::OpenCalls::new(
-            settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
-        ),
+        callers: crate::hook::open_calls::OpenCalls::new(spool.clone()),
         warm,
         scope: crate::daemon::scope::SharedSessionsByDirectory::default(),
         status_snapshot: Default::default(),
@@ -329,7 +328,7 @@ pub(crate) fn start_with_prepared_index(
         acts: crate::live_acts::LiveActs::new(
             mail,
             hosts,
-            settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
+            spool.clone(),
             polylogue_sources::origin::by_name("codex")
                 .map(|origin| {
                     settings
@@ -451,7 +450,7 @@ pub(crate) fn start_with_prepared_index(
     let daemon = Arc::clone(&runtime.daemon);
     let worker_events = runtime.worker_events.clone();
     let paths = crate::live_events::Paths {
-        spool: settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
+        spool,
         record: settings.captures,
         claude_sessions: runtime.daemon.acts.claude_sessions(),
         codex_socket: runtime.daemon.acts.codex(),

@@ -194,6 +194,7 @@ pub struct Paths {
     pub home: PathBuf,
     pub config: PathBuf,
     pub data: PathBuf,
+    pub state: PathBuf,
     pub cache: PathBuf,
     pub runtime: PathBuf,
 }
@@ -238,24 +239,21 @@ impl Paths {
             home,
             config,
             data,
+            state,
             cache,
             runtime,
         })
     }
-    /// Resolve one declared archive selection from supplied deployment values.
-    pub fn archive(
-        &self,
-        overrides: &Overrides,
-        cwd: &Path,
-        file_archive: Option<&Path>,
-        file_base: &Path,
-    ) -> PathBuf {
-        overrides
-            .archive
-            .as_ref()
-            .map(|path| absolute(path.clone(), cwd))
-            .or_else(|| file_archive.map(|path| absolute(path.into(), file_base)))
-            .unwrap_or_else(|| self.data.join("polylogue"))
+    fn deployment_file(&self) -> PathBuf {
+        self.config.join("polylogue/polylogue.toml")
+    }
+    /// Pending inputs remain under the same path key even while the daemon is stopped.
+    fn archive_state_home(&self, archive: &Path) -> PathBuf {
+        let archive = polylogue_store::Archive::resolved_root(archive);
+        let key = blake3::hash(archive.as_os_str().as_encoded_bytes());
+        self.state
+            .join("polylogue-archives/by-path")
+            .join(key.to_hex().as_str())
     }
     pub fn runtime_dir(&self, archive: &Path) -> PathBuf {
         self.runtime
@@ -397,6 +395,7 @@ struct DeploymentFile {
     /// and its neighbouring files resolve.
     base: PathBuf,
     http: HttpFile,
+    /// A configured or default capture home, if it belongs to the selected archive.
     state_home: Option<PathBuf>,
 }
 /// A client's configuration extended with what only the daemon and the
@@ -425,7 +424,7 @@ impl Overrides {
         self.config_file
             .as_ref()
             .map(|path| absolute(path.clone(), cwd))
-            .unwrap_or_else(|| paths.config.join("polylogue/polylogue.toml"))
+            .unwrap_or_else(|| paths.deployment_file())
     }
 }
 #[derive(Default, Deserialize)]
@@ -556,7 +555,32 @@ impl Client {
             .parent()
             .ok_or_else(|| Error::Invalid("configuration path has no parent".into()))?
             .to_owned();
-        let archive = paths.archive(&overrides, &cwd, file.archive.as_deref(), &base);
+        let deployed_archive = file
+            .archive
+            .map(|path| absolute(path, &base))
+            .unwrap_or_else(|| paths.data.join("polylogue"));
+        let archive = overrides.archive.as_ref().map_or_else(
+            || deployed_archive.clone(),
+            |path| absolute(path.clone(), &cwd),
+        );
+        let state_home = overrides
+            .state_home
+            .as_ref()
+            .map(|path| absolute(path.clone(), &cwd))
+            .or_else(|| {
+                let resolved = polylogue_store::Archive::resolved_root;
+                // A deployment's capture state follows the archive it names.
+                if archive != deployed_archive && resolved(&archive) != resolved(&deployed_archive)
+                {
+                    return None;
+                }
+                file.state_home
+                    .map(|path| absolute(path, &base))
+                    .or_else(|| {
+                        (config_file == absolute(paths.deployment_file(), &cwd))
+                            .then(|| paths.state.clone())
+                    })
+            });
         let mcp_socket = if overrides.archive.is_none() && overrides.config_file.is_none() {
             process
                 .environment
@@ -598,7 +622,7 @@ impl Client {
             mcp_socket,
             mcp_relaunch: crate::mcp::relaunch::Relaunch::from_environment(
                 &process.environment,
-                Vec::new(),
+                &overrides,
             ),
             clock: process.clock.clone(),
             output: process.output,
@@ -614,7 +638,7 @@ impl Client {
                 cwd,
                 base,
                 http: file.http.unwrap_or_default(),
-                state_home: file.state_home,
+                state_home,
             },
         })
     }
@@ -778,9 +802,12 @@ impl Startup {
         };
         let mode_refusal = mode_refusal(&mode_path);
         let standalone = mode_refusal.is_none();
+        let state_root = polylogue_sources::origin::Root::STATE;
+        let state_variable = state_root.env.expect("the state root has a variable");
         let mut tool_dirs: std::collections::BTreeMap<String, PathBuf> =
             polylogue_sources::origin::variable_roots()
                 .into_iter()
+                .filter(|(_, root)| *root != state_root)
                 .filter_map(|(name, _)| {
                     process
                         .environment
@@ -797,22 +824,10 @@ impl Startup {
             let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
             tool_dirs.insert(variable.to_string(), dir);
         }
-        // `--state-home`, then the deployment file's `state_home`, in place
-        // of `$XDG_STATE_HOME`: a deployment's own value beats the session's
-        // variable, and a caller's flag beats both.
-        if let Some(state_home) = overrides
-            .state_home
-            .map(|path| absolute(path, &cwd))
-            .or_else(|| state_home.map(|path| absolute(path, &base)))
-        {
-            tool_dirs.insert(
-                polylogue_sources::origin::Root::STATE
-                    .env
-                    .expect("the state root has a variable")
-                    .to_owned(),
-                state_home,
-            );
-        }
+        tool_dirs.insert(
+            state_variable.to_owned(),
+            state_home.unwrap_or_else(|| client.paths.archive_state_home(&client.archive)),
+        );
         let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
         let prices = read_prices(&base.join("prices.toml"));
         let notification_bus_address = process
@@ -901,6 +916,7 @@ impl Config {
             home: engine.home.clone(),
             config: engine.home.join(".config"),
             data: engine.home.join(".local/share"),
+            state: engine.home.join(".local/state"),
             cache: engine.home.join(".cache"),
             runtime: test_runtime(archive),
         };

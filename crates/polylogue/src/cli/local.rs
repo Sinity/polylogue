@@ -233,12 +233,14 @@ pub fn mcp(
             &client.archive,
         )),
     };
-    let relaunch = crate::mcp::relaunch::Relaunch {
-        arguments: std::env::args_os().skip(1).collect(),
-        #[cfg(not(target_os = "linux"))]
-        scratch: Some(client.paths.runtime_dir(&client.archive)),
-        ..client.mcp_relaunch.clone()
-    };
+    let mut relaunch = client.mcp_relaunch.clone();
+    if relaunch.command.is_none() {
+        relaunch.arguments = std::env::args_os().skip(1).collect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        relaunch.scratch = Some(client.paths.runtime_dir(&client.archive));
+    }
     match crate::mcp::serve_stdio(target, relaunch) {
         Ok(()) => ExitCode::SUCCESS,
         // Standard output carries the MCP protocol, so the failure goes to
@@ -1014,13 +1016,12 @@ pub fn host(
             .map(str::to_owned)
             .map(std::path::PathBuf::from)
     };
-    let (Some(socket), Some(cwd), Some(spool)) = (path("socket"), path("cwd"), path("spool"))
-    else {
+    let (Some(socket), Some(cwd)) = (path("socket"), path("cwd")) else {
         return fail(
             output,
             json,
             polylogue_model::Code::BadRequest,
-            "host takes --socket, --cwd and --spool",
+            "host requires --socket and --cwd",
         );
     };
     let config = crate::hosting::HostConfig {
@@ -1029,7 +1030,7 @@ pub fn host(
         argv,
         cwd,
         socket,
-        spool,
+        spool: path("spool"),
         session_id,
     };
     match crate::hosting::serve(&config) {

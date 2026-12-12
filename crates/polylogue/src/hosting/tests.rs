@@ -69,7 +69,7 @@ fn hosted_statuses_survive_a_failed_spool_and_are_written_once_after_recovery() 
         CLAUDE_AGENT,
         Some("s1"),
     );
-    std::fs::write(&hosting.config.spool, b"blocked").unwrap();
+    std::fs::write(hosting.spool(), b"blocked").unwrap();
     let client = HostedStdio::connect(
         &hosting.config.socket,
         StdioProtocol::ClaudeStreamJson,
@@ -80,16 +80,16 @@ fn hosted_statuses_survive_a_failed_spool_and_are_written_once_after_recovery() 
     wait_until("the permission after failed status writes", || {
         client.request().is_some()
     });
-    assert!(status_lines(&hosting.config.spool).is_empty());
-    std::fs::remove_file(&hosting.config.spool).unwrap();
+    assert!(status_lines(hosting.spool()).is_empty());
+    std::fs::remove_file(hosting.spool()).unwrap();
     client.answer(true, None).unwrap();
     wait_until("the recovered status writes", || {
-        status_lines(&hosting.config.spool)
+        status_lines(hosting.spool())
             .iter()
             .any(|(_, word)| word.as_deref() == Some("idle"))
     });
     hosting.quit(&client);
-    let lines = status_lines(&hosting.config.spool);
+    let lines = status_lines(hosting.spool());
     let words: Vec<_> = lines
         .iter()
         .filter_map(|(_, word)| word.as_deref())
@@ -112,7 +112,7 @@ fn a_host_reports_a_failed_final_spool_flush_after_stopping_its_producers() {
         CLAUDE_AGENT,
         Some("s1"),
     );
-    std::fs::write(&hosting.config.spool, b"blocked").unwrap();
+    std::fs::write(hosting.spool(), b"blocked").unwrap();
     let client = HostedStdio::connect(
         &hosting.config.socket,
         StdioProtocol::ClaudeStreamJson,
@@ -134,7 +134,7 @@ fn a_host_reports_a_failed_final_spool_flush_after_stopping_its_producers() {
         error.to_string().contains("host live event spool drain"),
         "{error}"
     );
-    assert!(status_lines(&hosting.config.spool).is_empty());
+    assert!(status_lines(hosting.spool()).is_empty());
     assert!(!hosting.config.socket.exists());
 }
 
@@ -199,7 +199,7 @@ while [ ! -f "$1.exit" ]; do sleep 0.01; done
         .expect("host final status waited for a descendant's unrelated stdin pipe")
         .unwrap()
         .unwrap();
-    let lines = status_lines(&hosting.config.spool);
+    let lines = status_lines(hosting.spool());
     assert_eq!(
         lines
             .iter()
@@ -221,7 +221,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         argv: vec![],
         cwd: directory.path().into(),
         socket: directory.path().join("host.sock"),
-        spool: directory.path().join("spool"),
+        spool: Some(directory.path().join("spool")),
         session_id: Some("s1".into()),
     };
     let session = SessionId::parse("claude-code:s1").unwrap();
@@ -233,7 +233,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         boot: "synthetic-boot".into(),
         stopping: Arc::new(AtomicBool::new(false)),
     });
-    std::fs::write(&config.spool, b"blocked").unwrap();
+    std::fs::write(config.spool.as_deref().unwrap(), b"blocked").unwrap();
     status_line(
         &mut relay.locked(),
         &config,
@@ -246,10 +246,10 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         let relay = relay.locked();
         relay.stopping.store(true, Ordering::Release);
     }
-    std::fs::remove_file(&config.spool).unwrap();
+    std::fs::remove_file(config.spool.as_deref().unwrap()).unwrap();
     retry_status(&mut relay.locked(), &config);
     assert!(
-        !config.spool.exists(),
+        !config.spool.as_deref().unwrap().exists(),
         "a stopped producer retried after handing over final flush"
     );
     status_line(
@@ -260,7 +260,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         "HostedEnded",
         None,
     );
-    let expected = status_lines(&config.spool);
+    let expected = status_lines(config.spool.as_deref().unwrap());
     assert_eq!(
         expected,
         [
@@ -277,7 +277,7 @@ fn a_stopped_host_appends_neither_late_status_nor_a_late_retry() {
         Some("idle"),
     );
     retry_status(&mut relay.locked(), &config);
-    assert_eq!(status_lines(&config.spool), expected);
+    assert_eq!(status_lines(config.spool.as_deref().unwrap()), expected);
 }
 
 fn wait_until(what: &str, ok: impl Fn() -> bool) {
@@ -420,6 +420,10 @@ struct Hosting {
 }
 
 impl Hosting {
+    fn spool(&self) -> &Path {
+        self.config.spool.as_deref().unwrap()
+    }
+
     fn start(harness: &str, protocol: StdioProtocol, agent: &str, session: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "agent", agent);
@@ -432,7 +436,7 @@ impl Hosting {
             ],
             cwd: dir.path().to_owned(),
             socket: dir.path().join("hosts").join("key.sock"),
-            spool: dir.path().join("spool"),
+            spool: Some(dir.path().join("spool")),
             session_id: session.map(str::to_owned),
         };
         let server = {
@@ -557,7 +561,7 @@ fn finish_prompt(first_succeeds: bool, reattach: bool) {
         "a sent prompt has no drop outcome"
     );
     // The host wrote the session's statuses, then its end, and left.
-    let lines = status_lines(&hosting.config.spool);
+    let lines = status_lines(hosting.spool());
     let words: Vec<&str> = lines.iter().filter_map(|(_, w)| w.as_deref()).collect();
     assert_eq!(
         words,
@@ -724,7 +728,7 @@ fn claude_stream_json_steers_answers_and_interrupts() {
     );
     // The second message starts a second turn only after the first ended.
     wait_until("the first turn's end", || {
-        status_lines(&hosting.config.spool)
+        status_lines(hosting.spool())
             .iter()
             .any(|(_, word)| word.as_deref() == Some("idle"))
     });
@@ -735,7 +739,7 @@ fn claude_stream_json_steers_answers_and_interrupts() {
     client.interrupt().unwrap();
     wait_until("the interrupt", || hosting.log().contains("interrupted"));
     hosting.quit(&client);
-    let lines = status_lines(&hosting.config.spool);
+    let lines = status_lines(hosting.spool());
     let words: Vec<&str> = lines.iter().filter_map(|(_, w)| w.as_deref()).collect();
     assert_eq!(
         words,
@@ -743,7 +747,7 @@ fn claude_stream_json_steers_answers_and_interrupts() {
             "busy", "blocked", "busy", "idle", "busy", "blocked", "busy", "idle"
         ]
     );
-    let rows: Vec<Value> = std::fs::read_dir(hosting.config.spool.join("registry"))
+    let rows: Vec<Value> = std::fs::read_dir(hosting.spool().join("registry"))
         .unwrap()
         .flatten()
         .flat_map(|e| {
@@ -804,7 +808,7 @@ done
     drop(first);
     std::fs::write(hosting.dir.path().join("finish-first"), "").unwrap();
     wait_until("the current permission", || {
-        status_lines(&hosting.config.spool)
+        status_lines(hosting.spool())
             .iter()
             .filter(|(_, word)| word.as_deref() == Some("blocked"))
             .count()

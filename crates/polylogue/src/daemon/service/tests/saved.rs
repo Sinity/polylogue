@@ -204,7 +204,15 @@ fn bare_result_matches_and_quoted_literal_ids_select_the_same_kept_population() 
         panic!("expected a kept result")
     };
     assert_eq!(id, "kept#source.matches-1");
-    let rows = crate::test_answers::ok(query(&d, r#"result:"kept#source.matches-1""#));
+    let rows = crate::test_answers::ok(query(&d, &kept.result));
+    for selection in [
+        format!("{}.rows", kept.result),
+        r#"result:"kept#source.matches-1".rows"#.into(),
+        r#"result:"kept#source.matches-1" | limit 1"#.into(),
+    ] {
+        let selected = crate::test_answers::ok(query(&d, &selection));
+        assert_eq!(selected["rows"], rows["rows"], "{selection}");
+    }
     for selection in [
         format!("{}.matches", kept.result),
         r#"result:"kept#source.matches-1".matches"#.into(),
@@ -216,6 +224,23 @@ fn bare_result_matches_and_quoted_literal_ids_select_the_same_kept_population() 
 }
 
 #[test]
+fn opaque_kept_row_addresses_select_the_stored_ordinal() {
+    let d = test_daemon::start("synthetic prompt");
+    for (id, row) in [
+        ("alpha|beta", "result:alpha|beta-1#0"),
+        ("alpha | limit 2", "result:alpha | limit 2-1#0"),
+        ("left(right", "result:left(right-1#0"),
+        ("left\"right", "result:left\"right-1#0"),
+        ("token#part%23", "result:token%23part%2523-1#0"),
+    ] {
+        let kept = report(save(id, None, "messages").answer(&d.daemon)).saved_rows;
+        assert_eq!(row, format!("{}#0", kept.result));
+        let listing = crate::test_answers::ok(query(&d, row));
+        assert_eq!(listing["references"], json!(["message:claude-code:u1"]));
+    }
+}
+
+#[test]
 fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
     use crate::{test_answers, test_daemon::Call};
     let d = test_daemon::start_with_sources_and_workers(
@@ -223,7 +248,7 @@ fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
         &|home| {
             std::fs::write(
                 home.join(".claude/projects/-p/s2.jsonl"),
-                polylogue_testkit::claude_user("u2", "s2", "Second original message"),
+                polylogue_testkit::claude_user("u2", "s2", &"Second original message. ".repeat(32)),
             )
             .unwrap();
         },
@@ -258,31 +283,81 @@ fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
 
     let named = test_answers::read(read("result:kept-name", 1));
     assert_eq!(named.snapshot.query, whole.snapshot.query);
-    let mut next = named.document.footer.next.unwrap().request;
-    assert_eq!(next.arguments["references"], json!([kept.result]));
-    next.arguments["steps"][0]["budget"] = json!(4_000);
-    let old_query = test_answers::read(read("result:kept-name | limit 2", 1));
-    let old_query_next = old_query.document.footer.next.unwrap().request;
+    let named_row = test_answers::read(read("result:kept-name#1", 1));
+    assert_eq!(named_row.snapshot.query, one.snapshot.query);
+    let transformed = test_answers::read(read("result:kept-name | limit 2", 1));
+    let continuation = transformed.document.footer.next.unwrap().request;
+    let unchanged = test_answers::read(Call::from_request(&continuation).answer(&d.daemon));
+    assert_eq!(unchanged.snapshot.query, transformed.snapshot.query);
 
-    report(
+    let replacement = report(
         save(
             "replacement",
             Some("kept-name"),
-            "messages | sort by id desc | limit 1",
+            "messages | sort by id | limit 1",
         )
         .answer(&d.daemon),
     );
     let current = test_answers::read(read("result:kept-name", 4_000));
+    let latest = test_answers::read(read(&replacement.saved_rows.result, 4_000));
+    assert_eq!(current.snapshot.query, latest.snapshot.query);
     assert_ne!(current.snapshot.query, whole.snapshot.query);
-    let stale = test_answers::refusal(Call::from_request(&old_query_next).answer(&d.daemon));
-    assert_eq!(stale.code.as_deref(), Some("stale_cursor"));
-    let resumed = test_answers::read(Call::from_request(&next).answer(&d.daemon));
-    assert_eq!(resumed.snapshot.query, whole.snapshot.query);
-    let items = serde_json::to_string(&resumed.document.items).unwrap();
+    let items = serde_json::to_string(&current.document.items).unwrap();
     assert!(items.contains("First original message"), "{items}");
-    assert!(items.contains("Second original message"), "{items}");
-    let previous = resumed.document.footer.previous.unwrap().request;
-    assert_eq!(previous.arguments["references"], json!([kept.result]));
+    assert!(!items.contains("Second original message"), "{items}");
+    // The first row still exists with the same key and text.
+    let stale = test_answers::refusal(Call::from_request(&continuation).answer(&d.daemon));
+    assert_eq!(stale.code.as_deref(), Some("stale_cursor"));
+
+    for (first, address, both) in [(named, kept.result, true), (named_row, row, false)] {
+        let mut next = first.document.footer.next.unwrap().request;
+        assert_eq!(next.arguments["references"], json!([address]));
+        next.arguments["steps"][0]["budget"] = json!(4_000);
+        let resumed = test_answers::read(Call::from_request(&next).answer(&d.daemon));
+        assert_eq!(resumed.snapshot.query, first.snapshot.query);
+        let items = serde_json::to_string(&resumed.document.items).unwrap();
+        assert_eq!(items.contains("First original message"), both, "{items}");
+        assert!(items.contains("Second original message"), "{items}");
+        let previous = resumed.document.footer.previous.unwrap().request;
+        assert_eq!(previous.arguments["references"], json!([address]));
+        let back = test_answers::read(Call::from_request(&previous).answer(&d.daemon));
+        assert_eq!(back.snapshot.query, first.snapshot.query);
+        assert_eq!(back.document.items, first.document.items);
+    }
+}
+
+#[test]
+fn kept_read_rejects_an_unbound_old_cursor_and_changed_arguments() {
+    use crate::{test_answers, test_daemon::Call};
+    use polylogue_model::read::{CursorSeal, PageCursor};
+
+    let d = test_daemon::start("A synthetic message with enough text to page.");
+    report(save("original", Some("kept-name"), "messages").answer(&d.daemon));
+    let first = Call::new(
+        "rows",
+        json!({"selection":"result:kept-name | limit 1","steps":[{"verb":"read","budget":1}]}),
+    );
+    let page = test_answers::read(first.answer(&d.daemon));
+    let next = page.document.footer.next.unwrap().request;
+    let mut wrong = next.clone();
+    wrong.arguments["steps"][0]["view"] = json!("dialogue");
+    let failure = test_answers::refusal(Call::from_request(&wrong).answer(&d.daemon));
+    assert_eq!(failure.code.as_deref(), Some("invalid_query"));
+
+    // Previous builds sealed ordinary row pages with no result identity.
+    let reader = d.daemon.reads.reader().unwrap();
+    let seal = CursorSeal {
+        key: reader.cursor_key().unwrap(),
+        index_instance: reader.read_position().unwrap().index_instance,
+    };
+    drop(reader);
+    let mut old = next;
+    let cursor = &mut old.arguments["steps"][0]["cursor"];
+    let mut opened = PageCursor::open(cursor.as_str().unwrap(), &seal).unwrap();
+    opened.versions = PageCursor::version(&[]);
+    *cursor = json!(opened.seal(&seal));
+    let failure = test_answers::refusal(Call::from_request(&old).answer(&d.daemon));
+    assert_eq!(failure.code.as_deref(), Some("stale_cursor"));
 }
 
 #[test]

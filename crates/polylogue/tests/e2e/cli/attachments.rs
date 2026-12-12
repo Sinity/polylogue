@@ -238,8 +238,7 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
         assert_eq!(blob_records[0].size, SECRET.len() as u64);
 
         let receiving_root = fixture._dir.path().join("receiving-archive");
-        let receiver =
-            crate::Fixture::new(&receiving_root, &fixture.home, &fixture.config).with_own_state();
+        let receiver = crate::Fixture::new(&receiving_root, &fixture.home, &fixture.config);
         let receiving_daemon = start_daemon(&receiver);
         let imported = cli(
             &receiver,
@@ -333,8 +332,7 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
                 writeln!(claims).unwrap();
             }
             let separate_root = fixture._dir.path().join("archive-with-claims-only");
-            let separate = crate::Fixture::new(&separate_root, &fixture.home, &fixture.config)
-                .with_own_state();
+            let separate = crate::Fixture::new(&separate_root, &fixture.home, &fixture.config);
             let _separate_daemon = start_daemon(&separate);
             for path in [files_only, claims_only] {
                 let report = cli(&separate, &["--json", "import", path.to_str().unwrap()]);

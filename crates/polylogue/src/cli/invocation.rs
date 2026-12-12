@@ -117,7 +117,7 @@ pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 13] = [
     GlobalOption {
         name: "state-home",
         value: Some("DIR"),
-        help: "Directory holding Polylogue's state directory (spools, collector state), in place of $XDG_STATE_HOME",
+        help: "Use DIR/polylogue for the selected archive's spools and collector state",
         owner: Owner::Deployment(Deployment::StateHome),
     },
 ];

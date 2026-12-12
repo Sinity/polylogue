@@ -7,7 +7,7 @@ pub use error::Error;
 use operation::Context;
 use polylogue_model::Reason;
 use polylogue_model::bundle::ReadSnapshot;
-use polylogue_model::{MessageId, missing::Missing, read::*};
+use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
 use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{
@@ -80,6 +80,37 @@ pub struct FixedRun {
 }
 
 impl ReadRequest {
+    /// A result address selects its stored rows. Only the name can move,
+    /// and the plan already resolved it on the reader that visits those rows.
+    fn pinned_result(&self, selected: &rows::Rows<'_>) -> Option<ReadRequest> {
+        let [Reference::Result { id, row }] = self.references.as_deref()? else {
+            return None;
+        };
+        let rows::Rows::Selection(selection) = selected else {
+            return None;
+        };
+        let id = selection
+            .question()?
+            .bindings()
+            .saved_result_names
+            .get(id)?;
+        let reference = Reference::Result {
+            id: id.clone(),
+            row: *row,
+        };
+        let mut pinned = self.clone();
+        pinned.target = reference.selection_text();
+        pinned.references = Some(vec![reference]);
+        Some(pinned)
+    }
+
+    fn row_digest(&self) -> String {
+        match &self.fixed_run {
+            Some(run) => options_digest(&(&self.options, self.format, &run.id)),
+            None => options_digest(&(&self.options, self.format, &self.references)),
+        }
+    }
+
     /// The first page of `target` read with `options`, as JSON; `--from
     /// seen` starts where this reader stopped.
     pub fn new(target: impl Into<String>, options: ReadOptions) -> Self {
@@ -310,7 +341,6 @@ struct ResolvedRead {
     references: Option<Vec<polylogue_model::Reference>>,
     accepted_question: Option<polylogue_model::query_objects::RerunBinding>,
     fixed_identity: Option<query_language::identity::QueryId>,
-    digest: String,
 }
 
 fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error> {
@@ -335,10 +365,6 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
     }
     Ok((
         ResolvedRead {
-            digest: match &request.fixed_run {
-                Some(run) => options_digest(&(options, format, &run.id)),
-                None => options_digest(&(options, format, &request.references)),
-            },
             fixed_identity: request.fixed_run.as_ref().map(|run| run.identity),
             references: request.references.clone(),
             accepted_question: request.accepted_question.clone(),
@@ -430,6 +456,25 @@ struct CompiledTarget<'a> {
     history: Option<&'a saved_query::SavedQuery>,
 }
 
+impl CompiledTarget<'_> {
+    fn page_version(&self) -> Result<polylogue_model::BlobHash, Error> {
+        // History already includes the bound query ID. Other queries over
+        // kept rows must witness their result bindings even if the new
+        // population has exactly the same row keys as the old one.
+        if let Some(history) = self.history {
+            return history.version();
+        }
+        if self
+            .selection
+            .question()
+            .is_none_or(|plan| plan.bindings().saved_results.is_empty())
+        {
+            return Ok(PageCursor::version(&[]));
+        }
+        Ok(polylogue_model::BlobHash(self.selection.query_id().0))
+    }
+}
+
 fn prepared<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
@@ -469,7 +514,11 @@ fn prepared<T>(
                 (ReadSelection::Fixed(&fixed), None)
             }
             _ => {
-                query = reader.prepare_selection(&reading.target, &compile.options)?;
+                query = match reading.references.as_deref() {
+                    Some([reference @ Reference::Result { .. }]) => reader
+                        .prepare_query_selection(&reference.selection_text(), &compile.options)?,
+                    _ => reader.prepare_selection(&reading.target, &compile.options)?,
+                };
                 let similarity = query.ranking(reader, Some(compile.near))?;
                 (
                     ReadSelection::Query {
@@ -1093,10 +1142,7 @@ pub fn page(
                             ReadFraming::Query {
                                 query_id: compiled.selection.query_id(),
                             },
-                            compiled.history.map_or_else(
-                                || Ok(PageCursor::version(&[])),
-                                |history| history.version(),
-                            )?,
+                            compiled.page_version()?,
                             near,
                             None,
                             ReadFooter::default(),
@@ -1186,54 +1232,11 @@ fn rows_page(
     mut footer: ReadFooter,
 ) -> Result<ReadPage, Error> {
     let key = cursor_seal(reader)?;
-    let query = match selected {
-        rows::Rows::Selection(selection) | rows::Rows::SavedQuery(selection, _) => {
-            selection.question()
-        }
-        rows::Rows::Object(..) => None,
-    };
-    let kept = query.and_then(|plan| match &plan.expanded_query().query().source {
-        query_language::ast::Source::Result { reference, .. } => Some((plan.query_id(), reference)),
-        _ => None,
-    });
-    // A named result may move. Ready calls for a direct address carry the
-    // immutable result ID accepted by this read, including the row ordinal.
-    let exact = match (kept, request.references.as_deref()) {
-        (Some((_, reference)), Some([polylogue_model::Reference::Result { row, .. }])) => {
-            let reference = polylogue_model::Reference::Result {
-                id: reference
-                    .strip_prefix("result:")
-                    .unwrap_or(reference)
-                    .to_owned(),
-                row: *row,
-            };
-            let mut exact = request.clone();
-            exact.target = reference.selection_text();
-            exact.references = Some(vec![reference]);
-            Some(exact)
-        }
-        _ => None,
-    };
-    let next_request = exact.as_ref().unwrap_or(request);
-    let digest = exact.as_ref().map_or_else(
-        || reading.digest.clone(),
-        |exact| options_digest(&(&reading.options, reading.format, &exact.references)),
-    );
-    let target = if reading
-        .references
-        .as_ref()
-        .is_some_and(|refs| refs.len() > 1)
-    {
+    let digest = request.row_digest();
+    let target = if matches!(request.references.as_deref(), Some([_, _, ..])) {
         &snapshot.query
     } else {
-        &next_request.target
-    };
-    let versions = if let Some((query_id, _)) = kept {
-        polylogue_model::BlobHash::of(
-            &serde_json::to_vec(&(versions, query_id)).map_err(Error::internal)?,
-        )
-    } else {
-        versions
+        &reading.target
     };
     let opened = request
         .cursor
@@ -1241,13 +1244,9 @@ fn rows_page(
         .map(|text| {
             let opened = PageCursor::open(text, &key).map_err(cursor_failure)?;
             opened.check(target, &digest).map_err(cursor_failure)?;
-            if (kept.is_some()
-                || matches!(selected, rows::Rows::Object(..))
-                || selected.history().is_some())
-                && opened.rewritten(&versions)
-            {
+            if opened.rewritten(&versions) {
                 return Err(Error::stale_cursor(
-                    "the stored record changed since this page was issued",
+                    "the stored record or result binding changed since this page was issued",
                 ));
             }
             if opened.direction == ReadDirection::Past {
@@ -1366,6 +1365,11 @@ fn rows_page(
     let first_row = backwards
         .then(|| pager.first_position().map(|place| place.selection.row))
         .flatten();
+    let pinned = request.pinned_result(selected);
+    let (request, target, digest) = match &pinned {
+        Some(exact) => (exact, &exact.target, exact.row_digest()),
+        None => (request, target, digest),
+    };
     let continue_at = |place: &ItemPlace, direction| -> Result<ReadyCall, PageError> {
         let row = keys.keys.get(&place.selection.row).cloned();
         let mut place = *place;
@@ -1383,13 +1387,8 @@ fn rows_page(
             },
             direction,
         };
-        next_call(
-            services,
-            next_request,
-            cursor.seal(&key),
-            deadline(operation),
-        )
-        .map_err(|e| PageError::Serialization(e.to_string()))
+        next_call(services, request, cursor.seal(&key), deadline(operation))
+            .map_err(|e| PageError::Serialization(e.to_string()))
     };
     let mut document = pager
         .finish_with(|position| {

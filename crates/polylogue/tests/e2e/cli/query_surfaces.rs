@@ -18,7 +18,7 @@ impl Mcp {
         Self::start_command(env.command())
     }
 
-    pub(super) fn start_command(mut command: Command) -> Self {
+    pub(super) fn spawn(mut command: Command) -> Self {
         command
             .arg("mcp")
             .stdin(Stdio::piped())
@@ -27,12 +27,16 @@ impl Mcp {
         let mut process = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
         let input = process.0.stdin.take().unwrap();
         let output = BufReader::new(process.0.stdout.take().unwrap());
-        let mut mcp = Self {
+        Self {
             _process: process,
             input,
             output,
             next: 0,
-        };
+        }
+    }
+
+    pub(super) fn start_command(command: Command) -> Self {
+        let mut mcp = Self::spawn(command);
         let initialized = mcp.request(
             "initialize",
             json!({
