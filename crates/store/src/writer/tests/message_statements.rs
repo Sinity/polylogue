@@ -262,6 +262,27 @@ fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
             ..
         } if session == &native("branch")
     ));
+    // A fresh copy of the branch beats its original on credit only.
+    // The original conversation still owns the node and supplies model.
+    let mut copy = reading("another-branch", "branch", 3_000, 65, None);
+    w.store_reading(copy.clone(), Some(&[b'x'; 100])).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    {
+        let current = pool.reader().unwrap();
+        assert_eq!(shown(&current, "original").as_deref(), Some("source-model"));
+        assert_eq!(
+            provenance(&current),
+            [json!({
+                "input":"another-branch", "source_start":65, "source_length":5, "model_source":"original-capture"
+            })]
+        );
+    }
+    copy.parse[0].output.messages.clear();
+    replace(&w, copy);
+    assert_eq!(
+        provenance(&pool.reader().unwrap()).as_slice(),
+        std::slice::from_ref(&branch_credit)
+    );
     let mut branch_without_shared = first;
     branch_without_shared.parse[0].output.messages.clear();
     replace(&w, branch_without_shared);
@@ -1566,6 +1587,7 @@ fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_ch
         );
         for row in &mut read.parse[0].output.messages {
             row.end = row.offset + if input == "a" { 3 } else { 5 };
+            row.response = Some(format!("{input}-{}", row.message.id));
         }
         read
     };
@@ -1595,6 +1617,183 @@ fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_ch
                 json!({"id":"claude-code:y","input":"a","source_start":20,"source_length":3,
                     "other_start":10,"other_length":5,"separate_holds":1}),
             ]
+        );
+
+        assert!(
+            rows(
+                &w,
+                "SELECT 1 FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+             WHERE p.response_key IS NOT (i.id || '-' || p.message_id)"
+            )
+            .is_empty()
+        );
+
+        // The latest chain of the same input supersedes its order
+        // vote. Treating it as an independent repeat would keep y first.
+        let mut rewrite = reading(&earlier, ["x", "y"]);
+        rewrite.change = Change::Rewritten;
+        w.store_reading(rewrite, Some(&[b'w'; 100])).unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(texts(&w), ["x", "y"]);
+        assert_eq!(rows(&w, STATEMENTS).len(), 6);
+    }
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_failed_publication_restores_the_carrier_and_its_alternate_holds() {
+    use crate::fault::{self, Action};
+    let w = test_archive();
+    w.store_reading(stating("z", Route::Live, with_call()), Some(&SOURCE_RECORD))
+        .unwrap();
+    let next = w
+        .commit_source(stating("a", Route::Live, with_call()), &SOURCE_RECORD)
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let before = rows(&w, SHOWN);
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    w.writer.send(next.clone()).unwrap();
+    let report = w.writer.flush_rows().unwrap();
+    fault::clear();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(rows(&w, SHOWN), before);
+    assert!(rows(&w, BESIDE).is_empty());
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+    w.writer.send(next).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(rows(&w, BESIDE).len(), before.len());
+    assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+}
+
+/// Force the ordinary whole-session reducer on the reference index even
+/// when only exact copies were added. Compare normalized rows, including
+/// claim coordinates, text custody, event placement, calls and summaries.
+#[test]
+fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_reopen() {
+    let earliest = ["a", "b", "c", "d", "e", "f"]
+        .into_iter()
+        .min_by_key(|name| *blake3::hash(name.as_bytes()).as_bytes())
+        .unwrap();
+    let earlier = input_sorting_before(earliest, "z");
+    let source = |input: &str, shift: u64| {
+        let mut messages = with_call();
+        let mut second = said("b", "second", 1_000);
+        second.parent = Some(MessageId::parse("claude-code:a").unwrap());
+        messages.insert(1, second);
+        if input == earlier {
+            messages.swap(0, 1);
+        }
+        let mut read = stating(input, Route::Live, messages);
+        for row in &mut read.parse[0].output.messages {
+            row.offset += shift;
+            row.end = row.offset + 3;
+        }
+        read.parse[0].output.events.push(
+            Event {
+                session: Some(sid("s")),
+                kind: "marker".into(),
+                at: None,
+                at_quality: polylogue_model::TimeQuality::Unknown,
+                at_precision: None,
+                at_until: None,
+                after: Some(MessageId::parse("claude-code:a").unwrap()),
+                range: None,
+                data: Json::Null,
+            }
+            .into(),
+        );
+        read
+    };
+    let mut incremental = test_archive();
+    let reference = test_archive();
+    let check = |w: &TestArchive| {
+        super::recompute::settled(w);
+        super::recompute::settled(&reference);
+        assert_eq!(super::arrival_orders::differences(w, &reference), "");
+        assert_eq!(
+            super::reparse::text_custody(w),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+    };
+    for (n, inputs) in [
+        vec!["f"],
+        vec!["e", "d"],
+        vec!["c", "b"],
+        vec!["a", &earlier],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (w, whole) in [(&incremental, false), (&reference, true)] {
+            let parts: Vec<_> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| {
+                    w.commit_source(source(input, (2 * n + i) as u64), &SOURCE_RECORD)
+                        .unwrap()
+                })
+                .collect();
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+            let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+            crate::source::attach(
+                &index,
+                &w.archive.paths,
+                &[crate::source::ArchiveSchema::Inputs],
+            )
+            .unwrap();
+            let tx = index
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let mut pending = crate::writer::rows::Pending::default();
+            if whole {
+                pending.names.compose_whole(&tx, "claude-code:s").unwrap();
+            }
+            for part in parts {
+                write_test_rows_as_a_unit(
+                    &tx,
+                    &part,
+                    &part.parse[0],
+                    1,
+                    100 + n as i64,
+                    Some(&mut pending),
+                )
+                .unwrap();
+            }
+            pending
+                .finish(
+                    &tx,
+                    polylogue_model::Catalog::builtin(),
+                    &mut Default::default(),
+                    &Default::default(),
+                )
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        check(&incremental);
+        if n == 1 {
+            incremental.writer.stop();
+            incremental.writer = Writer::start(&incremental.archive).unwrap();
+        }
+    }
+    assert_eq!(&texts(&incremental)[..2], ["second", "first"]);
+    for (remove, winner) in [("a", "b"), (&earlier, "b"), ("b", "c")] {
+        for w in [&incremental, &reference] {
+            replace(w, stating(remove, Route::Live, Vec::new()));
+        }
+        check(&incremental);
+        assert_eq!(
+            rows(
+                &incremental,
+                "SELECT DISTINCT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk"
+            ),
+            [json!({"id":winner})]
         );
     }
 }

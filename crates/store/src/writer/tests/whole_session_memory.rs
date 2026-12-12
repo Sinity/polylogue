@@ -82,7 +82,7 @@ static ALLOCATOR: Counting = Counting;
 /// frees during the window (a lookup table merged between batches, a
 /// buffer of earlier work) then lowers the floor instead of hiding the
 /// window's own growth.
-fn peak_growth(work: impl FnOnce()) -> isize {
+pub(super) fn peak_growth(work: impl FnOnce()) -> isize {
     let start = LIVE.load(Ordering::Relaxed);
     LOW.store(start, Ordering::Relaxed);
     RISE.store(0, Ordering::Relaxed);

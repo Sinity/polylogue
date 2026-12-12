@@ -428,6 +428,7 @@ impl<'c> CompositionWork<'_, 'c> {
             sessions,
             whole,
             messages,
+            repeats,
             message_facts,
             events,
             newly_stated,
@@ -521,6 +522,16 @@ impl<'c> CompositionWork<'_, 'c> {
                 }
             }
             std::mem::swap(&mut pending, &mut self.displaced);
+        }
+        // A repeated source was reduced in its savepoint. Dependencies
+        // can still require a full reduction above. In either case settle
+        // events, calls and summaries just once at the published cut.
+        for (id, (pk, session_pk)) in repeats {
+            if !composed.contains(&id) {
+                self.composed += 1;
+                self.context.changes.message(tx, pk)?;
+                self.compose_dependents(pk, &id, session_pk)?;
+            }
         }
         self.pair_calls(calls)?;
         self.compose_events(event_groups, events, &whole_sessions)?;

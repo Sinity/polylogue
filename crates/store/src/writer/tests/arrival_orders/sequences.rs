@@ -2121,7 +2121,11 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
             input,
             Route::Export,
             0,
-            vec![row(5, text_message("shared", "s", Role::User, input, None))],
+            vec![
+                row(5, text_message("shared", "s", Role::User, input, None)),
+                // Activity must move credit for identical versions too.
+                row(10, text_message("copy", "s", Role::User, "same", None)),
+            ],
             &["s"],
         );
         read.input.id = BlobHash::of(&bytes(input, 0)).to_string();
@@ -2149,13 +2153,13 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
         .unwrap();
     let check = |w: &TestArchive, expected: &str| {
         flushed(w);
-        assert_eq!(texts(w, "s"), [expected]);
+        assert_eq!(texts(w, "s"), [expected, "same"]);
         assert_eq!(
             query(
                 w,
                 "SELECT k.id FROM message m JOIN input_key k ON k.pk=m.input_pk"
             ),
-            [json!({"id":BlobHash::of(&bytes(expected, 0)).to_string()})]
+            vec![json!({"id":BlobHash::of(&bytes(expected, 0)).to_string()}); 2]
         );
     };
     check(&w, "second");
