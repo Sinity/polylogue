@@ -135,6 +135,8 @@ A stopped read names the stage that ran out and reports elapsed time for the nam
 
 When a finite paged read takes a second or more to prepare a successful reply, the daemon writes a slow read record to its journal and recent log (`polylogue status --log`). The record gives the operation, request identifier or a short hash of a caller-supplied identifier, whether the reply was degraded, daemon preparation time, SQLite steps and up to eight of the longest named stages. Checkout includes taking a reader and opening its connection. Opening the snapshot is measured at its first use. Query history acknowledgements include waiting for the query writer to accept and commit the record. The time ends before encoding and sending the reply. SQLite steps count virtual machine work. Stage times include any waits within the stage and do not identify their cause.
 
+For a session page, the stages distinguish resolving the read, composing its session parts, selecting the message window and page positions, preparing the header, laying out page entries, and checking archive coverage for the reply.
+
 ### The daemon's states
 
 | Daemon | Command line |
