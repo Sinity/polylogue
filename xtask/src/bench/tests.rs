@@ -1422,6 +1422,32 @@ fn the_measured_unit_takes_its_priority_from_arguments() {
 }
 
 #[test]
+fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() {
+    let poll = |seconds, missing: Value| {
+        observation(
+            seconds,
+            json!({
+                "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
+                "store":{"search_pending":0}, "missing":missing,
+            }),
+            &[],
+            &[],
+        )
+    };
+    let observations = [
+        poll(10.0, json!([{"kind":"files_not_read"}])),
+        poll(20.0, json!([{"kind":"session_details"}])),
+        poll(30.0, json!([])),
+        poll(40.0, json!([])),
+    ];
+    let times = cold::milestones(&observations, Some(0.0));
+    assert_eq!(times.parsed, Some(20.0));
+    assert_eq!(times.search_complete, Some(20.0));
+    assert_eq!(times.summaries_complete, Some(30.0));
+    assert_eq!(times.converged, Some(30.0));
+}
+
+#[test]
 fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
     let mut checking = status(false, "complete", "complete", "complete", 0);
     checking["missing"] = json!([{"kind": "folders_being_checked"}]);

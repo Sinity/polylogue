@@ -2,8 +2,8 @@
 //! from nothing.
 //!
 //! Each run reflinks the sample's home and exports into a run directory (so
-//! the daemon may write into its home without changing the sample), starts the daemon on a fresh
-//! archive in a transient unit under the run's memory limit and CPU set,
+//! the daemon may write into its home without changing the sample), starts
+//! the daemon on a fresh archive in a transient unit with the requested limits,
 //! offers the exports in order, and polls every `--poll-seconds`:
 //! `status --details`, the session count per origin, and each origin's most
 //! recently active session. The run ends when status shows the archive
@@ -322,7 +322,11 @@ impl Judged<'_> {
 
     /// Parsing settles independently of search and session details.
     pub fn parsed(&self) -> bool {
-        let initial_scan_ended = self.walked || self.status["caught_up"] == true;
+        // Replaying stored originals never scans source folders. Waiting
+        // for caught_up there would fold all summary time into parsing.
+        let initial_scan_ended = self.walked
+            || self.status["caught_up"] == true
+            || self.status["sources"]["watching"] == false;
         if self.legacy() {
             return initial_scan_ended && self.fresh("parsing");
         }
