@@ -45,7 +45,10 @@ fn owner_pools_share_scope_across_a_replacement_but_local_observation_is_separat
     let prepared = fresh.scope_token();
     drop(lock);
     assert!(matches!(first_pool.reader(), Err(StoreError::Stopped)));
-    assert!(matches!(second_pool.scope_token(), Err(StoreError::Stopped)));
+    assert!(matches!(
+        second_pool.scope_token(),
+        Err(StoreError::Stopped)
+    ));
     assert!(matches!(
         fresh.query("SELECT 1", &[]),
         Err(StoreError::Stopped)
