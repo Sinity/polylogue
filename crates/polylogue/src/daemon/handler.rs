@@ -460,13 +460,16 @@ pub(crate) fn answer(
         Err(failure) => (failure.answer(), None),
     };
     // A deadline or a revoked scope can replace a prepared page with a refusal.
-    let delivered = answer.value().is_some();
+    let carries_value = answer.value().is_some();
     if let Err(error) = output.answer(answer, inside) {
         log_unsent(request, &error);
-    } else if delivered {
-        return progress.into_inner();
+        return Default::default();
     }
-    Default::default()
+    let mut progress = progress.into_inner();
+    if !carries_value {
+        progress.retain_emitted();
+    }
+    progress
 }
 
 fn log_unsent(request: &RunnableRequest, error: &std::io::Error) {

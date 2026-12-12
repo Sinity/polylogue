@@ -226,7 +226,10 @@ pub(crate) fn page(mut request: ReadRequest, call: &Call<'_>) -> Result<Answer<R
             polylogue_store::user_writes::new_request_id(),
             polylogue_model::user::UserWrite::MarkSeen { marks },
         );
-        call.progress.borrow_mut().0.push((call.step_index, write));
+        call.progress
+            .borrow_mut()
+            .candidates
+            .push((call.step_index, write));
     }
     let pending = page.snapshot.missing.clone();
     let missing = page.snapshot.incomplete.clone();
@@ -263,9 +266,22 @@ pub(crate) fn page(mut request: ReadRequest, call: &Call<'_>) -> Result<Answer<R
 /// Prepared at the page snapshot. Only the connection that delivered this
 /// reply can consume a candidate, once. Closing it drops everything left.
 #[derive(Default)]
-pub(crate) struct Progress(Vec<(usize, polylogue_model::user::UserRequest)>);
+pub(crate) struct Progress {
+    candidates: Vec<(usize, polylogue_model::user::UserRequest)>,
+    emitted: usize,
+}
 
 impl Progress {
+    /// All candidates prepared so far belong to reports the stream accepted.
+    pub(crate) fn reports_emitted(&mut self) {
+        self.emitted = self.candidates.len();
+    }
+
+    /// A final refusal carries no page, but earlier reports can still be acknowledged.
+    pub(crate) fn retain_emitted(&mut self) {
+        self.candidates.truncate(self.emitted);
+    }
+
     pub(crate) fn acknowledge(
         &mut self,
         daemon: &Daemon,
@@ -273,10 +289,13 @@ impl Progress {
     ) {
         use crate::protocol::wire::Displayed;
         use polylogue_store::writer::SubmitOutcome;
-        for (_, request) in self.0.extract_if(.., |(index, _)| match displayed {
-            Displayed::Answer => true,
-            Displayed::Step(step) => *index == step,
-        }) {
+        for (_, request) in self
+            .candidates
+            .extract_if(.., |(index, _)| match displayed {
+                Displayed::Answer => true,
+                Displayed::Step(step) => *index == step,
+            })
+        {
             match daemon.writer().archive().try_submit(request) {
                 // The writer owns the commit and reports failures.
                 Ok(SubmitOutcome::Committing(_)) => {}
