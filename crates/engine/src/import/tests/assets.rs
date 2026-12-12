@@ -43,7 +43,16 @@ fn admitted_package_resolves_sidecars_in_an_already_caught_up_index() {
     engine.run_until_idle().unwrap();
 
     let mut accepted = engine
-        .admit_import(&[package("second", "named.png")], &ImportOptions::default())
+        .file_import()
+        .admit(
+            &[package("second", "named.png")],
+            &ImportOptions::default(),
+            || Ok(()),
+            |group| {
+                engine.received_files(group);
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(
         accepted
@@ -73,7 +82,7 @@ fn admitted_package_resolves_sidecars_in_an_already_caught_up_index() {
         .drive_catch_up(
             &mut work,
             Some(Instant::now() + Duration::from_secs(10)),
-            |engine| engine.catch_up.caught_up(through),
+            |engine| Ok(engine.catch_up.caught_up(through)),
         )
         .unwrap();
     engine.flush(&mut work).unwrap();

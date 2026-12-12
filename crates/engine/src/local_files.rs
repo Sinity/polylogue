@@ -277,8 +277,7 @@ impl<'a> Collector<'a> {
             Change::First,
             prepared.len(),
         );
-        batch.observation = Some(crate::capture::observation(
-            &self.capture.config,
+        batch.observation = Some(self.capture.config.observation(
             Path::new(&format!("codex-local-references/{transcript}.jsonl")),
             None,
         ));
@@ -341,11 +340,7 @@ impl<'a> Collector<'a> {
             Change::First,
             prepared.len(),
         );
-        batch.observation = Some(crate::capture::observation(
-            &self.capture.config,
-            path,
-            Some(facts),
-        ));
+        batch.observation = Some(self.capture.config.observation(path, Some(facts)));
         batch.capture_read = Some(context.finish(
             polylogue_store::source_read::RawRange {
                 start: 0,

@@ -516,7 +516,7 @@ impl Capture {
     }
 
     pub(crate) fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        observation(&self.config, path, facts)
+        self.config.observation(path, facts)
     }
 
     /// Finds what changed, compares it with the archive and hands captures
@@ -1414,15 +1414,27 @@ pub(crate) fn batch(input: polylogue_store::InputKey, change: Change, length: u6
     }
 }
 
+impl Config {
+    pub(crate) fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
+        observation(&self.machine, &self.host, &self.clock, path, facts)
+    }
+}
+
 /// This host's observation of the file at `path`, now.
-pub(crate) fn observation(config: &Config, path: &Path, facts: Option<FileFacts>) -> Observation {
+pub(crate) fn observation(
+    machine: &str,
+    host: &str,
+    clock: &polylogue_model::WallClock,
+    path: &Path,
+    facts: Option<FileFacts>,
+) -> Observation {
     Observation {
-        machine: config.machine.clone(),
-        host: config.host.clone(),
+        machine: machine.into(),
+        host: host.into(),
         path: path.display().to_string(),
         path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
         facts,
-        seen_at_ms: config.clock.now().as_millisecond(),
+        seen_at_ms: clock.now().as_millisecond(),
         import: None,
         container: None,
         database: None,

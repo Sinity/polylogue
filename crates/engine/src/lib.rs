@@ -53,7 +53,7 @@ pub mod collectors;
 mod databases;
 mod file_capture;
 mod import;
-pub use import::AcceptedImport;
+pub use import::{AcceptedImport, FileImport, ReceivedFiles};
 mod retry;
 mod source_read;
 
@@ -749,27 +749,14 @@ pub struct UserStateReport {
     pub present: u64,
 }
 
-/// Runtime import failures retain typed store errors for the accepting
-/// transport's shared error classifier, including changes of access scope.
-#[derive(Debug)]
-pub enum ImportFailure {
-    Parent(polylogue_store::StoreError),
-    Import(EngineError),
-}
-
 /// Messages the loop thread waits on.
 pub enum LoopMsg {
     /// Something changed under a watched location.
     Changed,
-    Import {
-        paths: Vec<PathBuf>,
-        /// The declared structure the paths are read as.
-        format: Option<String>,
-        dry_run: bool,
-        authorship: polylogue_model::authorship::Authorship,
-        parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
-        reply: SyncSender<Result<AcceptedImport, ImportFailure>>,
-    },
+    /// Wake the scheduler for a group the inputs writer has already accepted.
+    Received(ReceivedFiles),
+    /// Account for work performed by one file import outside the loop.
+    ImportWork(Box<Report>),
     AssistantEvent {
         frame: Box<polylogue_sources::assistant::Frame>,
         author: polylogue_model::authorship::Authorship,
@@ -865,13 +852,14 @@ impl Engine {
                 read_memory,
                 serving: std::sync::RwLock::new(writer.sender()),
             },
-            answer,
+            answer.clone(),
         );
         let catch_up = catch_up::CatchUp::new(
             writer.sender(),
             Arc::clone(&blobs),
             read_memory,
             config.chunk,
+            answer,
         )?;
         pool.lend_to(&catch_up.writer);
         let reads = Arc::clone(&catch_up.reads);

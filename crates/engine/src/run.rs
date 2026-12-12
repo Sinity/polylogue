@@ -263,7 +263,9 @@ impl Engine {
         deadline: Option<Instant>,
         ended: impl Fn(&Self) -> bool,
     ) -> Result<(), EngineError> {
-        self.drive_halves(report, deadline, self.config.captures, ended)
+        self.drive_halves(report, deadline, self.config.captures, |engine| {
+            Ok(ended(engine))
+        })
     }
 
     /// As [`Self::drive`], with capture left where it stands: an import
@@ -272,7 +274,7 @@ impl Engine {
         &mut self,
         report: &mut Report,
         deadline: Option<Instant>,
-        ended: impl Fn(&Self) -> bool,
+        ended: impl FnMut(&Self) -> Result<bool, EngineError>,
     ) -> Result<(), EngineError> {
         self.drive_halves(report, deadline, false, ended)
     }
@@ -282,7 +284,7 @@ impl Engine {
         report: &mut Report,
         deadline: Option<Instant>,
         captures: bool,
-        ended: impl Fn(&Self) -> bool,
+        mut ended: impl FnMut(&Self) -> Result<bool, EngineError>,
     ) -> Result<(), EngineError> {
         loop {
             if self.archive.stop().is_cancelled() {
@@ -296,7 +298,7 @@ impl Engine {
                     return Err(error);
                 }
             };
-            if ended(self) || deadline.is_some_and(|at| Instant::now() >= at) {
+            if ended(self)? || deadline.is_some_and(|at| Instant::now() >= at) {
                 return Ok(());
             }
             let until = [self.next_look(again), deadline]
@@ -732,47 +734,15 @@ impl Engine {
                 let _ = reply.send(outcome);
                 true
             }
-            LoopMsg::Import {
-                paths,
-                format,
-                dry_run,
-                authorship,
-                parent,
-                reply,
-            } => {
-                // Queue waits belong to the producing transport. Once the
-                // import is taken, the engine owns its answer.
-                let imported = parent
-                    .as_ref()
-                    .map_or(Ok(()), |parent| parent.check())
-                    .map_err(ImportFailure::Parent)
-                    .and_then(|()| {
-                        status.update(|status| status.busy = true);
-                        let options = ImportOptions {
-                            authorship: Some(authorship),
-                            origin: format,
-                            dry_run,
-                        };
-                        self.admit_import(&paths, &options)
-                            .map_err(ImportFailure::Import)
-                    });
+            LoopMsg::Received(group) => {
+                status.update(|status| status.busy = true);
+                self.received_files(group);
+                true
+            }
+            LoopMsg::ImportWork(mut work) => {
                 summary.imports += 1;
-                match &imported {
-                    Ok(imported) => {
-                        let mut counted = imported.report.work.clone();
-                        counted.errors.clear();
-                        report.add(counted);
-                        summary
-                            .work
-                            .errors
-                            .extend(imported.report.work.errors.clone());
-                    }
-                    Err(ImportFailure::Import(error)) => {
-                        summary.work.errors.push(Failure::new("import", error));
-                    }
-                    Err(ImportFailure::Parent(_)) => {}
-                }
-                let _ = reply.send(imported);
+                summary.work.errors.append(&mut work.errors);
+                report.add(*work);
                 true
             }
         }

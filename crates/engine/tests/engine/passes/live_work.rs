@@ -69,11 +69,22 @@ fn running(w: &ClaudeHome, workers: usize) -> Running {
 }
 
 fn running_as(w: &ClaudeHome, config: polylogue_engine::Config) -> Running {
+    running_with_importer(w, config).0
+}
+
+fn running_with_importer(
+    w: &ClaudeHome,
+    config: polylogue_engine::Config,
+) -> (
+    Running,
+    polylogue_engine::FileImport<impl Fn() -> polylogue_store::WriterSender + use<>>,
+) {
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
     let mut engine = Engine::new(config, archive).unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
+    let importer = engine.file_import();
     let looping = {
         let (tx, status) = (tx.clone(), Arc::clone(&status));
         std::thread::spawn(move || {
@@ -82,13 +93,16 @@ fn running_as(w: &ClaudeHome, config: polylogue_engine::Config) -> Running {
                 .unwrap();
         })
     };
-    Running {
-        stop,
-        tx,
-        status,
-        looping: Some(looping),
-        _lock: lock,
-    }
+    (
+        Running {
+            stop,
+            tx,
+            status,
+            looping: Some(looping),
+            _lock: lock,
+        },
+        importer,
+    )
 }
 
 impl Drop for Running {
@@ -256,28 +270,17 @@ fn a_file_written_now_does_not_wait_for_a_long_export() {
     // The import answers at once and leaves its parse to catch-up.
     config.live_every = Duration::ZERO;
     fault::arm("export.delivery", "", Action::Hold, 2, 1);
-    let run = running_as(&w, config);
-    let (reply, answer) = std::sync::mpsc::sync_channel(1);
-    run.tx
-        .send(LoopMsg::Import {
-            paths: vec![export.clone()],
-            format: None,
-            dry_run: false,
-            authorship: polylogue_model::authorship::Authorship {
-                author: polylogue_model::Author::Script("test".into()),
-                via: polylogue_model::authorship::Channel::Import,
-            },
-            parent: None,
-            reply,
-        })
+    let (run, importer) = running_with_importer(&w, config);
+    let options = polylogue_engine::ImportOptions {
+        authorship: Some(polylogue_model::authorship::Authorship {
+            author: polylogue_model::Author::Script("test".into()),
+            via: polylogue_model::authorship::Channel::Import,
+        }),
+        ..Default::default()
+    };
+    importer
+        .submit(&[export], &options, &run.tx, || Ok(()))
         .unwrap();
-    assert!(
-        answer
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap()
-            .is_ok(),
-        "the import failed"
-    );
     assert!(
         fault::wait_held_within(Duration::from_secs(60)),
         "the export never reached its third delivery"

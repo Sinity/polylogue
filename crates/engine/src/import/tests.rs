@@ -43,7 +43,9 @@ impl Engine {
     ) -> Result<Option<crate::parse::Pending>, EngineError> {
         let size = captured.prepared.len();
         let hash = captured.prepared.hash();
-        let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
+        let batch =
+            self.file_import()
+                .import_batch(path, origin, captured.member, facts, hash, size);
         let mut admitted = self
             .writer
             .admit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
@@ -86,7 +88,7 @@ impl Engine {
     /// Lets catch-up discover and parse the archive's pending chains.
     pub(crate) fn finish_catch_up(&mut self, report: &mut Report) -> Result<(), EngineError> {
         self.drive_catch_up(report, None, |engine| {
-            engine.catch_up.walked() && engine.catch_up.quiet()
+            Ok(engine.catch_up.walked() && engine.catch_up.quiet())
         })?;
         self.flush(report)
     }
@@ -850,6 +852,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let mut report = ImportReport::default();
     for item in group(&reference) {
         reference
+            .file_import()
             .store_import_groups(vec![(0, item)], &mut report)
             .unwrap();
     }
@@ -866,6 +869,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         }
         let mut report = ImportReport::default();
         receiver
+            .file_import()
             .store_import_groups(items.into_iter().enumerate().collect(), &mut report)
             .unwrap();
         receiver.finish_catch_up(&mut report.work).unwrap();

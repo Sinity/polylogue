@@ -2,7 +2,7 @@
 //! watched file that changes is captured and read.
 
 use super::*;
-use polylogue_engine::{Lifetime, LoopMsg, SharedLoopStatus};
+use polylogue_engine::{ImportOptions, Lifetime, SharedLoopStatus};
 use polylogue_store::fault::{self, Action};
 use std::sync::Arc;
 
@@ -50,6 +50,7 @@ fn a_watched_file_is_read_while_an_export_delivery_is_held() {
     let status = Arc::new(SharedLoopStatus::default());
     fault::clear();
     fault::arm("export.delivery", "", Action::Hold, 1, 1);
+    let importer = engine.file_import();
     let looping = {
         let (tx, status) = (tx.clone(), Arc::clone(&status));
         std::thread::spawn(move || {
@@ -58,23 +59,15 @@ fn a_watched_file_is_read_while_an_export_delivery_is_held() {
             summary
         })
     };
-    let (reply, answer) = std::sync::mpsc::sync_channel(1);
-    tx.send(LoopMsg::Import {
-        paths: vec![export.clone()],
-        format: None,
-        dry_run: false,
-        authorship: polylogue_model::authorship::Authorship {
+    let options = ImportOptions {
+        authorship: Some(polylogue_model::authorship::Authorship {
             author: polylogue_model::Author::Script("test".into()),
             via: polylogue_model::authorship::Channel::Import,
-        },
-        parent: None,
-        reply,
-    })
-    .unwrap();
-    let report = answer
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap()
-        .map_err(|_| "the import failed")
+        }),
+        ..ImportOptions::default()
+    };
+    let report = importer
+        .submit(std::slice::from_ref(&export), &options, &tx, || Ok(()))
         .unwrap()
         .into_report();
     assert_eq!(report.imported, std::slice::from_ref(&export));

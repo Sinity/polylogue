@@ -540,40 +540,41 @@ fn import_files(
         .collect::<Result<Vec<_>, _>>()?;
     let d = call.daemon;
     let invocation = call.invocation;
-    let (reply, wait) = sync_channel(1);
-    let Ok(tx) = d.loop_tx.lock() else {
+    let Ok(inbox) = d.loop_tx.lock().map(|tx| tx.clone()) else {
         return Ok(loop_stopped());
     };
-    if let Err(error) = invocation.check_parent_lifetime() {
-        return Ok(store_error(&error));
-    }
-    let sent = tx
-        .send(polylogue_engine::LoopMsg::Import {
-            paths,
-            format: arguments.origin,
-            dry_run: arguments.dry_run,
-            authorship: invocation.authorship.clone(),
-            parent: invocation.parent_lifetime(),
-            reply,
+    let importer = polylogue_engine::FileImport {
+        archive: d.archive.clone(),
+        machine: d.config.identity.machine.clone(),
+        host: d.config.identity.host.clone(),
+        clock: d.clock.clone(),
+        writer: || d.writer(),
+    };
+    let options = polylogue_engine::ImportOptions {
+        origin: arguments.origin,
+        dry_run: arguments.dry_run,
+        authorship: Some(invocation.authorship.clone()),
+    };
+    // Preparation holds no serving reader or engine lock. Give foreground
+    // requests priority at every group boundary, before submitting new work.
+    let admitted = call.waiting(|| -> Result<_, polylogue_engine::EngineError> {
+        invocation.check_parent_lifetime()?;
+        let _turn = d.requests.background()?;
+        importer.submit(&paths, &options, &inbox, || {
+            d.requests.idle()?;
+            invocation.check_parent_lifetime()
         })
-        .is_ok();
-    drop(tx);
-    if !sent {
-        return Ok(loop_stopped());
-    }
-    Ok(match wait.recv() {
-        Ok(Ok(admission)) => {
+    });
+    Ok(match admitted {
+        Ok(admission) => {
             super::import_answer(observe_file_import(admission, call), arguments.dry_run)
                 .map(|r| protocol::import::Answer::Files(Box::new(r)))
         }
-        Ok(Err(polylogue_engine::ImportFailure::Parent(error))) => store_error(&error),
-        Ok(Err(polylogue_engine::ImportFailure::Import(polylogue_engine::EngineError::Store(
-            error,
-        )))) => store_error(&error),
-        Ok(Err(polylogue_engine::ImportFailure::Import(
-            polylogue_engine::EngineError::Stopped,
-        ))) => store_error(&polylogue_store::StoreError::Stopped),
-        Ok(Err(polylogue_engine::ImportFailure::Import(error))) => {
+        Err(polylogue_engine::EngineError::Store(error)) => store_error(&error),
+        Err(polylogue_engine::EngineError::Stopped) => {
+            store_error(&polylogue_store::StoreError::Stopped)
+        }
+        Err(error) => {
             use polylogue_model::{Code, HasCause};
             let code = match &error {
                 polylogue_engine::EngineError::Io(io)
@@ -585,12 +586,11 @@ fn import_files(
             };
             super::error(code, error)
         }
-        Err(_) => loop_stopped(),
     })
 }
 
 /// Give the normal scheduler a short chance to make these exact inputs
-/// readable. The engine has already answered and owns no request-side wait.
+/// readable. Only the caller waits for the committed receipt.
 fn observe_file_import(
     mut admission: polylogue_engine::AcceptedImport,
     call: &Call<'_>,

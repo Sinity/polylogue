@@ -786,16 +786,9 @@ fn package_preflight_releases_refused_members() {
     assert_eq!(staged_files(), 0);
 }
 
-/// A ZIP export's members are stored as they are read: its conversation is
-/// readable while its attachments are still being read, and scratch never
-/// holds the whole archive. The attachments are incompressible, so scratch
-/// holds about their own size; at most one group of them is held at once.
-#[test]
-fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
-    use polylogue_store::fault::{self, Action};
-    const ATTACHMENTS: u64 = 160;
-    const SIZE: usize = 1 << 20;
-    let home = polylogue_testkit::ClaudeHome::new();
+const ATTACHMENT_SIZE: usize = 1 << 20;
+
+fn zip_export(home: &polylogue_testkit::ClaudeHome, attachments: u64) -> PathBuf {
     let source = home.dir.path().join("export.zip");
     let conversation = serde_json::json!([{
         "id": "streamed", "conversation_id": "streamed", "title": "Streamed",
@@ -815,11 +808,11 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
         .unwrap();
     // A small generator of incompressible bytes, different for each member.
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for index in 0..ATTACHMENTS {
+    for index in 0..attachments {
         writer
             .start_file(format!("file-Synthetic{index}.bin"), stored)
             .unwrap();
-        let mut body = vec![0u8; SIZE];
+        let mut body = vec![0u8; ATTACHMENT_SIZE];
         for chunk in body.chunks_mut(8) {
             state ^= state << 13;
             state ^= state >> 7;
@@ -829,27 +822,52 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
         writer.write_all(&body).unwrap();
     }
     writer.finish().unwrap();
+    source
+}
+
+struct ResumeImport;
+impl Drop for ResumeImport {
+    fn drop(&mut self) {
+        polylogue_store::fault::release();
+    }
+}
+
+fn wait_for_conversation(home: &polylogue_testkit::ClaudeHome) {
+    assert!(
+        polylogue_store::fault::wait_held_within(Duration::from_secs(30)),
+        "the reader never reached the held attachment"
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    while home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'") != 1 {
+        assert!(
+            Instant::now() < until,
+            "first group not visible while reading later attachments"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A ZIP export's members are stored as they are read: its conversation is
+/// readable while its attachments are still being read, and scratch never
+/// holds the whole archive. The attachments are incompressible, so scratch
+/// holds about their own size; at most one group of them is held at once.
+#[test]
+fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
+    use polylogue_store::fault::{self, Action};
+    const ATTACHMENTS: u64 = 160;
+    let home = polylogue_testkit::ClaudeHome::new();
+    let source = zip_export(&home, ATTACHMENTS);
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
     fault::clear();
     // Held at the hundredth attachment of the second pass.
     fault::arm("import.member", "", Action::Hold, 99, 1);
     let report = std::thread::scope(|scope| {
         let importing = scope.spawn(|| engine.import(std::slice::from_ref(&source)));
-        assert!(
-            fault::wait_held_within(std::time::Duration::from_secs(60)),
-            "the import never reached its hundredth attachment"
-        );
-        // The conversation is parsed and committed beside the capture, not
-        // in step with it: it becomes readable while the import is held at
-        // the hundredth attachment, and a parse that waited for the
-        // attachments to end would never let this wait finish (the test
-        // runner's timeout ends it).
-        while home.count("SELECT count(*) AS n FROM session WHERE id = 'chatgpt:streamed'") != 1 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let resume = ResumeImport;
+        wait_for_conversation(&home);
         let attachments =
             home.count("SELECT count(*) AS n FROM inputs.input WHERE origin = 'export-file'");
-        fault::release();
+        drop(resume);
         let report = importing.join().unwrap().unwrap();
         assert!(
             attachments > 0 && (attachments as u64) < ATTACHMENTS,
@@ -860,12 +878,91 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
     fault::clear();
     assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.imported.len() as u64, ATTACHMENTS + 1);
-    let whole = ATTACHMENTS * SIZE as u64;
+    let whole = ATTACHMENTS * ATTACHMENT_SIZE as u64;
     assert!(
         report.scratch_peak < whole / 2,
         "scratch held {} of {whole} bytes at once",
         report.scratch_peak
     );
+}
+
+/// A request holds neither the scheduler nor the serving writer while it
+/// reads a file. Cancelling after a group preserves its exact admission, so
+/// retrying the package only needs to store the rest.
+#[test]
+fn a_held_import_allows_live_capture_and_retry_after_a_committed_group() {
+    use polylogue_store::fault::{self, Action};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct StopLoop(crossbeam_channel::Sender<LoopMsg>);
+    impl Drop for StopLoop {
+        fn drop(&mut self) {
+            let _ = self.0.send(LoopMsg::Stop);
+        }
+    }
+    let home = polylogue_testkit::ClaudeHome::new();
+    let source = zip_export(&home, 70);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let importer = engine.file_import();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let cancelled = AtomicBool::new(false);
+    let submit = || {
+        importer.submit(
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+            &tx,
+            || {
+                if cancelled.load(Ordering::Acquire) {
+                    Err(polylogue_store::StoreError::Stopped)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    };
+    fault::clear();
+    fault::arm("import.member", "", Action::Hold, 67, 1);
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            let status = Arc::new(SharedLoopStatus::default());
+            engine.run(tx.clone(), rx, &status, Lifetime::UntilStopped, || {})
+        });
+        let stop = StopLoop(tx.clone());
+        let importing = scope.spawn(&submit);
+        let resume = ResumeImport;
+        wait_for_conversation(&home);
+        std::fs::write(
+            home.file("live.jsonl"),
+            polylogue_testkit::claude_user("f", "live", "reading in parallel"),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while home.texts("live") != ["reading in parallel"] {
+            assert!(
+                Instant::now() < until,
+                "live input stalled behind package preparation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let revisions =
+            || home.count("SELECT count(*) AS n FROM inputs.revision WHERE kind='imported'");
+        let accepted = revisions();
+        assert!(accepted > 1 && accepted < 71, "{accepted} admitted so far");
+        cancelled.store(true, Ordering::Release);
+        drop(resume);
+        assert!(matches!(
+            importing.join().unwrap(),
+            Err(EngineError::Stopped)
+        ));
+        assert_eq!(revisions(), accepted, "a cancelled group was handed on");
+        cancelled.store(false, Ordering::Release);
+        let report = submit().unwrap().into_report();
+        assert_eq!(report.already_stored.len() as i64, accepted);
+        assert_eq!(report.imported.len() as i64, 71 - accepted);
+        assert_eq!(revisions(), 71);
+        drop(stop);
+        serving.join().unwrap().unwrap();
+    });
+    fault::clear();
 }
 
 /// A Takeout part whose Drive folder holds a damaged ZIP download (local

@@ -141,11 +141,11 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
             &mut report,
             Some(Instant::now() + Duration::from_secs(10)),
             |e| {
-                e.pool.idle()
+                Ok(e.pool.idle()
                     && e.catch_up
                         .inputs
                         .get(&input)
-                        .is_some_and(|work| matches!(work.lease, Lease::Publishing(_)))
+                        .is_some_and(|work| matches!(work.lease, Lease::Publishing(_))))
             },
         )
         .unwrap();
