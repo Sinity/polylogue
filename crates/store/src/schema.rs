@@ -35,9 +35,8 @@ pub const FORMAT_ID: i32 = 0x504c_4731;
 pub const SEARCH: &str = include_str!("schema/search.sql");
 
 /// One archive file: its base schema and the additions appended since. A
-/// released addition is never edited; a change appends one. An addition only
-/// creates tables, indexes or views, or adds a nullable column, which it may
-/// set on existing rows from what the file already records.
+/// released addition is never edited; a change appends one. It may replace
+/// a derived index in the opening transaction, preserving the facts it indexes.
 pub struct ArchiveFile {
     pub schema: ArchiveSchema,
     pub base: &'static str,
@@ -132,12 +131,30 @@ CREATE TABLE line_step_receipt (
         // when its base arrives later. BLOB operations preserve embedded NULs.
         "CREATE INDEX annotation_link_base ON annotation_link(
   substr(CAST(ref AS BLOB),instr(CAST(ref AS BLOB),x'40'))
-) WHERE role='revises';",
+) WHERE role='revises';
+CREATE INDEX alternate_base ON alternate(base,root,id);
+CREATE TABLE revision_standing (
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  root TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY(kind,id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX revision_standing_root ON revision_standing(kind,root,state,id);
+INSERT INTO revision_standing(kind,id,root,state)
+  SELECT 'annotation',id,root,state FROM annotation_current;
+DROP TABLE annotation_current;",
     ],
-    conversions: &[Conversion {
-        format: 3,
-        run: delivery_facts::convert,
-    }],
+    conversions: &[
+        Conversion {
+            format: 3,
+            run: delivery_facts::convert,
+        },
+        Conversion {
+            format: 6,
+            run: crate::annotations::current_revisions::convert,
+        },
+    ],
 };
 pub const QUERIES: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Queries,
@@ -294,6 +311,7 @@ pub(crate) fn qualified(sql: &str, schema: &str) -> String {
             "CREATE TRIGGER ",
             "CREATE VIRTUAL TABLE ",
             "ALTER TABLE ",
+            "DROP TABLE ",
             "INSERT INTO ",
             "UPDATE ",
         ] {
