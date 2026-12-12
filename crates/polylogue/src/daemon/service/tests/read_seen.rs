@@ -10,6 +10,26 @@ fn request(step: serde_json::Value) -> Call {
         json!({"selection":"session:claude-code:s1", "steps":[step]}),
     )
 }
+impl Call {
+    fn display(
+        self,
+        daemon: &crate::daemon::service::Daemon,
+    ) -> command_surface::Answer<serde_json::Value> {
+        let mut output = crate::daemon::output::CollectedReply::default();
+        let mut progress =
+            crate::daemon::handler::answer(daemon, &self.request(), &self.caller, &mut output);
+        let answer = output.answer.unwrap();
+        progress.acknowledge(daemon, crate::protocol::wire::Displayed::Answer);
+        answer
+    }
+}
+fn terminal(d: &TestDaemon, step: serde_json::Value) -> ReadPage {
+    crate::test_answers::read(
+        request(step)
+            .channel(command_surface::Via::Cli)
+            .display(&d.daemon),
+    )
+}
 fn page(d: &TestDaemon, step: serde_json::Value) -> ReadPage {
     crate::test_answers::read(request(step).answer(&d.daemon))
 }
@@ -70,9 +90,9 @@ fn from_seen_keeps_its_accepted_bound_through_both_directions_and_reopen() {
     );
 
     // The page holds the first message whole and stops inside the second.
-    let displayed = page(
+    let displayed = terminal(
         &d,
-        json!({"verb":"read", "displayed":true, "budget":800, "hide":["annotations"]}),
+        json!({"verb":"read", "budget":800, "hide":["annotations"]}),
     );
     assert!(displayed.document.items.iter().any(
         |item| matches!(&item.kind, ItemKind::Text { text } if text.starts_with("message 1 "))
@@ -83,9 +103,9 @@ fn from_seen_keeps_its_accepted_bound_through_both_directions_and_reopen() {
     let before = marks(&d);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].item.as_deref(), Some("block:claude-code:u1#0"));
-    let first = page(
+    let first = terminal(
         &d,
-        json!({"verb":"read", "from":"seen", "displayed":true, "budget":1000, "hide":["annotations"]}),
+        json!({"verb":"read", "from":"seen", "budget":1000, "hide":["annotations"]}),
     );
     assert!(!first.document.items.iter().any(|item| {
         item.source
@@ -104,9 +124,11 @@ fn from_seen_keeps_its_accepted_bound_through_both_directions_and_reopen() {
         advanced[0].item, before[0].item,
         "the displayed page must advance progress"
     );
-    let mut next_request = next.request.clone();
-    next_request.arguments["steps"][0]["displayed"] = true.into();
-    let second = crate::test_answers::read(Call::from_request(&next_request).answer(&d.daemon));
+    let second = crate::test_answers::read(
+        Call::from_request(&next.request)
+            .channel(command_surface::Via::Cli)
+            .display(&d.daemon),
+    );
     let _ = marks(&d);
     let previous = second
         .document
@@ -162,14 +184,15 @@ fn displayed_progress_is_surface_bound_and_partial_entries_remain_unseen() {
         command_surface::Via::Web,
         command_surface::Via::Hook,
     ] {
-        let displayed = surface != command_surface::Via::Cli;
-        let mut next = Some(request(
-            json!({"verb":"read", "displayed":displayed, "budget":100000}),
-        ));
+        let mut next = Some(request(json!({"verb":"read", "budget":100000})));
         let mut calls = std::collections::BTreeSet::new();
-        while let Some(mut call) = next.take() {
-            call.arguments["steps"][0]["displayed"] = displayed.into();
-            let page = crate::test_answers::read(call.channel(surface).answer(&d.daemon));
+        while let Some(call) = next.take() {
+            let call = call.channel(surface);
+            let page = crate::test_answers::read(if surface == command_surface::Via::Cli {
+                call.answer(&d.daemon)
+            } else {
+                call.display(&d.daemon)
+            });
             assert!(marks(&d).is_empty(), "{surface:?} cannot mark this page");
             if let Some(ready) = page.document.footer.next {
                 assert!(calls.insert(serde_json::to_string(&ready.request).unwrap()));
@@ -182,7 +205,7 @@ fn displayed_progress_is_surface_bound_and_partial_entries_remain_unseen() {
     // The lead-only page and an unfinished first body must not consume a message.
     while let Some(call) = next.take() {
         let page =
-            crate::test_answers::read(call.channel(command_surface::Via::Mcp).answer(&d.daemon));
+            crate::test_answers::read(call.channel(command_surface::Via::Mcp).display(&d.daemon));
         saw_fragment |= page.document.items.iter().any(|item| {
             matches!(
                 item.kind,
@@ -208,7 +231,7 @@ fn displayed_progress_is_surface_bound_and_partial_entries_remain_unseen() {
     let mut calls = std::collections::BTreeSet::new();
     while let Some(call) = next.take() {
         let page =
-            crate::test_answers::read(call.channel(command_surface::Via::Mcp).answer(&d.daemon));
+            crate::test_answers::read(call.channel(command_surface::Via::Mcp).display(&d.daemon));
         if let Some(ready) = &page.document.footer.next {
             assert!(
                 calls.insert(serde_json::to_string(&ready.request).unwrap()),
@@ -242,7 +265,7 @@ fn inline_child_last_keeps_the_latest_rendered_physical_parent_progress() {
     let page = crate::test_answers::read(Call::new("rows", json!({
         "selection":target,
         "steps":[{"verb":"read", "show":["spawns:full", "harness:full"], "hide":["tools"], "budget":100000}],
-    })).channel(command_surface::Via::Mcp).answer(&d.daemon));
+    })).channel(command_surface::Via::Mcp).display(&d.daemon));
     assert!(
         page.document.footer.next.is_none(),
         "the small family must fit one page"
@@ -300,7 +323,7 @@ fn logical_seen_keeps_unread_root_when_its_continuation_was_read_first() {
     let continuation = crate::test_answers::read(
         composed_call("session:claude-code:cont", step.clone())
             .channel(command_surface::Via::Mcp)
-            .answer(&d.daemon),
+            .display(&d.daemon),
     );
     assert_eq!(body_text(&continuation), ["continuation question"]);
     assert!(marks_of(&d, "session:claude-code:root").is_empty());
@@ -315,7 +338,7 @@ fn logical_seen_keeps_unread_root_when_its_continuation_was_read_first() {
     let root = crate::test_answers::read(
         composed_call("root:claude-code:root", step.clone())
             .channel(command_surface::Via::Mcp)
-            .answer(&d.daemon),
+            .display(&d.daemon),
     );
     assert_eq!(body_text(&root), ["root question"]);
     assert_eq!(
@@ -345,7 +368,7 @@ fn logical_seen_keeps_copied_prefix_progress_on_its_physical_owner() {
             json!({"verb":"read","budget":1,"show":["inherited"],"hide":["tools","annotations"]}),
         )
         .channel(command_surface::Via::Mcp)
-        .answer(&d.daemon),
+        .display(&d.daemon),
     );
     let mut shown = body_text(&page);
     while !shown.iter().any(|text| text == "root question") {
@@ -353,7 +376,7 @@ fn logical_seen_keeps_copied_prefix_progress_on_its_physical_owner() {
         page = crate::test_answers::read(
             Call::from_request(&next.request)
                 .channel(command_surface::Via::Mcp)
-                .answer(&d.daemon),
+                .display(&d.daemon),
         );
         shown.extend(body_text(&page));
     }
@@ -365,7 +388,7 @@ fn logical_seen_keeps_copied_prefix_progress_on_its_physical_owner() {
     let fork = crate::test_answers::read(
         composed_call("root:claude-code:fork", step.clone())
             .channel(command_surface::Via::Mcp)
-            .answer(&d.daemon),
+            .display(&d.daemon),
     );
     assert_eq!(body_text(&fork), ["forked question"]);
     assert!(
@@ -428,7 +451,7 @@ fn logical_seen_cursor_keeps_all_accepted_bounds_through_parent_append_and_resta
             json!({"verb":"read","from":"seen","budget":1000,"hide":["annotations"]}),
         )
         .channel(command_surface::Via::Mcp)
-        .answer(&d.daemon),
+        .display(&d.daemon),
     );
     let next = first
         .document
@@ -444,7 +467,7 @@ fn logical_seen_cursor_keeps_all_accepted_bounds_through_parent_append_and_resta
             json!({"verb":"read","budget":100000,"hide":["annotations"]}),
         )
         .channel(command_surface::Via::Mcp)
-        .answer(&d.daemon),
+        .display(&d.daemon),
     );
     let mut accepted = std::collections::BTreeSet::new();
     while let Some(next) = newer.document.footer.next {
@@ -452,7 +475,7 @@ fn logical_seen_cursor_keeps_all_accepted_bounds_through_parent_append_and_resta
         newer = crate::test_answers::read(
             Call::from_request(&next.request)
                 .channel(command_surface::Via::Mcp)
-                .answer(&d.daemon),
+                .display(&d.daemon),
         );
     }
     assert_eq!(
@@ -586,7 +609,7 @@ fn logical_seen_matches_physical_trimming_after_an_inline_spawn_and_parent_tail(
     let displayed = crate::test_answers::read(
         composed_call("session:claude-code:root", step.clone())
             .channel(command_surface::Via::Mcp)
-            .answer(&d.daemon),
+            .display(&d.daemon),
     );
     assert_eq!(
         body_text(&displayed),
@@ -616,4 +639,130 @@ fn logical_seen_matches_physical_trimming_after_an_inline_spawn_and_parent_tail(
     );
     assert!(marks_of(&d, "session:claude-code:cont").is_empty());
     assert!(marks_of(&d, "session:claude-code:agent-x1").is_empty());
+}
+
+#[test]
+fn only_the_acknowledged_step_moves_its_original_reader_at_the_page_snapshot() {
+    use crate::protocol::wire::Displayed;
+    let d = fixture();
+    let call = Call::new(
+        "rows",
+        json!({
+            "selection":"session:claude-code:s1",
+            "steps":[{"verb":"read", "budget":800}, {"verb":"read", "budget":100000}]
+        }),
+    )
+    .by_operator();
+    let mut output = crate::daemon::output::CollectedReply::default();
+    let mut progress =
+        crate::daemon::handler::answer(&d.daemon, &call.request(), &call.caller, &mut output);
+    let answer = output.answer.unwrap();
+    let first: ReadPage = serde_json::from_value(
+        answer.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["reply"].clone(),
+    )
+    .unwrap();
+    assert!(first.document.footer.next.is_some());
+    let operator_marks = || {
+        d.set("browser.actions", "on");
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .seen_marks(
+                "operator",
+                &[Reference::parse("session:claude-code:s1").unwrap()],
+            )
+            .unwrap()
+    };
+    assert!(operator_marks().is_empty());
+    progress.acknowledge(&d.daemon, Displayed::Step(0));
+    progress.acknowledge(&d.daemon, Displayed::Step(0));
+    drop(progress);
+    assert_eq!(
+        operator_marks(),
+        [SeenMark {
+            target: "session:claude-code:s1".into(),
+            item: Some("block:claude-code:u1#0".into()),
+            at: first.snapshot.read_position,
+        }]
+    );
+    assert!(
+        marks(&d).is_empty(),
+        "other readers have their own progress"
+    );
+}
+
+#[test]
+fn a_stream_refusal_keeps_only_the_reports_accepted_by_the_transport() {
+    use crate::daemon::output::{CollectedReply, Output};
+    use crate::protocol::wire::Displayed;
+    use command_surface::{Answer, FailureKind};
+    use serde_json::Value;
+    use std::io;
+
+    #[derive(Default)]
+    struct FailingOutput(CollectedReply);
+    impl Output for FailingOutput {
+        fn events(&mut self, frames: &[u8]) -> io::Result<()> {
+            if !self.0.events.is_empty() {
+                return Err(io::Error::other("second report did not reach the client"));
+            }
+            self.0.events(frames)
+        }
+
+        fn answer(&mut self, answer: Answer<Value>, inside: Option<FailureKind>) -> io::Result<()> {
+            self.0.answer(answer, inside)
+        }
+    }
+
+    let d = fixture();
+    let call = Call::new(
+        "rows",
+        json!({
+            "selection":"session:claude-code:s1",
+            "steps":[
+                {"verb":"read", "budget":800},
+                {"verb":"read", "budget":100000},
+                {"verb":"read", "follow":true}
+            ]
+        }),
+    )
+    .channel(command_surface::Via::Cli);
+    let mut output = FailingOutput::default();
+    let mut progress =
+        crate::daemon::handler::answer(&d.daemon, &call.request(), &call.caller, &mut output);
+    let frames = command_surface::SseDecoder::new()
+        .push(&output.0.events)
+        .unwrap();
+    let [frame] = &frames[..] else {
+        panic!("expected a single report, got {frames:?}");
+    };
+    assert_eq!(frame.event, "steps");
+    let report: Answer<Value> = serde_json::from_str(&frame.data).unwrap();
+    let page = crate::test_answers::read(report);
+    assert!(page.document.footer.next.is_some());
+    let failure = output.0.answer.unwrap();
+    assert!(failure.value().is_none(), "{failure:?}");
+    assert!(
+        failure
+            .failure()
+            .unwrap()
+            .message
+            .contains("second report did not reach the client")
+    );
+
+    progress.acknowledge(&d.daemon, Displayed::Step(1));
+    assert!(
+        marks(&d).is_empty(),
+        "the rejected report cannot be acknowledged"
+    );
+    progress.acknowledge(&d.daemon, Displayed::Step(0));
+    assert_eq!(
+        marks(&d),
+        [SeenMark {
+            target: "session:claude-code:s1".into(),
+            item: Some("block:claude-code:u1#0".into()),
+            at: page.snapshot.read_position,
+        }]
+    );
 }

@@ -654,14 +654,7 @@ fn http_get_pages_and_streams_never_acknowledge_display() {
     rt().block_on(async {
         for target in ["session:claude-code:s1", "root:claude-code:s1"] {
             for delivery in ["page", "stream"] {
-                let path = read_url(
-                    target,
-                    &[
-                        ("delivery", delivery),
-                        ("from", "seen"),
-                        ("displayed", "true"),
-                    ],
-                );
+                let path = read_url(target, &[("delivery", delivery), ("from", "seen")]);
                 let (status, _, body) =
                     send(&r, authed(get(&path)).body(Body::empty()).unwrap()).await;
                 assert_eq!(status, StatusCode::OK, "{delivery}: {body}");

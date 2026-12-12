@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// No daemon listens on the socket: it is missing or refuses connections.
@@ -60,7 +60,7 @@ impl Address {
 pub(crate) fn wait_for_socket(
     daemon: &Address,
     until: Option<Instant>,
-    hang_up: Option<&HangUp>,
+    hang_up: Option<&Connection>,
 ) -> io::Result<UnixStream> {
     use crate::socket::Wake;
     let path = daemon.socket.as_path();
@@ -71,7 +71,7 @@ pub(crate) fn wait_for_socket(
     watch.add_lock(daemon.archive.home())?;
     // Taken before the first look at whether the caller hung up, so a hang-up
     // after that look wakes the poll.
-    let woken = hang_up.map(HangUp::wake).transpose()?;
+    let woken = hang_up.map(Connection::wake).transpose()?;
     let withdrawn = || {
         io::Error::new(
             io::ErrorKind::Interrupted,
@@ -79,7 +79,7 @@ pub(crate) fn wait_for_socket(
         )
     };
     loop {
-        if hang_up.is_some_and(HangUp::hung_up) {
+        if hang_up.is_some_and(Connection::hung_up) {
             return Err(withdrawn());
         }
         let last_error = match crate::socket::connect(path) {
@@ -176,24 +176,60 @@ pub(crate) fn connection_deadline(
     }
 }
 
-/// Lets another thread end a call in progress by hanging up its
-/// connection: the MCP proxy, when its client cancels a tool call. The
-/// daemon's hang-up watcher then cancels the request's reads.
+/// The socket of a single exchange. A cancelled tool call can hang it up,
+/// and a successful display can acknowledge the answer on the same socket.
 #[derive(Default)]
-pub(crate) struct HangUp {
-    connection: Mutex<Option<UnixStream>>,
+pub(crate) struct Connection {
+    socket: OnceLock<UnixStream>,
+    /// The reply on this socket, shared by every step of a streamed line.
+    reply: OnceLock<String>,
     done: std::sync::atomic::AtomicBool,
     /// Signalled on hang-up, for a call still waiting for the daemon's socket.
     woken: OnceLock<(UnixStream, UnixStream)>,
 }
 
-impl HangUp {
+impl Connection {
+    pub(crate) fn reply_id(&self) -> Option<&str> {
+        self.reply.get().map(String::as_str)
+    }
+
+    /// An acknowledgement is best effort. Never retry a read or reconnect to
+    /// acknowledge it: only the original connection owns its proposed marks.
+    pub(crate) fn displayed(&self, display: crate::protocol::wire::Displayed) {
+        let Some(reply) = self.reply.get() else {
+            return;
+        };
+        let mut line = serde_json::to_vec(&crate::protocol::wire::Display {
+            reply: reply.clone(),
+            displayed: display,
+        })
+        .expect("display acknowledgement serializes");
+        line.push(b'\n');
+        if let Some(mut socket) = self.socket.get()
+            && let Err(error) = socket.write_all(&line)
+        {
+            eprintln!("polylogue: could not acknowledge display: {error}");
+        }
+    }
+
+    pub(crate) fn call(
+        &self,
+        daemon: &Address,
+        request: &command_surface::RunnableRequest,
+    ) -> io::Result<Answer<Value>> {
+        Exchange {
+            connection: Some(self),
+            ..Exchange::new(request)
+        }
+        .call_ready(daemon)
+    }
+
     pub(crate) fn hang_up(&self) {
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some((_, signal)) = self.woken.get() {
             let _ = signal.shutdown(std::net::Shutdown::Write);
         }
-        if let Some(connection) = &*self.connection.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(connection) = self.socket.get() {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -212,7 +248,9 @@ impl HangUp {
     }
 
     fn watch(&self, connection: &UnixStream) -> io::Result<()> {
-        *self.connection.lock().unwrap_or_else(|e| e.into_inner()) = Some(connection.try_clone()?);
+        self.socket
+            .set(connection.try_clone()?)
+            .map_err(|_| io::Error::other("the exchange already has a socket"))?;
         if self.hung_up() {
             let _ = connection.shutdown(std::net::Shutdown::Both);
         }
@@ -234,7 +272,7 @@ pub(crate) struct Exchange<'a> {
     pub parent_deadline_ms: Option<i64>,
     /// Bounds connecting and the whole reply; `None` waits for the daemon.
     pub budget: Option<Duration>,
-    pub hang_up: Option<&'a HangUp>,
+    pub connection: Option<&'a Connection>,
 }
 
 impl<'a> Exchange<'a> {
@@ -244,7 +282,7 @@ impl<'a> Exchange<'a> {
             caller: this_process(),
             parent_deadline_ms: None,
             budget: connection_deadline(request, None),
-            hang_up: None,
+            connection: None,
         }
     }
 
@@ -268,16 +306,16 @@ impl<'a> Exchange<'a> {
         let until = self
             .budget
             .and_then(|budget| Instant::now().checked_add(budget));
-        if let Some(hang_up) = self.hang_up {
+        if let Some(hang_up) = self.connection {
             hang_up.watch(&socket)?;
         }
         let mut socket = socket;
         socket.set_write_timeout(self.budget)?;
         socket.write_all(&line)?;
-        let reply = receive(&mut socket, until, event);
+        let reply = receive_reply(&mut socket, until, self.connection, event);
         // After the caller hangs up, the connection ends without its answer
         // because of the caller, not the daemon.
-        let hung_up = self.hang_up.is_some_and(HangUp::hung_up);
+        let hung_up = self.connection.is_some_and(Connection::hung_up);
         let ended = |answer: &Answer<Value>| {
             answer.failure().and_then(|failure| failure.code.as_deref()) == Some("not_running")
         };
@@ -321,7 +359,7 @@ impl<'a> Exchange<'a> {
                 eprintln!("polylogue: waiting for the daemon to finish opening the archive");
                 let until = deadline
                     .map(|deadline| Instant::now() + crate::daemon::execution::remaining(deadline));
-                wait_for_socket(daemon, until, self.hang_up)
+                wait_for_socket(daemon, until, self.connection)
             }
             result => result,
         }
@@ -335,7 +373,7 @@ impl<'a> Exchange<'a> {
                 .map(|answer| answer.expect("a call without events runs to its answer"))
         });
         match answer {
-            Err(_) if self.hang_up.is_some_and(HangUp::hung_up) => Ok(cancelled()),
+            Err(_) if self.connection.is_some_and(Connection::hung_up) => Ok(cancelled()),
             answer => answer_with_deadline(answer_down(&daemon.socket, answer)),
         }
     }
@@ -384,10 +422,20 @@ fn refuse_events(_: SseEvent) -> io::Result<bool> {
     ))
 }
 
-/// Reads one reply's frames until its answer.
+/// Reads a reply without sending display acknowledgements.
+#[cfg(test)]
 pub(crate) fn receive(
     input: &mut impl DeadlineRead,
     until: Option<Instant>,
+    event: impl FnMut(SseEvent) -> io::Result<bool>,
+) -> io::Result<Option<Answer<Value>>> {
+    receive_reply(input, until, None, event)
+}
+
+fn receive_reply(
+    input: &mut impl DeadlineRead,
+    until: Option<Instant>,
+    connection: Option<&Connection>,
     mut event: impl FnMut(SseEvent) -> io::Result<bool>,
 ) -> io::Result<Option<Answer<Value>>> {
     let mut decoder = SseDecoder::new();
@@ -409,6 +457,9 @@ pub(crate) fn receive(
             .push(&bytes[..count])
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))?;
         for frame in frames {
+            if let (Some(connection), Some(id)) = (connection, &frame.id) {
+                connection.reply.get_or_init(|| id.clone());
+            }
             if frame.event == crate::protocol::stream::ANSWER_EVENT {
                 return serde_json::from_str(&frame.data)
                     .map(Some)
@@ -491,8 +542,8 @@ pub(crate) async fn call_as_bounded(
     cancelled: &tokio_util::sync::CancellationToken,
     caller: command_surface::CallerEvidence,
     parent_deadline_ms: Option<i64>,
+    hang_up: &std::sync::Arc<Connection>,
 ) -> io::Result<Answer<Value>> {
-    let hang_up = std::sync::Arc::new(HangUp::default());
     let mut work = tokio::task::spawn_blocking({
         let (target, request, hang_up) = (target.clone(), request.clone(), hang_up.clone());
         move || {
@@ -500,7 +551,7 @@ pub(crate) async fn call_as_bounded(
                 caller,
                 parent_deadline_ms,
                 budget: connection_deadline(&request, parent_deadline_ms),
-                hang_up: Some(&hang_up),
+                connection: Some(&hang_up),
                 ..Exchange::new(&request)
             };
             match target {
@@ -536,9 +587,19 @@ pub(crate) fn call_streaming(
         budget,
         ..Exchange::new(request)
     };
-    match exchange.connect(daemon) {
-        Ok(connection) => exchange.on(connection, event),
-        Err(error) => answer_down(&daemon.socket, Err(error)).map(Some),
+    exchange.stream(daemon, event)
+}
+
+impl Exchange<'_> {
+    pub(crate) fn stream(
+        &self,
+        daemon: &Address,
+        event: impl FnMut(SseEvent) -> io::Result<bool>,
+    ) -> io::Result<Option<Answer<Value>>> {
+        match self.connect(daemon) {
+            Ok(connection) => self.on(connection, event),
+            Err(error) => answer_down(&daemon.socket, Err(error)).map(Some),
+        }
     }
 }
 

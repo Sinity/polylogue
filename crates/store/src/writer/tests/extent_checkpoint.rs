@@ -183,3 +183,25 @@ fn a_stale_step_is_refused_for_its_own_cause_not_the_bytes() {
         other => panic!("expected the stale step's refusal, got {other:?}"),
     }
 }
+
+#[test]
+fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release() {
+    let w = test_archive();
+    store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
+    store(&w, bytes(&w.archive, 3, b"def")).unwrap();
+    let blobs = w.archive.blobs().unwrap();
+    let (latest, comparing) = w.archive.open_latest_chain("input").unwrap().unwrap();
+    let parsing = w
+        .archive
+        .open_chain("input", latest.chain, latest.stored)
+        .unwrap();
+    let db = Connection::open(w.archive.paths.inputs_db()).unwrap();
+    // Simulate a replaced mapping. Neither open read may splice in the
+    // replacement, and neither can silently adopt it on a later lookup.
+    db.execute("UPDATE extent SET blob=(SELECT blob FROM extent WHERE chain_offset=0) WHERE chain_offset=3", []).unwrap();
+    assert_eq!(comparing.read_range(&blobs, 0, 6).unwrap(), b"abcdef");
+    assert_eq!(parsing.read_range(&blobs, 4, 6).unwrap(), b"ef");
+    assert!(comparing.extents().is_err());
+    assert!(parsing.read_range(&blobs, 4, 6).is_err());
+    assert_eq!(stored_bytes(&w), b"abcabc");
+}

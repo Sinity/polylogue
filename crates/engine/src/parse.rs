@@ -701,10 +701,11 @@ impl<'p> ChainParse<'p> {
             });
             polylogue_store::fault::check("reparse.prepare", &chain.input.id)?;
         }
-        let stored = context
-            .archive
-            .stored_chain(&chain.input.id, chain.chain, chain.stored)?;
         if let Some(Parse::Export(parser)) = (chain.origin.open)(chain.path()) {
+            let stored =
+                context
+                    .archive
+                    .stored_chain(&chain.input.id, chain.chain, chain.stored)?;
             let stage = polylogue_store::activity::StageHandle::start(
                 polylogue_model::missing::stages::IMPORT,
             )
@@ -732,6 +733,15 @@ impl<'p> ChainParse<'p> {
         };
         let whole = chain.parser().as_ref().is_some_and(Parse::is_document);
         let chunk = if whole { u64::MAX } else { context.chunk };
+        let stored = context
+            .archive
+            .open_chain(&chain.input.id, chain.chain, chain.stored)?;
+        // A complete single blob is opened directly, bypassing the chain cursor.
+        if self.reached.at == chain.stored
+            || (self.reached.at == 0 && stored.single_file_blob().is_some())
+        {
+            stored.release();
+        }
         self.reading = Some(Reading::Records(Box::new(Records {
             stored,
             state,

@@ -12,6 +12,23 @@ use std::collections::BTreeMap;
 /// it; only such clients send it (the Python client), never this program.
 pub const IGNORES_UNKNOWN_FIELDS: &str = "ignores_unknown_fields";
 
+/// A display belongs to one reply, even on a persistent connection that
+/// sends the same request twice. The reply id is the socket's SSE id.
+#[derive(Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Display {
+    pub reply: String,
+    pub displayed: Displayed,
+}
+
+/// A terminal can display individual steps. JSON and MCP hand over a whole answer.
+#[derive(Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Displayed {
+    Answer,
+    Step(usize),
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct OutgoingRequest<'a> {
     #[serde(flatten)]
@@ -146,6 +163,7 @@ fn native_events() -> Value {
     use schemars::schema_for;
 
     json!({
+        "display": shape(schema_for!(Display).to_value()),
         "final": {
             "event": stream::ANSWER_EVENT,
             "payload": shape(schema_for!(command_surface::Answer<Value>).to_value()),

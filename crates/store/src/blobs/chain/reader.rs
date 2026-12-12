@@ -64,7 +64,7 @@ impl Cursor {
         }
         read
     }
-    fn read_open(
+    pub(super) fn read_open(
         &mut self,
         out: &mut [u8],
         extents: Option<&ExtentList>,

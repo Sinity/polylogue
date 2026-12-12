@@ -52,9 +52,10 @@ executes the installed program (`polylogue` on its `PATH` with the original
 arguments, or `POLYLOGUE_MCP_COMMAND` with the explicit `--archive` and
 `--config` choices). A custom launcher supplies the `mcp` verb and forwards
 those options. The replacement keeps standard input and output. It stops
-before replay if it selects a different daemon socket. An inherited
-anonymous file carries unanswered requests and the bytes of any unfinished
-input. Cancellation removes a pending request.
+before replay if it selects a different daemon socket or the old server's
+handoff did not identify the socket. In either case, reconnect the client.
+An inherited anonymous file carries unanswered requests and the bytes of
+any unfinished input. Cancellation removes a pending request.
 
 Inline clients supply their protocol version and capabilities with each
 request. They continue without a handshake. For clients that used

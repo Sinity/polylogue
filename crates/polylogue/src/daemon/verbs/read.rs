@@ -37,10 +37,9 @@ impl Verb for Read {
         if let Some(page) = super::page::selected(selection)? {
             return super::page::read(step, page, call);
         }
-        let displayed = step.displayed;
         let fixed_run = step.fixed_run.clone();
         let request = request(step, selection)?;
-        Ok(page(request, displayed, fixed_run, call)?
+        Ok(page(request, fixed_run, call)?
             .map(|page| StepAnswer::Read(Box::new(page)))
             .into())
     }
@@ -75,7 +74,6 @@ fn bytes(
         input: None,
         budget: ReadBudget::Default,
         cursor: None,
-        displayed: false,
         delivery: Default::default(),
         ..step
     };
@@ -136,7 +134,6 @@ pub(crate) fn target(selection: &Selection) -> Result<String, Failure> {
 /// The step's document encoding, once its options are checked.
 pub(super) fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
     let ReadStep {
-        displayed: _,
         options,
         follow: _,
         format,
@@ -219,18 +216,13 @@ pub(crate) fn step_from(request: &ReadRequest, cursor: Option<String>) -> ReadSt
     }
 }
 
-/// One page of a read, with ready calls bound to its accepted request; a
-/// page the caller displays advances its seen marks.
+/// Bind ready calls to this page's accepted request. Only an acknowledged
+/// display of the page can advance its seen marks.
 pub(crate) fn page(
     mut request: ReadRequest,
-    displayed: bool,
     fixed_run: Option<polylogue_model::RunId>,
     call: &Call<'_>,
 ) -> Result<Answer<ReadPage>, Failure> {
-    let displayed = match call.caller.channel() {
-        polylogue_model::authorship::Channel::Mcp => true,
-        channel => crate::operation::command_line(channel) && displayed,
-    };
     let history = if fixed_run.is_none()
         && request.cursor.is_none()
         && !polylogue_reading::is_object_read(&request)
@@ -271,8 +263,19 @@ pub(crate) fn page(
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    if displayed && call.caller.allows_read_effects {
-        record_seen(call.daemon, call.invocation, marks);
+    use polylogue_model::authorship::Channel;
+    if !marks.is_empty()
+        && call.caller.allows_read_effects
+        && matches!(call.caller.channel(), Channel::Cli | Channel::Mcp)
+    {
+        let write = call.invocation.request(
+            polylogue_store::user_writes::new_request_id(),
+            polylogue_model::user::UserWrite::MarkSeen { marks },
+        );
+        call.progress
+            .borrow_mut()
+            .candidates
+            .push((call.step_index, write));
     }
     let pending = page.snapshot.missing.clone();
     let missing = page.snapshot.incomplete.clone();
@@ -306,29 +309,48 @@ pub(crate) fn page(
     Ok(answer)
 }
 
-/// Records a displayed page's seen marks through the ordinary authored
-/// writer, without waiting for the commit.
-fn record_seen(
-    daemon: &Daemon,
-    invocation: &polylogue_reading::operation::Invocation,
-    marks: Vec<polylogue_model::user::SeenMark>,
-) {
-    use polylogue_store::writer::SubmitOutcome;
-    if marks.is_empty() {
-        return;
+/// Prepared at the page snapshot. Only the connection that delivered this
+/// reply can consume a candidate, once. Closing it drops everything left.
+#[derive(Default)]
+pub(crate) struct Progress {
+    candidates: Vec<(usize, polylogue_model::user::UserRequest)>,
+    emitted: usize,
+}
+
+impl Progress {
+    /// All candidates prepared so far belong to reports the stream accepted.
+    pub(crate) fn reports_emitted(&mut self) {
+        self.emitted = self.candidates.len();
     }
-    let writes = &daemon.writer();
-    let request = invocation.request(
-        polylogue_store::user_writes::new_request_id(),
-        polylogue_model::user::UserWrite::MarkSeen { marks },
-    );
-    match writes.archive().try_submit(request) {
-        // A dropped receiver leaves commit ownership with the writer, which records a failure.
-        Ok(SubmitOutcome::Committing(_)) => {}
-        Ok(SubmitOutcome::Full(_)) => {
-            polylogue_store::log!(warning, "seen marks: writer queue is full")
+
+    /// A final refusal carries no page, but earlier reports can still be acknowledged.
+    pub(crate) fn retain_emitted(&mut self) {
+        self.candidates.truncate(self.emitted);
+    }
+
+    pub(crate) fn acknowledge(
+        &mut self,
+        daemon: &Daemon,
+        displayed: crate::protocol::wire::Displayed,
+    ) {
+        use crate::protocol::wire::Displayed;
+        use polylogue_store::writer::SubmitOutcome;
+        for (_, request) in self
+            .candidates
+            .extract_if(.., |(index, _)| match displayed {
+                Displayed::Answer => true,
+                Displayed::Step(step) => *index == step,
+            })
+        {
+            match daemon.writer().archive().try_submit(request) {
+                // The writer owns the commit and reports failures.
+                Ok(SubmitOutcome::Committing(_)) => {}
+                Ok(SubmitOutcome::Full(_)) => {
+                    polylogue_store::log!(warning, "seen marks: writer queue is full")
+                }
+                Err(error) => polylogue_store::log!(error, "seen marks: {error}"),
+            }
         }
-        Err(error) => polylogue_store::log!(error, "seen marks: {error}"),
     }
 }
 

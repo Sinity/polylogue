@@ -111,6 +111,7 @@ pub(crate) fn call_with_limit(
         deadline_ms,
         cancelled,
         tool_call_id,
+        &Default::default(),
     ))
 }
 
@@ -1054,3 +1055,96 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
 }
 
 mod rows;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn broken_mcp_output_leaves_the_same_cursorless_read_unseen() {
+    use std::io::Write;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    // Fail the flush, after every byte has been accepted by the buffer.
+    // The captured frame proves this was a real page containing the message.
+    struct BrokenOutput(Vec<u8>, std::sync::mpsc::Sender<Value>);
+    impl tokio::io::AsyncWrite for BrokenOutput {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if !self.0.is_empty() {
+                let reply: Value = serde_json::from_slice(&self.0).unwrap();
+                self.0.clear();
+                let fail = reply["id"] == 2;
+                self.1.send(reply).unwrap();
+                if fail {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let d = test_daemon::start("unread delivery witness");
+    let target = Target::Daemon(crate::client::Address::for_test(&d.daemon.archive));
+    let request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params":tool_call("rows", json!({"selection":"session:claude-code:s1",
+            "steps":[{"verb":"read","from":"seen"}]}), "same-page")});
+    let (mut input, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let (sent, replies) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        runtime().unwrap().block_on(async {
+            serve(
+                tokio::net::UnixStream::from_std(server).unwrap(),
+                BrokenOutput(vec![], sent),
+                target,
+                None,
+            )
+            .await
+        })
+    });
+    let receive = || replies.recv_timeout(Duration::from_secs(10)).unwrap();
+    writeln!(input, "{}", initialize()).unwrap();
+    assert_eq!(receive()["id"], "init");
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(input, "{request}").unwrap();
+    let lost = receive();
+    drop(input);
+    worker.join().unwrap().unwrap();
+    let check_body = |reply: &Value| {
+        let answer = serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
+        let page = crate::test_answers::read(answer);
+        assert!(
+            page.document.items.iter().any(|item| matches!(
+                &item.kind, polylogue_model::read::ItemKind::Text { text }
+                    if text == "unread delivery witness"
+            )),
+            "{reply}"
+        );
+    };
+    check_body(&lost);
+    assert!(lost["result"]["_meta"].is_null());
+    d.set("browser.actions", "on");
+    let seen = test_daemon::call(
+        &d.daemon,
+        "rows",
+        json!({"selection":"annotations where kind:seen"}),
+    );
+    assert_eq!(seen.value().unwrap()["reply"]["count"], 0, "{seen:?}");
+    let retry = Peer::initialized(&d.daemon.archive).request(request);
+    check_body(&retry);
+}

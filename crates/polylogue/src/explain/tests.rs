@@ -238,10 +238,7 @@ fn help_capabilities_lists_unlisted_arguments() {
         json!(["unit", "page_size"])
     );
     assert_eq!(entry("command", "status")["tool"], "polylogue_read");
-    assert_eq!(
-        entry("verb", "read")["unlisted"],
-        json!(["displayed", "delivery"])
-    );
+    assert_eq!(entry("verb", "read")["unlisted"], json!(["delivery"]));
     assert_eq!(
         entry("verb", "brief")["unlisted"],
         json!(["mentions", "source"])

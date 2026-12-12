@@ -13,6 +13,7 @@ use std::{
 /// Rendering state belongs to one logical CLI line, including a picker boundary.
 pub(crate) struct OutputState {
     pub offset: usize,
+    pub connection: Arc<crate::client::Connection>,
     undo: Vec<String>,
     outcome: Outcome<()>,
     failed: Option<u8>,
@@ -22,6 +23,7 @@ impl Default for OutputState {
     fn default() -> Self {
         Self {
             offset: 0,
+            connection: Default::default(),
             undo: vec![],
             outcome: Outcome::Empty(()),
             failed: None,
@@ -281,7 +283,6 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
     if let Err(error) = read_stdin(&mut parsed, &mut io::stdin().lock()) {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
-    mark_displayed(&mut parsed);
     let mut request = match request(&parsed) {
         Ok(request) => request,
         Err(error) => return refusal(error, client, json),
@@ -322,33 +323,6 @@ fn resolve_row_numbers(
     }
     parsed.selection = Some(SelectionWord::References(references));
     Ok(())
-}
-
-/// Marks each read whose output a person sees on a terminal.
-fn mark_displayed(parsed: &mut ParsedLine) {
-    let json = parsed.line.json;
-    for step in &mut parsed.steps {
-        if step.verb != "read" {
-            continue;
-        }
-        let displayed = if json {
-            io::stdout().is_terminal()
-        } else {
-            match step.to.as_ref() {
-                None | Some(Destination::Stdout) => io::stdout().is_terminal(),
-                Some(Destination::Pager) => true,
-                _ => false,
-            }
-        };
-        if displayed {
-            step.step["displayed"] = serde_json::Value::Bool(true);
-        } else {
-            step.step
-                .as_object_mut()
-                .expect("a parsed step is an object")
-                .remove("displayed");
-        }
-    }
 }
 
 /// Whether a read step streams: to a file or directory, as a stream or
@@ -431,7 +405,11 @@ fn choose_in_picker(
             let code = if streamed {
                 super::write_out::line_stream(client, &before, parsed, output_state)
             } else {
-                let answer = match call(&daemon, &before) {
+                let answer = match output_state
+                    .connection
+                    .call(&daemon, &before)
+                    .map_err(client_failure)
+                {
                     Ok(answer) => answer,
                     Err(error) => return failed(&error),
                 };
@@ -605,6 +583,7 @@ fn choose_in_picker(
         );
         parsed.steps.drain(..after);
         output_state.offset = 0;
+        output_state.connection = Default::default();
         request.request_id = format!("{}-pick-suffix", request.request_id);
     }
     Continue(())
@@ -653,7 +632,11 @@ fn deliver(
             output_state,
         ));
     }
-    let answer = match call(&daemon, request) {
+    let answer = match output_state
+        .connection
+        .call(&daemon, request)
+        .map_err(client_failure)
+    {
         // The grammar part of `--explain` was printed without the daemon.
         Ok(answer)
             if parsed.line.explain
@@ -674,13 +657,24 @@ fn deliver(
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
     if json {
-        println!(
+        let mut stdout = io::stdout().lock();
+        if let Err(error) = writeln!(
+            stdout,
             "{}",
             polylogue_render::terminal::json(
                 &serde_json::to_value(&answer).expect("answer serializes"),
                 false
             )
-        );
+        )
+        .and_then(|()| stdout.flush())
+        {
+            return super::fail(client.output, false, Code::ReadOutput, &error.to_string());
+        }
+        if client.output.stdout_terminal && answer.value().is_some() {
+            output_state
+                .connection
+                .displayed(crate::protocol::wire::Displayed::Answer);
+        }
         return ExitCode::from(failed_code(&answer).unwrap_or_else(|| answer.exit_code()));
     }
     // A line that ended in a failed step (`ErrorAfter`) prints the reports
@@ -766,6 +760,7 @@ fn output(
                             StepAnswer::Read(page) => super::write_out::line_page(
                                 client,
                                 page,
+                                (state.connection.clone(), index),
                                 index + 1 == parsed.steps.len(),
                                 to,
                                 parsed

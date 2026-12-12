@@ -5,9 +5,12 @@ pub(crate) mod bundle;
 #[cfg(test)]
 mod tests;
 
+use crate::client::Connection;
+use crate::protocol::wire::Displayed;
 use base64::Engine as _;
 use polylogue_model::{bundle::Counts, read::*};
 use std::io::{self, BufWriter, Seek, Write};
+use std::sync::Arc;
 
 #[derive(Debug)]
 enum OutputError {
@@ -63,6 +66,7 @@ fn page_of(answer: &command_surface::Answer<serde_json::Value>) -> Result<ReadPa
 pub(crate) fn line_page(
     client: &crate::config::Client,
     page: &ReadPage,
+    display: (Arc<Connection>, usize),
     last_step: bool,
     destination: Option<&super::line::Destination>,
     step_format: Option<&str>,
@@ -97,11 +101,21 @@ pub(crate) fn line_page(
                 "file destination requires a streamed reading",
             ));
         }
-        Some(Destination::Pager) => through_pager(&daemon, client, answer, format),
+        Some(Destination::Pager) => through_pager(&daemon, client, answer, format, display),
         None if last_step && client.output.stdout_terminal => {
-            through_pager(&daemon, client, answer, format)
+            through_pager(&daemon, client, answer, format, display)
         }
-        _ => one_page(client, answer, format, step_format.is_none()),
+        _ => {
+            let terminal = client.output.stdout_terminal
+                && matches!(destination, None | Some(Destination::Stdout));
+            one_page(
+                client,
+                answer,
+                format,
+                step_format.is_none(),
+                terminal.then_some(display),
+            )
+        }
     };
     result.map(|_| ()).map_err(|error| {
         crate::protocol::failure(
@@ -174,13 +188,13 @@ pub(crate) fn line_stream(
         }
     }
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
+    let connection = state.connection.clone();
     let result = write_read_stream(client, parsed, state, |callback| {
-        crate::client::call_streaming(
-            &daemon,
-            &call,
-            crate::client::connection_deadline(&call, None),
-            callback,
-        )
+        crate::client::Exchange {
+            connection: Some(&connection),
+            ..crate::client::Exchange::new(&call)
+        }
+        .stream(&daemon, callback)
     });
     match result {
         Ok(code) => code,
@@ -234,6 +248,7 @@ fn one_page(
     answer: command_surface::Answer<serde_json::Value>,
     format: polylogue_render::Format,
     format_unnamed: bool,
+    display: Option<(Arc<Connection>, usize)>,
 ) -> Result<u8, OutputError> {
     let (encoded, mut next) = encode_page(client, &answer, format)?;
     if format_unnamed
@@ -248,10 +263,14 @@ fn one_page(
             }
         }
     }
-    io::stdout()
-        .lock()
+    let mut stdout = io::stdout().lock();
+    stdout
         .write_all(&encoded)
+        .and_then(|()| stdout.flush())
         .map_err(|e| e.to_string())?;
+    if let Some((connection, index)) = display {
+        connection.displayed(Displayed::Step(index));
+    }
     page_notes(client, &answer);
     if let Some(next) = next {
         eprintln!(
@@ -274,6 +293,7 @@ fn through_pager(
     client: &crate::config::Client,
     mut answer: command_surface::Answer<serde_json::Value>,
     format: polylogue_render::Format,
+    (mut connection, mut index): (Arc<Connection>, usize),
 ) -> Result<u8, OutputError> {
     let first = page_of(&answer)?;
     let (mut pager, out) = start_pager(client).map_err(|e| e.to_string())?;
@@ -286,7 +306,7 @@ fn through_pager(
         },
     };
     let mut code = answer.exit_code();
-    let shown = (|| -> Result<(), OutputError> {
+    let shown = (|| -> Result<bool, OutputError> {
         // A pager closed before the end has shown what its reader wanted.
         let closed = |error: &io::Error| error.kind() == io::ErrorKind::BrokenPipe;
         page_notes(client, &answer);
@@ -300,7 +320,7 @@ fn through_pager(
             &mut input,
         ) {
             Ok(encoder) => encoder,
-            Err(error) if closed(&error) => return Ok(()),
+            Err(error) if closed(&error) => return Ok(false),
             Err(error) => return Err(error.to_string().into()),
         };
         let mut page = first;
@@ -308,35 +328,40 @@ fn through_pager(
             for item in &page.document.items {
                 match encoder.push(item) {
                     Ok(()) => {}
-                    Err(error) if closed(&error) => return Ok(()),
+                    Err(error) if closed(&error) => return Ok(false),
                     Err(error) => return Err(error.to_string().into()),
                 }
             }
             let Some(next) = page.document.footer.next.clone() else {
                 return match encoder.finish(&page.document.footer) {
-                    Ok(_) => Ok(()),
-                    Err(error) if closed(&error) => Ok(()),
+                    Ok(_) => Ok(true),
+                    Err(error) if closed(&error) => Ok(false),
                     Err(error) => Err(error.to_string().into()),
                 };
             };
-            let mut call = next.request;
-            let mut rows: crate::protocol::line::Rows =
-                serde_json::from_value(call.arguments).map_err(|e| e.to_string())?;
-            for step in &mut rows.steps {
-                if let crate::protocol::line::Step::Read(read) = step {
-                    read.displayed = true;
-                }
-            }
-            call.arguments = serde_json::to_value(rows).map_err(|e| e.to_string())?;
-            answer = crate::client::call_ready(daemon, &call).map_err(|e| e.to_string())?;
+            // The encoder writes directly to the unbuffered pager pipe. The
+            // page is complete even if a later continuation hits EPIPE.
+            connection.displayed(Displayed::Step(index));
+            index = 0;
+            connection = Arc::default();
+            answer = connection
+                .call(daemon, &next.request)
+                .map_err(|e| e.to_string())?;
             code = code.max(answer.exit_code());
             page_notes(client, &answer);
             page = page_of(&answer)?;
         }
     })();
     drop(input);
-    pager.wait().map_err(|e| e.to_string())?;
-    shown.map(|()| code)
+    let status = pager.wait().map_err(|e| e.to_string())?;
+    let finished = shown?;
+    if !status.success() {
+        return Err(format!("pager exited with {status}").into());
+    }
+    if finished {
+        connection.displayed(Displayed::Step(index));
+    }
+    Ok(code)
 }
 
 /// Starts the configured pager (`$PAGER`, default `less -FRX`) with its
@@ -484,6 +509,22 @@ fn write_read_stream(
                 }
             } else if let Some(crate::protocol::line::LineAnswer::Steps(steps)) = answer.value() {
                 state.accept(&answer);
+                if client.output.stdout_terminal {
+                    io::stdout().flush()?;
+                    for (index, step) in steps.steps.iter().enumerate() {
+                        if matches!(
+                            step.outcome,
+                            crate::protocol::line::StepOutcome::Done {
+                                reply: crate::protocol::line::StepAnswer::Read(_),
+                                ..
+                            }
+                        ) {
+                            state
+                                .connection
+                                .displayed(Displayed::Step(state.offset + index));
+                        }
+                    }
+                }
                 state.offset += steps.steps.len();
             }
             if frame.event == crate::protocol::stream::ANSWER_EVENT {

@@ -25,11 +25,12 @@ fn directory_before(
     start: u64,
 ) -> Result<Option<PathBuf>, EngineError> {
     const WINDOW: u64 = 1 << 16;
+    let ranges = stored.ranges(blobs);
     let mut end = start;
     let mut carry = Vec::new();
     while end > 0 {
         let from = end.saturating_sub(WINDOW);
-        let mut bytes = stored.read_range(blobs, from, end)?;
+        let mut bytes = ranges.read(from, end)?;
         bytes.extend_from_slice(&carry);
         // The first piece may be the end of a line that began earlier.
         let first_line_end = if from == 0 {
@@ -98,16 +99,17 @@ impl ReferenceCapture {
         counts: &mut ReferenceCounts,
     ) -> Result<(), EngineError> {
         let stored = match chain {
-            Some(chain) if from > 0 => Some(context.archive.stored_chain(input, chain, from)?),
+            Some(chain) if from > 0 => Some(context.archive.open_chain(input, chain, from)?),
             _ => None,
         };
         // The bytes of the record the committed chain ends inside.
         let mut start = from;
         let mut carry = Vec::new();
         if let Some(stored) = &stored {
+            let ranges = stored.ranges(&context.blobs);
             while start > 0 {
                 let window = start.saturating_sub(1 << 16);
-                let mut bytes = stored.read_range(&context.blobs, window, start)?;
+                let mut bytes = ranges.read(window, start)?;
                 bytes.extend_from_slice(&carry);
                 match bytes[..(start - window) as usize]
                     .iter()
@@ -125,14 +127,35 @@ impl ReferenceCapture {
                 }
             }
         }
+        self.collect_from(
+            context,
+            input,
+            stored.as_ref(),
+            start,
+            std::io::Read::chain(carry.as_slice(), new),
+            counts,
+        )
+    }
+
+    /// Scan from a known record boundary, consulting the compared chain
+    /// only when a relative path needs a directory from an earlier record.
+    pub(crate) fn collect_from(
+        &self,
+        context: &crate::pool::Context,
+        input: &str,
+        stored: Option<&polylogue_store::blobs::StoredChain>,
+        start: u64,
+        records: impl std::io::Read,
+        counts: &mut ReferenceCounts,
+    ) -> Result<(), EngineError> {
         let blobs = &context.blobs;
         let references = self.references;
-        let mut before = || match &stored {
+        let mut before = || match stored {
             Some(stored) => directory_before(references, stored, blobs, start),
             None => Ok(None),
         };
         Collector::new(self, context).scan(
-            std::io::BufReader::new(std::io::Read::chain(carry.as_slice(), new)),
+            std::io::BufReader::new(records),
             start,
             &mut before,
             input,
