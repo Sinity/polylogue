@@ -452,6 +452,54 @@ fn replay_of_the_same_frame_still_replaces_text_and_placement() {
 }
 
 #[test]
+fn sparse_statement_text_uses_local_positions_and_rejects_broken_references() {
+    let w = test_archive();
+    let (part, selection) = selected(&original(), &[1, 2]);
+    write(
+        &w,
+        projected_batch("partial", part.clone(), selection.clone()),
+    );
+    let mut index = Connection::open(w.archive.index_db()).unwrap();
+    crate::content::register_group_body(&index).unwrap();
+    let (pk, text_id): (i64, i64) = index
+        .query_row(
+            "SELECT m.statement_pk,b.text_id FROM message m
+             JOIN block b ON b.message_pk=m.pk WHERE b.position=1",
+            [],
+            |r| <(_, _)>::try_from(r),
+        )
+        .unwrap();
+    let mut reader = crate::content::Reader::with_group_cache();
+    let stored = crate::read::read_statement(&index, &mut reader, pk).unwrap();
+    assert_eq!(stored.message, part);
+    assert_eq!(stored.selection, selection);
+    assert_eq!(stored.text_ids, [None, Some(text_id)]);
+
+    // Source ordinal 2 is outside this two-block body. A dangling key
+    // must also fail, even after the reader has seen the valid group.
+    for change in [
+        "UPDATE message_parse SET text_keys=json_object('2',(SELECT text_id FROM block WHERE position=1))",
+        "UPDATE message_parse SET text_keys=json_object('bad',(SELECT text_id FROM block WHERE position=1))",
+        "UPDATE message_parse SET text_keys='{\"1\":-1}'",
+        "UPDATE message_parse SET text_keys='{\"1\":null}'",
+        "UPDATE text SET group_id=-1",
+        "UPDATE text SET start=-1",
+        "UPDATE text SET length=9223372036854775807",
+    ] {
+        let tx = index.transaction().unwrap();
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON").unwrap();
+        tx.execute(change, []).unwrap();
+        assert!(
+            matches!(
+                crate::read::read_statement(&tx, &mut reader, pk),
+                Err(StoreError::StoredValue { .. })
+            ),
+            "{change}"
+        );
+    }
+}
+
+#[test]
 fn sparse_replacement_resolves_its_own_text_even_when_the_piece_matches() {
     let w = test_archive();
     let message = original();

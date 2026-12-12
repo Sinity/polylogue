@@ -904,7 +904,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut found = self
             .tx()
             .prepare_cached(
-                "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.source_start,r.source_start+r.source_length,r.body
+                "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.source_start,r.source_start+r.source_length,r.body,r.text_keys
                  FROM document_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.document_id=?1",
             )?
             .query_map([id], |r| {
@@ -917,6 +917,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
                     r.get::<_, Vec<u8>>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -967,8 +968,13 @@ impl<'c> CompositionWork<'_, 'c> {
                 .execute(params![pk, input_pk, chain, start, length, self.context.counter])?;
             return Ok(());
         }
-        let (document, text_ids) = parses::read_document(self.tx(), input_pk, chain, id)?
-            .ok_or_else(|| StoreError::Invalid("a document parse has no body".into()))?;
+        let mut document: polylogue_model::Document = crate::encoding::unpack_json(&winner.7)?;
+        let text_ids = parses::restore_texts(
+            self.context.tx,
+            &mut self.reader,
+            &winner.8,
+            &mut document.blocks,
+        )?;
         let prepared = PreparedDocument::new(&document)?;
         let time = crate::encoding::TimeColumns::of(document.source_time, document.time_accuracy());
         let pk = match stored {

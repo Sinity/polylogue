@@ -762,8 +762,7 @@ pub(crate) fn read_known_parse(
 ) -> Result<StoredParse> {
     let (mut message, pieces) =
         crate::encoding::read_message_content(reader.bytes(conn, content)?, true)?;
-    let mut text_ids = vec![None; message.blocks.len()];
-    restore_texts(conn, text_keys, &mut message.blocks, &mut text_ids)?;
+    let text_ids = restore_texts(conn, reader, text_keys, &mut message.blocks)?;
     layout.check_count(message.blocks.len())?;
     let selection = layout.selection(hash)?;
     selection.validate(message.blocks.len())?;
@@ -810,57 +809,48 @@ pub(super) fn document_source_order(body: &[u8]) -> Result<DocumentSourceOrder> 
     crate::encoding::unpack_json(body)
 }
 
-/// A document parse's body, with its texts restored.
-pub(super) fn read_document(
+/// Text keys name local positions, even in a sparse parse. Keep dangling
+/// keys visible and let the same reader share groups across statements.
+pub(super) fn restore_texts(
     conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    document: &str,
-) -> Result<Option<(polylogue_model::Document, Vec<Option<i64>>)>> {
-    let stored: Option<(Vec<u8>, String)> = conn
-        .prepare_cached("SELECT body,text_keys FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3")?
-        .query_row(params![input_pk, chain, document], |r| <(_, _)>::try_from(r))
-        .optional()?;
-    stored
-        .map(|(body, keys)| {
-            let mut read: polylogue_model::Document = crate::encoding::unpack_json(&body)?;
-            let mut text_ids = vec![None; read.blocks.len()];
-            restore_texts(conn, &keys, &mut read.blocks, &mut text_ids)?;
-            Ok((read, text_ids))
-        })
-        .transpose()
-}
-
-fn restore_texts(
-    conn: &Connection,
+    reader: &mut crate::content::Reader,
     keys: &str,
     blocks: &mut [Block],
-    text_ids: &mut [Option<i64>],
-) -> Result<()> {
+) -> Result<Vec<Option<i64>>> {
+    let mut text_ids = vec![None; blocks.len()];
     if keys == "{}" {
-        return Ok(());
+        return Ok(text_ids);
     }
     let mut statement = conn.prepare_cached(
-        "SELECT k.key,k.value,pl_group_body(g.body,g.at,g.length),t.start,t.length
-         FROM json_each(?1) k LEFT JOIN text t ON t.id=k.value
-         LEFT JOIN content_group g ON g.id=t.group_id",
+        "SELECT k.key,k.value,t.group_id,t.start,t.length
+         FROM json_each(?1) k LEFT JOIN text t ON t.id=k.value",
     )?;
     let mut rows = statement.query([keys])?;
     while let Some(row) = rows.next()? {
-        let position: String = row.get(0)?;
-        let idx = position
-            .parse::<usize>()
-            .map_err(|_| StoreError::stored_data("a stored text has an invalid block position"))?;
-        let text = crate::text_rows::joined(row, 2)?;
+        let idx = row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(|position| position.parse::<usize>().ok())
+            .ok_or_else(|| {
+                StoreError::stored_data("a stored text has an invalid block position")
+            })?;
         let block = blocks
             .get_mut(idx)
             .ok_or_else(|| StoreError::stored(0, "a stored text names a block the body lacks"))?;
-        crate::encoding::restore_text(block, text);
+        let range = crate::content::ContentRange {
+            group: row
+                .get::<_, Option<i64>>(2)?
+                .ok_or_else(|| StoreError::stored(2, "a text row has no group"))?,
+            start: row.get(3)?,
+            length: row.get(4)?,
+        };
+        crate::encoding::restore_text(block, reader.text(conn, range)?);
         if crate::encoding::block_text(block).is_some() {
             text_ids[idx] = Some(row.get(1)?);
         }
     }
-    Ok(())
+    Ok(text_ids)
 }
 
 /// Removes the released content groups nothing names any more.
