@@ -507,17 +507,17 @@ impl Reader<'_> {
                         (
                             row.input_pk,
                             row.input,
-                            row.source_chain,
-                            row.source_start,
-                            row.source_end,
+                            Some(row.source_chain),
+                            Some(row.source_start),
+                            Some(row.source_end),
                         )
                     })
             }
             RecordTable::Event => {
                 let key = crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, id)?;
                 conn.prepare_cached(
-                    "SELECT e.input_pk, i.id, e.source_chain, e.source_start, e.source_start+e.source_length
-                     FROM event e JOIN input_key i ON i.pk=e.input_pk
+                    "SELECT p.input_pk, i.id, p.chain, p.source_start, p.source_start+p.source_length
+                     FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
                      WHERE e.pk IN (SELECT value FROM json_each(?1))",
                 )?
                 .query_row([key], |row| <(_, _, _, _, _)>::try_from(row))
@@ -531,11 +531,9 @@ impl Reader<'_> {
             Some(end) => end,
             None => conn.scalar("SELECT coalesce(
                     (SELECT min(s) FROM (
-                        SELECT source_start AS s FROM message WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3
+                        SELECT min(source_start) AS s FROM message_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
                         UNION ALL
-                        SELECT source_start FROM message_other_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
-                        UNION ALL
-                        SELECT source_start FROM event WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3)),
+                        SELECT min(source_start) FROM event_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3)),
                     (SELECT parsed_length FROM parse_state WHERE input_pk = ?1 AND chain = ?2),
                     ?3)", params![input_pk, chain, start])?,
         };

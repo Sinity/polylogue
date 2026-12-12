@@ -37,21 +37,23 @@ row! {
         parent_id: String,
     }
     statements {
-        const OF_MESSAGE = "SELECT DISTINCT p.child_id,ir.id AS source_input,s.chain AS source_chain,ps.parser_version,s.position,s.record_position,p.parent_id FROM message m JOIN session_prefix p ON p.parent_id=?2 AND p.copies_prefix=1 AND p.branch_point IS NULL JOIN (SELECT own.pk, own.input_pk, own.source_chain AS chain, own.position, own.record_position FROM message own WHERE own.id=?1 UNION ALL SELECT o.message_pk, o.input_pk, o.chain, o.position, o.record_position FROM message_other_parse o WHERE o.message_pk=(SELECT pk FROM message WHERE id=?1)) s ON s.pk=m.pk JOIN input_key ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain WHERE m.id=?1 AND m.duplicate_of IS NULL AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0) AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)";
-        const CHATGPT_STATEMENTS = "WITH statements AS (
-            SELECT m.stated_session AS child_id,m.input_pk,m.source_chain AS chain,m.position,m.record_position
-            FROM message m WHERE m.id=?1 AND m.stated_session IS NOT NULL AND m.stated_id IS NULL
-            UNION ALL
-            SELECT o.session_id,o.input_pk,o.chain,o.position,o.record_position
-            FROM message m JOIN message_other_parse o ON o.message_pk=m.pk
-            WHERE m.id=?1 AND o.message_id=m.id)
-          SELECT s.child_id,i.id AS source_input,s.chain AS source_chain,p.parser_version,
+        const OF_MESSAGE = "SELECT DISTINCT p.child_id,ir.id AS source_input,s.chain AS source_chain,
+            ps.parser_version,s.position,s.record_position,p.parent_id
+            FROM message m JOIN message_parse s ON s.message_pk=m.pk
+            JOIN session_prefix p ON p.parent_id=?2 AND p.copies_prefix=1 AND p.branch_point IS NULL
+            JOIN input_key ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain
+            WHERE m.id=?1 AND m.duplicate_of IS NULL
+              AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain
+                         AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0)
+              AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain
+                             AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)";
+        const CHATGPT_STATEMENTS = "SELECT s.session_id AS child_id,i.id AS source_input,s.chain AS source_chain,p.parser_version,
                  s.position,s.record_position,?2 AS parent_id
-          FROM statements s JOIN input_key i ON i.pk=s.input_pk
+          FROM message m JOIN message_parse s ON s.message_pk=m.pk JOIN input_key i ON i.pk=s.input_pk
           JOIN parse_state p ON p.input_pk=s.input_pk AND p.chain=s.chain
-          WHERE s.child_id<>?2 AND NOT EXISTS(
-            SELECT 1 FROM shared_prefix_message listed WHERE listed.child_id=s.child_id
-              AND listed.message_id=?1 AND listed.input_pk=s.input_pk AND listed.chain=s.chain)";
+          WHERE m.id=?1 AND s.message_id=m.id AND s.session_id<>?2 AND NOT EXISTS(
+            SELECT 1 FROM shared_prefix_message listed WHERE listed.child_id=s.session_id
+              AND listed.message_id=m.id AND listed.input_pk=s.input_pk AND listed.chain=s.chain)";
     }
 }
 
@@ -77,14 +79,13 @@ row! {
         source_chain: i64,
     }
     statements {
-        const OF_SESSION = "SELECT e.content_group,e.content_start,e.content_length,e.data_length,
-            s.id AS session_id,e.after_message_id,i.id AS input,e.source_chain
-            FROM event e LEFT JOIN session s ON s.pk=e.session_pk
-            JOIN input_key i ON i.pk=e.input_pk
+        const OF_SESSION = "SELECT p.content_group,p.content_start,p.content_length,p.data_length,
+            ?2 AS session_id,e.after_message_id,i.id AS input,p.chain AS source_chain
+            FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
             WHERE e.session_pk=?1 ORDER BY e.position,e.id";
-        const RELOCATED = "SELECT e.content_group,e.content_start,e.content_length,e.data_length,
-            s.id AS session_id,e.after_message_id,'' AS input,0 AS source_chain
-            FROM event e LEFT JOIN session s ON s.pk=e.session_pk
+        const RELOCATED = "SELECT p.content_group,p.content_start,p.content_length,p.data_length,
+            ?2 AS session_id,e.after_message_id,'' AS input,0 AS source_chain
+            FROM event e JOIN event_parse p ON p.pk=e.statement_pk
             WHERE e.session_pk=?1 AND e.kind='relocated' ORDER BY e.position DESC, e.id DESC LIMIT 1";
     }
 }
@@ -232,11 +233,15 @@ impl Reader<'_> {
         let mut reader = crate::content::Reader::default();
         let conn = self.conn()?;
         let mut events = Vec::new();
-        let _ = conn.each(&BundleEvent::OF_SESSION, [pk], |row| {
-            let (event, input, chain) = row.event(conn, &mut reader)?;
-            events.push((event, input, chain));
-            Ok(ControlFlow::Continue(()))
-        })?;
+        let _ = conn.each(
+            &BundleEvent::OF_SESSION,
+            rusqlite::params![pk, id.to_string()],
+            |row| {
+                let (event, input, chain) = row.event(conn, &mut reader)?;
+                events.push((event, input, chain));
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
         // What a parse left in the stored bytes is shown from them.
         Ok(events
             .into_iter()
@@ -266,7 +271,10 @@ impl Reader<'_> {
         };
         let mut reader = crate::content::Reader::default();
         let relocated = conn
-            .maybe(&BundleEvent::RELOCATED, [pk])?
+            .maybe(
+                &BundleEvent::RELOCATED,
+                rusqlite::params![pk, id.to_string()],
+            )?
             .map(|row| row.event(conn, &mut reader))
             .transpose()?;
         if let Some((event, _, _)) = relocated

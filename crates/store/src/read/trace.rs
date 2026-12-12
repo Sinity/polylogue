@@ -24,27 +24,17 @@ row! {
         field_groups: Json<Vec<FieldGroup>>,
     }
     statements {
-        const OF_MESSAGE = "WITH statements AS (
-            SELECT m.pk AS message_pk, m.input_pk, m.source_chain AS chain,
-                m.source_start, m.source_start + m.source_length AS source_end, m.route,
-                1 AS shown, coalesce(m.stated_id,m.id) AS stated_message,
-                coalesce(m.stated_session,s.id) AS stated_session,
-                m.stated_id IS NOT NULL OR m.stated_session IS NOT NULL AS renamed,
-                typeof(m.block_shape)='blob' AS sparse
-            FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id=?1
-            UNION ALL
-            SELECT m.pk, o.input_pk, o.chain, o.source_start, o.source_start + o.source_length,
-                o.route, 0, o.message_id, o.session_id, 0, 0
-            FROM message m JOIN message_other_parse o ON o.message_pk=m.pk WHERE m.id=?1
-        )
-        SELECT i.id AS input, claim.chain, claim.source_start, claim.source_end,
-            claim.route, claim.shown, claim.stated_message, claim.stated_session, claim.renamed, claim.sparse,
+        const OF_MESSAGE = "SELECT i.id AS input, claim.chain, claim.source_start,
+            claim.source_start + claim.source_length AS source_end, claim.route,
+            (claim.pk=m.statement_pk) AS shown, claim.message_id AS stated_message,
+            claim.session_id AS stated_session, (claim.message_id<>m.id OR claim.session_id<>s.id) AS renamed,
+            (claim.pk=m.statement_pk AND typeof(claim.block_shape)='blob') AS sparse,
             (SELECT json_group_array(r.field_group ORDER BY r.field_group)
              FROM message_route r
-             WHERE r.message_pk=claim.message_pk AND r.input_pk=claim.input_pk AND r.chain=claim.chain
-               AND r.message_id=claim.stated_message AND r.session_id=claim.stated_session) AS field_groups
-        FROM statements claim JOIN input_key i ON i.pk=claim.input_pk
-        ORDER BY claim.shown DESC, input, claim.chain, claim.stated_message, claim.stated_session";
+             WHERE r.message_pk=m.pk AND r.statement_pk=claim.pk) AS field_groups
+        FROM message m JOIN message_parse claim ON claim.message_pk=m.pk
+        JOIN input_key i ON i.pk=claim.input_pk JOIN session s ON s.pk=m.session_pk
+        WHERE m.id=?1 ORDER BY shown DESC, input, claim.chain, claim.message_id, claim.session_id";
     }
 }
 

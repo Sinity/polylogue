@@ -118,7 +118,7 @@ fn failure_line(output: &str) -> Option<String> {
 }
 /// The columns of one shown block of a pair, before `matched`.
 macro_rules! block_columns {
-    ($block:literal, $message:literal, $session:literal, $as:literal) => {
+    ($block:literal, $message:literal, $session:literal, $statement:literal, $as:literal) => {
         concat!(
             $block,
             ".pk AS ",
@@ -147,8 +147,8 @@ macro_rules! block_columns {
             ".call_id AS ",
             $as,
             "call_id, ",
-            $message,
-            ".version_hash AS ",
+            $statement,
+            ".hash AS ",
             $as,
             "version, ",
             $message,
@@ -174,8 +174,9 @@ row! {
     statements {
         const OF_MESSAGE = concat!(
             "SELECT ",
-            block_columns!("b", "m", "s", ""),
+            block_columns!("b", "m", "s", "p", ""),
             " FROM message m JOIN session s ON s.pk=m.session_pk
+            JOIN message_parse p ON p.pk=m.statement_pk
             JOIN block b ON b.session_pk=m.session_pk AND b.pk IN (",
             crate::ordered_blocks::block_ids_at_source_position!("m.pk"),
             ") WHERE m.id=?1 AND m.duplicate_of IS NULL"
@@ -208,16 +209,18 @@ row! {
     statements {
         const OF_BLOCK = concat!(
             "SELECT ",
-            block_columns!("cb", "cm", "cs", ""),
+            block_columns!("cb", "cm", "cs", "cp", ""),
             ", ",
-            block_columns!("rb", "rm", "rs", "result_"),
+            block_columns!("rb", "rm", "rs", "rp", "result_"),
             ", rb.kind='tool_result' AND rb.session_pk=t.session_pk AND rm.session_pk=t.session_pk
               AND rm.duplicate_of IS NULL AND cb.call_id IS NOT NULL AND rb.call_id=cb.call_id AS matched
             FROM tool_call t
             JOIN block cb ON cb.pk=t.call_block_pk AND cb.session_pk=t.session_pk AND cb.kind='tool_call'
             JOIN message cm ON cm.pk=cb.message_pk AND cm.session_pk=t.session_pk
+            JOIN message_parse cp ON cp.pk=cm.statement_pk
             JOIN session cs ON cs.pk=cm.session_pk
             LEFT JOIN message rm ON rm.id=t.result_message_id
+            LEFT JOIN message_parse rp ON rp.pk=rm.statement_pk
             LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
             LEFT JOIN session rs ON rs.pk=rm.session_pk
             WHERE (t.call_block_pk=?1 OR t.pk IN (SELECT t2.pk FROM block b2 JOIN message m2 ON m2.pk=b2.message_pk

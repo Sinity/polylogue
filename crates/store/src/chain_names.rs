@@ -88,20 +88,23 @@ impl EarlierRows for ChainRows {
         let row = self
             .conn
             .prepare_cached(
-                "SELECT message_id,source_start,source_start+source_length,id_kind FROM message_parse
+                "SELECT pk,source_start,source_start+source_length,id_kind FROM message_parse
                  WHERE input_pk=?1 AND chain=?2 AND response_key=?3 AND session_id=?4
-                 ORDER BY source_start LIMIT 1",
+                 ORDER BY source_start,message_id LIMIT 1",
             )?
             .query_row(
                 params![self.input_pk, self.chain, key, session.to_string()],
-                |row| <(String, i64, i64, String)>::try_from(row),
+                |row| <(i64, i64, i64, String)>::try_from(row),
             )
             .optional()?;
-        let Some((id, offset, end, id_kind)) = row else {
+        let Some((statement_pk, offset, end, id_kind)) = row else {
             return Ok(None);
         };
-        let (message, _) = crate::writer::read_message(&self.conn, self.input_pk, self.chain, &id)?
-            .ok_or_else(|| StoreError::internal("a response's reading is absent"))?;
+        let stored = crate::read::read_statement(
+            &self.conn,
+            &mut crate::content::Reader::default(),
+            statement_pk,
+        )?;
         let position = |value: i64| {
             u64::try_from(value).map_err(|_| StoreError::stored(0, "negative source position"))
         };
@@ -112,7 +115,7 @@ impl EarlierRows for ChainRows {
                 .ok_or_else(|| StoreError::stored(3, "unknown message ID kind"))?,
             page_text: false,
             response: Some(key.to_owned()),
-            message,
+            message: stored.message,
             attributes: Default::default(),
         }))
     }
@@ -169,7 +172,7 @@ impl EarlierRows for ChainRows {
             .prepare_cached(
                 "SELECT message_id FROM message_parse
                  WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-                 ORDER BY source_start DESC LIMIT 1",
+                 ORDER BY source_start DESC,message_id LIMIT 1",
             )?
             .query_row(
                 params![self.input_pk, self.chain, session.to_string()],
@@ -180,13 +183,14 @@ impl EarlierRows for ChainRows {
             .transpose()
     }
 
-    /// The session of a message of the chain.
+    /// The last session stated for this message in the chain's own order.
     fn session_of(&mut self, message: &MessageId) -> Result<Option<SessionId>> {
         let id = self
             .conn
             .prepare_cached(
                 "SELECT session_id FROM message_parse
-                 WHERE message_id=?1 AND input_pk=?2 AND chain=?3",
+                 WHERE message_id=?1 AND input_pk=?2 AND chain=?3
+                 ORDER BY source_start DESC,session_id LIMIT 1",
             )?
             .query_row(
                 params![message.to_string(), self.input_pk, self.chain],

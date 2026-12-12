@@ -102,7 +102,7 @@ row! {
     }
     statements {
         const OF_VERSION = "SELECT i.id AS input, r.chain, r.source_start + r.source_length AS source_end
-            FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1 AND r.hash=?2";
+            FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_pk=?1 AND r.hash=?2";
     }
 }
 
@@ -110,11 +110,11 @@ row! {
 /// parses that state it, since a shown version can join the blocks of
 /// several (a sparse export's union). Each parse's commit is the
 /// archive's for its byte range.
-fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64>> {
+fn version_commit(conn: &Connection, pk: MessagePk, hash: &[u8]) -> Result<Option<u64>> {
     let mut latest = None;
     for parse in conn.all(
         &MessageVersionParse::OF_VERSION,
-        rusqlite::params![id, hash],
+        rusqlite::params![pk, hash],
     )? {
         let end = u64::try_from(parse.source_end)
             .map_err(|_| StoreError::stored(0, "negative message source endpoint"))?;
@@ -122,6 +122,32 @@ fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64
         latest = latest.max(commit);
     }
     Ok(latest)
+}
+
+/// Decode one exact statement, including its original block layout and texts.
+pub(crate) fn read_statement(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    statement_pk: i64,
+) -> Result<crate::writer::parses::StoredParse> {
+    let (keys, layout, hash, content) = conn
+        .prepare_cached(
+            "SELECT text_keys,block_shape,hash,content_group,content_start,content_length
+             FROM message_parse WHERE pk=?1",
+        )?
+        .query_row([statement_pk], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                crate::content::ContentRange {
+                    group: row.get(3)?,
+                    start: row.get(4)?,
+                    length: row.get(5)?,
+                },
+            ))
+        })?;
+    crate::writer::parses::read_known_parse(conn, reader, &keys, &layout, &hash, content)
 }
 
 row! {
@@ -146,18 +172,23 @@ row! {
 row! {
     /// The shown message and the input and chain its parse came from.
     pub(crate) struct SessionMessageSource {
+        pk: MessagePk,
         pub(crate) input_pk: i64,
         pub(crate) input: String,
-        pub(crate) source_chain: Option<i64>,
-        stated_id: Option<String>,
-        version_hash: Option<Vec<u8>>,
-        pub(crate) source_start: Option<i64>,
-        pub(crate) source_end: Option<i64>,
+        pub(crate) source_chain: i64,
+        pub(crate) source_start: i64,
+        pub(crate) source_end: i64,
+        version_hash: Vec<u8>,
+        original_blocks: Option<String>,
+        content_group: i64,
+        content_start: i64,
+        content_length: i64,
     }
     statements {
-        pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.stated_id,
-            m.version_hash, m.source_start, m.source_start+m.source_length AS source_end
-            FROM message m JOIN input_key i ON i.pk=m.input_pk
+        pub(crate) const OF_MESSAGE = "SELECT m.pk, p.input_pk, i.id AS input, p.chain AS source_chain,
+            p.source_start, p.source_start+p.source_length AS source_end, p.hash AS version_hash,
+            m.original_blocks, p.content_group, p.content_start, p.content_length
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key i ON i.pk=p.input_pk
             WHERE m.id=?1";
     }
 }
@@ -165,11 +196,12 @@ row! {
 row! {
     /// A shown message's version.
     struct MessageCommit {
-        stated_id: String,
+        pk: MessagePk,
         version_hash: Vec<u8>,
     }
     statements {
-        const OF_MESSAGE = "SELECT coalesce(m.stated_id,m.id) AS stated_id, m.version_hash FROM message m WHERE m.id=?1 AND m.version_hash IS NOT NULL";
+        const OF_MESSAGE = "SELECT m.pk, p.hash AS version_hash
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1";
     }
 }
 
@@ -180,8 +212,12 @@ row! {
         model: Option<String>,
     }
     statements {
-        const OF_VERSION = "SELECT at_time, model FROM message
-            WHERE (id=?1 OR stated_id=?1) AND version_hash=?2";
+        const OF_VERSION = "SELECT m.at_time, m.model
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+            WHERE m.id=?1 AND p.hash=?2";
+        const OF_STATED_VERSION = "SELECT m.at_time, m.model
+            FROM message_parse p JOIN message m ON m.statement_pk=p.pk
+            WHERE p.message_id=?1 AND p.hash=?2 ORDER BY m.id LIMIT 1";
     }
 }
 
@@ -202,10 +238,9 @@ macro_rules! message_columns {
         "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at_time, m.parent_id,
             m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.output_tokens,
             m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms, m.attrs_json,
-            m.cache_write_1h_tokens, m.speed, m.version_hash, m.original_blocks,
-            CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
-            CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
-            m.on_active_path, m.content_group, m.content_start, m.content_length,
+            m.cache_write_1h_tokens, m.speed, p.hash AS version_hash, m.original_blocks,
+            source_input.id AS source_input, p.chain AS source_chain,
+            m.on_active_path, p.content_group, p.content_start, p.content_length,
             "
     };
 }
@@ -231,10 +266,10 @@ row! {
         attrs_json: Option<String>,
         cache_write_1h_tokens: Option<u64>,
         speed: Option<String>,
-        version_hash: Option<Vec<u8>>,
+        version_hash: Vec<u8>,
         original_blocks: Option<String>,
-        source_input: Option<String>,
-        source_chain: Option<i64>,
+        source_input: String,
+        source_chain: i64,
         on_active_path: Option<bool>,
         content_group: i64,
         content_start: i64,
@@ -247,13 +282,13 @@ row! {
         const GIVEN_ORDER = concat!(
             message_columns!(),
             "?2 AS record_order
-            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key source_input ON source_input.pk=p.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
         );
         const GIVEN_ORDER_FROM = concat!(
             message_columns!(),
             "?4 AS record_order
-            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
+            FROM message m JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key source_input ON source_input.pk=p.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
         );
@@ -1517,24 +1552,31 @@ impl Reader<'_> {
         let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
             return Ok(None);
         };
-        let missing = || StoreError::stored(0, "the message has no source parse");
-        let hash = source.version_hash.ok_or_else(missing)?;
-        let mut ids = vec![id.to_string()];
-        if let Some(stated) = source.stated_id {
-            ids.push(stated);
-        }
         let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-        let (mut message, selection) =
-            crate::writer::parses::read_version_parse(conn, &mut content, &ids, &hash)?
-                .map(|stored| (stored.message, stored.selection))
-                .ok_or_else(missing)?;
+        let bytes = content.bytes(
+            conn,
+            crate::content::ContentRange {
+                group: source.content_group,
+                start: source.content_start,
+                length: source.content_length,
+            },
+        )?;
+        let (mut message, _) = crate::encoding::read_message_fields(bytes)?;
+        message.blocks = crate::ordered_blocks::message(conn, source.pk.0, true, &mut content)?;
+        let selection = crate::ordered_blocks::selection(
+            conn,
+            source.pk.0,
+            &source.version_hash,
+            source.original_blocks.as_deref(),
+            message.blocks.len(),
+            true,
+        )?;
         // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
         // place, which still reads as encrypted reasoning or restated history.
-        if let Some(chain) = source.source_chain
-            && let Err(error) =
-                self.resolve_stored_blocks(&source.input, chain, &mut message.blocks)
+        if let Err(error) =
+            self.resolve_stored_blocks(&source.input, source.source_chain, &mut message.blocks)
         {
             crate::log!(
                 warning,
@@ -1551,19 +1593,20 @@ impl Reader<'_> {
         id: &MessageId,
         version: polylogue_model::BlobHash,
     ) -> Result<Option<(polylogue_model::read::TimeValue, Option<String>)>> {
-        Ok(self
-            .conn()?
-            .maybe(
-                &ShownHeader::OF_VERSION,
-                params![id.to_string(), version.0.as_slice()],
-            )?
-            .map(|header| {
-                let Json((at, evidence)) = header.at_time;
-                (
-                    polylogue_model::read::TimeValue { at, evidence },
-                    header.model,
-                )
-            }))
+        let conn = self.conn()?;
+        let name = id.to_string();
+        let key = params![name, version.0.as_slice()];
+        let header = match conn.maybe(&ShownHeader::OF_VERSION, key)? {
+            Some(header) => Some(header),
+            None => conn.maybe(&ShownHeader::OF_STATED_VERSION, key)?,
+        };
+        Ok(header.map(|header| {
+            let Json((at, evidence)) = header.at_time;
+            (
+                polylogue_model::read::TimeValue { at, evidence },
+                header.model,
+            )
+        }))
     }
 
     /// Commit of the shown stored rows, including all contributing sparse
@@ -1573,7 +1616,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
         match conn.maybe(&MessageCommit::OF_MESSAGE, [id.to_string()])? {
-            Some(commit) => version_commit(conn, &commit.stated_id, &commit.version_hash),
+            Some(commit) => version_commit(conn, commit.pk, &commit.version_hash),
             None => Ok(None),
         }
     }
@@ -1708,10 +1751,8 @@ impl Reader<'_> {
             };
             // A read of whole values shows what the parse left in the
             // stored bytes.
-            if content.structured
-                && let (Some(input), Some(chain)) = (&row.source_input, row.source_chain)
-            {
-                self.resolve_stored_blocks(input, chain, &mut blocks)?;
+            if content.structured {
+                self.resolve_stored_blocks(&row.source_input, row.source_chain, &mut blocks)?;
             }
             // Sourced visits emit portable records. The content version
             // identifies its own header, even when placement or fields differ.
@@ -1722,7 +1763,7 @@ impl Reader<'_> {
                     length: row.content_length,
                 })?;
                 let (mut original, _) = crate::encoding::read_message_fields(bytes)?;
-                let hash = row.version_hash.ok_or_else(|| StoreError::stored_data("the message has no source parse"))?;
+                let hash = row.version_hash;
                 let stored = match (visible, &row.original_blocks) {
                     (true, _) => blocks.len(),
                     (false, Some(_)) => 0,
@@ -1737,7 +1778,7 @@ impl Reader<'_> {
                     blocks: crate::ordered_blocks::selection(
                         self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
                     )?,
-                    committed: version_commit(self.conn()?, &original.id.to_string(), &hash)?,
+                    committed: version_commit(self.conn()?, pk, &hash)?,
                     ordinal: order::checked(ordinal)?,
                     on_active_path: row.on_active_path,
                     inherited: false,

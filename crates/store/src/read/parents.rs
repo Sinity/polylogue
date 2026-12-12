@@ -53,14 +53,8 @@ row! {
         const OF_COPY = concat!(
             super::order::record_ranks!(),
             "SELECT DISTINCT m.pk, m.id, c.record_order, ir.id AS input, s.chain, s.position, s.record_position
-            FROM (SELECT own.pk, own.input_pk, own.source_chain AS chain, own.position, own.record_position
-                  FROM message own WHERE own.session_pk = ?1
-                  UNION ALL
-                  SELECT beside.pk, o.input_pk, o.chain, o.position, o.record_position
-                  FROM message beside JOIN message_other_parse o ON o.message_pk = beside.pk
-                  WHERE beside.session_pk = ?1) s
-            JOIN message m ON m.pk = s.pk
-            JOIN record_ranks c ON c.pk=m.pk
+            FROM record_ranks c JOIN message m ON m.pk=c.pk
+            JOIN message_parse s ON s.message_pk=m.pk
             JOIN input_key ir ON ir.pk=s.input_pk
             WHERE m.duplicate_of IS NULL
               AND EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
@@ -76,8 +70,7 @@ row! {
 macro_rules! listed_copy_evidence {
     () => {
         "(m.session_pk=(SELECT pk FROM session WHERE id=p.parent_id)
-          OR (m.stated_session=p.parent_id AND m.stated_id IS NULL)
-          OR EXISTS(SELECT 1 FROM message_other_parse o
+          OR EXISTS(SELECT 1 FROM message_parse o
                     WHERE o.message_pk=m.pk AND o.message_id=p.message_id AND o.session_id=p.parent_id)
           OR EXISTS(SELECT 1 FROM shared_prefix_message prior JOIN session owner ON owner.pk=m.session_pk
                     WHERE prior.child_id=p.parent_id AND prior.parent_id=owner.id
@@ -117,12 +110,8 @@ row! {
              FROM members p JOIN ranks r ON r.pk=p.pk JOIN session s ON s.pk=p.session_pk",
         );
         const STATED_ELSEWHERE = "WITH members AS (
-            SELECT m.pk,m.id AS message_id,m.session_pk,m.input_pk,m.source_chain AS chain,m.position,m.record_position
-            FROM message m WHERE m.stated_session=?1 AND m.stated_id IS NULL AND m.session_pk<>?2
-              AND m.duplicate_of IS NULL
-            UNION ALL
-            SELECT m.pk,m.id,m.session_pk,o.input_pk,o.chain,o.position,o.record_position
-            FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
+            SELECT m.pk,m.id AS message_id,m.session_pk,o.input_pk,o.chain,o.position,o.record_position
+            FROM message_parse o JOIN message m ON m.pk=o.message_pk
             WHERE o.session_id=?1 AND o.message_id=m.id AND m.session_pk<>?2 AND m.duplicate_of IS NULL),
           ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
                     FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)

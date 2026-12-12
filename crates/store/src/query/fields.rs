@@ -228,7 +228,7 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
                 start: "at",
                 until: "at_until",
             }),
-            crate::content::BODY_BYTES_SQL.to_owned(),
+            crate::content::sql_for(crate::content::BODY_BYTES_SQL, "{r}p"),
             TimeStorage::Event,
         ),
         (Documents, "source_time") => (
@@ -638,22 +638,15 @@ fn notes_withdrawn(a: &Aliases) -> String {
 pub use crate::annotations::sql::{current_annotation, withdrawn_annotation};
 
 /// When Polylogue first had message `m`'s bytes: the earliest time a
-/// revision long enough to cover its records was read, over every chain
-/// that states it. The statement on the message's row and those beside it
-/// are each read by the message's key.
+/// revision long enough to cover its records was read, over all statements
+/// associated with the displayed message.
 pub fn first_seen_of(m: &str) -> String {
     format!(
-        "(SELECT min(seen) FROM (\
-         SELECT (SELECT min(fr.seen_at) FROM input_key fi \
-         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = {m}.source_chain \
-         AND fr.length > {m}.source_start AND fr.length >= {m}.source_start + {m}.source_length \
-         WHERE fi.pk = {m}.input_pk) AS seen \
-         UNION ALL \
-         SELECT (SELECT min(fr.seen_at) FROM message_other_parse fo \
+        "(SELECT min(fr.seen_at) FROM message_parse fo \
          JOIN input_key fi ON fi.pk = fo.input_pk \
          JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = fo.chain \
          AND fr.length > fo.source_start AND fr.length >= fo.source_start + fo.source_length \
-         WHERE fo.message_pk = {m}.pk)))"
+         WHERE fo.message_pk = {m}.pk)"
     )
 }
 
@@ -682,13 +675,12 @@ fn session_first_seen(a: &Aliases) -> String {
     )
 }
 
-/// An event's first observation, as for a message, over its one chain.
+/// An event's first observation on the selected statement's chain.
 pub fn event_first_seen(a: &Aliases) -> String {
     format!(
-        "(SELECT min(fr.seen_at) FROM input_key fi \
-         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = {r}.source_chain \
-         AND fr.length > {r}.source_start AND fr.length >= {r}.source_start + coalesce({r}.source_length, 0) \
-         WHERE fi.pk = {r}.input_pk)",
+        "(SELECT min(fr.seen_at) FROM inputs.revision fr \
+         WHERE fr.input = {r}i.id AND fr.chain = {r}p.chain \
+         AND fr.length > {r}p.source_start AND fr.length >= {r}p.source_start + coalesce({r}p.source_length, 0))",
         r = a.row
     )
 }

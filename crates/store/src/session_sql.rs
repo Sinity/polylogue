@@ -361,13 +361,13 @@ pub(crate) fn tool_call_membership(session: &str, call: &str, chatgpt: bool) -> 
         "{own}
          UNION ALL
          SELECT t.pk FROM message m JOIN session s ON s.pk=m.session_pk
+         JOIN message_parse selected ON selected.pk=m.statement_pk
          JOIN tool_call t ON t.session_pk=m.session_pk AND t.call_id={call}
          JOIN block b ON b.pk=t.call_block_pk AND b.message_pk=m.pk
          WHERE m.id='chatgpt:'||{call} AND m.duplicate_of IS NULL AND s.id<>{session}
-           AND ((m.stated_session={session} AND m.stated_id IS NULL)
-             OR EXISTS(SELECT 1 FROM message_other_parse o
+           AND EXISTS(SELECT 1 FROM message_parse o
                 WHERE o.message_pk=m.pk AND o.message_id=m.id AND o.session_id={session}
-                  AND o.blocks_hash=m.blocks_hash))"
+                  AND (o.pk=selected.pk OR o.blocks_hash=selected.blocks_hash))"
     )
 }
 
@@ -379,12 +379,10 @@ pub(crate) fn may_inherit(s: &str) -> String {
         "(EXISTS(SELECT 1 FROM shared_prefix p WHERE p.child_id={s}.id)
           OR EXISTS(SELECT 1 FROM session_link l WHERE l.child_id={s}.id
                     AND l.kind<>'reference' AND (l.copies_prefix OR l.kind<>'spawn'))
-          OR ({s}.origin='chatgpt' AND (
-            EXISTS(SELECT 1 FROM message m WHERE m.stated_session={s}.id AND m.stated_id IS NULL
-                   AND m.session_pk<>{s}.pk AND m.duplicate_of IS NULL)
-            OR EXISTS(SELECT 1 FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
+          OR ({s}.origin='chatgpt' AND
+            EXISTS(SELECT 1 FROM message_parse o JOIN message m ON m.pk=o.message_pk
                       WHERE o.session_id={s}.id AND o.message_id=m.id
-                        AND m.session_pk<>{s}.pk AND m.duplicate_of IS NULL))))"
+                        AND m.session_pk<>{s}.pk AND m.duplicate_of IS NULL)))"
     )
 }
 

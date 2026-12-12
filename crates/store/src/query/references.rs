@@ -10,18 +10,24 @@ pub(crate) fn membership(
     if let Reference::Span { container, .. } = reference {
         return membership(unit, container, bind);
     }
+    let block_match = match reference {
+        Reference::Block { n, .. } => {
+            let stored = i64::try_from(*n).map_or_else(|_| "NULL".into(), |n| n.to_string());
+            format!(
+                " AND (b.source_position='{n}' OR (b.source_position IS NULL AND b.position={stored}))"
+            )
+        }
+        _ => String::new(),
+    };
     let messages = match reference {
         Reference::Message(id) => Some(format!(
             "SELECT m.pk,m.session_pk FROM message m WHERE m.id={}",
             crate::chain_names::resolved_message_sql(id, bind)
         )),
-        Reference::Block { message, n } => {
-            let n = i64::try_from(*n).ok()?;
-            Some(format!(
-                "SELECT m.pk,m.session_pk FROM message m WHERE m.id={} AND EXISTS(SELECT 1 FROM block b WHERE b.message_pk=m.pk AND b.position={n})",
-                crate::chain_names::resolved_message_sql(message, bind)
-            ))
-        }
+        Reference::Block { message, .. } => Some(format!(
+            "SELECT m.pk,m.session_pk FROM message m WHERE m.id={} AND EXISTS(SELECT 1 FROM block b WHERE b.message_pk=m.pk{block_match})",
+            crate::chain_names::resolved_message_sql(message, bind)
+        )),
         Reference::MessageRange { first, last } => {
             let first = crate::chain_names::resolved_message_sql(first, bind);
             let last = crate::chain_names::resolved_message_sql(last, bind);
@@ -69,21 +75,13 @@ pub(crate) fn membership(
         }
         Unit::Blocks | Unit::ToolCalls => {
             let messages = messages?;
-            let extra = if let Reference::Block { n, .. } = reference {
-                let Ok(n) = i64::try_from(*n) else {
-                    return None;
-                };
-                format!(" AND b.position={n}")
-            } else {
-                String::new()
-            };
             if unit == Unit::Blocks {
                 format!(
-                    "SELECT b.pk FROM block b WHERE b.message_pk IN (SELECT pk FROM ({messages})){extra}"
+                    "SELECT b.pk FROM block b WHERE b.message_pk IN (SELECT pk FROM ({messages})){block_match}"
                 )
             } else {
                 format!(
-                    "SELECT t.pk FROM tool_call t JOIN block b ON b.pk=t.call_block_pk WHERE b.message_pk IN (SELECT pk FROM ({messages})){extra}"
+                    "SELECT t.pk FROM tool_call t JOIN block b ON b.pk=t.call_block_pk WHERE b.message_pk IN (SELECT pk FROM ({messages})){block_match}"
                 )
             }
         }
@@ -145,11 +143,14 @@ pub(crate) fn membership(
     })
 }
 
-/// Recorded conversation memberships include every contributing source,
-/// rather than only the session selected for the deduplicated shown message.
+/// Recorded conversation memberships include the statements attached to the
+/// shown message and retained statements that name it without a projection.
 pub(crate) fn message_sessions(message: &str) -> (&'static str, &str) {
     (
-        "SELECT DISTINCT session.id FROM message_parse source JOIN session_name stated ON stated.stated_id=source.session_id JOIN session ON session.pk=stated.session_pk WHERE source.message_id=?1 ORDER BY session.id",
+        "SELECT DISTINCT session.id FROM message_parse source
+         JOIN session_name stated ON stated.stated_id=source.session_id JOIN session ON session.pk=stated.session_pk
+         WHERE source.message_id=?1 OR source.message_pk=(SELECT pk FROM message WHERE id=?1)
+         ORDER BY session.id",
         message,
     )
 }

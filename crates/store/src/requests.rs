@@ -171,25 +171,29 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let anchor = conn
             .prepare_cached(
-                "SELECT m.session_pk,m.input_pk,i.id,m.source_chain,m.source_start,
-                        m.source_start+m.source_length,coalesce(m.stated_id,m.id),
+                "SELECT m.session_pk,p.input_pk,i.id,p.chain,p.source_start,
+                        p.source_start+p.source_length,p.message_id,
                         m.written_by IN ('human','tool'),i.origin=?3
-                 FROM message m JOIN session s ON s.pk=m.session_pk JOIN input_key i ON i.pk=m.input_pk
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN session s ON s.pk=m.session_pk JOIN input_key i ON i.pk=p.input_pk
                  WHERE m.id=?1 AND s.id=?2 AND m.duplicate_of IS NULL",
             )?
-            .query_row(params![message.to_string(), session.to_string(), CLAUDE_CODE], |r| {
-                Ok(Original {
-                    session_pk: r.get(0)?,
-                    input_pk: r.get(1)?,
-                    input: r.get(2)?,
-                    chain: r.get(3)?,
-                    start: r.get(4)?,
-                    end: r.get(5)?,
-                    name: r.get(6)?,
+            .query_row(
+                params![message.to_string(), session.to_string(), CLAUDE_CODE],
+                |r| {
+                    Ok(Original {
+                        session_pk: r.get(0)?,
+                        input_pk: r.get(1)?,
+                        input: r.get(2)?,
+                        chain: r.get(3)?,
+                        start: r.get(4)?,
+                        end: r.get(5)?,
+                        name: r.get(6)?,
                         user_side: r.get(7)?,
                         native: r.get(8)?,
-                })
-            })
+                    })
+                },
+            )
             .optional()?;
         let Some(original) = anchor else {
             return Ok(NotRecorded);
@@ -359,7 +363,8 @@ impl Reader<'_> {
         let cutoff = lookup.cutoff();
         let mut statement = conn.prepare_cached(&format!(
             "SELECT e.id,e.at,{SESSION_EVENT_COLUMNS}
-             FROM event e INDEXED BY event_session JOIN session s ON s.pk=e.session_pk
+             FROM event e INDEXED BY event_session JOIN event_parse p ON p.pk=e.statement_pk
+             JOIN session s ON s.pk=e.session_pk
              WHERE e.session_pk=?1 AND e.kind=?2 AND (?3 IS NULL OR e.at<=?3)
              ORDER BY e.at DESC,e.id"
         ))?;

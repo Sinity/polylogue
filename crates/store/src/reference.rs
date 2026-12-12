@@ -114,12 +114,15 @@ impl<'a> ReferenceText<'a> {
         reference: &Reference,
     ) -> Result<polylogue_model::bundle::ShownBlocks> {
         let conn = self.original;
-        let (hash, original_blocks, blocks): (Option<Vec<u8>>, Option<String>, i64) = conn.query_row(
-            "SELECT m.version_hash,m.original_blocks,(SELECT count(*) FROM block WHERE message_pk=m.pk) FROM message m WHERE m.pk=?1",
-            [message], |row| <(_, _, _)>::try_from(row),
-        )?;
-        let hash =
-            hash.ok_or_else(|| unavailable(reference, "the source version is unavailable"))?;
+        let (hash, original_blocks, blocks): (Vec<u8>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT p.hash,m.original_blocks,(SELECT count(*) FROM block WHERE message_pk=m.pk)
+             FROM message m JOIN message_parse p ON p.pk=m.statement_pk WHERE m.pk=?1",
+                [message],
+                |row| <(_, _, _)>::try_from(row),
+            )
+            .optional()?
+            .ok_or_else(|| unavailable(reference, "the source version is unavailable"))?;
         crate::ordered_blocks::selection(
             conn,
             message,

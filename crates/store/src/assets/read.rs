@@ -62,10 +62,11 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::ContentPiece,String,i64,String)=conn.query_row(
             concat!(
-                "SELECT m.version_hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,m.source_chain,i.origin
-                 FROM message m JOIN input_key i ON i.pk=m.input_pk JOIN block b ON b.pk IN (",
+                "SELECT p.hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,p.chain,i.origin
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk JOIN block b ON b.pk IN (",
                 crate::ordered_blocks::block_ids_at_source_position!("m.pk"),
-                ") WHERE m.id=?1 AND m.version_hash IS NOT NULL",
+                ") WHERE m.id=?1",
             ),
             params![message.to_string(),block.to_string(),i64::try_from(block).ok()],
             |r| Ok((r.get(0)?, crate::content::ContentPiece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
@@ -260,14 +261,15 @@ fn captured_attachment_blobs(
     size: Option<u64>,
 ) -> Result<BTreeSet<BlobHash>> {
     let mut statement = conn.prepare_cached(
-        "SELECT other.input_pk, other.chain, other.message_id
-         FROM message shown JOIN session chat ON chat.pk = shown.session_pk
-         JOIN message_other_parse other ON other.message_pk = shown.pk
+        "SELECT other.pk
+         FROM message shown JOIN message_parse selected ON selected.pk = shown.statement_pk
+         JOIN session chat ON chat.pk = shown.session_pk
+         JOIN message_parse other ON other.message_pk = shown.pk AND other.pk <> selected.pk
          JOIN input_key source ON source.pk = other.input_pk
          JOIN parse_state parsed ON parsed.input_pk = other.input_pk AND parsed.chain = other.chain
          WHERE shown.id = ?1 AND chat.origin = ?2 AND source.origin = ?3
-           AND other.session_id = coalesce(shown.stated_session, chat.id)
-           AND other.message_id = coalesce(shown.stated_id, shown.id)
+           AND other.session_id = selected.session_id
+           AND other.message_id = selected.message_id
            AND parsed.state = 'parsed'
            AND other.chain = (SELECT revision.chain FROM inputs.revision revision
                               WHERE revision.input = source.id ORDER BY revision.number DESC LIMIT 1)",
@@ -278,38 +280,28 @@ fn captured_attachment_blobs(
             message.origin().as_str(),
             captured_origin
         ],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        },
+        |row| row.get::<_, i64>(0),
     )?;
     let mut content = crate::content::Reader::default();
     let mut blobs = BTreeSet::new();
     for version in versions {
-        let (input, chain, id) = version?;
-        if let Some(parse) =
-            crate::writer::parses::read_parse(conn, &mut content, input, chain, &id)?
-        {
-            blobs.extend(
-                parse
-                    .message
-                    .blocks
-                    .iter()
-                    .flat_map(|block| block.attachments())
-                    .filter_map(|attachment| {
-                        if attachment.source_id.as_deref() == Some(source_id)
-                            && size.is_none_or(|size| attachment.size == Some(size))
-                        {
-                            attachment.blob
-                        } else {
-                            None
-                        }
-                    }),
-            );
-        }
+        let parse = crate::read::read_statement(conn, &mut content, version?)?;
+        blobs.extend(
+            parse
+                .message
+                .blocks
+                .iter()
+                .flat_map(|block| block.attachments())
+                .filter_map(|attachment| {
+                    if attachment.source_id.as_deref() == Some(source_id)
+                        && size.is_none_or(|size| attachment.size == Some(size))
+                    {
+                        attachment.blob
+                    } else {
+                        None
+                    }
+                }),
+        );
     }
     Ok(blobs)
 }
@@ -322,13 +314,14 @@ fn matching_chatgpt_export_scopes(
 ) -> Result<BTreeSet<String>> {
     let mut statement = conn.prepare_cached(
         "SELECT source.id, other.chain
-         FROM message shown JOIN session conversation ON conversation.pk = shown.session_pk
-         JOIN message_other_parse other ON other.message_pk = shown.pk
+         FROM message shown JOIN message_parse selected ON selected.pk = shown.statement_pk
+         JOIN session conversation ON conversation.pk = shown.session_pk
+         JOIN message_parse other ON other.message_pk = shown.pk AND other.pk <> selected.pk
          JOIN input_key source ON source.pk = other.input_pk
          JOIN parse_state parsed ON parsed.input_pk = other.input_pk AND parsed.chain = other.chain
          WHERE shown.id = ?1 AND conversation.origin = ?2 AND source.origin = ?2
-           AND other.session_id = coalesce(shown.stated_session, conversation.id)
-           AND other.blocks_hash = shown.blocks_hash AND other.block_shape = shown.block_shape
+           AND other.session_id = selected.session_id
+           AND other.blocks_hash = selected.blocks_hash AND other.block_shape = selected.block_shape
            AND parsed.state = 'parsed'
            AND other.chain = (SELECT revision.chain FROM inputs.revision revision
                               WHERE revision.input = source.id ORDER BY revision.number DESC LIMIT 1)",
@@ -635,9 +628,8 @@ impl Reader<'_> {
         }
         let conn = self.conn()?;
         let mut shown = conn.prepare(
-            "SELECT i.id,m.source_chain,i.origin FROM message m
-             JOIN input_key i ON i.pk=m.input_pk
-             WHERE m.id=?1 AND m.version_hash=?2 ORDER BY i.id,m.source_chain",
+            "SELECT i.id,p.chain,i.origin FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+             JOIN input_key i ON i.pk=p.input_pk WHERE m.id=?1 AND p.hash=?2",
         )?;
         let shown = shown
             .query_map(
