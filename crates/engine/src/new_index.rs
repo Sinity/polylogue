@@ -7,6 +7,7 @@
 use crate::catch_up::CatchUp;
 use crate::run::Phases;
 use crate::{Engine, EngineError, Report};
+use polylogue_store::archive::index_build::Selection;
 use polylogue_store::archive::writer::Position;
 use polylogue_store::{StoreError, Writer, WriterSender, activity};
 use std::sync::{Arc, RwLock, mpsc::SyncSender};
@@ -79,7 +80,9 @@ impl Drop for NewIndex {
 /// Recomputes, summarizes and indexes for search what `writer`'s index
 /// holds, so it serves complete.
 fn finish(writer: &WriterSender) -> Result<(), EngineError> {
-    writer.flush_rows()?;
+    if let Some(error) = writer.flush_rows()?.errors.into_iter().next() {
+        return Err(StoreError::Failed(error).into());
+    }
     while writer
         .recompute_step(crate::run::RECOMPUTE_STEP_ROWS)?
         .is_some()
@@ -114,7 +117,8 @@ impl Engine {
                     engine.catch_up.caught_up(through.inputs)
                 })?;
                 finish(&engine.catch_up.writer)?;
-                if engine.writer.publish_prepared(through)? {
+                if let Selection::Selected(sync) = engine.writer.publish_prepared(through)? {
+                    sync?;
                     return Ok::<(), EngineError>(());
                 }
             }
@@ -263,11 +267,8 @@ impl Engine {
                         // flight may have taken the serving writer and may
                         // yet commit through it: the index serves once it
                         // has ended, and capture starts nothing meanwhile.
-                        let current = self.writer.archive_position();
-                        if !(current.index_covers(through) && through.index_covers(&current))
-                            || !capture.in_flight.is_empty()
-                        {
-                            *through = current;
+                        if !capture.in_flight.is_empty() {
+                            *through = self.writer.archive_position();
                             *moved += 1;
                             return Ok(false);
                         }
@@ -303,7 +304,6 @@ impl Engine {
             return Ok(());
         };
         let through = *through;
-        let mut selected = false;
         // What the workers' tasks take their writer from is set in the
         // selection itself, before the earlier index's writer stops: a
         // capture under way goes on through the index that serves now.
@@ -315,22 +315,23 @@ impl Engine {
             *serving
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = writer;
-            selected = true;
         });
-        if !selected {
-            match published {
-                // The archive moved between the check and the selection.
-                Ok(_) => {
-                    if let State::CatchingUp { through, moved, .. } = &mut new_index.state {
-                        *through = self.writer.archive_position();
-                        *moved += 1;
-                    }
-                    self.new_index = Some(new_index);
+        let sync = match published {
+            Ok(Selection::Selected(sync)) => sync,
+            Ok(Selection::Moved) => {
+                if let State::CatchingUp { through, moved, .. } = &mut new_index.state {
+                    *through = self.writer.archive_position();
+                    *moved += 1;
                 }
-                Err(error) => new_index.answer(Err(error.into())),
+                self.new_index = Some(new_index);
+                return Ok(());
             }
-            return Ok(());
-        }
+            Err(error) => {
+                new_index.answer(Err(error.into()));
+                self.collect_indexes = true;
+                return Ok(());
+            }
+        };
         let State::CatchingUp { mut catch_up, .. } =
             std::mem::replace(&mut new_index.state, State::Ended)
         else {
@@ -345,8 +346,8 @@ impl Engine {
         self.capture
             .serve(self.writer.sender(), Arc::clone(&self.reads));
         self.recomputing = true;
-        self.collect_indexes = published.is_ok();
-        new_index.answer(published.map(|_| through).map_err(EngineError::from));
+        self.collect_indexes = sync.is_ok();
+        new_index.answer(sync.map(|_| through).map_err(EngineError::from));
         Ok(())
     }
 }

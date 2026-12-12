@@ -1,6 +1,7 @@
 //! The installed index as the open and a second process derive it
 //! (docs/architecture.md, Durability: the index file).
 use super::*;
+use crate::archive::index_build::Selection;
 use crate::archive::{Archive, cache, open_write};
 
 fn archive_id(archive: &Archive) -> ArchiveId {
@@ -37,7 +38,7 @@ fn a_new_archive_opens_with_an_empty_current_index() {
 }
 
 #[test]
-fn opening_keeps_a_healthy_flat_index() {
+fn opening_replaces_a_flat_catalog_with_a_generation() {
     let dir = tempfile::tempdir().unwrap();
     let paths = {
         let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
@@ -54,12 +55,9 @@ fn opening_keeps_a_healthy_flat_index() {
     set_index_meta(&paths, "flat-marker", "present");
 
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
-    assert!(!archive.paths.index_db().is_symlink());
+    assert!(archive.paths.index_db().is_symlink());
     let index = archive.open_index_read().unwrap();
-    assert_eq!(
-        crate::meta_get(&index, "flat-marker").unwrap().as_deref(),
-        Some("present")
-    );
+    assert_eq!(crate::meta_get(&index, "flat-marker").unwrap(), None);
     crate::search::files::verify_identity(&index).unwrap();
 }
 
@@ -157,11 +155,12 @@ fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
 
     let replacement = archive.prepare_replacement().unwrap();
     assert_eq!(pool.reader().unwrap().index_identity().unwrap(), original);
-    assert!(
+    assert!(matches!(
         archive
-            .publish_replacement(&replacement, Position::default(), || {})
-            .unwrap()
-    );
+            .try_select(&replacement, Position::default(), || {})
+            .unwrap(),
+        Selection::Selected(Ok(()))
+    ));
 
     let selected = pool.reader().unwrap();
     assert_ne!(selected.index_identity().unwrap(), original);
@@ -318,7 +317,7 @@ fn an_index_file_whose_creation_did_not_commit_reads_as_none() {
         let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
         archive.paths.clone()
     };
-    remove_database(&paths.index_db()).unwrap();
+    std::fs::remove_file(paths.index_db()).unwrap();
     std::fs::write(paths.index_db(), b"").unwrap();
     assert_eq!(
         IndexState::read_paths(&paths).unwrap().installed,
@@ -443,4 +442,36 @@ fn status_shows_the_commits_the_index_has_taken_in_since_the_open() {
             position: Position::default(),
         }
     );
+}
+
+#[test]
+fn missing_or_old_evidence_never_acquires_the_archive_current_identity() {
+    for key in ["inputs_commit_identity", "authored_commit_identity"] {
+        for value in [None, Some("empty"), Some("0 invalid")] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = {
+                let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+                let index = open_write(&archive.index_db(), cache::SETUP).unwrap();
+                match value {
+                    Some(value) => crate::meta_set(&index, key, value).unwrap(),
+                    None => {
+                        index
+                            .execute("DELETE FROM meta WHERE key = ?1", [key])
+                            .unwrap();
+                    }
+                }
+                archive.paths.clone()
+            };
+            let old = paths.index_db().canonicalize().unwrap();
+            assert_eq!(
+                IndexState::read_paths(&paths).unwrap().reason(),
+                Some(IndexStart::UnprovenHistory)
+            );
+            let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+            assert_ne!(old, archive.index_db().canonicalize().unwrap());
+            assert_eq!(recorded_start(&paths), Some(IndexStart::UnprovenHistory));
+            let rejected = crate::archive::open_read(&old).unwrap();
+            assert_eq!(crate::meta_get(&rejected, key).unwrap().as_deref(), value);
+        }
+    }
 }

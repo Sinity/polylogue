@@ -197,3 +197,71 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
         )
     );
 }
+
+#[test]
+fn an_imported_last_record_is_due_in_both_the_census_and_the_planner() {
+    use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
+    use polylogue_model::chain::ChainStatusName;
+    let fixture = WriterArchive::new();
+    let bytes = b"one\ntwo";
+    let input = polylogue_model::BlobHash::of(bytes).to_string();
+    let mut observation = seen("m", "/synthetic/import.jsonl", 1);
+    observation.import = Some(crate::ImportMember {
+        version: 1,
+        import_id: "import".into(),
+        member: "import.jsonl".into(),
+        format: Some("claude-code".into()),
+        authorship: None,
+    });
+    let stored = fixture.store_step(SourceStep {
+        input: &input,
+        format: "claude-code",
+        change: Change::First,
+        observation: Some(observation),
+        bytes,
+        length: 7,
+    });
+    let mut batch = step(
+        &input,
+        "claude-code",
+        "/synthetic/import.jsonl",
+        Default::default(),
+        0,
+        6,
+    );
+    batch.change = Change::Reparse {
+        chain: stored.chain,
+    };
+    batch.observation = None;
+    batch.parse[0].parsed_upto = 4;
+    batch.parse[0].resume = Some(ParserState(None));
+    fixture.writer.send(batch).unwrap();
+    assert!(fixture.writer.flush_rows().unwrap().errors.is_empty());
+    let reads = fixture.reads().unwrap();
+    let reader = reads.reader().unwrap();
+    let census = reader
+        .chain_census(&[crate::ParserContract::Expected {
+            origin: "claude-code".into(),
+            version: "synthetic=1".into(),
+        }])
+        .unwrap();
+    assert_eq!(
+        census.chains[&("claude-code".into(), ChainStatusName::Parsing)],
+        1
+    );
+    assert_eq!(
+        census.pending_bytes["claude-code"]
+            [&polylogue_model::missing::MissingKind::NewLinesNotRead],
+        3
+    );
+    let pending = reader
+        .pending_chains_for(
+            &[&input],
+            &[("claude-code".into(), "synthetic=1".into())],
+            fixture.writer.archive_position().inputs,
+        )
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].parse_from, 4);
+    assert!(pending[0].imported);
+}

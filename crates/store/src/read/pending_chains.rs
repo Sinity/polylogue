@@ -180,6 +180,17 @@ impl ChainCount {
 
 /// The facts of a chain of `stored` bytes whose origin's parser version is
 /// `parser` (`None`: it has no parser).
+fn chain_facts(
+    stored: u64,
+    base: Option<&str>,
+    imported: bool,
+    original: bool,
+    carrier_commit: Option<i64>,
+) -> ChainFacts {
+    let version = base.map(|base| hook_version(base, original, carrier_commit));
+    facts(stored, version.as_deref(), imported)
+}
+
 fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
     ChainFacts {
         stored,
@@ -538,7 +549,7 @@ impl Reader<'_> {
         };
         let state = crate::parse_state::PLANNED_COLUMNS;
         let revisions_sql = format!(
-            "SELECT r.input, r.chain, r.length, i.origin, h.input IS NOT NULL, hcs.commit_number, {state}
+            "SELECT r.input, r.chain, r.length, i.origin, h.input IS NOT NULL, hcs.commit_number, r.kind = 'imported', {state}
              FROM inputs.revision r
              CROSS JOIN inputs.input i ON i.id = r.input
              LEFT JOIN inputs.hook_original_admission h ON h.input=r.input AND r.chain=1
@@ -596,10 +607,12 @@ impl Reader<'_> {
                 current = Some(CensusInput {
                     id: input,
                     origin: preferred.map_or(own, |format| format.origin),
+                    imported: false,
                     chains: BTreeMap::new(),
                 });
             }
             let current = current.as_mut().expect("a revision has an input");
+            current.imported |= row.get::<_, bool>(6)?;
             let chain = row.get(1)?;
             let stored = row.get(2)?;
             match current.chains.entry(chain) {
@@ -613,7 +626,7 @@ impl Reader<'_> {
                         stored,
                         original: row.get(4)?,
                         carrier_commit: row.get(5)?,
-                        state: crate::parse_state::ParseStateRow::planned(row, 6)?,
+                        state: crate::parse_state::ParseStateRow::planned(row, 7)?,
                     });
                 }
             }
@@ -629,6 +642,7 @@ impl Reader<'_> {
 struct CensusInput {
     id: String,
     origin: String,
+    imported: bool,
     chains: BTreeMap<i64, CensusChain>,
 }
 
@@ -653,9 +667,9 @@ impl CensusInput {
             state,
         } in self.chains.into_values()
         {
-            let version = base.map(|base| hook_version(base, original, carrier_commit));
-            let parser = version.as_deref();
-            let name = status(&state, &facts(stored, parser, false)).name();
+            let facts = chain_facts(stored, base, self.imported, original, carrier_commit);
+            let parser = facts.parser.as_deref();
+            let name = status(&state, &facts).name();
             let pending = (name == ChainStatusName::Parsing).then(|| match state.version() {
                 None => MissingKind::FilesNotRead,
                 Some(version) if parser != Some(version) => MissingKind::FilesReadAgain,
@@ -723,12 +737,14 @@ struct ChainRow {
 
 impl ChainRow {
     fn into_pending(self, versions: &[(String, String)]) -> Result<Option<PendingChain>> {
-        let version = parser(versions, &self.format)
-            .map(|base| hook_version(base, self.historical_original, self.carrier_commit));
-        let parse_from = match parse_need(
-            &self.state,
-            &facts(self.stored, version.as_deref(), self.imported),
-        ) {
+        let facts = chain_facts(
+            self.stored,
+            parser(versions, &self.format),
+            self.imported,
+            self.historical_original,
+            self.carrier_commit,
+        );
+        let parse_from = match parse_need(&self.state, &facts) {
             ParseNeed::Extend { from } => from,
             ParseNeed::Whole => 0,
             ParseNeed::No => return Ok(None),

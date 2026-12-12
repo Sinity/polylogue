@@ -18,6 +18,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "import.member",
     "import.rows",
     "index.after_creation",
+    "index.after_suffix",
     "index.install.after_rename",
     "index.install.before_rename",
     "index.new.before_reading",

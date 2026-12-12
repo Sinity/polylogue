@@ -987,20 +987,29 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
 /// parsed chain states of its activity: the newest message time an
 /// export's deliveries state, or, when it states none, the newest time of
 /// its file.
-pub(crate) fn take_in_stated_activity(tx: &Connection, input: &str) -> Result<()> {
-    tx.prepare_cached(&format!(
-        "UPDATE catch_up_order SET observed_at = coalesce(
-             {},
-             (SELECT max(at) FROM (
-                  SELECT {ACTIVITY_AT} AS at
-                  FROM inputs.observation WHERE input = ?1
-                  UNION ALL
-                  SELECT {ACTIVITY_AT}
-                  FROM inputs.revision WHERE input = ?1)))
-         WHERE input = ?1",
-        stated_activity("?1")
-    ))?
-    .execute([input])?;
+pub(crate) fn take_in_stated_activity(
+    tx: &Connection,
+    inputs: &Connection,
+    input: &str,
+) -> Result<()> {
+    // During parsing the attached files on tx may stay pinned for a whole
+    // batch. Only the unit's own snapshot proves the fallback file clock.
+    let stated: Option<i64> = tx
+        .prepare_cached(&format!("SELECT {}", stated_activity("?1")))?
+        .query_row([input], |row| row.get(0))?;
+    let at = match stated {
+        Some(at) => Some(at),
+        None => inputs
+            .prepare_cached(&format!(
+                "SELECT max(at) FROM (
+                SELECT {ACTIVITY_AT} AS at FROM inputs.observation WHERE input = ?1
+                UNION ALL
+                SELECT {ACTIVITY_AT} FROM inputs.revision WHERE input = ?1)"
+            ))?
+            .query_row([input], |row| row.get(0))?,
+    };
+    tx.prepare_cached("UPDATE catch_up_order SET observed_at = ?2 WHERE input = ?1")?
+        .execute(params![input, at])?;
     Ok(())
 }
 

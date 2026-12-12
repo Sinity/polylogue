@@ -12,15 +12,9 @@ fn another_index_follows_the_existing_archive_writer() {
     let archive_sender = fixture.writer.archive().clone();
     let before = archive_sender.committed_position();
 
-    let directory = tempfile::tempdir_in(&fixture.archive.root).unwrap();
-    let path = directory.path().join("index.db");
-    let conn = Connection::open(&path).unwrap();
-    crate::schema::ensure_index(&conn).unwrap();
-    crate::archive::index_instance::rotate(&conn).unwrap();
-    drop(conn);
     let candidate = IndexWriter::start(
         &fixture.archive,
-        fixture.archive.index_files_at(&path).unwrap(),
+        fixture.archive.prepare_replacement().unwrap(),
         archive_sender.commit_reader(),
         crate::completion::CommitEvents::default(),
     )

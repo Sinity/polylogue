@@ -1,3 +1,4 @@
+use crate::archive::index_build::Selection;
 use crate::{ReadPool, StoreError, read::limit::ReadLimit};
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,12 @@ fn owner_pools_share_scope_across_a_replacement_but_local_observation_is_separat
     assert!(local.vectors_writer().is_err());
 
     let replacement = archive.prepare_replacement().unwrap();
-    assert!(
+    assert!(matches!(
         archive
-            .publish_replacement(&replacement, Default::default(), || {})
-            .unwrap()
-    );
+            .try_select(&replacement, Default::default(), || {})
+            .unwrap(),
+        Selection::Selected(Ok(()))
+    ));
     let after = second_pool.reader().unwrap();
     assert!(after.query("SELECT 1", &[]).is_ok());
     assert_ne!(after.index_identity().unwrap(), before_index);

@@ -6,6 +6,9 @@ impl IndexWriterThread {
         &mut self,
         staged: crate::export_items::ExportItems,
     ) -> Result<()> {
-        crate::assets::install(&mut self.index, &self.archive_reads, staged, None)
+        let tx = crate::unit::Unit::begin(&self.index)?;
+        self.consult(&tx, &tx, ArchiveSchema::Inputs)?;
+        crate::assets::install(&tx, staged)?;
+        tx.commit()
     }
 }

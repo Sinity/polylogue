@@ -604,16 +604,9 @@ fn reset_metadata(conn: &Connection, input: &str, sidecar: &str) -> Result<bool>
     Ok(removed > 0)
 }
 
-/// Installs staged asset rows; `cut` bounds the archive revisions a sidecar
-/// is checked against (a private rebuild's position), `None` reads them all.
-pub(crate) fn install(
-    conn: &mut Connection,
-    archive: &Connection,
-    mut staged: ExportItems,
-    cut: Option<Position>,
-) -> Result<()> {
+/// Installs staged rows against the input snapshot pinned by the writer.
+pub(crate) fn install(tx: &Connection, mut staged: ExportItems) -> Result<()> {
     crate::fault::check("assets.install", "")?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut changed_containers = std::collections::BTreeSet::new();
     while let Some(item) = staged.next_item()? {
         match serde_json::from_reader(item.reader)? {
@@ -622,7 +615,7 @@ pub(crate) fn install(
                 source_id,
                 sidecar,
             } => {
-                project_member(&tx, &source, source_id.as_deref(), sidecar.as_deref())?;
+                project_member(tx, &source, source_id.as_deref(), sidecar.as_deref())?;
             }
             AssetRow::Metadata {
                 input,
@@ -645,9 +638,9 @@ pub(crate) fn install(
                     size: size.map(|n| n.to_string()),
                     target,
                 };
-                let changed = put_metadata(&tx, &row)?;
+                let changed = put_metadata(tx, &row)?;
                 if changed {
-                    count_input_change(&tx, &input)?;
+                    count_input_change(tx, &input)?;
                     if let Some(target) = target {
                         changed_containers.insert(target.container.0.to_vec());
                     }
@@ -659,7 +652,7 @@ pub(crate) fn install(
                 source_version: recorded,
                 error,
             } => {
-                if asset_source(&tx, archive, &input, cut)?
+                if asset_source(tx, tx, &input, None)?
                     .as_ref()
                     .map(|source| source.version.as_str())
                     != Some(recorded.as_str())
@@ -668,9 +661,9 @@ pub(crate) fn install(
                         "asset sidecar changed while it was parsed",
                     ));
                 }
-                let changed = put_sidecar(&tx, &input, &sidecar, &recorded, error.as_deref())?;
+                let changed = put_sidecar(tx, &input, &sidecar, &recorded, error.as_deref())?;
                 if changed {
-                    count_input_change(&tx, &input)?;
+                    count_input_change(tx, &input)?;
                 }
             }
             AssetRow::ResetMetadata { input, sidecar } => {
@@ -681,8 +674,8 @@ pub(crate) fn install(
                 for container in containers.query_map(params![input, sidecar], |row| row.get(0))? {
                     changed_containers.insert(container?);
                 }
-                if reset_metadata(&tx, &input, &sidecar)? {
-                    count_input_change(&tx, &input)?;
+                if reset_metadata(tx, &input, &sidecar)? {
+                    count_input_change(tx, &input)?;
                 }
             }
             AssetRow::Scan { through } => {
@@ -694,9 +687,8 @@ pub(crate) fn install(
         }
     }
     for container in &changed_containers {
-        count_import_change(&tx, &format!("container:{}", hex::encode(container)))?;
+        count_import_change(tx, &format!("container:{}", hex::encode(container)))?;
     }
-    tx.commit()?;
     Ok(())
 }
 

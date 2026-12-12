@@ -6,7 +6,7 @@
 //! An index belongs to one archive: its meta holds the archive's identity
 //! (`archive_id`, from `archive.json`) and the commits of `inputs.db` and
 //! `authored.db` it has taken in (`inputs_commit`, `authored_commit`). An
-//! index of another archive, or one ahead of the archive files beside it, is
+//! index whose consulted history cannot be proved against both files is
 //! never read: it is [`InstalledIndex::Unusable`], and the holder's open replaces
 //! it with an empty index that catch-up fills, newest first. Why an index
 //! started empty is kept in its meta (`index_start`) until its first fill
@@ -53,6 +53,8 @@ pub enum IndexStart {
     TablesChanged,
     /// Built from another archive, or names none.
     OtherArchive,
+    /// The archive cannot prove the history used by this generation.
+    UnprovenHistory,
     /// It has taken in commits the archive files beside it do not have: an
     /// archive file was put back from an older copy.
     AheadOfArchive { index: Position, archive: Position },
@@ -64,6 +66,9 @@ impl std::fmt::Display for IndexStart {
             Self::NoIndex => write!(f, "the archive had no index"),
             Self::TablesChanged => write!(f, "its base or parse tables changed in this version"),
             Self::OtherArchive => write!(f, "it was built from another archive"),
+            Self::UnprovenHistory => {
+                write!(f, "its input or authored history could not be verified")
+            }
             Self::AheadOfArchive { index, archive } => write!(
                 f,
                 "it is ahead of its archive (index at inputs commit {}, authored commit {}; \
@@ -147,13 +152,12 @@ impl IndexState {
     pub(crate) fn inspect(
         paths: &HomePaths,
         archive: &ArchiveId,
-        position: Position,
         mut step: impl FnMut(&'static str),
     ) -> Result<Inspected> {
         step("opening and checking the installed index reader");
         let index = open_installed(&paths.index_db())?;
         let files = Self {
-            installed: installed_in(index.as_ref(), Some((archive, position)))?,
+            installed: installed_in(index.as_ref(), paths, Some(archive))?,
         };
         let mut search_files_invalid = false;
         if files.serves() {
@@ -181,19 +185,16 @@ impl IndexState {
         })
     }
 
-    /// The index for a process that does not hold the archive: the
-    /// archive's identity and commits are read from its files first. Its
-    /// connections check the full-text files when opened.
+    /// Inspect the actual opened catalog, whether selected or private.
     pub(crate) fn read_paths(paths: &HomePaths) -> Result<Self> {
-        let Some(json) = crate::archive::metadata::read(paths)? else {
-            return Ok(Self {
-                installed: installed(&paths.index_db(), None)?,
-            });
-        };
-        let position = archive_position(paths)?;
         let index = open_installed(&paths.index_db())?;
+        Self::check(paths, index.as_ref())
+    }
+
+    pub(crate) fn check(paths: &HomePaths, index: Option<&Connection>) -> Result<Self> {
+        let archive = crate::archive::metadata::read(paths)?;
         Ok(Self {
-            installed: installed_in(index.as_ref(), Some((&json.archive_id, position)))?,
+            installed: installed_in(index, paths, archive.as_ref().map(|json| &json.archive_id))?,
         })
     }
 
@@ -214,16 +215,25 @@ impl IndexState {
 
 /// The committed `inputs.db` and `authored.db` positions of the archive
 /// under `paths`, read on a connection of their own.
-pub(crate) fn archive_position(paths: &HomePaths) -> Result<Position> {
+pub(crate) fn archive_sources(paths: &HomePaths) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     crate::source::attach(
         &conn,
         paths,
         &[ArchiveSchema::Inputs, ArchiveSchema::Authored],
     )?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub(crate) fn archive_position(paths: &HomePaths) -> Result<Position> {
+    position(&archive_sources(paths)?)
+}
+
+pub(crate) fn position(conn: &Connection) -> Result<Position> {
     Ok(Position {
-        inputs: crate::source::commit_number(&conn, ArchiveSchema::Inputs)?,
-        authored: crate::source::commit_number(&conn, ArchiveSchema::Authored)?,
+        inputs: crate::source::commit_number(conn, ArchiveSchema::Inputs)?,
+        authored: crate::source::commit_number(conn, ArchiveSchema::Authored)?,
         queries: 0,
     })
 }
@@ -269,7 +279,9 @@ pub(crate) fn index_position(index: &Connection) -> Result<Position> {
                 })
             })
             .transpose()
-            .map(Option::unwrap_or_default)
+            .and_then(|value| {
+                value.ok_or_else(|| StoreError::stored_data(format!("the index lacks {key}")))
+            })
     };
     Ok(Position {
         inputs: commit(INPUTS_COMMIT)?,
@@ -299,15 +311,6 @@ pub(crate) fn clear_start(index: &Connection) -> Result<bool> {
     Ok(index.execute("DELETE FROM main.meta WHERE key = ?1", [INDEX_START])? != 0)
 }
 
-/// What `index` is beside the archive `archive` at its position; `None`
-/// when there is no archive, so that any index there is of another one.
-pub(crate) fn installed(
-    index: &Path,
-    archive: Option<(&ArchiveId, Position)>,
-) -> Result<InstalledIndex> {
-    installed_in(open_installed(index)?.as_ref(), archive)
-}
-
 fn open_installed(path: &Path) -> Result<Option<Connection>> {
     if !path.try_exists()? {
         return Ok(None);
@@ -328,11 +331,16 @@ fn open_installed(path: &Path) -> Result<Option<Connection>> {
 
 fn installed_in(
     index: Option<&Connection>,
-    archive: Option<(&ArchiveId, Position)>,
+    paths: &HomePaths,
+    archive: Option<&ArchiveId>,
 ) -> Result<InstalledIndex> {
     let Some(conn) = index else {
         return Ok(InstalledIndex::None);
     };
+    // Pin the catalog first. A concurrent commit cannot pair an earlier
+    // proof with later progress, or put this snapshot ahead of the source.
+    let snapshot = conn.unchecked_transaction()?;
+    let conn = &*snapshot;
     // An empty file: an index whose creation did not commit.
     if !conn.exists(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta')",
@@ -340,7 +348,7 @@ fn installed_in(
     )? {
         return Ok(InstalledIndex::None);
     }
-    let Some((archive, position)) = archive else {
+    let Some(archive) = archive else {
         return Ok(InstalledIndex::Unusable {
             why: IndexStart::OtherArchive,
         });
@@ -355,7 +363,25 @@ fn installed_in(
             why: IndexStart::OtherArchive,
         });
     }
-    let taken_in = index_position(conn)?;
+    if conn.path().and_then(|path| Path::new(path).parent())
+        == Some(paths.index_dir().canonicalize()?.as_path())
+    {
+        return Ok(InstalledIndex::Unusable {
+            why: IndexStart::TablesChanged,
+        });
+    }
+    let taken_in = match index_position(conn) {
+        Ok(position) => position,
+        Err(StoreError::StoredValue { .. }) => {
+            return Ok(InstalledIndex::Unusable {
+                why: IndexStart::UnprovenHistory,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let source = archive_sources(paths)?;
+    let source = source.unchecked_transaction()?;
+    let position = position(&source)?;
     if taken_in.inputs > position.inputs || taken_in.authored > position.authored {
         return Ok(InstalledIndex::Unusable {
             why: IndexStart::AheadOfArchive {
@@ -364,25 +390,15 @@ fn installed_in(
             },
         });
     }
+    if !crate::archive::commit_identity::matches(conn, &source, taken_in, position)? {
+        return Ok(InstalledIndex::Unusable {
+            why: IndexStart::UnprovenHistory,
+        });
+    }
     Ok(InstalledIndex::Current {
         archive: archive.clone(),
         position: taken_in,
     })
-}
-
-/// Removes a SQLite database file with its journal, log and shared-memory
-/// siblings. Full-text files are collected after the index paths settle.
-pub(crate) fn remove_database(path: &Path) -> Result<()> {
-    for suffix in [
-        "-journal",
-        "-wal",
-        "-shm",
-        crate::content::CONTENT_SUFFIX,
-        "",
-    ] {
-        remove(&with_suffix(path, suffix))?;
-    }
-    Ok(())
 }
 
 pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

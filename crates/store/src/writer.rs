@@ -19,13 +19,14 @@
 
 use crate::ConnExt as _;
 use crate::OptionExt as _;
-use crate::archive::index_build::IndexFiles;
+use crate::archive::index_build::{IndexFiles, Selection, same_cut};
 pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
 #[cfg(any(test, feature = "fixture"))]
 pub use crate::archive::writer::{DispatchPause, DispatchStage};
 use crate::archive::{Archive, bump_counter};
 use crate::blobs::{Change, FileFacts, NewBlob};
+use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
 use polylogue_model::{
@@ -339,9 +340,7 @@ fn attach_archive(conn: &Connection, archive: &Archive) -> Result<()> {
 
 /// A read connection to the archive files the index follows.
 fn open_archive_reads(archive: &Archive) -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    attach_archive(&conn, archive)?;
-    Ok(conn)
+    crate::index::file::archive_sources(&archive.paths)
 }
 
 impl Writer {
@@ -409,21 +408,8 @@ impl Writer {
 
     /// Selects this writer's prepared index once it has read the archive
     /// through the same position the writer has committed.
-    pub fn publish_prepared(&self, replayed: Position) -> Result<bool> {
-        self.sender.capture.wait_handed_on();
-        let current = self.archive_position();
-        if !current.index_covers(&replayed) || !replayed.index_covers(&current) {
-            return Ok(false);
-        }
-        if !self.sender.followed_position().index_covers(&replayed) {
-            return Ok(false);
-        }
-        let archive = &self.index.queue.location;
-        if archive.index_db().canonicalize().ok().as_ref() == Some(&self.index.files.path) {
-            return Ok(true);
-        }
-        self.index.files.sync()?;
-        archive.publish_replacement(&self.index.files, replayed, || {})
+    pub fn publish_prepared(&self, replayed: Position) -> Result<Selection> {
+        self.sender.try_select(replayed, || {})
     }
 
     /// A cheap handle the parse pool's threads send through.
@@ -443,6 +429,21 @@ impl Writer {
 }
 
 impl WriterSender {
+    /// Drain in-flight capture before the potentially expensive file sync.
+    /// The selector rechecks the actual archive under the publication lock.
+    fn try_select(&self, replayed: Position, on_selected: impl FnOnce()) -> Result<Selection> {
+        self.capture.wait_handed_on();
+        if !same_cut(self.archive.committed_position(), replayed)
+            || !same_cut(self.followed_position(), replayed)
+        {
+            return Ok(Selection::Moved);
+        }
+        let files = self.index.files()?;
+        self.index
+            .location
+            .try_select(&files, replayed, on_selected)
+    }
+
     /// Starts a private index writer using the same capture resources.
     pub fn start_replacement(&self) -> Result<Writer> {
         let archive = &self.index.location;
@@ -475,7 +476,7 @@ impl Writer {
         replacement: &mut Self,
         replayed: crate::archive::writer::Position,
         on_selected: impl FnOnce(WriterSender),
-    ) -> Result<bool> {
+    ) -> Result<Selection> {
         if self.archive.is_none()
             || replacement.archive.is_some()
             || self.index.queue.location.root != replacement.index.queue.location.root
@@ -484,21 +485,7 @@ impl Writer {
                 "the serving writer needs a private replacement",
             ));
         }
-        self.sender.capture.wait_handed_on();
-        let committed = self.archive_position();
-        if !committed.index_covers(&replayed)
-            || !replayed.index_covers(&committed)
-            || !replacement
-                .sender
-                .followed_position()
-                .index_covers(&replayed)
-        {
-            return Ok(false);
-        }
-        let files = Arc::clone(&replacement.index.files);
-        files.sync()?;
-        let archive = self.index.queue.location.clone();
-        archive.publish_replacement(&files, replayed, || {
+        replacement.sender().try_select(replayed, || {
             let commits = self.index.queue.commits.locked().clone();
             *replacement.index.queue.commits.locked() = commits.clone();
             std::mem::swap(&mut self.index, &mut replacement.index);
@@ -1999,6 +1986,36 @@ impl IndexWriterThread {
         }
     }
 
+    /// Pin the exact source snapshot used by this unit. The WAL can be
+    /// visible before its sync finishes. Wait for the writer's post-sync
+    /// notification without holding the publication lock or delaying reads.
+    fn consult(&self, tx: &Connection, source: &Connection, schema: ArchiveSchema) -> Result<u64> {
+        let head = crate::source::commit_number(source, schema)?;
+        let required = Position::default().with(schema, head);
+        if !self.archive_commits.position().index_covers(&required) {
+            let wake = self.follow.wake_handle();
+            let _cancel = self.stop.on_cancel(move || {
+                let _ = wake.try_send(());
+            });
+            while !self.archive_commits.position().index_covers(&required) {
+                self.stop.check()?;
+                if let Some(failure) = crate::storage_failure::recorded() {
+                    return Err(StoreError::StorageFailed(failure));
+                }
+                if self
+                    .follow
+                    .recv_timeout(crate::archive::BUSY_TIMEOUT)
+                    .is_err()
+                    && !self.archive_commits.position().index_covers(&required)
+                {
+                    return Err(StoreError::WriterGone);
+                }
+            }
+        }
+        crate::archive::commit_identity::advance(tx, source, schema, head)?;
+        Ok(head)
+    }
+
     /// Takes in, in index transactions of their own, what follows in the
     /// index from archive commits alone: inputs.db commits after the index's
     /// `inputs_commit` (the catch-up order and side files,
@@ -2027,7 +2044,7 @@ impl IndexWriterThread {
         // Drained before reading the position, so a commit after this point
         // wakes the writer again.
         while self.follow.try_recv().is_ok() {}
-        let followed = self.archive_commits.position();
+        let mut followed = self.archive_commits.position();
         let kept = index_position(&self.index)?;
         let taking = taking_in(&self.index)?;
         if taking.is_none() && kept.inputs >= followed.inputs && kept.authored >= followed.authored
@@ -2043,6 +2060,9 @@ impl IndexWriterThread {
         // The commits being taken in, newest first: those after
         // `inputs_commit` through `below` are left, those after `below`
         // through `through` are in.
+        if taking.is_some() || followed.inputs > kept.inputs {
+            followed.inputs = self.consult(&tx, &tx, ArchiveSchema::Inputs)?;
+        }
         let (through, below) = taking.unwrap_or((followed.inputs, followed.inputs));
         let mut done = through >= followed.inputs;
         if through > kept.inputs {
@@ -2060,15 +2080,11 @@ impl IndexWriterThread {
             } else {
                 tx.execute("DELETE FROM meta WHERE key = ?1", [INPUTS_TAKING_IN])?;
                 crate::meta_set(&tx, INPUTS_COMMIT, through.to_string())?;
-                crate::archive::commit_identity::follow(
-                    &tx,
-                    crate::source::ArchiveSchema::Inputs,
-                    through,
-                )?;
             }
         }
         self.archive_behind = !done;
         if followed.authored > kept.authored {
+            followed.authored = self.consult(&tx, &tx, ArchiveSchema::Authored)?;
             let alternates: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM authored.alternate WHERE commit_number > ?1)",
                 [kept.authored as i64],
@@ -2078,17 +2094,15 @@ impl IndexWriterThread {
                 crate::alternates::project(&tx)?;
             }
             crate::meta_set(&tx, AUTHORED_COMMIT, followed.authored.to_string())?;
-            crate::archive::commit_identity::follow(
-                &tx,
-                crate::source::ArchiveSchema::Authored,
-                followed.authored,
-            )?;
         }
         let changed = tx.total_changes() != before;
         if changed && counter.is_none() {
             bump_counter(&tx)?;
         }
         tx.commit()?;
+        if !done {
+            crate::fault::check("index.after_suffix", &self.location.root.to_string_lossy())?;
+        }
         self.after_commit(AfterCommit {
             followed: done.then_some(followed),
             // Recomposed sessions wait for their summaries.
@@ -2631,7 +2645,6 @@ impl IndexWriterThread {
         ) -> Result<()>,
     ) -> Result<(u64, std::time::Duration)> {
         let scope = self.location.scope_token().ok();
-        let archive = &self.archive_reads;
         let mut meter = record::WorkMeter::parse(&self.index);
         let tx = if first {
             crate::unit::Unit::in_empty_batch(&self.index)
@@ -2639,6 +2652,10 @@ impl IndexWriterThread {
             crate::unit::Unit::begin(&self.index)?
         };
         crate::fault::check("write.catch_up_rows", "")?;
+        // The next unit in this batch may already depend on a newer commit.
+        // Keep the source pinned only for this unit, even on rollback.
+        let archive = self.archive_reads.unchecked_transaction()?;
+        self.consult(&tx, &archive, ArchiveSchema::Inputs)?;
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let mut unit = rows::Pending {
@@ -2651,7 +2668,7 @@ impl IndexWriterThread {
         };
         let parsed_rows = write(
             &tx,
-            archive,
+            &archive,
             &unit.changes,
             &self.location.state.prices,
             &mut unit.names,
@@ -2659,6 +2676,7 @@ impl IndexWriterThread {
         meter.messages.inserted_messages = unit.names.inserted;
         meter.messages.written_messages = unit.names.inserted;
         parsed_rows?;
+        archive.commit()?;
         unit.admit(&tx)?;
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
@@ -2730,7 +2748,7 @@ impl Settling {
                     step.output
                         .messages
                         .iter()
-                        .map(|row| row.message.session.to_string()),
+                        .map(|row| row.session().to_string()),
                 );
                 into.extend(
                     step.output

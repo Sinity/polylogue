@@ -88,9 +88,7 @@ impl IndexWriterThread {
             return Ok(None);
         };
         let budget = budget.max(1);
-        let tx = self
-            .index
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::unit::Unit::begin(&self.index)?;
         bump_counter(&tx)?;
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
@@ -100,8 +98,14 @@ impl IndexWriterThread {
                 mark_every_session(&tx, Some(SESSIONS_WITH_A_PATH_MARKER))?,
             ),
             "live" => (true, replay_live(&tx)?),
-            "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
-            "search" => (true, crate::search::files::refill(&tx)?),
+            "capture_facts" => {
+                self.consult(&tx, &tx, ArchiveSchema::Inputs)?;
+                retake_capture_facts(&tx, cursor.as_deref(), budget)?
+            }
+            "search" => {
+                self.consult(&tx, &tx, ArchiveSchema::Authored)?;
+                (true, crate::search::files::refill(&tx)?)
+            }
             // `parse` is never recreated in place: a changed `parse` group
             // starts an empty index, which catch-up fills.
             _ => (true, 0),
@@ -153,7 +157,7 @@ pub(crate) fn recompose_inputs(
     )?;
     for pk in input_pks {
         let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;
-        capture::take_in_stated_activity(tx, &input)?;
+        capture::take_in_stated_activity(tx, tx, &input)?;
     }
     rows::finish_summaries(tx, &changes, counter)
 }

@@ -1,10 +1,10 @@
 //! Commit numbers order work within an archive file. Two copies can
 //! have the same number after accepting different writes. An index that
-//! moves between homes must also name the native commits it took in.
+//! stays in place needs the same proof as one moved between homes.
 
+use super::Position;
 use crate::ConnExt as _;
-use crate::paths::HomePaths;
-use crate::source::{self, ArchiveSchema};
+use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 
@@ -32,51 +32,81 @@ pub(super) fn record(conn: &Connection, schema: ArchiveSchema, number: u64) -> R
     Ok(())
 }
 
-/// A new derived generation starts with an authenticated empty prefix.
-/// An older index cannot acquire a seal for rows it already held.
+/// Only an empty generation may start without consulting the archive.
 pub(crate) fn start(index: &Connection) -> Result<()> {
-    crate::meta_set(index, INPUTS, EMPTY)?;
-    crate::meta_set(index, AUTHORED, EMPTY)
-}
-
-pub(crate) fn follow(index: &Connection, schema: ArchiveSchema, number: u64) -> Result<()> {
-    let key = index_key(schema);
-    if crate::meta_get(index, key)?.is_some() {
-        let identity = at(index, schema, number)?.ok_or_else(|| {
-            StoreError::stored_data(format!("{} commit {number} has no identity", schema.name()))
-        })?;
-        crate::meta_set(index, key, identity)?;
+    for key in [INPUTS, AUTHORED] {
+        index.execute(
+            "INSERT INTO main.meta(key,value) VALUES (?1,'0 empty')",
+            [key],
+        )?;
     }
     Ok(())
 }
 
-/// The candidate and the owner must agree on each file's accepted prefix.
-/// Queries and vectors are not taken in by an index generation.
-pub(super) fn verify(
+/// The highest snapshot used, even when contiguous progress is still behind.
+/// Only a matching identity at this exact position proves the earlier prefix.
+fn proven(
     index: &Connection,
-    paths: &HomePaths,
-    position: super::Position,
+    source: &Connection,
+    schema: ArchiveSchema,
+    head: u64,
+) -> Result<Option<u64>> {
+    let Some(value) = crate::meta_get(index, index_key(schema))? else {
+        return Ok(None);
+    };
+    let Some((number, identity)) = value.split_once(' ') else {
+        return Ok(None);
+    };
+    let Ok(number) = number.parse::<u64>() else {
+        return Ok(None);
+    };
+    if number > head || at(source, schema, number)?.as_deref() != Some(identity) {
+        return Ok(None);
+    }
+    Ok(Some(number))
+}
+
+/// Extend the proof in the same transaction as the derived rows. Both
+/// connections still hold their snapshots. Never replace an absent or
+/// divergent proof with the identity of the archive now beside the index.
+pub(crate) fn advance(
+    index: &Connection,
+    source: &Connection,
+    schema: ArchiveSchema,
+    head: u64,
 ) -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    source::attach(
-        &conn,
-        paths,
-        &[ArchiveSchema::Inputs, ArchiveSchema::Authored],
-    )?;
-    for (schema, number) in [
-        (ArchiveSchema::Inputs, position.inputs),
-        (ArchiveSchema::Authored, position.authored),
-    ] {
-        let sealed = crate::meta_get(index, index_key(schema))?;
-        let actual = at(&conn, schema, number)?;
-        if sealed.is_none() || sealed != actual {
-            return Err(StoreError::invalid(format!(
-                "the prepared index's {} commit {number} does not match this archive's history",
-                schema.name(),
-            )));
-        }
+    debug_assert!(!index.is_autocommit() && !source.is_autocommit());
+    let previous = proven(index, source, schema, head)?.ok_or_else(|| {
+        StoreError::stored_data(format!("unproven {} index history", schema.name()))
+    })?;
+    if head > previous {
+        let identity = at(source, schema, head)?.ok_or_else(|| {
+            StoreError::stored_data(format!("{} commit {head} has no identity", schema.name()))
+        })?;
+        crate::meta_set(index, index_key(schema), format!("{head} {identity}"))?;
     }
     Ok(())
+}
+
+/// The interval is scheduling state only. Its entire suffix must already
+/// be covered, as must both contiguous cursors. Queries and vectors are
+/// never inputs to an index generation.
+pub(crate) fn matches(
+    index: &Connection,
+    source: &Connection,
+    progress: Position,
+    head: Position,
+) -> Result<bool> {
+    let required = match crate::writer::taking_in(index) {
+        Ok(None) => progress.inputs,
+        Ok(Some((through, below))) if progress.inputs < below && below < through => through,
+        Ok(Some(_)) | Err(StoreError::StoredValue { .. }) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(proven(index, source, ArchiveSchema::Inputs, head.inputs)?
+        .is_some_and(|number| number >= required)
+        && proven(index, source, ArchiveSchema::Authored, head.authored)?
+            .is_some_and(|number| number >= progress.authored))
 }
 
 fn index_key(schema: ArchiveSchema) -> &'static str {

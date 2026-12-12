@@ -173,7 +173,7 @@ pub(crate) fn write_append(
             reselect_shared_messages(tx, input_pk, chain, touched)?;
         }
         if changed != 0 || p.delivery.is_some() {
-            super::capture::take_in_stated_activity(tx, &b.input.id)?;
+            super::capture::take_in_stated_activity(tx, w.inputs, &b.input.id)?;
         }
     }
     let mut attachment_faults = std::collections::BTreeMap::new();
