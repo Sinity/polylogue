@@ -155,7 +155,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     let first = b"first immutable source\n";
     let second = b"second immutable source\n";
     let uninterrupted = {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
         let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
         let writer = Writer::start(&archive).unwrap();
         append(&archive, &writer, "first", first).unwrap();
@@ -169,7 +169,7 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
         ("write.archive_commit", false, false),
         ("capture.after_commit", true, true),
     ] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
         let original = {
             let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
             let writer = Writer::start(&archive).unwrap();

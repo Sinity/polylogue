@@ -340,7 +340,8 @@ fn explicit_target_selection_is_preserved_without_adding_the_default_tests() {
 
 #[test]
 fn selections_build_their_packages_with_their_test_features() {
-    let fixture = tempfile::tempdir().unwrap();
+    // A compiler cache server runs outside the test's private mount.
+    let fixture = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
     let root = fixture.path();
     fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['polylogue-model','polylogue-query','polylogue-sources','polylogue-store','polylogue-engine','polylogue-sinex','polylogue','helper']\nresolver='3'\n").unwrap();
     for (name, manifest, source) in [

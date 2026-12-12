@@ -22,7 +22,10 @@ impl Default for ClaudeHome {
 
 impl ClaudeHome {
     pub fn new() -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        Self::in_directory(tempfile::tempdir().expect("temporary directory"))
+    }
+
+    pub fn in_directory(dir: tempfile::TempDir) -> Self {
         let home = dir.path().join("home");
         fs::create_dir_all(home.join(".claude/projects/-proj")).expect("project directory");
         let root = dir.path().join("archive");

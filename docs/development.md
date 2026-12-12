@@ -192,7 +192,7 @@ resources and site-specific notifications.
 
 [AgentCTL operations](../.agentctl/project.toml) clear the inherited `CARGO_TARGET_DIR` so the shell can select and seed the checkout's target. `fast` and `compile` share the compile queue, `focused` uses the normal queue, and `check` and `package` use the bulk queue. `package` runs the full flake checks. `fmt` uses the formatting shell, and `lock` updates selected lock entries. Use `extension` for npm commands, `extension_package` for the extension build and Nix formatting, and `land_queue` for the landing queue. For a separate build target use `exec` with `env CARGO_TARGET_DIR=DIR` before the command, and use that directory exclusively for this checkout.
 
-Use `focused` for a package's test suite as well as for specific tests. Where AgentCTL's environment helper is installed, focused jobs reuse the Nix shell across source edits and still run the shell hook for each job. The test runner puts fixtures under the job's `DEVKIT_SCRATCH` when set. Standalone runs prefer `/dev/shm` where available. Durability tests use the build target's `tmp` directory.
+Use `focused` for a package's test suite as well as for specific tests. Where AgentCTL's environment helper is installed, focused jobs reuse the Nix shell across source edits and still run the shell hook for each job. Standalone runs prefer `/dev/shm` where available.
 
 A completed `focused` attempt returns its checkout, Git revision and tree,
 dirty state, arguments, test counts and run ID through
@@ -201,10 +201,13 @@ Match the job, attempt, source and selection before reusing the result.
 A launch or build failure can leave no report. Use the job outcome and log
 in that case and the run ID for individual test results.
 
-On Linux hosts with Bubblewrap, `focused --memory-fixtures` puts disposable
-test archives on a private 256 MiB tmpfs inside the job. This helps tests
-that construct many small archives, such as the arrival-order properties
-and the engine's store queries. The limit is shared across test threads.
-Use ordinary disk scratch for larger fixtures or filesystem behaviour.
-Compiler scratch, the Cargo target and crash tests stay on disk. When
-the last process exits, the private mount disappears even after a kill.
+On Linux hosts where Bubblewrap can create a mount, `focused` and
+`check` put disposable archives in private memory-backed scratch under
+`DEVKIT_SCRATCH`. Its 2 GiB limit is shared across test threads. Memory is
+charged as used and released with the last process. Other hosts use job
+scratch on disk. Use `focused --disk-fixtures` to require disk or
+`focused --memory-fixtures` to require the private mount.
+
+Compiler output, the nested Cargo workspace used to test package selection
+and archives reopened after interrupted writes use the build filesystem.
+Keep crash and recovery tests there through `TEST_DURABLE_TMPDIR`.
