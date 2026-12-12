@@ -81,7 +81,7 @@ impl Cursor {
         if self.left == 0 {
             let extent = extents
                 .or_stored("stored byte range missing")?
-                .select(self.position)?;
+                .select(self.position, self.end)?;
             let mut reader =
                 store.read_plain_extent(extent.storage, &extent.hash, extent.size, || Ok(()))?;
             reader.seek(SeekFrom::Start(

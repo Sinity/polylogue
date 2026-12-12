@@ -7,10 +7,12 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// The page cache of one chain's handle. A chain looks its extents up by
-/// primary key, a few pages per read; [`CHAIN_CACHE_KIB`] is counted in the
-/// loop's reader memory once per parse worker and once per client slot.
-pub const CHAIN_CACHE_KIB: u64 = 256;
+/// Budget for one chain's catalog pages and prefetched extent descriptors.
+pub const CHAIN_CACHE_KIB: u64 = CATALOG_CACHE_KIB + 128;
+// The hash index and the extent walk share this cache. Keeping the hot
+// leaves of both avoids fetching the same pages throughout a long scan.
+const CATALOG_CACHE_KIB: u64 = 2 * 1024;
+const BATCH: i64 = 128;
 
 /// A chain's extent list, read where it is stored through the chain's own
 /// read-only handle. The handle holds a read transaction only while the
@@ -23,13 +25,28 @@ pub const CHAIN_CACHE_KIB: u64 = 256;
 /// joins bytes from two versions of the list.
 #[derive(Debug)]
 pub(super) struct ExtentList {
-    conn: Mutex<Option<Connection>>,
+    snapshot: Mutex<Option<Snapshot>>,
     catalog: PathBuf,
     input: String,
     chain: i64,
     start: u64,
     length: u64,
     loaded: blake3::Hash,
+}
+
+#[derive(Debug)]
+pub(super) struct Snapshot {
+    pub(super) conn: Connection,
+    page: Vec<ExtentRow>,
+}
+
+impl Snapshot {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            page: Vec::new(),
+        }
+    }
 }
 
 pub(super) struct Extent {
@@ -51,18 +68,18 @@ row! {
         storage: Option<Vec<u8>>,
     }
     statements {
-        const AT = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
+        const PAGE = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
                 b.location AS storage
             FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<=?3
-            ORDER BY e.chain_offset DESC LIMIT 1";
-        const STORED = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
-                b.location AS storage
-            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
-            ORDER BY e.chain_offset";
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?4
+              AND e.chain_offset>=coalesce((
+                SELECT a.chain_offset FROM inputs.extent a JOIN inputs.blob b ON b.hash=a.blob
+                WHERE a.input=?1 AND a.chain=?2 AND a.chain_offset<=?3
+                ORDER BY a.chain_offset DESC LIMIT 1
+              ), ?3)
+            ORDER BY e.chain_offset LIMIT ?5";
         const RANGE = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
-                NULL AS storage
+                CASE WHEN ?5 THEN b.location END AS storage
             FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
             WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
             ORDER BY e.chain_offset";
@@ -96,7 +113,7 @@ impl ExtentList {
         let checked = check(conn, input, chain, start, length, None)?;
         Ok((
             Self {
-                conn: Mutex::new(None),
+                snapshot: Mutex::new(None),
                 catalog: catalog.to_path_buf(),
                 input: input.to_owned(),
                 chain,
@@ -110,21 +127,17 @@ impl ExtentList {
 
     /// Keep the very snapshot used for capture through the first read.
     pub(super) fn begin_read(&self, conn: Connection) {
-        *self.conn.locked() = Some(conn);
+        *self.snapshot.locked() = Some(Snapshot::new(conn));
     }
 
     #[cfg(test)]
-    pub(super) fn connection(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
-        self.conn.lock().unwrap()
+    pub(super) fn connection(&self) -> std::sync::MutexGuard<'_, Option<Snapshot>> {
+        self.snapshot.lock().unwrap()
     }
 
-    /// Ends the read transaction, if one is open, and closes the handle with
-    /// its page cache and descriptors. The next lookup opens a new one.
+    /// Closes the snapshot and discards the rows read on it.
     pub fn release(&self) {
-        let mut conn = self.conn.locked();
-        if let Some(conn) = conn.take() {
-            let _ = conn.execute_batch("COMMIT");
-        }
+        self.snapshot.locked().take();
     }
 
     /// Every extent covering the loaded range, in order, cut to the
@@ -132,52 +145,50 @@ impl ExtentList {
     pub fn extents(&self) -> Result<Vec<super::ChainExtent>> {
         let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let mut extents = Vec::new();
-        // A listing needs the descriptors as well as the fingerprint.
-        // Collect both from the same rows before exposing the list.
-        let mut handle = self
-            .conn
+        let mut slot = self
+            .snapshot
             .lock()
             .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
-        let conn = match handle.take() {
-            Some(conn) => conn,
+        let conn = match slot.take() {
+            Some(snapshot) => snapshot.conn,
             None => open(&self.catalog)?,
         };
         self.recheck(&conn, Some(&mut extents))?;
         Ok(extents)
     }
 
-    /// The extent holding byte `at`.
-    pub fn select(&self, at: u64) -> Result<Extent> {
-        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
-        let mut conn = self
-            .conn
+    /// The extent holding byte `at`. A forward reader consumes the page
+    /// before the next query. A window starting elsewhere seeks a new page.
+    pub fn select(&self, at: u64, end: u64) -> Result<Extent> {
+        let mut slot = self
+            .snapshot
             .lock()
             .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
-        if conn.is_none() {
-            *conn = Some(self.reopen()?);
-        }
-        let conn = conn.as_ref().expect("opened above");
-        let row = conn
-            .maybe(&ExtentRow::AT, params![self.input, self.chain, at as i64])?
-            .ok_or_else(|| crate::StoreError::stored_data("stored extent missing"))?;
-        let extent = Extent {
-            offset: row.offset,
-            length: row.length,
-            hash: hashed_blobs::Hash(row.blob),
-            blob_offset: row.blob_offset,
-            size: row.size,
-            storage: hashed_blobs::Extent::decode(
-                &row.storage.or_stored("missing blob storage descriptor")?,
-            )?,
-        };
-        if extent
-            .offset
-            .checked_add(extent.length)
-            .is_none_or(|end| end <= at)
+        if let Some(snapshot) = slot.as_ref()
+            && let Some(row) = predecessor(&snapshot.page, at)
+            && row.covers(at)
         {
-            return Err(crate::StoreError::stored_data("stored extent gap"));
+            return row.extent();
         }
-        Ok(extent)
+        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
+        if slot.is_none() {
+            *slot = Some(Snapshot::new(self.reopen()?));
+        }
+        let snapshot = slot.as_mut().expect("opened above");
+        snapshot.page.clear();
+        let _ = snapshot.conn.each(
+            &ExtentRow::PAGE,
+            params![self.input, self.chain, at as i64, end as i64, BATCH],
+            |row| {
+                snapshot.page.push(row);
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        let row = predecessor(&snapshot.page, at).or_stored("stored extent missing")?;
+        if !row.covers(at) {
+            return Err(StoreError::stored_data("stored extent gap"));
+        }
+        row.extent()
     }
 
     /// A handle inside a new read transaction whose extents are the ones
@@ -207,6 +218,34 @@ impl ExtentList {
     }
 }
 
+fn predecessor(page: &[ExtentRow], at: u64) -> Option<&ExtentRow> {
+    let after = page.partition_point(|row| row.offset <= at);
+    page.get(after.checked_sub(1)?)
+}
+
+impl ExtentRow {
+    fn covers(&self, at: u64) -> bool {
+        self.offset
+            .checked_add(self.length)
+            .is_some_and(|end| end > at)
+    }
+
+    fn extent(&self) -> Result<Extent> {
+        Ok(Extent {
+            offset: self.offset,
+            length: self.length,
+            hash: hashed_blobs::Hash(self.blob),
+            blob_offset: self.blob_offset,
+            size: self.size,
+            storage: hashed_blobs::Extent::decode(
+                self.storage
+                    .as_deref()
+                    .or_stored("missing blob storage descriptor")?,
+            )?,
+        })
+    }
+}
+
 /// A read-only handle with `inputs.db` attached as `inputs`, under the
 /// reading request's limit when there is one.
 pub(super) fn open(catalog: &Path) -> Result<Connection> {
@@ -219,7 +258,7 @@ pub(super) fn open(catalog: &Path) -> Result<Connection> {
     crate::source::attach_readonly(&conn, catalog, crate::source::ArchiveSchema::Inputs)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(&format!(
-        "PRAGMA inputs.cache_size=-{CHAIN_CACHE_KIB}; PRAGMA mmap_size=0"
+        "PRAGMA inputs.cache_size=-{CATALOG_CACHE_KIB}; PRAGMA mmap_size=0"
     ))?;
     ReadLimit::observe_current(&conn)?;
     Ok(conn)
@@ -234,18 +273,13 @@ fn check(
     length: u64,
     mut listing: Option<&mut Vec<ChainExtent>>,
 ) -> Result<ExtentCheck> {
-    let statement = if listing.is_some() {
-        &ExtentRow::STORED
-    } else {
-        &ExtentRow::RANGE
-    };
     let mut digest = blake3::Hasher::new();
     let mut single = None;
     let mut count = 0u64;
     let mut previous_end = None;
     let _ = conn.each(
-        statement,
-        params![input, chain, length as i64, start as i64],
+        &ExtentRow::RANGE,
+        params![input, chain, length as i64, start as i64, listing.is_some()],
         |ExtentRow {
              offset,
              length: len,
