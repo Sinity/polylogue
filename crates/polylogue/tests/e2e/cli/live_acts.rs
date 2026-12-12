@@ -120,13 +120,24 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     let event = &events["rows"][0];
     assert_eq!(event["kind"], "registry_hosted_ended");
     assert_eq!(event["data"]["detail"], "exit status: 3: sign-in required");
+    let sessions = query_rows(&env, &["--json", "sessions", "--fields", "id"]);
+    assert_eq!(sessions["rows"], json!([{"id": "claude-code:s1"}]));
     let session = format!("session:{}", event["session"].as_str().unwrap());
     // The event can be visible before the session fold reaches it.
-    wait_for("the live view to show the recorded harness exit", || {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
         let out = cli(&env, &[&session, "read", "--view", "live"]);
-        out.status.success()
+        if out.status.success()
             && String::from_utf8_lossy(&out.stdout).contains("exit status: 3: sign-in required")
-    });
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the live view never showed the recorded harness exit for {session}: {out:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
