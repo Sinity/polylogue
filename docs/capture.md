@@ -47,6 +47,12 @@ Where Polylogue's inputs come from: the location model and every live origin, si
 
 ### Live origins
 
+Provider roots come from the daemon's absolute `HOME`, tool location
+variables and supported tool configuration. Changing the archive alone
+leaves those roots available for capture. Polylogue's own spools and
+collector state follow the selected archive's
+[state directory](installing.md#several-archives-on-one-machine).
+
 Paths are relative to each root. "Parse" says what becomes sessions, documents or events; everything collected is stored as bytes whether or not it is parsed.
 
 **Claude Code** (root `$CLAUDE_CONFIG_DIR`, default `~/.claude`)

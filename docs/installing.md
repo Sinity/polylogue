@@ -51,7 +51,7 @@ Configuration exists only where the operator's choice is genuinely open. Deploym
 |---|---|---|
 | mode (`standalone` or `primary`) | deployment: `sinex.toml` | whether Polylogue runs on Sinex; primary mode is not built in this version, and Polylogue refuses to start with it |
 | archive location | `$XDG_DATA_HOME/polylogue` by default, or `--archive DIR` | where the data is kept |
-| state directory | `$XDG_STATE_HOME/polylogue` by default; `state_home` in `polylogue.toml`, or `--state-home DIR`, puts it at `DIR/polylogue` instead | where the spools of hooks and browser capture, and collector state, are kept |
+| state directory | `$XDG_STATE_HOME/polylogue` for the default deployment; see [several archives](#several-archives-on-one-machine) | where the spools of hooks and browser capture, and collector state, are kept |
 | listen address, authentication and TLS of the web UI and HTTP API | deployment: `polylogue.toml`, `POLYLOGUE_LISTEN`, `POLYLOGUE_AUTH_TOKEN_FILE`, `POLYLOGUE_TLS_CERT`, `POLYLOGUE_TLS_KEY`; default loopback on a fixed default port with a peer-uid check over plain HTTP; `off` for no web reader; a non-loopback address needs a token file and a TLS certificate and key and refuses to start without them; a configured certificate and key give TLS on any bind | where the web UI is reached from |
 | the logical day (zone and start) | standalone: deployment; in primary mode, read from Sinex, with no value of Polylogue's own | the operator's day; its meaning is common's [query-language](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/query-language/README.md) `DaySetting` |
 | the away command, value targets and action commands | deployment: `notices.toml` | which programs may be run or written to |
@@ -62,7 +62,7 @@ Configuration exists only where the operator's choice is genuinely open. Deploym
 | the Drive client ID and secret (`drive.client_id`, `drive.client_secret`) | `set` | a credential only the operator can register |
 | the resident set's memory (`daemon.resident_memory`, host-scoped, default `1GiB`) | `set` | how much memory the machine gives to keeping likely reads ready; the process allowance caps it ([the daemon's cache](operations.md#the-daemons-cache)) |
 
-`polylogue.toml` holds `archive`, `state_home`, `[http]` (`listen`, `auth_token_file`, `tls_cert`, `tls_key`) and, standalone, `[day]` (`zone`, `start`). It and `notices.toml` default to `$XDG_CONFIG_HOME/polylogue/`; `sinex.toml` belongs to the selected archive directory. `--config FILE` selects an explicit `polylogue.toml`, and the `sinex.toml` and `notices.toml` beside it are read with it. Deployment modules generate one such configuration per declared archive. Their path options (`path`, `state_home`, `auth_token_file`, `tls_cert`, `tls_key`, and a command's `program` or a value target's `path`) take absolute paths only: the generated files live in the Nix store, where a relative path would resolve to nothing the deployment owns. `--archive`, `--state-home`, `--listen`, `--auth-token-file`, `--tls-cert` and `--tls-key` override the file (and `state_home` overrides `XDG_STATE_HOME`), and `POLYLOGUE_LISTEN`, `POLYLOGUE_AUTH_TOKEN_FILE`, `POLYLOGUE_TLS_CERT` and `POLYLOGUE_TLS_KEY` override the flags. `tls_cert` (the PEM certificate chain) and `tls_key` (its PEM private key) come together or not at all; one without the other is refused by name, and a pair that does not load refuses start-up. These are options of the calling process, accepted before the first word on every line, as `--archive DIR` or `--archive=DIR`. A client reads only `polylogue.toml`, for the archive and the logical day's zone it shows times in; the listen address, the token and TLS files, the machine identity, `sinex.toml` and `notices.toml` are read by the daemon and by the commands that run its engine in the calling process (`demo`, `install`, the hook and the browser host). Relative paths in a file resolve against that file; relative flags against the working directory. Standalone, `[day]` may name either value or neither: the zone defaults to the host's named zone (`TZ`, then `/etc/localtime`) and the start to `04:00:00`, so Polylogue and Sinex on one host share one logical day. An invalid zone, or a host zone without an IANA name, refuses start-up. In primary mode a local `[day]` is refused, because the day is Sinex's.
+`polylogue.toml` holds `archive`, `state_home`, `[http]` (`listen`, `auth_token_file`, `tls_cert`, `tls_key`) and, standalone, `[day]` (`zone`, `start`). It and `notices.toml` default to `$XDG_CONFIG_HOME/polylogue/`; `sinex.toml` belongs to the selected archive directory. `--config FILE` selects an explicit `polylogue.toml`, and the `sinex.toml` and `notices.toml` beside it are read with it. Deployment modules generate one such configuration per declared archive. Their path options (`path`, `state_home`, `auth_token_file`, `tls_cert`, `tls_key`, and a command's `program` or a value target's `path`) take absolute paths only: the generated files live in the Nix store, where a relative path would resolve to nothing the deployment owns. `--archive`, `--state-home`, `--listen`, `--auth-token-file`, `--tls-cert` and `--tls-key` override the file, and `POLYLOGUE_LISTEN`, `POLYLOGUE_AUTH_TOKEN_FILE`, `POLYLOGUE_TLS_CERT` and `POLYLOGUE_TLS_KEY` override the flags. `tls_cert` (the PEM certificate chain) and `tls_key` (its PEM private key) come together or not at all; one without the other is refused by name, and a pair that does not load refuses start-up. These are options of the calling process, accepted before the first word on every line, as `--archive DIR` or `--archive=DIR`. A client reads only `polylogue.toml`, for the archive and the logical day's zone it shows times in; the listen address, the token and TLS files, the machine identity, `sinex.toml` and `notices.toml` are read by the daemon and by the commands that run its engine in the calling process (`demo`, `install`, the hook and the browser host). Relative paths in a file resolve against that file; relative flags against the working directory. Standalone, `[day]` may name either value or neither: the zone defaults to the host's named zone (`TZ`, then `/etc/localtime`) and the start to `04:00:00`, so Polylogue and Sinex on one host share one logical day. An invalid zone, or a host zone without an IANA name, refuses start-up. In primary mode a local `[day]` is refused, because the day is Sinex's.
 
 `notices.toml` holds `[notifications]` (`deadline_ms`, and an optional `away_command = { program = "...", arguments = ["..."] }` that receives each notice the route function sends away, as JSON on standard input), `[value_targets.NAME]` (`path`) and `[action_commands.NAME]` (`program`, `arguments`). Programs and arguments are separate values, never a shell string, and relative paths resolve against the file.
 
@@ -101,7 +101,40 @@ Use a bound in the query to select a finite set, for example `polylogue embed --
 
 ## Several archives and machines
 
-**Several archives on one machine.** An archive lives in one directory. `--archive DIR` selects it on every line, so each call reaches the chosen archive. Each archive has its own daemon, lock, socket (`daemon.sock` in the archive's runtime directory, below), unit instance and state directory. Every archive reads the tool files under the home (the harnesses' transcripts and databases). The state directory holds what reaches one archive only: the spools its hooks and browser host write, and its collectors' tokens and progress (the Drive token). It is `$XDG_STATE_HOME/polylogue` unless `state_home` in the archive's `polylogue.toml` or `--state-home DIR` moves it to `DIR/polylogue`; the deployment modules leave the default archive at `STATEHOME/polylogue`, where an installation has always kept it, and give each additional archive `state_home = STATEHOME/polylogue-archives/COMMAND`. Harness hooks run the bare `polylogue internal hook`, which is the default archive's command, and the browser host is installed for the default archive, so hooks and browser capture reach the default archive; an additional archive's spools receive only what runs through its own command. A daemon that reads sources locks its state directory (`daemon.lock`, recording its pid and archive) for as long as it runs, and the kernel releases the lock when the process ends however it ends. While it is held, a daemon of another archive that would read the same directory is refused with exit 1 before its archive is opened, naming the archive that holds it; a second daemon of the same archive gets the archive lock's refusal. Run a scratch daemon with the native `polylogue` command, an explicit `--archive DIR` or `--config FILE`, and `--no-sources` or its own `--state-home DIR`. To isolate the deployment settings too, use `--config FILE` in a separate directory. `--archive` alone still reads the default deployment file for settings such as the web listener and notices. A daemon that reads no sources writes nothing into its state directory's spools: its live event writers (processes, harness registries, commits, Codex status) are off with its sources. A command never acts on an archive it was not pointed at, and every `status` and error names the archive path.
+### Several archives on one machine
+
+Each archive has its own daemon, archive lock and runtime socket. The
+state directory holds the hook and browser spools, collector credentials and
+progress. The default XDG deployment keeps `$XDG_STATE_HOME/polylogue`
+unless its configuration sets `state_home`. An empty or unset
+`XDG_STATE_HOME` uses `$HOME/.local/state`.
+
+A configuration's `state_home` belongs to its configured archive. An
+`--archive` that changes the selection, or a separate `--config` without a
+state home for its archive, uses
+`$XDG_STATE_HOME/polylogue-archives/by-path/<archive path hash>/polylogue`.
+The key uses the archive's resolved path, so aliases for the same directory
+share the same key. `--state-home DIR` explicitly selects `DIR/polylogue`.
+Use an explicit state home when continuing an existing non-default spool.
+The managed commands supply their configured state homes, including
+`STATEHOME/polylogue-archives/COMMAND` for additional archives.
+
+Bare harness hooks and the installed browser host use the default
+deployment. When pointing the hook or browser command at another archive,
+use the same selection as its daemon. Hosted stdio processes receive the
+daemon's resolved hook spool as a path and retain it across daemon
+restarts. When the daemon runs with `--no-sources`, it starts no live event
+writers and passes no spool to new hosts.
+
+A capturing daemon locks its state directory while it runs. If another
+archive's daemon explicitly selects that directory while it is held,
+startup exits 1 naming the holder before opening the second archive.
+The kernel releases the lock when the process ends. An explicit state
+home selects its pending contents even when its last reader has stopped.
+
+Capture from tool files still follows `HOME` and the tool's location
+settings. For a scratch home and deployment, use the
+[development launcher](development.md#a-daemon-to-probe).
 
 **Managed MCP across daemon restarts.** The installed daemon and MCP launcher can share `POLYLOGUE_MCP_SOCKET`, an absolute path in the user's private runtime directory. When the daemon binds its archive socket, it publishes that path as a link to the listening socket. The MCP process connects through the link for each request, so the same stdio session follows the next managed daemon after a restart or a move to a new archive. During the stop it reports `not_running`. An explicit `--archive` or `--config` uses that deployment's own archive socket. Existing MCP processes launched before this setting require a reconnect through the updated launcher.
 

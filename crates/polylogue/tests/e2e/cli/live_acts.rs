@@ -54,6 +54,15 @@ fn printed_cli(env: &crate::Fixture, line: &str) -> Output {
         .unwrap()
 }
 
+fn fake_harness(root: &Path, name: &str, script: &str) -> std::path::PathBuf {
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let program = bin.join(name);
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
 fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::Daemon) {
     let home = root.join("home");
     let sessions = home.join(".claude/projects/-morrow");
@@ -62,11 +71,7 @@ fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::
     message["cwd"] = json!(root.join("missing-checkout"));
     std::fs::write(sessions.join("s1.jsonl"), format!("{message}\n")).unwrap();
 
-    let bin = root.join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let program = bin.join(harness);
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = fake_harness(root, harness, script);
     // A runtime directory too long for a socket address, shared by the
     // daemon and its clients.
     let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
@@ -87,6 +92,10 @@ fn step(value: &Value) -> &Value {
 #[test]
 fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     let root = tempfile::tempdir().unwrap();
+    let default = polylogue_sandbox::Sandbox::new(root.path()).unwrap();
+    default
+        .write_deployment(&root.path().join("default-archive"))
+        .unwrap();
     let (env, _daemon) = fixture(
         root.path(),
         "claude",
@@ -120,6 +129,7 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     let event = &events["rows"][0];
     assert_eq!(event["kind"], "registry_hosted_ended");
     assert_eq!(event["data"]["detail"], "exit status: 3: sign-in required");
+    assert!(!root.path().join("state/polylogue").exists());
     let session = format!("session:{}", event["session"].as_str().unwrap());
     // The event can be visible before the session fold reaches it.
     wait_for("the live view to show the recorded harness exit", || {
@@ -127,6 +137,32 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
         out.status.success()
             && String::from_utf8_lossy(&out.stdout).contains("exit status: 3: sign-in required")
     });
+}
+
+#[test]
+fn a_host_started_without_capture_leaves_the_spool_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let env = crate::Fixture::new(&dir.join("archive"), &dir.join("home"), &dir.join("config"));
+    let bin = fake_harness(
+        dir,
+        "claude",
+        "#!/bin/sh\nprintf '%s\\n' 'fixture exit' >&2\nexit 3\n",
+    );
+    let mut command = env.command();
+    command.env("PATH", env.path_with(&bin));
+    let _daemon = super::serving(command, &["--no-sources"]);
+
+    let out = cli(
+        &env,
+        &["--json", "start", "Try the fixture", "--in", "claude-code"],
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    assert_eq!(
+        json(&out)["error"]["message"],
+        "claude_stream_json: exit status: 3: fixture exit"
+    );
+    assert!(!dir.join("state/polylogue").exists());
 }
 
 #[test]
