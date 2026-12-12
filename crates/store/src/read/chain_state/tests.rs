@@ -207,6 +207,7 @@ fn an_imported_last_record_is_due_in_both_the_census_and_the_planner() {
     let input = polylogue_model::BlobHash::of(bytes).to_string();
     let mut observation = seen("m", "/synthetic/import.jsonl", 1);
     observation.import = Some(crate::ImportMember {
+        not_expanded: None,
         version: 1,
         import_id: "import".into(),
         member: "import.jsonl".into(),

@@ -371,6 +371,7 @@ fn import(stored: &WriterArchive, body: &[u8], format: &str) -> crate::staging::
             container: None,
             database: None,
             import: Some(crate::ImportMember {
+                not_expanded: None,
                 version: 1,
                 import_id: format!("import-{format}"),
                 member: format!("{format}.json"),

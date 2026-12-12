@@ -911,6 +911,7 @@ fn import_member(
     options: &ImportOptions,
 ) -> polylogue_store::ImportMember {
     polylogue_store::ImportMember {
+        not_expanded: None,
         version: 1,
         import_id,
         authorship: Some(

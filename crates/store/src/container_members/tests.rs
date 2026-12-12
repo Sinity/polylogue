@@ -63,6 +63,7 @@ fn stage_as(
             container: zip,
             database: None,
             import: Some(ImportMember {
+                not_expanded: None,
                 version: 1,
                 import_id: import_id.into(),
                 member: member.into(),

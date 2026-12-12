@@ -275,6 +275,7 @@ fn import_members_move_their_import_counters() {
             input: "shared-input".into(),
             origin: "chatgpt".into(),
             membership: crate::ImportMember {
+                not_expanded: None,
                 version: 1,
                 import_id: import.into(),
                 member: format!("{observation}.bin"),
@@ -318,6 +319,7 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
         input: "input-a".into(),
         origin: "chatgpt".into(),
         membership: crate::ImportMember {
+            not_expanded: None,
             version: 1,
             import_id: "import-a".into(),
             member: "one.bin".into(),

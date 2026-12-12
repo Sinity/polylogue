@@ -55,6 +55,10 @@ pub struct ImportMember {
     /// Receiver-computed import context, independent of claims in the bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorship: Option<polylogue_model::authorship::Authorship>,
+    /// This occurrence was preserved intact after its container reader
+    /// refused expansion. This says nothing about another reading of the bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_expanded: Option<String>,
     /// The format chosen for this import, separate from the input's own metadata.
     #[serde(skip)]
     pub format: Option<String>,

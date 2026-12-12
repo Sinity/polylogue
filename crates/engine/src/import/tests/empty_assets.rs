@@ -226,6 +226,7 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
             .unwrap();
         let mut observation = engine.observation(&path, None);
         observation.import = Some(polylogue_store::ImportMember {
+            not_expanded: None,
             version: 1,
             import_id: namespace,
             member: MEMBER.into(),

@@ -56,6 +56,7 @@ fn at(path: &[u8], seen_at: i64, import: Option<Option<&str>>) -> Option<Observa
     let mut observation = seen("m", &String::from_utf8_lossy(path), seen_at);
     observation.path_bytes = path.to_vec();
     observation.import = import.map(|format| crate::ImportMember {
+        not_expanded: None,
         version: 1,
         import_id: format!("import-{seen_at}"),
         member: "member.json".into(),

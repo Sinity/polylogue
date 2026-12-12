@@ -333,6 +333,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
     let mut captured =
         StagedImport::stream(&e.archive, std::fs::File::open(&path).unwrap()).unwrap();
     captured.member = Some(polylogue_store::ImportMember {
+        not_expanded: None,
         version: 1,
         import_id: "competing".into(),
         authorship: None,
