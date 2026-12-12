@@ -491,6 +491,15 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
 /// before are not reported again.
 #[test]
 fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
+    appended_references(false);
+}
+
+#[test]
+fn an_append_finishes_a_split_image_record_and_finds_an_earlier_directory() {
+    appended_references(true);
+}
+
+fn appended_references(split: bool) {
     let w = ClaudeHome::new();
     let cwd = w.dir.path().join("recorded");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -507,16 +516,25 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
         let filler = serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("filler {i}")}});
         first.push_str(&format!("{filler}\n"));
     }
-    std::fs::write(&path, &first).unwrap();
+    if split {
+        // A lookup for the directory must cross several 64 KiB windows.
+        first.push_str(&format!(
+            "{{\"type\":\"padding\",\"text\":\"{}\"}}\n",
+            "x".repeat(150_000)
+        ));
+    }
+    let late = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"late","local_images":["late.png"]}});
+    let late = format!("{late}\n");
+    let cut = if split { late.len() / 2 } else { 0 };
+    std::fs::write(&path, format!("{first}{}", &late[..cut])).unwrap();
     let (mut e, _lock) = engine(&w, 1 << 20);
     let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
-    let late = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"late","local_images":["late.png"]}});
     std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap()
-        .write_all(format!("{late}\n").as_bytes())
+        .write_all(&late.as_bytes()[cut..])
         .unwrap();
     let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
