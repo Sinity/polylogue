@@ -124,3 +124,49 @@ fn edit_refuses_a_structured_value_without_editable_text() {
     assert_eq!(report[0]["outcome"]["error"]["code"], "bad_value");
     assert_eq!(fact(&d, &root), before);
 }
+
+#[test]
+fn annotation_targets_are_distinct_while_the_line_keeps_each_occurrence() {
+    use polylogue_model::user::UserWrite;
+    let d = two_sessions();
+    let a = "session:claude-code:s1";
+    let b = "session:claude-code:s2";
+    let tag = |id: &str| {
+        let reply = crate::test_answers::step(line(
+            &d,
+            id,
+            json!({"references":[b,a,b], "steps":[{"verb":"tag","name":"verified"}]}),
+        ));
+        let StepAnswer::WroteEach(outcome) = reply else {
+            panic!("expected a tag receipt, got {reply:?}");
+        };
+        outcome
+    };
+    let first = tag("tag-occurrences");
+    assert_eq!((first.targets, first.written), (2, 2));
+    assert!(first.already.is_empty());
+    let repeat = tag("tag-occurrences");
+    assert!(repeat.repeat);
+    assert_eq!(repeat.id, first.id);
+    assert_eq!((repeat.targets, repeat.written), (2, 2));
+    let existing = tag("same-tag");
+    assert_eq!((existing.targets, existing.written), (2, 0));
+    assert_eq!(existing.already, [b, a]);
+
+    let reader = d.daemon.reads.reader().unwrap();
+    let request = reader.user_request("tag-occurrences").unwrap().unwrap();
+    let UserWrite::ResolveLine {
+        resolved: Some(positions),
+        ..
+    } = request.write
+    else {
+        panic!("expected the fixed line");
+    };
+    assert_eq!(
+        positions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        [b, a, b]
+    );
+}

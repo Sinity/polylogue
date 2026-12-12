@@ -184,6 +184,9 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
 1. **Idempotency.** The same request ID with the same content hash returns the original reply (`repeat: true`); with other content it is refused as `conflict`. The CLI makes a fresh request ID per invocation; an MCP or HTTP call without one gets an ID derived from its author, tool, operation and arguments, so a re-issued call never writes twice ([agents.md](agents.md#retries-never-write-twice)).
 2. **Author**, computed as [authorship](#authorship) describes.
 3. **Resolution.** References resolve; the selection was resolved once for the whole line ([interfaces.md](interfaces.md#steps)).
+   A selection preserves repeated occurrences. A note or tag about each
+   target applies once per distinct reference after Page names resolve.
+   The first occurrence determines its place in the receipt.
    Edits carry exact bases. A Page append carries an existing root or a name
    to create if absent. The writer resolves the section and order in the transaction.
 4. **Validation and insertion.** The writer checks each statement's shape, cardinality, rubric and bases against the actual preceding facts. It records the resulting family, revision links and text witnesses before resolving the next statement. A reused tag or Page consumes its numbered position without creating a revision.

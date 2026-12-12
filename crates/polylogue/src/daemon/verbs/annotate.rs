@@ -1,6 +1,6 @@
 //! The verbs that write annotations: `note`, `tag`, `edit`, `withdraw` and
 //! `judge`. Notes and tags over the rows are one query annotation, which the
-//! writer checks and expands into one annotation per row.
+//! writer checks and expands into one annotation per distinct target.
 use super::{RowRule, Selection, StepDone, Verb, committed_step};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
@@ -220,7 +220,7 @@ fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
     })
 }
 
-/// One annotation about each row of the selection, in one request.
+/// One annotation about each distinct target, in first appearance order.
 fn each(
     annotation: NewAnnotation,
     selection: &Selection,
@@ -258,7 +258,11 @@ fn each(
             tag,
         );
     }
-    let resolved = super::page::stored_references(selected, &reader)?;
+    // Keep every occurrence on the accepted line. Only this step acts
+    // once per target, after Page names have resolved to stable roots.
+    let mut resolved = super::page::stored_references(selected, &reader)?;
+    let mut seen = std::collections::BTreeSet::new();
+    resolved.retain(|reference| seen.insert(reference.clone()));
     let targets = resolved.len();
     let scope = reader.scope_token();
     drop(reader);
