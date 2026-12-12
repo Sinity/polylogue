@@ -767,6 +767,43 @@ fn a_draw_marks_its_tail_exports_and_traced_groups() {
 
 #[cfg(unix)]
 #[test]
+fn a_walk_must_cover_the_sample_in_each_watched_origin() {
+    let (temp, root, listing) = population();
+    let rows =
+        inventory::list(&root, &inventory::Discovery::Listing(listing.clone()), &[]).unwrap();
+    let dir = temp.path().join("inventory");
+    inventory::write(&dir, &root, &inventory::Discovery::Listing(listing), &rows).unwrap();
+    sample::create(&dir, 1_000_000_000, 3, temp.path(), "draw", None).unwrap();
+    let drawn = sample::Sample::load(&temp.path().join("draw")).unwrap();
+    let status = |entries: Value| {
+        json!({"sources": {"walks": {"machines": [{
+            "roots": [{}, {"entries": entries}]
+        }]}}})
+    };
+    let mut entries = json!([
+        {"class":"collected","origin":"claude-code","files":5,"bytes":9000},
+        {"class":"declined","origin":"codex","files":2,"bytes":40}
+    ]);
+    let gaps = |entries: &Value| drawn.source_gaps(&status(entries.clone()));
+    assert_eq!(
+        gaps(&entries),
+        [json!({
+            "origin":"codex","files":2,"bytes":40,"collected_files":0,"collected_bytes":0
+        })]
+    );
+    entries[1]["class"] = json!("collected");
+    entries[1]["bytes"] = json!(39);
+    assert_eq!(gaps(&entries).len(), 1);
+    entries[1]["files"] = json!(1);
+    entries[1]["bytes"] = json!(40);
+    assert_eq!(gaps(&entries).len(), 1);
+    entries.as_array_mut().unwrap().push(json!({
+        "class":"collected","origin":"codex","files":1,"bytes":0
+    }));
+    assert!(gaps(&entries).is_empty());
+}
+
+#[test]
 fn a_sample_is_copied_with_its_layout_and_refused_once_a_copy_changes() {
     let (temp, root, listing) = population();
     let rows =
@@ -1382,6 +1419,32 @@ fn the_measured_unit_takes_its_priority_from_arguments() {
             nice: 0
         }
     );
+}
+
+#[test]
+fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() {
+    let poll = |seconds, missing: Value| {
+        observation(
+            seconds,
+            json!({
+                "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
+                "store":{"search_pending":0}, "missing":missing,
+            }),
+            &[],
+            &[],
+        )
+    };
+    let observations = [
+        poll(10.0, json!([{"kind":"files_not_read"}])),
+        poll(20.0, json!([{"kind":"session_details"}])),
+        poll(30.0, json!([])),
+        poll(40.0, json!([])),
+    ];
+    let times = cold::milestones(&observations, Some(0.0));
+    assert_eq!(times.parsed, Some(20.0));
+    assert_eq!(times.search_complete, Some(20.0));
+    assert_eq!(times.summaries_complete, Some(30.0));
+    assert_eq!(times.converged, Some(30.0));
 }
 
 #[test]
