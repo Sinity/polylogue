@@ -16,9 +16,9 @@ pub(super) fn visit<T: DeserializeOwned>(
     params.push(kind.to_owned().into());
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT s.origin, m.at, {} FROM event m
+        "SELECT s.origin, m.at, {} FROM event m JOIN event_parse p ON p.pk=m.statement_pk
          JOIN session s ON s.pk = m.session_pk WHERE {cond} AND m.kind = ?{} ORDER BY m.at, m.id",
-        crate::content::sql_for(crate::content::DATA_BYTES_SQL, "m"),
+        crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p"),
         params.len()
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;

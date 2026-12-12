@@ -21,7 +21,6 @@ pub(crate) enum AppendMode {
 
 /// How a step's rows are written.
 pub(crate) struct AppendWrite<'a> {
-    pub earlier: Option<&'a ChangedNames>,
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
@@ -113,7 +112,6 @@ pub(crate) fn write_append(
     parses::write(
         tx,
         &parses::Chain {
-            earlier: w.earlier,
             input_pk,
             input: &b.input.id,
             route: b.input.route,
@@ -232,11 +230,11 @@ fn reselect_shared_messages(
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let mut query = tx.prepare_cached(
-        "SELECT coalesce(m.stated_id, m.id) FROM message m
-         WHERE m.input_pk=?1 AND m.source_chain=?2
-           AND EXISTS (SELECT 1 FROM message_other_parse o WHERE o.message_pk=m.pk)
-         UNION ALL
-         SELECT message_id FROM message_other_parse WHERE input_pk=?1 AND chain=?2",
+        "SELECT p.message_id FROM message_parse p
+         WHERE p.input_pk=?1 AND p.chain=?2
+           AND (p.message_pk IS NULL OR EXISTS (
+               SELECT 1 FROM message_parse other
+                WHERE other.message_pk=p.message_pk AND other.pk<>p.pk))",
     )?;
     for id in query.query_map(params![input_pk, chain], |row| row.get::<_, String>(0))? {
         touched.messages.entry(id?).or_default();
@@ -254,18 +252,12 @@ fn recompose_shared_chatgpt(
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let mut query = tx.prepare_cached(
-        "SELECT m.id FROM message m JOIN session s ON s.pk=m.session_pk
-         WHERE m.input_pk=?1 AND m.source_chain=?2
-           AND m.id >= 'chatgpt:' AND m.id < 'chatgpt;' AND m.stated_id IS NULL
-           AND EXISTS(SELECT 1 FROM message_other_parse o
-                      WHERE o.message_pk=m.pk AND o.message_id=m.id
-                        AND o.session_id<>coalesce(m.stated_session,s.id))
-         UNION
-         SELECT m.id FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
-         JOIN session s ON s.pk=m.session_pk
-         WHERE o.input_pk=?1 AND o.chain=?2
-           AND o.message_id >= 'chatgpt:' AND o.message_id < 'chatgpt;' AND o.message_id=m.id
-           AND o.session_id<>coalesce(m.stated_session,s.id)",
+        "SELECT p.message_id FROM message_parse p JOIN message m ON m.pk=p.message_pk
+         WHERE p.input_pk=?1 AND p.chain=?2
+           AND p.message_id >= 'chatgpt:' AND p.message_id < 'chatgpt;' AND p.message_id=m.id
+           AND EXISTS(SELECT 1 FROM message_parse other
+                      WHERE other.message_pk=p.message_pk AND other.message_id=p.message_id
+                        AND other.session_id<>p.session_id)",
     )?;
     for id in query.query_map(params![input_pk, chain], |row| row.get::<_, String>(0))? {
         touched.messages.entry(id?).or_default();
@@ -286,12 +278,12 @@ pub(super) struct Pending {
 impl Pending {
     /// Complete each chain inside its own savepoint. A refusal must leave
     /// neither a withdrawn claim nor a pending change in the batch.
-    pub fn admit(&mut self, tx: &Connection, earlier: Option<&ChangedNames>) -> Result<()> {
+    pub fn admit(&mut self, tx: &Connection) -> Result<()> {
         let touched = &mut self.names;
         for (source, prior) in std::mem::take(&mut touched.replaced) {
-            parses::finish_replacement(tx, source, prior, earlier, touched)?;
+            parses::finish_replacement(tx, source, prior, touched)?;
         }
-        super::session_rows::validate_sparse(tx, earlier, touched)?;
+        super::session_rows::validate_sparse(tx, touched)?;
         crate::meta_set(tx, "parsing_position", touched.counter)
     }
 

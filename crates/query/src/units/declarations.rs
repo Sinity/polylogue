@@ -260,7 +260,7 @@ macro_rules! polylogue_unit_declarations {
                     ("source", Text, T("{r}i.origin")),
                     ("kind", Text, T("{r}.kind")),
                     ("at", Time, T("{r}.at")),
-                    ("data", Json, T(DATA_SQL)),
+                    ("data", Json, T(EVENT_DATA_SQL)),
                 ],
                 words: none,
                 relations: [
@@ -268,7 +268,7 @@ macro_rules! polylogue_unit_declarations {
                 ],
                 store: {
                     from: T(
-                        "event {r} LEFT JOIN session {s} ON {s}.pk = {r}.session_pk JOIN input_key {r}i ON {r}i.pk={r}.input_pk",
+                        "event {r} JOIN event_parse {r}p ON {r}p.pk={r}.statement_pk LEFT JOIN session {s} ON {s}.pk = {r}.session_pk JOIN input_key {r}i ON {r}i.pk={r}p.input_pk",
                     ),
                     key: "{r}.pk",
                     time: "{r}.at",

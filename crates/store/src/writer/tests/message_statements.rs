@@ -1728,7 +1728,7 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
 }
 
 #[test]
-fn alternate_holds_follow_successful_units_and_live_appends() {
+fn statement_holds_follow_successful_units_and_live_appends() {
     use crate::fault::{self, Action};
 
     let w = test_archive();
@@ -1783,8 +1783,10 @@ fn alternate_holds_follow_successful_units_and_live_appends() {
             expected
         );
     };
+    // The main statement holds its text once, as does each of the other
+    // statements even when two positions use the same text.
     counts(vec![
-        json!({"parse_holds":0}),
+        json!({"parse_holds":1}),
         json!({"parse_holds":1}),
         json!({"parse_holds":2}),
     ]);
@@ -1801,14 +1803,14 @@ fn alternate_holds_follow_successful_units_and_live_appends() {
     appended.parse[0].repeats_whole_conversations = true;
     w.store_reading(appended, Some(&[b'a'; 100])).unwrap();
     counts(vec![
-        json!({"parse_holds":0}),
+        json!({"parse_holds":1}),
         json!({"parse_holds":1}),
         json!({"parse_holds":1}),
     ]);
     replace(&w, stating("last", Route::Capture, Vec::new()));
-    counts(vec![json!({"parse_holds":0}), json!({"parse_holds":1})]);
+    counts(vec![json!({"parse_holds":1}), json!({"parse_holds":1})]);
     replace(&w, stating("live", Route::Live, Vec::new()));
-    counts(vec![json!({"parse_holds":0})]);
+    counts(vec![json!({"parse_holds":1})]);
     assert_eq!(texts(&w), ["appended"]);
 }
 

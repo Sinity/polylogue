@@ -2,10 +2,8 @@
 //! step makes, and starting the replacement of a parse. Every statement
 //! names its input and chain and holds what the chain's records say about
 //! one thing, so writing or replacing a parse changes exactly the
-//! statements that name it. The statements of messages and events are
-//! stored with their rows ([`super::session_rows`]). What a step changed is
-//! collected in [`ChangedNames`]; the session rows of those things are
-//! computed afterwards from the statements present.
+//! statements that name it. [`ChangedNames`] names the affected projections
+//! for [`super::session_rows`] to compute from the statements present.
 use super::*;
 use polylogue_model::{Route, statement as compose};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,13 +26,10 @@ pub(crate) struct ChangedNames {
     pub newly_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
-    /// Additions of the displayed version by independent inputs. A change
-    /// in `messages` or any wider dependency always takes precedence.
-    pub(super) repeats: BTreeMap<String, (i64, i64)>,
     /// Sessions whose stated message membership or ancestry has changed.
     pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
     /// Events whose statements changed, by stated event ID.
-    pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
+    pub events: BTreeSet<String>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
@@ -50,7 +45,6 @@ pub(crate) struct ChangedNames {
     /// Text rows a withdrawn statement listed; those nothing holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
-    pub(super) alternate_holds: AlternateTextHolds,
     /// Content groups a withdrawn or replaced statement named; those
     /// nothing names any more leave before the commit, once the session
     /// rows name the statements present.
@@ -72,24 +66,16 @@ impl ChangedNames {
         for (id, change) in unit.messages {
             self.messages.entry(id).or_default().merge(change);
         }
-        self.repeats.extend(unit.repeats);
         for (id, scope) in unit.message_facts {
             let held = self.message_facts.entry(id).or_insert(scope);
             *held = (*held).max(scope);
         }
-        for (id, event) in unit.events {
-            self.events
-                .entry(id)
-                .or_default()
-                .withdrawn
-                .extend(event.withdrawn);
-        }
+        self.events.extend(unit.events);
         self.links.extend(unit.links);
         self.documents.extend(unit.documents);
         self.calls.extend(unit.calls);
         self.unpaired.extend(unit.unpaired);
         self.released_texts.extend(unit.released_texts);
-        self.alternate_holds.merge(unit.alternate_holds);
         self.released_groups.extend(unit.released_groups);
     }
 
@@ -108,64 +94,8 @@ impl ChangedNames {
     }
 }
 
-/// Changes in the number of alternate claims holding each text. Each
-/// claim holds a text once, regardless of the block positions that name it.
-#[derive(Debug, Default)]
-pub(super) struct AlternateTextHolds(BTreeMap<i64, i64>);
-
-impl AlternateTextHolds {
-    pub(super) fn change(&mut self, before: &str, after: &str) -> Result<()> {
-        if before == after {
-            return Ok(());
-        }
-        for (keys, delta) in [(before, -1), (after, 1)] {
-            if keys == "{}" {
-                continue;
-            }
-            let mut ids: Vec<_> = serde_json::from_str::<BTreeMap<usize, i64>>(keys)?
-                .into_values()
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            for id in ids {
-                *self.0.entry(id).or_default() += delta;
-            }
-        }
-        Ok(())
-    }
-
-    fn merge(&mut self, unit: Self) {
-        for (id, delta) in unit.0 {
-            *self.0.entry(id).or_default() += delta;
-        }
-    }
-
-    pub(super) fn apply(self, tx: &Connection, released: &mut BTreeSet<i64>) -> Result<()> {
-        if self.0.is_empty() {
-            return Ok(());
-        }
-        let mut update =
-            tx.prepare_cached("UPDATE text SET parse_holds=parse_holds+?2 WHERE id=?1")?;
-        for (id, delta) in self.0 {
-            if delta != 0 && update.execute(params![id, delta])? != 1 {
-                return Err(StoreError::stored_data(
-                    "an alternate claim names a missing text",
-                ));
-            }
-            // A claim can introduce and then release a new text in one
-            // transaction, leaving a net change of zero and no owner.
-            if delta <= 0 {
-                released.insert(id);
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The chain a step's rows belong to and what they are written with.
 pub(crate) struct Chain<'a> {
-    /// Earlier successful units may have retired a carrier still on display.
-    pub earlier: Option<&'a ChangedNames>,
     pub input_pk: i64,
     pub input: &'a str,
     pub route: Route,
@@ -277,17 +207,9 @@ pub(super) fn finish_replacement(
     tx: &Connection,
     (input_pk, chain): (i64, i64),
     prior: super::statements::ReplacedChain,
-    earlier: Option<&ChangedNames>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    super::session_rows::withdraw_unrestated_messages(
-        tx,
-        input_pk,
-        chain,
-        &prior.rows,
-        earlier,
-        touched,
-    )?;
+    super::session_rows::withdraw_unrestated_messages(tx, input_pk, chain, &prior.rows, touched)?;
     super::session_rows::withdraw_unrestated_events(tx, input_pk, chain, &prior.rows, touched)?;
     prior.finish(tx, input_pk, chain, touched)
 }
@@ -370,7 +292,7 @@ pub(crate) fn write(
             let id = member.message.to_string();
             if !touched.messages.contains_key(&id)
                 && tx.exists(
-                    "SELECT EXISTS(SELECT 1 FROM message_other_parse WHERE message_id=?1)",
+                    "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 LIMIT 1 OFFSET 1)",
                     [&id],
                 )?
             {
@@ -411,10 +333,7 @@ pub(crate) fn write(
         // of the input is composed again.
         let held: Vec<(String, String)> = tx
             .prepare_cached(
-                "SELECT coalesce(m.stated_id,m.id), coalesce(m.stated_session,s.id)
-                 FROM message m JOIN session s ON s.pk=m.session_pk
-                 WHERE m.input_pk=?1 AND m.source_chain<>?2 AND m.id_kind='content'
-                 UNION ALL SELECT message_id, session_id FROM message_other_parse
+                "SELECT message_id, session_id FROM message_parse
                  WHERE input_pk=?1 AND chain<>?2 AND id_kind='content'",
             )?
             .query_map(params![chain.input_pk, chain.chain], |row| {
@@ -598,7 +517,7 @@ fn resolve_text_keys(
     Ok(serde_json::to_string(&keys)?)
 }
 
-fn release_text_keys(touched: &mut ChangedNames, keys: &str) -> Result<()> {
+pub(super) fn release_text_keys(touched: &mut ChangedNames, keys: &str) -> Result<()> {
     touched
         .released_texts
         .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
@@ -815,45 +734,6 @@ pub(crate) struct StoredParse {
     pub text_ids: Vec<Option<i64>>,
 }
 
-/// A message parse's value and block layout, with its texts restored.
-pub(crate) fn read_message(
-    conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    message: &str,
-) -> Result<Option<(Message, polylogue_model::bundle::ShownBlocks)>> {
-    Ok(read_parse(
-        conn,
-        &mut crate::content::Reader::default(),
-        input_pk,
-        chain,
-        message,
-    )?
-    .map(|stored| (stored.message, stored.selection)))
-}
-
-/// A chain's statement of a message as stored ([`StoredParse`]).
-pub(crate) fn read_parse(
-    conn: &Connection,
-    reader: &mut crate::content::Reader,
-    input_pk: i64,
-    chain: i64,
-    message: &str,
-) -> Result<Option<StoredParse>> {
-    let Some(held) = super::session_rows::message_statement(conn, input_pk, chain, message)? else {
-        return Ok(None);
-    };
-    read_known_parse(
-        conn,
-        reader,
-        &held.texts(conn)?,
-        &held.layout,
-        &held.hash,
-        held.stored,
-    )
-    .map(Some)
-}
-
 /// Reads a parse whose layout, version and content location are known.
 pub(crate) fn read_known_parse(
     conn: &Connection,
@@ -1009,8 +889,8 @@ pub(crate) fn read_version_parse(
         for held in super::session_rows::message_statements(conn, id)? {
             if held.hash == hash {
                 found.push((
-                    (held.input.clone(), held.chain, held.input_pk, id),
-                    (held.texts(conn)?, held.layout, held.stored),
+                    (held.input, held.chain, held.session, id),
+                    (held.text_keys, held.layout, held.stored),
                 ));
             }
         }

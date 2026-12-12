@@ -90,13 +90,11 @@ fn write_test_rows_as_a_unit(
         ..Default::default()
     };
     let prices = crate::archive::Prices::builtin();
-    let earlier = pending.as_ref().map(|p| &p.names);
     rows::write_append(
         tx,
         &batch,
         &batch.parse[0],
         rows::AppendWrite {
-            earlier,
             chain,
             source_commit: &fixture_commit(),
             inputs: tx,
@@ -110,7 +108,7 @@ fn write_test_rows_as_a_unit(
         inserted_messages: unit.names.inserted,
         ..Default::default()
     };
-    unit.admit(tx, earlier)?;
+    unit.admit(tx)?;
     if let Some(batch) = pending {
         batch.merge(unit);
     } else {
@@ -270,6 +268,66 @@ fn text_message(id: &str, session: &str, role: Role, text: &str, stop: Option<&s
         production: Default::default(),
         attrs: Default::default(),
     }
+}
+
+/// A Hermes path marker has no opinion about messages supplied only by
+/// snapshots. An equal database row is enough to change that answer.
+#[test]
+fn active_path_follows_the_selected_statement_of_an_unchanged_message() {
+    let w = test_archive();
+    let session = SessionId::parse("hermes:s").unwrap();
+    let mut message = text_message("a", "s", Role::User, "unchanged", None);
+    message.id = MessageId::parse("hermes:a").unwrap();
+    message.session = session.clone();
+    let mut snapshot = batch(
+        "snapshot",
+        Route::Capture,
+        0,
+        vec![row(10, message.clone())],
+        &[],
+    );
+    snapshot.input.format = "hermes-snapshot".into();
+    snapshot.parse[0]
+        .output
+        .sessions
+        .push(Session::new(session.clone(), SessionKind::Main));
+    w.store_reading(snapshot, Some(&SOURCE_RECORD)).unwrap();
+
+    let mut database = batch("database", Route::Live, 0, vec![], &[]);
+    database.input.format = "hermes".into();
+    database.parse[0].output.events.push(
+        polylogue_model::Event {
+            session: Some(session),
+            kind: "active_path_empty".into(),
+            after: None,
+            at: Timestamp::from_unix_ms(2_000),
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            range: Some((0, 100)),
+            data: Json::Null,
+        }
+        .into(),
+    );
+    w.store_reading(database, Some(&SOURCE_RECORD)).unwrap();
+
+    let selected = || {
+        w.writer.summarize().unwrap();
+        let conn = Connection::open(w.archive.index_db()).unwrap();
+        conn.query_row(
+            "SELECT i.origin,m.on_active_path FROM message m
+             JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key i ON i.pk=p.input_pk
+             WHERE m.id='hermes:a'",
+            [],
+            |row| <(String, Option<i64>)>::try_from(row),
+        )
+        .unwrap()
+    };
+    assert_eq!(selected(), ("hermes-snapshot".to_owned(), None));
+    let mut appended = batch("database", Route::Live, 100, vec![row(110, message)], &[]);
+    appended.input.format = "hermes".into();
+    w.store_reading(appended, Some(&[b'x'; 100])).unwrap();
+    assert_eq!(selected(), ("hermes".to_owned(), Some(0)));
 }
 
 fn counts(n: u64) -> RecordCounts {

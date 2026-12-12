@@ -24,7 +24,7 @@ pub const BASE_VERSION: u32 = 1;
 /// the layout of parse rows and content groups, and how session rows are
 /// composed from them. A parser change for one origin moves that origin's
 /// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 9;
+pub const PARSE_ROWS_VERSION: u32 = 10;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/active_path.rs`: what a session's active path read outside its rows.
@@ -57,11 +57,11 @@ pub const GROUPS: &[Group] = &[
         sql: concat!(
             include_str!("index/parse.sql"),
             "\n",
-            include_str!("index/parse_text_holds.sql"),
-            "\n",
             include_str!("index/field_shape.sql"),
             "\n",
-            include_str!("index/session.sql")
+            include_str!("index/session.sql"),
+            "\n",
+            include_str!("index/parse_text_holds.sql")
         ),
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],

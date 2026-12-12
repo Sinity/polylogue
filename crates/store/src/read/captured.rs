@@ -80,10 +80,10 @@ impl Reader<'_> {
     ) -> Result<(bool, bool, bool)> {
         let data: Option<Vec<u8>> = self.conn()?.scalar_optional(
             &format!(
-                "SELECT {} FROM event e JOIN session s ON s.pk = e.session_pk
+                "SELECT {} FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN session s ON s.pk = e.session_pk
                  WHERE s.id = ?1 AND e.kind = 'browser_capture'
                  ORDER BY e.at DESC, e.pk DESC LIMIT 1",
-                crate::content::sql_for(crate::content::DATA_BYTES_SQL, "e")
+                crate::content::sql_for(crate::content::DATA_BYTES_SQL, "p")
             ),
             [session.to_string()],
         )?;

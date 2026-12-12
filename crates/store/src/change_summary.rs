@@ -19,11 +19,30 @@ pub(crate) struct ChangeSummary {
     observed_at: std::cell::Cell<Option<i64>>,
 }
 
-/// A message as it was before the transaction changed it.
-struct MessageBefore {
+/// Inputs to placement and the active path, observed on both sides of a change.
+struct MessagePosition {
     session: i64,
     parent: Option<String>,
     key: Key,
+    statement: i64,
+}
+
+impl MessagePosition {
+    const SELECT: &'static str = "SELECT session_pk,parent_id,session_order,id,statement_pk
+                                   FROM message WHERE pk=?1";
+
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            session: row.get(0)?,
+            parent: row.get(1)?,
+            key: Key::message(&row.get::<_, Vec<u8>>(2)?, &row.get::<_, String>(3)?),
+            statement: row.get(4)?,
+        })
+    }
+
+    fn parent(&self) -> (i64, Option<&str>) {
+        (self.session, self.parent.as_deref())
+    }
 }
 
 struct EventPosition {
@@ -53,7 +72,7 @@ struct ChangedMessages {
     /// Messages whose row, blocks, place, parses or visibility changed,
     /// with the session, parent and place each had before the change (none
     /// for a new one).
-    messages: BTreeMap<i64, Option<MessageBefore>>,
+    messages: BTreeMap<i64, Option<MessagePosition>>,
     /// Events whose row changed, with the session and row key each had
     /// before.
     events: BTreeMap<i64, Option<EventPosition>>,
@@ -111,17 +130,8 @@ impl ChangeSummary {
             return Ok(());
         }
         let before = conn
-            .prepare_cached(
-                "SELECT session_pk, parent_id, session_order, id
-                 FROM message WHERE pk = ?1",
-            )?
-            .query_row([pk], |row| {
-                Ok(MessageBefore {
-                    session: row.get(0)?,
-                    parent: row.get(1)?,
-                    key: Key::message(&row.get::<_, Vec<u8>>(2)?, &row.get::<_, String>(3)?),
-                })
-            })
+            .prepare_cached(MessagePosition::SELECT)?
+            .query_row([pk], MessagePosition::read)
             .optional()?;
         if let Some(before) = &before {
             self.session(before.session);
@@ -303,9 +313,7 @@ impl ChangeSummary {
         for &session in &changed.whole {
             lower(session, Key::start());
         }
-        let mut message_now = conn.prepare_cached(
-            "SELECT session_pk, session_order, id, parent_id FROM message WHERE pk = ?1",
-        )?;
+        let mut message_now = conn.prepare_cached(MessagePosition::SELECT)?;
         let mut parent = conn.prepare_cached(
             "SELECT p.session_order, p.id,
                     (SELECT count(*) FROM (SELECT 1 FROM message c INDEXED BY message_parent
@@ -324,21 +332,21 @@ impl ChangeSummary {
         };
         for (&pk, before) in &changed.messages {
             let after = message_now
-                .query_row([pk], |row| {
-                    <(i64, Vec<u8>, String, Option<String>)>::try_from(row)
-                })
+                .query_row([pk], MessagePosition::read)
                 .optional()?;
-            let old_parent = before.as_ref().map(|b| (b.session, b.parent.as_deref()));
-            let new_parent = after
-                .as_ref()
-                .map(|(session, _, _, parent)| (*session, parent.as_deref()));
-            if old_parent != new_parent {
+            let old_parent = before.as_ref().map(MessagePosition::parent);
+            let new_parent = after.as_ref().map(MessagePosition::parent);
+            // A Hermes marker leaves a snapshot-only message unclassified.
+            // Equal bodies and unchanged parents can still switch source.
+            if old_parent != new_parent
+                || before.as_ref().map(|m| m.statement) != after.as_ref().map(|m| m.statement)
+            {
                 active_path.extend(old_parent.into_iter().chain(new_parent).map(|(pk, _)| pk));
             }
             // Another session's walk reads a row by its ID: a row that
             // arrives, goes, moves, takes another parent or another name.
             let before_id = before.as_ref().and_then(|b| b.key.message_id());
-            let after_id = after.as_ref().map(|(_, _, id, _)| id.as_str());
+            let after_id = after.as_ref().and_then(|m| m.key.message_id());
             if old_parent != new_parent || before_id != after_id {
                 for id in before_id.into_iter().chain(after_id) {
                     walked_through.insert(id.to_owned());
@@ -353,9 +361,15 @@ impl ChangeSummary {
                     lower(before.session, key);
                 }
             }
-            if let Some((session, order, id, parent)) = after {
+            if let Some(MessagePosition {
+                session,
+                parent,
+                key,
+                ..
+            }) = after
+            {
                 duplicates.insert(session);
-                lower(session, Key::message(&order, &id));
+                lower(session, key);
                 if let Some(parent) = parent
                     && let Some(key) = parent_of(session, &parent, before.is_some())?
                 {

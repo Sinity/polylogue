@@ -87,8 +87,8 @@ pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u6
         }
     }
     for sql in [
-        "SELECT 1 + content_length / 1024 + data_length / 1024
-         FROM event WHERE session_pk = ?1",
+        "SELECT 1 + p.content_length / 1024 + p.data_length / 1024
+         FROM event e JOIN event_parse p ON p.pk=e.statement_pk WHERE e.session_pk=?1",
         "SELECT 1 + b.content_length / 1024 + coalesce(b.data_length, 0) / 1024
                   + coalesce(t.length, 0) / 1024
          FROM message m CROSS JOIN block b ON b.message_pk = m.pk

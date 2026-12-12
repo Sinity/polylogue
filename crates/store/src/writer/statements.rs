@@ -29,10 +29,9 @@ pub(crate) enum StatementKind {
     SessionFacts,
     /// A session's record of a copy as its alias; the item is the copy.
     SessionAlias,
-    /// A message, on the row it is shown from or beside it.
+    /// A message as stated by one chain within a conversation.
     Message,
-    /// An event, on its row or beside it; the item is its stated ID. One
-    /// that names no session is about its input.
+    /// An event by its stated ID. An event without a session belongs to its input.
     Event,
     /// A relation between two sessions; the item is the statement.
     Link,
@@ -98,30 +97,13 @@ const fn statements(
     }
 }
 
-/// A table of shown rows, each carrying the statement it is shown from:
-/// its chain is `source_chain`.
-const fn shown_rows(
-    table: &'static str,
-    kind: StatementKind,
-    sessions: &'static [&'static str],
-    item: Option<&'static str>,
-) -> ChainTable {
+/// A displayed link or document names its contributing chain.
+const fn projection(table: &'static str) -> ChainTable {
     ChainTable {
-        table,
-        input: "input_pk",
-        input_by_id: false,
         chain: "source_chain",
-        kind,
-        sessions,
-        item,
-        replaced_whole: false,
+        ..statements(table, StatementKind::Computed, &[], None, false)
     }
 }
-
-/// The session a shown row's own statement names: the one it states where
-/// that differs from the session the row is shown in.
-const ON_ROW: &str =
-    "coalesce(t.stated_session, (SELECT s.id FROM session s WHERE s.pk = t.session_pk))";
 
 use StatementKind::{Computed, PartOf, ReadAsStated};
 
@@ -149,27 +131,15 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.alias"),
         true,
     ),
-    shown_rows(
-        "message",
-        StatementKind::Message,
-        &[ON_ROW],
-        Some("coalesce(t.stated_id,t.id)"),
-    ),
     statements(
-        "message_other_parse",
+        "message_parse",
         StatementKind::Message,
         &["t.session_id"],
         Some("t.message_id"),
         false,
     ),
-    shown_rows(
-        "event",
-        StatementKind::Event,
-        &[ON_ROW],
-        Some("coalesce(t.stated_id, t.id)"),
-    ),
     statements(
-        "event_other_parse",
+        "event_parse",
         StatementKind::Event,
         &["t.session_id"],
         Some("t.event_id"),
@@ -261,28 +231,8 @@ pub(crate) const TABLES: &[ChainTable] = &[
         None,
         true,
     ),
-    statements(
-        "message_route",
-        // Which statement a shown message takes a field group from.
-        Computed,
-        &[],
-        None,
-        false,
-    ),
-    shown_rows(
-        "session_link",
-        // The relation composed from link statements.
-        Computed,
-        &[],
-        None,
-    ),
-    shown_rows(
-        "document",
-        // The document composed from its statements.
-        Computed,
-        &[],
-        None,
-    ),
+    projection("session_link"),
+    projection("document"),
     statements(
         "parse_state",
         // How far the chain is parsed.
@@ -493,7 +443,7 @@ impl Owners {
         let mut members = tx.prepare_cached(
             "SELECT message_id,child_id,parent_id FROM shared_prefix_message m
              WHERE input_pk=?1 AND chain=?2 AND message_id >= 'chatgpt:' AND message_id < 'chatgpt;'
-               AND EXISTS (SELECT 1 FROM message_other_parse o WHERE o.message_id=m.message_id)",
+               AND EXISTS (SELECT 1 FROM message_parse p WHERE p.message_id=m.message_id LIMIT 1 OFFSET 1)",
         )?;
         for member in members.query_map(params![input, chain], |row| <(_, _, _)>::try_from(row))? {
             owners.copies.insert(member?);
@@ -600,7 +550,7 @@ impl Scope {
                         if session == Value::Null
                             && let Some(id) = text(event)
                         {
-                            touched.events.entry(id).or_default();
+                            touched.events.insert(id);
                         }
                     }
                 }

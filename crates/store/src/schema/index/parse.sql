@@ -276,9 +276,8 @@ CREATE TABLE row_key_state (
 ) STRICT, WITHOUT ROWID;
 
 -- One distinct text: its hashes, search membership and place in a content group.
--- A text stays while a block row names it or a statement kept apart from
--- block rows (a document's, or a message's beside its row) lists it;
--- `parse_holds` counts the latter.
+-- A text stays while a block row names it or a statement lists it.
+-- parse_holds counts statements, once per text per statement.
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
   hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (row_keys.rs)

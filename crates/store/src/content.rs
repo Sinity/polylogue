@@ -588,21 +588,20 @@ impl ContentPiece {
     }
 }
 
-/// SQL for the JSON text of the body of the block or event row `{r}`: a
+/// SQL for the JSON text of the body of the block or event statement `{r}`: a
 /// block with its text moved out, or an event's fields.
 pub(crate) const BODY_SQL: &str =
     "(SELECT pl_text_at(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}.content_start,{r}.content_length)
  FROM content_group {r}_g WHERE {r}_g.id={r}.content_group)";
-/// SQL for the JSON text of the data of the block or event row `{r}`: a
-/// tool result's structured value or an event's data; NULL when it has none.
-pub(crate) const DATA_SQL: &str =
-    "(SELECT pl_text_at(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}.content_start+{r}.content_length,{r}.data_length)
- FROM content_group {r}_g WHERE {r}_g.id={r}.content_group AND {r}.data_length IS NOT NULL)";
+/// Event query units bind the selected statement as `{r}p`.
+pub(crate) const EVENT_DATA_SQL: &str =
+    "(SELECT pl_text_at(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}p.content_start+{r}p.content_length,{r}p.data_length)
+ FROM content_group {r}_g WHERE {r}_g.id={r}p.content_group AND {r}p.data_length IS NOT NULL)";
 /// [`BODY_SQL`] as bytes.
 pub(crate) const BODY_BYTES_SQL: &str =
     "(SELECT pl_content(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}.content_start,{r}.content_length)
  FROM content_group {r}_g WHERE {r}_g.id={r}.content_group)";
-/// [`DATA_SQL`] as bytes.
+/// The data after the encoded body of an event statement, as bytes.
 pub(crate) const DATA_BYTES_SQL: &str =
     "(SELECT pl_content(pl_group_body({r}_g.body,{r}_g.at,{r}_g.length),{r}.content_start+{r}.content_length,{r}.data_length)
  FROM content_group {r}_g WHERE {r}_g.id={r}.content_group AND {r}.data_length IS NOT NULL)";
@@ -619,10 +618,8 @@ pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
     conn.prepare_cached(
         "DELETE FROM content_group WHERE id=?1
          AND NOT EXISTS(SELECT 1 FROM text WHERE group_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM message WHERE content_group=?1)
-         AND NOT EXISTS(SELECT 1 FROM message_other_parse WHERE content_group=?1)
-         AND NOT EXISTS(SELECT 1 FROM event WHERE content_group=?1)
-         AND NOT EXISTS(SELECT 1 FROM event_other_parse WHERE content_group=?1)",
+         AND NOT EXISTS(SELECT 1 FROM message_parse WHERE content_group=?1)
+         AND NOT EXISTS(SELECT 1 FROM event_parse WHERE content_group=?1)",
     )?
     .execute([group])?;
     Ok(())
@@ -647,7 +644,7 @@ pub(crate) fn store_piece(
     })
 }
 
-/// Points row `pk` of `table` (`block` or `event`) at a new piece holding
+/// Points row `pk` of `table` (`block` or `event_parse`) at a new piece holding
 /// `body` (else the row's own body) and `data`, as a parse holding them
 /// would have (test archives).
 #[cfg(test)]
@@ -676,7 +673,7 @@ pub(crate) fn rewrite_piece(
     Ok(())
 }
 
-/// Points the rows of `table` (`block` or `event`) matching `condition` at a
+/// Points the rows of `table` (`block` or `event_parse`) matching `condition` at a
 /// piece whose body does not decode, keeping their data's length (test
 /// archives: what a reader never decodes cannot fail it).
 #[cfg(test)]

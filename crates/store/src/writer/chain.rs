@@ -344,12 +344,11 @@ impl IndexWriterThread {
             &[input.id.as_str()],
             Some(&input.id),
             super::Settling::default(),
-            |tx, archive, changes, prices, touched, earlier| {
+            |tx, archive, changes, prices, touched| {
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
                 write_parse(
                     tx,
                     ParseWrite {
-                        earlier,
                         inputs: archive,
                         changes,
                         prices,
@@ -367,7 +366,6 @@ impl IndexWriterThread {
 
 /// What a chain's parse is written with.
 pub(crate) struct ParseWrite<'a> {
-    pub earlier: Option<&'a super::parses::ChangedNames>,
     /// Answers which attachment bytes the archive holds.
     pub inputs: &'a Connection,
     pub changes: &'a crate::change_summary::ChangeSummary,
@@ -474,7 +472,6 @@ impl ChainAppends {
             &self.batch,
             step,
             rows::AppendWrite {
-                earlier: w.earlier,
                 chain: self.chain,
                 source_commit: &source_commit,
                 inputs: w.inputs,

@@ -49,7 +49,6 @@ pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
 mod log_copy;
-pub(crate) use parses::read_message;
 mod message_rows;
 pub(crate) mod parses;
 mod recompute;
@@ -2504,7 +2503,7 @@ impl IndexWriterThread {
             &inputs,
             None,
             settling,
-            |tx, archive, changes, prices, touched, earlier| {
+            |tx, archive, changes, prices, touched| {
                 for (b, chain) in indexed.iter().zip(&chains) {
                     changes.observed(activity_time(tx, archive, &b.input.id)?);
                     let mut report = None;
@@ -2520,7 +2519,6 @@ impl IndexWriterThread {
                             b,
                             p,
                             rows::AppendWrite {
-                                earlier,
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,
@@ -2580,7 +2578,6 @@ impl IndexWriterThread {
             &crate::change_summary::ChangeSummary,
             &crate::archive::Prices,
             &mut parses::ChangedNames,
-            Option<&parses::ChangedNames>,
         ) -> Result<()>,
     ) -> Result<u64> {
         let first = self
@@ -2631,7 +2628,6 @@ impl IndexWriterThread {
             &crate::change_summary::ChangeSummary,
             &crate::archive::Prices,
             &mut parses::ChangedNames,
-            Option<&parses::ChangedNames>,
         ) -> Result<()>,
     ) -> Result<(u64, std::time::Duration)> {
         let scope = self.location.scope_token().ok();
@@ -2645,11 +2641,6 @@ impl IndexWriterThread {
         crate::fault::check("write.catch_up_rows", "")?;
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
-        let earlier = self
-            .batch
-            .as_ref()
-            .and_then(|batch| batch.pending.as_ref())
-            .map(|p| &p.names);
         let mut unit = rows::Pending {
             names: parses::ChangedNames {
                 counter,
@@ -2664,12 +2655,11 @@ impl IndexWriterThread {
             &unit.changes,
             &self.location.state.prices,
             &mut unit.names,
-            earlier,
         );
         meter.messages.inserted_messages = unit.names.inserted;
         meter.messages.written_messages = unit.names.inserted;
         parsed_rows?;
-        unit.admit(&tx, earlier)?;
+        unit.admit(&tx)?;
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;

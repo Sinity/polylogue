@@ -1158,13 +1158,13 @@ macro_rules! polylogue_field_declarations {
                 ).origins()
                 => Rule::NONE.sql("COALESCE({s}.origin,{r}i.origin)"),
             EventsData = f(Events, "data", Substring, "the observation payload").json()
-                => Rule::NONE.sql(DATA_SQL),
+                => Rule::NONE.sql(EVENT_DATA_SQL),
             EventsSourceChain = f(Events, "source_chain", Number, "the source revision chain")
-                => Rule::NONE.sql("{r}.source_chain"),
+                => Rule::NONE.sql("{r}p.chain"),
             EventsSourceStart = f(Events, "source_start", Number, "record byte start")
-                => Rule::NONE.sql("{r}.source_start"),
+                => Rule::NONE.sql("{r}p.source_start"),
             EventsSourceEnd = f(Events, "source_end", Number, "record byte end")
-                => Rule::NONE.sql("({r}.source_start + {r}.source_length)"),
+                => Rule::NONE.sql("({r}p.source_start + {r}p.source_length)"),
             EventsKind = f(
                     Events,
                     "kind",

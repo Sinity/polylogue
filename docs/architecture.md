@@ -674,11 +674,12 @@ of a private replacement use the same bounded batches.
 Each unit writes its statements, checks overlapping sparse views and
 withdraws missing claims inside its savepoint. A sparse view must agree
 with the other statements of its version even after their blocks form a
-complete message. An uncontested complete message can go straight onto
-its row. For a contested message the writer
-reads the carrier and the chain's own statement, checking other packed
-pieces when necessary. A retired carrier may still occupy its row until
-composition. Later units see the replacement claim in its place.
+complete message. Every message or event statement has one row with the
+names, coordinates and content its chain supplied. The writer can display
+an uncontested message immediately. It can also replace or withdraw a
+statement while a projection still names it inside the transaction. Later
+units read the current statements directly. They need no record of previous
+withdrawals.
 
 Only successful units contribute changed names and the earliest affected
 positions to the batch. Before commit the writer resolves the final aliases,
@@ -794,10 +795,16 @@ What a change costs:
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 
-The alternate statement key includes the conversation. Two ChatGPT
-conversations can name the same node in one export and both statements
-survive. This changes the parse group's identity, so catch-up constructs a
-new index from the originals. On an explicit reread the old parser's
+A message statement is keyed by input, chain, stated message and stated
+conversation. Two ChatGPT conversations can name the same node in one
+export and both statements survive. An event statement is keyed by input,
+chain and stated event. The displayed row selects one statement. The
+session, position and names shown can differ from those the source stated.
+The message's selected statement and the sources of fields supplied by
+other statements must all belong to that message when the transaction
+commits. Reassigning the display leaves the original evidence in place.
+
+On an explicit reread the old parser's
 version remains attached to the visible rows until their replacement
 commits. A parser change can also change which conversation owns a shared
 node even when the underlying statements compare equal.
@@ -808,9 +815,8 @@ price of dropping most of the index: SQLite frees a dropped table's pages one
 by one, minutes for an index of a few GB. A new index file costs nothing and
 fills the same way. A group recompute runs at idle priority after live
 inputs. A stop during it leaves the group partly filled, and the next start
-continues it. The session
-rows are in the `parse` group because each holds what a chain states of it:
-they are made again by parsing the chains again, and from nothing else. An
+continues it. The `parse` group owns the chain statements and their
+projections together. Both are reconstructed from stored originals. An
 emptied `search` group starts with a new, empty set of full-text files; its
 entries name text rows, and the rows of an emptied `parse` group are
 numbered again from the start.
