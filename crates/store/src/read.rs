@@ -1437,11 +1437,29 @@ impl Reader<'_> {
         Ok(self
             .conn()?
             .prepare_cached(&format!(
-                "SELECT {} FROM session WHERE id = ?1",
-                crate::session_row::COLUMNS
+                "SELECT {}, instructions FROM session WHERE id = ?1",
+                crate::session_row::HEADER_COLUMNS
             ))?
             .query_row([id.to_string()], |r| {
                 crate::session_row::read(id.clone(), r)
+            })
+            .optional()?)
+    }
+
+    /// The session facts and display title of a reading, without source instructions.
+    pub fn session_header(&self, id: &SessionId) -> Result<Option<(Session, Option<String>)>> {
+        Ok(self
+            .conn()?
+            .prepare_cached(&format!(
+                "SELECT {}, {} AS display_title FROM session WHERE id = ?1",
+                crate::session_row::HEADER_COLUMNS,
+                crate::session_sql::display_title("session")
+            ))?
+            .query_row([id.to_string()], |r| {
+                Ok((
+                    crate::session_row::read_header(id.clone(), r)?,
+                    r.get("display_title")?,
+                ))
             })
             .optional()?)
     }

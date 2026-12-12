@@ -462,10 +462,19 @@ pub(crate) fn response_value(column: &str) -> String {
     format!("CASE WHEN {} THEN m.{column} END", own_responses())
 }
 
+/// A missing price or unknown response boundary, before the session-wide
+/// boundary flag. Callers exclude duplicate messages from this population.
+pub(crate) fn message_cost_unknown() -> String {
+    format!(
+        "(m.role='assistant' AND m.written_by='model' AND (m.cost_nusd IS NULL OR NOT ({})))",
+        own_responses()
+    )
+}
+
 pub(crate) fn response_cost_unknown() -> String {
     format!(
-        "((m.role='assistant' AND m.written_by='model' AND (m.cost_nusd IS NULL OR NOT ({}))) OR {})",
-        own_responses(),
+        "({} OR {})",
+        message_cost_unknown(),
         session_boundaries_unknown("m.session_pk")
     )
 }
@@ -474,7 +483,7 @@ pub(crate) fn response_cost_unknown() -> String {
 /// states, for the whole session, that it cannot tell where responses end:
 /// the response figures of a scope holding it are unknown even where it has
 /// no message (docs/measures.md, Token kinds and populations).
-fn session_boundaries_unknown(session_pk: &str) -> String {
+pub(crate) fn session_boundaries_unknown(session_pk: &str) -> String {
     format!(
         "({session_pk} IN (SELECT e.session_pk FROM event e WHERE e.kind='response_boundaries_unknown' AND e.session_pk IS NOT NULL))"
     )

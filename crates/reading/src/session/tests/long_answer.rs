@@ -789,7 +789,7 @@ fn raw_pages_with_large_session_instructions_match_the_stream() {
         );
         assert!(
             matches!(&page.document.header.kind, HeaderKind::Session { session }
-            if session.id.to_string() == format!("codex:{thread}") && session.cwd == ["/synthetic"])
+            if session.id.to_string() == format!("codex:{thread}") && session.cwd == ["/synthetic"] && session.instructions.is_none())
         );
         for item in page.document.items {
             if let ItemKind::Fragment {

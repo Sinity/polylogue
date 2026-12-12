@@ -8,8 +8,8 @@ use crate::row::Columns;
 use polylogue_model::{Session, SessionId, SessionKind, Title, TitleSource};
 use rusqlite::{Connection, Row, params};
 
-/// The columns [`read`] expects, in order, for a `SELECT`.
-pub(crate) const COLUMNS: &str = "kind, title, title_source, cwd_json, branch, record_repo, harness_version, started_time, mode, git_commit, model_provider, instructions";
+/// The session facts a header and a full session record share.
+pub(crate) const HEADER_COLUMNS: &str = "kind, title, title_source, cwd_json, branch, record_repo, harness_version, started_time, mode, git_commit, model_provider";
 
 /// Writes `s`'s facts into the row `pk`; `cwd` is the last directory.
 pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
@@ -42,8 +42,15 @@ pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
     Ok(())
 }
 
-/// The session `id` from a row selecting [`COLUMNS`].
+/// The full session record adds the archived instructions after [`HEADER_COLUMNS`].
 pub(crate) fn read(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
+    let mut s = read_header(id, r)?;
+    s.instructions = r.get(11)?;
+    Ok(s)
+}
+
+/// A header never loads the potentially large instructions of the source record.
+pub(crate) fn read_header(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
     let mut s = Session::new(id, r.name::<SessionKind>(0)?);
     // A title and its source are one fact: the row has both or neither.
     s.title = match (
@@ -76,7 +83,6 @@ pub(crate) fn read(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
     s.mode = r.get(8)?;
     s.git_commit = r.get(9)?;
     s.model_provider = r.get(10)?;
-    s.instructions = r.get(11)?;
     Ok(s)
 }
 
