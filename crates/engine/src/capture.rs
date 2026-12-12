@@ -515,10 +515,6 @@ impl Capture {
         crate::location_id(&self.config.machine, path)
     }
 
-    pub(crate) fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        self.config.observation(path, facts)
-    }
-
     /// Finds what changed, compares it with the archive and hands captures
     /// to free workers. Never waits for a worker.
     /// True when found files are left to compare: the next step is wanted
@@ -881,7 +877,7 @@ impl Capture {
                     Change::Disappeared,
                     location.stored,
                 );
-                batch.observation = Some(self.observation(&path, None));
+                batch.observation = Some(self.config.observation(&path, None));
                 self.writer.send(batch)?;
                 self.locations.get_mut(&path).expect("known").facts = None;
             }
@@ -1078,7 +1074,7 @@ impl Capture {
             change,
             length,
         );
-        batch.observation = Some(self.observation(path, Some(now)));
+        batch.observation = Some(self.config.observation(path, Some(now)));
         self.writer.send(batch)?;
         let known = self.locations.get_mut(path).expect("a tracked location");
         known.facts = Some(now);
@@ -1141,7 +1137,7 @@ impl Capture {
                 point.length,
             );
         }
-        let observation = self.observation(path, Some(now));
+        let observation = self.config.observation(path, Some(now));
         let grown = matches!(change, Change::Appended { .. });
         if unchanged && let Some(chain) = self.shorter_prefix(path, now, times)? {
             return self.observe(path, now, Change::Shorter { chain }, now.size);

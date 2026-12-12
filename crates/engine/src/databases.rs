@@ -488,7 +488,7 @@ impl Capture {
                     format: origin.name.into(),
                     route: polylogue_model::Route::Live,
                 },
-                observation: self.observation(&path, None),
+                observation: self.config.observation(&path, None),
                 source_read: self.source_read_context(&path, origin.name),
                 path,
             })

@@ -441,6 +441,7 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
         polylogue_model::chain::status(
             &latest.state,
             &polylogue_model::chain::ChainFacts {
+                not_expanded: None,
                 stored: latest.stored,
                 parser: Some("v".into()),
                 finished: false,

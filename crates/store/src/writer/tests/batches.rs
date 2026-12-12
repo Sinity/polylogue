@@ -80,7 +80,8 @@ fn archive_admission_returns_while_the_index_commit_is_held() {
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     let (sent, received) = std::sync::mpsc::sync_channel(1);
-    let ready = std::thread::spawn(move || sent.send(sender.admit_group(original)).unwrap());
+    let ready =
+        std::thread::spawn(move || sent.send(sender.archive().admit_group(original)).unwrap());
     let result = received.recv_timeout(Duration::from_secs(5));
     let index_was_held = fault::held();
     fault::release();

@@ -131,10 +131,10 @@ pub(crate) fn refresh(
                 Err(error) => {
                     staged.rollback_scan()?;
                     let failure = polylogue_model::Failure::stated(
-                        format_args!("asset sidecar {input} ({member})"),
+                        &input,
                         polylogue_model::Cause::Content,
                         polylogue_model::Code::Import,
-                        error.to_string(),
+                        format!("asset sidecar {member}: {error}"),
                     );
                     let error = failure.to_string();
                     errors.push(failure);

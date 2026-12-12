@@ -103,9 +103,9 @@ pub use context::{
     StartedSession,
 };
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass, KnownInput,
-    LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool, Reader, SqlValue, Status,
-    scope::ReadScopeToken,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCensus, ConnectionClass,
+    ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
+    Reader, SqlValue, Status, scope::ReadScopeToken,
 };
 pub use sessions_by_directory::{
     NearbySession, OpenBead, ScopeChanges, ScopeSession, ScopedLiveSession, SessionsByDirectory,

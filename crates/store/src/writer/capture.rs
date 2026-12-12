@@ -151,6 +151,50 @@ impl Batch {
     }
 }
 
+impl crate::archive::writer::ArchiveSender {
+    /// Commits original bytes and their observations without waiting for
+    /// the index to follow. Only groups without derived rows can use this.
+    pub fn admit_group(
+        &self,
+        group: Vec<PreparedBatch>,
+    ) -> Result<ArchiveCommit<Vec<Result<StoredInput>>>> {
+        self.admit_groups(vec![group])
+    }
+
+    /// Admit independent paths in one flush. Each path is indivisible and
+    /// its replies occupy its original places even when it is refused.
+    pub fn admit_groups(
+        &self,
+        mut units: Vec<Vec<PreparedBatch>>,
+    ) -> Result<ArchiveCommit<Vec<Result<StoredInput>>>> {
+        units.retain(|unit| !unit.is_empty());
+        if units
+            .iter()
+            .flatten()
+            .any(|item| !item.batch().parse.is_empty() || !item.parts.is_empty())
+        {
+            return Err(StoreError::internal(
+                "archive admission cannot carry parsed rows",
+            ));
+        }
+        if units.is_empty() {
+            return Ok(ArchiveCommit {
+                position: self.committed_position(),
+                outcome: Vec::new(),
+            });
+        }
+        let (reply, wait) = sync_channel(1);
+        self.admit(CaptureJob {
+            units,
+            atomic: true,
+            replay: false,
+            live: true,
+            reply: CaptureReply::Archive(reply),
+        })?;
+        wait.recv().map_err(|_| StoreError::WriterGone)
+    }
+}
+
 impl WriterSender {
     /// A failure after handover is reported at the next flush.
     pub fn send(&self, batch: Batch) -> Result<()> {
@@ -162,12 +206,14 @@ impl WriterSender {
             let mut item = PreparedBatch::new(parsed.source, Vec::new());
             item.parts = parsed.parts;
             return self.archive.admit(CaptureJob {
-                index: self.index.clone(),
                 atomic: false,
                 live: false,
                 replay: caught_up_input(item.batch()),
                 units: vec![vec![item]],
-                reply: CaptureReply::Nobody(self.archive.report().clone()),
+                reply: CaptureReply::Nobody {
+                    index: self.index.clone(),
+                    report: self.archive.report().clone(),
+                },
             });
         }
         self.index
@@ -190,49 +236,6 @@ impl WriterSender {
         self.enqueue(group, false, Waits::Reader)?
             .recv()
             .map_err(|_| StoreError::WriterGone)
-    }
-
-    /// Commits original bytes and their observations without waiting for
-    /// the index to follow. Only groups without derived rows can use this.
-    pub fn admit_group(
-        &self,
-        group: Vec<PreparedBatch>,
-    ) -> Result<ArchiveCommit<Vec<Result<StoredInput>>>> {
-        self.admit_groups(vec![group])
-    }
-
-    /// Admit independent paths in one flush. Each path is indivisible and
-    /// its replies occupy its original places even when it is refused.
-    pub fn admit_groups(
-        &self,
-        mut units: Vec<Vec<PreparedBatch>>,
-    ) -> Result<ArchiveCommit<Vec<Result<StoredInput>>>> {
-        units.retain(|unit| !unit.is_empty());
-        if units
-            .iter()
-            .flatten()
-            .any(|item| !item.batch().parse.is_empty())
-        {
-            return Err(StoreError::internal(
-                "archive admission cannot carry parsed rows",
-            ));
-        }
-        if units.is_empty() {
-            return Ok(ArchiveCommit {
-                position: self.archive.committed_position(),
-                outcome: Vec::new(),
-            });
-        }
-        let (reply, wait) = sync_channel(1);
-        self.archive.admit(CaptureJob {
-            index: self.index.clone(),
-            units,
-            atomic: true,
-            replay: false,
-            live: true,
-            reply: CaptureReply::Archive(reply),
-        })?;
-        wait.recv().map_err(|_| StoreError::WriterGone)
     }
 
     /// Puts the group's files and commits its archive rows, then hands its
@@ -332,7 +335,6 @@ impl WriterSender {
             None
         };
         let job = CaptureJob {
-            index: self.index.clone(),
             units: if atomic || receipts.is_some() {
                 vec![group]
             } else {
@@ -341,7 +343,11 @@ impl WriterSender {
             atomic,
             replay,
             live,
-            reply: CaptureReply::Index { waits, reply },
+            reply: CaptureReply::Index {
+                index: self.index.clone(),
+                waits,
+                reply,
+            },
         };
         if let Some(stored) = receipts {
             job.finish(position, stored.into_iter().map(Ok).collect(), None);
@@ -353,7 +359,6 @@ impl WriterSender {
 }
 
 pub(crate) struct CaptureJob {
-    index: Arc<WriterQueue>,
     pub(crate) units: Vec<Vec<PreparedBatch>>,
     pub(crate) atomic: bool,
     pub(crate) live: bool,
@@ -362,9 +367,13 @@ pub(crate) struct CaptureJob {
 }
 
 enum CaptureReply {
-    Nobody(Arc<Mutex<WriteReport>>),
+    Nobody {
+        index: Arc<WriterQueue>,
+        report: Arc<Mutex<WriteReport>>,
+    },
     Archive(SyncSender<ArchiveCommit<Vec<Result<StoredInput>>>>),
     Index {
+        index: Arc<WriterQueue>,
         waits: Waits,
         reply: SyncSender<Vec<Result<Committed>>>,
     },
@@ -393,7 +402,6 @@ impl CaptureJob {
         handoff: Option<&Arc<Handoff>>,
     ) {
         let Self {
-            index,
             units,
             atomic,
             replay,
@@ -416,7 +424,7 @@ impl CaptureJob {
                 positions.push(at);
             }
         }
-        let (waits, reply) = match reply {
+        let (index, waits, reply) = match reply {
             CaptureReply::Archive(reply) => {
                 let _ = reply.send(ArchiveCommit {
                     position,
@@ -424,7 +432,7 @@ impl CaptureJob {
                 });
                 return;
             }
-            CaptureReply::Nobody(report) => {
+            CaptureReply::Nobody { index, report } => {
                 for result in stored {
                     if let Err(error) = result {
                         report
@@ -436,14 +444,19 @@ impl CaptureJob {
                 if parsed.is_empty() {
                     return;
                 }
-                (Waits::Nobody, Reply::Nobody)
+                (index, Waits::Nobody, Reply::Nobody)
             }
-            CaptureReply::Index { waits, reply } => {
+            CaptureReply::Index {
+                index,
+                waits,
+                reply,
+            } => {
                 if stored.iter().all(Result::is_err) {
                     let _ = reply.send(stored_answer(stored, &[], Vec::new(), atomic));
                     return;
                 }
                 (
+                    index,
                     waits,
                     Reply::Stored {
                         stored,

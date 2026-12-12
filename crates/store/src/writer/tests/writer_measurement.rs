@@ -206,7 +206,7 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         part.observation = None;
         parts.push(part);
     }
-    for stored in w.writer.admit_group(originals).unwrap().outcome {
+    for stored in w.writer.archive().admit_group(originals).unwrap().outcome {
         assert_eq!(stored.unwrap().chain, 1);
     }
     let building = private.then(|| w.writer.start_replacement().unwrap());

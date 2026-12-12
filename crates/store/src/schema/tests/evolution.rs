@@ -528,6 +528,7 @@ fn requesting_a_reread_keeps_the_visible_parser_provenance() {
         polylogue_model::chain::parse_need(
             &scheduled,
             &polylogue_model::chain::ChainFacts {
+                not_expanded: None,
                 stored: 50,
                 parser: Some("previous".to_owned()),
                 finished: true,

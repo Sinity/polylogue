@@ -182,6 +182,7 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
     assert_eq!(state(&archive, chain), before);
     // The chain stays pending from its stored state.
     let facts = polylogue_model::chain::ChainFacts {
+        not_expanded: None,
         stored: 8,
         parser: Some("synthetic=1".into()),
         finished: false,

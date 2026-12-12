@@ -256,7 +256,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         facts,
         at_once: true,
         change: polylogue_store::Change::First,
-        observation: engine.observation(&path, Some(facts)),
+        observation: engine.config.observation(&path, Some(facts)),
         stored: 0,
         chain: None,
         frozen: None,

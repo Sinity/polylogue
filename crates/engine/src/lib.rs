@@ -891,10 +891,6 @@ impl Engine {
             pool_idle: true,
         })
     }
-
-    fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        self.capture.observation(path, facts)
-    }
 }
 
 /// A location's input ID ([`polylogue_sources::InputIdentity::Location`]):

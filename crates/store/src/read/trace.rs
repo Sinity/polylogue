@@ -228,6 +228,7 @@ impl Reader<'_> {
                 let status = polylogue_model::chain::status(
                     &state,
                     &polylogue_model::chain::ChainFacts {
+                        not_expanded: None,
                         stored,
                         parser: Some(parse_version.clone()),
                         finished: false,

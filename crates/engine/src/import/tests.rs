@@ -48,6 +48,7 @@ impl Engine {
                 .import_batch(path, origin, captured.member, facts, hash, size);
         let mut admitted = self
             .writer
+            .archive()
             .admit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
         let stored = match admitted.outcome.pop().expect("one import outcome") {
             Ok(stored) => stored,

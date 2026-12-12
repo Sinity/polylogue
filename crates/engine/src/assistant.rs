@@ -138,13 +138,16 @@ impl Engine {
             change,
             end,
         );
-        batch.observation = Some(self.observation(std::path::Path::new(&event_id), None));
+        batch.observation = Some(
+            self.config
+                .observation(std::path::Path::new(&event_id), None),
+        );
         let item = PreparedBatch::new(batch, vec![prepared]);
         let item = match head {
             Some(point) => item.with_expected_head(point.number, point.chain, point.length),
             None => item.expect_missing(),
         };
-        let admitted = self.writer.admit_group(vec![item])?;
+        let admitted = self.writer.archive().admit_group(vec![item])?;
         let stored = admitted
             .outcome
             .into_iter()

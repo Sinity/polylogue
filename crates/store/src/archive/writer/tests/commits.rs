@@ -860,6 +860,7 @@ fn independent_units_rollback_in_order_and_keep_synced_bodies() {
     let before = w.writer.archive_position().inputs;
     let result = w
         .writer
+        .archive()
         .admit_groups(vec![
             vec![make("first", b"a")],
             vec![
@@ -930,7 +931,7 @@ fn a_stale_same_length_head_leaves_only_a_catalog_commit() {
         .unwrap();
     let before = w.writer.archive_position().inputs;
     for _ in 0..2 {
-        let result = w.writer.admit_group(vec![stale()]).unwrap();
+        let result = w.writer.archive().admit_group(vec![stale()]).unwrap();
         assert!(matches!(
             result.outcome[0],
             Err(StoreError::SourceChanged(_))
@@ -997,6 +998,7 @@ fn native_sightings_name_their_encoding_even_when_lengths_repeat() {
             directories: Vec::new(),
         });
         w.writer
+            .archive()
             .admit_group(vec![PreparedBatch::new(batch, files)])
             .unwrap()
             .outcome
@@ -1037,6 +1039,7 @@ fn chunked_rewrites_compare_repeated_chunks_and_reuse_the_original_chain() {
         batch.change = change;
         let item = w.archive.prepare_chunked(body).unwrap().place(batch);
         w.writer
+            .archive()
             .admit_group(vec![item])
             .unwrap()
             .outcome

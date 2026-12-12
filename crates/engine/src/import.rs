@@ -53,9 +53,6 @@ struct ImportRun {
     stored: Vec<StoredImport>,
     /// Members handed on, refused ones included.
     members: usize,
-    /// Members kept as their bytes because they could not be read as the
-    /// archive they look like, with the reader's reason.
-    not_expanded: BTreeMap<String, String>,
 }
 
 /// Most members of one import committed in one group.
@@ -63,14 +60,14 @@ const IMPORT_GROUP_MEMBERS: usize = 4096;
 /// Most input bytes of one import's group, past which the group closes.
 const IMPORT_GROUP_BYTES: u64 = 64 << 20;
 
-/// File acquisition has no parser or engine loop. Only the writer of
-/// derived refusals depends on which index is currently serving.
-pub struct FileImport<W> {
+/// Acquisition sends original bytes and observations straight to the
+/// archive. No generation or reader is kept alive by a package walk.
+pub struct FileImport {
     pub archive: Archive,
     pub machine: String,
     pub host: String,
     pub clock: polylogue_model::WallClock,
-    pub writer: W,
+    pub writer: polylogue_store::archive::writer::ArchiveSender,
 }
 
 /// Scheduling hint for one bounded admission. The inputs commit itself is
@@ -124,14 +121,13 @@ impl Engine {
         self.import_with_options(paths, &ImportOptions::default())
     }
 
-    pub fn file_import(&self) -> FileImport<impl Fn() -> polylogue_store::WriterSender + use<>> {
-        let writer = self.writer();
+    pub fn file_import(&self) -> FileImport {
         FileImport {
             archive: self.archive.clone(),
             machine: self.config.machine.clone(),
             host: self.config.host.clone(),
             clock: self.config.clock.clone(),
-            writer: move || writer.clone(),
+            writer: self.writer.archive().clone(),
         }
     }
 
@@ -184,6 +180,9 @@ impl Engine {
                 .retain(|failure| own.contains(&failure.subject));
             admission.report.work.add(progress);
             admission.observe_for_reply(&self.import_reads.reader()?)?;
+            // Readability is local to this request. The work report also
+            // tells an offline caller if background summaries remain.
+            admission.report.work.summaries_pending = self.writer.summaries_pending()? > 0;
         }
         admission.report.work.seconds = started.elapsed().as_secs_f64();
         Ok(admission.into_report())
@@ -196,7 +195,7 @@ impl Engine {
     }
 }
 
-impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
+impl FileImport {
     /// An online caller prepares files in its own background turn. The
     /// loop learns of already-committed work and never waits on a path.
     pub fn submit(
@@ -486,7 +485,7 @@ impl AcceptedImport {
     }
 }
 
-impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
+impl FileImport {
     /// An import of `path` begins once the walk has read what was given:
     /// its identity follows the path, the receiver and those bytes (a
     /// container by its own bytes, so a changed container holding the same
@@ -513,7 +512,6 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
             stored: Vec::new(),
             original_stored: false,
             members: 0,
-            not_expanded: BTreeMap::new(),
         }
     }
 
@@ -561,8 +559,6 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
         // A damaged archive kept as its bytes is said so, with the reader's
         // reason: a person learns their download is broken.
         if let Some(reason) = &member.not_expanded {
-            run.not_expanded
-                .insert(member.bytes.hash().to_string(), reason.clone());
             if let Some(classification) = report.members.last_mut() {
                 classification.class = "kept as a file, not expanded".into();
                 classification.reason = Some(reason.clone());
@@ -587,19 +583,18 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
             run.original = Some(member.bytes.hash());
         }
         let name = member.container_name();
-        let mut captured = StagedImport {
+        let captured = StagedImport {
             prepared: member.bytes,
-            member: None,
-            container: None,
+            member: Some(import_member(
+                &run.path,
+                &member.path,
+                name,
+                run.import_id.clone(),
+                member.not_expanded,
+                options,
+            )),
+            container: member.in_container,
         };
-        captured.member = Some(import_member(
-            &run.path,
-            &member.path,
-            name,
-            run.import_id.clone(),
-            options,
-        ));
-        captured.container = member.in_container;
         Some(ImportItem {
             classification: Some(classification),
             path: member.path,
@@ -657,37 +652,11 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
             }
             let run = &mut runs[at];
             run.original_stored |= member.path == run.path;
-            // The chain keeps why a damaged archive was stored as a file.
-            if let Some(reason) = run.not_expanded.remove(&member.stored.input) {
-                self.record_not_expanded(&member, reason)?;
-            }
             run.stored.push(member);
         }
         if any {
             received(group)?;
         }
-        Ok(())
-    }
-
-    /// Records a kept archive's refusal on the chain its bytes are in.
-    fn record_not_expanded(
-        &self,
-        member: &StoredImport,
-        reason: String,
-    ) -> Result<(), EngineError> {
-        let mut batch = crate::capture::batch(
-            crate::parse::input_key(member.stored.input.clone(), member.origin, true),
-            Change::Reparse {
-                chain: member.stored.chain,
-            },
-            member.stored.length,
-        );
-        batch.parse = vec![crate::parse::failed_part(
-            member.origin,
-            0,
-            polylogue_model::ChainFailure::refused(reason),
-        )];
-        (self.writer)().send(batch)?;
         Ok(())
     }
 
@@ -744,7 +713,7 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
                 .expect("the path has an admission unit")
                 .push(PreparedBatch::new(batch, vec![captured.prepared]));
         }
-        let admitted = (self.writer)().admit_groups(groups)?;
+        let admitted = self.writer.admit_groups(groups)?;
         if admitted.outcome.iter().any(Result::is_ok) {
             report.position.inputs = report.position.inputs.max(admitted.position.inputs);
         }
@@ -817,11 +786,10 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
     ) -> Result<(), EngineError> {
         let stored = self.archive.stored_chain(input, chain, length)?;
         polylogue_store::fault::check("import.before_authored_restore", input)?;
-        let writer = (self.writer)();
         let mut restore_failed = None;
         let restored =
             authored::read_authored_log(stored.reader(Arc::new(self.archive.blobs()?)), |entry| {
-                let outcome = entry.restore(writer.archive()).map_err(|error| {
+                let outcome = entry.restore(&self.writer).map_err(|error| {
                     let text = error.to_string();
                     restore_failed = Some(error);
                     text
@@ -885,6 +853,7 @@ impl<W: Fn() -> polylogue_store::WriterSender> FileImport<W> {
 
 fn import_chain_facts(origin: &OriginSpec, stored: &StoredInput) -> ChainFacts {
     ChainFacts {
+        not_expanded: None,
         stored: stored.length,
         parser: Some(origin.parse_version()),
         finished: true,
@@ -908,10 +877,11 @@ fn import_member(
     at: &Path,
     container_name: Option<String>,
     import_id: String,
+    not_expanded: Option<String>,
     options: &ImportOptions,
 ) -> polylogue_store::ImportMember {
     polylogue_store::ImportMember {
-        not_expanded: None,
+        not_expanded,
         version: 1,
         import_id,
         authorship: Some(

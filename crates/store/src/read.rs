@@ -41,7 +41,7 @@ mod hook_fields;
 mod import_counts;
 mod input_totals;
 mod known_inputs;
-pub use import_counts::{ImportCounts, ImportRecordOutcomes};
+pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
 mod parents;
 mod revisions;
 mod trace;

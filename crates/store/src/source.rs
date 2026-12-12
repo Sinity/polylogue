@@ -156,18 +156,6 @@ pub fn pin(conn: &Connection) -> Result<crate::archive::Position> {
     Ok(position)
 }
 
-/// The format an import read its input as, on an observation aliased `o`.
-pub(crate) const IMPORT_FORMAT: &str = "json_extract(o.details_json, '$.import_format')";
-
-/// The observations aliased `o` that state an import format.
-pub(crate) const STATES_IMPORT_FORMAT: &str = "o.kind = 'imported' AND json_valid(o.details_json)
-    AND json_type(o.details_json, '$.import_format') = 'text'";
-
-/// Which of an input's stated import formats its chains are parsed as: a
-/// recognized format before the kept-file one, then the newest observation.
-/// An input never has two recognized formats (`check_import_format`).
-pub(crate) const IMPORT_FORMAT_ORDER: &str = "(json_extract(o.details_json, '$.import_format') = 'export-file'), o.commit_number DESC, o.id DESC";
-
 /// A chain's length: that of its latest revision. A chain's revisions never
 /// get shorter (the capture writer refuses a step that would make one
 /// shorter), so this is also its longest. Every reader takes a chain's

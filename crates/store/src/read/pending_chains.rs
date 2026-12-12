@@ -193,6 +193,7 @@ fn chain_facts(
 
 fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
     ChainFacts {
+        not_expanded: None,
         stored,
         parser: parser.map(str::to_owned),
         finished: imported,
@@ -204,15 +205,6 @@ fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str>
         .iter()
         .find(|(name, _)| name == origin)
         .map(|(_, version)| version.as_str())
-}
-
-fn import_formats(observations: &str) -> String {
-    use crate::source::{IMPORT_FORMAT, IMPORT_FORMAT_ORDER, STATES_IMPORT_FORMAT};
-    format!(
-        "SELECT o.input, o.path_bytes, {IMPORT_FORMAT} AS format,
-            row_number() OVER (PARTITION BY o.input ORDER BY {IMPORT_FORMAT_ORDER}) AS choice
-        FROM {observations} o WHERE {STATES_IMPORT_FORMAT}"
-    )
 }
 
 /// Read the rest of the cursor's activity time, then seek to each earlier
@@ -354,7 +346,12 @@ impl Reader<'_> {
                      WHERE o.input = k.id AND o.path_bytes IS NOT NULL
                      ORDER BY o.id DESC LIMIT 1)
                  FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
-                 WHERE p.state = 'failed' LIMIT ?1",
+                 WHERE p.state = 'failed'
+                 UNION ALL
+                 SELECT m.input, m.not_expanded, o.path_bytes
+                 FROM inputs.import_reading m JOIN inputs.observation o ON o.id = m.id
+                 WHERE m.not_expanded IS NOT NULL
+                 LIMIT ?1",
             )?
             .query_map([limit as i64], |row| {
                 Ok(FailedChain {
@@ -419,7 +416,6 @@ impl Reader<'_> {
             return Ok(Vec::new());
         }
         let token = self.scope_token();
-        let formats = import_formats("observations");
         let state = crate::parse_state::PLANNED_COLUMNS;
         let sql = format!(
             "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
@@ -429,7 +425,7 @@ impl Reader<'_> {
              ),
 
              observations AS MATERIALIZED (
-                 SELECT o.input, o.path_bytes, o.id, o.kind, o.commit_number, o.details_json,
+                 SELECT o.input, o.path_bytes, o.id,
                      o.seen_at
                  FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
              ),
@@ -453,9 +449,6 @@ impl Reader<'_> {
              ),
              first_paths AS MATERIALIZED (
                  SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
-             ),
-             formats AS MATERIALIZED (
-                 SELECT input, format, path_bytes FROM ({formats}) WHERE choice = 1
              )
              SELECT c.input, c.chain, c.length, s.current_chain = c.chain, s.imported,
                  COALESCE(f.format, i.origin),
@@ -463,7 +456,7 @@ impl Reader<'_> {
                      SELECT o.path_bytes FROM inputs.observation o
                      WHERE o.input=c.input AND o.commit_number<=c.commit_number
                      ORDER BY o.commit_number DESC, o.id DESC LIMIT 1
-                 ) ELSE COALESCE(f.path_bytes, fp.path_bytes) END,
+                 ) ELSE COALESCE(chosen_path.path_bytes, fp.path_bytes) END,
                  CASE WHEN w.observed_at > se.seen_at THEN se.seen_at ELSE w.observed_at END,
                  h.input IS NOT NULL, carrier.commit_number, carrier.excluded_ranges,
                  {state}
@@ -471,7 +464,8 @@ impl Reader<'_> {
              JOIN latest s ON s.input = c.input
              LEFT JOIN catch_up_order w ON w.input = c.input
              LEFT JOIN seen se ON se.input = c.input
-             LEFT JOIN formats f ON f.input = c.input
+             LEFT JOIN inputs.import_reading f ON f.input = c.input
+             LEFT JOIN inputs.observation chosen_path ON chosen_path.id = f.id
              LEFT JOIN first_paths fp ON fp.input = c.input
              LEFT JOIN inputs.hook_original_admission h ON h.input=c.input AND c.chain=1 AND h.commit_number<=?2
              LEFT JOIN inputs.hook_carrier_selection carrier ON carrier.input=c.input AND c.chain=1 AND carrier.commit_number<=?2
@@ -532,7 +526,7 @@ impl Reader<'_> {
             });
         }
 
-        // Both walks follow existing input indexes. Keeping revisions in
+        // Keeping revisions in
         // number order lets one input's chains take their latest lengths
         // without sorting every chain in the archive. CROSS JOIN keeps the
         // selected-input walk on revision's (input, number) primary key.
@@ -542,16 +536,13 @@ impl Reader<'_> {
         } else {
             ""
         };
-        let formats_where = if selected.is_some() {
-            "AND o.input IN (SELECT value FROM json_each(?1))"
-        } else {
-            ""
-        };
         let state = crate::parse_state::PLANNED_COLUMNS;
         let revisions_sql = format!(
-            "SELECT r.input, r.chain, r.length, i.origin, h.input IS NOT NULL, hcs.commit_number, r.kind = 'imported', {state}
+            "SELECT r.input, r.chain, r.length, coalesce(m.format,i.origin), h.input IS NOT NULL,
+                    hcs.commit_number, r.kind = 'imported', m.not_expanded, {state}
              FROM inputs.revision r
              CROSS JOIN inputs.input i ON i.id = r.input
+             LEFT JOIN inputs.import_reading m ON r.kind = 'imported' AND m.input = r.input
              LEFT JOIN inputs.hook_original_admission h ON h.input=r.input AND r.chain=1
              LEFT JOIN inputs.hook_carrier_selection hcs ON hcs.input=r.input AND r.chain=1
              LEFT JOIN input_key ir ON ir.id = r.input
@@ -559,26 +550,12 @@ impl Reader<'_> {
              {revisions_where}
              ORDER BY r.input, r.number"
         );
-        let formats_sql = format!(
-            "SELECT o.input, {}, o.commit_number, o.id
-             FROM inputs.observation o
-             WHERE {} {formats_where}
-             ORDER BY o.input",
-            crate::source::IMPORT_FORMAT,
-            crate::source::STATES_IMPORT_FORMAT,
-        );
         let conn = self.conn()?;
         let mut revisions = conn.prepare_cached(&revisions_sql)?;
-        let mut formats = conn.prepare_cached(&formats_sql)?;
         let mut rows = match &selected {
             Some(ids) => revisions.query([ids])?,
             None => revisions.query([])?,
         };
-        let mut format_rows = match &selected {
-            Some(ids) => formats.query([ids])?,
-            None => formats.query([])?,
-        };
-        let mut next_format = format_rows.next()?.map(CensusFormat::read).transpose()?;
         let mut current: Option<CensusInput> = None;
         while let Some(row) = rows.next()? {
             token.check()?;
@@ -587,26 +564,10 @@ impl Reader<'_> {
                 if let Some(previous) = current.take() {
                     previous.count(&parsers, &mut found);
                 }
-                // Only the winning format is held. An input with a long
-                // observation history does not need a sort or a history map.
-                let mut preferred: Option<CensusFormat> = None;
-                while next_format
-                    .as_ref()
-                    .is_some_and(|format| format.input.as_str() <= input.as_str())
-                {
-                    token.check()?;
-                    let format = next_format.take().expect("format was present");
-                    if format.input == input
-                        && preferred.as_ref().is_none_or(|held| format.precedes(held))
-                    {
-                        preferred = Some(format);
-                    }
-                    next_format = format_rows.next()?.map(CensusFormat::read).transpose()?;
-                }
-                let own: String = row.get(3)?;
                 current = Some(CensusInput {
                     id: input,
-                    origin: preferred.map_or(own, |format| format.origin),
+                    origin: row.get(3)?,
+                    not_expanded: row.get(7)?,
                     imported: false,
                     chains: BTreeMap::new(),
                 });
@@ -626,7 +587,7 @@ impl Reader<'_> {
                         stored,
                         original: row.get(4)?,
                         carrier_commit: row.get(5)?,
-                        state: crate::parse_state::ParseStateRow::planned(row, 7)?,
+                        state: crate::parse_state::ParseStateRow::planned(row, 8)?,
                     });
                 }
             }
@@ -641,6 +602,7 @@ impl Reader<'_> {
 /// One input's latest chain lengths and their states in the reader's snapshot.
 struct CensusInput {
     id: String,
+    not_expanded: Option<String>,
     origin: String,
     imported: bool,
     chains: BTreeMap<i64, CensusChain>,
@@ -667,7 +629,8 @@ impl CensusInput {
             state,
         } in self.chains.into_values()
         {
-            let facts = chain_facts(stored, base, self.imported, original, carrier_commit);
+            let mut facts = chain_facts(stored, base, self.imported, original, carrier_commit);
+            facts.not_expanded = self.not_expanded.clone();
             let parser = facts.parser.as_deref();
             let name = status(&state, &facts).name();
             let pending = (name == ChainStatusName::Parsing).then(|| match state.version() {
@@ -690,32 +653,6 @@ impl CensusInput {
                 },
             );
         }
-    }
-}
-
-/// A declared import format, read in input order from observation_imported.
-struct CensusFormat {
-    input: String,
-    origin: String,
-    commit: i64,
-    id: String,
-}
-
-impl CensusFormat {
-    fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
-        Ok(Self {
-            input: row.get(0)?,
-            origin: row.get(1)?,
-            commit: row.get(2)?,
-            id: row.get(3)?,
-        })
-    }
-
-    /// The same precedence as source::IMPORT_FORMAT_ORDER: a parser format
-    /// before the kept export file, then the latest commit and observation.
-    fn precedes(&self, other: &Self) -> bool {
-        (self.origin != "export-file", self.commit, &self.id)
-            > (other.origin != "export-file", other.commit, &other.id)
     }
 }
 

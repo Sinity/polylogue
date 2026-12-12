@@ -281,7 +281,7 @@ fn a_standalone_file_has_no_member_and_only_one_receipt() {
     for _ in 0..2 {
         let mut item = stage(&archive, MEMBER, "unused", "standalone", None);
         item.batch_mut().observation.as_mut().unwrap().import = None;
-        let answers = writer.admit_group(vec![item]).unwrap();
+        let answers = writer.archive().admit_group(vec![item]).unwrap();
         answers.outcome.into_iter().next().unwrap().unwrap();
     }
     let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
@@ -321,7 +321,7 @@ fn parallel_admissions_write_one_receipt_per_equal_occurrence() {
     std::thread::scope(|scope| {
         let submit = |sender: crate::WriterSender, prepared| {
             barrier.wait();
-            let results = sender.admit_group(prepared).unwrap();
+            let results = sender.archive().admit_group(prepared).unwrap();
             assert_eq!(results.outcome.len(), 2);
             assert!(results.outcome.iter().all(Result::is_ok), "{results:?}");
         };

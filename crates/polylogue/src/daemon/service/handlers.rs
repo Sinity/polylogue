@@ -111,7 +111,12 @@ impl Operation for ImportStatus {
         let contracts = polylogue_engine::parser_contracts();
         let mut inputs = Vec::with_capacity(input_names.len());
         for (input, name) in arguments.inputs.into_iter().zip(input_names) {
-            let stored = if let Some((origin, chain)) = reader.imported_input(&name)? {
+            let stored = if let Some(input) = reader.imported_input(&name)? {
+                let polylogue_store::ImportedInput {
+                    origin,
+                    not_expanded,
+                    chain,
+                } = input;
                 let parser_version = contracts.iter().find_map(|contract| match contract {
                     ParserContract::Expected {
                         origin: expected,
@@ -122,6 +127,7 @@ impl Operation for ImportStatus {
                 let state = status(
                     &chain.state,
                     &ChainFacts {
+                        not_expanded,
                         stored: chain.stored,
                         parser: parser_version.clone(),
                         finished: true,
@@ -548,7 +554,7 @@ fn import_files(
         machine: d.config.identity.machine.clone(),
         host: d.config.identity.host.clone(),
         clock: d.clock.clone(),
-        writer: || d.writer(),
+        writer: d.writer().archive().clone(),
     };
     let options = polylogue_engine::ImportOptions {
         origin: arguments.origin,

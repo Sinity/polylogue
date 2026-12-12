@@ -224,7 +224,7 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
             .archive
             .prepare_bytes(std::fs::File::open(&path).unwrap())
             .unwrap();
-        let mut observation = engine.observation(&path, None);
+        let mut observation = engine.config.observation(&path, None);
         observation.import = Some(polylogue_store::ImportMember {
             not_expanded: None,
             version: 1,
@@ -307,7 +307,7 @@ fn saved_empty_selection_refuses_a_real_nonempty_source_rewrite() {
                     route: polylogue_model::Route::Live,
                 },
                 change: Change::Rewritten,
-                observation: Some(engine.observation(&path, None)),
+                observation: Some(engine.config.observation(&path, None)),
                 continues: false,
                 new_blob: None,
                 blobs: vec![],
