@@ -746,7 +746,11 @@ impl ReadPool {
 
     /// Pins the commit scope without acquiring a SQL reader.
     pub fn scope_token(&self) -> Result<scope::ReadScopeToken> {
-        self.archive.state.scope.token()
+        // Releasing the owner stops reads, then invalidates every delivery
+        // token. A new read must see the stop even if it raced that reset.
+        let scope = self.archive.scope_token();
+        self.archive.stop().check()?;
+        scope
     }
 
     /// A request's reader: waits for a connection of its lane until the
@@ -815,7 +819,7 @@ impl ReadPool {
         reuse_idle: bool,
         connect: impl FnOnce(&Path) -> Result<Connection>,
     ) -> Result<Reader<'_>> {
-        let scope = self.archive.state.scope.token()?;
+        let scope = self.scope_token()?;
         if let Some(limit) = &limit {
             limit.bind_scope(scope.clone())?;
         }
