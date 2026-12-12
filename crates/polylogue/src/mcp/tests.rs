@@ -1094,7 +1094,7 @@ fn broken_mcp_output_leaves_the_same_cursorless_read_unseen() {
     }
 
     let d = test_daemon::start("unread delivery witness");
-    let target = Target::Daemon(crate::client::Address::for_test(&d.daemon.archive));
+    let target = Target::Daemon(crate::client::Address::for_test(d.daemon.archive.paths()));
     let request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
         "params":tool_call("rows", json!({"selection":"session:claude-code:s1",
             "steps":[{"verb":"read","from":"seen"}]}), "same-page")});
@@ -1145,6 +1145,6 @@ fn broken_mcp_output_leaves_the_same_cursorless_read_unseen() {
         json!({"selection":"annotations where kind:seen"}),
     );
     assert_eq!(seen.value().unwrap()["reply"]["count"], 0, "{seen:?}");
-    let retry = Peer::initialized(&d.daemon.archive).request(request);
+    let retry = Peer::initialized(d.daemon.archive.paths()).request(request);
     check_body(&retry);
 }
