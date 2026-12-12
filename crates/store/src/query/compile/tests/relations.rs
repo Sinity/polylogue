@@ -579,14 +579,18 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert!(
             compile(text, &opts(&[]))
                 .unwrap()
-                .rows()
+                .statements
+                .derived()
+                .rows
                 .contains("tool_error_counts"),
             "{text}"
         );
         assert!(
             !compile(&calls(text), &opts(&[]))
                 .unwrap()
-                .rows()
+                .statements
+                .derived()
+                .rows
                 .contains("tool_error_counts")
         );
         let answer = rows(&fixture, &calls(text));
@@ -610,7 +614,9 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     assert!(
         compile(text, &with_fields)
             .unwrap()
-            .rows()
+            .statements
+            .derived()
+            .rows
             .contains("tool_error_counts")
     );
     assert_eq!(rows_with(&fixture, text, &with_fields), expected[0]);
@@ -623,7 +629,9 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         assert!(
             !compile(text, &opts(&[]))
                 .unwrap()
-                .rows()
+                .statements
+                .derived()
+                .rows
                 .contains("tool_error_counts")
         );
         assert_eq!(rows(&fixture, text), rows(&fixture, &calls(text)), "{text}");

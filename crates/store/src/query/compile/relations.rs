@@ -36,7 +36,7 @@ pub(super) struct NativeField {
 }
 
 impl NativeField {
-    fn same_field(&self, other: &Self) -> bool {
+    pub(super) fn same_field(&self, other: &Self) -> bool {
         self.source.prefix == other.source.prefix
             && self.source.unit == other.source.unit
             && self.field == other.field
@@ -61,7 +61,7 @@ impl RelationColumn {
         } = column;
         let (logical_kind, unit) = match reference {
             Some(reference) => (FieldKind::Reference, Some(reference.unit().into())),
-            None => (polylogue_query::column_kind(kind), None),
+            None => (polylogue_query::compile::column_kind(kind), None),
         };
         Self {
             declaration: Field {
