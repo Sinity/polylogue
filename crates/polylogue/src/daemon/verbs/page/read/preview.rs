@@ -89,14 +89,15 @@ fn slot(
             reason: failure.error.message,
         },
     };
-    let mut open = ReadyCall {
+    // A new listing runs the query in the viewer’s context. A saved
+    // selection already names the exact result that its slot opened.
+    let open = ReadyCall {
         request: command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection": text}),
             format!("slot-list-{}", BlobHash::of(text.as_bytes())),
         ),
     };
-    open.request.fresh = matches!(evaluation, SlotQueryEvaluation::Live { .. });
     Ok(SlotContent::Query {
         query: text.to_owned(),
         evaluation,

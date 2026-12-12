@@ -964,6 +964,9 @@ pub static ORIGINS: &[OriginSpec] = &[
         support: Support::Kept,
         route: Route::Capture,
         root: Root::STATE,
+        // The host binds each stored outcome to a spool receipt. A loose
+        // file at a similar path cannot supply that association.
+        import: Import::NOT_IMPORTED,
         locations: crate::browser_file::LOCATIONS,
         recognize: crate::browser_file::recognize,
         side_file: Some(|_| {

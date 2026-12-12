@@ -152,11 +152,10 @@ fn brief_keeps_envelope_budget_until_step_overrides_it() {
     let reports = inherited.value().expect("the line was accepted");
     assert_eq!(reports["reply"]["steps"][0]["outcome"]["status"], "failed");
     let failure = crate::test_answers::refusal(inherited);
-    assert_eq!(
-        failure.code.as_deref(),
-        Some("budget_too_small"),
-        "{failure:?}"
-    );
+    assert_eq!(failure.code.as_deref(), Some("bad_request"), "{failure:?}");
+    let reason = failure.reason().expect("typed budget refusal");
+    assert_eq!(reason.name, "budget_too_small");
+    assert_eq!(reason.fields["part"], "the required header");
     let StepAnswer::Brief(reply) =
         crate::test_answers::step(brief("overridden-budget", ReadBudget::Tokens(10_000)))
     else {

@@ -66,6 +66,8 @@ fn the_shell_assistant_receiver_owns_admission() {
 #[test]
 fn browser_file_outcomes_are_versioned_without_a_row_parser() {
     let origin = by_name("browser-file").unwrap();
+    assert!(!origin.importable());
+    assert!(matches!(origin.import.alone, StandaloneRule::No));
     assert_eq!(origin.support, Support::Kept);
     assert_eq!(
         origin.parse_version(),

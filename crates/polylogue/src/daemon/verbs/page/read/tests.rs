@@ -237,7 +237,7 @@ fn authored_page_keeps_viewer_scope_and_saved_rows_after_source_changes() {
     assert_eq!(shown(table), shown_alpha);
     assert_eq!(shown(kept), shown_alpha);
     assert_eq!(source.to_string(), *result);
-    assert!(open.request.fresh);
+    assert!(!open.request.fresh);
     assert_eq!(open.request.arguments, json!({"selection": query}));
     assert!(open.request.cursor.is_none());
     let html = polylogue_render::html::reader_items(

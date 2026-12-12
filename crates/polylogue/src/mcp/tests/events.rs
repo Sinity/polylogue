@@ -73,7 +73,7 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
     let error = super::read_pages::execute_ready(&archive, &wrong).unwrap_err();
     // docs/query.md: "a cursor from another question is `invalid_query`";
     // a read continuation with other arguments is refused the same way.
-    assert!(error.starts_with("error (invalid_query):"), "{error}");
+    assert_eq!(error.code.as_deref(), Some("invalid_query"), "{error:?}");
     let (reconstructed, pages) = super::read_pages::collect(&mut peer, first, None, false);
     assert_eq!(events(reconstructed), ordinary);
     assert!(pages > 1);

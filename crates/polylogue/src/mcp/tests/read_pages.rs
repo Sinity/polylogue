@@ -102,7 +102,8 @@ fn read_on_peer(peer: &mut Peer, request: &RunnableRequest) -> Result<(ReadPage,
     let result = &reply["result"];
     let failed = result["isError"].as_bool().unwrap_or(false);
     let text = result["content"][0]["text"].as_str().unwrap_or_default();
-    let page = decode_page(text.to_owned(), result["structuredContent"].clone(), failed)?;
+    let page = decode_page(text, result["structuredContent"].clone(), failed)
+        .map_err(|error| error.message)?;
     Ok((page, wire_bytes))
 }
 
@@ -116,31 +117,26 @@ fn text_items(items: &[ReadItem]) -> Vec<&str> {
         .collect()
 }
 
-fn decode_page(text: String, structured: Value, failed: bool) -> Result<ReadPage, String> {
+fn decode_page(
+    text: &str,
+    structured: Value,
+    failed: bool,
+) -> Result<ReadPage, command_surface::Failure> {
+    let answer: command_surface::Answer<Value> = serde_json::from_value(structured).unwrap();
+    assert_eq!(failed, answer.is_error(), "{text}");
     if failed {
-        return Err(text);
-    }
-    let answer: command_surface::Answer<crate::protocol::line::LineAnswer> =
-        serde_json::from_value(structured).map_err(|error| error.to_string())?;
-    let Some(crate::protocol::line::LineAnswer::Steps(steps)) = answer.value() else {
-        return Err(text);
-    };
-    let [step] = steps.steps.as_slice() else {
-        return Err(text);
-    };
-    match &step.outcome {
-        crate::protocol::line::StepOutcome::Done {
-            reply: crate::protocol::line::StepAnswer::Read(page),
-            ..
-        } => Ok(*page.clone()),
-        crate::protocol::line::StepOutcome::Failed { error } => {
-            Err(format!("{:?}: {}", error.kind, error.message))
-        }
-        _ => Err(text),
+        let error = crate::test_answers::refusal(answer);
+        assert!(text.contains(&error.message), "{text}");
+        Err(error)
+    } else {
+        Ok(crate::test_answers::read(answer))
     }
 }
 
-pub(crate) fn execute_ready(archive: &HomePaths, ready: &ReadyCall) -> Result<ReadPage, String> {
+pub(crate) fn execute_ready(
+    archive: &HomePaths,
+    ready: &ReadyCall,
+) -> Result<ReadPage, command_surface::Failure> {
     let projected = crate::commands::declarations()
         .mcp_call(&ready.request)
         .unwrap();
@@ -156,8 +152,9 @@ pub(crate) fn execute_ready(archive: &HomePaths, ready: &ReadyCall) -> Result<Re
         None,
         &CancellationToken::new(),
         None,
-    )?;
-    decode_page(text, structured, failed)
+    )
+    .expect("execute the ready MCP request");
+    decode_page(&text, structured, failed)
 }
 
 #[test]
@@ -183,9 +180,10 @@ fn mcp_read_pages_execute_the_generated_continuation_without_losing_unicode() {
     let error = execute_ready(&archive, &invalid).unwrap_err();
     // docs/query.md: "a cursor from another question is `invalid_query`";
     // a read continuation with other arguments is refused the same way.
-    assert!(
-        error.starts_with("error (invalid_query): the read cursor belongs to another reading: the reading options differ"),
-        "{error}"
+    assert_eq!(error.code.as_deref(), Some("invalid_query"));
+    assert_eq!(
+        error.message,
+        "the read cursor belongs to another reading: the reading options differ"
     );
     let (items, pages) = collect(&mut peer, first, Some(512), false);
     assert!(pages > 1);
@@ -246,7 +244,7 @@ fn an_omitted_read_deadline_stays_default_in_the_next_call() {
         ),
         &uuid::Uuid::now_v7().to_string(),
     );
-    let page = decode_page(String::new(), serde_json::to_value(answer).unwrap(), false).unwrap();
+    let page = crate::test_answers::read(answer);
     let next = page
         .document
         .footer
