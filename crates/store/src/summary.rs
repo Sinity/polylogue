@@ -674,16 +674,7 @@ impl<'a> Pass<'a> {
                 computed.push(i);
             }
             // The folds and lines can depend on marks on earlier rows.
-            let mut from = if folds_moved {
-                Key::start()
-            } else {
-                pending.from.clone()
-            };
-            // Normalized commands are part of the time fold's checkpoint.
-            // A rule change can reach a call anywhere in the session.
-            if !output.command_norm.is_empty() {
-                from = Key::start();
-            }
+            let mut from = pending.from.clone();
             if !from.is_start() && (!output.duplicates.is_empty() || !output.active_path.is_empty())
             {
                 let mut key = snapshot.prepare_cached(
@@ -738,6 +729,12 @@ impl<'a> Pass<'a> {
                     }
                 }
             }
+            let lines_from = from.clone();
+            // Fold rules and command normalization can invalidate checkpoints.
+            // Layout starts where the visible rows or the transcript rules changed.
+            if folds_moved || !output.command_norm.is_empty() {
+                from = Key::start();
+            }
             let restart = (from < pending.from).then(|| from.clone());
             drop(tx);
             drop(doing);
@@ -770,6 +767,7 @@ impl<'a> Pass<'a> {
                 stale,
                 marked: pending.from,
                 from,
+                lines_from,
                 lines_moved,
                 lineage,
                 needs_write,
@@ -889,6 +887,7 @@ struct Fold {
     stale: Vec<usize>,
     marked: Key,
     from: Key,
+    lines_from: Key,
     lines_moved: bool,
     lineage: Option<polylogue_model::read::SessionLineage>,
     needs_write: bool,
@@ -908,6 +907,7 @@ impl Fold {
             stale,
             marked,
             from,
+            lines_from,
             lines_moved,
             lineage,
             ..
@@ -935,12 +935,13 @@ impl Fold {
                 0,
             )));
         }
-        let doing = crate::activity::doing_on("folding session summaries", id.clone());
+        let doing =
+            crate::activity::doing_on("folding session summaries and transcript", id.clone());
         let run = ordered::OrderedSummaryDriver {
             conn: snapshot,
             end_states,
         }
-        .session(pk, &from)?;
+        .session_with_layout(pk, &from, Some((&lines_from, lines_moved)))?;
         crate::writer::folded(run.read);
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
@@ -952,11 +953,7 @@ impl Fold {
                 compute(snapshot, pk, &mut output)?;
             }
         }
-        let doing = crate::activity::doing_on("writing transcript lines", id.clone());
-        let start = Key::start();
-        let lines_from = if lines_moved { &start } else { &from };
-        let lines = lines::compute(snapshot, pk, lines_from)?;
-        drop(doing);
+        let lines = output.lines.as_ref().expect("requested transcript layout");
         if run.read >= ordered::EVERY || lines.read >= ordered::EVERY {
             crate::log!(
                 info,
@@ -972,7 +969,6 @@ impl Fold {
                 lines.read
             );
         }
-        output.lines = Some(lines);
         drop(tx);
         Ok(Some((
             SessionWrite {

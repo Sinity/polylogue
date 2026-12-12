@@ -75,6 +75,9 @@ fn catalog_changes_reprice_cost_without_resetting_other_derivations() {
     }
     let mut index = open_write(&f.archive.index_db(), cache::SETUP).unwrap();
     let before = states(&index, None);
+    let entries = "SELECT session_pk, position, hex(source_key), hex(body), hex(counts)
+                   FROM transcript_line ORDER BY session_pk, position";
+    let before_entries = f.rows(entries);
     for (version, input, expected) in [
         ("first", 2, 5_000_000_000),
         ("second", 4, 7_000_000_000),
@@ -95,6 +98,7 @@ fn catalog_changes_reprice_cost_without_resetting_other_derivations() {
             ]
         );
         assert_eq!(states(&index, None), before);
+        assert_eq!(f.rows(entries), before_entries);
         assert_eq!(
             super::super::run_with_catalog(&mut index, &catalog).unwrap(),
             0

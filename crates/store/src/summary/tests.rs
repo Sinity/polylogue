@@ -274,6 +274,14 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     let root = w.archive.index_db();
     let open = || crate::archive::open_write(&root, crate::archive::cache::SETUP).unwrap();
     let mut index = open();
+    let session = w.session_pk("claude-code:a");
+    let line_version = |conn: &rusqlite::Connection| {
+        crate::items::line_version(conn, session)
+            .unwrap()
+            .unwrap()
+            .versions
+    };
+    let old_cursor = line_version(&index);
     write_plain_checkpoints(&index, |state| state["title"] = Json::Null);
     index
         .execute_batch(
@@ -282,7 +290,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
              UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
-             UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
+             UPDATE transcript_line SET body=X'00';
              INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
@@ -317,6 +325,9 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     w.restart();
     w.writer.summarize().unwrap();
     assert_eq!((w.rows(titles), w.rows(lines)), expected);
+    let current_cursor = line_version(&open());
+    assert_eq!(current_cursor.append_seq, old_cursor.append_seq);
+    assert!(current_cursor.rewrite_version > old_cursor.rewrite_version);
     assert_eq!(w.writer.summarize().unwrap(), 0);
 
     let versions = super::builtin_versions();
