@@ -637,9 +637,12 @@ pub fn current_cached(
     let mut newest = BTreeMap::new();
     let conn = reader.conn()?;
     {
+        // The time index also supplies the ID tie-break, but walks every
+        // recent event to find the quota reports.
         let mut stmt = conn.prepare(&format!(
-            "SELECT s.origin, m.at, {} FROM event m JOIN session s ON s.pk = m.session_pk
-         WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
+            "SELECT s.origin, m.at, {} FROM event m INDEXED BY event_kind
+             CROSS JOIN session s ON s.pk = m.session_pk
+             WHERE m.kind = ?1 AND m.at >= ?2 ORDER BY m.at DESC, m.id DESC",
             crate::content::sql_for(crate::content::DATA_BYTES_SQL, "m"),
         ))?;
         let mut rows = stmt.query(rusqlite::params![
@@ -673,10 +676,13 @@ pub fn current_cached(
         let recent = sessions.query_map(rusqlite::params_from_iter(params), |row| {
             <(i64, String, i64, i64)>::try_from(row)
         })?;
+        // A time range here would revisit every other session's messages
+        // for each session whose samples need refreshing.
         let mut samples = conn.prepare(
-            "SELECT at, json_extract(attrs_json, '$.production.quota') FROM message
-         WHERE session_pk = ?1 AND at >= ?2
-           AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
+            "SELECT at, json_extract(attrs_json, '$.production.quota')
+             FROM message INDEXED BY message_session
+             WHERE session_pk = ?1 AND at >= ?2
+               AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
         )?;
         for session in recent {
             let (session, tool, last_activity, changed) = session?;

@@ -157,6 +157,72 @@ fn independent_usage_is_measured_once_without_fabricating_response_or_missing_us
 }
 
 #[test]
+fn current_quota_skips_unrelated_recent_events_and_settled_sessions() {
+    use crate::read::limit::ReadLimit;
+
+    let mut fixture = WriterArchive::new();
+    fixture.events = (1..=1024)
+        .map(|i| event("other", T0 - i, json!({})))
+        .collect();
+    fixture.write(
+        "observed",
+        (1..=1024)
+            .map(|i| message(&format!("m{i}"), "observed", Role::User, T0 - i, vec![]))
+            .collect(),
+    );
+    let report = QuotaReport {
+        report_id: "weekly".into(),
+        sample: serde_json::from_value(sample(
+            "seven_day",
+            10_080,
+            false,
+            Some(42.0),
+            T0 + DAY,
+            None,
+        ))
+        .unwrap(),
+        measured_at: None,
+    };
+    fixture.events.push(event("quota_report", T0, report));
+    fixture.write(
+        "observed",
+        vec![message("end", "observed", Role::User, T0, vec![])],
+    );
+    fixture.write(
+        "latest",
+        vec![quota_message(
+            "claude-code:latest",
+            "claude-code:latest-reading",
+            "claude-opus-4-1",
+            T0 + 1,
+            &tokens(1, 0, None, 1),
+            sample("five_hour", 300, true, Some(17.0), T0 + DAY, None),
+        )],
+    );
+    // With statistics the time indexes can look cheaper for both reads.
+    rusqlite::Connection::open(fixture.archive.paths().index_db())
+        .unwrap()
+        .execute_batch("ANALYZE")
+        .unwrap();
+    let pool = fixture.reads().unwrap();
+    let limit = ReadLimit::without_deadline(Default::default());
+    let reader = pool
+        .checkout(crate::ConnectionClass::Ordinary, &limit)
+        .unwrap();
+    reader.read_position().unwrap();
+    let start = limit.sqlite_steps();
+    let windows = quota::current_cached(&reader, T0 + 1, KNOWN, &mut Default::default()).unwrap();
+    let steps = limit.sqlite_steps() - start;
+    assert_eq!(windows.len(), 2);
+    for (window, expected) in windows.iter().zip([17.0, 42.0]) {
+        assert!(
+            matches!(window.state, quota::CurrentUse::Measured { used_percent, .. } if used_percent == expected)
+        );
+    }
+    assert!(steps <= 1000, "current quota took {steps} SQLite steps");
+}
+
+#[test]
 fn delayed_rate_only_snapshots_preserve_state_without_provider_time_or_window_spend() {
     let mut fixture = WriterArchive::new();
     let hour = 3_600_000;
