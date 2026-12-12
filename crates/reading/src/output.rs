@@ -1,5 +1,5 @@
 //! One-record view filtering and transfer over a caller-owned pinned selection.
-use crate::Error;
+use crate::{Emission, Error};
 use polylogue_model::bundle::{Counts, Record};
 use polylogue_model::read::*;
 use std::io::Write;
@@ -138,18 +138,11 @@ pub(super) fn emit_record(
     layout: &super::layout_facts::Layout<'_>,
     emit: &mut super::EmitRecord<'_>,
 ) -> Result<bool, Error> {
-    if record.record().is_some() && !emit(record, at, None, layout.attachments)? {
+    if record.record().is_some() && !emit(Emission::Record(record, layout.attachments))? {
         return Ok(false);
     }
     super::layout_facts::visit_parts(reader, record, layout, |item, ordinal| {
-        emit(
-            &ReadRecord::Presentation {
-                parts: vec![ReadPart::Item(item)],
-            },
-            at,
-            Some(ordinal),
-            None,
-        )
+        emit(Emission::Item(at, ordinal, item))
     })
 }
 
@@ -180,6 +173,12 @@ impl<'a> Stream<'a> {
     fn emit(&mut self, name: &str, payload: &impl serde::Serialize) -> Result<(), Error> {
         (self.check)()?;
         emit(self.output, name, payload)
+    }
+
+    pub(super) fn item(&mut self, item: ReadItem) -> Result<(), Error> {
+        self.record(&ReadRecord::Presentation {
+            parts: vec![ReadPart::Item(item)],
+        })
     }
 
     pub(super) fn record(&mut self, record: &ReadRecord) -> Result<(), Error> {

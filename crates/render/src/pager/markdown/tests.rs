@@ -8,7 +8,7 @@ fn at(needle: &str) -> usize {
 
 #[test]
 fn a_piece_inside_a_fence_or_a_table_opens_with_the_lines_that_opened_it() {
-    let lines = Lines::of(TEXT);
+    let lines = Lines::within(TEXT, 0..TEXT.len());
     assert_eq!(lines.opening(TEXT, 0), None);
     assert_eq!(lines.opening(TEXT, at("```rust")), None);
     assert_eq!(lines.opening(TEXT, at("let a")), Some("```rust\n"));
@@ -27,7 +27,7 @@ fn a_piece_inside_a_fence_or_a_table_opens_with_the_lines_that_opened_it() {
 
 #[test]
 fn a_cut_prefers_the_start_of_a_block_then_a_line_outside_a_construct() {
-    let lines = Lines::of(TEXT);
+    let lines = Lines::within(TEXT, 0..TEXT.len());
     // The blank line inside the fence starts no block: the last block start
     // before the table's rows is the table's header.
     assert_eq!(lines.end_before(0, at("| 3 | 4 |")), Some(at("| a | b |")));
@@ -58,7 +58,7 @@ fn a_cut_prefers_the_start_of_a_block_then_a_line_outside_a_construct() {
 #[test]
 fn a_tilde_fence_closes_only_on_its_own_mark_and_length() {
     let text = "~~~~\n```\nstill code\n~~~\n~~~~\nprose\n";
-    let lines = Lines::of(text);
+    let lines = Lines::within(text, 0..text.len());
     assert_eq!(
         lines.opening(text, text.find("still").unwrap()),
         Some("~~~~\n")
@@ -68,4 +68,13 @@ fn a_tilde_fence_closes_only_on_its_own_mark_and_length() {
         Some("~~~~\n")
     );
     assert_eq!(lines.opening(text, text.find("prose").unwrap()), None);
+}
+
+#[test]
+fn a_deep_piece_preserves_its_opening_without_retaining_the_prefix() {
+    let text = "intro\n".repeat(10000) + TEXT;
+    let from = text.find("| 3 | 4 |").unwrap();
+    let lines = Lines::within(&text, from..from + 5);
+    assert_eq!(lines.opening(&text, from), Some("| a | b |\n|---|---|\n"));
+    assert_eq!(lines.0.len(), 1);
 }

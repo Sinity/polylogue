@@ -49,53 +49,60 @@ fn delimiter_row(line: &str) -> bool {
 }
 
 impl Lines {
-    pub(super) fn of(text: &str) -> Self {
-        let mut starts = vec![];
-        let mut at = 0;
-        for line in text.split_inclusive('\n') {
-            starts.push((at, line));
-            at += line.len();
-        }
-        let mut lines = Vec::with_capacity(starts.len());
+    /// Carry fence and table state through the prefix. Keep only the line
+    /// containing the lower bound and the possible cuts within this page.
+    pub(super) fn within(text: &str, window: Range<usize>) -> Self {
+        let mut lines = Vec::new();
         let mut fence: Option<((char, usize), Range<usize>)> = None;
-        // The header's start and the end of its delimiter row.
         let mut table: Option<(usize, usize)> = None;
         let mut after_blank = true;
-        for (index, (start, line)) in starts.iter().enumerate() {
+        let mut input = text.split_inclusive('\n').peekable();
+        let mut start = 0;
+        while let Some(line) = input.next() {
+            if start > window.end {
+                break;
+            }
+            let end = start + line.len();
             let blank = line.trim().is_empty();
-            if let Some((opening, opened_by)) = &fence {
-                lines.push(Line {
-                    start: *start,
-                    inside: Some(opened_by.clone()),
-                    block_start: false,
-                });
+            let current = if let Some((opening, opened_by)) = &fence {
+                let inside = Some(opened_by.clone());
                 if closes_fence(line, *opening) {
                     fence = None;
                 }
                 after_blank = false;
-                continue;
+                Line {
+                    start,
+                    inside,
+                    block_start: false,
+                }
+            } else {
+                if blank {
+                    table = None;
+                }
+                let inside = table.map(|(header, rows)| header..rows.min(start));
+                let block_start = after_blank;
+                if let Some(opening) = fence_opening(line) {
+                    fence = Some((opening, start..end));
+                    table = None;
+                } else if table.is_none()
+                    && !blank
+                    && line.contains('|')
+                    && let Some(row) = input.peek()
+                    && delimiter_row(row)
+                {
+                    table = Some((start, end + row.len()));
+                }
+                after_blank = blank;
+                Line {
+                    start,
+                    inside,
+                    block_start,
+                }
+            };
+            if end > window.start {
+                lines.push(current);
             }
-            if blank {
-                table = None;
-            }
-            let inside = table.map(|(header, rows)| header..rows.min(*start));
-            lines.push(Line {
-                start: *start,
-                inside,
-                block_start: after_blank,
-            });
-            if let Some(opening) = fence_opening(line) {
-                fence = Some((opening, *start..start + line.len()));
-                table = None;
-            } else if table.is_none()
-                && !blank
-                && line.contains('|')
-                && let Some((delimiter, row)) = starts.get(index + 1)
-                && delimiter_row(row)
-            {
-                table = Some((*start, delimiter + row.len()));
-            }
-            after_blank = blank;
+            start = end;
         }
         Self(lines)
     }

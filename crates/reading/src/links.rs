@@ -478,7 +478,7 @@ pub(super) fn page(
             let (size, cost) = encoded_size(&step_items);
             if !steps.is_empty()
                 && (used + size > limits.bytes.get()
-                    || tokens + cost > limits.tokens.get()
+                    || tokens + cost > limits.tokens
                     || (node && nodes >= limits.items.get()))
             {
                 return Ok(false);

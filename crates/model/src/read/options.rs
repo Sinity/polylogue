@@ -549,7 +549,7 @@ impl ReadBudget {
 #[serde(deny_unknown_fields)]
 pub struct PageBudget {
     pub items: std::num::NonZeroUsize,
-    pub tokens: std::num::NonZeroU64,
+    pub tokens: u64,
     pub bytes: std::num::NonZeroUsize,
 }
 impl PageBudget {
@@ -558,11 +558,9 @@ impl PageBudget {
     pub fn with_tokens(mut self, choice: ReadBudget) -> Self {
         self.tokens = match choice {
             ReadBudget::Default => self.tokens,
-            ReadBudget::Tokens(tokens) => {
-                std::num::NonZeroU64::new(tokens).unwrap_or(std::num::NonZeroU64::MIN)
-            }
+            ReadBudget::Tokens(tokens) => tokens,
             // The fixed byte bound always ends a page before this cap binds.
-            ReadBudget::Unlimited => std::num::NonZeroU64::MAX,
+            ReadBudget::Unlimited => u64::MAX,
         };
         self
     }
@@ -571,7 +569,7 @@ impl Default for PageBudget {
     fn default() -> Self {
         Self {
             items: std::num::NonZeroUsize::new(50).unwrap(),
-            tokens: std::num::NonZeroU64::new(4000).unwrap(),
+            tokens: 4000,
             bytes: std::num::NonZeroUsize::new(21_000).unwrap(),
         }
     }

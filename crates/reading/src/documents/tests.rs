@@ -1,7 +1,7 @@
 use super::*;
 use crate::output;
 use polylogue_model::{BlobHash, Document, DocumentPurpose, DocumentRow, Output, read::*};
-use polylogue_render::pager::{PageBuilder, PagerPush};
+use polylogue_render::pager::{Frame, PageBuilder, PagerPush};
 use polylogue_store::{ReadPool, StoreError, fixture::writer::WriterArchive};
 
 fn fixture() -> (WriterArchive, DocumentId) {
@@ -63,14 +63,11 @@ fn layout<'a>(
     }
 }
 
-fn item(record: &ReadRecord) -> ReadItem {
-    let ReadRecord::Presentation { parts } = record else {
+fn delivered(part: Emission<'_>) -> (ReadItem, SelectionLocator, u64) {
+    let Emission::Item(at, ordinal, item) = part else {
         panic!("page exposed a partial stored document")
     };
-    let [ReadPart::Item(item)] = parts.as_slice() else {
-        panic!("one block item per callback")
-    };
-    item.clone()
+    (item, at, ordinal)
 }
 
 fn expected(id: &DocumentId, ordinal: u64, text: &str) -> ReadItem {
@@ -125,10 +122,11 @@ fn raw_document_reads_only_the_shown_original_exact_range() {
             4,
             None,
             &layout(&options, &facts, false),
-            &mut |record, at, local, _| {
+            &mut |part| {
+                let (value, at, local) = delivered(part);
                 assert_eq!(at, position(4, 0));
-                assert_eq!(local, Some(0));
-                items.push(item(record));
+                assert_eq!(local, 0);
+                items.push(value);
                 Ok(true)
             }
         )
@@ -160,11 +158,12 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
     let options = options();
     let facts = LayoutFacts::default();
     let mut page = PageBuilder::new(
-        header(&id),
+        frame(&id),
         PageBudget {
             items: std::num::NonZeroUsize::new(1).unwrap(),
             ..Default::default()
         },
+        ReadDirection::After,
         None,
         ReadFraming::Query {
             query_id: QueryId([7; 32]),
@@ -179,10 +178,10 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
             7,
             None,
             &layout(&options, &facts, false),
-            &mut |record, at, local, _| {
-                let value = item(record);
+            &mut |part| {
+                let (value, at, local) = delivered(part);
                 seen.push((value.clone(), at, local));
-                Ok(page.push_at(at, local.unwrap(), value).unwrap() != PagerPush::Full)
+                Ok(page.push_at(at, local, value).unwrap() != PagerPush::Full)
             }
         )
         .unwrap()
@@ -190,13 +189,15 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
     assert_eq!(
         seen,
         vec![
-            (expected(&id, 0, "first"), position(7, 1), Some(0)),
-            (expected(&id, 1, "second"), position(7, 2), Some(0)),
+            (expected(&id, 0, "first"), position(7, 1), 0),
+            (expected(&id, 1, "second"), position(7, 2), 0),
         ]
     );
-    assert_eq!(page.position().unwrap().selection, position(7, 2));
-    let page = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
-    assert_eq!(page.items, vec![expected(&id, 0, "first")]);
+    let (page, interval) = page
+        .finish_with(|_| Ok::<_, polylogue_render::pager::PageError>(ReadFooter::default()))
+        .unwrap();
+    assert_eq!(interval.more.unwrap().selection, position(7, 2));
+    assert_eq!(page.document.items, vec![expected(&id, 0, "first")]);
     let mut visited = 0;
     let refusal = super::super::records::reference(
         &reader,
@@ -215,18 +216,31 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
     assert_eq!(visited, 0);
 }
 
-fn header(id: &DocumentId) -> ReadHeader {
-    ReadHeader {
-        target: format!("document:{id}"),
-        view: View::Transcript,
-        title: ValueState::NotRecorded,
-        kind: HeaderKind::Record {
-            record_type: "document".into(),
+fn frame(id: &DocumentId) -> Frame {
+    Frame {
+        format: Format::Json,
+        snapshot: ReadPageSnapshot {
+            selection: SelectionKey::Fixed {
+                identity: BlobHash::of(b"document"),
+            },
+            execution: None,
+            ran_at: polylogue_model::Timestamp::from_unix_ms(0),
+            read_position: polylogue_model::ReadPosition::new("test".into(), 1, 2, 3, 4).unwrap(),
+            missing: vec![],
+            incomplete: vec![],
         },
-        figures: vec![],
-        zone: None,
-        snapshot: None,
-        options: None,
+        header: ReadHeader {
+            target: format!("document:{id}"),
+            view: View::Transcript,
+            title: ValueState::NotRecorded,
+            kind: HeaderKind::Record {
+                record_type: "document".into(),
+            },
+            figures: vec![],
+            zone: None,
+            snapshot: None,
+            options: None,
+        },
     }
 }
 
@@ -248,11 +262,18 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
         let framing = ReadFraming::Query {
             query_id: QueryId([7; 32]),
         };
-        let mut page = if backwards {
-            PageBuilder::new_before(header(&id), PageBudget::default(), start, framing)
+        let direction = if backwards {
+            ReadDirection::Before
         } else {
-            PageBuilder::new(header(&id), PageBudget::default(), Some(start), framing)
-        }
+            ReadDirection::After
+        };
+        let mut page = PageBuilder::new(
+            frame(&id),
+            PageBudget::default(),
+            direction,
+            Some(start),
+            framing,
+        )
         .unwrap();
         let options = options();
         let facts = LayoutFacts::default();
@@ -263,17 +284,19 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
                 7,
                 Some(start),
                 &layout(&options, &facts, backwards),
-                &mut |record, at, local, _| {
-                    assert_eq!(
-                        page.push_at(at, local.unwrap(), item(record)).unwrap(),
-                        PagerPush::Accepted
-                    );
+                &mut |part| {
+                    let (value, at, local) = delivered(part);
+                    assert_eq!(page.push_at(at, local, value).unwrap(), PagerPush::Accepted);
                     Ok(true)
                 }
             )
             .unwrap()
         );
-        let document = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
+        let document = page
+            .finish_with(|_| Ok::<_, polylogue_render::pager::PageError>(ReadFooter::default()))
+            .unwrap()
+            .0
+            .document;
         assert_eq!(
             document.items,
             vec![if backwards {
@@ -287,11 +310,18 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
         let framing = ReadFraming::Query {
             query_id: QueryId([7; 32]),
         };
-        let mut page = if backwards {
-            PageBuilder::new_before(header(&id), PageBudget::default(), changed, framing)
+        let direction = if backwards {
+            ReadDirection::Before
         } else {
-            PageBuilder::new(header(&id), PageBudget::default(), Some(changed), framing)
-        }
+            ReadDirection::After
+        };
+        let mut page = PageBuilder::new(
+            frame(&id),
+            PageBudget::default(),
+            direction,
+            Some(changed),
+            framing,
+        )
         .unwrap();
         let mut mismatch = None;
         assert!(
@@ -301,8 +331,9 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
                 7,
                 Some(changed),
                 &layout(&options, &facts, backwards),
-                &mut |record, at, local, _| {
-                    mismatch = Some(page.push_at(at, local.unwrap(), item(record)).unwrap_err());
+                &mut |part| {
+                    let (value, at, local) = delivered(part);
+                    mismatch = Some(page.push_at(at, local, value).unwrap_err());
                     Ok(false)
                 }
             )
@@ -334,8 +365,9 @@ fn document_block_decode_obeys_cancellation_and_generation_changes_between_items
                 0,
                 None,
                 &layout(&options, &facts, false),
-                &mut |record, _, _, _| {
-                    assert_eq!(item(record), expected(&id, 0, "first"));
+                &mut |part| {
+                    let (value, _, _) = delivered(part);
+                    assert_eq!(value, expected(&id, 0, "first"));
                     emitted += 1;
                     if reset {
                         writer.archive.advance_index_instance_for_test().unwrap();

@@ -793,6 +793,24 @@ pub fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
     json(&mut bytes, value)?;
     Ok(bytes)
 }
+/// Count exactly what the compact archive encoder writes, including control escapes.
+pub(crate) fn json_size(value: &impl Serialize) -> io::Result<usize> {
+    #[derive(Default)]
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count::default();
+    json(&mut count, value)?;
+    Ok(count.0)
+}
+
 pub fn encode_document(
     document: &ReadDocument,
     format: Format,

@@ -719,13 +719,13 @@ fn read_token_choices_preserve_the_current_stored_page_caps() {
     let default = PageBudget::default();
     for (choice, tokens) in [
         (ReadBudget::Default, 4000),
-        (ReadBudget::Tokens(0), 1),
+        (ReadBudget::Tokens(0), 0),
         (ReadBudget::Tokens(73), 73),
         (ReadBudget::Tokens(u64::MAX), u64::MAX),
         (ReadBudget::Unlimited, u64::MAX),
     ] {
         let resolved = default.with_tokens(choice);
-        assert_eq!(resolved.tokens.get(), tokens);
+        assert_eq!(resolved.tokens, tokens);
         assert_eq!(resolved.bytes, default.bytes);
         assert_eq!(resolved.items, default.items);
         let encoded = serde_json::to_value(resolved).unwrap();

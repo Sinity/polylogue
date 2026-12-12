@@ -1,10 +1,10 @@
 //! Native ChatGPT and Codex readings at the daemon's transfer and token bounds.
-use super::{captured, page, ready_answer, ready_page, request, stream_records};
+use super::{captured, page, ready_page, request, stream_records, streamed};
 use crate::daemon::service::Daemon;
-use crate::test_daemon::read_call;
+use crate::test_daemon::{Call, read_call};
 use polylogue_model::read::*;
 use polylogue_reading::ReadRequest;
-use polylogue_testkit::ClaudeHome;
+use polylogue_testkit::{ClaudeHome, read::Items};
 use serde_json::{Value, json};
 
 const CONVERSATION: &str = "synthetic-long-answer";
@@ -144,14 +144,7 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
     // The first page carries the short messages and as much of the answer
     // as the transfer bound allows, and says that bound ended it.
     let first = &pages[0].document;
-    // The footer's ready calls travel beside the bound, in the room the
-    // service reserves for answer metadata.
-    let first_bytes = (serde_json::to_vec(&first.header).unwrap().len()
-        + first
-            .items
-            .iter()
-            .map(|item| serde_json::to_vec(item).unwrap().len())
-            .sum::<usize>()) as u64;
+    let first_bytes = polylogue_render::json_bytes(&pages[0]).unwrap().len() as u64;
     assert!(
         first_bytes > bound * 9 / 10 && first_bytes <= bound,
         "first page {first_bytes} bytes of {bound}"
@@ -199,14 +192,19 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
         })
         .collect();
     assert!(pieces.len() >= 2, "{}", pieces.len());
-    let mut joined = String::new();
-    for (from, until, total, text) in &pieces {
-        assert_eq!(*from, joined.chars().count() as u64, "pieces are in order");
-        assert_eq!(*total, ANSWER_CHARACTERS as u64);
-        joined.push_str(text);
-        assert_eq!(*until, joined.chars().count() as u64);
+    let mut items = Items::default();
+    for page in &pages {
+        items.extend(&page.document.items);
     }
-    assert_eq!(joined, answer);
+    let items = items.finish();
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(&item.kind,ItemKind::Text{text} if text==&answer))
+    );
+    for (_, _, total, _) in pieces {
+        assert_eq!(total, ANSWER_CHARACTERS as u64);
+    }
     // The first page's piece starts the answer and leaves the rest.
     assert!(first.items.last().is_some_and(|item| matches!(
         &item.kind,
@@ -339,65 +337,12 @@ fn a_long_markdown_answer_is_cut_before_lines_and_each_piece_names_what_it_is_in
 /// A text of `characters` characters mixing one-, two- and four-byte
 /// characters, so cuts fall beside multi-byte characters.
 fn mixed(characters: usize) -> String {
-    ["a", "é", "🙂", " ", "b", "\n"]
+    ["a", "é", "🙂", " ", "\u{9b}", "\u{202e}", "b", "\n"]
         .iter()
         .cycle()
         .take(characters)
         .copied()
         .collect()
-}
-
-/// The items of a page with text pieces of one text joined: the whole text
-/// item of each finished text, and the pieces and items checked on the way.
-#[derive(Default)]
-struct Joined {
-    items: Vec<ReadItem>,
-    open: Option<(ItemPlace, Source, String)>,
-}
-impl Joined {
-    fn push(&mut self, item: &ReadItem) {
-        match &item.kind {
-            ItemKind::TextPiece {
-                text,
-                position,
-                until,
-                total,
-                ..
-            } => {
-                let (place, source, joined) = self
-                    .open
-                    .get_or_insert_with(|| (*position, item.source.clone(), String::new()));
-                assert_eq!(
-                    (place.item, place.item_hash),
-                    (position.item, position.item_hash),
-                    "a piece of another item interrupted a text"
-                );
-                assert_eq!(*source, item.source);
-                assert_eq!(
-                    position.character,
-                    joined.chars().count() as u64,
-                    "a piece repeats or skips characters"
-                );
-                joined.push_str(text);
-                assert_eq!(*until, joined.chars().count() as u64);
-                if until == total {
-                    let (_, source, text) = self.open.take().unwrap();
-                    self.items.push(ReadItem {
-                        source,
-                        kind: ItemKind::Text { text },
-                    });
-                }
-            }
-            _ => {
-                assert!(self.open.is_none(), "an item interrupted a cut text");
-                assert!(
-                    !self.items.contains(item),
-                    "an item delivered twice: {item:?}"
-                );
-                self.items.push(item.clone());
-            }
-        }
-    }
 }
 
 /// Over text lengths (one character to a text cut several times at the
@@ -428,6 +373,11 @@ fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
     for length in lengths {
         let conversation = format!("tile-{length}");
         let whole = dialogue(d, &conversation, ReadBudget::Unlimited);
+        let expected = streamed(
+            d,
+            &format!("session:chatgpt:{conversation}"),
+            View::Dialogue,
+        );
         // A one-token page holds one word; it pages the short texts only.
         let budgets: &[ReadBudget] = if length <= 700 {
             &[
@@ -451,19 +401,16 @@ fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
                 assert!(pages.len() < 3_000, "{case}: the reading ends");
                 pages.push(ready_page(d, &next));
             }
-            let mut joined = Joined::default();
+            let mut joined = Items::default();
             for page in &pages {
                 assert!(!page.document.items.is_empty(), "{case}: an empty page");
                 for item in &page.document.items {
                     joined.push(item);
                 }
             }
-            assert!(
-                joined.open.is_none(),
-                "{case}: the reading ended inside a text"
-            );
+            let joined = joined.finish();
+            assert_eq!(joined, expected, "{case}: delivered stream");
             let answer = joined
-                .items
                 .iter()
                 .find_map(|item| match &item.kind {
                     ItemKind::Text { text }
@@ -503,14 +450,13 @@ fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
                 }
                 back.push(earlier);
             }
-            let mut joined_back = Joined::default();
+            let mut joined_back = Items::default();
             for page in back.iter().rev() {
                 for item in &page.document.items {
                     joined_back.push(item);
                 }
             }
-            assert!(joined_back.open.is_none(), "{case}");
-            assert_eq!(joined_back.items, joined.items, "{case}: read backward");
+            assert_eq!(joined_back.finish(), joined, "{case}: read backward");
         }
     }
 }
@@ -583,13 +529,12 @@ fn raw_pages_with_large_session_instructions_match_the_stream() {
         ItemKind::Raw { record } if record.bytes == raw_answer.as_bytes()
     )));
 
-    let mut joined = Vec::new();
-    let mut fragment = String::new();
+    let mut joined = Items::default();
     let call = read_call(request).at(at);
     let caller = call.caller.clone();
     let mut page = page(d, call);
     for _ in 0..20 {
-        let size = serde_json::to_vec(&page).unwrap().len();
+        let size = polylogue_render::json_bytes(&page).unwrap().len();
         assert!(
             size <= PageBudget::default().bytes.get(),
             "raw page is {size} bytes"
@@ -598,38 +543,31 @@ fn raw_pages_with_large_session_instructions_match_the_stream() {
             matches!(&page.document.header.kind, HeaderKind::Session { session }
             if session.id.to_string() == format!("codex:{thread}") && session.cwd == ["/synthetic"] && session.instructions.is_none())
         );
-        for item in page.document.items {
+        for item in &page.document.items {
             if let ItemKind::Fragment {
-                text,
                 position,
                 until,
                 total,
+                ..
             } = &item.kind
+                && until < total
             {
-                assert_eq!(fragment.chars().count() as u64, position.character);
-                assert!(*until > position.character);
-                if until < total {
-                    assert!(
-                        until - position.character > 1_000,
-                        "each full page advances the raw record"
-                    );
-                }
-                fragment.push_str(text);
-                if until == total {
-                    joined.push(serde_json::from_str(&fragment).unwrap());
-                    fragment.clear();
-                }
-            } else {
-                assert!(fragment.is_empty());
-                joined.push(item);
+                assert!(
+                    until - position.character > 1_000,
+                    "each full page advances the raw record"
+                );
             }
+            joined.push(item);
         }
         let Some(next) = page.document.footer.next else {
-            assert!(fragment.is_empty());
-            assert_eq!(joined, streamed);
+            assert_eq!(joined.finish(), streamed);
             return;
         };
-        page = crate::test_answers::read(ready_answer(d, &next.request, &caller));
+        page = crate::test_answers::read(
+            Call::from_request(&next.request)
+                .caller(caller.clone())
+                .answer(d),
+        );
     }
     panic!("a raw record should finish in a bounded number of pages");
 }

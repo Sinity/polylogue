@@ -12,13 +12,13 @@ use polylogue_model::annotation::{Annotation, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
     Card, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace, PageBudget,
-    ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPage,
-    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator,
-    SlotContent, SlotItem, Source, TimeValue, ValueState, View, options_digest,
+    ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPageSnapshot,
+    ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator, SlotContent, SlotItem,
+    Source, TimeValue, ValueState, View, options_digest,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
 use polylogue_reading::operation::Context;
-use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
+use polylogue_render::pager::{Frame, PageBuilder, PageError, PagerPush};
 use polylogue_store::Reader;
 use polylogue_store::read::limit::ReadLimit;
 use query_language::time::Clock;
@@ -200,21 +200,20 @@ pub(crate) fn read(
     let backwards = cursor
         .as_ref()
         .is_some_and(|cursor| cursor.direction == ReadDirection::Before);
-    let mut budget = PageBudget::default().with_tokens(request.budget);
-    let snapshot_bytes = polylogue_render::json_bytes(&snapshot)
-        .map_err(Failure::internal)?
-        .len();
-    budget.bytes = std::num::NonZeroUsize::new(budget.bytes.get().saturating_sub(snapshot_bytes))
-        .ok_or(polylogue_model::Reason::BudgetBelowFraming {})?;
+    let budget = PageBudget::default().with_tokens(request.budget);
+    let frame = Frame {
+        format: request.format,
+        snapshot,
+        header,
+    };
+    let direction = cursor
+        .as_ref()
+        .map_or(ReadDirection::After, |c| c.direction);
     let framing = ReadFraming::Address {
         reference: printed(&shown),
     };
-    let mut pager = if let Some(start) = start.filter(|_| backwards) {
-        PageBuilder::new_before(header, budget, start, framing)
-    } else {
-        PageBuilder::new(header, budget, start, framing)
-    }
-    .map_err(page_failure)?;
+    let mut pager =
+        PageBuilder::new(frame, budget, direction, start, framing).map_err(page_failure)?;
     let count = slots.len() + unreadable.len();
     let first = start.map_or(0, |place| place.selection.record.ordinal as usize);
     if start.is_some() && first >= count {
@@ -267,32 +266,16 @@ pub(crate) fn read(
         )
         .map_err(|error| PageError::Serialization(error.to_string()))
     };
-    let upper = pager.upper_position().copied();
-    let document = pager
-        .finish_with(|position| {
-            let (next, previous) = if let Some(upper) = upper.as_ref() {
-                (Some(upper), position)
-            } else {
-                (position, start.as_ref())
-            };
-            Ok(ReadFooter {
+    let page = pager
+        .finish_records(
+            ReadFooter {
                 count: ValueState::known(count as u64),
-                next: next
-                    .map(|place| continue_at(place, ReadDirection::After))
-                    .transpose()?,
-                previous: previous
-                    .map(|place| continue_at(place, ReadDirection::Before))
-                    .transpose()?,
                 ..ReadFooter::default()
-            })
-        })
+            },
+            continue_at,
+        )
         .map_err(page_failure)?;
     reader.check()?;
-    let page = ReadPage {
-        format: request.format,
-        snapshot,
-        document,
-    };
     let mut answer = command_surface::Answer::ok(StepAnswer::Read(Box::new(page)));
     answer.envelope.notes = notes;
     Ok(answer.into())

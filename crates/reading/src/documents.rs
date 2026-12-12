@@ -1,11 +1,11 @@
 //! Page presentation seeks original document blocks without making a partial
 //! stored Document. Full record transfer keeps the strict record adapter.
-use super::{EmitRecord, Error, attachment_facts, layout_facts};
+use super::{Emission, EmitRecord, Error, attachment_facts, layout_facts};
 use polylogue_model::{
     Block, DocumentId,
     read::{
-        ItemKind, ItemPlace, RawRecord, ReadItem, ReadPart, ReadRecord, ReadRecordKind,
-        ReadRecordLocator, SelectionLocator, Source, SourceBlock, View,
+        ItemKind, ItemPlace, RawRecord, ReadItem, ReadRecordKind, ReadRecordLocator,
+        SelectionLocator, Source, SourceBlock, View,
     },
 };
 use polylogue_store::Reader;
@@ -62,14 +62,7 @@ fn emit_items(
             continue;
         }
         still_wanted(reader)?;
-        if !emit(
-            &ReadRecord::Presentation {
-                parts: vec![ReadPart::Item(value)],
-            },
-            at,
-            Some(item),
-            None,
-        )? {
+        if !emit(Emission::Item(at, item, value))? {
             return Ok(false);
         }
     }

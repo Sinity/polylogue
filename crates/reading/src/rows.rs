@@ -56,7 +56,7 @@ pub(crate) fn visit_rows(
                 ));
             }
             if !rendering.page {
-                emit(record, at, None, None)?;
+                emit(Emission::Record(record, None))?;
                 return Ok(());
             }
             let selected = |_: &Source| Ok(false);
@@ -228,14 +228,9 @@ fn visit_history(
             "the saved-query history position changed",
         ));
     }
-    let selected = |_: &Source| Ok(false);
-    let facts = LayoutFacts::default();
     let mut index = first;
     loop {
         reader.check()?;
-        let record = ReadRecord::Presentation {
-            parts: vec![ReadPart::Item(history.item(index, seed)?)],
-        };
         let at = SelectionLocator {
             row,
             record: ReadRecordLocator {
@@ -243,22 +238,7 @@ fn visit_history(
                 ordinal: index as u64,
             },
         };
-        let keep = if rendering.page {
-            let layout = layout_facts::Layout {
-                attachments: None,
-                options: rendering.options,
-                facts: &facts,
-                selected: &selected,
-                ready_attachment: rendering.ready_attachment,
-                per_item_source: false,
-                backwards,
-                page_start: from.filter(|_| index == first).map(|place| place.item),
-            };
-            output::emit_record(reader, &record, at, &layout, emit)?
-        } else {
-            emit(&record, at, None, None)?
-        };
-        if !keep {
+        if !emit(Emission::Item(at, 0, history.item(index, seed)?))? {
             return Ok(false);
         }
         if backwards {
@@ -311,12 +291,11 @@ impl Walk<'_, '_, '_, '_> {
             if place.is_some_and(|place| place.selection != at) {
                 return Err(Error::stale_cursor("a result row on this page changed"));
             }
-            return (self.emit)(
-                &presentation(self.selection, &row.values),
+            return (self.emit)(Emission::Item(
                 at,
-                Some(0),
-                None,
-            );
+                0,
+                presentation(self.selection, &row.values),
+            ));
         };
         let options = self.rendering.options;
         let mixed = self.selection.direct_target().is_none();
@@ -342,19 +321,16 @@ impl Walk<'_, '_, '_, '_> {
                 clock.now.as_millisecond(),
                 clock.day.zone(),
             )?;
-            return (self.emit)(
-                &ReadRecord::Presentation {
-                    parts: vec![ReadPart::Item(ReadItem {
-                        source: Source::record(target.to_string()),
-                        kind: ItemKind::Card {
-                            card: Box::new(card),
-                        },
-                    })],
-                },
+            return (self.emit)(Emission::Item(
                 at,
-                Some(0),
-                None,
-            );
+                0,
+                ReadItem {
+                    source: Source::record(target.to_string()),
+                    kind: ItemKind::Card {
+                        card: Box::new(card),
+                    },
+                },
+            ));
         }
         if self.rendering.page
             && let ReadTarget::Document(id) = &target
@@ -386,7 +362,7 @@ impl Walk<'_, '_, '_, '_> {
                         "the document omitted on this page changed",
                     ));
                 }
-                return (self.emit)(&record, at, Some(0), None);
+                return output::emit_record(self.reader, &record, at, &layout, self.emit);
             }
             return documents::visit(self.reader, id, ordinal, place, &layout, self.emit);
         }
@@ -505,17 +481,15 @@ impl Walk<'_, '_, '_, '_> {
     }
 }
 
-fn presentation(selection: &ReadSelection<'_>, values: &serde_json::Value) -> ReadRecord {
-    ReadRecord::Presentation {
-        parts: vec![ReadPart::Item(ReadItem {
-            source: Source::record(format!("query:{}", selection.query_id())),
-            kind: ItemKind::Card {
-                card: Box::new(Card::Fields {
-                    title: "Query result".into(),
-                    figures: figures(values),
-                }),
-            },
-        })],
+fn presentation(selection: &ReadSelection<'_>, values: &serde_json::Value) -> ReadItem {
+    ReadItem {
+        source: Source::record(format!("query:{}", selection.query_id())),
+        kind: ItemKind::Card {
+            card: Box::new(Card::Fields {
+                title: "Query result".into(),
+                figures: figures(values),
+            }),
+        },
     }
 }
 

@@ -8,7 +8,7 @@ use operation::Context;
 use polylogue_model::Reason;
 use polylogue_model::bundle::{ReadSnapshot, SelectionProof};
 use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
-use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
+use polylogue_render::pager::{Frame, PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{
     selection::{FixedSelection, PreparedSelection, ReadInput},
@@ -681,13 +681,15 @@ fn present<T>(
     )
 }
 
-type EmitRecord<'a> = dyn FnMut(
-        &ReadRecord,
-        SelectionLocator,
-        Option<u64>,
-        Option<&polylogue_store::assets::AttachmentExport>,
-    ) -> Result<bool, Error>
-    + 'a;
+#[allow(clippy::large_enum_variant)] // Move an owned item directly to the receiving sink.
+enum Emission<'a> {
+    Record(
+        &'a ReadRecord,
+        Option<&'a polylogue_store::assets::AttachmentExport>,
+    ),
+    Item(SelectionLocator, u64, ReadItem),
+}
+type EmitRecord<'a> = dyn FnMut(Emission<'_>) -> Result<bool, Error> + 'a;
 
 /// Whether an item of a row's reading is in the selection. `session_messages`
 /// holds the messages of the row's session once the first item asked: a
@@ -1395,15 +1397,10 @@ fn rows_page(
         history_seed,
     };
     let scope = reader.scope_token();
-    let mut budget = reading.budget.expect("a paged reading has a budget");
-    let snapshot_bytes = serde_json::to_vec(&ReadPageSnapshot::from(&snapshot))
-        .map_err(Error::internal)?
-        .len();
-    budget.bytes = std::num::NonZeroUsize::new(budget.bytes.get().saturating_sub(snapshot_bytes))
-        .ok_or(Reason::BudgetBelowFraming {})?;
-    let backwards = opened
+    let budget = reading.budget.expect("a paged reading has a budget");
+    let direction = opened
         .as_ref()
-        .is_some_and(|(_, _, direction, _)| *direction == ReadDirection::Before);
+        .map_or(ReadDirection::After, |(_, _, direction, _)| *direction);
     // A forward page numbers its rows from its start; a backward page from
     // its end, the row its cursor names, counting back.
     let page_start = opened.as_ref().map(|(_, place, _, _)| {
@@ -1411,43 +1408,23 @@ fn rows_page(
         place.selection.row = 0;
         place
     });
-    let mut pager = if backwards {
-        PageBuilder::new_before(
-            header,
-            budget,
-            page_start.expect("Before has a page start"),
-            framing,
-        )
-    } else {
-        PageBuilder::new(header, budget, page_start, framing)
-    }
-    .map_err(Error::from)?;
+    let frame = Frame {
+        format: reading.format,
+        snapshot: ReadPageSnapshot::from(&snapshot),
+        header,
+    };
+    let mut pager = PageBuilder::new(frame, budget, direction, page_start, framing)?;
     let mut keys = RowKeys::default();
-    let mut emit = |record: &ReadRecord,
-                    at: SelectionLocator,
-                    ordinal: Option<u64>,
-                    _: Option<&polylogue_store::assets::AttachmentExport>| {
-        let Some(ordinal) = ordinal else {
-            return Ok(true);
-        };
-        let Some(ReadPart::Item(item)) = record.parts().first() else {
-            return Err(Error::Internal(
-                "a rendered record has no layout item".into(),
-            ));
-        };
-        Ok(pager
-            .push_at(at, ordinal, item.clone())
-            .map_err(Error::from)?
-            != PagerPush::Full)
+    let mut emit = |part: Emission<'_>| match part {
+        Emission::Record(..) => Ok(true),
+        Emission::Item(at, ordinal, item) => {
+            Ok(pager.push_at(at, ordinal, item)? != PagerPush::Full)
+        }
     };
     let start = rows::RowStart {
         row: opened.as_ref().and_then(|(row, _, _, _)| row.clone()),
         place: page_start,
-        direction: if backwards {
-            ReadDirection::Before
-        } else {
-            ReadDirection::After
-        },
+        direction,
     };
     rows::visit_rows(
         reader,
@@ -1460,11 +1437,6 @@ fn rows_page(
     )?;
     scope.check()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read page footer");
-    let upper = pager.upper_position().copied();
-    // The rows of a backward page, renumbered from its first row once built.
-    let first_row = backwards
-        .then(|| pager.first_position().map(|place| place.selection.row))
-        .flatten();
     let pinned = request.pinned_result(&snapshot.selection);
     let (request, target, digest) = match &pinned {
         Some(exact) => (exact, &exact.target, exact.row_digest()),
@@ -1490,39 +1462,9 @@ fn rows_page(
         next_call(services, request, cursor.seal(&key), operation)
             .map_err(|e| PageError::Serialization(e.to_string()))
     };
-    let mut document = pager
-        .finish_with(|position| {
-            let mut footer = footer.clone();
-            if let Some(upper) = upper {
-                footer.next = Some(continue_at(&upper, ReadDirection::After)?);
-                footer.previous = position
-                    .map(|position| continue_at(position, ReadDirection::Before))
-                    .transpose()?;
-            } else {
-                footer.next = position
-                    .map(|position| continue_at(position, ReadDirection::After))
-                    .transpose()?
-                    .or_else(|| footer.next.clone());
-                footer.previous = page_start
-                    .map(|page_start| continue_at(&page_start, ReadDirection::Before))
-                    .transpose()?;
-            }
-            Ok(footer)
-        })
-        .map_err(Error::from)?;
-    if let Some(first_row) = first_row {
-        for item in &mut document.items {
-            if let ItemKind::Fragment { position, .. } = &mut item.kind {
-                position.selection.row = first_row - position.selection.row;
-            }
-        }
-    }
+    let page = pager.finish_records(footer, continue_at)?;
     scope.check()?;
-    Ok(ReadPage {
-        format: reading.format,
-        snapshot: ReadPageSnapshot::from(&snapshot),
-        document,
-    })
+    Ok(page)
 }
 
 pub fn stream(
@@ -1630,11 +1572,9 @@ fn rows_stream(
     };
     let mut stream = output::Stream::begin(output, &check, &header)?;
     if let Some(text) = layout_facts::annotation_notice(&reading.options) {
-        stream.record(&ReadRecord::Presentation {
-            parts: vec![ReadPart::Item(ReadItem {
-                source: Source::record(&reading.target),
-                kind: ItemKind::Text { text },
-            })],
+        stream.item(ReadItem {
+            source: Source::record(&reading.target),
+            kind: ItemKind::Text { text },
         })?;
     }
     let mut blobs = if request.delivery == ReadDelivery::Bundle {
@@ -1653,10 +1593,15 @@ fn rows_stream(
         },
         &mut RowKeys::default(),
         &mut footer,
-        &mut |record, _, _, attachments| {
-            stream.record(record)?;
-            if let Some(blobs) = &mut blobs {
-                blobs.record(record, attachments, &mut stream, &check)?;
+        &mut |part| {
+            match part {
+                Emission::Item(_, _, item) => stream.item(item)?,
+                Emission::Record(record, attachments) => {
+                    stream.record(record)?;
+                    if let Some(blobs) = &mut blobs {
+                        blobs.record(record, attachments, &mut stream, &check)?;
+                    }
+                }
             }
             Ok(true)
         },

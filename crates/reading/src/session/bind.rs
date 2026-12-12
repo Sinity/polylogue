@@ -269,7 +269,6 @@ pub(super) fn seen_marks(
     composed: &ComposedSession,
     request: &ReadRequest,
     kept: &[PageEntry],
-    unfinished: Option<&EntryKey>,
     positions: &polylogue_model::ReadPosition,
 ) -> Result<Vec<polylogue_model::user::SeenMark>, Error> {
     let options = &request.options;
@@ -296,9 +295,6 @@ pub(super) fn seen_marks(
                 &bound.session
             };
             if marked.contains(owner) {
-                continue;
-            }
-            if unfinished.is_some_and(|key| *key == entry.entry.key) {
                 continue;
             }
             let EntryKey::Message { message, block } = &entry.entry.key else {
