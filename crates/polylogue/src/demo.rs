@@ -5,6 +5,7 @@ mod files;
 
 use crate::commands::{self, Command};
 use crate::daemon::service;
+use command_surface::RunnableRequest;
 use polylogue_engine::Config;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -18,8 +19,8 @@ const RESUME: &str = "claude-code:7f3a2c10-0004-4000-8000-000000000004";
 
 #[derive(Serialize)]
 struct TourStep {
-    title: String,
-    description: String,
+    title: &'static str,
+    description: &'static str,
     command: String,
     command_line: String,
     arguments: Value,
@@ -137,124 +138,57 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
             return Err(failure.into());
         }
     }
-    let invoke = |command: &str, arguments: Value| -> Result<Value, String> {
-        let declaration =
-            commands::command(command).ok_or_else(|| format!("no command {command}"))?;
+    let invoke = |request: &RunnableRequest| -> Result<Value, String> {
         let mut caller = crate::operation::Caller::local(
             command_surface::Via::Cli,
             runtime.daemon.archive.stop().child(),
         );
         caller.cwd = Some(directory.clone());
-        let request = command_surface::RunnableRequest::new(
-            declaration.name,
-            arguments,
-            polylogue_store::user_writes::new_request_id(),
-        );
         let (_, answer) =
-            crate::daemon::handler::answer_collected(&runtime.daemon, &request, &caller);
+            crate::daemon::handler::answer_collected(&runtime.daemon, request, &caller);
         crate::protocol::into_value(answer).map_err(|failure| {
             format!(
-                "{command}: {}: {}",
+                "{}: {}: {}",
+                request.operation,
                 failure.code.as_deref().unwrap_or_default(),
                 failure.message
             )
         })
     };
-    invoke(
+    invoke(&RunnableRequest::new(
         "import",
         json!({"paths": [
             "home/exports/chatgpt/conversations.json",
             "home/exports/claude-ai/conversations.json",
             "home/exports/polylogue/delivery.jsonl",
         ]}),
-    )?;
+        polylogue_store::user_writes::new_request_id(),
+    ))?;
     let preparation_seconds = preparing.elapsed().as_secs_f64();
     let mut steps = Vec::new();
-    let mut step =
-        |title: &str, description: &str, command: &str, arguments: Value| -> Result<(), String> {
-            let started = Instant::now();
-            let result = invoke(command, arguments.clone())?;
-            let seconds = started.elapsed().as_secs_f64();
-            let declaration = commands::command(command).ok_or("missing command")?;
-            let text = commands::declarations()
-                .render_text(
-                    declaration.name,
-                    &command_surface::Answer::ok(result.clone()),
-                    command_surface::TextStyle::Plain,
-                )
-                .map_err(|failure| failure.message)?;
-            steps.push(TourStep {
-                title: title.into(),
-                description: description.into(),
-                command: command.into(),
-                command_line: command_line(declaration, &arguments),
-                arguments,
-                result,
-                seconds,
-                text,
-            });
-            Ok(())
-        };
-    step(
-        "Find the date decision",
-        "Search human messages for chrono. Morrow has two matches: the parser decision and a README request.",
-        "rows",
-        json!({"selection": "messages where written_by:human chrono"}),
-    )?;
-    step(
-        "Read the parser session",
-        "Read the session around the decision, including the assistant's account of its work.",
-        "rows",
-        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "read", "format": "markdown"}]}),
-    )?;
-    step(
-        "Check recorded tool failures",
-        "Structured outcomes record two failures: cargo test exited 101 and cargo clippy exited 1. An assistant's claim is prose; the outcome comes from the tool result.",
-        "rows",
-        json!({"selection": "tool_calls where outcome:error"}),
-    )?;
-    step(
-        "Follow parent and child work",
-        "The parser session has a subagent and a later continuation. Include every session kind when following its children.",
-        "rows",
-        json!({"selection": format!("sessions where kind:* parent:{PARSER}")}),
-    )?;
-    step(
-        "Read the continuation with its parents",
-        "Inherited messages appear with the continuation when requested.",
-        "rows",
-        json!({"selection": format!("session:{RESUME}"), "steps": [{"verb": "read", "show": ["inherited"], "format": "markdown"}]}),
-    )?;
-    step(
-        "Keep unknown costs visible",
-        "Four top-level sessions have unknown total cost, including both Codex sessions. Recorded token observations alone do not establish complete costs.",
-        "rows",
-        json!({"selection": "sessions where cost:unknown"}),
-    )?;
-    step(
-        "Inspect usage",
-        "Usage and cost come from the current catalog. The historical example price table is a separate illustration; unknown figures stay unknown.",
-        "rows",
-        json!({"selection": "sessions where kind:* | measure usage"}),
-    )?;
-    step(
-        "Add a decision note",
-        "Write a note only in this tour's archive.",
-        "rows",
-        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "note", "as": "decision", "text": "Use chrono for date parsing."}]}),
-    )?;
-    step(
-        "Read the note",
-        "Notes can be retrieved independently of the conversation.",
-        "rows",
-        json!({"selection":format!("annotations where about:\"session:{PARSER}\"")}),
-    )?;
-    step(
-        "Prepare takeover context",
-        "Takeover carries the session's prompts and last answer for the next reader. It names the annotation without quoting it, because another author wrote it and the operator has not accepted it; the previous step still reads it.",
-        "rows",
-        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "brief"}]}),
-    )?;
+    for (title, description, request) in walkthrough() {
+        let started = Instant::now();
+        let result = invoke(&request)?;
+        let seconds = started.elapsed().as_secs_f64();
+        let command_line = crate::protocol::person_line(&request);
+        let text = commands::declarations()
+            .render_text(
+                &request.operation,
+                &command_surface::Answer::ok(result.clone()),
+                command_surface::TextStyle::Plain,
+            )
+            .map_err(|failure| failure.message)?;
+        steps.push(TourStep {
+            title,
+            description,
+            command: request.operation,
+            command_line,
+            arguments: request.arguments,
+            result,
+            seconds,
+            text,
+        });
+    }
     let first_query_seconds = steps.first().ok_or("tour has no steps")?.seconds;
     let mut transcript = format!(
         "# Morrow tour\n\nSynthetic work on a date parser. Preparation: {preparation_seconds:.3}s. First query: {first_query_seconds:.3}s.\n\n"
@@ -278,73 +212,69 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     })
 }
 
-fn command_line(command: &Command, arguments: &Value) -> String {
-    let mut words = vec!["polylogue".to_owned()];
-    let declarations = commands::declarations();
-    if command.name == "rows" {
-        if let Some(selection) = arguments["selection"].as_str() {
-            words.push(polylogue_render::shell_quote(selection));
-        }
-        if let Some(steps) = arguments["steps"].as_array() {
-            let declared = declarations
-                .steps("rows", "steps")
-                .expect("rows declares steps");
-            for step in steps {
-                let verb = step["verb"].as_str().expect("a tour step has a verb");
-                words.push(verb.to_owned());
-                let spec = declared
-                    .verbs()
-                    .iter()
-                    .find(|spec| spec.verb() == verb)
-                    .expect("a tour verb is declared");
-                append_arguments(&mut words, step, spec.arguments());
-            }
-        }
-    } else {
-        words.push(command.name.to_owned());
-        let declared = declarations
-            .spec_named(command.name)
-            .expect("a tour command is declared");
-        append_arguments(&mut words, arguments, &declared.arguments);
-    }
-    words.join(" ")
+fn walkthrough() -> impl Iterator<Item = (&'static str, &'static str, RunnableRequest)> {
+    [
+        (
+        "Find the date decision",
+        "Search human messages for chrono. Morrow has two matches: the parser decision and a README request.",
+        json!({"selection": "messages where written_by:human chrono"}),
+        ),
+        (
+        "Read the parser session",
+        "Read the session around the decision, including the assistant's account of its work.",
+        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "read", "format": "markdown"}]}),
+        ),
+        (
+        "Check recorded tool failures",
+        "Structured outcomes record two failures: cargo test exited 101 and cargo clippy exited 1. An assistant's claim is prose; the outcome comes from the tool result.",
+        json!({"selection": "tool_calls where outcome:error"}),
+        ),
+        (
+        "Follow parent and child work",
+        "The parser session has a subagent and a later continuation. Include every session kind when following its children.",
+        json!({"selection": format!("sessions where kind:* parent:{PARSER}")}),
+        ),
+        (
+        "Read the continuation with its parents",
+        "Inherited messages appear with the continuation when requested.",
+        json!({"selection": format!("session:{RESUME}"), "steps": [{"verb": "read", "show": ["inherited"], "format": "markdown"}]}),
+        ),
+        (
+        "Keep unknown costs visible",
+        "Four top-level sessions have unknown total cost, including both Codex sessions. Recorded token observations alone do not establish complete costs.",
+        json!({"selection": "sessions where cost:unknown"}),
+        ),
+        (
+        "Inspect usage",
+        "Usage and cost come from the current catalog. The historical example price table is a separate illustration; unknown figures stay unknown.",
+        json!({"selection": "sessions where kind:* | measure usage"}),
+        ),
+        (
+        "Add a decision note",
+        "Write a note only in this tour's archive.",
+        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "note", "as": "decision", "text": "Use chrono for date parsing."}]}),
+        ),
+        (
+        "Read the note",
+        "Notes can be retrieved independently of the conversation.",
+        json!({"selection":format!("annotations where about:\"session:{PARSER}\"")}),
+        ),
+        (
+        "Prepare takeover context",
+        "Takeover carries the session's prompts and last answer for the next reader. It names the annotation without quoting it, because another author wrote it and the operator has not accepted it; the previous step still reads it.",
+        json!({"selection": format!("session:{PARSER}"), "steps": [{"verb": "brief"}]}),
+        ),
+    ]
+    .into_iter()
+    .map(|(title, description, arguments)| {
+        let request = RunnableRequest::new(
+            "rows",
+            arguments,
+            polylogue_store::user_writes::new_request_id(),
+        );
+        (title, description, request)
+    })
 }
 
-/// An argument value as the command line writes it.
-fn scalar_text(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_owned)
-}
-
-fn append_arguments(
-    words: &mut Vec<String>,
-    arguments: &Value,
-    declared: &[command_surface::ArgumentSpec],
-) {
-    let quote = polylogue_render::shell_quote;
-    for arg in declared.iter().filter(|arg| !arg.calling_process) {
-        let Some(value) = arguments.get(&arg.name) else {
-            continue;
-        };
-        if value.is_null() || value == false {
-            continue;
-        }
-        if !matches!(
-            arg.form,
-            command_surface::ArgumentForm::Positional
-                | command_surface::ArgumentForm::Words
-                | command_surface::ArgumentForm::Rest
-        ) {
-            words.push(format!("--{}", arg.name.replace('_', "-")));
-        }
-        if value == true {
-            continue;
-        }
-        if let Some(values) = value.as_array() {
-            words.extend(values.iter().map(|v| quote(&scalar_text(v))));
-        } else {
-            words.push(quote(&scalar_text(value)));
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

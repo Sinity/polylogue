@@ -29,34 +29,20 @@ fn demo_steps_run_through_rows() {
     let steps = tour["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 10);
     for (index, step) in steps.iter().enumerate() {
-        if index != 6 {
-            assert_eq!(step["command"], "rows", "step {index}");
-            assert!(step["arguments"]["selection"].is_string(), "step {index}");
-            if let Some(reports) = step["result"]["reply"]["steps"].as_array() {
-                for report in reports {
-                    assert_eq!(
-                        report["outcome"]["status"], "done",
-                        "step {index}: {report}"
-                    );
-                }
+        assert_eq!(step["command"], "rows", "step {index}");
+        assert!(step["arguments"]["selection"].is_string(), "step {index}");
+        if let Some(reports) = step["result"]["reply"]["steps"].as_array() {
+            for report in reports {
+                assert_eq!(
+                    report["outcome"]["status"], "done",
+                    "step {index}: {report}"
+                );
             }
         }
     }
     assert_eq!(
-        steps[0]["command_line"],
-        "polylogue 'messages where written_by:human chrono'"
-    );
-    assert_eq!(
-        steps[1]["command_line"],
-        "polylogue session:claude-code:7f3a2c10-0002-4000-8000-000000000002 read --format markdown"
-    );
-    assert_eq!(
-        steps[7]["command_line"],
-        "polylogue session:claude-code:7f3a2c10-0002-4000-8000-000000000002 note 'Use chrono for date parsing.' --as decision"
-    );
-    assert_eq!(
-        steps[9]["command_line"],
-        "polylogue session:claude-code:7f3a2c10-0002-4000-8000-000000000002 brief"
+        steps[4]["arguments"]["steps"],
+        serde_json::json!([{"verb": "read", "show": ["inherited"], "format": "markdown"}])
     );
     assert_eq!(tour["first_query_seconds"], steps[0]["seconds"]);
     // Preparation imports the bundled exports, so it takes measurable time, and
@@ -148,7 +134,10 @@ fn demo_steps_run_through_rows() {
         .collect();
     assert_eq!(unknown, expected_unknown);
     let notes = steps[8]["result"]["reply"]["rows"].as_array().unwrap();
+    let session = "session:claude-code:7f3a2c10-0002-4000-8000-000000000002";
     assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["about"], session);
+    assert_eq!(notes[0]["kind"], "decision");
     assert_eq!(notes[0]["value"], "Use chrono for date parsing.");
     // A takeover names an annotation by another author that the operator has
     // not accepted, without quoting it (docs/agents.md, Brief).
@@ -156,7 +145,6 @@ fn demo_steps_run_through_rows() {
         ["text"]
         .as_str()
         .unwrap();
-    let session = "session:claude-code:7f3a2c10-0002-4000-8000-000000000002";
     let pointer = format!(
         "Annotations by other authors, not yet accepted: 1; list them with `polylogue 'annotations where NOT author:operator judged:unknown about:\"{session}\"'`."
     );
@@ -173,8 +161,8 @@ fn demo_steps_run_through_rows() {
         "{takeover}"
     );
     assert_eq!(
-        std::fs::read_to_string(directory.join("transcript.md")).unwrap(),
-        tour["transcript"].as_str().unwrap()
+        std::fs::read(directory.join("transcript.md")).unwrap(),
+        tour["transcript"].as_str().unwrap().as_bytes()
     );
     // Bundled collected files must exactly match Testkit's Main layout.
     let main = polylogue_testkit::Morrow::lay_out(polylogue_testkit::MorrowSet::Main);
@@ -225,13 +213,26 @@ fn demo_steps_run_through_rows() {
     assert_eq!(status["store"]["inputs"], before.inputs);
     assert_eq!(status["store"]["revisions"], before.revisions);
     assert_eq!(status["store"]["stored_bytes"], before.stored_bytes);
-    let output = super::cli::cli(&env, &["--json", "tool_calls where outcome:error"]);
-    assert!(output.status.success(), "{output:?}");
-    let restarted: command_surface::Answer<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        crate::cli::listing(restarted.value().expect("query succeeded").clone())["rows"],
-        steps[2]["result"]["reply"]["rows"]
-    );
+    // Run the displayed queries against the restarted daemon through the
+    // declared alias, including the quoted reference in the annotation query.
+    for step in [&steps[2], &steps[8]] {
+        let line = step["command_line"].as_str().unwrap();
+        let script = format!("polylogue() {{ \"$POLYLOGUE_TEST_BINARY\" --json \"$@\"; }}\n{line}");
+        let mut shell = std::process::Command::new("sh");
+        env.environment(&mut shell);
+        let output = shell
+            .env("POLYLOGUE_TEST_BINARY", crate::BIN)
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{line}: {output:?}");
+        let restarted: command_surface::Answer<Value> =
+            serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            crate::cli::listing(restarted.value().expect("query succeeded").clone())["rows"],
+            step["result"]["reply"]["rows"]
+        );
+    }
     drop(daemon);
     let marker = directory.join("keep.txt");
     std::fs::write(&marker, "keep this file").unwrap();
