@@ -367,10 +367,8 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
             continue;
         }
         let record = header(&annotation);
-        check_revision_links(conn, &record)?;
-        pages::check_arriving(conn, &annotation)?;
         let slots = slots_of(conn, &annotation)?;
-        insert(conn, &annotation, &slots, counter)?;
+        insert(conn, &annotation, &record, &slots, counter)?;
         written.push(record);
     }
     let mut stored = StoredLinks::new(conn)?;
@@ -386,10 +384,23 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
 /// import. Walking those links checks whether a new base closes a cycle.
 fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<()> {
     use rusqlite::OptionalExtension as _;
-    let kind_mismatch = || polylogue_model::Reason::RevisionChangesKind {};
+    let wrong_family =
+        |child: &Revision, target: &str, root: &str| polylogue_model::Reason::BadAnnotation {
+            problem: format!(
+                "revision {} names base {target} stored in family {root}",
+                reference(child)
+            ),
+        };
+    let arriving = Revision::new(&record.root, &record.rev);
     let mut identity =
         conn.prepare_cached("SELECT root,kind FROM authored.annotation WHERE id=?1")?;
     for base in &record.revises {
+        if base.rev == record.rev {
+            return Err(polylogue_model::Reason::BadAnnotation {
+                problem: format!("revision links form a cycle at {}", reference(&arriving)),
+            }
+            .into());
+        }
         let Some((root, kind)) = identity
             .query_row([&base.rev], |row| <(String, String)>::try_from(row))
             .optional()?
@@ -397,32 +408,38 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
             continue;
         };
         if root != base.root {
-            return Err(polylogue_model::Reason::BadAnnotation {
-                problem: format!(
-                    "revision {} names base {} stored in family {}",
-                    exact(&record.root, &record.rev),
-                    reference(base),
-                    root,
-                ),
-            }
-            .into());
+            return Err(wrong_family(&arriving, &reference(base).to_string(), &root).into());
         }
         if kind != record.kind {
-            return Err(kind_mismatch().into());
+            return Err(polylogue_model::Reason::RevisionChangesKind {}.into());
         }
     }
-    let arriving = Revision::new(&record.root, &record.rev);
-    let mut links = StoredLinks::new(conn)?;
-    let mut pending = links.revisers(&arriving)?;
-    for child in &pending {
-        let (_, kind) =
-            identity.query_row([&child.rev], |row| <(String, String)>::try_from(row))?;
-        if kind != record.kind {
-            return Err(kind_mismatch().into());
+    // In an exact annotation reference the root escapes '@'. The first
+    // separator and everything after it identify the edition, including any
+    // further '@' in the ID. Compare the complete reference for its family.
+    let target = reference(&arriving).to_string();
+    let mut incoming = conn.prepare_cached(
+        "SELECT a.root,a.id,a.kind,l.ref FROM authored.annotation_link l
+         JOIN authored.annotation a ON a.id=l.annotation
+         WHERE l.role='revises'
+           AND substr(CAST(l.ref AS BLOB),instr(CAST(l.ref AS BLOB),x'40'))
+             = substr(CAST(?1 AS BLOB),instr(CAST(?1 AS BLOB),x'40'))",
+    )?;
+    let mut pending = Vec::new();
+    let mut rows = incoming.query([&target])?;
+    while let Some(row) = rows.next()? {
+        let (root, id, kind, claimed) = <(String, String, String, String)>::try_from(row)?;
+        let child = Revision::new(root, id);
+        if claimed != target {
+            return Err(wrong_family(&child, &claimed, &record.root).into());
         }
+        if kind != record.kind {
+            return Err(polylogue_model::Reason::RevisionChangesKind {}.into());
+        }
+        pending.push(child);
     }
     if !record.revises.is_empty() {
-        pending.push(arriving.clone());
+        let mut links = StoredLinks::new(conn)?;
         let mut visited = BTreeSet::from([arriving]);
         while let Some(child) = pending.pop() {
             if record.revises.contains(&child) {
@@ -440,12 +457,15 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
 }
 
 /// Inserts one fact, its links and its slots; the caller recomputes current revisions.
-pub(crate) fn insert(
+fn insert(
     conn: &Connection,
     annotation: &AnnotationFact,
+    record: &authored::Header,
     slots: &[UniqueSlot],
     counter: i64,
 ) -> Result<()> {
+    check_revision_links(conn, record)?;
+    pages::check_arriving(conn, annotation)?;
     conn.execute("INSERT INTO authored.annotation(id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![
         annotation.id, annotation.root, annotation.kind.as_str(), annotation.key,
         annotation.value.as_ref().map(serde_json::to_string).transpose()?,

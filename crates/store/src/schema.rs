@@ -127,6 +127,12 @@ CREATE TABLE line_step_receipt (
   PRIMARY KEY(line, ordinal)
 ) STRICT, WITHOUT ROWID;",
         crate::archive::commit_identity::SCHEMA,
+        // Revises targets are exact canonical annotation references. Index
+        // the encoded edition alone so a wrong family cannot hide a link
+        // when its base arrives later. BLOB operations preserve embedded NULs.
+        "CREATE INDEX annotation_link_base ON annotation_link(
+  substr(CAST(ref AS BLOB),instr(CAST(ref AS BLOB),x'40'))
+) WHERE role='revises';",
     ],
     conversions: &[Conversion {
         format: 3,

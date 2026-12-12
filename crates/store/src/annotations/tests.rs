@@ -181,6 +181,79 @@ fn restore_checks_the_kind_of_a_base_that_arrives_after_its_revision() {
 }
 
 #[test]
+fn either_endpoint_can_expose_a_wrong_base_family() {
+    // Only the first unescaped '@' separates root and edition. Neither
+    // extra separators nor a matching suffix can stand in for an edition.
+    let root = "base@family#%40";
+    let id = "edition@part#%23";
+    let target = exact(root, id).to_string();
+    let child = annotation(
+        "merged",
+        "child",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, &target)],
+    );
+    let other = annotation("elsewhere", id, AnnotationKind::Note, &[]);
+    for child_first in [false, true] {
+        let fixture = crate::fixture::writer::WriterArchive::new();
+        let writer = fixture.writer.archive();
+        let (first, second) = if child_first {
+            (&child, &other)
+        } else {
+            (&other, &child)
+        };
+        writer.restore_annotation(first.clone(), None).unwrap();
+        let refused = writer.restore_annotation(second.clone(), None);
+        assert!(
+            matches!(
+                &refused,
+                Err(StoreError::Refused(polylogue_model::Reason::BadAnnotation { problem }))
+                    if problem.contains("stored in family elsewhere")
+            ),
+            "{refused:?}"
+        );
+        // A refusal binds neither the ID nor its links. Cross-family merges
+        // are fine when the child's reference names the actual family.
+        let corrected = if child_first {
+            writer
+                .restore_annotation(
+                    annotation("another", "part#%23", AnnotationKind::Claim, &[]),
+                    None,
+                )
+                .unwrap();
+            annotation(root, id, AnnotationKind::Note, &[])
+        } else {
+            annotation(
+                "merged",
+                "child",
+                AnnotationKind::Note,
+                &[(LinkRole::Revises, &other.reference().to_string())],
+            )
+        };
+        writer.restore_annotation(corrected, None).unwrap();
+        writer.restore_annotation(first.clone(), None).unwrap();
+    }
+}
+
+#[test]
+fn a_revision_cannot_name_itself_under_a_different_root() {
+    let conn = archive();
+    let fact = annotation(
+        "here",
+        "same",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:elsewhere@same")],
+    );
+    assert!(matches!(
+        apply(&conn, &[fact], 1),
+        Err(StoreError::Refused(
+            polylogue_model::Reason::BadAnnotation { .. }
+        ))
+    ));
+    assert!(get(&conn, "same").unwrap().is_none());
+}
+
+#[test]
 fn restore_refuses_the_link_that_would_close_a_revision_cycle() {
     use polylogue_model::Reason;
     let fixture = crate::fixture::writer::WriterArchive::new();

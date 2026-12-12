@@ -492,7 +492,6 @@ fn accept(
         {
             return Err(StoreError::Conflict(header.rev.clone()));
         }
-        check_revision_links(conn, header)?;
         let mut links = Vec::with_capacity(statement.links.len() + header.revises.len());
         for link in statement
             .links
@@ -542,8 +541,7 @@ fn accept(
             links,
             request,
         ))?;
-        pages::check_arriving(conn, &fact)?;
-        insert(conn, &fact, &record.slots, counter)?;
+        insert(conn, &fact, header, &record.slots, counter)?;
         facts.push(fact);
         dirty.extend(planned.affected_roots.iter().cloned());
         affected.extend(planned.affected_roots);
