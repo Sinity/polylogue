@@ -836,6 +836,9 @@ exclusions. Make recent sessions readable within the first minutes,
 measure foreground latency and verify that new arrivals remain
 safe and catch up. Report the live tail separately from the frozen population.
 
+The former ten-minute full-convergence target is obsolete. Keep earlier
+measured durations with their original workloads and timing boundaries.
+
 Compare matched representative inputs before a costly full run. Report
 absolute times and coverage for each sample. A sample or a rate projection
 cannot establish a full-population time. Use throughput, including the
