@@ -2017,3 +2017,73 @@ fn the_copy_sequences_give_the_same_rows_in_pages_of_one_and_two_events() {
         an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last();
     }
 }
+
+/// A new parser can find a later activity time elsewhere in the same
+/// export without changing the message it shares with another export.
+#[test]
+fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
+    let export = |input: &str, activity, version: &str| {
+        let mut read = batch(
+            input,
+            Route::Export,
+            0,
+            vec![row(5, text_message("shared", "s", Role::User, input, None))],
+            &["s"],
+        );
+        read.input.id = BlobHash::of(&bytes(input, 0)).to_string();
+        read.observation.as_mut().unwrap().seen_at_ms = 1000;
+        let mut item = read.parse.remove(0);
+        item.parse_version = version.into();
+        read.parse = delivered(item);
+        for part in &mut read.parse {
+            part.export_newest_at = activity;
+        }
+        read
+    };
+    let w = test_archive();
+    let a = w
+        .store_reading(
+            export("first", Some(100), "synthetic=1"),
+            Some(&bytes("first", 0)),
+        )
+        .unwrap();
+    w.store_reading(
+        export("second", Some(200), "synthetic=1"),
+        Some(&bytes("second", 0)),
+    )
+    .unwrap();
+    let check = |w: &TestArchive, expected: &str| {
+        flushed(w);
+        assert_eq!(texts(w, "s"), [expected]);
+        assert_eq!(
+            query(
+                w,
+                "SELECT k.id FROM message m JOIN input_key k ON k.pk=m.input_pk"
+            ),
+            [json!({"id":BlobHash::of(&bytes(expected, 0)).to_string()})]
+        );
+    };
+    check(&w, "second");
+    for (version, activity, winner) in [
+        ("synthetic=2", Some(300), "first"),
+        ("synthetic=3", None, "second"),
+    ] {
+        let first = export("first", activity, version);
+        let mut changed = first.clone();
+        changed.observation = None;
+        changed.change = Change::Reparse { chain: a.chain };
+        w.store_reading(changed, None).unwrap();
+        let fresh = test_archive();
+        fresh
+            .store_reading(
+                export("second", Some(200), "synthetic=1"),
+                Some(&bytes("second", 0)),
+            )
+            .unwrap();
+        fresh
+            .store_reading(first, Some(&bytes("first", 0)))
+            .unwrap();
+        check(&fresh, winner);
+        check(&w, winner);
+    }
+}

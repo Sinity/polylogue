@@ -251,17 +251,14 @@ pub(crate) fn start_replacement(
     chain: i64,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if let std::collections::btree_map::Entry::Vacant(first) =
-        touched.replaced.entry((input_pk, chain))
-    {
+    if !touched.replaced.contains_key(&(input_pk, chain)) {
         // A chain that has stated nothing has no parse to replace: what
         // its first parse states is appended.
         if !super::statements::states_anything(tx, input_pk, chain)? {
             return Ok(());
         }
-        let prior = super::statements::ReplacedChain::start(tx, changes, input_pk, chain)?;
-        touched.capture_counts_changed |= prior.named.has_capture_counts();
-        first.insert(prior);
+        let prior = super::statements::ReplacedChain::start(tx, changes, input_pk, chain, touched)?;
+        touched.replaced.insert((input_pk, chain), prior);
     }
     for declared in super::statements::TABLES
         .iter()
@@ -277,7 +274,6 @@ pub(crate) fn start_replacement(
 /// including sessions and names the new parse no longer mentions.
 pub(super) fn finish_replacement(
     tx: &Connection,
-    changes: &crate::change_summary::ChangeSummary,
     (input_pk, chain): (i64, i64),
     prior: super::statements::ReplacedChain,
     earlier: Option<&ChangedNames>,
@@ -292,16 +288,7 @@ pub(super) fn finish_replacement(
         touched,
     )?;
     super::session_rows::withdraw_unrestated_events(tx, input_pk, chain, &prior.rows, touched)?;
-    if super::statements::stated_outside_rows(tx, input_pk, chain)? != prior.outside_rows {
-        prior.named.changed(tx, touched)?;
-        super::statements::Named::read(
-            tx,
-            changes,
-            super::statements::Scope::ReplacedChain(input_pk, chain),
-        )?
-        .changed(tx, touched)?;
-    }
-    Ok(())
+    prior.finish(tx, input_pk, chain, touched)
 }
 
 /// A copy's name gained or lost a recording session: the copy and every
@@ -373,7 +360,7 @@ pub(crate) fn write(
             .execute(params![chain.input_pk,chain.chain,parent,child,member.message.to_string(),source.input,source.chain,source.parse_version,member.position[0].to_string(),member.position[1].to_string(),chain.committed])?;
         write_prefix_copy(tx, chain, &parent, &child, true, touched)?;
         // A membership observation can arrive after both conversations.
-        // Replacement already compares the entire prefix, including losses.
+        // Replacement compares old and new membership after its last part.
         if member.message.origin().as_str() == "chatgpt"
             && !touched
                 .replaced
@@ -552,7 +539,7 @@ fn write_sessions(
                 )?
                 .execute(params![chain.input_pk, chain.chain, id, alias])?;
             }
-            // A parse being replaced is compared whole when it ends
+            // A replacement compares the final aliases when it ends
             // ([`finish_replacement`]).
             if !replacing {
                 for alias in before.symmetric_difference(&after) {
@@ -564,11 +551,9 @@ fn write_sessions(
         // and a ChatGPT conversation's intrinsic start for shared ownership.
         // A later header can change those facts without stating a message.
         if !replacing
-            && stored.as_ref().is_none_or(|old| {
-                old.kind != merged.kind
-                    || (id.starts_with("chatgpt:")
-                        && intrinsic_start(old) != intrinsic_start(&merged))
-            })
+            && stored
+                .as_ref()
+                .is_none_or(|old| super::statements::rank(old) != super::statements::rank(&merged))
             && tx.exists(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
                 [super::identity::Identities::new(tx).session(&id)?],

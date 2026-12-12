@@ -399,3 +399,87 @@ fn overlapping_writer_cost() {
     }
     crate::timing::set_workers_enabled(false);
 }
+
+#[test]
+fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
+    let width = 64;
+    let mut w = test_archive();
+    let transcript = batch(
+        "transcript",
+        Route::Live,
+        0,
+        (0..width)
+            .map(|i| {
+                row(
+                    0,
+                    text_message(
+                        &format!("line-{i}"),
+                        "s",
+                        Role::User,
+                        &format!("albatross {i}"),
+                        None,
+                    ),
+                )
+            })
+            .collect(),
+        &["s"],
+    );
+    let mut header = batch("header", Route::Recorded, 0, vec![], &["s"]);
+    header.parse[0].output.sessions[0].cwd = vec!["/before".into()];
+    w.store_reading(transcript, Some(&SOURCE_RECORD)).unwrap();
+    let stored = w.store_reading(header.clone(), Some(&[b'h'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let expected = pool.reader().unwrap().messages(&sid("s"), false).unwrap();
+    assert_eq!(expected.len(), width);
+    let path = "/after";
+    let mut step = header.parse[0].clone();
+    step.output.sessions[0].cwd = vec![path.into()];
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut step).unwrap();
+    let before = record();
+    w.writer
+        .replace_chain(
+            header.input.clone(),
+            stored.chain,
+            header.length,
+            replacement,
+        )
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let after = record();
+    assert_eq!(after.composed_messages, before.composed_messages);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    assert_eq!(after.fold_rows, before.fold_rows);
+    let r = pool.reader().unwrap();
+    let headers = r
+        .query(
+            "SELECT cwd,message_count FROM session WHERE id='claude-code:s'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        headers,
+        [serde_json::json!({"cwd":path,"message_count":width})]
+    );
+    drop(r);
+    drop(pool);
+    w.writer.stop();
+    w.writer = Writer::start(&w.archive).unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    assert_eq!(r.messages(&sid("s"), false).unwrap(), expected);
+    let found = r
+        .query(
+            &format!(
+                "SELECT count(*) AS n FROM ({})",
+                crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'albatross'")
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(found[0]["n"], width);
+}
