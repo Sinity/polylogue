@@ -263,3 +263,146 @@ fn typed_order_in_global_prefix_and_path_fallback() {
             .is_empty()
     );
 }
+
+#[test]
+fn live_uses_recorded_directories_visibility_and_clock_but_recent_uses_latest() {
+    let mut f = WriterArchive::new();
+    for id in [
+        "codex-database:y",
+        "codex:x",
+        "test:hidden",
+        "test:moved",
+        "test:self",
+    ] {
+        let mut session = Session::new(SessionId::parse(id).unwrap(), SessionKind::Main);
+        session.offer_cwd("/work/d5/src");
+        if id == "test:moved" {
+            session.offer_cwd("/else");
+            session.repo = Some("else".into());
+        }
+        f.write_session(
+            session,
+            vec![message_in(
+                id,
+                &format!("{id}:p"),
+                Role::User,
+                NOW - 1_000,
+                vec![Block::Text {
+                    text: "prompt".into(),
+                }],
+            )],
+        );
+        let at = if id == "test:moved" { NOW } else { NOW - 500 };
+        hook(
+            &mut f,
+            id,
+            "hook_pre_tool_use",
+            at,
+            serde_json::json!({"tool_name":"Read"}),
+        );
+    }
+    f.note("hidden", None, None, "session:test:hidden");
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let dirs = ["/work/d5".into()];
+    let peers = reader.live_under(&dirs, Some("test:self"), NOW).unwrap();
+    assert_eq!(
+        peers
+            .iter()
+            .map(|p| p.session.session.id.to_string())
+            .collect::<Vec<_>>(),
+        ["test:moved", "codex:x", "codex-database:y"]
+    );
+    assert!(
+        reader
+            .live_under(&dirs, None, NOW + polylogue_model::live::LIVE_WINDOW_MS + 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!reader.repo_under("/work/d5", "else").unwrap());
+    assert_eq!(reader.count_under(&dirs).unwrap(), 4);
+    assert_eq!(
+        ids(reader
+            .sessions_under(&dirs, Some("test:self"), None)
+            .unwrap()),
+        ["codex:x", "codex-database:y", "test:hidden"]
+    );
+}
+
+#[test]
+#[ignore = "builds 20,000 tied sessions for native cold-reader comparison"]
+fn directory_recency_cold_workload() {
+    use crate::{ConnectionClass, ReadPool, read::limit::ReadLimit};
+    use std::time::{Duration, Instant};
+    let mut f = WriterArchive::new();
+    let mut sessions = Vec::with_capacity(20_000);
+    for origin in ["codex-database", "codex"] {
+        for n in 0..10_000 {
+            let id = format!("{origin}:{n:05}");
+            let mut session = Session::new(SessionId::parse(&id).unwrap(), SessionKind::Main);
+            session.offer_cwd(if n % 997 == 5 {
+                "/work/d5/src"
+            } else {
+                "/work/d50"
+            });
+            let mut prompt = message_in(
+                &id,
+                &format!("{id}:p"),
+                Role::User,
+                NOW,
+                vec![Block::Text {
+                    text: "prompt".into(),
+                }],
+            );
+            if n >= 9000 {
+                prompt.at = None;
+                prompt.at_quality = polylogue_model::TimeQuality::Unknown;
+                prompt.at_precision = None;
+            }
+            sessions.push((session, vec![prompt]));
+        }
+    }
+    f.write_many(sessions);
+    for (cwd, count) in [
+        ("/", 20_000),
+        ("/work", 20_000),
+        ("/work/d5", 22),
+        ("/work/d50", 19_978),
+        ("/absent", 0),
+    ] {
+        let pool = ReadPool::with_budget(&f.archive, 2, 128 << 20).unwrap();
+        let _ordinary = [pool.reader().unwrap(), pool.reader().unwrap()];
+        let limit = ReadLimit::new(Duration::from_millis(1500), Default::default());
+        let start = Instant::now();
+        let reader = pool.checkout(ConnectionClass::Interactive, &limit).unwrap();
+        reader.take_page_reads().unwrap();
+        let dirs = [cwd.to_owned()];
+        let first = reader.recent_ids(&dirs, 9).unwrap();
+        let elapsed = start.elapsed();
+        let pages = reader.take_page_reads().unwrap();
+        let steps = limit.sqlite_steps();
+        let total = reader.count_under(&dirs).unwrap();
+        assert_eq!(total, count);
+        let expected = (0..9000)
+            .filter(|n| match cwd {
+                "/absent" => false,
+                "/work/d5" => n % 997 == 5,
+                "/work/d50" => n % 997 != 5,
+                _ => true,
+            })
+            .take(9)
+            .map(|n| format!("codex:{n:05}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            first.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            expected
+        );
+        eprintln!(
+            "cwd={cwd} top9_us={} pages={pages} vm_steps={steps} count_us={} count_pages={} count_vm_steps={}",
+            elapsed.as_micros(),
+            (start.elapsed() - elapsed).as_micros(),
+            reader.take_page_reads().unwrap(),
+            limit.sqlite_steps() - steps
+        );
+    }
+}

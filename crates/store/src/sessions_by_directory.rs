@@ -270,6 +270,18 @@ impl Reader<'_> {
         exclude: Option<&str>,
         now: i64,
     ) -> Result<Vec<ScopedLiveSession>> {
+        // An unvisited directory must not initialize archive-wide live
+        // state on a cold pool. Include historical cwd in this proof too.
+        let ranges = bounds(dirs)?;
+        let recorded: bool = self.conn()?.prepare_cached(&format!(
+            "WITH {ROOTS} SELECT EXISTS(
+                SELECT 1 FROM roots CROSS JOIN session_directory d WHERE d.cwd=exact
+                UNION ALL
+                SELECT 1 FROM roots CROSS JOIN session_directory d WHERE d.cwd>=first AND d.cwd<end)"
+        ))?.query_row([&ranges], |row| row.get(0))?;
+        if !recorded {
+            return Ok(Vec::new());
+        }
         let candidates = self.running_candidates(now)?;
         let active = candidates.active_ids(now);
         if active.is_empty() {
@@ -281,11 +293,7 @@ impl Reader<'_> {
               AND EXISTS (SELECT 1 FROM session_directory d INDEXED BY session_directory_session
                 CROSS JOIN roots WHERE d.session_pk=s.pk AND (d.cwd=exact OR (d.cwd>=first AND d.cwd<end)))",
             columns(),crate::query::fields::hidden("s")))?;
-        let mut rows = stmt.query(params![
-            bounds(dirs)?,
-            serde_json::to_string(&active)?,
-            exclude
-        ])?;
+        let mut rows = stmt.query(params![ranges, serde_json::to_string(&active)?, exclude])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let session = metadata(row)?;

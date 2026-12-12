@@ -1,5 +1,5 @@
-//! Message and tool-call totals follow the same session change feed as the
-//! map of sessions by directory. Hidden notes are read separately from the pinned snapshot.
+//! Message and tool-call totals follow the session change feed.
+//! Hidden notes are read separately from the pinned snapshot.
 
 use super::Reader;
 use crate::{Result, StoreError};

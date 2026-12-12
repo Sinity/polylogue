@@ -8,6 +8,7 @@
 //! that repeats an earlier one's matching passage word for word is counted
 //! on the earlier one instead of shown.
 
+use super::{ByteBudget, EntryCounts, MAP_HEADING};
 use polylogue_model::Timestamp;
 use polylogue_model::text::{key, tokens};
 use polylogue_model::user::LeftOut;
@@ -480,37 +481,34 @@ pub(super) fn fit(
             entries.len() - people
         ),
     ];
-    let map = |whole: usize, shortened: usize, omitted: usize| {
-        format!(
-            "\nEntry map (whole / shortened / omitted):\n- matching messages: {whole} whole / {shortened} shortened / {omitted} omitted; expand: `{pull}`\n"
-        )
-    };
-    // The map is reserved at its longest.
-    let reserved = map(entries.len(), entries.len(), entries.len()).len()
+    let what = "matching messages";
+    let reserved = MAP_HEADING.len()
+        + EntryCounts::reserve(entries.len())
+            .line(what, pull, "")
+            .len()
         + headings[0].len()
         + headings[1].len()
         + notes.len();
-    let mut available = room.checked_sub(reserved)?;
+    let mut available = ByteBudget::new(room, reserved)?;
     // Half the room admits entries on their short form, in order, so the
     // list is wide; the other half lets the first of them grow, so the
     // brief has passages to answer from. What growth leaves admits further
     // entries.
     let mut shown: Vec<Option<(Shown, String, bool)>> = vec![None; entries.len()];
     let admit =
-        |shown: &mut [Option<(Shown, String, bool)>], available: &mut usize, keep: usize| {
+        |shown: &mut [Option<(Shown, String, bool)>], available: &mut ByteBudget, keep: usize| {
             for (entry, slot) in entries.iter().zip(shown.iter_mut()) {
                 if slot.is_some() {
                     continue;
                 }
                 let (text, whole) = render(entry, Shown::Short, words, zone);
-                if text.len() + keep > *available {
+                if !available.replace(0, text.len(), keep) {
                     break;
                 }
-                *available -= text.len();
                 *slot = Some((Shown::Short, text, whole));
             }
         };
-    let half = available / 2;
+    let half = available.left / 2;
     admit(&mut shown, &mut available, half);
     if shown.iter().all(Option::is_none) {
         admit(&mut shown, &mut available, 0);
@@ -528,9 +526,14 @@ pub(super) fn fit(
             let Some((at, text, whole)) = slot else {
                 continue;
             };
+            if level == Shown::Whole
+                && entry.candidate.passage.text.len() > text.len() + available.left
+                && !(entry.holds.is_empty() && entry.candidate.snippet.is_some())
+            {
+                continue;
+            }
             let (grown, grown_whole) = render(entry, level, words, zone);
-            if grown.len() <= text.len() + available {
-                available = available + text.len() - grown.len();
+            if available.replace(text.len(), grown.len(), 0) {
                 (*at, *text, *whole) = (level, grown, grown_whole);
             }
         }
@@ -543,11 +546,11 @@ pub(super) fn fit(
             refs.push(r);
         }
     };
-    let (mut whole, mut shortened, mut omitted) = (0, 0, 0);
+    let mut counts = EntryCounts::default();
     let mut section = None;
     for (entry, slot) in entries.iter().zip(shown) {
         let Some((level, text, is_whole)) = slot else {
-            omitted += 1;
+            counts.omitted += 1;
             continue;
         };
         let of = usize::from(!entry.by_a_person());
@@ -561,9 +564,9 @@ pub(super) fn fit(
         }
         out.push_str(&text);
         if is_whole {
-            whole += 1;
+            counts.whole += 1;
         } else {
-            shortened += 1;
+            counts.shortened += 1;
         }
         let c = &entry.candidate;
         push_ref(format!("session:{}", c.passage.session));
@@ -577,20 +580,10 @@ pub(super) fn fit(
     if section != Some(1) {
         out.push_str(notes);
     }
-    out.push_str(&map(whole, shortened, omitted));
+    out.push_str(MAP_HEADING);
+    out.push_str(&counts.line(what, pull, ""));
     let mut left_out = Vec::new();
-    if omitted > 0 {
-        left_out.push(LeftOut {
-            item: format!("{omitted} matching messages"),
-            reason: format!("budget {budget} tokens; expand: {pull}"),
-        });
-    }
-    if shortened > 0 {
-        left_out.push(LeftOut {
-            item: format!("{shortened} shortened matching messages"),
-            reason: format!("passages cut for budget {budget} tokens; expand: {pull}"),
-        });
-    }
+    counts.report(&mut left_out, what, budget, pull);
     Some(Fitted {
         text: out,
         refs,

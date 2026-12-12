@@ -436,9 +436,6 @@ pub struct Notice {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CacheSummary {
-    /// Whether the map of sessions by directory briefs answer from has been read since the
-    /// daemon started.
-    pub sessions_by_directory_loaded: bool,
     pub vectors: Option<Vectors>,
     pub vector_loads: u64,
     pub query_vectors_reused: u64,

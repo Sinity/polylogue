@@ -26,11 +26,7 @@ fn first_page(daemon: &Daemon) -> String {
 }
 
 fn resident(daemon: &Daemon) -> crate::protocol::status::Resident {
-    daemon
-        .warm
-        .summary(true)
-        .resident
-        .expect("a preparation ran")
+    daemon.warm.summary().resident.expect("a preparation ran")
 }
 
 #[test]

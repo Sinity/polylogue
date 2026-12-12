@@ -24,7 +24,7 @@ fn unread(
 
 /// Before a snapshot is read, status says since when: the daemon's start,
 /// or a built index's install; once read, it answers from the snapshot with
-/// the time it was read. Whether the map of sessions by directory is loaded is `cache`'s
+/// the time it was read.
 /// (docs/operations.md#status).
 #[test]
 fn status_says_what_it_answers_from() {
@@ -75,7 +75,6 @@ fn status_says_what_it_answers_from() {
         missing,
         &["figures not read yet since the new index was installed"]
     );
-    assert!(value.cache.sessions_by_directory_loaded);
 
     let before = polylogue_model::Timestamp::from(d.clock.now());
     d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
@@ -145,7 +144,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     let deep = ReadLimit::without_deadline(Default::default());
     let mut plain_wait = Call::new("status", json!({"wait":"1m"})).within(&plain);
     plain_wait.deadline = command_surface::Deadline::None;
-    // The vector request must remain pending even if the scope worker
+    // The vector request must remain pending even if the status worker
     // publishes a fresh snapshot before the index changes.
     let mut deep_wait = Call::new(
         "status",
@@ -508,14 +507,8 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
     };
     // Keep a real parsed-row write open while the requests run. The
     // published status can skip intermediate counts when commits coalesce.
-    struct ReleaseWrite;
-    impl Drop for ReleaseWrite {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
     fault::clear();
-    let release_write = ReleaseWrite;
+    let release_write = fault::ReleaseOnDrop;
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
     std::fs::rename(&project, daemon.home.join(".claude/projects/-corpus")).unwrap();
     assert!(

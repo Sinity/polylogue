@@ -817,7 +817,14 @@ pub(crate) fn prepare_context(
             limit.cancellation.child(),
         ))
     });
-    match selected_context(call, reserve.as_ref(), |_, _| Ok(ask)) {
+    // These forms have an explicit directory, and their internal queries
+    // never use `here`. In particular, advisory must make no Git probes.
+    let invocation = call.invocation.clone().with_working_directory(None);
+    let direct = Call {
+        invocation: &invocation,
+        ..*call
+    };
+    match selected_context(&direct, reserve.as_ref(), |_, _| Ok(ask)) {
         Err(error)
             if advisory
                 && matches!(

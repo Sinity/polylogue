@@ -115,7 +115,6 @@ fn the_operator_accepts_or_rejects_an_agents_note() {
             ranking_identity: None,
             near: None,
         },
-        &d.daemon.scope,
         &[],
         &crate::brief::BriefRequest::SessionStart {
             cwd: "/nonexistent/dir".into(),

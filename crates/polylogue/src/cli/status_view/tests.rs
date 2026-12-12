@@ -105,7 +105,6 @@ fn answer() -> Answer {
             sessions: Vec::new(),
         }),
         cache: CacheSummary {
-            sessions_by_directory_loaded: true,
             vectors: None,
             vector_loads: 0,
             query_vectors_reused: 0,

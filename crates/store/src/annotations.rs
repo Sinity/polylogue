@@ -49,10 +49,6 @@ row! {
     statements {
         const OF_ID = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number
             FROM authored.annotation WHERE id=?1";
-        const AFTER = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number
-            FROM authored.annotation WHERE commit_number>?1 ORDER BY commit_number,id";
-        const ALL = "SELECT id,root,kind,key,value,author,via,machine,created_at,valid_until,commit_number
-            FROM authored.annotation ORDER BY commit_number,id";
     }
 }
 
@@ -180,28 +176,6 @@ pub(crate) fn family_present(conn: &Connection, root: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM authored.annotation WHERE root=?1 LIMIT 1")?
         .exists([root])?)
-}
-
-/// Streams stored facts, current or not, in deterministic order.
-pub(crate) fn visit(
-    conn: &Connection,
-    after: Option<u64>,
-    mut visit: impl FnMut(Annotation) -> Result<()>,
-) -> Result<()> {
-    let after = after.map(i64::try_from).transpose().map_err(|_| {
-        crate::StoreError::internal("commit position exceeds SQLite's integer range")
-    })?;
-    let mut read = |row| {
-        let mut annotation = record(row)?;
-        annotation.fact.links = links(conn, &annotation.fact.id)?;
-        visit(annotation)?;
-        Ok(ControlFlow::Continue(()))
-    };
-    let _ = match after {
-        Some(after) => conn.each(&AnnotationRow::AFTER, [after], &mut read)?,
-        None => conn.each(&AnnotationRow::ALL, [], &mut read)?,
-    };
-    Ok(())
 }
 
 pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {

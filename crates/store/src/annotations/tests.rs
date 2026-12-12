@@ -71,17 +71,6 @@ fn saved_annotations_replay_facts_and_first_commit() {
     original = canonical_fact(&original).unwrap();
     assert_eq!(actual.fact, original);
     assert_eq!(actual.commit_number, 7);
-    let mut changes = Vec::new();
-    visit(&conn, Some(6), |record| {
-        changes.push(record);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(changes, vec![actual.clone()]);
-    visit(&conn, Some(7), |_| {
-        panic!("already committed fact appeared again")
-    })
-    .unwrap();
     original.value = Some(Json::String("changed".into()));
     assert!(matches!(
         apply(&conn, &[original], 8),

@@ -163,7 +163,7 @@ fn a_resent_context_request_is_one_delivery() {
 }
 
 /// A daemon whose archive also holds `claude-code:s9`, which worked in
-/// `/home/op/proj`, with the map of sessions by directory current.
+/// `/home/op/proj`.
 fn daemon_with_a_project() -> test_daemon::TestDaemon {
     let d = test_daemon::start("the walrus migration");
     std::fs::write(
@@ -187,10 +187,6 @@ fn daemon_with_a_project() -> test_daemon::TestDaemon {
         );
         ready
     });
-    d.daemon
-        .scope
-        .refresh(&d.daemon.reads.reader().unwrap())
-        .unwrap();
     d
 }
 
@@ -520,7 +516,6 @@ fn undelivered_brief_does_not_move_the_changes_since_point() {
 #[test]
 fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-    use polylogue_store::fault::{self, Action};
     use polylogue_store::writer::{DispatchStage, SubmitOutcome};
     let d = daemon_with_a_project();
     let at = polylogue_model::Timestamp::from_unix_ms(1_800_000_000_000).unwrap();
@@ -571,20 +566,15 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
             .contains("the otter release needs release notes")
     );
     delivered(&d, &startup);
-    // Hold the optional directory scope refresh as well. Neither this lock
-    // nor the held writer may hide the authored note or its queued receipt.
-    fault::arm("scope_index.apply", "", Action::Hold, 0, 1);
     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pause.release();
         delivery_pause.wait().unwrap();
         let note = note.recv().unwrap().unwrap();
-        fault::wait_held();
         let resume = brief("brief-after-note-commit", StartSource::Resume);
         delivered(&d, &resume);
         let compact = brief("brief-after-delivered-resume", StartSource::Compact);
         (note.position.authored, resume, compact)
     }));
-    fault::release();
     delivery_pause.release();
     held.join().unwrap();
     let (note_position, resume, compact) = observed.unwrap();
@@ -605,13 +595,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         "{compact_text}"
     );
     assert_eq!(compact["prepared"]["refs"], serde_json::json!([]));
-    assert_eq!(
-        compact["prepared"]["left_out"],
-        serde_json::json!([{
-            "item": "live sessions, open Beads, recent sessions",
-            "reason": "not available (scope index has not loaded); check `polylogue status`",
-        }])
-    );
+    assert_eq!(compact["prepared"]["left_out"], serde_json::json!([]));
     let text = resume["prepared"]["text"].as_str().unwrap();
     assert!(
         text.contains("the otter release needs release notes"),
@@ -801,23 +785,10 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
         .unwrap();
     assert_eq!(row.events, ["delivered"]);
     assert_eq!(body, startup["prepared"]["text"].as_str().unwrap());
-    // The restarted daemon goes on committing index rows (its first pass,
-    // its stage records), so its scope index can be newer than the brief's
-    // read; the brief then leaves the scope rows out with that reason
-    // (agent-context.md, scope index). The delta from the committed
-    // receipt is what this checks, and nothing else may be left out.
     d.wait_for(|_| true);
     let resume = brief(&d, "busy-delivery-resume", StartSource::Resume);
     assert_eq!(resume["prepared"]["refs"], serde_json::json!([]));
-    let scope_newer = serde_json::json!({
-        "item": "live sessions, open Beads, recent sessions",
-        "reason": "the scope index is newer than this brief's read. Check `polylogue status`.",
-    });
-    let left_out = resume["prepared"]["left_out"].as_array().unwrap();
-    assert!(
-        left_out.iter().all(|entry| *entry == scope_newer),
-        "{left_out:?}"
-    );
+    assert_eq!(resume["prepared"]["left_out"], serde_json::json!([]));
     assert!(
         resume["prepared"]["text"]
             .as_str()
