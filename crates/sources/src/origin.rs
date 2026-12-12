@@ -964,14 +964,20 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
-        name: "pi",
-        support: Support::NoParser,
+        name: crate::pi::ORIGIN,
+        parts: parts!(crate::pi::PART, crate::inline_bytes::PART),
         root: Root {
             env: None,
             default: ".pi/agent",
         },
         locations: &["sessions/**/*.jsonl"],
-        recognize: recognizes_all,
+        recognize_lines: Some(crate::pi::recognize_lines),
+        open: crate::pi::open,
+        bare_uuid_ids: true,
+        import: Import {
+            alone: StandaloneRule::Structure("Pi native session"),
+            ..Import::LAYOUT
+        },
         ..LIVE
     },
     OriginSpec {

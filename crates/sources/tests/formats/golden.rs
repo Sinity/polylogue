@@ -31,7 +31,10 @@ pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::
     let path = Path::new(path.trim());
     let input = source_bytes(dir)?;
     let head = polylogue_sources::document::Head::new(&input[..input.len().min(64)]);
-    let recognized = (spec.recognize)(path, &head);
+    let mut probe = std::io::Cursor::new(input.as_slice());
+    let recognized = spec
+        .recognizes_input(path, &head, &mut probe)
+        .map_err(|error| format!("recognition: {error}"))?;
     if spec.arrival == polylogue_sources::Arrival::Receiver {
         // An in-process receiver has no file discovery rule.
         if recognized {

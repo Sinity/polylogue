@@ -61,30 +61,24 @@ pub(super) fn declared(
     }
     // A declared structure wherever it lies; then a tool's file outside its
     // root, by its preserved layout.
-    let mut structure = ORIGINS.iter().find(|o| {
-        matches!(o.import.alone, StandaloneRule::Structure(_))
-            && o.importable()
-            && (o.recognize)(path, &head)
-    });
-    for origin in ORIGINS {
-        if structure.is_some() {
-            break;
+    for origin in ORIGINS.iter().filter(|origin| {
+        origin.importable() && matches!(origin.import.alone, StandaloneRule::Structure(_))
+    }) {
+        if origin.recognizes_input(path, &head, file)? {
+            return Ok(Some(origin));
         }
-        if matches!(origin.import.alone, StandaloneRule::LayoutOrRecordedId(_))
-            && origin.importable()
-        {
-            rewind_past_byte_order_mark(file)?;
-            if origin.states_its_id(path, &mut std::io::BufReader::new(&mut *file))? {
-                structure = Some(origin);
-            }
+    }
+    for origin in ORIGINS.iter().filter(|origin| {
+        origin.importable() && matches!(origin.import.alone, StandaloneRule::LayoutOrRecordedId(_))
+    }) {
+        rewind_past_byte_order_mark(file)?;
+        if origin.states_its_id(path, &mut std::io::BufReader::new(&mut *file))? {
+            return Ok(Some(origin));
         }
     }
     rewind_past_byte_order_mark(file)?;
     // A path that keeps the tool's own directory with the location
     // (`.codex/history.jsonl`) names that tool before a bare location match.
-    if structure.is_some() {
-        return Ok(structure);
-    }
     for rooted in [true, false] {
         for o in ORIGINS.iter().filter(|o| {
             matches!(
