@@ -287,15 +287,33 @@ fn read_on_terminal_shows_whole_session_through_pager() {
 
 #[test]
 fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
-    use polylogue_model::read::ReadDocument;
+    use polylogue_model::read::{ItemKind, PageEnd, ReadDocument};
     use serde_json::{Value, json};
+
+    const BYTE_LIMIT: u64 = 21_000;
+    const TOKEN_LIMIT: u64 = 4_000;
+    const TOKENS: &str = "session:claude-code:tokens";
+    const FRAMING: &str = "session:claude-code:budget";
+    const LARGE: &str = "session:claude-code:large";
+
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let project = home.join(".claude/projects/-budget");
     std::fs::create_dir_all(&project).unwrap();
-    let text = "a ".repeat(500);
+    // 3,600 short words cost 4,680 estimated tokens in 7,200 text bytes.
+    // Use two messages so the default cannot admit the whole body as a
+    // single first entry. The full signed page must fit with tokens lifted.
+    let dense = "a ".repeat(1800);
+    std::fs::write(
+        project.join("tokens.jsonl"),
+        line("t1", "tokens", &dense) + &line("t2", "tokens", &dense),
+    )
+    .unwrap();
+    // Many short messages put pressure on complete-page framing even
+    // though the original text bytes alone fit.
+    let short = "a ".repeat(500);
     let lines: String = (0..12)
-        .map(|n| line(&format!("u{n}"), "budget", &text))
+        .map(|n| line(&format!("u{n}"), "budget", &short))
         .collect();
     std::fs::write(project.join("budget.jsonl"), lines).unwrap();
     let large = "λ🙂 finite transfer ".repeat(2500);
@@ -311,17 +329,10 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
     );
     let _daemon = start_daemon(&env);
     wait_status(&env, |s| {
-        s["store"]["messages"] == 13 && s["store"]["search_pending"] == 0
+        s["store"]["messages"] == 15 && s["store"]["search_pending"] == 0
     });
-    let run = |budget: Option<&str>| {
-        let mut args = vec![
-            "--deadline",
-            "none",
-            "session:claude-code:budget",
-            "read",
-            "--format",
-            "json",
-        ];
+    let run = |selection, budget: Option<&str>| {
+        let mut args = vec!["--deadline", "none", selection, "read", "--format", "json"];
         if let Some(budget) = budget {
             args.extend(["--budget", budget]);
         }
@@ -330,24 +341,40 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
         let document: ReadDocument = serde_json::from_slice(&out.stdout).unwrap();
         (out, document)
     };
-    let (_, default) = run(None);
-    assert!(
-        default.footer.next.is_some(),
-        "the default token allowance is finite"
+    let (_, default) = run(TOKENS, None);
+    assert_eq!(
+        default.footer.ended_by,
+        Some(PageEnd::Tokens { limit: TOKEN_LIMIT })
     );
-    let (_, unlimited) = run(Some("none"));
+    let default_next = default.footer.next.as_ref().expect("the default stops");
+    assert!(
+        default_next.request.arguments["steps"][0]
+            .get("budget")
+            .is_none()
+    );
+    let (_, unlimited) = run(TOKENS, Some("none"));
     assert!(
         unlimited.footer.next.is_none(),
-        "this source fits the unchanged item/byte allowance"
+        "the dense fixture fits the byte and item bounds"
     );
+    assert_eq!(unlimited.footer.ended_by, None);
     let mut whole = Items::default();
     whole.extend(&unlimited.items);
-    assert_eq!(read_text(&whole.finish()), text.repeat(12));
-    let (zero_out, zero) = run(Some("0"));
-    assert!(
-        !zero.items.is_empty(),
-        "zero still makes minimum forward progress"
-    );
+    assert_eq!(read_text(&whole.finish()), dense.repeat(2));
+    let (zero_out, zero) = run(TOKENS, Some("0"));
+    assert_eq!(zero.footer.ended_by, Some(PageEnd::Tokens { limit: 0 }));
+    let [item] = zero.items.as_slice() else {
+        panic!("zero must yield one minimum progress item");
+    };
+    match &item.kind {
+        ItemKind::Fragment {
+            position, until, ..
+        }
+        | ItemKind::TextPiece {
+            position, until, ..
+        } => assert_eq!(*until, position.character + 1),
+        kind => panic!("expected a partial item with one scalar, got {kind:?}"),
+    }
     let zero_next = zero
         .footer
         .next
@@ -357,25 +384,40 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
     let zero_command = continue_command(&zero_out).unwrap();
     assert!(zero_command.contains("--budget 0"), "{zero_command}");
     let mut mcp = super::query_surfaces::Mcp::start(&env);
-    for budget in [None, Some(Value::Null), Some(json!(0)), Some(json!(4000))] {
+    for (budget, expected) in [
+        (None, &default),
+        (Some(Value::Null), &unlimited),
+        (Some(json!(0)), &zero),
+        (Some(json!(TOKEN_LIMIT)), &default),
+    ] {
         let mut step = json!({"verb":"read"});
         if let Some(value) = &budget {
             step["budget"] = value.clone();
         }
-        let reply = mcp.request("tools/call", json!({"name":"polylogue_read", "arguments":{
-            "operation":"rows", "arguments":{"selection":"session:claude-code:budget", "steps":[step]},
-            "request_id":uuid::Uuid::now_v7().to_string(), "deadline":null
-        }}));
+        let reply = mcp.request(
+            "tools/call",
+            json!({"name":"polylogue_read", "arguments":{
+                "operation":"rows", "arguments":{"selection":TOKENS, "steps":[step]},
+                "request_id":uuid::Uuid::now_v7().to_string(), "deadline":null
+            }}),
+        );
         assert!(reply["error"].is_null(), "{reply}");
         let answer: command_surface::Answer<Value> =
             serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
         assert_eq!(answer.exit_code(), 0, "{answer:?}");
         let page = read_page(answer.value().unwrap().clone());
-        let expected = match budget {
-            Some(Value::Null) => &unlimited.items,
-            Some(Value::Number(ref n)) if n.as_u64() == Some(0) => &zero.items,
-            _ => &default.items,
-        };
+        assert_eq!(page.document.footer.ended_by, expected.footer.ended_by);
+        assert_eq!(
+            page.document.footer.next.is_some(),
+            expected.footer.next.is_some()
+        );
+        if let Some(next) = &page.document.footer.next {
+            assert_eq!(
+                next.request.arguments["steps"][0].get("budget"),
+                budget.as_ref()
+            );
+        }
+        assert!(polylogue_render::json_bytes(&page).unwrap().len() as u64 <= BYTE_LIMIT);
         // Fresh invocations own different query references on transfer fragments.
         // Their encoded source item and advancing coordinates are the same.
         assert_eq!(
@@ -384,20 +426,25 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
                 .iter()
                 .map(|item| &item.kind)
                 .collect::<Vec<_>>(),
-            expected.iter().map(|item| &item.kind).collect::<Vec<_>>()
+            expected
+                .items
+                .iter()
+                .map(|item| &item.kind)
+                .collect::<Vec<_>>()
         );
         for item in &page.document.items {
-            if matches!(item.kind, polylogue_model::read::ItemKind::Fragment { .. }) {
+            if matches!(item.kind, ItemKind::Fragment { .. }) {
                 assert_eq!(item.source.reference, page.document.header.target);
             }
         }
     }
-    let out = cli(
+    let framed = cli(
         &env,
         &[
             "--deadline",
             "none",
-            "session:claude-code:large",
+            "--json",
+            FRAMING,
             "read",
             "--format",
             "json",
@@ -405,18 +452,62 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
             "none",
         ],
     );
-    assert!(out.status.success(), "{out:?}");
-    let mut document: ReadDocument = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(framed.status.success(), "{framed:?}");
+    let mut page = read_page(json(&framed));
+    assert_eq!(
+        page.document.footer.ended_by,
+        Some(PageEnd::Bytes { limit: BYTE_LIMIT }),
+        "the complete signed page for the short prompts hits the byte bound"
+    );
+    assert!(page.document.footer.next.is_some());
+    let mut uncut = page.clone();
+    let mut items = Items::default();
+    let mut calls = std::collections::BTreeSet::new();
+    loop {
+        assert!(polylogue_render::json_bytes(&page).unwrap().len() as u64 <= BYTE_LIMIT);
+        assert!(!page.document.items.is_empty());
+        items.extend(&page.document.items);
+        let Some(next) = page.document.footer.next else {
+            break;
+        };
+        assert_eq!(
+            next.request.arguments["steps"][0].get("budget"),
+            Some(&Value::Null)
+        );
+        let cursor = next.request.arguments["steps"][0]["cursor"]
+            .as_str()
+            .unwrap();
+        assert!(calls.insert(cursor.to_owned()), "continuation must advance");
+        page = followed_page(&env, &next);
+    }
+    uncut.document.items = items.finish();
+    assert_eq!(read_text(&uncut.document.items), short.repeat(12));
+    // Measure the putative one-page reply with the initial header and
+    // snapshot, joined payload, and the terminal page's signed follow call.
+    let footer = &mut uncut.document.footer;
+    footer.ended_by = None;
+    footer.next = None;
+    footer.follow = page.document.footer.follow;
+    footer.shown = uncut.document.items.len() as u64;
+    let uncut_bytes = polylogue_render::json_bytes(&uncut).unwrap().len() as u64;
     assert!(
-        document.footer.next.is_some(),
+        uncut_bytes > BYTE_LIMIT,
+        "the original fixture would fit in one signed page of {uncut_bytes} bytes"
+    );
+
+    let (mut output, mut document) = run(LARGE, Some("none"));
+    assert_eq!(
+        document.footer.ended_by,
+        Some(PageEnd::Bytes { limit: BYTE_LIMIT }),
         "unlimited tokens retain the transfer bound"
     );
+    assert!(document.footer.next.is_some());
     let mut items = Items::default();
-    let mut output = out;
     let mut calls = std::collections::BTreeSet::new();
     loop {
         items.extend(&document.items);
         let Some(command) = continue_command(&output) else {
+            assert!(document.footer.next.is_none());
             break;
         };
         assert!(command.contains("--budget none"), "{command}");
