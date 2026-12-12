@@ -305,3 +305,120 @@ fn restating_one_claim_keeps_its_identity_when_it_moves_to_another_session() {
             .is_empty()
     );
 }
+
+#[test]
+fn equal_message_bytes_with_a_different_response_key_can_unlock_compaction() {
+    use crate::fixture::writer::{WriterArchive, message_in, sid};
+    use polylogue_model::{MessageRow, Output, Session};
+    use serde_json::json;
+
+    let mut archive = WriterArchive::new();
+    let main = Session::new(sid("main"), SessionKind::Main);
+    let replay = Session::new(sid("replay"), SessionKind::Compaction);
+    let reading = |session: &Session, key: &str, text: &str, stop: Option<&str>| {
+        let mut message = message_in(
+            &session.id.to_string(),
+            "claude-code:reply",
+            Role::Assistant,
+            1000,
+            vec![Block::Text { text: text.into() }],
+        );
+        message.stop_reason = stop.map(str::to_owned);
+        Output {
+            sessions: vec![session.clone()],
+            messages: vec![MessageRow {
+                message,
+                response: Some(key.to_owned()),
+                id_kind: IdKind::Native,
+                offset: 0,
+                end: 1,
+                page_text: false,
+                attributes: Default::default(),
+            }],
+            ..Output::default()
+        }
+    };
+    let check = |archive: &WriterArchive, body: &str, selected: &str| {
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let shown = reader.messages(&main.id, false).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].text(), body);
+        assert_eq!(
+            archive.rows(
+                "SELECT i.id AS selected FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='claude-code:reply'"
+            ),
+            [json!({"selected":selected})]
+        );
+    };
+
+    archive.write_output(
+        "z",
+        "claude-code",
+        "/fixture/z",
+        reading(&main, "one", "Hi", None),
+        1,
+    );
+    archive.write_output(
+        "replay",
+        "claude-code",
+        "/fixture/replay",
+        reading(&replay, "two", "Hi!", Some("end_turn")),
+        1,
+    );
+    check(&archive, "Hi", "z");
+
+    archive.write_output(
+        "a",
+        "claude-code",
+        "/fixture/a",
+        reading(&main, "two", "Hi", None),
+        1,
+    );
+    let original =
+        "SELECT i.id AS input, p.response_key, p.content_group, p.content_start, p.content_length
+                    FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+                    WHERE p.session_id='claude-code:main' ORDER BY i.id";
+    let main_claims = archive.rows(original);
+    assert_eq!(main_claims.len(), 2);
+    assert_eq!(main_claims[0]["input"], "a");
+    assert_eq!(main_claims[1]["input"], "z");
+    assert_eq!(main_claims[0]["response_key"], "two");
+    assert_eq!(main_claims[1]["response_key"], "one");
+    for extent in ["content_group", "content_start", "content_length"] {
+        assert_eq!(main_claims[0][extent], main_claims[1][extent]);
+    }
+    check(&archive, "Hi!", "replay");
+
+    archive.reparse_output(
+        "a",
+        Output {
+            sessions: vec![main.clone()],
+            ..Output::default()
+        },
+        false,
+    );
+    check(&archive, "Hi", "z");
+    assert_eq!(archive.rows(original), [main_claims[1].clone()]);
+
+    // A lower-ranked copy of the finished body is the only extension
+    // compatible with the remaining partial response.
+    archive.write_output(
+        "replay-later",
+        "claude-code",
+        "/fixture/replay-later",
+        reading(&replay, "one", "Hi!", Some("end_turn")),
+        1,
+    );
+    check(&archive, "Hi!", "replay-later");
+    archive.reparse_output(
+        "replay-later",
+        Output {
+            sessions: vec![replay],
+            ..Output::default()
+        },
+        false,
+    );
+    check(&archive, "Hi", "z");
+}
