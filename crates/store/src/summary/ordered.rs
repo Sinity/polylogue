@@ -11,7 +11,6 @@
 //! after a state gives what folding every row from the start gives, which
 //! `summaries_after_any_appends_equal_those_from_the_final_rows` checks.
 
-use super::lines::{BlockFields, Layout, MessageFields};
 use crate::{Result, StoreError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -241,13 +240,11 @@ pub(crate) struct MessageRow {
     pub calls: Vec<CallRow>,
     /// The inputs whose parses state the message.
     pub inputs: Vec<i64>,
-    pub(super) layout: Option<MessageFields>,
 }
 
 pub(crate) struct BlockRow {
     pub pk: i64,
     pub kind: String,
-    pub(super) layout: Option<BlockFields>,
 }
 
 /// A tool call of a message, with its result's place.
@@ -505,28 +502,21 @@ impl OrderedSummaryDriver<'_> {
     /// before `from` (from its first row when `from` is the start).
     #[cfg(test)]
     pub(crate) fn session(&self, session_pk: i64, from: &Key) -> Result<OrderedSummaryRun> {
-        self.session_with_layout(session_pk, from, None, None)
+        self.resume(session_pk, from, None)
     }
 
-    pub(super) fn session_with_layout(
+    pub(super) fn resume(
         &self,
         session_pk: i64,
         from: &Key,
-        lines_from: Option<(&Key, bool)>,
         resume_at: Option<i64>,
     ) -> Result<OrderedSummaryRun> {
-        match self.run_ordered_summaries(session_pk, from, lines_from, resume_at, true)? {
+        match self.run_ordered_summaries(session_pk, from, resume_at, true)? {
             Ok(folded) => Ok(folded),
             // A fold could not go on from a stored state: from the start,
             // keeping no state until the end, so nothing settles early.
             Err(run_ordered_summaries) => {
-                match self.run_ordered_summaries(
-                    session_pk,
-                    &Key::start(),
-                    lines_from,
-                    resume_at,
-                    false,
-                )? {
+                match self.run_ordered_summaries(session_pk, &Key::start(), resume_at, false)? {
                     Ok(folded) => Ok(OrderedSummaryRun {
                         began: RunStart::First(RecomputeCause::Restart(run_ordered_summaries)),
                         ..folded
@@ -545,7 +535,6 @@ impl OrderedSummaryDriver<'_> {
         &self,
         session_pk: i64,
         from: &Key,
-        lines_from: Option<(&Key, bool)>,
         resume_at: Option<i64>,
         sparse: bool,
     ) -> Result<std::result::Result<OrderedSummaryRun, &'static str>> {
@@ -601,14 +590,11 @@ impl OrderedSummaryDriver<'_> {
         let mut dense_from = None;
         let mut last = None;
         let mut read = 0;
-        let mut layout = lines_from
-            .map(|(from, rules_changed)| Layout::new(self.conn, session_pk, from, rules_changed))
-            .transpose()?;
-        let mut reader = Rows::after(session_pk, &after, layout.as_ref());
+        let mut reader = Rows::after(session_pk, &after);
         // The state before the run's first row holding a call no result
         // names yet: where the run after a result's arrival resumes from.
         let mut open: Option<ResumeState> = None;
-        while let Some(row) = reader.next(self.conn, layout.as_mut())? {
+        while let Some(row) = reader.next(self.conn)? {
             // The state kept here is a settled copy, and the run goes on
             // from its own: a run from the first row settles nothing
             // early, yet keeps this state, so the runs after a result's
@@ -703,7 +689,6 @@ impl OrderedSummaryDriver<'_> {
             cx: &cx,
             out: &mut output,
         })?;
-        output.lines = layout.map(Layout::finish).transpose()?;
         Ok(Ok(OrderedSummaryRun {
             after,
             output,
@@ -772,7 +757,6 @@ const PAGE: i64 = 256;
 struct Rows {
     session_pk: i64,
     after: Key,
-    first_line: Option<Key>,
     messages: Page<MessageRow>,
     events: Page<EventRow>,
 }
@@ -796,43 +780,25 @@ impl<R> Page<R> {
 }
 
 impl Rows {
-    fn after(session_pk: i64, after: &Key, layout: Option<&Layout<'_>>) -> Self {
-        let first_line = layout.and_then(Layout::first).cloned();
-        let messages = Page::new(
-            first_line
-                .as_ref()
-                .map_or(after, |first| first.min(after))
-                .order(),
-        );
+    fn after(session_pk: i64, after: &Key) -> Self {
         Self {
             session_pk,
             after: after.clone(),
-            first_line,
-            messages,
-            events: Page {
-                done: *after >= Key::past_every_row(),
-                ..Page::new(after.order())
-            },
+            messages: Page::new(after.order()),
+            events: Page::new(after.order()),
         }
     }
 
     /// Reads the next page of messages when none is left unread.
     fn fill_messages(&mut self, conn: &Connection) -> Result<()> {
         while self.messages.rows.is_empty() && !self.messages.done {
-            let (layout_columns, layout_join) = self.first_line.as_ref().map_or(("", ""), |_| {
-                (
-                    MessageFields::COLUMNS,
-                    "JOIN message_parse s ON s.pk = m.statement_pk",
-                )
-            });
             let page: Vec<MessageRow> = conn
                 .prepare_cached(&format!(
                     "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            m.at_until, m.at_precision{layout_columns}
+                            m.at_until, m.at_precision
                      FROM message m INDEXED BY message_session
-                     {layout_join}
                      WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
                      ORDER BY m.session_order, m.id LIMIT ?4",
                     crate::session_sql::own_messages("m", None),
@@ -848,14 +814,6 @@ impl Rows {
                         let id: String = r.get(1)?;
                         let order: Vec<u8> = r.get(2)?;
                         let key = Key::message(&order, &id);
-                        let duplicate: bool = r.get(9)?;
-                        let layout = if !duplicate
-                            && self.first_line.as_ref().is_some_and(|first| key >= *first)
-                        {
-                            Some(MessageFields::read(r, 13)?)
-                        } else {
-                            None
-                        };
                         Ok(MessageRow {
                             key,
                             pk: r.get(0)?,
@@ -867,14 +825,13 @@ impl Rows {
                             at: r.get(6)?,
                             words: r.get(7)?,
                             stop_reason: r.get(8)?,
-                            duplicate,
+                            duplicate: r.get(9)?,
                             own: r.get(10)?,
                             at_until: r.get(11)?,
                             at_precision: r.get(12)?,
                             blocks: Vec::new(),
                             calls: Vec::new(),
                             inputs: Vec::new(),
-                            layout,
                         })
                     },
                 )?
@@ -884,10 +841,9 @@ impl Rows {
                 self.messages.from = (last.order.clone(), last.id.clone());
             }
             let after = &self.after;
-            self.messages.rows.extend(
-                page.into_iter()
-                    .filter(|m| m.key > *after || m.layout.is_some()),
-            );
+            self.messages
+                .rows
+                .extend(page.into_iter().filter(|m| m.key > *after));
         }
         Ok(())
     }
@@ -942,68 +898,30 @@ impl Rows {
         Ok(())
     }
 
-    fn next(
-        &mut self,
-        conn: &Connection,
-        mut layout: Option<&mut Layout<'_>>,
-    ) -> Result<Option<SessionRow>> {
-        loop {
-            self.fill_messages(conn)?;
-            self.fill_events(conn)?;
-            let message_first = match (self.messages.rows.front(), self.events.rows.front()) {
-                (None, None) => return Ok(None),
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (Some(m), Some(e)) => m.key < e.key,
-            };
-            if !message_first {
-                return Ok(self.events.rows.pop_front().map(SessionRow::Event));
-            }
-            let mut message = self.messages.rows.pop_front().expect("looked at");
-            let fields = message.layout.take();
-            Self::blocks(conn, &mut message, fields.is_some())?;
-            if let Some(fields) = fields {
-                layout
-                    .as_deref_mut()
-                    .expect("layout requested")
-                    .message(&message, fields)?;
-            }
-            if message.key > self.after {
-                self.fold_fields(conn, &mut message)?;
-                return Ok(Some(SessionRow::Message(Box::new(message))));
-            }
-        }
-    }
-
-    fn blocks(conn: &Connection, m: &mut MessageRow, layout: bool) -> Result<()> {
-        static WITH_LAYOUT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            format!(
-                "SELECT b.pk, b.kind, b.position, b.source_position, {}
-             FROM block b {} WHERE b.message_pk = ?1 ORDER BY b.position",
-                crate::ordered_blocks::COLUMNS,
-                crate::ordered_blocks::TEXT_JOIN,
-            )
-        });
-        let sql = if layout {
-            WITH_LAYOUT.as_str()
-        } else {
-            "SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position"
+    fn next(&mut self, conn: &Connection) -> Result<Option<SessionRow>> {
+        self.fill_messages(conn)?;
+        self.fill_events(conn)?;
+        let message_first = match (self.messages.rows.front(), self.events.rows.front()) {
+            (None, None) => return Ok(None),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(m), Some(e)) => m.key < e.key,
         };
-        m.blocks = conn
-            .prepare_cached(sql)?
-            .query_map([m.pk], |r| {
+        if !message_first {
+            return Ok(self.events.rows.pop_front().map(SessionRow::Event));
+        }
+        let mut message = self.messages.rows.pop_front().expect("looked at");
+        message.blocks = conn
+            .prepare_cached("SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position")?
+            .query_map([message.pk], |r| {
                 Ok(BlockRow {
                     pk: r.get(0)?,
                     kind: r.get(1)?,
-                    layout: if layout {
-                        Some(BlockFields::read(r, 2)?)
-                    } else {
-                        None
-                    },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(())
+        self.fold_fields(conn, &mut message)?;
+        Ok(Some(SessionRow::Message(Box::new(message))))
     }
 
     fn fold_fields(&self, conn: &Connection, m: &mut MessageRow) -> Result<()> {
@@ -1058,16 +976,4 @@ impl Rows {
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-pub(super) fn layout_only(
-    conn: &Connection,
-    session_pk: i64,
-    mut layout: Layout<'_>,
-) -> Result<super::lines::Lines> {
-    let mut rows = Rows::after(session_pk, &Key::past_every_row(), Some(&layout));
-    let row = rows.next(conn, Some(&mut layout))?;
-    debug_assert!(row.is_none());
-    layout.finish()
 }

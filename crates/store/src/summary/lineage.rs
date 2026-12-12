@@ -1,7 +1,7 @@
 //! The session lineage row (root, depth, pending root and issue), computed by
 //! [`crate::lineage`] and written to `session_lineage`.
 
-use super::{Cause, Kind, Summary, Version};
+use super::{Kind, Summary, Version};
 use crate::Result;
 use polylogue_model::read::SessionLineage;
 use rusqlite::{Connection, params};
@@ -9,16 +9,13 @@ use rusqlite::{Connection, params};
 pub(super) const SUMMARY: Summary = Summary {
     name: "lineage",
     version: Version::Rules(1),
-    kind: Kind::Unordered {
-        compute: |conn, pk, out| {
-            out.lineage = Some(
-                crate::lineage::compute_lineage(conn, crate::row::SessionPk(pk))?
-                    .ok_or_else(|| crate::StoreError::internal("a due session has no row"))?,
-            );
-            Ok(())
-        },
-        cause: Cause::Lineage,
-    },
+    kind: Kind::Lineage(|conn, pk, out| {
+        out.lineage = Some(
+            crate::lineage::compute_lineage(conn, crate::row::SessionPk(pk))?
+                .ok_or_else(|| crate::StoreError::internal("a due session has no row"))?,
+        );
+        Ok(())
+    }),
 };
 
 pub(super) fn apply(tx: &Connection, pk: i64, value: &SessionLineage) -> Result<()> {

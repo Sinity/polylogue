@@ -1,8 +1,8 @@
 //! What one index transaction changed in the rows sessions show. The code
 //! that writes a message, event or link row records it here before it
 //! changes the row. When the transaction ends, each session it touched is
-//! marked pending for its summaries from the earliest row key its changes
-//! reached ([`ChangeSummary::mark_due`]). A summary lives for one
+//! published with its transcript and marked pending for delayed summaries
+//! from the earliest row reached ([`ChangeSummary::mark_pending`]). It lives for one
 //! transaction and is never stored; nothing here is a value of a session.
 use crate::summary::Key;
 use crate::{ConnExt as _, Result};
@@ -414,20 +414,19 @@ impl ChangeSummary {
                 }
             }
         }
-        let mut exists =
-            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session WHERE pk = ?1)")?;
         let mut stamp =
             conn.prepare_cached("UPDATE session SET commit_number = ?2 WHERE pk = ?1")?;
         for (session, from) in reach {
-            if !exists.query_row([session], |row| row.get::<_, bool>(0))? {
-                continue;
+            if stamp.execute(params![session, counter])? == 0 {
+                continue; // Composition withdrew the session.
             }
-            stamp.execute(params![session, counter])?;
-            let duplicates = duplicates.contains(&session);
-            let active_path = active_path.contains(&session);
-            if !from.is_start() && (duplicates || active_path) {
-                crate::summary::invalidate_marks(conn, session, duplicates, active_path)?;
-            }
+            let from = crate::summary::publish_transcript(
+                conn,
+                session,
+                from,
+                duplicates.contains(&session),
+                active_path.contains(&session),
+            )?;
             crate::summary::mark(conn, session, &from, self.observed_at.get())?;
         }
         Ok(())

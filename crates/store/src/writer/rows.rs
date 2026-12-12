@@ -302,8 +302,8 @@ impl Pending {
     }
 }
 
-/// Marks the sessions a transaction's session rows changed due for their
-/// summaries. Nothing of a summary is computed here.
+/// Publish transcripts once after composition and leave the remaining
+/// summaries pending in the same transaction.
 pub(crate) fn finish_summaries(
     tx: &Connection,
     changes: &ChangeSummary,

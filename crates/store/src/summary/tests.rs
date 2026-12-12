@@ -286,11 +286,9 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     index
         .execute_batch(
             "UPDATE summary_state SET version='7' WHERE name='title';
-             UPDATE summary_state SET version='0' WHERE name='transcript_lines';
-             UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
+             UPDATE meta SET value=json_set(value,'$.title','7')
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
-             UPDATE transcript_line SET body=X'00';
              INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
@@ -326,14 +324,13 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     w.writer.summarize().unwrap();
     assert_eq!((w.rows(titles), w.rows(lines)), expected);
     let current_cursor = line_version(&open());
-    assert_eq!(current_cursor.append_seq, old_cursor.append_seq);
-    assert!(current_cursor.rewrite_version > old_cursor.rewrite_version);
+    assert_eq!(current_cursor, old_cursor);
     assert_eq!(w.writer.summarize().unwrap(), 0);
 
     let versions = super::builtin_versions();
     let prefix = format!(
-        "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions pending (1 newly queued) in ",
-        versions["title"], versions["transcript_lines"],
+        "summaries: rule changes (title 7 -> {}) made 2 sessions pending (1 newly queued) in ",
+        versions["title"],
     );
     let records = crate::log::recent(crate::log::KEPT);
     let [elapsed]: [&str; 1] = records
@@ -1135,6 +1132,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     // The summary worker computes the append and is held before applying
     // it, so the session stays pending from the appended row.
     let pause = w.writer.sender().pause_summary_for_test();
+    let before = super::lines::counted::now();
     w.write_underived("s", prose("s", 10_000, 500_000, "one more question"));
     pause.wait().unwrap();
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
@@ -1151,18 +1149,25 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
         conn: &index,
         end_states: None,
     };
-    let appended = run.session(pk, &super::Key(from.clone())).unwrap();
+    let appended = run.session(pk, &super::Key(from)).unwrap();
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
     assert_eq!(whole.read, 10_001);
     // The lines start from the last message before the new one: two units
     // placed, one message made from its blocks, its two lines written.
-    let before = super::lines::counted::now();
-    let lines = super::lines::compute(&index, pk, &super::Key(from)).unwrap();
     let after = super::lines::counted::now();
-    assert_eq!(lines.read, 2);
-    assert_eq!(lines.written(), 2);
-    assert_eq!(after[2] - before[2], 1);
+    assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 1, 2]);
+    // An older fold mark must not widen the next transcript change.
+    for n in 1..=3 {
+        let before = super::lines::counted::now();
+        w.write_underived(
+            "s",
+            prose("s", 10_000 + n, 500_000 + i64::from(n), "a new prompt"),
+        );
+        let after = super::lines::counted::now();
+        assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 1, 2]);
+    }
+    pause.release();
     assert_eq!(appended.output.counts, whole.output.counts);
     assert_eq!(appended.output.values, whole.output.values);
     assert_eq!(
@@ -1171,40 +1176,40 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     );
 }
 
-/// A transcript read made right after a commit, before any summary pass,
-/// shows what the commit wrote: the reader asks the summary worker for the
-/// session and waits for it.
+/// Publication includes the new lines. A read never leaves its snapshot
+/// to wait for a pass that can only publish at a later position.
 #[test]
 fn a_transcript_read_after_a_commit_shows_the_new_lines() {
     let mut w = WriterArchive::new();
     w.write("s", prose("s", 0, 1_000, "a first question"));
     let pool = crate::ReadPool::open(&w.archive).unwrap();
-    let before = pool
-        .reader()
-        .unwrap()
-        .item_index(&sid("s"))
-        .unwrap()
-        .unwrap();
-    // Written as part of a chain still being parsed, so the summary worker,
-    // which runs after every commit, leaves it to the read.
-    w.mid_parse = true;
+    let old = pool.reader().unwrap();
+    let before = old.item_index(&sid("s")).unwrap().unwrap();
+    let pause = w.writer.sender().pause_summary_for_test();
     w.write_underived("s", prose("s", 1, 2_000, "a later question"));
-    let pending: i64 = rusqlite::Connection::open(w.archive.index_db())
-        .unwrap()
-        .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(pending, 1);
+    pause.wait().unwrap();
     let reader = pool.reader().unwrap();
+    let position = reader.read_position().unwrap();
     let after = reader.item_index(&sid("s")).unwrap().unwrap();
+    assert_eq!(reader.read_position().unwrap(), position);
+    assert_eq!(old.item_index(&sid("s")).unwrap().unwrap(), before);
     assert_eq!(after.entries.len(), before.entries.len() * 2);
     assert_eq!(after.entries[..before.entries.len()], before.entries[..]);
     assert_eq!(after.append_seq, before.append_seq + 1);
     assert_eq!(after.rewrite_version, before.rewrite_version);
-    assert_eq!(reader.restarts(), 1);
     assert_eq!(
         after.entries,
         super::lines::computed_entries(reader.conn().unwrap(), after.session_pk).unwrap()
     );
+    assert!(!super::is_current(reader.conn().unwrap(), "counts", after.session_pk).unwrap());
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert_eq!(reader.read_position().unwrap(), position);
+    assert!(!super::is_current(reader.conn().unwrap(), "counts", after.session_pk).unwrap());
+    drop(old);
+    let settled = pool.reader().unwrap();
+    assert!(super::is_current(settled.conn().unwrap(), "counts", after.session_pk).unwrap());
+    assert_eq!(settled.item_index(&sid("s")).unwrap().unwrap(), after);
 }
 
 /// Locating calls uses the covering index without reading line bodies.

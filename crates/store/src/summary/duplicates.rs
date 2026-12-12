@@ -15,23 +15,10 @@
 //! Hermes' snapshot has no shared ID for a plain text message. Only unique,
 //! identical message content in the same order pairs with the state database.
 
-use super::{Cause, Kind, Summary, Version};
 use crate::Result;
 use polylogue_model::Block;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-
-pub(super) const SUMMARY: Summary = Summary {
-    name: "duplicates",
-    version: Version::Rules(1),
-    kind: Kind::Unordered {
-        compute: |conn, pk, out| {
-            out.duplicates = compute(conn, pk)?;
-            Ok(())
-        },
-        cause: Cause::WholeSession,
-    },
-};
 
 /// The format of browser captures (`input_key.origin`).
 const CAPTURE: &str = "browser-capture";
@@ -64,7 +51,7 @@ struct Reply {
 
 /// The session's messages whose repeat mark changes, each with the message
 /// it now repeats (`None`: shown).
-fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
+pub(super) fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<String>)>> {
     let marked: HashMap<i64, String> = conn
         .prepare_cached(
             "SELECT pk, duplicate_of FROM message INDEXED BY message_marked WHERE session_pk = ?1 AND duplicate_of IS NOT NULL",

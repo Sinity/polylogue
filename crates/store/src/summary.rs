@@ -1,26 +1,12 @@
-//! Session summaries: every value of one session that is not a column of
-//! one of its rows, each a declared, versioned summary computed from the
-//! session's rows (docs/measures.md, Session summaries).
+//! Composition publishes transcript lines and their message marks in the
+//! transaction that changed the rows. The affected key also marks delayed
+//! summaries pending. Only that mark accumulates across transactions.
 //!
-//! The code that composes a session's rows marks it pending in the same
-//! transaction (`summary_pending`, [`mark`]), with the earliest row key its
-//! changes reached; a summary whose version moved marks every session. The
-//! summary thread finds sessions through the marks alone, a bounded number
-//! per round, so its cost follows the sessions that changed.
-//!
-//! The page's three rules, as the code keeps them. A session is summarized
-//! when its rows stop changing ([`settle`], [`QUIET_FOR`]) or when someone
-//! waits for it ([`ask`], a caller of [`Pass::run`] that takes every
-//! session). For each session the unordered summaries run first, in one
-//! step whose marked rows can move where the ordered summaries start. Those
-//! rows are committed before the fold reads them. If the inputs are already
-//! right, versions and lineage can commit with the fold. The ordered
-//! summaries resume from the nearest saved state before the
-//! earliest change ([`ordered`]), followed by the session's own columns and
-//! its transcript lines ([`lines`]). The writer only applies the resulting
-//! [`Write`]s ([`apply`]), and only while the session's [`Token`] is the one
-//! its inputs were read under, so a value computed from rows that changed
-//! meanwhile is never stored and the session stays pending.
+//! The summary thread takes pending sessions in bounded rounds, after
+//! settling ([`settle`], [`QUIET_FOR`]) or on request ([`ask`]). A rule
+//! change queues every session. Ordered summaries resume before the first
+//! affected row ([`ordered`]), after any changed row values commit. The
+//! writer accepts results only under the same [`Token`] the worker read.
 //!
 //! A row value (a message's cost, a shell call's normalized command) is
 //! not a summary: the writer writes it with its row by the same function,
@@ -74,33 +60,13 @@ struct Summary {
 /// The kinds of session summary (docs/measures.md, The declaration).
 #[derive(Clone, Copy)]
 enum Kind {
-    /// Computed from what it reads of the session, before the ordered
-    /// summaries, when its cause is marked: it marks rows of the session
-    /// (duplicates, the active path), which moves where the ordered
-    /// summaries start, or it has a cause of its own (lineage).
-    Unordered {
-        compute: fn(&Connection, i64, &mut Output) -> Result<()>,
-        cause: Cause,
-    },
+    /// Computed when explicit ancestry changes or the rule moves.
+    Lineage(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// An ordered summary ([`ordered`]), resumed from saved state.
     Ordered,
     /// Computed from the ordered summaries and the session's records, every
     /// time the ordered summaries run.
     AfterOrdered(fn(&Connection, i64, &mut Output) -> Result<()>),
-    /// The transcript lines ([`lines`]), from the last line the earliest
-    /// change can reach.
-    Lines,
-}
-
-/// What makes an unordered summary run, besides its version moving.
-#[derive(Clone, Copy)]
-enum Cause {
-    /// A change from the session's first row (`summary_pending.from_order`
-    /// at the start), or its stored state cleared when what it read changed
-    /// ([`invalidate_marks`]).
-    WholeSession,
-    /// Its explicit ancestry changed (`summary_pending.lineage`).
-    Lineage,
 }
 
 /// A value of one row (a message's cost, a shell call's normalized
@@ -150,27 +116,17 @@ impl Version {
     }
 }
 
-/// Every summary, in the order its outputs are applied: the unordered ones,
-/// the ordered ones as [`ordered::DECLARED`] lists them, then those that
-/// follow from them.
+/// Delayed summaries in application order.
 static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
     let ordered = ordered::DECLARED.iter().map(|&(name, version)| Summary {
         name,
         version: Version::Rules(version),
         kind: Kind::Ordered,
     });
-    [lineage::SUMMARY, duplicates::SUMMARY, active_path::SUMMARY]
+    [lineage::SUMMARY]
         .into_iter()
         .chain(ordered)
-        .chain([
-            session::SUMMARY,
-            repository::SUMMARY,
-            Summary {
-                name: lines::NAME,
-                version: Version::Rules(lines::VERSION),
-                kind: Kind::Lines,
-            },
-        ])
+        .chain([session::SUMMARY, repository::SUMMARY])
         .collect()
 });
 
@@ -179,13 +135,6 @@ static ALL: std::sync::LazyLock<Vec<Summary>> = std::sync::LazyLock::new(|| {
 #[derive(Default)]
 pub(crate) struct Output {
     pub lineage: Option<polylogue_model::read::SessionLineage>,
-    /// Messages whose repeat mark changes, with the message each repeats.
-    pub duplicates: Vec<(i64, Option<String>)>,
-    /// Messages whose place on the active path changes.
-    pub active_path: Vec<(i64, Option<i64>)>,
-    /// What the active path read outside the session's rows, when the path
-    /// was walked.
-    pub active_path_elsewhere: Option<Vec<active_path::ReadElsewhere>>,
     pub command_norm: Vec<(i64, Option<String>)>,
     pub cost: Vec<(i64, Option<i64>)>,
     pub counts: Option<counts::Projection>,
@@ -202,7 +151,6 @@ pub(crate) struct Output {
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
     pub repository: Option<(Option<String>, Option<String>)>,
-    pub lines: Option<lines::Lines>,
 }
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
@@ -328,21 +276,83 @@ pub(crate) fn any_waiting(conn: &Connection) -> Result<bool> {
     )
 }
 
-/// Marks row summaries stale without advancing any fold's restart key.
-/// The writer records this with the due mark in the same transaction.
-pub(crate) fn invalidate_marks(
-    conn: &Connection,
-    session_pk: i64,
-    duplicates: bool,
-    active_path: bool,
-) -> Result<()> {
-    conn.prepare_cached("DELETE FROM summary_state WHERE session_pk=?1 AND (name=?2 OR name=?3)")?
-        .execute(params![
-            session_pk,
-            duplicates.then_some(duplicates::SUMMARY.name),
-            active_path.then_some(active_path::SUMMARY.name),
-        ])?;
-    Ok(())
+/// Resolve marks against the final composed rows, then lay out this
+/// transaction's affected suffix. The delayed folds also read those marks
+/// and can depend on an earlier call whose result changed visibility.
+pub(crate) fn publish_transcript(
+    tx: &Connection,
+    pk: i64,
+    mut from: Key,
+    check_duplicates: bool,
+    check_path: bool,
+) -> Result<Key> {
+    let duplicates = if check_duplicates || from.is_start() {
+        let marks = duplicates::compute(tx, pk)?;
+        duplicates::apply(tx, &marks)?;
+        marks
+    } else {
+        Vec::new()
+    };
+    let active_path = if check_path || from.is_start() {
+        active_path::publish(tx, pk)?
+    } else {
+        Vec::new()
+    };
+    let mut fold_from = Key::past_every_row();
+    if !from.is_start() && (!duplicates.is_empty() || !active_path.is_empty()) {
+        let mut key = tx.prepare_cached(
+            "SELECT m.session_order, m.id, p.session_order, p.id FROM message m
+             LEFT JOIN message p ON p.id = m.parent_id AND p.session_pk = m.session_pk
+             WHERE m.pk = ?1",
+        )?;
+        let mut call = tx.prepare_cached(
+            "SELECT m.session_order, m.id
+             FROM tool_call t INDEXED BY tool_call_result
+             CROSS JOIN block b ON b.pk = t.call_block_pk
+             CROSS JOIN message m ON m.pk = b.message_pk
+             WHERE t.result_message_id = ?1 AND t.session_pk = ?2
+             ORDER BY m.session_order, m.id LIMIT 1",
+        )?;
+        let mut event = tx.prepare_cached(
+            "SELECT session_order, id
+             FROM event WHERE after_message_id = ?1 AND session_pk = ?2
+             ORDER BY session_order, id LIMIT 1",
+        )?;
+        let marked = duplicates
+            .iter()
+            .map(|(pk, _)| (*pk, true))
+            .chain(active_path.iter().map(|(pk, _)| (*pk, false)));
+        for (message, repeat) in marked {
+            type Keys = (Vec<u8>, String, Option<Vec<u8>>, Option<String>);
+            if let Some((order, id, parent_order, parent)) = key
+                .query_row([message], |r| <Keys>::try_from(r))
+                .optional()?
+            {
+                from = from.min(Key::message(&order, &id));
+                // A repeated reply changes whether its parent is a branch point.
+                if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
+                    from = from.min(Key::message(&order, &id));
+                }
+                // A hidden or revealed anchor changes where its events go.
+                if repeat
+                    && let Some((order, id)) = event
+                        .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
+                        .optional()?
+                {
+                    from = from.min(Key::event(&order, &id));
+                }
+                // A call's fold reads whether its result is on the active path.
+                if let Some((order, id)) = call
+                    .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
+                    .optional()?
+                {
+                    fold_from = fold_from.min(Key::message(&order, &id));
+                }
+            }
+        }
+    }
+    lines::publish(tx, pk, &from)?;
+    Ok(from.min(fold_from))
 }
 
 /// Marks every session pending from the start for the convergence tests.
@@ -687,7 +697,7 @@ impl<'a> Pass<'a> {
         stopping: &dyn Fn() -> bool,
         whole: &mut FromStartCount,
     ) -> Result<u64> {
-        // The unordered step: summaries that mark rows or have their own causes.
+        // A rule change can require publishing new row values before folding.
         let mut taken = Vec::new();
         let mut first = Vec::new();
         // Sessions gone since they were marked: their marks are cleared.
@@ -722,7 +732,7 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let doing = crate::activity::doing_on("summarizing", session_id(snapshot, pk)?);
-            let (mut stale, folds_moved, lines_moved) = self.stale(snapshot, pk, &pending)?;
+            let (mut stale, folds_moved) = self.stale(snapshot, pk, &pending)?;
             let mut output = Output::default();
             let mut computed = Vec::new();
             for &i in &stale {
@@ -733,70 +743,13 @@ impl<'a> Pass<'a> {
                         self.catalog,
                         &mut output,
                     )?,
-                    Some(Kind::Unordered { compute, .. }) => compute(snapshot, pk, &mut output)?,
-                    Some(Kind::Ordered | Kind::AfterOrdered(_) | Kind::Lines) => continue,
+                    Some(Kind::Lineage(compute)) => compute(snapshot, pk, &mut output)?,
+                    Some(Kind::Ordered | Kind::AfterOrdered(_)) => continue,
                 }
                 computed.push(i);
             }
-            // The folds and lines can depend on marks on earlier rows.
             let mut from = pending.from.clone();
-            if !from.is_start() && (!output.duplicates.is_empty() || !output.active_path.is_empty())
-            {
-                let mut key = snapshot.prepare_cached(
-                    "SELECT m.session_order, m.id, p.session_order, p.id FROM message m
-                     LEFT JOIN message p ON p.id = m.parent_id AND p.session_pk = m.session_pk
-                     WHERE m.pk = ?1",
-                )?;
-                let mut call = snapshot.prepare_cached(
-                    "SELECT m.session_order, m.id
-                     FROM tool_call t INDEXED BY tool_call_result
-                     CROSS JOIN block b ON b.pk = t.call_block_pk
-                     CROSS JOIN message m ON m.pk = b.message_pk
-                     WHERE t.result_message_id = ?1 AND t.session_pk = ?2
-                     ORDER BY m.session_order, m.id LIMIT 1",
-                )?;
-                let mut event = snapshot.prepare_cached(
-                    "SELECT session_order, id
-                     FROM event WHERE after_message_id = ?1 AND session_pk = ?2
-                     ORDER BY session_order, id LIMIT 1",
-                )?;
-                let marked = output
-                    .duplicates
-                    .iter()
-                    .map(|(pk, _)| (*pk, true))
-                    .chain(output.active_path.iter().map(|(pk, _)| (*pk, false)));
-                for (message, repeat) in marked {
-                    type Keys = (Vec<u8>, String, Option<Vec<u8>>, Option<String>);
-                    if let Some((order, id, parent_order, parent)) = key
-                        .query_row([message], |r| <Keys>::try_from(r))
-                        .optional()?
-                    {
-                        from = from.min(Key::message(&order, &id));
-                        // A repeated reply changes whether its parent is a branch point.
-                        if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
-                            from = from.min(Key::message(&order, &id));
-                        }
-                        // A hidden or revealed anchor changes where its events go.
-                        if repeat
-                            && let Some((order, id)) = event
-                                .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
-                                .optional()?
-                        {
-                            from = from.min(Key::event(&order, &id));
-                        }
-                        // A call's fold reads whether its result is on the active path.
-                        if let Some((order, id)) = call
-                            .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
-                            .optional()?
-                        {
-                            from = from.min(Key::message(&order, &id));
-                        }
-                    }
-                }
-            }
-            let lines_from = from.clone();
             // Fold rules and command normalization can invalidate checkpoints.
-            // Layout starts where the visible rows or the transcript rules changed.
             if folds_moved || !output.command_norm.is_empty() {
                 from = Key::start();
             }
@@ -807,11 +760,7 @@ impl<'a> Pass<'a> {
             // Publish them with its result when there is no earlier row
             // write to make. Repricing still publishes changed prices and
             // their version together, before the fold.
-            let needs_write = !output.duplicates.is_empty()
-                || !output.active_path.is_empty()
-                || output.active_path_elsewhere.is_some()
-                || !output.command_norm.is_empty()
-                || !output.cost.is_empty();
+            let needs_write = !output.command_norm.is_empty() || !output.cost.is_empty();
             let lineage = if needs_write {
                 stale.retain(|i| !computed.contains(i));
                 first.push(SessionWrite {
@@ -833,8 +782,6 @@ impl<'a> Pass<'a> {
                 stale,
                 marked: pending.from,
                 from,
-                lines_from,
-                lines_moved,
                 lineage,
                 needs_write,
             });
@@ -850,7 +797,7 @@ impl<'a> Pass<'a> {
                 if !fold.needs_write {
                     return true;
                 }
-                // The fold must see exactly the unordered write it follows.
+                // The fold must see exactly the row value write it follows.
                 fold.token.summary = applied.commit;
                 accepted.next().expect("one answer per write")
             });
@@ -880,18 +827,14 @@ impl<'a> Pass<'a> {
         Ok(Some(read.unchecked_transaction()?))
     }
 
-    /// The summaries the session needs: every fold and what follows from
-    /// them; those that mark rows on a complete recomputation; each one a
-    /// marked cause asks for; and each one whose stored version is not its
-    /// current one. Also whether a fold's version moved, which starts every
-    /// fold from the first row, and whether the lines' version moved, which
-    /// writes the lines from the first row.
+    /// Ordered folds run together. A moved fold invalidates the saved
+    /// state, while lineage and row values have independent causes.
     fn stale(
         &self,
         read: &Connection,
         pk: i64,
         pending: &SummaryPending,
-    ) -> Result<(Vec<usize>, bool, bool)> {
+    ) -> Result<(Vec<usize>, bool)> {
         let mut stored = std::collections::HashMap::new();
         let mut statement =
             read.prepare_cached("SELECT name, version FROM summary_state WHERE session_pk = ?1")?;
@@ -901,25 +844,17 @@ impl<'a> Pass<'a> {
         }
         let moved = |i: usize| stored.get(name_of(i)) != self.versions.get(name_of(i));
         let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Ordered) && moved(i));
-        let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
         let stale = (0..ALL.len() + ROW_VALUES.len())
             .filter(|&i| {
                 moved(i)
                     || match ALL.get(i).map(|summary| summary.kind) {
                         None => false,
-                        Some(Kind::Unordered {
-                            cause: Cause::WholeSession,
-                            ..
-                        }) => pending.from.is_start(),
-                        Some(Kind::Unordered {
-                            cause: Cause::Lineage,
-                            ..
-                        }) => pending.lineage,
-                        Some(Kind::Ordered | Kind::AfterOrdered(_) | Kind::Lines) => true,
+                        Some(Kind::Lineage(_)) => pending.lineage,
+                        Some(Kind::Ordered | Kind::AfterOrdered(_)) => true,
                     }
             })
             .collect();
-        Ok((stale, folds_moved, lines_moved))
+        Ok((stale, folds_moved))
     }
 }
 
@@ -960,13 +895,11 @@ impl Batch {
 struct Fold {
     pk: i64,
     token: Token,
-    /// The published summary the fold started from, before its own row marks.
+    /// The published summary the fold started from, before its own row value changes.
     resume_at: Option<i64>,
     stale: Vec<usize>,
     marked: Key,
     from: Key,
-    lines_from: Key,
-    lines_moved: bool,
     lineage: Option<polylogue_model::read::SessionLineage>,
     needs_write: bool,
 }
@@ -986,23 +919,20 @@ impl Fold {
             stale,
             marked,
             from,
-            lines_from,
-            lines_moved,
             lineage,
             ..
         } = self;
         if Token::read(snapshot, pk)?.map(|(t, _)| t) != Some(token) {
-            // Its rows changed since its unordered step: it stays pending.
+            // Its rows changed since its row values were read: it stays pending.
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
-        let doing =
-            crate::activity::doing_on("folding session summaries and transcript", id.clone());
+        let doing = crate::activity::doing_on("folding session summaries", id.clone());
         let run = ordered::OrderedSummaryDriver {
             conn: snapshot,
             end_states,
         }
-        .session_with_layout(pk, &from, Some((&lines_from, lines_moved)), resume_at)?;
+        .resume(pk, &from, resume_at)?;
         crate::writer::folded(run.read);
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
@@ -1013,20 +943,15 @@ impl Fold {
                 compute(snapshot, pk, &mut output)?;
             }
         }
-        let lines = output.lines.as_ref().expect("requested transcript layout");
-        if run.read >= ordered::EVERY || lines.read >= ordered::EVERY {
+        if run.read >= ordered::EVERY {
             crate::log!(
                 info,
-                "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows \
-                     read; lines from line {} of {}, {} units read",
+                "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows read",
                 marked.row(),
                 from.row(),
                 run.began,
                 run.read,
-                run.rows,
-                lines.start,
-                lines.before,
-                lines.read
+                run.rows
             );
         }
         drop(tx);
@@ -1114,7 +1039,7 @@ struct SummaryPending {
 /// its own rows (`session.changed`; `None` once the session is gone) and the
 /// count of markings of it (`summary_pending.marked`), which moves with
 /// every cause. The last summary commit distinguishes a new pending mark
-/// from an earlier one and fences overlapping unordered writes.
+/// from an earlier one and fences overlapping row value writes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Token {
     changed: Option<i64>,
@@ -1175,7 +1100,7 @@ impl Write {
         self.claims.iter().any(admission::Claim::is_waited_for)
     }
 
-    /// The fold reads this step's marks from a separate connection.
+    /// The fold reads this step's row values from a separate connection.
     pub(crate) fn precedes_folds(&self) -> bool {
         !self.finish
     }
@@ -1193,7 +1118,7 @@ struct SessionWrite {
     /// The summaries and row values computed, as places in [`declared`].
     computed: Vec<usize>,
     output: Output,
-    /// An earlier row reached by the unordered step's marks.
+    /// An earlier row reached by the row value changes.
     restart: Option<Key>,
     /// Where the folds started and the states they kept, when they ran.
     folded: Option<Folded>,
@@ -1258,13 +1183,7 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version",
     )?;
     for session in &write.sessions {
-        if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token)
-            || !session
-                .output
-                .active_path_elsewhere
-                .as_deref()
-                .map_or(Ok(true), |read| active_path::still_as_read(tx, read))?
-        {
+        if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token) {
             applied.push(false);
             continue;
         }
@@ -1274,7 +1193,7 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         };
         apply_output(tx, session.pk, &session.output)?;
         if let Some(restart) = &session.restart {
-            // A retry still has to reach these rows once their marks are stored.
+            // A retry still has to reach these rows once their new values are stored.
             tx.prepare_cached(
                 "UPDATE summary_pending SET from_order = min(from_order, ?2) WHERE session_pk = ?1",
             )?
@@ -1313,13 +1232,6 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     if let Some(value) = &output.lineage {
         lineage::apply(tx, pk, value)?;
     }
-    duplicates::apply(tx, &output.duplicates)?;
-    active_path::apply(
-        tx,
-        pk,
-        &output.active_path,
-        output.active_path_elsewhere.as_deref(),
-    )?;
     tool_calls::apply_command_norm(tx, &output.command_norm)?;
     cost::apply(tx, &output.cost)?;
     if let Some(value) = &output.counts {
@@ -1339,9 +1251,6 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     }
     if let Some((repo, root)) = &output.repository {
         repository::apply(tx, pk, repo, root)?;
-    }
-    if let Some(lines) = &output.lines {
-        lines::apply(tx, pk, lines)?;
     }
     Ok(())
 }

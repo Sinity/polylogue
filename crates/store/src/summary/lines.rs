@@ -1,8 +1,7 @@
 //! Transcript lines (`transcript_line`): per session,
 //! the ordered lines a transcript can show, with token estimates and
-//! running counts, written by the session summary from the session's
-//! assembled rows. The writer only marks the session pending with the earliest
-//! row key its changes reached; nothing here runs in its transaction.
+//! running counts. Composition publishes them with the rows and message
+//! marks they describe. Rule changes invalidate the parse generation.
 //!
 //! The lines are kept from a stored state: the lines themselves, each
 //! unit's first line holding its row's key (`row_key`) and the counts
@@ -23,7 +22,7 @@
 //! greatest clock up to that message (`time_bound`), so a run can find the
 //! same boundary in already written lines.
 
-use super::ordered::{Key, MessageRow};
+use super::ordered::Key;
 #[cfg(test)]
 mod tests;
 use crate::content::{ContentPiece, ContentRange};
@@ -41,17 +40,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 #[cfg(test)]
-pub(crate) use tests::{compute, computed_entries};
-
-/// Its key in `summary_state`.
-pub(crate) const NAME: &str = "transcript_lines";
-/// Bumped when the rules change; every session's lines are written again.
-pub(crate) const VERSION: i64 = 2;
+pub(crate) use tests::computed_entries;
 
 row! {
-    /// A session's line counters and totals, stored as the `state` of its
-    /// `transcript_lines` row in `summary_state`: what cursors bind and
-    /// parses page with.
+    /// Cursor versions and running totals of a nonempty transcript.
     pub(crate) struct LineState {
         /// Moves when lines are added at the end.
         pub append_seq: i64,
@@ -73,38 +65,24 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 
 /// The session's line state, when its lines were written.
 pub(crate) fn state(conn: &Connection, session_pk: i64) -> Result<Option<LineState>> {
-    let bytes: Option<Option<Vec<u8>>> = conn
-        .prepare_cached("SELECT state FROM summary_state WHERE name = ?1 AND session_pk = ?2")?
-        .query_row(params![NAME, session_pk], |r| r.get(0))
+    let bytes: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT state FROM transcript_state WHERE session_pk = ?1")?
+        .query_row([session_pk], |r| r.get(0))
         .optional()?;
     bytes
-        .flatten()
         .map(|bytes| LineState::from_bytes(&mut bytes.as_slice()))
         .transpose()
 }
 
 /// What a run computed, for the writer to apply ([`apply`]): the lines
 /// from `from` on, which replace those stored there, and the new state.
-pub(crate) struct Lines {
+struct Lines {
     /// The first line replaced; `None` when no line changes.
     from: Option<i64>,
     lines: Vec<Line>,
     /// Kept units' first lines with a changed row key or time bound.
     updated_heads: Vec<UpdatedHead>,
     state: LineState,
-    /// The units the run read from the session's rows.
-    pub read: u64,
-    /// The line the run started from, and the session's lines before it.
-    pub start: i64,
-    pub before: i64,
-}
-
-impl Lines {
-    /// How many lines the run writes.
-    #[cfg(test)]
-    pub(crate) fn written(&self) -> usize {
-        self.lines.len()
-    }
 }
 
 struct Line {
@@ -136,8 +114,8 @@ struct UpdatedHead {
     event_pk: Option<i64>,
 }
 
-/// Writes a run's lines and state; the summary's token check has passed.
-pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
+/// Replace only the changed suffix and publish its counters.
+fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
     let mut update_head = tx.prepare_cached(
         "UPDATE transcript_line SET row_key = ?3, time_bound = ?4, message_pk = ?5, event_pk = ?6
          WHERE session_pk = ?1 AND position = ?2",
@@ -190,112 +168,62 @@ pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
     // A session without lines keeps no line state, however it came to have
     // none (never had a line, or its last line moved to another session):
     // its next run starts whole and a read finds it empty.
-    let state = (lines.state.entries > 0).then(|| {
+    if lines.state.entries == 0 {
+        tx.prepare_cached("DELETE FROM transcript_state WHERE session_pk = ?1")?
+            .execute([session_pk])?;
+    } else {
         let mut state = Vec::new();
         lines.state.to_bytes(&mut state);
-        state
-    });
-    tx.prepare_cached(
-        "INSERT INTO summary_state(name, session_pk, version, state) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version, state = excluded.state",
-    )?
-    .execute(params![NAME, session_pk, VERSION.to_string(), state])?;
+        tx.prepare_cached(
+            "INSERT INTO transcript_state(session_pk, state) VALUES (?1, ?2)
+             ON CONFLICT(session_pk) DO UPDATE SET state = excluded.state
+             WHERE state <> excluded.state",
+        )?
+        .execute(params![session_pk, state])?;
+    }
     Ok(())
 }
 
-/// Layout shares the fold's message order. Its start depends on written
-/// positions as well as row keys because an event can reach back.
-pub(super) struct Layout<'c> {
-    conn: &'c Connection,
-    session_pk: i64,
-    session: String,
-    state: Option<LineState>,
-    links: Vec<u8>,
-    changed: i64,
-    build: Option<Build>,
-    // Rules can change the lines while leaving their source identities intact.
-    rules_changed: bool,
+pub(super) fn publish(tx: &Connection, session_pk: i64, from: &Key) -> Result<()> {
+    let lines = compute(tx, session_pk, from, state(tx, session_pk)?)?;
+    apply(tx, session_pk, &lines)
 }
 
-impl<'c> Layout<'c> {
-    pub(super) fn new(
-        conn: &'c Connection,
-        session_pk: i64,
-        from: &Key,
-        rules_changed: bool,
-    ) -> Result<Self> {
-        let state = state(conn, session_pk)?;
-        let start = match &state {
-            None => Start::Whole,
-            Some(_) if rules_changed || from.is_start() => Start::Whole,
-            Some(state) => start(conn, session_pk, from, state.entries)?,
-        };
-        let build = match start {
-            Start::Links => None,
-            Start::Whole => Some(Build::new(conn, session_pk, None, from, rules_changed)?),
-            Start::From(point) => Some(Build::new(conn, session_pk, Some(point), from, false)?),
-        };
-        let (session, changed) = conn
-            .prepare_cached("SELECT id, commit_number FROM session WHERE pk = ?1")?
-            .query_row([session_pk], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let links = links_identity(conn, session_pk)?;
-        Ok(Self {
-            conn,
-            session_pk,
-            session,
-            state,
-            links,
-            changed,
-            build,
-            rules_changed,
-        })
-    }
-
-    /// First canonical message row to read, inclusive.
-    pub(super) fn first(&self) -> Option<&Key> {
-        self.build.as_ref().map(|build| &build.first)
-    }
-
-    pub(super) fn message(&mut self, message: &MessageRow, fields: MessageFields) -> Result<()> {
-        let build = self.build.as_mut().expect("layout is reading messages");
-        build.message(
-            self.conn,
-            self.session_pk,
-            self.state.as_ref().filter(|_| !self.rules_changed),
-            &self.session,
-            message,
-            fields,
-        )
-    }
-
-    pub(super) fn finish(self) -> Result<Lines> {
-        if let Some(build) = self.build {
-            return build.finish(
-                self.conn,
-                self.session_pk,
-                self.state,
-                self.links,
-                self.changed,
-                self.rules_changed,
-            );
-        }
-        let mut state = self
-            .state
-            .ok_or_else(|| StoreError::internal("a session without lines has a start"))?;
-        if state.links != self.links {
-            state.rewrite_version = (state.rewrite_version + 1).max(self.changed);
-            state.links = self.links;
-        }
-        Ok(Lines {
-            start: state.entries,
-            before: state.entries,
-            from: None,
-            lines: Vec::new(),
-            updated_heads: Vec::new(),
-            state,
-            read: 0,
-        })
-    }
+/// Start before the first affected message or event. Without a previous
+/// publication the entire session comes from its composed rows.
+fn compute(
+    conn: &Connection,
+    session_pk: i64,
+    from: &Key,
+    state: Option<LineState>,
+) -> Result<Lines> {
+    let (session, changed): (String, i64) = conn
+        .prepare_cached("SELECT id, commit_number FROM session WHERE pk = ?1")?
+        .query_row([session_pk], |r| <(_, _)>::try_from(r))?;
+    let links = links_identity(conn, session_pk)?;
+    let mut layout = match &state {
+        None => Layout::new(conn, session_pk, None, from, false)?,
+        Some(_) if from.is_start() => Layout::new(conn, session_pk, None, from, true)?,
+        Some(state) => match start(conn, session_pk, from, state.entries)? {
+            Start::Links => {
+                let mut state = state.clone();
+                if state.links != links {
+                    state.rewrite_version = (state.rewrite_version + 1).max(changed);
+                    state.links = links;
+                }
+                return Ok(Lines {
+                    from: None,
+                    lines: Vec::new(),
+                    updated_heads: Vec::new(),
+                    state,
+                });
+            }
+            Start::Whole => Layout::new(conn, session_pk, None, from, true)?,
+            Start::From(point) => Layout::new(conn, session_pk, Some(point), from, true)?,
+        },
+    };
+    layout.messages(conn, session_pk, state.as_ref(), &session)?;
+    layout.finish(conn, session_pk, state, links, changed)
 }
 
 /// Where a session's run starts.
@@ -521,46 +449,33 @@ impl Unit {
     }
 }
 
-/// Message fields only layout reads. The driver borrows the rest of the
-/// header and the spans of its blocks from the same row as the folds.
-pub(super) struct MessageFields {
+/// Only the selected statement and block spans needed for a transcript.
+/// Bodies are decoded lazily when a unit cannot reuse its published lines.
+struct MessageRow {
+    pk: i64,
+    id: String,
+    key: Key,
+    at: Option<i64>,
+    prompt_kind: Option<String>,
+    model: Option<String>,
     role: String,
     version: Vec<u8>,
     tokens: [Option<i64>; 3],
     place: MessagePlace,
+    blocks: Vec<BlockFields>,
 }
 
-impl MessageFields {
-    pub(super) const COLUMNS: &str = ", m.role, s.hash,
-        m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.on_active_path,
-        CASE WHEN m.duplicate_of IS NULL THEN EXISTS(
-            SELECT 1 FROM message c INDEXED BY message_parent
-            WHERE c.session_pk = m.session_pk AND c.parent_id = m.id
-              AND c.duplicate_of IS NULL LIMIT 1 OFFSET 1
-        ) ELSE 0 END";
-
-    pub(super) fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
-        Ok(Self {
-            role: row.get(at)?,
-            version: row.get(at + 1)?,
-            tokens: [row.get(at + 2)?, row.get(at + 3)?, row.get(at + 4)?],
-            place: MessagePlace {
-                active_path: (row.get::<_, Option<i64>>(at + 5)? == Some(0)).then_some(false),
-                branch_point: row.get(at + 6)?,
-            },
-        })
-    }
-
-    fn content(&self, message: &MessageRow) -> [u8; 32] {
+impl MessageRow {
+    fn content(&self) -> [u8; 32] {
         let mut digest = blake3::Hasher::new();
         digest.update(b"message\0");
-        digest.update(message.id.as_bytes());
+        digest.update(self.id.as_bytes());
         digest.update(b"\0");
         digest.update(&self.version);
         for value in [
             Some(self.role.as_str()),
-            message.prompt_kind.as_deref(),
-            message.model.as_deref(),
+            self.prompt_kind.as_deref(),
+            self.model.as_deref(),
         ] {
             digest.update(b"\0");
             digest.update(value.unwrap_or("").as_bytes());
@@ -568,11 +483,9 @@ impl MessageFields {
         digest.update(b"\0");
         // Keep the identity's original ordinal encoding, including holes in
         // partial occurrences and the empty list for a message without blocks.
-        let ordinal =
-            |block: &super::ordered::BlockRow| block.layout.as_ref().expect("layout block").ordinal;
-        match message.blocks.as_slice() {
+        match self.blocks.as_slice() {
             [] => {}
-            [block] if ordinal(block) == 0 => {
+            [block] if block.ordinal == 0 => {
                 digest.update(b"0");
             }
             blocks => {
@@ -581,7 +494,7 @@ impl MessageFields {
                     if n > 0 {
                         shown.push(',');
                     }
-                    write!(&mut shown, "{}", ordinal(block)).expect("write to string");
+                    write!(&mut shown, "{}", block.ordinal).expect("write to string");
                 }
                 digest.update(shown.as_bytes());
             }
@@ -597,14 +510,14 @@ impl MessageFields {
     }
 }
 
-pub(super) struct BlockFields {
+struct BlockFields {
     ordinal: u64,
     piece: ContentPiece,
     text: Option<ContentRange>,
 }
 
 impl BlockFields {
-    pub(super) fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+    fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
         let ordinal = match row.get::<_, Option<String>>(at + 1)? {
             Some(source) => crate::encoding::source_ordinal(&source).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -802,7 +715,7 @@ fn events_from(
     let mut found: HashMap<i64, EventRow> = HashMap::new();
     // Walk the anchor range on the message index. Only events need to
     // be loaded here: the message body and its layout fields follow in the
-    // shared ordered stream.
+    // message scan.
     let mut following = conn.prepare_cached(&format!(
         "SELECT {}
          FROM message m INDEXED BY message_session
@@ -926,9 +839,8 @@ struct WrittenLine {
 }
 
 /// The written suffix and the events to place around its ordered messages.
-struct Build {
+struct Layout {
     first: Key,
-    first_seq: i64,
     time_bound: Option<i64>,
     after: HashMap<i64, Vec<Unit>>,
     timed: VecDeque<(i64, Unit)>,
@@ -947,13 +859,13 @@ struct Build {
     extended: bool,
 }
 
-impl Build {
+impl Layout {
     fn new(
         conn: &Connection,
         session_pk: i64,
         point: Option<StartPoint>,
         from: &Key,
-        rules_changed: bool,
+        reuse: bool,
     ) -> Result<Self> {
         let first_seq = point.as_ref().map_or(0, |point| point.seq);
         let extra = if point.is_some() {
@@ -973,7 +885,7 @@ impl Build {
             }
         }
         timed.sort_by_key(|(at, _)| *at);
-        let written: Vec<WrittenLine> = if rules_changed {
+        let written: Vec<WrittenLine> = if !reuse {
             Vec::new()
         } else {
             conn
@@ -1002,7 +914,6 @@ impl Build {
         Ok(Self {
             first: point.map_or_else(Key::start, |point| point.key),
             time_bound,
-            first_seq,
             after,
             timed: timed.into(),
             trailing,
@@ -1021,6 +932,64 @@ impl Build {
         })
     }
 
+    /// Stream the affected messages in canonical order. An event may pull
+    /// the start earlier than the changed row. Do not read any fold state.
+    fn messages(
+        &mut self,
+        conn: &Connection,
+        session_pk: i64,
+        state: Option<&LineState>,
+        session: &str,
+    ) -> Result<()> {
+        let mut messages = conn.prepare_cached(
+            "SELECT m.pk, m.id, m.session_order, m.at, m.prompt_kind, m.model, m.role, s.hash,
+                    m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.on_active_path,
+                    EXISTS(SELECT 1 FROM message c INDEXED BY message_parent
+                           WHERE c.session_pk=m.session_pk AND c.parent_id=m.id
+                             AND c.duplicate_of IS NULL LIMIT 1 OFFSET 1)
+             FROM message m INDEXED BY message_session
+             JOIN message_parse s ON s.pk=m.statement_pk
+             WHERE m.session_pk=?1 AND (m.session_order,m.id) >= (?2,?3)
+               AND m.duplicate_of IS NULL
+             ORDER BY m.session_order,m.id",
+        )?;
+        let mut blocks = conn.prepare_cached(&format!(
+            "SELECT b.position, b.source_position, {}
+             FROM block b {} WHERE b.message_pk=?1 ORDER BY b.position",
+            crate::ordered_blocks::COLUMNS,
+            crate::ordered_blocks::TEXT_JOIN,
+        ))?;
+        let mut rows = messages.query(params![
+            session_pk,
+            self.first.order(),
+            self.first.message_id().unwrap_or("")
+        ])?;
+        while let Some(row) = rows.next()? {
+            let pk: i64 = row.get(0)?;
+            let id: String = row.get(1)?;
+            let message = MessageRow {
+                pk,
+                key: Key::message(&row.get::<_, Vec<u8>>(2)?, &id),
+                id,
+                at: row.get(3)?,
+                prompt_kind: row.get(4)?,
+                model: row.get(5)?,
+                role: row.get(6)?,
+                version: row.get(7)?,
+                tokens: [row.get(8)?, row.get(9)?, row.get(10)?],
+                place: MessagePlace {
+                    active_path: (row.get::<_, Option<i64>>(11)? == Some(0)).then_some(false),
+                    branch_point: row.get(12)?,
+                },
+                blocks: blocks
+                    .query_map([pk], |r| BlockFields::read(r, 0))?
+                    .collect::<rusqlite::Result<_>>()?,
+            };
+            self.message(conn, session_pk, state, session, &message)?;
+        }
+        Ok(())
+    }
+
     fn message(
         &mut self,
         conn: &Connection,
@@ -1028,7 +997,6 @@ impl Build {
         state: Option<&LineState>,
         session: &str,
         message: &MessageRow,
-        fields: MessageFields,
     ) -> Result<()> {
         if let Some(at) = message.at {
             while self.timed.front().is_some_and(|(time, _)| *time < at) {
@@ -1042,17 +1010,11 @@ impl Build {
             key: message.key.clone(),
             id: message.id.clone(),
             at: message.at,
-            content: fields.content(message),
-            place: fields.place,
+            content: message.content(),
+            place: message.place,
             time_bound: self.time_bound,
         };
-        self.emit(
-            conn,
-            session_pk,
-            state,
-            unit,
-            Some((session, message, fields)),
-        )?;
+        self.emit(conn, session_pk, state, unit, Some((session, message)))?;
         if let Some(events) = self.after.remove(&message.pk) {
             for event in events {
                 self.emit(conn, session_pk, state, event, None)?;
@@ -1067,7 +1029,7 @@ impl Build {
         session_pk: i64,
         state: Option<&LineState>,
         unit: Unit,
-        message: Option<(&str, &MessageRow, MessageFields)>,
+        message: Option<(&str, &MessageRow)>,
     ) -> Result<()> {
         self.read += 1;
         let identity = unit.identity()?;
@@ -1156,9 +1118,8 @@ impl Build {
         state: Option<LineState>,
         links: Vec<u8>,
         changed: i64,
-        rules_changed: bool,
     ) -> Result<Lines> {
-        let prior = state.as_ref().filter(|_| !rules_changed);
+        let prior = state.as_ref();
         while let Some((_, event)) = self.timed.pop_front() {
             self.emit(conn, session_pk, prior, event, None)?;
         }
@@ -1166,14 +1127,9 @@ impl Build {
             self.emit(conn, session_pk, prior, event, None)?;
         }
         let end = prior.map_or(0, |state| state.entries);
-        let replaced = if rules_changed {
-            Some(0)
-        } else {
-            self.written.get(self.same).map(|unit| unit.seq)
-        };
+        let replaced = self.written.get(self.same).map(|unit| unit.seq);
         let (next, counts) = match self.running {
             Some(running) => (self.next, encode_counts(&running)),
-            None if rules_changed => (0, encode_counts(&ItemCounts::default())),
             None => match replaced {
                 // The current units end before the written ones.
                 Some(seq) => (seq, encode_counts(&unit_counts(conn, session_pk, seq)?)),
@@ -1190,8 +1146,7 @@ impl Build {
         };
         let after = self.same + usize::from(self.extended);
         let links_moved = state.as_ref().is_some_and(|state| state.links != links);
-        let rewritten =
-            after < self.written.len() || links_moved || rules_changed && state.is_some();
+        let rewritten = after < self.written.len() || links_moved;
         let appended = self.grew || self.header_moved || (after as u64) < self.read;
         // A session removed and stored again never repeats an earlier
         // cursor's rewrite version.
@@ -1222,9 +1177,6 @@ impl Build {
                 entries: next,
                 counts,
             },
-            read: self.read,
-            start: self.first_seq,
-            before: end,
         })
     }
 }
@@ -1254,7 +1206,7 @@ fn unit_entries(
     session_pk: i64,
     unit: &Unit,
     stored: Option<(i64, i64, &[u8])>,
-    message: Option<(&str, &MessageRow, MessageFields)>,
+    message: Option<(&str, &MessageRow)>,
     reader: &mut crate::content::Reader,
 ) -> Result<Vec<IndexEntry>> {
     match unit {
@@ -1290,8 +1242,8 @@ fn unit_entries(
             }
             #[cfg(any(test, feature = "fixture"))]
             counted::add(&counted::BODIES, 1);
-            let (session, row, fields) = message.expect("layout message");
-            let (message, ordinals) = message_body(conn, reader, session, row, fields)?;
+            let (session, row) = message.expect("layout message");
+            let (message, ordinals) = message_body(conn, reader, session, row)?;
             Ok(message_entries(&message, &ordinals, *place))
         }
         Unit::Event {
@@ -1359,12 +1311,10 @@ fn message_body(
     reader: &mut crate::content::Reader,
     session: &str,
     row: &MessageRow,
-    fields: MessageFields,
 ) -> Result<(Message, Vec<u64>)> {
     let mut blocks = Vec::with_capacity(row.blocks.len());
     let mut ordinals = Vec::with_capacity(row.blocks.len());
     for block in &row.blocks {
-        let block = block.layout.as_ref().expect("layout block");
         let mut body = crate::ordered_blocks::body(conn, reader, block.piece, false)?;
         if let Some(text) = block.text {
             crate::encoding::restore_text(&mut body, reader.text(conn, text)?);
@@ -1378,14 +1328,14 @@ fn message_body(
             .transpose()
             .map_err(StoreError::stored_data)
     };
-    let [input, cached_input, cache_write] = fields.tokens;
+    let [input, cached_input, cache_write] = row.tokens;
     let (input, cached_input, cache_write) =
         (token(input)?, token(cached_input)?, token(cache_write)?);
     let message = Message {
         id: MessageId::parse(&row.id).map_err(StoreError::stored_data)?,
         session: SessionId::parse(session).map_err(StoreError::stored_data)?,
         parent: None,
-        role: crate::row::decode_name::<Role>(0, fields.role)?,
+        role: crate::row::decode_name::<Role>(0, row.role.clone())?,
         at: row
             .at
             .map(|ms| {
