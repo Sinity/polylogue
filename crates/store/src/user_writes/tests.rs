@@ -8,6 +8,9 @@ pub(crate) fn apply(
     r: &UserRequest,
     seq: i64,
 ) -> Result<UserOutcome> {
+    if let Some(known) = crate::authored_records::known_request(tx, r)? {
+        return Ok(crate::user_state::committed(tx, &known)?.outcome.outcome);
+    }
     apply_resolving(tx, tx, r, seq, Preparation::plain(None)).map(|receipt| receipt.outcome)
 }
 
@@ -389,7 +392,9 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
             )
             .map(|committed| committed.outcome)
     };
+    let before = w.writer.archive().committed_position();
     let error = submitted().unwrap_err();
+    assert_eq!(w.writer.archive().committed_position(), before);
     assert!(
         error.to_string().contains("synthetic kept insert failure"),
         "{error:?}"

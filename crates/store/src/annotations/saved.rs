@@ -21,9 +21,9 @@ row! {
         id: String,
     }
     statements {
-        const CURRENT_OF_NAME = "SELECT a.id FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
+        const CURRENT_OF_NAME = "SELECT a.id FROM authored.annotation a JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=a.id
             WHERE a.kind=?1 AND a.key=?2 AND r.state='current' ORDER BY a.id";
-        const CURRENT_OF_ROOT = "SELECT a.id FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
+        const CURRENT_OF_ROOT = "SELECT a.id FROM authored.annotation a JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=a.id
             WHERE a.kind='saved_query' AND a.root=?1 AND r.state='current' ORDER BY a.id";
         const HISTORY_OF_NAME = "SELECT id FROM authored.annotation WHERE kind='saved_query' AND root IN
             (SELECT root FROM authored.annotation WHERE kind='saved_query' AND key=?1) ORDER BY id";
@@ -35,7 +35,7 @@ row! {
         key: String,
     }
     statements {
-        const MATCHING_HASHES = "SELECT DISTINCT a.key FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
+        const MATCHING_HASHES = "SELECT DISTINCT a.key FROM authored.annotation a JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=a.id
             WHERE a.kind='saved_query' AND r.state='current'
             AND json_extract(a.value,'$.hash') IN (SELECT value FROM json_each(?1)) ORDER BY a.key";
     }

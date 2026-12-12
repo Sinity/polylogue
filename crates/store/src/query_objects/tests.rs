@@ -17,7 +17,7 @@ use query_language::{
     time::{Clock, DaySetting},
 };
 
-pub(super) fn sample_object(text: &str) -> QueryObject {
+pub(crate) fn sample_object(text: &str) -> QueryObject {
     polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default(), |_| Ok(()))
         .unwrap()
         .query_object()
@@ -37,7 +37,7 @@ fn run_id(label: &str) -> polylogue_model::RunId {
     .unwrap()
 }
 
-pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPosition) -> QueryRun {
+pub(crate) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPosition) -> QueryRun {
     let clock = Clock::new(
         jiff::Timestamp::from_millisecond(at).unwrap(),
         DaySetting::new(
@@ -101,7 +101,7 @@ pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
     }
 }
 
-fn outcome(run: &QueryRun, count: u64) -> QueryRunOutcome {
+pub(crate) fn outcome(run: &QueryRun, count: u64) -> QueryRunOutcome {
     QueryRunOutcome {
         run: run.id.clone(),
         binding_hash: run.binding_hash().unwrap(),
@@ -416,7 +416,13 @@ fn result_output_schemas_require_the_kept_columns() {
         .archive()
         .query_object(genuine.clone(), None)
         .unwrap();
-    assert!(archive.writer.archive().query_object(forged, None).is_err());
+    assert!(
+        archive
+            .writer
+            .archive()
+            .query_object(forged.clone(), None)
+            .is_err()
+    );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     assert_eq!(
         pool.reader()
@@ -425,6 +431,47 @@ fn result_output_schemas_require_the_kept_columns() {
             .unwrap()
             .unwrap(),
         genuine
+    );
+
+    // Simulate a previously stored winner with the same normal form but a
+    // different result witness. Checking the proposed question alone passes.
+    let db = crate::authored_records::test_db::writer(&archive.archive.paths);
+    db.execute(
+        "UPDATE queries.query SET definition=?1 WHERE hash=?2",
+        params![pack(&forged).unwrap(), genuine.id.to_string()],
+    )
+    .unwrap();
+    let before = archive.writer.archive().committed_position();
+    let request = crate::fixture::authored::operator_request(
+        "dependent".into(),
+        polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+            name: Some("dependent".into()),
+            query: "result:kept".into(),
+            read_position: "synthetic-read".into(),
+            rows_json: r#"{"unit":"sessions","columns":[],"rows":[]}"#.into(),
+            denominator: Some("sessions".into()),
+            watch: None,
+            outcomes: None,
+        })),
+    );
+    let result = archive.writer.archive().submit(
+        crate::writer::CheckedRequest {
+            request,
+            scope: None,
+            preparation: Some(crate::user_writes::PreparationContext::new(vec![])),
+            parent: None,
+        },
+        None,
+    );
+    assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+    assert_eq!(archive.writer.archive().committed_position(), before);
+    assert!(
+        archive
+            .writer
+            .archive()
+            .committed_for("dependent")
+            .unwrap()
+            .is_none()
     );
 }
 

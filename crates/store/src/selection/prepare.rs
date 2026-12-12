@@ -1,11 +1,10 @@
-//! One binder serves pinned reads and accepting original/scratch views.
+//! One binder serves pinned reads and accepting original and authored views.
 use super::*;
 use polylogue_query::{Bindings, SavedQuery, SavedQueryBody};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
-/// Query objects prepared by the writer's one ordered preflight. They are
-/// neither confirmed nor queued; final acceptance never supplies them.
+/// Immutable questions defined by the authored prefix of this request.
 #[derive(Default)]
 pub(crate) struct ProvisionalQueries {
     objects: BTreeMap<String, polylogue_model::query_objects::QueryObject>,
@@ -23,25 +22,30 @@ impl ProvisionalQueries {
         self.objects.entry(object.id.to_string()).or_insert(object);
         Ok(())
     }
-    /// The one prepared query whose id starts with `prefix`; two are
-    /// ambiguous, as they are among stored queries.
-    fn by_prefix(&self, prefix: &str) -> Result<Option<QueryId>, QueryError> {
-        let matching: Vec<QueryId> = self
-            .objects
-            .values()
-            .filter(|object| object.id.to_string().starts_with(prefix))
-            .map(|object| object.id)
-            .collect();
-        match matching.as_slice() {
-            [] => Ok(None),
-            [only] => Ok(Some(*only)),
-            _ => Err(QueryError::Ambiguous {
-                what: format!("query:{prefix}"),
-                candidates: matching.iter().map(ToString::to_string).collect(),
-            }),
+    /// Uniqueness is over the union at the supplying cut. The same full
+    /// identity can be present both on disk and in this request.
+    fn by_prefix(
+        &self,
+        prefix: &str,
+        stored: Option<QueryId>,
+    ) -> Result<Option<QueryId>, QueryError> {
+        let mut found = stored;
+        for (key, object) in self.objects.range(prefix.to_owned()..) {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if let Some(other) = found
+                && other != object.id
+            {
+                return Err(QueryError::Ambiguous {
+                    what: format!("query:{prefix}"),
+                    candidates: vec![other.to_string(), object.id.to_string()],
+                });
+            }
+            found = Some(object.id);
         }
+        Ok(found)
     }
-    /// The prepared body held by this preflight; reading it persists nothing.
     pub(crate) fn object(
         &self,
         id: QueryId,
@@ -57,7 +61,7 @@ impl ProvisionalQueries {
 
 /// The caller owns both pinned snapshots and their source/scope guards. Typed
 /// references resolve only in `original`; authored metadata comes only from
-/// `authored`, including pending scratch effects. No execution clock is needed.
+/// `authored`, including earlier uncommitted effects. No execution clock is needed.
 pub(crate) fn prepare_query_plan_on(
     original: &Connection,
     authored: &Connection,
@@ -186,12 +190,9 @@ pub(crate) fn named_definitions(
             continue;
         }
         let stored = crate::query_objects::query_object_on(original, name)?.map(|found| found.id);
-        let found = match stored {
-            Some(found) => Some(found),
-            None => match provisional {
-                Some(prepared) => prepared.by_prefix(name)?,
-                None => None,
-            },
+        let found = match provisional {
+            Some(prepared) => prepared.by_prefix(name, stored)?,
+            None => stored,
         }
         .ok_or_else(|| QueryError::Unavailable {
             reason: format!("saved query:{name} is unavailable"),
@@ -366,7 +367,7 @@ fn saved_queries_from(
 }
 
 /// Shared stored-body resolver for named annotations and explicit typed hashes.
-/// Provisional input stays private to the writer's preflight.
+/// Only the authored writer sees definitions pending in the current request.
 fn stored_bindings(
     original: &Connection,
     authored: &Connection,

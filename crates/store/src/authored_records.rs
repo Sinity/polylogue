@@ -1,7 +1,5 @@
 //! Authored records: the stored requests with their outcomes and effects.
-//! Authored changes are fixed once. A saved query's preflight runs its request
-//! in a savepoint on the authored writer's connection and rolls it back
-//! ([`trial`]); literal deliveries come directly from their committed body;
+//! Literal deliveries come directly from their committed body, and
 //! restored records apply recorded effects without selecting targets,
 //! families or claims again.
 pub(crate) mod lines;
@@ -84,19 +82,6 @@ pub(crate) fn known_request(
             Ok(Some(prepared))
         }
     }
-}
-
-/// Runs `visit` on the authored writer's connection inside a savepoint that is
-/// always rolled back, so a preflight sees the archive with its own request
-/// applied and writes nothing.
-pub(crate) fn trial<T>(
-    authored: &Connection,
-    visit: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    authored.execute_batch("SAVEPOINT trial")?;
-    let result = visit(authored);
-    authored.execute_batch("ROLLBACK TO trial; RELEASE trial")?;
-    result
 }
 
 /// Checks a recorded request's internal consistency without applying it.

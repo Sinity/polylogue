@@ -1,69 +1,74 @@
-//! A saved query's objects are stored before the assertion that names them.
-//! The private preflight orders the proposals and writes nothing else.
+//! A request resolves against one selected index and one published source cut.
+//! Its authored facts come from its own transaction, which stays open while
+//! the independent query writer commits immutable prerequisites.
 use super::*;
-use polylogue_model::annotation::AnnotationKind;
+use std::os::unix::fs::MetadataExt;
 
-impl WriterThread {
-    pub(super) fn preflight_saved(
-        &mut self,
-        index: &Connection,
-        request: &UserRequest,
-        preparation: Option<&crate::user_writes::PreparationContext>,
+pub(super) struct Source {
+    conn: Connection,
+    files: Arc<super::super::index_build::IndexFiles>,
+}
+
+#[derive(Clone)]
+pub(super) struct Selection {
+    scope: crate::ReadScopeToken,
+    identity: (u64, u64),
+}
+
+impl Selection {
+    // Index installation need not reset the access scope.
+    pub(super) fn check(&self, archive: &Archive) -> Result<()> {
+        scoped::require_current(archive, Some(&self.scope))?;
+        let metadata = std::fs::metadata(archive.index_db())?;
+        if self.identity != (metadata.dev(), metadata.ino()) {
+            return Err(StoreError::ScopeChanged);
+        }
+        Ok(())
+    }
+}
+
+impl Source {
+    pub(super) fn open(archive: &Archive) -> Result<Self> {
+        let files = archive.index_files_at(&archive.served_index()?)?;
+        let conn = archive.open_index_connection(&files.path)?;
+        crate::source::attach(
+            &conn,
+            &archive.paths,
+            &[
+                ArchiveSchema::Inputs,
+                ArchiveSchema::Authored,
+                ArchiveSchema::Queries,
+            ],
+        )?;
+        Ok(Self { conn, files })
+    }
+
+    pub(super) fn pin(
+        &self,
+        archive: &Archive,
         scope: Option<&crate::ReadScopeToken>,
-    ) -> Result<Option<crate::ReadScopeToken>> {
-        let needed = match &request.write {
-            UserWrite::ReviseAnnotations { bases, .. } => match bases.first() {
-                Some(base) => self.conn.prepare_cached(
-                    "SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?2 AND kind='saved_query'"
-                )?.exists(rusqlite::params![base.revision, base.root])?,
-                None => false,
+    ) -> Result<(Selection, rusqlite::Transaction<'_>)> {
+        let selected = Selection {
+            scope: match scope {
+                Some(scope) => scope.clone(),
+                None => archive.scope_token()?,
             },
-            UserWrite::Save(save) => save.name.is_some(),
-            UserWrite::Assert { annotations } => annotations
-                .iter()
-                .any(|statement| statement.kind == AnnotationKind::SavedQuery),
-            UserWrite::AssertQuery { annotation, .. } => {
-                annotation.kind == AnnotationKind::SavedQuery
-            }
-            _ => false,
+            identity: self.files.identity,
         };
-        if !needed {
-            return Ok(None);
-        }
-        if crate::authored_records::known_request(index, request)?.is_some() {
-            return Ok(None);
-        }
-        let selected = match scope {
-            Some(scope) => scope.clone(),
-            None => self.shared.location.scope_token()?,
-        };
-        scoped::require_current(&self.shared.location, Some(&selected))?;
-        let mut provisional = crate::selection::ProvisionalQueries::default();
-        // References resolve against one snapshot of the index, as in the
-        // real write.
-        let source_snapshot =
-            rusqlite::Transaction::new_unchecked(index, rusqlite::TransactionBehavior::Deferred)?;
-        // A savepoint on this writer's own connection, always rolled back,
-        // before the real write of the same request on this thread.
-        let next = i64::try_from(self.position()?.authored)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| StoreError::internal("authored position overflow"))?;
-        let prepared = crate::authored_records::trial(&self.conn, |authored| {
-            crate::user_writes::apply_resolving(
-                authored,
-                &source_snapshot,
-                request,
-                next,
-                crate::user_writes::Preparation::preflight(preparation, &mut provisional),
-            )?;
-            super::query_objects::PreparedObjects::validate(authored, selected, provisional)
+        let tx = self.conn.unchecked_transaction()?;
+        let _shared = crate::write_lock::wait_shared(archive, || {
+            selected.scope.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Ok(())
         })?;
-        drop(source_snapshot);
-        // No SQLite statement, transaction or borrowed source body survives
-        // this boundary. Only validated owned question requirements remain.
-        ArchiveSender(Arc::clone(&self.shared))
-            .write_prepared_objects(prepared)
-            .map(Some)
+        selected.check(archive)?;
+        // BEGIN DEFERRED alone leaves every database unpinned. The published
+        // authored view proves result dependencies predate this request.
+        tx.prepare_cached(
+            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM inputs.meta),
+                    (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta)",
+        )?
+        .query_row([], |_| Ok(()))?;
+        Ok((selected, tx))
     }
 }

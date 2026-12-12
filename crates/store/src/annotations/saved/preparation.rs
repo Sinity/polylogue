@@ -1,97 +1,54 @@
 //! Saved query text is prepared against the index the request resolves on.
-//! During a write's trial run, query objects it defines are held provisionally
-//! (syntax only); the real write requires each object to be stored.
+//! Each accepted plan becomes visible to subsequent references in this request.
 use super::*;
 use crate::{
     selection::{Plan, ProvisionalQueries},
-    user_writes::{Preparation, PreparationContext},
+    user_writes::PreparationContext,
 };
-use polylogue_model::{query_objects::QueryObject, user::UserRequest};
 use polylogue_query::QueryError;
 use query_language::identity::QueryId;
 
 pub(crate) struct SavedPreparation<'a> {
     original: &'a Connection,
     authored: &'a Connection,
-    request: &'a UserRequest,
-    context: Option<&'a PreparationContext>,
-    provisional: Option<&'a mut ProvisionalQueries>,
+    context: &'a PreparationContext,
+    pending: &'a mut ProvisionalQueries,
 }
 impl<'a> SavedPreparation<'a> {
     pub(crate) fn new(
         original: &'a Connection,
         authored: &'a Connection,
-        request: &'a UserRequest,
-        preparation: Preparation<'a>,
+        context: &'a PreparationContext,
+        pending: &'a mut ProvisionalQueries,
     ) -> Self {
         Self {
             original,
             authored,
-            request,
-            context: preparation.context,
-            provisional: preparation.provisional,
+            context,
+            pending,
         }
-    }
-    fn unavailable(&self, reference: impl ToString, reason: impl Into<String>) -> StoreError {
-        StoreError::ReferenceUnavailable {
-            reference: reference.to_string(),
-            reason: reason.into(),
-        }
-    }
-    fn context(&self) -> Result<&PreparationContext> {
-        self.context.ok_or_else(|| {
-            self.unavailable(
-                format!("request:{}", self.request.id),
-                "trusted saved-query preparation context is missing",
-            )
-        })
     }
     fn prepare(&mut self, text: &str) -> Result<Plan> {
-        let context = self.context()?;
         // A saved `self` stays symbolic: each later caller binds it.
         let plan = crate::selection::prepare_query_plan_on(
             self.original,
             self.authored,
             text,
-            context.bindings(),
-            self.provisional.as_deref(),
+            self.context.bindings(),
+            Some(self.pending),
         )?;
-        self.admit_plan(&plan)?;
+        self.pending.record(&plan)?;
         Ok(plan)
     }
-    fn object(&self, hash: QueryId) -> Result<QueryObject> {
-        if let Some(found) =
-            crate::query_objects::query_object_on(self.original, &hash.to_string())?
-        {
-            return Ok(found);
-        }
-        if let Some(object) = self
-            .provisional
-            .as_deref()
-            .and_then(|queries| queries.object(hash))
-        {
-            return Ok(object.clone());
-        }
-        Err(self.unavailable(format!("query:{hash}"), "the saved query object is missing"))
-    }
-    fn admit_plan(&mut self, plan: &Plan) -> Result<()> {
-        if let Some(provisional) = self.provisional.as_deref_mut() {
-            provisional.record(plan)?;
-            return Ok(());
-        }
-        let object = self.object(plan.query_id())?;
-        crate::query_objects::validate_result_bindings(self.authored, &object)?;
-        let prepared = plan.query_object()?;
-        if !crate::query_objects::equivalent(&object, &prepared) {
-            return Err(StoreError::Conflict(format!("query:{}", plan.query_id())));
-        }
-        Ok(())
-    }
     fn saved_plan(&mut self, hash: QueryId) -> Result<Plan> {
-        self.context()?;
-        let object = self.object(hash)?;
+        let object = crate::query_objects::query_object_on(self.original, &hash.to_string())?
+            .or_else(|| self.pending.object(hash).cloned())
+            .ok_or_else(|| StoreError::ReferenceUnavailable {
+                reference: format!("query:{hash}"),
+                reason: "the saved query object is missing".into(),
+            })?;
         let plan = polylogue_query::plan::rerun(&object)?;
-        self.admit_plan(&plan)?;
+        self.pending.record(&plan)?;
         Ok(plan)
     }
     fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QueryId>> {

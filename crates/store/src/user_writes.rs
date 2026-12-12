@@ -1,9 +1,7 @@
-//! Writes people and agents make to `archive.db`: annotations (tags, notes,
-//! judgments and the rest) and their withdrawals, seen marks, saved
-//! queries, signals, alternates, chat actions, import jobs, context
-//! deliveries and their events, and settings. They go through the one writer
-//! thread like everything else, each in its own small transaction, so a write
-//! never waits behind a first build for longer than one group.
+//! The authored writer applies each new request in one transaction. An
+//! assertion can refer to earlier assertions in the same request. Immutable
+//! questions needed by these facts go to the independent query writer before
+//! the authored transaction commits.
 //!
 //! Every write carries a client request ID. The same ID with the same
 //! intent writes nothing and returns what the first write created; the
@@ -113,26 +111,14 @@ impl PreparationContext {
 }
 
 pub(crate) struct Preparation<'a> {
-    pub context: Option<&'a PreparationContext>,
     pub reused_page: Option<&'a str>,
-    pub provisional: Option<&'a mut crate::selection::ProvisionalQueries>,
+    pub saved: Option<crate::annotations::SavedPreparation<'a>>,
 }
 impl<'a> Preparation<'a> {
-    pub(crate) fn plain(context: Option<&'a PreparationContext>) -> Self {
+    pub(crate) fn plain(saved: Option<crate::annotations::SavedPreparation<'a>>) -> Self {
         Self {
-            context,
             reused_page: None,
-            provisional: None,
-        }
-    }
-    pub(crate) fn preflight(
-        context: Option<&'a PreparationContext>,
-        provisional: &'a mut crate::selection::ProvisionalQueries,
-    ) -> Self {
-        Self {
-            context,
-            reused_page: None,
-            provisional: Some(provisional),
+            saved,
         }
     }
 }
@@ -193,7 +179,7 @@ pub(crate) fn prepare_delivery(
     })
 }
 
-/// Applies one request in `tx`, which the writer commits. `seq` is the
+/// Applies one new request in `tx`, which the writer commits. `seq` is the
 /// authored.db commit number of this transaction; `original` is the
 /// preparation connection (the index with inputs.db, authored.db and
 /// queries.db attached read-only) the request's references resolve against.
@@ -204,11 +190,6 @@ pub(crate) fn apply_resolving(
     seq: i64,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
-    if let Some(known) = crate::authored_records::known_request(tx, r)? {
-        let mut outcome = known.outcome.clone();
-        outcome.repeat = true;
-        return WriteResult::recorded(&known, outcome);
-    }
     let advancing_seen = if let UserWrite::MarkSeen { marks } = &r.write {
         let marks = crate::annotations::seen::advancing(
             tx,
@@ -265,10 +246,17 @@ pub(crate) fn apply_resolving(
         crate::reference::link_quote(original, tx, reference)
     };
     let reused_page = preparation.reused_page;
-    let trial = preparation.provisional.is_some();
     let mut effect = AuthoredEffect::default();
-    let mut saved = crate::annotations::SavedPreparation::new(original, tx, r, preparation);
-    let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| saved.resolve(input);
+    let mut saved = preparation.saved;
+    let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| {
+        saved
+            .as_mut()
+            .ok_or_else(|| StoreError::ReferenceUnavailable {
+                reference: format!("request:{}", r.id),
+                reason: "trusted saved-query preparation context is missing".into(),
+            })?
+            .resolve(input)
+    };
     let context = crate::annotations::WriteContext {
         request: r,
         counter: seq,
@@ -306,7 +294,7 @@ pub(crate) fn apply_resolving(
         }
 
         UserWrite::Save(selected) => {
-            let (report, kept) = save::apply(tx, selected, context, &mut resolve_saved, trial)?;
+            let (report, kept) = save::apply(tx, selected, context, &mut resolve_saved)?;
             save_outcomes = Some(report);
             effect.saved_rows.push(kept);
             Ok(UserOutcome {
@@ -585,9 +573,7 @@ pub(crate) fn apply_resolving(
         outcome,
         effect,
     };
-    if !trial {
-        crate::authored_records::insert_request(tx, &prepared, seq)?;
-    }
+    crate::authored_records::insert_request(tx, &prepared, seq)?;
     WriteResult::recorded(&prepared, prepared.outcome.clone())
 }
 

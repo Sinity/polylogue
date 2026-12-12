@@ -92,7 +92,6 @@ pub(super) fn apply(
     save: &polylogue_model::user::Save,
     context: WriteContext<'_>,
     resolve: &mut SavedResolver<'_>,
-    trial: bool,
 ) -> Result<(SaveReport, polylogue_model::authored::SavedResult)> {
     let request = context.request;
     let counter = context.counter;
@@ -112,6 +111,7 @@ pub(super) fn apply(
     let mut saved_part = None;
     let mut watch_part = None;
     let mut saved_position = None;
+    let mut resolved = None;
     let mut watch_position = None;
     if let Some(name) = &save.name {
         if !polylogue_model::annotation::policy::valid_saved_name(name) {
@@ -169,9 +169,10 @@ pub(super) fn apply(
             statements.push(statement(
                 AnnotationKind::SavedQuery,
                 name,
-                serde_json::to_value(value)?,
+                serde_json::to_value(&value)?,
                 previous.as_ref(),
             ));
+            resolved = Some(value);
         }
         saved_part = Some(SavedPart {
             id: previous
@@ -233,7 +234,17 @@ pub(super) fn apply(
         }
     }
     if !statements.is_empty() {
-        let parts = crate::annotations::write_parts_preparing(conn, &statements, context, resolve)?;
+        // Rebinding here could see a denominator that was not yet defined
+        // when the question was accepted. Check the exact value we supplied.
+        let parts =
+            crate::annotations::write_parts_preparing(conn, &statements, context, &mut |input| {
+                match input {
+                    SavedInput::Stored { value, .. } if resolved.as_ref() == Some(value) => {
+                        Ok(value.clone())
+                    }
+                    _ => Err(StoreError::internal("Save changed its resolved definition")),
+                }
+            })?;
         if parts.len() != statements.len() {
             return Err(StoreError::internal(
                 "Save did not accept every requested part",
@@ -261,13 +272,7 @@ pub(super) fn apply(
         read_position: save.read_position.clone(),
         rows_json: save.rows_json.clone(),
     };
-    let rows = if trial {
-        crate::selection::decode_saved_result_body(&kept.id, &kept.rows_json)?
-            .rows
-            .len() as u64
-    } else {
-        crate::authored_records::insert_saved_result(conn, &kept, counter)?
-    };
+    let rows = crate::authored_records::insert_saved_result(conn, &kept, counter)?;
     Ok((
         SaveReport {
             request: request.id.clone(),

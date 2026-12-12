@@ -16,7 +16,7 @@
 //! ([`ArchiveSender::pending_deliveries`]).
 //!
 //! The authored writer prepares authored writes against the index (link
-//! hashes, quotes, the private copy a saved query's preflight resolves in)
+//! hashes, quotes and immutable saved queries)
 //! through a read connection it opens for each turn of user writes; it never
 //! writes the index. A saved query's objects are written by the query writer
 //! before the request that names them. What follows from a commit in the
@@ -30,7 +30,7 @@ use crate::writer::capture::CaptureJob;
 use crate::{Batch, Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
 use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -205,7 +205,7 @@ enum UserMsg {
     /// commits the request that names them.
     PreparedObjects(
         Box<query_objects::PreparedObjects>,
-        SyncSender<Result<crate::ReadScopeToken>>,
+        SyncSender<Result<Vec<polylogue_model::query_objects::QueryObject>>>,
     ),
 }
 
@@ -722,7 +722,7 @@ impl ArchiveSender {
     fn write_prepared_objects(
         &self,
         prepared: query_objects::PreparedObjects,
-    ) -> Result<crate::ReadScopeToken> {
+    ) -> Result<Vec<polylogue_model::query_objects::QueryObject>> {
         let (reply, wait) = sync_channel(1);
         self.0
             .query_queue
@@ -934,6 +934,25 @@ impl WriterThread {
         what: crate::completion::CommittedParts,
     ) -> Result<Position> {
         crate::write_lock::commit(tx, &self.shared.location.paths, self.schema)?;
+        Ok(self.publish(number, what))
+    }
+
+    fn commit_selected(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        number: i64,
+        what: crate::completion::CommittedParts,
+        selected: &saved::Selection,
+    ) -> Result<Position> {
+        let archive = &self.shared.location;
+        crate::fault::check("write.before_publication", self.schema.name())?;
+        crate::write_lock::commit_checked(tx, &archive.paths, self.schema, || {
+            selected.check(archive)
+        })?;
+        Ok(self.publish(number, what))
+    }
+
+    fn publish(&self, number: i64, what: crate::completion::CommittedParts) -> Position {
         let position = {
             let mut followed = self.shared.followed.locked();
             *followed = followed.with(self.schema, number as u64);
@@ -941,7 +960,7 @@ impl WriterThread {
         };
         self.shared.report.locked().transactions += 1;
         self.shared.commits.committed(what);
-        Ok(position)
+        position
     }
 
     /// Writes every message waiting in `queue`, each answered once committed.
@@ -977,18 +996,17 @@ impl WriterThread {
                     let result = self
                         .check_user_parent(&id, parent.as_deref())
                         .and_then(|()| {
-                            if index.is_none() {
-                                index = Some(self.index_reads()?);
-                            }
-                            let (index, _) = index.as_ref().expect("opened index reads");
                             self.write_user(
-                                index,
+                                &mut index,
                                 request,
                                 scope.as_ref(),
                                 preparation.as_ref(),
                                 step.as_ref(),
                             )
                         });
+                    if matches!(result, Err(StoreError::ScopeChanged)) {
+                        index = None;
+                    }
                     if delivery {
                         let mut pending = self.shared.pending.locked();
                         if let Some(at) = pending.iter().position(|known| known.id == id) {
@@ -1061,28 +1079,9 @@ impl WriterThread {
             .push(polylogue_model::Failure::new(what, error));
     }
 
-    /// A read connection to the installed index, with the archive files
-    /// attached read-only under their schema names, as the preparation of
-    /// authored writes reads them.
-    fn index_reads(&self) -> Result<(Connection, Arc<super::index_build::IndexFiles>)> {
-        let location = &self.shared.location;
-        let files = location.index_files_at(&location.served_index()?)?;
-        let index = location.open_index_connection(&files.path)?;
-        crate::source::attach(
-            &index,
-            &location.paths,
-            &[
-                ArchiveSchema::Inputs,
-                ArchiveSchema::Authored,
-                ArchiveSchema::Queries,
-            ],
-        )?;
-        Ok((index, files))
-    }
-
     fn write_user(
-        &mut self,
-        index: &Connection,
+        &self,
+        index: &mut Option<saved::Source>,
         request: UserRequest<StepWrite>,
         scope: Option<&crate::ReadScopeToken>,
         preparation: Option<&crate::user_writes::PreparationContext>,
@@ -1123,14 +1122,13 @@ impl WriterThread {
             at,
             write,
         };
-        let (request, tx, prepared_scope, reused_page) = match write {
+        let (request, tx, reused_page) = match write {
             StepWrite::Ready(write) => {
                 let request = concrete(write);
                 if step.is_none() {
                     lines::require_independent(&self.conn, &request)?;
                 }
-                let selected = self.preflight_saved(index, &request, preparation, scope)?;
-                (request, self.begin()?, selected, None)
+                (request, self.begin()?, None)
             }
             StepWrite::Append(append) => {
                 let step = step.ok_or_else(|| {
@@ -1139,56 +1137,43 @@ impl WriterThread {
                 let tx = self.begin()?;
                 let (annotations, reused) =
                     crate::annotations::pages::append(&tx, &step.request_id(), append)?;
-                (
-                    concrete(UserWrite::Assert { annotations }),
-                    tx,
-                    None,
-                    reused,
-                )
+                (concrete(UserWrite::Assert { annotations }), tx, reused)
             }
         };
-        let scope = scope.or(prepared_scope.as_ref());
         scoped::require_current(&location, scope)?;
-        let previous: Option<i64> = tx
-            .query_row(
-                "SELECT commit_number FROM authored.request WHERE id=?1",
-                [&request.id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let number = match previous {
-            Some(number) => number,
-            None => {
-                if matches!(request.write, UserWrite::ResolveLine { .. }) {
-                    lines::require_clear(&tx, &request)?;
-                }
-                self.bump(&tx)?
-            }
-        };
-        let outcome = {
-            let source_snapshot = rusqlite::Transaction::new_unchecked(
-                index,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            crate::user_writes::apply_resolving(
-                &tx,
-                &source_snapshot,
-                &request,
-                number,
-                crate::user_writes::Preparation {
-                    reused_page: reused_page.as_deref(),
-                    ..crate::user_writes::Preparation::plain(preparation)
-                },
-            )?
-        };
-        scoped::require_current(&location, scope)?;
-        if let Some(number) = previous {
-            // A retry requires the original write to be visible in the index.
-            // Later query-only commits do not advance the index's position.
+        if let Some(known) = crate::authored_records::known_request(&tx, &request)? {
+            let mut replay = crate::user_state::committed(&tx, &known)?;
             tx.rollback()?;
-            let position = self.position()?.with(self.schema, number as u64);
-            return Ok(Committed { position, outcome });
+            scoped::require_current(&location, scope)?;
+            replay.position = self.position()?.with(self.schema, replay.position.authored);
+            return Ok(replay);
         }
+        if matches!(request.write, UserWrite::ResolveLine { .. }) {
+            lines::require_clear(&tx, &request)?;
+        }
+        let number = self.bump(&tx)?;
+        if index.is_none() {
+            *index = Some(saved::Source::open(&location)?);
+        }
+        let (selected, source) = index
+            .as_ref()
+            .expect("opened index reads")
+            .pin(&location, scope)?;
+        crate::fault::check("write.source_pinned", &request.id)?;
+        let mut pending = crate::selection::ProvisionalQueries::default();
+        let outcome = crate::user_writes::apply_resolving(
+            &tx,
+            &source,
+            &request,
+            number,
+            crate::user_writes::Preparation {
+                reused_page: reused_page.as_deref(),
+                ..crate::user_writes::Preparation::plain(preparation.map(|context| {
+                    crate::annotations::SavedPreparation::new(&source, &tx, context, &mut pending)
+                }))
+            },
+        )?;
+        selected.check(&location)?;
         if matches!(request.write, UserWrite::MarkSeen { .. }) && outcome.outcome.repeat {
             tx.rollback()?;
             return Ok(Committed {
@@ -1201,7 +1186,21 @@ impl WriterThread {
         } else if matches!(request.write, UserWrite::ResolveLine { .. }) {
             lines::begin(&tx, &request.id)?;
         }
-        let position = self.commit(tx, number, crate::completion::CommittedParts::AUTHORED)?;
+        let batch = query_objects::PreparedObjects::validate(&source, &selected, pending)?;
+        source.rollback()?;
+        if let Some(batch) = batch {
+            crate::fault::check("write.before_definitions", &request.id)?;
+            let winners = ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(batch)?;
+            for winner in winners {
+                crate::query_objects::validate_result_bindings(&tx, &winner)?;
+            }
+        }
+        let position = self.commit_selected(
+            tx,
+            number,
+            crate::completion::CommittedParts::AUTHORED,
+            &selected,
+        )?;
         Ok(Committed { position, outcome })
     }
 

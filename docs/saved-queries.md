@@ -34,7 +34,9 @@ Composition edges are recorded at compile time in `query_edge(query, uses, kind)
 
 `save [NAME]` acts on the query as well as the rows: it names the selection's query and stores the rows this line resolved as a saved result, in one act.
 
-One Save step has one request and transaction. Its definition, saved result and optional watch commit together; a failure leaves none of those effects. A retry returns the original saved result and the actual definition and watch revisions accepted by that request, including revisions reused from earlier Saves. Undo names only revisions that the Save created. The saved result uses the request ID; new annotations use that ID when there is one, or its numbered parts when there are several. Reused revisions retain their original IDs.
+One Save step has one request and one authored transaction. Its name, saved result and optional watch commit together; a failure leaves none of those effects. A retry returns the original saved result and the actual definition and watch revisions accepted by that request, including revisions reused from earlier Saves. Undo names only revisions that the Save created. The saved result uses the request ID; new annotations use that ID when there is one, or its numbered parts when there are several. Reused revisions retain their original IDs.
+
+The authored writer applies a step once. A query prefix must identify one distinct hash across the stored questions at the start of that read and the definitions prepared earlier in the step. Result dependencies must already be published. Before the authored transaction commits, the independent query writer checks the immutable bodies and stores all new questions together at one query position. It acknowledges them after syncing. If the authored commit then fails, those questions can remain unreferenced. Retrying the same definitions leaves the query position unchanged.
 
 **What `save NAME` writes**, on any selection (a reference or row numbers become their references' query text, `session:a OR session:b`):
 

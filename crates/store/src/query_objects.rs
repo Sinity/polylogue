@@ -190,25 +190,25 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
 }
 
 pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
-    // Alias labels and source spans do not create a second query.
+    // Spans and display aliases may differ. The typed closure and source
+    // declarations are evidence beyond the top-level normal form.
     left.id == right.id
         && left.normal_form == right.normal_form
         && left.parameters == right.parameters
-}
-
-pub(crate) fn known_object(conn: &Connection, object: &QueryObject) -> Result<bool> {
-    let bytes: Option<Vec<u8>> = conn.scalar_optional(
-        "SELECT definition FROM queries.query WHERE hash=?1",
-        [object.id.to_string()],
-    )?;
-    let Some(bytes) = bytes else {
-        return Ok(false);
-    };
-    let existing: QueryObject = crate::encoding::unpack_json(&bytes)?;
-    if !equivalent(&existing, object) {
-        return Err(StoreError::Conflict(format!("query:{}", object.id)));
-    }
-    Ok(true)
+        && left.source_outputs == right.source_outputs
+        && left.edges == right.edges
+        && left.dependencies == right.dependencies
+        && left.definitions.len() == right.definitions.len()
+        && left
+            .definitions
+            .iter()
+            .zip(&right.definitions)
+            .all(|(a, b)| {
+                a.query_id == b.query_id
+                    && a.normal_form == b.normal_form
+                    && a.parameters == b.parameters
+                    && a.source_outputs == b.source_outputs
+            })
 }
 
 /// The outcome stored for a run.
@@ -241,21 +241,33 @@ pub(crate) fn first_run(conn: &Connection, query_id: &str) -> Result<Option<Stri
 }
 
 /// Stores a query and its dependencies in the caller's queries.db transaction.
+/// Return a different winning body so the authored writer can check its own view.
 pub(crate) fn apply_object(
     conn: &Connection,
     object: &QueryObject,
     commit_number: i64,
-) -> Result<()> {
+) -> Result<Option<QueryObject>> {
     validate_integrity(object)?;
     if commit_number <= 0 {
         return Err(StoreError::internal(
             "query commit position must be positive",
         ));
     }
-    if known_object(conn, object)? {
-        return Ok(());
-    }
     let id = object.id.to_string();
+    if let Some(bytes) = conn
+        .scalar_optional::<Vec<u8>>("SELECT definition FROM queries.query WHERE hash=?1", [&id])?
+    {
+        let existing: QueryObject = crate::encoding::unpack_json(&bytes)?;
+        if existing == *object {
+            return Ok(None);
+        }
+        if !equivalent(&existing, object) {
+            return Err(StoreError::Conflict(format!("query:{id}")));
+        }
+        validate_object(&existing)?;
+        validate_result_bindings(conn, &existing)?;
+        return Ok(Some(existing));
+    }
     conn.execute(
         "INSERT INTO queries.query(hash,normal_form,definition,commit_number) VALUES (?1,?2,?3,?4)",
         params![
@@ -278,7 +290,7 @@ pub(crate) fn apply_object(
             params![id, depends_on, kind, pack(edge)?],
         )?;
     }
-    Ok(())
+    Ok(None)
 }
 
 struct StoredExecution {
@@ -497,4 +509,4 @@ impl Reader<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
