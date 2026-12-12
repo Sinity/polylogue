@@ -140,7 +140,7 @@ pub(crate) fn recompose_inputs(
     let changes = crate::change_summary::ChangeSummary::default();
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched, None)?;
+        super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched)?;
     }
     session_rows::compose(
         &session_rows::Context {

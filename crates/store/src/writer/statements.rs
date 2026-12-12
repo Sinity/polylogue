@@ -408,8 +408,7 @@ impl ReplacedChain {
         chain: i64,
         touched: &mut ChangedNames,
     ) -> Result<Self> {
-        let mut rows = Restated::default();
-        Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched, Some(&mut rows))?;
+        let rows = Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
         Ok(Self {
             rows,
             owners: Owners::read(tx, input_pk, chain)?,
@@ -534,12 +533,12 @@ impl Scope {
         tx: &Connection,
         changes: &ChangeSummary,
         touched: &mut ChangedNames,
-        mut prior: Option<&mut Restated>,
-    ) -> Result<()> {
+    ) -> Result<Restated> {
         let (input_pk, chain) = self.key();
+        let mut prior = Restated::default();
         for declared in TABLES {
             if matches!(declared.kind, StatementKind::Message | StatementKind::Event)
-                && let Some(prior) = &mut prior
+                && chain.is_some()
             {
                 prior.remember(tx, self, declared)?;
                 continue;
@@ -640,7 +639,7 @@ impl Scope {
                 PartOf | ReadAsStated | Computed => {}
             }
         }
-        Ok(())
+        Ok(prior)
     }
 }
 

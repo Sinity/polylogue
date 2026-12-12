@@ -154,17 +154,23 @@ pub(crate) fn write_append(
     // conversation the same however their deliveries interleave. It is kept
     // with the chain's parse, so the catch-up order can be computed again
     // from the parses present.
-    if p.delivery.is_some() {
+    if p.delivery.is_some() || (p.reset && b.input.route == polylogue_model::Route::Export) {
         let stated = p.export_newest_at.map(|newest| {
             source_commit
                 .observed_at_ms
                 .map_or(newest, |read| newest.min(read))
         });
-        tx.prepare_cached(
-            "UPDATE parse_state SET stated_activity_at = ?3
+        let changed = tx
+            .prepare_cached(
+                "UPDATE parse_state SET stated_activity_at = ?3
              WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT ?3",
-        )?
-        .execute(params![input_pk, chain, stated])?;
+            )?
+            .execute(params![input_pk, chain, stated])?;
+        // A correction anywhere in the export can change the winner of
+        // an unchanged message. Sole statements have no rival to outrank.
+        if changed != 0 && known.is_some() {
+            reselect_shared_messages(tx, input_pk, chain, touched)?;
+        }
         super::capture::take_in_stated_activity(tx, &b.input.id)?;
     }
     let mut attachment_faults = std::collections::BTreeMap::new();
@@ -220,6 +226,25 @@ pub(crate) fn write_append(
         }
     }
     Ok(next)
+}
+
+fn reselect_shared_messages(
+    tx: &Connection,
+    input_pk: i64,
+    chain: i64,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(
+        "SELECT coalesce(m.stated_id, m.id) FROM message m
+         WHERE m.input_pk=?1 AND m.source_chain=?2
+           AND EXISTS (SELECT 1 FROM message_other_parse o WHERE o.message_pk=m.pk)
+         UNION ALL
+         SELECT message_id FROM message_other_parse WHERE input_pk=?1 AND chain=?2",
+    )?;
+    for id in query.query_map(params![input_pk, chain], |row| row.get::<_, String>(0))? {
+        touched.messages.entry(id?).or_default();
+    }
+    Ok(())
 }
 
 /// A parser-version transition can change which conversation owns a shared

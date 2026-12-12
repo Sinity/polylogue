@@ -728,6 +728,13 @@ impl Build<'_> {
                         read.parse[0].parse_version = "synthetic=0".into();
                     }
                     read.parse = delivered(read.parse.remove(0));
+                    if of.fails {
+                        // A failure at the start must withdraw an actual
+                        // activity time left by the successful old parse.
+                        for part in &mut read.parse {
+                            part.export_newest_at = Some(1_000);
+                        }
+                    }
                 }
                 let name = of.name;
                 self.w

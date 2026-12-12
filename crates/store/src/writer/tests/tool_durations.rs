@@ -181,21 +181,29 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
         vec![row(0, other)],
         &["s", "other"],
     );
-    w.store_reading(notices.clone(), Some(&SOURCE_RECORD))
+    let stored = w
+        .store_reading(notices.clone(), Some(&SOURCE_RECORD))
         .unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
-    let check =
-        |outcome: &str, duration: u64| {
-            w.writer.summarize().unwrap();
-            assert_eq!(
-            pool.reader().unwrap().query(
-                "SELECT call_id,result_message_id,outcome,reported_duration_ms FROM tool_call", &[]
-            ).unwrap(),
-            [serde_json::json!({"call_id":"t1","result_message_id":"claude-code:r",
-                "outcome":outcome,"reported_duration_ms":duration})]
+    let check = |outcome: &str, duration: u64| {
+        w.writer.summarize().unwrap();
+        let rows = pool
+            .reader()
+            .unwrap()
+            .query(
+                "SELECT call_id,result_message_id,outcome,reported_duration_ms FROM tool_call",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({"call_id":"t1","result_message_id":"claude-code:r",
+                "outcome":outcome,"reported_duration_ms":duration})
+            ]
         );
-            assert_eq!(texts(&w, "other"), ["unchanged"]);
-        };
+        assert_eq!(texts(&w, "other"), ["unchanged"]);
+    };
     check("ok", 27);
     for duration in [Some(51), Some(83), None] {
         let mut step = notices.parse[0].clone();
@@ -217,15 +225,15 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
         }
         let mut parse = Replacement::new().unwrap();
         parse.push(&mut step).unwrap();
-        let before = crate::writer::record::record();
+        let before = record();
         w.writer
-            .replace_chain(notices.input.clone(), 1, notices.length, parse)
+            .replace_chain(notices.input.clone(), stored.chain, notices.length, parse)
             .unwrap();
-        let after = crate::writer::record::record();
-        eprintln!(
-            "background {duration:?}: {} messages composed, {} whole sessions",
-            after.composed_messages - before.composed_messages,
-            after.sessions_composed_whole - before.sessions_composed_whole
+        let after = record();
+        assert_eq!(after.composed_messages, before.composed_messages);
+        assert_eq!(
+            after.sessions_composed_whole,
+            before.sessions_composed_whole
         );
         match duration {
             Some(ms) => check("error", ms),
