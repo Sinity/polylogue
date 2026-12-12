@@ -1672,6 +1672,46 @@ fn a_failed_publication_restores_the_carrier_and_its_alternate_holds() {
     );
 }
 
+/// Publish a cut with the same admission and composition as a writer batch.
+fn publish_statements(
+    w: &TestArchive,
+    whole: bool,
+    counter: i64,
+    parts: Vec<Batch>,
+    admitted: impl Fn(&ChangedNames, &Batch),
+) {
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    crate::source::attach(
+        &index,
+        &w.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let tx = index
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut pending = crate::writer::rows::Pending::default();
+    pending.names.counter = counter;
+    if whole {
+        pending.names.compose_whole(&tx, "claude-code:s").unwrap();
+    }
+    for part in parts {
+        write_test_rows_as_a_unit(&tx, &part, &part.parse[0], 1, counter, Some(&mut pending))
+            .unwrap();
+        admitted(&pending.names, &part);
+    }
+    pending
+        .finish(
+            &tx,
+            polylogue_model::Catalog::builtin(),
+            &mut Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+}
+
 /// Force the ordinary whole-session reducer on the reference index even
 /// when only exact copies were added. Compare normalized rows, including
 /// claim coordinates, text custody, event placement, calls and summaries.
@@ -1740,41 +1780,7 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
                         .unwrap()
                 })
                 .collect();
-            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-            let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-            crate::source::attach(
-                &index,
-                &w.archive.paths,
-                &[crate::source::ArchiveSchema::Inputs],
-            )
-            .unwrap();
-            let tx = index
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            let mut pending = crate::writer::rows::Pending::default();
-            if whole {
-                pending.names.compose_whole(&tx, "claude-code:s").unwrap();
-            }
-            for part in parts {
-                write_test_rows_as_a_unit(
-                    &tx,
-                    &part,
-                    &part.parse[0],
-                    1,
-                    100 + n as i64,
-                    Some(&mut pending),
-                )
-                .unwrap();
-            }
-            pending
-                .finish(
-                    &tx,
-                    polylogue_model::Catalog::builtin(),
-                    &mut Default::default(),
-                    &Default::default(),
-                )
-                .unwrap();
-            tx.commit().unwrap();
+            publish_statements(w, whole, 100 + n as i64, parts, |_, _| {});
         }
         check(&incremental);
         if n == 1 {
@@ -1796,4 +1802,167 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
             [json!({"id":winner})]
         );
     }
+}
+
+#[test]
+fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
+    use polylogue_model::{FieldGroup, Reference, read::TraceStep};
+
+    let id = |name: &str| MessageId::parse(&format!("claude-code:{name}")).unwrap();
+    let claim = |parent: &str| {
+        let mut message = said("reply", "same reply", 1_000);
+        message.parent = Some(id(parent));
+        message.model = Some("fixture-model".into());
+        message.usage.output = Some(17);
+        message
+    };
+    let reading = |input, route, messages| {
+        let mut source = stating(input, route, messages);
+        for record in &mut source.parse[0].output.messages {
+            record.end = record.offset + 5;
+        }
+        source
+    };
+    let q = said("q", "second parent", 4_000);
+    let mut edge = q.clone();
+    edge.parent = Some(id("p"));
+    let incremental = test_archive();
+    let reference = test_archive();
+    let publish = |counter, sources: Vec<Batch>| {
+        for (w, whole) in [(&incremental, false), (&reference, true)] {
+            let parts = sources
+                .iter()
+                .map(|source| w.commit_source(source.clone(), &SOURCE_RECORD).unwrap())
+                .collect();
+            publish_statements(w, whole, counter, parts, |names, part| {
+                if part.input.id == "a-repeat" {
+                    let reply = id("reply").to_string();
+                    assert_eq!(names.repeats.contains_key(&reply), !whole);
+                    if !whole {
+                        assert!(!names.messages.contains_key(&reply));
+                    }
+                }
+            });
+        }
+    };
+    let record = |input: &str, start, route, shown, field_groups| TraceStep::InputRecord {
+        input: input.into(),
+        chain: 1,
+        start,
+        end: start + 5,
+        route,
+        shown,
+        stated_message: Some(id("reply")),
+        stated_session: Some(sid("s")),
+        field_groups,
+    };
+    let original = |shown| record("z-original", 30, Route::Live, shown, vec![]);
+    let repeat = || record("a-repeat", 10, Route::Live, true, vec![]);
+    let alternate = |owns_parent| {
+        record(
+            "competing",
+            20,
+            Route::Capture,
+            false,
+            if owns_parent {
+                vec![FieldGroup::Parent]
+            } else {
+                vec![]
+            },
+        )
+    };
+    let check = |order: [&str; 4], parent, records: Vec<TraceStep>| {
+        for w in [&incremental, &reference] {
+            super::recompute::settled(w);
+            let pool = ReadPool::open(&w.archive).unwrap();
+            let reader = pool.reader().unwrap();
+            assert_eq!(
+                reader.message_session(&id("reply")).unwrap(),
+                Some(sid("s"))
+            );
+            let messages = reader.messages(&sid("s"), false).unwrap();
+            assert_eq!(
+                messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                order.map(id)
+            );
+            assert_eq!(
+                messages.iter().find(|m| m.id == id("reply")),
+                Some(&claim(parent))
+            );
+            let trace = reader
+                .record_chain(&Reference::Message(id("reply")))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                trace
+                    .chain
+                    .into_iter()
+                    .filter(|step| matches!(step, TraceStep::InputRecord { .. }))
+                    .collect::<Vec<_>>(),
+                records
+            );
+        }
+        assert_eq!(
+            super::arrival_orders::differences(&incremental, &reference),
+            ""
+        );
+    };
+
+    publish(
+        100,
+        vec![
+            reading(
+                "z-original",
+                Route::Live,
+                vec![
+                    said("marker", "marker", 2_000),
+                    said("p", "first parent", 3_000),
+                    claim("p"),
+                ],
+            ),
+            reading("competing", Route::Capture, vec![q, claim("q")]),
+        ],
+    );
+    check(
+        ["marker", "p", "reply", "q"],
+        "p",
+        vec![original(true), alternate(false)],
+    );
+
+    // The repeat moves the carrier and its order vote before the edge
+    // arrives. The edge alone makes q the nearer parent at publication.
+    publish(
+        101,
+        vec![
+            reading("a-repeat", Route::Live, vec![claim("p")]),
+            reading("ancestry", Route::Recorded, vec![edge]),
+        ],
+    );
+    check(
+        ["reply", "marker", "p", "q"],
+        "q",
+        vec![repeat(), alternate(true), original(false)],
+    );
+
+    for w in [&incremental, &reference] {
+        replace(w, reading("a-repeat", Route::Live, vec![]));
+    }
+    publish_statements(&reference, true, 102, vec![], |_, _| {});
+    check(
+        ["marker", "p", "reply", "q"],
+        "q",
+        vec![original(true), alternate(true)],
+    );
+
+    // Removing just the ancestor edge must also remove the alternate's
+    // parent credit, although neither remaining reply claim changes.
+    for w in [&incremental, &reference] {
+        replace(w, reading("ancestry", Route::Recorded, vec![]));
+    }
+    publish_statements(&reference, true, 103, vec![], |_, _| {});
+    check(
+        ["marker", "p", "reply", "q"],
+        "p",
+        vec![original(true), alternate(false)],
+    );
 }
