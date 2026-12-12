@@ -70,6 +70,21 @@ row! {
     }
 }
 
+/// A listed copy (`p`) can reach the canonical row (`m`) when the
+/// recorded parent owns it, states it, or itself has an exact copy from
+/// its owner.
+macro_rules! listed_copy_evidence {
+    () => {
+        "(m.session_pk=(SELECT pk FROM session WHERE id=p.parent_id)
+          OR (m.stated_session=p.parent_id AND m.stated_id IS NULL)
+          OR EXISTS(SELECT 1 FROM message_other_parse o
+                    WHERE o.message_pk=m.pk AND o.message_id=p.message_id AND o.session_id=p.parent_id)
+          OR EXISTS(SELECT 1 FROM shared_prefix_message prior JOIN session owner ON owner.pk=m.session_pk
+                    WHERE prior.child_id=p.parent_id AND prior.parent_id=owner.id
+                      AND prior.message_id=p.message_id))"
+    };
+}
+
 row! {
     /// A parent's message that a copy lists by name, at its stated place in
     /// the copying reading.
@@ -92,7 +107,7 @@ row! {
                       p.source_input, p.source_chain, p.source_version, p.position, p.record_position
                FROM shared_prefix_message p LEFT JOIN message m ON m.id=p.message_id
                  AND m.duplicate_of IS NULL AND ",
-            crate::session_sql::listed_copy_evidence!(),
+            listed_copy_evidence!(),
             " WHERE p.child_id=?1 AND p.parent_id=?2),
              ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
                        FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
@@ -126,7 +141,7 @@ const MISSING_LISTED_MESSAGES: &str = concat!(
     "SELECT DISTINCT p.message_id FROM shared_prefix_message p
      WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(
        SELECT 1 FROM message m WHERE m.id=p.message_id AND m.duplicate_of IS NULL AND ",
-    crate::session_sql::listed_copy_evidence!(),
+    listed_copy_evidence!(),
     ") ORDER BY p.message_id",
 );
 
@@ -241,8 +256,7 @@ impl<'a> Reader<'a> {
         // Resolve only inherited headers by key. The parent walk supplies
         // their order, including a copied prefix whose order differs from
         // its source session. Transcript bodies remain unread here.
-        let messages =
-            serde_json::to_string(&keys.iter().map(|key| key.message_pk.0).collect::<Vec<_>>())?;
+        let messages = key_list(&keys)?;
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
             "SELECT picked.key,
@@ -300,7 +314,7 @@ impl<'a> Reader<'a> {
     ) -> Result<MessageSelection<'r, 'a>> {
         let own = self.session_pk(id)?.map(|pk| (pk, id.clone()));
         let has_parents = if let Some((pk, _)) = own.as_ref().filter(|_| with_parents) {
-            has_parent_history(self.conn()?, *pk, id)?
+            has_parent_history(self.conn()?, *pk)?
         } else {
             false
         };
@@ -357,18 +371,9 @@ impl CopiedPath {
     }
 }
 
-fn has_parent_history(conn: &Connection, pk: SessionPk, id: &SessionId) -> Result<bool> {
-    let session = id.to_string();
-    if !crate::lineage::inherited_prefixes(conn, &session)?.is_empty() {
-        return Ok(true);
-    }
-    Ok(id.origin().as_str() == "chatgpt" && conn.exists(
-        "SELECT EXISTS(SELECT 1 FROM message WHERE stated_session=?1 AND stated_id IS NULL
-             AND session_pk<>?2 AND duplicate_of IS NULL)
-         OR EXISTS(SELECT 1 FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
-             WHERE o.session_id=?1 AND o.message_id=m.id AND m.session_pk<>?2 AND m.duplicate_of IS NULL)",
-        params![session,pk],
-    )?)
+fn has_parent_history(conn: &Connection, pk: SessionPk) -> Result<bool> {
+    let test = crate::session_sql::may_inherit("s");
+    conn.exists(&format!("SELECT {test} FROM session s WHERE s.pk=?1"), [pk])
 }
 
 fn parent_frame(
@@ -443,6 +448,27 @@ fn parent_frame(
     })
 }
 
+fn key_list(keys: &[Key]) -> Result<String> {
+    Ok(serde_json::to_string(
+        &keys.iter().map(|key| key.message_pk.0).collect::<Vec<_>>(),
+    )?)
+}
+
+/// One bound SQL value for the complete transcript, independent of the
+/// number of keys. Usage and SQL fields need neither bodies nor branch marks.
+pub(crate) fn composed_keys(conn: &Connection, pk: SessionPk, id: &SessionId) -> Result<String> {
+    let (keys, issues, _) = parent_keys(conn, pk, id, true)?;
+    require_complete(&issues)?;
+    key_list(&keys)
+}
+
+fn require_complete(issues: &[ParentIssue]) -> Result<()> {
+    match issues.first() {
+        Some(issue) => Err(StoreError::IncompleteParents(Box::new(issue.clone()))),
+        None => Ok(()),
+    }
+}
+
 fn parent_keys(
     conn: &Connection,
     pk: SessionPk,
@@ -451,7 +477,10 @@ fn parent_keys(
 ) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
     let mut frames = vec![parent_frame(conn, pk, id.clone(), None)?];
     let mut active = HashSet::from([pk]);
+    // Short indexed lookups on a deep path can each finish before SQLite's
+    // progress handler runs.
     loop {
+        crate::cancellation::check_current()?;
         let frame = frames
             .last_mut()
             .expect("the root frame remains until return");
@@ -636,7 +665,7 @@ pub(crate) fn compare_session_messages(
     if left.1 == target_pk && right.1 == target_pk {
         return Ok((&left.2, &left.0).cmp(&(&right.2, &right.0)));
     }
-    if !has_parent_history(conn, target_pk, target)? {
+    if !has_parent_history(conn, target_pk)? {
         return Err(polylogue_model::Reason::NotInSession {
             item: "the seen items".into(),
             session: format!("session:{target}"),
@@ -791,10 +820,7 @@ impl MessageSelection<'_, '_> {
     /// Require the complete requested parent history before using its metadata
     /// as a strict content or source binding. No record bodies are loaded.
     pub fn require_complete(&self) -> Result<()> {
-        match self.parents.issues.first() {
-            Some(issue) => Err(StoreError::IncompleteParents(Box::new(issue.clone()))),
-            None => Ok(()),
-        }
+        require_complete(&self.parents.issues)
     }
 
     /// Visit original source values with the selection's placement and

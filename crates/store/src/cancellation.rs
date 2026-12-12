@@ -235,6 +235,25 @@ pub(crate) fn interrupt_on(
     Ok(())
 }
 
+/// A nested read in an SQL function has already consumed its interruption.
+/// Return it through the calling statement with the same cause, as the
+/// progress handler would. A user-function error would lose the type.
+pub(crate) fn function_error(error: StoreError) -> rusqlite::Error {
+    match error {
+        StoreError::ReadDeadlineExceeded
+        | StoreError::ReadCancelled
+        | StoreError::ScopeChanged
+        | StoreError::Stopped => {
+            INTERRUPTED_BY.with(|cause| cause.replace(Some(error)));
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            )
+        }
+        other => rusqlite::Error::UserFunctionError(Box::new(other)),
+    }
+}
+
 /// The cause [`interrupt_on`] recorded for this thread's interrupted statement.
 pub(crate) fn interrupted_by() -> Option<StoreError> {
     INTERRUPTED_BY.with(RefCell::take)
