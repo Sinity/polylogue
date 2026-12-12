@@ -316,9 +316,10 @@ row! {
         length: u64,
         produced: String,
         chain: i64,
+        number: i64,
     }
     statements {
-        const OF_INPUT = "SELECT length, kind AS produced, chain FROM inputs.revision
+        const OF_INPUT = "SELECT length, kind AS produced, chain, number FROM inputs.revision
             WHERE input = ?1 ORDER BY number DESC LIMIT 1";
     }
 }
@@ -460,6 +461,8 @@ pub struct KnownInput {
 /// The archive's latest revision of an input, without its index state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchivedChain {
+    /// The observed head, including appends and returns to a prior chain.
+    pub revision: i64,
     pub chain: i64,
     pub imported: bool,
     pub stored: u64,
@@ -471,6 +474,7 @@ impl ArchivedChain {
             length,
             produced,
             chain,
+            number,
         }) = conn.maybe(&LatestRevisionOf::OF_INPUT, [id])?
         else {
             return Ok(None);
@@ -479,6 +483,7 @@ impl ArchivedChain {
             .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
             == crate::input_rows::RevisionKind::Imported;
         Ok(Some(ArchivedChain {
+            revision: number,
             chain,
             imported,
             stored: length,
@@ -2158,6 +2163,7 @@ impl Reader<'_> {
             chain,
             imported,
             stored,
+            ..
         }) = self.latest_stored_chain(id)?
         else {
             return Ok(None);
