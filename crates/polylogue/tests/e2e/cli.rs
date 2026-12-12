@@ -653,6 +653,85 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
 }
 
 #[test]
+fn named_session_tail_attributes_work_in_the_daemon_read_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/-p");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("sample.jsonl"),
+        line("u1", "sample", "a synthetic prompt"),
+    )
+    .unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    let mut daemon = command(&env);
+    daemon.env("POLYLOGUE_LOG_PERFORMANCE", "1");
+    let _daemon = start_daemon_with(&env, daemon);
+
+    let id = "8b41c211-f3d2-43ef-a160-c8d69aa18758";
+    let out = cli(
+        &env,
+        &[
+            "--json",
+            "--request-id",
+            id,
+            "session:claude-code:sample",
+            "read",
+            "--last",
+            "1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut items = read_current::Items::default();
+    items.push(&read_page(json(&out)));
+    assert_eq!(items.text(), "a synthetic prompt");
+
+    let status = json(&cli(&env, &["--json", "status", "--log"]));
+    let prefix = format!("read rows ({id}) answered in ");
+    let record = status["recent_log"]
+        .as_array()
+        .expect("status returns the recent log")
+        .iter()
+        .filter_map(|record| record["text"].as_str())
+        .map(|text| text.strip_prefix("slow ").unwrap_or(text))
+        .find_map(|text| text.strip_prefix(&prefix))
+        .expect("the read's normal diagnostic is in the daemon log");
+    let mut fields = record.split(" | ");
+    let totals = fields.next().unwrap();
+    let (_, steps) = totals.split_once(" ms, ").unwrap();
+    let steps: u64 = steps
+        .strip_suffix(" SQLite steps")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(steps > 0);
+    let stages = fields.next().unwrap();
+    for stage in [
+        "read resolve",
+        "read composition",
+        "read message selection",
+        "read header",
+        "read page entries",
+        "read coverage",
+    ] {
+        assert!(
+            stages
+                .split(", ")
+                .any(|part| part.starts_with(&format!("{stage} "))),
+            "missing {stage} from {stages}"
+        );
+    }
+}
+
+#[test]
 fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored_bytes() {
     use polylogue_model::read::{ItemKind, ReadHeader, ReadItem, ValueState};
 

@@ -8,6 +8,7 @@ use super::{SessionReading, still_wanted};
 use crate::{Error, ReadRequest, ReadServices};
 use polylogue_model::read::*;
 use polylogue_store::Reader;
+use polylogue_store::read::limit::ReadLimit;
 use std::sync::Arc;
 
 /// The page of `reading` its cursor names, or its first page.
@@ -20,6 +21,7 @@ pub(super) fn page(
     (opened, key): (Option<&PageCursor>, &CursorSeal),
     room: usize,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
+    ReadLimit::set_stage("read message selection");
     let (format, limits, digest) = crate::page_terms(original);
     let byte_bound = limits.bytes.get() as u64;
     let target = &original.target;
@@ -401,7 +403,7 @@ pub(super) fn page(
         query: target.clone(),
         ran_at: operation.invocation().at,
         read_position: positions,
-        missing: services.missing(reader)?,
+        missing: ReadLimit::during_stage("read coverage", || services.missing(reader))?,
         incomplete: Vec::new(),
     };
     Ok((

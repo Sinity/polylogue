@@ -232,7 +232,7 @@ pub(crate) fn page(
         None
     };
     let reader = call.reader()?;
-    polylogue_store::read::limit::ReadLimit::set_stage("read context");
+    polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
     let context = call.context()?;
     if let Some(id) = fixed_run {
         let invocation = context.invocation();
@@ -252,7 +252,6 @@ pub(crate) fn page(
             identity: polylogue_query::plan::reference_union_id(references).map_err(Error::from)?,
         });
     }
-    polylogue_store::read::limit::ReadLimit::set_stage("read selection");
     polylogue_reading::resolve_start(&reader, &context, &mut request)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let services = &LineReads {
@@ -364,7 +363,7 @@ pub(crate) fn stream(
 ) -> Result<Answer<ReadFooter>, Failure> {
     crate::daemon::service::accepting(call.daemon)?;
     let reader = call.reader()?;
-    polylogue_store::read::limit::ReadLimit::set_stage("read selection");
+    polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
     polylogue_reading::resolve_start(&reader, context, &mut request)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
