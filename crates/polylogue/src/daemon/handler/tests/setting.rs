@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn typed_settings_keep_named_host_scope_and_refuse_invalid_arguments() {
+    use polylogue_model::settings::{Details, Scope, Value as SettingValue};
+
+    let daemon = crate::test_daemon::start("synthetic host settings");
+    let call = |arguments| {
+        crate::test_daemon::Call::new("set", arguments)
+            .by_operator()
+            .answer(&daemon.daemon)
+    };
+    let key = "notice.interrupts_per_hour";
+    crate::test_answers::ok(call(json!({"key":key,"machine":"named-host","value":"7"})));
+
+    for (arguments, detail) in [
+        (json!({"key":key,"machine":true}), "boolean"),
+        (
+            json!({"key":key,"machine":"named-host","value":"9","author":"operator"}),
+            "author",
+        ),
+    ] {
+        let answer = call(arguments);
+        let failure = answer.failure().unwrap_or_else(|| panic!("{answer:?}"));
+        assert_eq!(failure.code.as_deref(), Some("bad_request"));
+        assert!(failure.message.contains(detail), "{failure:?}");
+    }
+
+    let named: Details = serde_json::from_value(crate::test_answers::ok(call(json!({
+        "key":key, "machine":"named-host"
+    }))))
+    .unwrap();
+    assert_eq!(named.current.scope, Scope::Host);
+    assert_eq!(named.machine.as_deref(), Some("named-host"));
+    assert_eq!(named.current.value, Some(SettingValue::InterruptBudget(7)));
+    assert_eq!(named.history.len(), 1);
+
+    let local: Details =
+        serde_json::from_value(crate::test_answers::ok(call(json!({"key":key})))).unwrap();
+    assert_eq!(
+        local.machine.as_deref(),
+        Some(daemon.config.machine.as_str())
+    );
+    assert_eq!(local.current.value, Some(SettingValue::InterruptBudget(4)));
+    assert!(local.history.is_empty());
+}
+
+#[test]
 fn set_key_reads_declaration_choices_without_changing_write_or_scope_policy() {
     let daemon = crate::test_daemon::start("synthetic setting reader");
     let (_, _, arguments) =

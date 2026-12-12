@@ -1,6 +1,6 @@
 use super::*;
-use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-use polylogue_model::{Reference, RevisionReference};
+use polylogue_model::RevisionReference;
+use polylogue_model::annotation::LinkRole;
 
 fn original_bytes(row: &serde_json::Value, field: &str) -> Vec<u8> {
     let hex = row[field].as_str().unwrap();
@@ -54,25 +54,20 @@ fn old_prepared_notes_restore_without_new_text_interpretation() {
         );
     }
     let destination = crate::fixture::writer::WriterArchive::new();
+    let receiver = destination.writer.archive();
     for original in &originals {
-        destination
-            .writer
-            .restore_authored(original.clone())
-            .unwrap();
-    }
-    let pool = crate::ReadPool::open(&destination.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
-    for original in &originals {
-        assert!(
-            destination
-                .writer
-                .restore_authored(original.clone())
-                .unwrap()
-                .repeat
+        assert_eq!(
+            receiver.restore_authored(original.clone()).unwrap(),
+            original.outcome
         );
     }
+    let pool = crate::ReadPool::open(&destination.archive).unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
+    for original in &originals {
+        assert!(receiver.restore_authored(original.clone()).unwrap().repeat);
+    }
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.change_position().unwrap(), position);
+    assert_eq!(reader.read_position().unwrap(), position);
     let mut restored = vec![];
     reader
         .visit_authored(&mut |record| {
@@ -109,20 +104,9 @@ fn old_prepared_notes_restore_without_new_text_interpretation() {
         let text = original.effect.annotations[0].value.clone().unwrap();
         let request = crate::fixture::authored::operator_request(
             format!("current-{}", original.request.id),
-            UserWrite::Assert {
-                annotations: vec![NewAnnotation {
-                    kind: AnnotationKind::Note,
-                    key: None,
-                    value: Some(text.clone()),
-                    valid_until: None,
-                    links: vec![NewAnnotationLink {
-                        role: LinkRole::About,
-                        reference: Reference::parse("session:codex:fixture").unwrap(),
-                    }],
-                }],
-            },
+            original.request.write,
         );
-        let outcome = live.writer.user(request);
+        let outcome = live.writer.archive().user(request);
         if original.request.id == "pre-markdown-link" {
             let outcome = outcome.unwrap();
             let pool = crate::ReadPool::open(&live.archive).unwrap();
