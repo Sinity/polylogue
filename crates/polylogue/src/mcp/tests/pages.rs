@@ -1226,12 +1226,12 @@ fn a_page_with_rows_in_an_unread_shape_still_reads() {
         INSERT INTO annotation(id,root,kind,value,author,via,machine,commit_number)
           VALUES('old-slot','old-slot','slot','{"section":"Evidence","position":0.5,"mode":"follow"}','operator','cli','synthetic',1);
         INSERT INTO annotation_link(annotation,role,ref) VALUES('old-slot','slot_of','page:page-1');
-        INSERT INTO annotation_current(id,root,state) VALUES('old-slot','old-slot','current');
+        INSERT INTO revision_standing(kind,id,root,state) VALUES('annotation','old-slot','old-slot','current');
         INSERT INTO annotation(id,root,kind,key,value,author,via,machine,commit_number)
           VALUES('old-page','page-1','page','flaky-ci','{"title":"An earlier shape","layout":"wiki"}','operator','cli','synthetic',1);
         INSERT INTO annotation_link(annotation,role,ref) VALUES('old-page','revises','annotation:page-1@page-1');
-        UPDATE annotation_current SET state='superseded' WHERE id='page-1';
-        INSERT INTO annotation_current(id,root,state) VALUES('old-page','page-1','current');
+        UPDATE revision_standing SET state='superseded' WHERE kind='annotation' AND id='page-1';
+        INSERT INTO revision_standing(kind,id,root,state) VALUES('annotation','old-page','page-1','current');
         COMMIT;"#,
     )
     .unwrap();

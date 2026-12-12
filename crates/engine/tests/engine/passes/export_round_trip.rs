@@ -29,7 +29,7 @@ const USER_STATE: &[(&str, &str)] = &[
         "id,root,kind,key,value,author,via,machine,created_at,valid_until",
     ),
     ("annotation_link", "annotation,role,ref,seen_hash,quote"),
-    ("annotation_current", "*"),
+    ("revision_standing", "*"),
     (
         "saved_result",
         "id, name, query, ran_at, read_position, unit, shape, columns_json, match_columns_json, output_json, row_identity, coverage_json, row_count",
