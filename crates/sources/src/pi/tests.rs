@@ -14,7 +14,7 @@ fn native_entry_references_and_usage_survive_incremental_parse_resume() {
     let suffix = [ERROR, CANCEL, ""].join("\n");
     let bytes = format!("{prefix}{suffix}");
     let (first, saved) = Pi
-        .step(None, bytes[..prefix.len() + 9].as_bytes(), 0, false)
+        .step(None, &bytes.as_bytes()[..prefix.len() + 9], 0, false)
         .unwrap();
     assert_eq!(first.consumed, prefix.len() as u64);
     let (second, _) = Pi
@@ -195,7 +195,7 @@ fn pi_tool_images_and_structured_data_survive_even_without_status() {
     assert_eq!(data["other_content"][0]["thinking"], "opaque here");
     assert_eq!(*reported_duration_ms, Some(4));
     assert_eq!(attachments.len(), 2);
-    assert_eq!(attachments[0].blob, Some(step.output.blobs[0].hash.clone()));
+    assert_eq!(attachments[0].blob, Some(step.output.blobs[0].hash));
     assert!(step.output.blobs[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(
         attachments[1].failure,
