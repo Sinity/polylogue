@@ -32,11 +32,16 @@ fn hidden() -> (WriterArchive, Connection, i64, i64) {
         "session",
         prose("session", 1, 1000, "retained original content"),
     );
+    let (conn, session, message) = hide(&world, "claude-code:session-p1");
+    (world, conn, session, message)
+}
+
+fn hide(world: &WriterArchive, id: &str) -> (Connection, i64, i64) {
     let conn = crate::archive::open_write(&world.archive.index_db(), crate::archive::cache::SETUP)
         .unwrap();
-    let (message, session) = conn
-        .query_row("SELECT pk,session_pk FROM message", [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    let (message, session): (i64, i64) = conn
+        .query_row("SELECT pk,session_pk FROM message WHERE id=?1", [id], |r| {
+            <(_, _)>::try_from(r)
         })
         .unwrap();
     crate::summary::mark(&conn, session, &crate::summary::Key::start(), None).unwrap();
@@ -47,7 +52,33 @@ fn hidden() -> (WriterArchive, Connection, i64, i64) {
             .accepted,
         vec![true]
     );
-    (world, conn, session, message)
+    (conn, session, message)
+}
+
+#[test]
+fn inherited_lines_wait_for_a_hidden_branch_point() {
+    use polylogue_model::{LinkKind, MessageId};
+
+    let mut world = WriterArchive::new();
+    world.write("parent", prose("parent", 0, 1, "before the fork"));
+    let mut fork = link(LinkKind::Fork, "claude-code:parent", "claude-code:child");
+    fork.branch_point = Some(MessageId::parse("claude-code:parent-p0").unwrap());
+    world.links.push(fork);
+    world.write("child", prose("child", 0, 2, "after the fork"));
+    let background = world.writer.sender().pause_summary_for_test();
+    world.write_underived("background", prose("background", 0, 3, "unrelated"));
+    background.wait().unwrap();
+
+    // The last pass hid the branch point. The parent's next pass will
+    // reveal it. No key from the parent survives the old branch cutoff.
+    hide(&world, "claude-code:parent-p0");
+    let pool = world.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let (parts, parents, _) = reader.parent_parts(&sid("child")).unwrap();
+    assert!(parents.issues.is_empty(), "{:?}", parents.issues);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].session, sid("parent"));
+    assert!(parts[0].start < parts[0].end);
 }
 
 /// A message the unordered step reveals is written into the lines of the same

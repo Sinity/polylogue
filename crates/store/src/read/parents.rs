@@ -250,14 +250,11 @@ impl<'a> Reader<'a> {
             let Some(pk) = self.session_pk(id)? else {
                 return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
             };
-            let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, false)?;
-            let mut seen = std::collections::HashSet::new();
-            // A parent with no published lines still has inherited history.
-            // Find its session in the raw keys before looking up line spans.
-            for key in &keys {
-                if seen.insert(&key.session) {
-                    self.summarized(&key.session)?;
-                }
+            let mut sources = HashSet::new();
+            let (keys, issues, unstored) =
+                parent_keys(self.conn()?, pk, id, KeyScope::Inherited(&mut sources))?;
+            for session in &sources {
+                self.summarized(session)?;
             }
             if self.restarts() == restarts {
                 break (pk, keys, issues, unstored);
@@ -333,7 +330,7 @@ impl<'a> Reader<'a> {
             false
         };
         let (keys, issues, _) = match own.as_ref().filter(|_| has_parents) {
-            Some((pk, _)) => parent_keys(self.conn()?, *pk, id, true)?,
+            Some((pk, _)) => parent_keys(self.conn()?, *pk, id, KeyScope::Complete)?,
             None => (Vec::new(), Vec::new(), false),
         };
         let copied_path = match own.as_ref().filter(|_| has_parents) {
@@ -471,7 +468,7 @@ fn key_list(keys: &[Key]) -> Result<String> {
 /// One bound SQL value for the complete transcript, independent of the
 /// number of keys. Usage and SQL fields need neither bodies nor branch marks.
 pub(crate) fn composed_keys(conn: &Connection, pk: SessionPk, id: &SessionId) -> Result<String> {
-    let (keys, issues, _) = parent_keys(conn, pk, id, true)?;
+    let (keys, issues, _) = parent_keys(conn, pk, id, KeyScope::Complete)?;
     require_complete(&issues)?;
     key_list(&keys)
 }
@@ -483,11 +480,18 @@ fn require_complete(issues: &[ParentIssue]) -> Result<()> {
     }
 }
 
+enum KeyScope<'a> {
+    Complete,
+    /// Track every source of the prefix, even when its previous summary
+    /// hides the branch point and the walk retains none of its keys.
+    Inherited(&'a mut HashSet<SessionId>),
+}
+
 fn parent_keys(
     conn: &Connection,
     pk: SessionPk,
     id: &SessionId,
-    include_own: bool,
+    mut scope: KeyScope<'_>,
 ) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
     let mut frames = vec![parent_frame(conn, pk, id.clone(), None)?];
     let mut active = HashSet::from([pk]);
@@ -535,6 +539,9 @@ fn parent_keys(
             if active.contains(&parent_pk) {
                 frame.issues.push(ParentIssue::Cycle { session: parent });
                 continue;
+            }
+            if let KeyScope::Inherited(sources) = &mut scope {
+                sources.insert(parent.clone());
             }
             let explicit: bool = conn.exists("SELECT EXISTS(SELECT 1 FROM shared_prefix WHERE parent_id=?1 AND child_id=?2 AND explicit_members=1)", params![parent.to_string(),frame.session.to_string()])?;
             if explicit || link.copies_prefix && link.branch_point.is_none() {
@@ -597,10 +604,18 @@ fn parent_keys(
                 done.copied.push(listed.into_copy()?);
             }
         }
+        if let KeyScope::Inherited(sources) = &mut scope {
+            // A listed message may be stored under a different session.
+            for item in &done.copied {
+                if !sources.contains(&item.key.session) {
+                    sources.insert(item.key.session.clone());
+                }
+            }
+        }
         let (copied, issue) = copied_order(&done.session, std::mem::take(&mut done.copied))?;
         done.keys.extend(copied);
         done.issues.extend(issue);
-        if include_own || done.via.is_some() {
+        if matches!(scope, KeyScope::Complete) || done.via.is_some() {
             for own in own_keys(conn, done.pk)? {
                 done.keys.push(Key {
                     session_pk: done.pk,
@@ -686,7 +701,7 @@ pub(crate) fn compare_session_messages(
         }
         .into());
     }
-    let (keys, issues, _) = parent_keys(conn, target_pk, target, true)?;
+    let (keys, issues, _) = parent_keys(conn, target_pk, target, KeyScope::Complete)?;
     let locate = |id: &str| -> Result<usize> {
         keys.iter().position(|key| key.id == id).ok_or_else(|| {
             issues.first().map_or_else(
