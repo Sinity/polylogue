@@ -965,3 +965,143 @@ fn a_stale_same_length_head_leaves_only_a_catalog_commit() {
         .followed(w.writer.archive_position(), None)
         .unwrap();
 }
+
+#[test]
+fn native_sightings_name_their_encoding_even_when_lengths_repeat() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let sighting = |encoded: &[u8], n, length| {
+        let mut batch = source_observation("rollout", b"abc");
+        let files = if n == 0 {
+            vec![w.archive.prepare_bytes(&b"abc"[..]).unwrap()]
+        } else {
+            batch.change = Change::Observed {
+                revision: 1,
+                chain: 1,
+            };
+            Vec::new()
+        };
+        let observation = batch.observation.as_mut().unwrap();
+        observation.path_bytes = format!("rollout-{n}.zst").into_bytes();
+        observation.container = Some(crate::InContainer {
+            container: BlobHash::of(encoded),
+            format: "zstd".into(),
+            container_length: length,
+            member_count: 1,
+            position: 0,
+            kind: "file".into(),
+            path_bytes: format!("rollout-{n}").into_bytes(),
+            stored_length: Some(length),
+            checksum: None,
+            modified_at: Some(n),
+            within: None,
+            directories: Vec::new(),
+        });
+        w.writer
+            .admit_group(vec![PreparedBatch::new(batch, files)])
+            .unwrap()
+            .outcome
+            .pop()
+            .unwrap()
+    };
+    let bodies = [b"frame X", b"frame Y", b"frame X"];
+    for (n, body) in bodies.iter().enumerate() {
+        sighting(*body, n as i64, body.len() as u64).unwrap();
+    }
+    let before = w.writer.archive_position();
+    assert!(matches!(
+        sighting(b"frame X", 3, 8),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(w.writer.archive_position(), before);
+    let db = inputs(&w.archive);
+    let seen = db.prepare(
+        "SELECT json_extract(details_json,'$.encoded[0]'),json_extract(details_json,'$.encoded[1]')
+         FROM inputs.observation ORDER BY id"
+    ).unwrap().query_map([], |r| <(String,i64)>::try_from(r)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(seen, bodies.map(|body| (BlobHash::of(body).to_string(), 0)));
+    assert_eq!(
+        rows(&w.archive, "SELECT count(*) FROM inputs.container_member"),
+        2
+    );
+    assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.revision"), 1);
+}
+
+#[test]
+fn chunked_rewrites_compare_repeated_chunks_and_reuse_the_original_chain() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let mut bytes = vec![b'a'; (2 << 20) + 19];
+    let different = (1 << 20) + 7;
+    let write = |body: &[u8], change| {
+        let mut batch = source_observation("document", body);
+        batch.change = change;
+        let item = w.archive.prepare_chunked(body).unwrap().place(batch);
+        w.writer
+            .admit_group(vec![item])
+            .unwrap()
+            .outcome
+            .pop()
+            .unwrap()
+            .unwrap()
+    };
+    let first = write(&bytes, Change::First);
+    bytes[different] = b'b';
+    let changed = write(&bytes, Change::Rewritten);
+    assert_ne!(first.chain, changed.chain);
+    assert_eq!(
+        rows(
+            &w.archive,
+            "SELECT agrees_through FROM inputs.chain WHERE number=2"
+        ),
+        different as i64
+    );
+    bytes[different] = b'a';
+    let restored = write(&bytes, Change::Rewritten);
+    assert_eq!(
+        (restored.revision, restored.chain, restored.bytes_written),
+        (Some(3), first.chain, 0)
+    );
+}
+
+#[test]
+fn standalone_bodies_waiting_together_share_one_sync_and_one_identity() {
+    use crate::fault::{self, Action};
+    let w = crate::fixture::writer::WriterArchive::new();
+    let before = w.writer.archive_position().inputs;
+    let submit = |n| {
+        let body = w
+            .archive
+            .prepare_bytes(format!("body {n}").as_bytes())
+            .unwrap();
+        let (reply, wait) = sync_channel(1);
+        w.writer
+            .archive()
+            .send_capture(Capture::Admit(captured::Admission::Blobs(
+                vec![body],
+                reply,
+            )))
+            .unwrap();
+        wait
+    };
+    fault::arm("segment.after_append", "", Action::Hold, 0, 1);
+    let first = submit(0);
+    let held = fault::wait_held_within(std::time::Duration::from_secs(10));
+    let queued: Vec<_> = (1..=8).map(submit).collect();
+    fault::release();
+    first.recv().unwrap().unwrap();
+    for wait in queued {
+        wait.recv().unwrap().unwrap();
+    }
+    fault::clear();
+    assert!(held);
+    let report = w.writer.flush_rows().unwrap();
+    assert_eq!(
+        (
+            report.blobs_appended,
+            report.segment_syncs,
+            report.archive_write.blob_catalog_commits
+        ),
+        (9, 2, 2)
+    );
+    assert_eq!(w.writer.archive_position().inputs, before + 2);
+}

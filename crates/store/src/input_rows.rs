@@ -1,7 +1,7 @@
 //! The archive rows one stored step of an input writes: its revision, the
 //! extents its new bytes fill and the observation that found them. The writer
 //! builds one [`InputRows`] per step and inserts it.
-use crate::Result;
+use crate::{ConnExt as _, Result};
 use polylogue_model::BlobHash;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -393,19 +393,20 @@ impl InputRows {
                 length,
             ));
             while let Some((Some(c), input, nested, member_length)) = member {
-                tx.prepare_cached(
-                    "INSERT OR IGNORE INTO inputs.container(hash, format, length, member_count,
+                let new_container = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO inputs.container(hash, format, length, member_count,
                          commit_number)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?
-                .execute(params![
-                    c.container.0.as_slice(),
-                    c.format,
-                    c.container_length as i64,
-                    c.member_count as i64,
-                    seq,
-                ])?;
-                tx.prepare_cached(
+                    )?
+                    .execute(params![
+                        c.container.0.as_slice(),
+                        c.format,
+                        c.container_length as i64,
+                        c.member_count as i64,
+                        seq,
+                    ])?;
+                let new_member = tx.prepare_cached(
                     "INSERT OR IGNORE INTO inputs.container_member(container, position, path_bytes,
                          kind, length, stored_length, checksum, modified_at, input, nested,
                          commit_number)
@@ -424,6 +425,26 @@ impl InputRows {
                     nested,
                     seq,
                 ])?;
+                // A native encoding can be sighted at another path or by
+                // another input. Only the framing and lengths are intrinsic.
+                if c.format == "zstd" && class != ObservationClass::Imported && input.is_some() {
+                    let same = c.within.is_none()
+                        && c.position == 0 && c.member_count == 1 && c.kind == "file"
+                        && c.stored_length == Some(c.container_length)
+                        && c.directories.is_empty()
+                        && ((new_container == 1 && new_member == 1) || tx.scalar::<bool>(
+                            "SELECT EXISTS(SELECT 1 FROM inputs.container c
+                             JOIN inputs.container_member m ON m.container=c.hash
+                             WHERE c.hash=?1 AND c.format='zstd' AND c.length=?2 AND c.member_count=1
+                               AND m.position=0 AND m.kind='file' AND m.length=?3 AND m.stored_length=?2)",
+                            params![c.container.0.as_slice(), c.container_length as i64, member_length],
+                        )?);
+                    if !same {
+                        return Err(crate::StoreError::Conflict(
+                            "inconsistent native zstd member".into(),
+                        ));
+                    }
+                }
                 for directory in &c.directories {
                     tx.prepare_cached(
                         "INSERT OR IGNORE INTO inputs.container_member(container, position,
@@ -488,9 +509,17 @@ impl InputRows {
         } else {
             &source_read.chunks[..]
         };
-        if blobs.iter().map(|chunk| chunk.size).sum::<u64>() != length {
+        if blobs
+            .iter()
+            .try_fold(0u64, |sum, chunk| sum.checked_add(chunk.size))
+            != Some(length)
+        {
             return Err(inconsistent());
         }
+        // Placements are contiguous. Walk the acquired layout once, even
+        // when the same chunk occurs at several offsets.
+        let mut blobs = blobs.iter().peekable();
+        let mut blob_start = 0;
         let mut next = None;
         for extent in &self.extents {
             let start = u64::try_from(extent.offset).map_err(|_| inconsistent())?;
@@ -500,16 +529,19 @@ impl InputRows {
                 .checked_sub(source_read.range.start)
                 .ok_or_else(inconsistent)?;
             let end = at.checked_add(size).ok_or_else(inconsistent)?;
-            let mut blob_start = 0u64;
-            let placed = blobs.iter().any(|blob| {
-                let here = blob_start;
+            while let Some(blob) = blobs.next_if(|blob| blob_start + blob.size <= at) {
                 blob_start += blob.size;
-                blob.hash == extent.blob && here <= at && end <= blob_start && offset == at - here
-            });
-            if !placed || next.is_some_and(|next| next != start) {
+            }
+            let blob = blobs.peek().ok_or_else(inconsistent)?;
+            if at < blob_start
+                || blob.hash != extent.blob
+                || end > blob_start + blob.size
+                || offset != at - blob_start
+                || next.is_some_and(|next| next != start)
+            {
                 return Err(inconsistent());
             }
-            next = Some(start + size);
+            next = Some(start.checked_add(size).ok_or_else(inconsistent)?);
         }
         Ok(())
     }

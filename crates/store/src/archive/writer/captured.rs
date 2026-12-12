@@ -718,7 +718,9 @@ fn input_rows_at(
         }
         rows.extents = extents(new_blob, chain, offset);
     }
-    if b.observation.is_some() && !b.continues {
+    if let Some(o) = &b.observation
+        && !b.continues
+    {
         let length = b.length;
         let stored = |produced| ObservationEffect::Stored {
             produced,
@@ -747,22 +749,15 @@ fn input_rows_at(
         // facts. A container's encoded hash and length and a database's
         // log facts travel with the observation.
         let revision_only = matches!(b.change, Change::Appended { .. })
-            && b.observation.as_ref().is_some_and(|o| {
-                o.database.is_none()
-                    && o.container.is_none()
-                    && last_location(tx, &b.input.id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|last| {
-                            last.machine == o.machine
-                                && last.path_bytes == o.path_bytes
-                                && last.class
-                                    != crate::input_rows::ObservationClass::Deleted.as_str()
-                                && o.facts.is_some_and(|f| {
-                                    last.device == Some(f.device as i64)
-                                        && last.inode == Some(f.inode as i64)
-                                })
-                        })
+            && o.database.is_none()
+            && o.container.is_none()
+            && last_location(tx, &b.input.id)?.is_some_and(|last| {
+                last.machine == o.machine
+                    && last.path_bytes == o.path_bytes
+                    && last.class != crate::input_rows::ObservationClass::Deleted.as_str()
+                    && o.facts.is_some_and(|f| {
+                        last.device == Some(f.device as i64) && last.inode == Some(f.inode as i64)
+                    })
             });
         if !revision_only {
             rows.observation = observation(b, seen)?;
@@ -937,6 +932,47 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<LastLocation>();
 }
 
+/// Agreement can span an arbitrarily large chunked document. Open only
+/// the encoding currently being compared, including on repeated chunks.
+struct PreparedReader<'a, I> {
+    parts: I,
+    encodings: &'a BTreeMap<BlobHash, &'a PreparedBytes>,
+    skip: u64,
+    current: Option<hashed_blobs::BlobReader>,
+}
+
+impl<I: Iterator<Item = crate::Chunk>> std::io::Read for PreparedReader<'_, I> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::Seek as _;
+        loop {
+            if let Some(reader) = &mut self.current {
+                let n = reader.read(out)?;
+                if n != 0 || out.is_empty() {
+                    return Ok(n);
+                }
+                self.current = None;
+            }
+            let Some(part) = self.parts.next() else {
+                return Ok(0);
+            };
+            if self.skip >= part.size {
+                self.skip -= part.size;
+                continue;
+            }
+            let file = self
+                .encodings
+                .get(&part.hash)
+                .ok_or_else(|| std::io::Error::other("prepared chunk missing"))?;
+            let mut reader = file.reader().map_err(std::io::Error::other)?;
+            if self.skip != 0 {
+                reader.seek(std::io::SeekFrom::Start(self.skip))?;
+                self.skip = 0;
+            }
+            self.current = Some(reader);
+        }
+    }
+}
+
 impl WriterThread {
     /// For each batch that starts a chain of an input with earlier chains,
     /// the earlier chain its bytes begin like for longest and through which
@@ -947,6 +983,9 @@ impl WriterThread {
             .enumerate()
             .filter_map(|(position, item)| {
                 let b = item.batch();
+                if item.expects_missing() {
+                    return None;
+                }
                 match (
                     &b.new_blob,
                     &b.change,
@@ -997,36 +1036,19 @@ impl WriterThread {
                 .iter()
                 .map(|f| (f.hash(), f))
                 .collect();
-            let new_bytes = |mut skip: u64| -> Result<Box<dyn std::io::Read>> {
-                let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
-                for part in new_blob.parts().filter(|part| part.size > 0) {
-                    if skip >= part.size {
-                        skip -= part.size;
-                        continue;
-                    }
-                    let mut blob: Box<dyn std::io::Read> = match encodings.get(&part.hash) {
-                        Some(encoding) => Box::new(encoding.reader()?),
-                        None => Box::new(store.read(&hashed_blobs::Hash(part.hash.0))?),
-                    };
-                    if skip > 0 {
-                        let skipped =
-                            std::io::copy(&mut blob.by_ref().take(skip), &mut std::io::sink())?;
-                        if skipped != skip {
-                            return Err(StoreError::stored_data("prepared byte range missing"));
-                        }
-                        skip = 0;
-                    }
-                    reader = Box::new(reader.chain(blob));
-                }
-                Ok(reader)
-            };
             let recorded = agreement::recorded(conn, input)?;
             // Earlier bytes that cannot be read are known to agree on nothing:
             // no agreement is the lower bound that is always true.
             let compared =
                 recorded.agreement(Some(latest), new_blob.size, &lengths, |chain, from| {
                     let end = new_blob.size.min(lengths[&chain]);
-                    let new = new_bytes(from)?.take(end - from);
+                    let new = PreparedReader {
+                        parts: new_blob.parts(),
+                        encodings: &encodings,
+                        skip: from,
+                        current: None,
+                    }
+                    .take(end - from);
                     let stored = crate::blobs::StoredChain::load_on(
                         conn,
                         &catalog,
