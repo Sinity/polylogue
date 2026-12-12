@@ -108,6 +108,29 @@ fn view_error(
     }
 }
 
+/// Bind the portable frame only after projection, so hidden blocks can
+/// neither disclose a claim nor authorize a file transfer.
+pub(super) fn attachments(
+    reader: &polylogue_store::Reader<'_>,
+    record: &mut ReadRecord,
+) -> Result<Option<polylogue_store::assets::AttachmentExport>, Error> {
+    let ReadRecord::Original { record, .. } = record else {
+        return Ok(None);
+    };
+    let Record::Message(row) = record.as_mut() else {
+        return Ok(None);
+    };
+    let mut export =
+        reader.export_attachments(&row.message, row.source_version, &row.block_ordinals)?;
+    for binding in &export.bindings {
+        binding
+            .validate()
+            .map_err(|error| polylogue_store::StoreError::stored_data(error.to_string()))?;
+    }
+    row.bindings = std::mem::take(&mut export.bindings);
+    Ok((!export.slots.is_empty()).then_some(export))
+}
+
 pub(super) fn emit_record(
     reader: &polylogue_store::Reader<'_>,
     record: &ReadRecord,
@@ -115,7 +138,7 @@ pub(super) fn emit_record(
     layout: &super::layout_facts::Layout<'_>,
     emit: &mut super::EmitRecord<'_>,
 ) -> Result<bool, Error> {
-    if record.record().is_some() && !emit(record, at, None)? {
+    if record.record().is_some() && !emit(record, at, None, layout.attachments)? {
         return Ok(false);
     }
     super::layout_facts::visit_parts(reader, record, layout, |item, ordinal| {
@@ -125,6 +148,7 @@ pub(super) fn emit_record(
             },
             at,
             Some(ordinal),
+            None,
         )
     })
 }

@@ -9,10 +9,11 @@ use crate::{Error, ReadRequest, ReadServices};
 use crate::{layout_facts, output};
 use crate::{operation::Context, records::SelectedRecord};
 use polylogue_model::{SessionId, bundle::Record, read::*};
-use polylogue_store::Reader;
 use polylogue_store::items::ItemLookup;
 use polylogue_store::requests::{RecordedRequest, RequestAttribution, RequestMatch, ShapeEvidence};
+use polylogue_store::{Reader, assets::AttachmentExport};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// The first page begins with what the reading leaves out: an inherited
 /// prefix shown as one line, link problems, and for the context view what
@@ -447,12 +448,13 @@ pub(super) struct PreparedRecord {
     key: EntryKey,
     inherited: bool,
     record: Option<ReadRecord>,
+    attachments: Option<Arc<AttachmentExport>>,
     items: std::collections::HashMap<EntryKey, Vec<ReadItem>>,
 }
 
 pub(super) struct LaidOut {
     pub items: Vec<Vec<ReadItem>>,
-    pub records: Vec<(usize, ReadRecord)>,
+    pub records: Vec<(usize, ReadRecord, Option<Arc<AttachmentExport>>)>,
 }
 
 /// Lay out indexed entries in order through the same record projection. Streams
@@ -522,11 +524,14 @@ pub(super) fn lay_out(
                 }
             };
             let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
+            let mut attachments = None;
             let record = if options.view == View::Raw {
-                Some(ReadRecord::Original {
+                let mut raw = ReadRecord::Original {
                     record: Box::new(record),
                     parts: Vec::new(),
-                })
+                };
+                attachments = output::attachments(reader, &mut raw)?;
+                Some(raw)
             } else {
                 project_layout(
                     reader,
@@ -540,6 +545,7 @@ pub(super) fn lay_out(
                     &selected,
                     bounded,
                     &ready_attachment,
+                    originals.then_some(&mut attachments),
                     &mut footer,
                     &mut |item| {
                         if let Some(key) = item_key(&item) {
@@ -552,6 +558,7 @@ pub(super) fn lay_out(
                 key: key.clone(),
                 inherited,
                 record,
+                attachments: attachments.map(Arc::new),
                 items,
             });
         }
@@ -560,7 +567,8 @@ pub(super) fn lay_out(
             && captured.insert(key)
             && let Some(record) = &cached.record
         {
-            laid.records.push((slot, record.clone()));
+            laid.records
+                .push((slot, record.clone(), cached.attachments.clone()));
         }
         if let Some(items) = cached.items.get(&entry.entry.key) {
             laid.items[slot].extend(items.iter().cloned());
@@ -891,6 +899,7 @@ fn project_layout(
     selected: &dyn Fn(&Source) -> Result<bool, Error>,
     bounded: bool,
     ready_attachment: &crate::attachment_facts::ReadyAttachment<'_>,
+    attachments: Option<&mut Option<AttachmentExport>>,
     footer: &mut ReadFooter,
     out: &mut dyn FnMut(ReadItem),
 ) -> Result<Option<ReadRecord>, Error> {
@@ -923,8 +932,6 @@ fn project_layout(
         row.block_ordinals = ordinals;
         row.injections
             .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
-        row.bindings
-            .retain(|item| row.block_ordinals.binary_search(&item.block).is_ok());
     }
     let mut facts = facts;
     if options.annotations() {
@@ -939,7 +946,7 @@ fn project_layout(
             not_recorded: Vec::new(),
         });
     }
-    let Some(record) = output::project(
+    let Some(mut record) = output::project(
         SelectedRecord::Original(Box::new(record)),
         options,
         &facts,
@@ -949,7 +956,14 @@ fn project_layout(
     else {
         return Ok(None);
     };
+    let attachments = if let Some(out) = attachments {
+        *out = output::attachments(reader, &mut record)?;
+        out.as_ref()
+    } else {
+        None
+    };
     let layout = layout_facts::Layout {
+        attachments,
         options,
         facts: &facts,
         selected,

@@ -302,6 +302,7 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
             std::fs::write(files_only.join("members.jsonl"), &inventory).unwrap();
             let mut claims = std::fs::File::create(claims_only.join("records.jsonl")).unwrap();
             let mut files = std::fs::File::create(files_only.join("records.jsonl")).unwrap();
+            let mut inline = None;
             for mut record in records {
                 match &mut record {
                     Record::Blob(_) => {
@@ -326,6 +327,25 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
                         writeln!(files).unwrap();
                         manifest.counts.blobs = 0;
                     }
+                    Record::Message(row) => {
+                        // Even a direct digest in a portable descriptor needs
+                        // a receiving body from this same import.
+                        inline = Some(format!("attachment:{MESSAGE}#{}", row.block_count));
+                        row.block_ordinals.push(row.block_count);
+                        row.block_count += 1;
+                        row.message.blocks.push(polylogue_model::Block::File(
+                            polylogue_model::Attachment {
+                                blob: Some(hash),
+                                size: Some(SECRET.len() as u64),
+                                ..Default::default()
+                            },
+                        ));
+                        row.source_version = row.message.content_hash().unwrap();
+                        for binding in &mut row.bindings {
+                            binding.source_version = row.source_version;
+                        }
+                        row.validate().unwrap();
+                    }
                     _ => {}
                 }
                 serde_json::to_writer(&mut claims, &record).unwrap();
@@ -343,22 +363,24 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
             }
             wait_status(&separate, |status| status["store"]["messages"] == 1);
             let not_written = fixture._dir.path().join("unavailable.bin");
-            let absent = cli(
-                &separate,
-                &[
-                    "--json",
-                    ATTACHMENT,
-                    "read",
-                    "--to",
-                    not_written.to_str().unwrap(),
-                ],
-            );
-            assert_eq!(absent.status.code(), Some(4), "{absent:?}");
-            assert!(
-                String::from_utf8_lossy(&[absent.stdout, absent.stderr].concat())
-                    .contains("attachment_unavailable")
-            );
-            assert!(!not_written.exists());
+            for target in [ATTACHMENT, inline.as_deref().unwrap()] {
+                let absent = cli(
+                    &separate,
+                    &[
+                        "--json",
+                        target,
+                        "read",
+                        "--to",
+                        not_written.to_str().unwrap(),
+                    ],
+                );
+                assert_eq!(absent.status.code(), Some(4), "{absent:?}");
+                assert!(
+                    String::from_utf8_lossy(&[absent.stdout, absent.stderr].concat())
+                        .contains("attachment_unavailable")
+                );
+                assert!(!not_written.exists());
+            }
         }
         drop(receiving_daemon);
 
@@ -644,5 +666,187 @@ fn original_container_name_is_not_a_member_attachment_identity() {
     assert_eq!(
         descriptor["matches"][0]["blob"],
         json!(polylogue_model::BlobHash::of(SECRET))
+    );
+}
+
+#[test]
+fn sparse_attachment_suppliers_keep_empty_and_conflicting_claims_through_transfer() {
+    use polylogue_model::{BlobHash, attachment_binding::AttachmentCandidate, bundle::Record};
+    let fixture = TestArchive::new(false);
+    let root = fixture._dir.path();
+    let export = |env: &crate::Fixture, target: &str, name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        let out = cli(
+            env,
+            &[
+                "--json",
+                target,
+                "read",
+                "--format",
+                "jsonl",
+                "--to",
+                path.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(path.join("records.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Record>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let original = export(&fixture.env(), SESSION, "complete");
+    let hash = BlobHash::of(SECRET);
+    let missing = AttachmentCandidate {
+        hash: BlobHash::of(b"missing second body"),
+        size: b"missing second body".len() as u64,
+        sources: vec![],
+    };
+    let receive = |env: &crate::Fixture, name: &str| {
+        let out = cli(
+            env,
+            &["--json", "import", root.join(name).to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(json(&out)["work"]["errors"], json!([]));
+        assert_eq!(json(&out)["refused"], json!([]));
+    };
+    let receiver =
+        crate::Fixture::new(&root.join("sparse-archive"), &fixture.home, &fixture.config);
+    let _daemon = start_daemon(&receiver);
+    // The message header can have only one supplier. Each disjoint
+    // fragment carries independent evidence for the same native file ID.
+    for (ordinal, name) in [(2, "empty-claim"), (7, "two-claims")] {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        let mut records = std::fs::File::create(path.join("records.jsonl")).unwrap();
+        for mut record in original.clone() {
+            match &mut record {
+                Record::Manifest(manifest) => {
+                    manifest.inventory = None;
+                    if ordinal == 2 {
+                        manifest.counts.blobs = 0;
+                    }
+                }
+                Record::Message(row) => {
+                    let mut full = row.message.clone();
+                    full.blocks = vec![full.blocks[0].clone(); 9];
+                    row.source_version = full.content_hash().unwrap();
+                    row.block_count = full.blocks.len() as u64;
+                    row.block_ordinals = vec![ordinal];
+                    row.message.blocks.truncate(1);
+                    for binding in &mut row.bindings {
+                        binding.source_version = row.source_version;
+                        binding.block = ordinal;
+                        binding.prior_exports.push(binding.exported_from.clone());
+                        if ordinal == 2 {
+                            binding.candidates.clear();
+                        } else {
+                            binding.candidates.push(missing.clone());
+                        }
+                    }
+                    row.validate().unwrap();
+                }
+                Record::Blob(_) if ordinal == 2 => continue,
+                Record::Blob(blob) => {
+                    std::fs::create_dir(path.join("blobs")).unwrap();
+                    std::fs::write(path.join(&blob.file.path), SECRET).unwrap();
+                }
+                _ => {}
+            }
+            serde_json::to_writer(&mut records, &record).unwrap();
+            writeln!(records).unwrap();
+        }
+        drop(records);
+        receive(&receiver, name);
+    }
+    let check = |env: &crate::Fixture| {
+        for target in [
+            "attachment:chatgpt:asset-message#2",
+            "attachment:chatgpt:asset-message#7",
+        ] {
+            let refused = cli(env, &["--json", target, "read"]);
+            assert_eq!(refused.status.code(), Some(4), "{refused:?}");
+            assert!(
+                String::from_utf8_lossy(&[refused.stdout, refused.stderr].concat())
+                    .contains("attachment_unavailable")
+            );
+        }
+        let out = cli(
+            env,
+            &[
+                "--json",
+                "attachment:chatgpt:asset-message#7",
+                "read",
+                "--input",
+                &hash.to_string(),
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let reply = json(&out);
+        let page = attachment_page(&reply);
+        assert_eq!(page["descriptor"]["state"], "ambiguous");
+        assert_eq!(page["blob"], json!(hash));
+        assert_eq!(page["size"], SECRET.len());
+    };
+    check(&receiver);
+    let hidden = export(&receiver, "block:chatgpt:asset-message#2", "just-empty");
+    assert!(
+        !hidden
+            .iter()
+            .any(|record| matches!(record, Record::Blob(_)))
+    );
+    let received = export(&receiver, SESSION, "joined");
+    let row = received
+        .iter()
+        .find_map(|r| {
+            if let Record::Message(row) = r {
+                Some(row)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(row.block_ordinals, [2, 7]);
+    assert_eq!(row.bindings.len(), 2);
+    let first = &row.bindings[0];
+    let second = &row.bindings[1];
+    assert_eq!((first.block, second.block), (2, 7));
+    assert_ne!(first.exported_from.input, second.exported_from.input);
+    assert!(first.candidates.is_empty());
+    assert_eq!(second.candidates[0].hash, hash);
+    assert_eq!(second.candidates[1], missing);
+    assert_eq!(second.prior_exports, [second.namespace.clone()]);
+    assert_eq!(
+        std::fs::read_dir(root.join("joined/blobs"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(root.join("joined/blobs").join(hash.to_string())).unwrap(),
+        SECRET
+    );
+    let next = crate::Fixture::new(&root.join("joined-archive"), &fixture.home, &fixture.config);
+    let _next_daemon = start_daemon(&next);
+    receive(&next, "joined");
+    check(&next);
+    let rows = export(&next, "message:chatgpt:asset-message", "again");
+    let again = rows
+        .iter()
+        .find_map(|r| {
+            if let Record::Message(row) = r {
+                Some(row)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(again.bindings[1].candidates, second.candidates);
+    assert_eq!(again.bindings[1].prior_exports, second.prior_exports);
+    assert_eq!(
+        std::fs::read(root.join("again/blobs").join(hash.to_string())).unwrap(),
+        SECRET
     );
 }

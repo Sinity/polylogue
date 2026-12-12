@@ -55,7 +55,7 @@ fn failed_attachment_reads_as_failed() {
     writer.write("attachments", vec![row]);
     let pool = ReadPool::open(&writer.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let prepared = prepare(&reader, item(&reader, &id), 0, &|_| {
+    let prepared = prepare(&reader, item(&reader, &id), 0, None, &|_| {
         panic!("an unreadable attachment has no open action")
     })
     .unwrap();
@@ -97,7 +97,7 @@ fn changed_attachment_slot_is_unavailable() {
             ),
         ),
     ] {
-        let prepared = prepare(&reader, item, index, &|_| {
+        let prepared = prepare(&reader, item, index, None, &|_| {
             panic!("an unrelated slot must not receive an open action")
         })
         .unwrap();
@@ -126,7 +126,7 @@ fn attachment_metadata_obeys_cancellation() {
         let reader = pool.reader().unwrap();
         let original = item(&reader, &message);
         cancelled.cancel();
-        let result = prepare(&reader, original, 0, &|_| {
+        let result = prepare(&reader, original, 0, None, &|_| {
             panic!("a cancelled read cannot prepare an attachment action")
         });
         assert!(matches!(
@@ -143,7 +143,7 @@ fn attachment_descriptor_mismatch_names_the_mismatch() {
     let reader = pool.reader().unwrap();
     let mut stated = reader.attachment(&message, 0, 0).unwrap().source;
     stated.source_id = Some("file-Unrelated".into());
-    let Err(StoreError::Refused(reason)) = resolve(&reader, &message, 0, 0, &stated) else {
+    let Err(StoreError::Refused(reason)) = resolve(&reader, &message, 0, 0, &stated, None) else {
         panic!("a stated descriptor that differs from its source is refused")
     };
     assert_eq!(

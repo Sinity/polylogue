@@ -6,6 +6,11 @@ use polylogue_store::{Reader, StoreError, assets::AttachmentState};
 
 pub(super) type ReadyAttachment<'a> = dyn Fn(&AttachmentPlace) -> Result<ReadyCall, Error> + 'a;
 
+pub(super) enum Evidence<'a> {
+    Page(&'a polylogue_model::bundle::MessageRecord),
+    Stream(&'a polylogue_store::assets::AttachmentExport),
+}
+
 enum Availability {
     Present(AttachmentPlace),
     Unknown(&'static str),
@@ -19,13 +24,29 @@ fn resolve(
     block: u64,
     index: u64,
     attachment: &Attachment,
+    evidence: Option<Evidence<'_>>,
 ) -> polylogue_store::Result<Availability> {
     reader.check()?;
     let block_index = usize::try_from(block)
         .map_err(|_| StoreError::internal("an attachment block exceeds host address space"))?;
     let attachment_index = usize::try_from(index)
         .map_err(|_| StoreError::internal("an attachment index exceeds host address space"))?;
-    let resolution = reader.attachment(message, block_index, attachment_index)?;
+    let opened;
+    let resolution = match evidence {
+        Some(Evidence::Stream(export)) => export
+            .slots
+            .get(&(block, index))
+            .ok_or_else(|| StoreError::internal("attachment missing from projected message"))?,
+        Some(Evidence::Page(row)) => {
+            opened = reader.displayed_attachment(row, block_index, attachment_index)?;
+            &opened
+        }
+        None => {
+            // Paired results can belong to another message than their call.
+            opened = reader.attachment(message, block_index, attachment_index)?;
+            &opened
+        }
+    };
     if resolution.source != *attachment {
         return Err(polylogue_model::Reason::AttachmentDescriptorMismatch {
             message: message.to_string(),
@@ -54,8 +75,13 @@ fn resolve(
         }
         return Ok(place(None, Some(hash)));
     }
-    if resolution.state != AttachmentState::Available
-        && let Some(failure) = attachment.failure
+    if resolution.state == AttachmentState::Unavailable && !resolution.refusals.is_empty() {
+        return Ok(Availability::Unavailable(resolution.refusals.join(", ")));
+    }
+    if !matches!(
+        resolution.state,
+        AttachmentState::Available | AttachmentState::Ambiguous
+    ) && let Some(failure) = attachment.failure
     {
         return Ok(Availability::Failed(failure));
     }
@@ -64,7 +90,7 @@ fn resolve(
             "the attachment has no source identity or import scope to match stored files",
         )),
         AttachmentState::Ambiguous => Ok(Availability::Unknown(
-            "several stored files match this attachment",
+            "several bodies are stated for this attachment",
         )),
         AttachmentState::Unavailable => Ok(Availability::Unavailable(
             "the attachment's stored file is unavailable".into(),
@@ -84,6 +110,7 @@ pub(super) fn prepare(
     reader: &Reader<'_>,
     mut item: ReadItem,
     index: u64,
+    evidence: Option<Evidence<'_>>,
     ready: &ReadyAttachment<'_>,
 ) -> Result<ReadItem, Error> {
     let ItemKind::Attachment {
@@ -107,7 +134,7 @@ pub(super) fn prepare(
         return Ok(item);
     };
     reader.check()?;
-    let resolved = match resolve(reader, message, block, index, attachment) {
+    let resolved = match resolve(reader, message, block, index, attachment, evidence) {
         Ok(resolved) => resolved,
         Err(
             error @ (StoreError::Io(_)

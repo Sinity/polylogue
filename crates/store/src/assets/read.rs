@@ -1,8 +1,10 @@
 use super::*;
-use polylogue_model::attachment_binding::{AttachmentBinding, AttachmentNamespace, AttachmentSlot};
+use polylogue_model::attachment_binding::{
+    AttachmentBinding, AttachmentCandidate, AttachmentNamespace, StatedAttachmentSource,
+};
 use polylogue_model::bundle::{self, Record};
 use polylogue_model::{Attachment, BlobHash, MessageId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -22,6 +24,9 @@ polylogue_model::stored_names! {
 pub struct AssetMatch {
     pub input: String,
     pub chain: i64,
+    pub observation: String,
+    /// Body start in an admitted file frame. Ordinary members occupy the whole input.
+    pub body_offset: Option<u64>,
     pub blob: Option<BlobHash>,
     pub source_version: String,
     pub size: u64,
@@ -41,18 +46,137 @@ pub struct AttachmentResolution {
     alternate_blob: Option<BlobHash>,
     pub state: AttachmentState,
     pub matches: Vec<AssetMatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<String>,
     pub binding: String,
 }
 
 impl AttachmentResolution {
     pub fn inline_blob(&self) -> Option<BlobHash> {
-        self.source.blob.or(self.alternate_blob)
+        if self.state == AttachmentState::Available && self.matches.is_empty() {
+            self.source.blob.or(self.alternate_blob)
+        } else {
+            None
+        }
+    }
+}
+
+/// Evidence for one projected message. Only the declarations travel on the wire.
+/// Keep the selected handles beside them until the original frame has been sent.
+#[derive(Default)]
+pub struct AttachmentExport {
+    pub bindings: Vec<AttachmentBinding>,
+    pub bodies: BTreeMap<BlobHash, AssetMatch>,
+    pub slots: BTreeMap<(u64, u64), AttachmentResolution>,
+}
+
+struct Supplier {
+    pk: i64,
+    input: String,
+    chain: i64,
+    origin: String,
+    start: u64,
+    length: u64,
+    version: BlobHash,
+    piece: crate::content::ContentPiece,
+}
+
+impl Supplier {
+    fn at(conn: &Connection, message: &MessageId, block: u64) -> Result<Self> {
+        // Complete statements keep their own blocks. BlockUnion places each
+        // sparse block at the first supplier's actual content piece, even
+        // when the union fills every hole. Shared pieces use its source order.
+        let mut query = conn.prepare_cached(concat!(
+            "SELECT p.pk,i.id,p.chain,i.origin,p.source_start,p.source_length,p.hash,
+                    b.content_group,b.content_start,b.content_length,b.data_length,p.block_shape
+             FROM message m JOIN message_parse selected ON selected.pk=m.statement_pk
+             JOIN block b ON b.pk IN (",
+            crate::ordered_blocks::block_ids_at_source_position!("m.pk"),
+            ") JOIN message_parse p ON p.message_pk=m.pk AND p.hash=selected.hash
+               AND (p.pk=selected.pk OR typeof(selected.block_shape)='blob')
+               AND p.content_group=b.content_group AND b.content_start>=p.content_start
+               AND b.content_start+b.content_length<=p.content_start+p.content_length
+             JOIN input_key i ON i.pk=p.input_pk
+             WHERE m.id=?1 ORDER BY i.id,p.chain,p.message_id,p.session_id"
+        ))?;
+        let mut rows = query.query(params![
+            message.to_string(),
+            block.to_string(),
+            i64::try_from(block).ok()
+        ])?;
+        while let Some(row) = rows.next()? {
+            use crate::encoding::ParseLayout;
+            let contains = match row.get(11)? {
+                ParseLayout::Complete(count) => block < count as u64,
+                ParseLayout::Sparse(_, ordinals) => ordinals.binary_search(&block).is_ok(),
+            };
+            if contains {
+                return Ok(Self {
+                    pk: row.get(0)?,
+                    input: row.get(1)?,
+                    chain: row.get(2)?,
+                    origin: row.get(3)?,
+                    start: row.get(4)?,
+                    length: row.get(5)?,
+                    version: crate::encoding::source_version(&row.get::<_, Vec<u8>>(6)?)?,
+                    piece: crate::content::ContentPiece::of(row, 7)?,
+                });
+            }
+        }
+        Err(StoreError::NotFound(format!(
+            "attachment block {message}:{block}"
+        )))
+    }
+
+    fn selected(conn: &Connection, id: &MessageId, block: u64, version: BlobHash) -> Result<Self> {
+        let source = Self::at(conn, id, block)?;
+        if source.version != version {
+            return Err(StoreError::Conflict(
+                "attachment source version changed".into(),
+            ));
+        }
+        Ok(source)
+    }
+
+    fn namespace(&self, scope: &str) -> AttachmentNamespace {
+        AttachmentNamespace {
+            input: self.input.clone(),
+            chain: self.chain,
+            import_id: scope.into(),
+        }
+    }
+
+    fn bundle_bindings(
+        &self,
+        reader: &Reader<'_>,
+        message: &MessageId,
+    ) -> Result<Vec<AttachmentBinding>> {
+        let end = self
+            .start
+            .checked_add(self.length)
+            .ok_or_else(|| StoreError::stored_data("invalid bundle message range"))?;
+        let bytes = reader.stored_range(
+            &self.input,
+            self.chain,
+            self.start,
+            end,
+            &reader.blob_reader()?,
+        )?;
+        match serde_json::from_slice::<Record>(&bytes)? {
+            Record::Message(record)
+                if record.message.id == *message && record.source_version == self.version =>
+            {
+                Ok(record.bindings)
+            }
+            _ => Err(StoreError::stored_data(
+                "bundle source record differs from the supplying statement",
+            )),
+        }
     }
 }
 
 impl Reader<'_> {
-    /// Resolve a recorded attachment through current statements of the shown
-    /// content. Historical observations cannot authorize removed bytes.
+    /// Open an address against the currently selected layout.
     pub fn attachment(
         &self,
         message: &MessageId,
@@ -60,121 +184,248 @@ impl Reader<'_> {
         attachment_index: usize,
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
-        let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::ContentPiece,String,i64,String)=conn.query_row(
-            concat!(
-                "SELECT p.hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,p.chain,i.origin
-                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
-                 JOIN input_key i ON i.pk=p.input_pk JOIN block b ON b.pk IN (",
-                crate::ordered_blocks::block_ids_at_source_position!("m.pk"),
-                ") WHERE m.id=?1",
-            ),
-            params![message.to_string(),block.to_string(),i64::try_from(block).ok()],
-            |r| Ok((r.get(0)?, crate::content::ContentPiece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
-            .ok_or_else(||StoreError::NotFound(format!("attachment block {message}:{block}")))?;
+        let supplier = Supplier::at(conn, message, block as u64)?;
         let body = crate::ordered_blocks::body(
             conn,
             &mut crate::content::Reader::default(),
-            piece,
+            supplier.piece,
             false,
         )?;
-        let Some(source) = body.attachments().get(attachment_index).cloned() else {
-            return Err(polylogue_model::Reason::NoSuchAttachment {
+        let source = body.attachments().get(attachment_index).ok_or_else(|| {
+            polylogue_model::Reason::NoSuchAttachment {
                 message: message.to_string(),
                 block,
                 attachment: attachment_index,
             }
-            .into());
-        };
+        })?;
+        self.resolve_attachment(&supplier, message, block, attachment_index, source, None)
+    }
+
+    /// A layout already has the selected message. Address its descriptor by
+    /// original position and check its source version against this read.
+    pub fn displayed_attachment(
+        &self,
+        row: &bundle::MessageRecord,
+        block: usize,
+        index: usize,
+    ) -> Result<AttachmentResolution> {
+        let id = &row.message.id;
+        let source = row
+            .block_ordinals
+            .binary_search(&(block as u64))
+            .ok()
+            .and_then(|at| row.message.blocks.get(at))
+            .and_then(|block| block.attachments().get(index))
+            .ok_or_else(|| polylogue_model::Reason::NoSuchAttachment {
+                message: id.to_string(),
+                block,
+                attachment: index,
+            })?;
+        let supplier = Supplier::selected(self.conn()?, id, block as u64, row.source_version)?;
+        self.resolve_attachment(&supplier, id, block, index, source, None)
+    }
+
+    /// Resolve only blocks surviving the requested view. Their ordinals and
+    /// version come from the same Reader as the decoded message.
+    pub fn export_attachments(
+        &self,
+        message: &polylogue_model::Message,
+        version: BlobHash,
+        ordinals: &[u64],
+    ) -> Result<AttachmentExport> {
+        let mut export = AttachmentExport::default();
+        if ordinals.len() != message.blocks.len() {
+            return Err(StoreError::stored_data(
+                "attachment layout differs from its message",
+            ));
+        }
+        for (body, &block) in message.blocks.iter().zip(ordinals) {
+            if body.attachments().is_empty() {
+                continue;
+            }
+            let supplier = Supplier::selected(self.conn()?, &message.id, block, version)?;
+            let position = usize::try_from(block).map_err(|_| {
+                StoreError::stored_data("attachment position exceeds address space")
+            })?;
+            for (index, source) in body.attachments().iter().enumerate() {
+                self.check()?;
+                let resolved = self.resolve_attachment(
+                    &supplier,
+                    &message.id,
+                    position,
+                    index,
+                    source,
+                    Some(&mut export),
+                )?;
+                export.slots.insert((block, index as u64), resolved);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        export
+            .bindings
+            .retain(|binding| seen.insert(binding.clone()));
+        Ok(export)
+    }
+
+    fn resolve_attachment(
+        &self,
+        supplier: &Supplier,
+        message: &MessageId,
+        block: usize,
+        attachment_index: usize,
+        source: &Attachment,
+        mut export: Option<&mut AttachmentExport>,
+    ) -> Result<AttachmentResolution> {
+        let conn = self.conn()?;
+        let origin = supplier.origin.as_str();
         let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
         let chatgpt = message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN;
-        let declared_size = if chatgpt { source.size } else { None };
-        let mut scopes = attachment_scopes(conn, &source_input, source_chain, is_ai_studio)?;
+        let declared_size = source.size.filter(|_| chatgpt);
+        let mut scopes =
+            if origin == bundle::FORMAT || (source.blob.is_none() && source.source_id.is_some()) {
+                attachment_scopes(conn, &supplier.input, supplier.chain, is_ai_studio)?
+            } else {
+                Vec::new()
+            };
         let mut matches = BTreeMap::new();
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
-        let mut candidate_count = None;
-        if let Some(source_id) = identity {
+        let mut stated = None;
+        let mut refusals = Vec::new();
+        let browser =
+            if origin == polylogue_sources::browser_capture::ORIGIN && source.blob.is_none() {
+                super::browser_file::resolve(
+                    self,
+                    supplier.pk,
+                    block as u64,
+                    attachment_index as u64,
+                    source,
+                )?
+            } else {
+                None
+            };
+        let exact = browser.is_some();
+        if let Some((files, reasons)) = browser {
+            refusals = reasons;
+            for file in files {
+                matches.insert(file.source_version.clone(), file);
+            }
+        } else if origin == bundle::FORMAT
+            && let Some(hash) = source.blob
+        {
+            // A portable inline reference is still a claim about the sender.
+            // Only this import's verified blob member can make it readable.
+            for scope in &scopes {
+                self.check()?;
+                bundle_matches(conn, scope, hash, source.size, &mut matches)?;
+            }
+        } else if let Some(id) = identity
+            && source.blob.is_none()
+        {
             if is_ai_studio {
                 drive::matches(
                     self,
                     conn,
-                    &source_input,
-                    source_chain,
-                    source_id,
+                    &supplier.input,
+                    supplier.chain,
+                    id,
                     &mut matches,
                 )?;
             }
-            if origin == bundle::FORMAT && source.blob.is_none() && !scopes.is_empty() {
-                let slot = AttachmentSlot {
-                    block: block as u64,
-                    attachment: attachment_index as u64,
-                    source_id: source_id.to_owned(),
-                    size: source.size,
-                };
-                let candidates: BTreeSet<_> = self
-                    .bundle_bindings(message, &version)?
+            if origin == bundle::FORMAT {
+                let claims: Vec<_> = supplier
+                    .bundle_bindings(self, message)?
                     .into_iter()
-                    .filter(|claim| binding_matches_slot(claim, &slot))
-                    .flat_map(|claim| claim.candidates.into_iter().map(|c| (c.hash, c.size)))
-                    .filter(|&(_, size)| declared_size.is_none_or(|expected| size == expected))
+                    .filter(|b| {
+                        b.block == block as u64
+                            && b.attachment == attachment_index as u64
+                            && b.source_id == id
+                    })
                     .collect();
-                for &(hash, size) in &candidates {
-                    for scope in &scopes {
-                        bundle_matches(conn, scope, hash, size, &mut matches)?;
+                let candidates: BTreeSet<_> = claims
+                    .iter()
+                    .flat_map(|b| b.candidates.iter().map(|c| (c.hash, c.size)))
+                    .filter(|&(_, size)| declared_size.is_none_or(|want| want == size))
+                    .collect();
+                for scope in &scopes {
+                    for &(hash, size) in &candidates {
+                        self.check()?;
+                        bundle_matches(conn, scope, hash, Some(size), &mut matches)?;
+                    }
+                    if let Some(out) = export.as_deref_mut() {
+                        for mut binding in claims.iter().cloned() {
+                            binding.exported_from = supplier.namespace(scope);
+                            out.bindings.push(binding);
+                        }
                     }
                 }
-                candidate_count = Some(candidates.len());
+                if scopes.is_empty()
+                    && let Some(out) = export.as_deref_mut()
+                {
+                    out.bindings.extend(claims);
+                }
+                stated = Some(candidates);
             } else {
-                let mut known = HashMap::new();
                 for scope in &scopes {
+                    self.check()?;
+                    let mut local = BTreeMap::new();
                     if is_ai_studio {
-                        takeout_matches(conn, scope, &source_input, source_id, &mut matches)?;
+                        takeout_matches(conn, scope, &supplier.input, id, &mut local)?;
                     } else {
-                        scope_matches(
-                            conn,
-                            scope,
-                            source_id,
-                            declared_size,
-                            &mut known,
-                            &mut matches,
-                        )?;
+                        scope_matches(conn, scope, id, declared_size, &mut local)?;
+                    }
+                    if let Some(out) = export.as_deref_mut() {
+                        let mut binding = AttachmentBinding {
+                            source_version: supplier.version,
+                            namespace: supplier.namespace(scope),
+                            exported_from: supplier.namespace(scope),
+                            prior_exports: Vec::new(),
+                            block: block as u64,
+                            attachment: attachment_index as u64,
+                            source_id: id.into(),
+                            candidates: Vec::new(),
+                        };
+                        out.declare(self, &mut binding, local.values_mut())?;
+                        out.bindings.push(binding);
+                    }
+                    for (key, asset) in local {
+                        matches
+                            .entry(key)
+                            .and_modify(|known| known.extend(&asset))
+                            .or_insert(asset);
                     }
                 }
                 if matches.is_empty()
-                    && source.blob.is_none()
                     && chatgpt
                     && matches!(
-                        origin.as_str(),
+                        origin,
                         polylogue_sources::chatgpt::ORIGIN
                             | polylogue_sources::browser_capture::ORIGIN
                     )
                 {
-                    let alternatives = matching_chatgpt_export_scopes(conn, message)?;
+                    let alternatives = matching_chatgpt_export_scopes(conn, message, supplier.pk)?;
                     for scope in &alternatives {
-                        scope_matches(
-                            conn,
-                            scope,
-                            source_id,
-                            declared_size,
-                            &mut known,
-                            &mut matches,
-                        )?;
+                        scope_matches(conn, scope, id, declared_size, &mut matches)?;
                     }
                     if !matches.is_empty() {
                         scopes.extend(alternatives);
-                        scopes.sort_unstable();
-                        scopes.dedup();
+                        unique(&mut scopes);
                     }
                 }
             }
         }
+        if origin == bundle::FORMAT
+            && let Some(out) = export
+        {
+            for asset in matches.values() {
+                out.receive(self, asset)?;
+            }
+        }
         let mut matches = matches.into_values().collect::<Vec<_>>();
         for asset in &mut matches {
-            unique(&mut asset.members);
-            unique(&mut asset.names);
-            unique(&mut asset.media_types);
-            unique(&mut asset.declared_sizes);
+            asset.normalize();
         }
-        let captured_origin = match origin.as_str() {
+        unique(&mut refusals);
+        let captured_origin = match origin {
             "claude-design" => Some("claude-design"),
             polylogue_sources::chatgpt::ORIGIN | polylogue_sources::browser_capture::ORIGIN
                 if chatgpt =>
@@ -184,8 +435,8 @@ impl Reader<'_> {
             _ => None,
         };
         let alternate_blobs = match (identity, captured_origin) {
-            (Some(id), Some(capture)) if source.blob.is_none() && matches.is_empty() => {
-                captured_attachment_blobs(conn, message, capture, id, source.size)?
+            (Some(id), Some(capture)) if !exact && source.blob.is_none() && matches.is_empty() => {
+                captured_attachment_blobs(conn, message, supplier.pk, capture, id, source.size)?
             }
             _ => BTreeSet::new(),
         };
@@ -194,75 +445,133 @@ impl Reader<'_> {
         } else {
             None
         };
-        let state = match (candidate_count, matches.len()) {
+        let state = match (stated.as_ref().map(BTreeSet::len), matches.len()) {
+            _ if (source.blob.is_some() && origin != bundle::FORMAT)
+                || alternate_blob.is_some() =>
+            {
+                AttachmentState::Available
+            }
             _ if alternate_blobs.len() > 1 => AttachmentState::Ambiguous,
-            _ if alternate_blob.is_some() => AttachmentState::Available,
             (Some(2..), _) | (_, 2..) => AttachmentState::Ambiguous,
             (_, 1) => AttachmentState::Available,
             (Some(0), _) => AttachmentState::Unknown,
+            (_, 0) if !refusals.is_empty() || source.blob.is_some() => AttachmentState::Unavailable,
             (_, 0) if scopes.is_empty() || identity.is_none() => AttachmentState::Unknown,
             _ => AttachmentState::Unavailable,
         };
-        let mut binding = serde_json::to_vec(&(
+        let binding = serde_json::to_vec(&(
             message,
             block,
             attachment_index,
-            &version,
-            &source,
+            (
+                supplier.pk,
+                &supplier.input,
+                supplier.chain,
+                supplier.start,
+                supplier.length,
+                supplier.version,
+            ),
+            source,
             &scopes,
             &matches,
+            &stated,
+            &alternate_blobs,
+            &refusals,
         ))?;
-        if !alternate_blobs.is_empty() {
-            binding.extend(serde_json::to_vec(&alternate_blobs)?);
-        }
-        let binding = blake3::hash(&binding).to_hex().to_string();
         Ok(AttachmentResolution {
             message: message.clone(),
             block,
             attachment_index,
-            source,
+            source: source.clone(),
             alternate_blob,
             state,
             matches,
-            binding,
+            refusals,
+            binding: blake3::hash(&binding).to_hex().to_string(),
         })
-    }
-
-    fn bundle_bindings(
-        &self,
-        message: &MessageId,
-        version: &[u8],
-    ) -> Result<Vec<AttachmentBinding>> {
-        let source = self
-            .stored_record(crate::items::RecordTable::Message, &message.to_string())?
-            .ok_or_else(|| StoreError::stored_data("bundle message has no stored source record"))?;
-        match serde_json::from_slice::<Record>(&source.bytes)? {
-            Record::Message(record)
-                if record.message.id == *message
-                    && record.source_version.0.as_slice() == version =>
-            {
-                Ok(record.bindings)
-            }
-            _ => Err(StoreError::stored_data(
-                "bundle source record differs from the selected message",
-            )),
-        }
     }
 }
 
+impl AssetMatch {
+    fn normalize(&mut self) {
+        unique(&mut self.members);
+        unique(&mut self.names);
+        unique(&mut self.media_types);
+        unique(&mut self.declared_sizes);
+    }
+    fn extend(&mut self, other: &Self) {
+        self.members.extend_from_slice(&other.members);
+        self.names.extend_from_slice(&other.names);
+        self.media_types.extend_from_slice(&other.media_types);
+        self.declared_sizes.extend_from_slice(&other.declared_sizes);
+    }
+}
+
+impl AttachmentExport {
+    // Import inputs are content-addressed. A split chain has no single
+    // blob extent, so establish its hash once and check the admitted ID.
+    fn receive(&mut self, reader: &Reader<'_>, asset: &AssetMatch) -> Result<BlobHash> {
+        let expected = BlobHash::parse(&asset.input)
+            .map_err(|_| StoreError::stored_data("invalid attachment member hash"))?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.bodies.entry(expected) {
+            if asset.blob.is_none() && reader.attachment_hash(asset)? != expected {
+                return Err(StoreError::BlobCorrupt(expected));
+            }
+            entry.insert(asset.clone());
+        }
+        Ok(expected)
+    }
+    fn declare<'a>(
+        &mut self,
+        reader: &Reader<'_>,
+        binding: &mut AttachmentBinding,
+        assets: impl Iterator<Item = &'a mut AssetMatch>,
+    ) -> Result<()> {
+        let mut candidates = BTreeMap::new();
+        for asset in assets {
+            asset.normalize();
+            let hash = self.receive(reader, asset)?;
+            let candidate =
+                candidates
+                    .entry((hash, asset.size))
+                    .or_insert_with(|| AttachmentCandidate {
+                        hash,
+                        size: asset.size,
+                        sources: Vec::new(),
+                    });
+            candidate.sources.push(StatedAttachmentSource {
+                namespace: Some(AttachmentNamespace {
+                    input: asset.input.clone(),
+                    chain: asset.chain,
+                    import_id: binding.namespace.import_id.clone(),
+                }),
+                input: asset.input.clone(),
+                chain: asset.chain,
+                source_version: asset.source_version.clone(),
+                members: asset.members.clone(),
+                names: asset.names.clone(),
+                media_types: asset.media_types.clone(),
+                declared_sizes: asset.declared_sizes.clone(),
+            });
+        }
+        binding.candidates = candidates.into_values().collect();
+        Ok(())
+    }
+}
 /// A current capture can preserve a body omitted by the displayed statement.
 /// Match the native file identity inside the same stated message and chat.
 /// Distinct bodies for that identity are ambiguous.
 fn captured_attachment_blobs(
     conn: &Connection,
     message: &MessageId,
+    supplier: i64,
     captured_origin: &str,
     source_id: &str,
     size: Option<u64>,
 ) -> Result<BTreeSet<BlobHash>> {
     let mut statement = conn.prepare_cached(
         "SELECT other.pk
-         FROM message shown JOIN message_parse selected ON selected.pk = shown.statement_pk
+         FROM message shown JOIN message_parse selected ON selected.pk = ?4 AND selected.message_pk=shown.pk
          JOIN session chat ON chat.pk = shown.session_pk
          JOIN message_parse other ON other.message_pk = shown.pk AND other.pk <> selected.pk
          JOIN input_key source ON source.pk = other.input_pk
@@ -278,7 +587,8 @@ fn captured_attachment_blobs(
         params![
             message.to_string(),
             message.origin().as_str(),
-            captured_origin
+            captured_origin,
+            supplier
         ],
         |row| row.get::<_, i64>(0),
     )?;
@@ -311,38 +621,36 @@ fn captured_attachment_blobs(
 fn matching_chatgpt_export_scopes(
     conn: &Connection,
     message: &MessageId,
+    supplier: i64,
 ) -> Result<BTreeSet<String>> {
     let mut statement = conn.prepare_cached(
         "SELECT source.id, other.chain
-         FROM message shown JOIN message_parse selected ON selected.pk = shown.statement_pk
+         FROM message shown JOIN message_parse selected ON selected.pk = ?3 AND selected.message_pk=shown.pk
          JOIN session conversation ON conversation.pk = shown.session_pk
          JOIN message_parse other ON other.message_pk = shown.pk AND other.pk <> selected.pk
          JOIN input_key source ON source.pk = other.input_pk
          JOIN parse_state parsed ON parsed.input_pk = other.input_pk AND parsed.chain = other.chain
          WHERE shown.id = ?1 AND conversation.origin = ?2 AND source.origin = ?2
-           AND other.session_id = selected.session_id
+           AND other.session_id = selected.session_id AND other.message_id=selected.message_id
            AND other.blocks_hash = selected.blocks_hash AND other.block_shape = selected.block_shape
            AND parsed.state = 'parsed'
            AND other.chain = (SELECT revision.chain FROM inputs.revision revision
                               WHERE revision.input = source.id ORDER BY revision.number DESC LIMIT 1)",
     )?;
-    let sources = statement
-        .query_map(
-            params![message.to_string(), polylogue_sources::chatgpt::ORIGIN],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let sources = statement.query_map(
+        params![
+            message.to_string(),
+            polylogue_sources::chatgpt::ORIGIN,
+            supplier
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
     let mut scopes = BTreeSet::new();
-    for (input, chain) in sources {
+    for source in sources {
+        let (input, chain) = source?;
         scopes.extend(import_scopes(conn, &input, chain)?);
     }
     Ok(scopes)
-}
-
-fn binding_matches_slot(binding: &AttachmentBinding, slot: &AttachmentSlot) -> bool {
-    binding.block == slot.block
-        && binding.attachment == slot.attachment
-        && binding.source_id == slot.source_id
 }
 
 /// A portable candidate grants access only through a matching member admitted
@@ -351,7 +659,7 @@ fn bundle_matches(
     conn: &Connection,
     scope: &str,
     hash: BlobHash,
-    size: u64,
+    size: Option<u64>,
     matches: &mut BTreeMap<String, AssetMatch>,
 ) -> Result<()> {
     let input = hash.to_string();
@@ -363,36 +671,26 @@ fn bundle_matches(
          ORDER BY member,observation",
     )?;
     let mut members = stmt.query(params![scope, input, path])?;
-    let Some(current) = asset_source(conn, &input)? else {
-        return Ok(());
-    };
-    if current.length != size || current.blob != Some(hash) {
-        return Ok(());
-    }
     while let Some(member) = members.next()? {
-        let pin = if size == 0 {
-            let Some(pin) = super::empty::source(
-                conn,
-                &input,
-                current.chain,
-                Some(&member.get::<_, String>(1)?),
-                None,
-            )?
-            else {
-                continue;
-            };
-            pin
-        } else {
-            current.clone()
+        let observation: String = member.get(1)?;
+        let Some(pin) = received_source(conn, &input, &observation)? else {
+            continue;
         };
+        if size.is_some_and(|size| pin.length != size)
+            || pin.blob.is_some_and(|value| value != hash)
+        {
+            continue;
+        }
         matches
             .entry(input.clone())
             .or_insert_with(|| AssetMatch {
                 input: input.clone(),
+                observation,
+                body_offset: None,
                 chain: pin.chain,
                 blob: pin.blob,
                 source_version: pin.version,
-                size,
+                size: pin.length,
                 members: Vec::new(),
                 names: Vec::new(),
                 media_types: Vec::new(),
@@ -446,7 +744,8 @@ fn takeout_matches(
          FROM inputs.container_member prompt
          JOIN import_asset_metadata metadata ON metadata.container=prompt.container
          JOIN import_asset_sidecar sidecar ON sidecar.input=metadata.input
-             AND sidecar.sidecar=metadata.sidecar AND sidecar.error IS NULL
+             AND sidecar.sidecar=metadata.sidecar AND sidecar.revision=metadata.revision
+             AND sidecar.version=?4 AND sidecar.error IS NULL
          JOIN inputs.container_member body ON body.container=metadata.container
              AND ((body.kind='file' AND body.input=lower(hex(metadata.blob)))
                   OR (body.kind='container' AND body.nested=metadata.blob))
@@ -459,7 +758,7 @@ fn takeout_matches(
            AND metadata.size=CAST(body.length AS TEXT)
          ORDER BY admission.input, admission.id",
     )?;
-    let rows = query.query_map(params![scope, prompt, source_id], |row| {
+    let rows = query.query_map(params![scope, prompt, source_id, super::RULES], |row| {
         <(String, String, String, u64, Vec<u8>)>::try_from(row)
     })?;
     for row in rows {
@@ -467,30 +766,22 @@ fn takeout_matches(
         let blob = BlobHash(hash.try_into().map_err(|_| {
             StoreError::stored_data("an AI Studio asset has an invalid stored hash")
         })?);
-        if let Some(found) = matches.get_mut(&input) {
-            found.members.push(member);
+        let Some(source) = received_source(conn, &input, &observation)? else {
+            continue;
+        };
+        if source.length != size || source.blob.is_some_and(|value| value != blob) {
             continue;
         }
-        let Some(source) = asset_source(conn, &input)? else {
-            continue;
-        };
-        let source = if size == 0 {
-            let Some(bound) =
-                super::empty::source(conn, &input, source.chain, Some(&observation), None)?
-            else {
-                continue;
-            };
-            bound
-        } else {
-            source
-        };
-        if source.length != size || source.blob != Some(blob) {
+        if let Some(found) = matches.get_mut(&input) {
+            found.members.push(member);
             continue;
         }
         matches.insert(
             input.clone(),
             AssetMatch {
                 input,
+                observation,
+                body_offset: None,
                 chain: source.chain,
                 blob: source.blob,
                 source_version: source.version,
@@ -506,14 +797,10 @@ fn takeout_matches(
 }
 
 /// The import namespaces under which a message's source input was read.
-pub(super) fn import_scopes(conn: &Connection, input: &str, chain: i64) -> Result<Vec<String>> {
-    let mut scopes = conn.prepare(
-        "SELECT DISTINCT own.import_id FROM import_member own
-        JOIN inputs.observation o ON o.id=own.observation AND o.input=own.input
-        LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
-        WHERE own.input=?1 AND coalesce(o.chain,r.chain)=?2
-          AND json_extract(o.details_json,'$.import.import_id')=own.import_id
-        ORDER BY own.import_id",
+fn import_scopes(conn: &Connection, input: &str, chain: i64) -> Result<Vec<String>> {
+    let mut scopes = conn.prepare_cached(
+        "SELECT DISTINCT import_id FROM import_member
+         WHERE input=?1 AND chain=?2 AND body_hash IS NOT NULL ORDER BY import_id",
     )?;
     let scopes = scopes
         .query_map(params![input, chain], |r| r.get::<_, String>(0))?
@@ -523,46 +810,36 @@ pub(super) fn import_scopes(conn: &Connection, input: &str, chain: i64) -> Resul
 
 /// Members of one import namespace that carry `source_id`, grouped by the
 /// input holding their bytes, with the names the namespace's sidecars give.
-pub(super) fn scope_matches(
+fn scope_matches(
     conn: &Connection,
     scope: &str,
     source_id: &str,
     size: Option<u64>,
-    known: &mut std::collections::HashMap<String, Option<AssetSource>>,
-    matches: &mut std::collections::BTreeMap<String, AssetMatch>,
+    matches: &mut BTreeMap<String, AssetMatch>,
 ) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT m.input,m.member,m.observation FROM import_member m
-        WHERE m.import_id=?1 AND m.source_id=?2
-          AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
-        ORDER BY m.input,m.member,m.observation",
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.input,m.member,m.observation FROM import_member m
+         WHERE m.import_id=?1 AND m.source_id=?2 ORDER BY m.input,m.member,m.observation",
     )?;
+    let mut inputs = BTreeSet::new();
     for row in stmt.query_map(params![scope, source_id], |r| {
         <(String, String, String)>::try_from(r)
     })? {
         let (input, member, observation) = row?;
-        if !known.contains_key(&input) {
-            known.insert(input.clone(), asset_source(conn, &input)?);
-        }
-        let Some(mut current) = known[&input].clone() else {
+        let Some(current) = received_source(conn, &input, &observation)? else {
             continue;
         };
         if size.is_some_and(|size| current.length != size) {
             continue;
         }
-        if current.length == 0 {
-            let Some(bound) =
-                super::empty::source(conn, &input, current.chain, Some(&observation), None)?
-            else {
-                continue;
-            };
-            current = bound;
-        }
+        inputs.insert(input.clone());
         let asset = matches.entry(input.clone()).or_insert_with(|| AssetMatch {
             input,
+            observation,
+            body_offset: None,
             chain: current.chain,
             blob: current.blob,
-            source_version: current.version.clone(),
+            source_version: current.version,
             size: current.length,
             members: Vec::new(),
             names: Vec::new(),
@@ -570,186 +847,37 @@ pub(super) fn scope_matches(
             declared_sizes: Vec::new(),
         });
         asset.members.push(member);
-        let mut meta=conn.prepare_cached("SELECT x.name,x.media_type,x.size,m.input,s.source_version FROM import_member m
-            JOIN import_asset_metadata x ON x.input=m.input AND x.sidecar=m.sidecar
-            JOIN import_asset_sidecar s ON s.input=x.input AND s.sidecar=x.sidecar AND s.error IS NULL
-            WHERE m.import_id=?1 AND x.source_id=?2 AND m.sidecar IS NOT NULL
-              AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
-            ORDER BY m.input,x.position")?;
-        for row in meta.query_map(params![scope, source_id], |r| {
-            <(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-            )>::try_from(r)
-        })? {
-            let (name, media, size, input, recorded) = row?;
-            if !known.contains_key(&input) {
-                known.insert(input.clone(), asset_source(conn, &input)?);
-            }
-            if known[&input].as_ref().map(|source| source.version.as_str())
-                != Some(recorded.as_str())
-            {
-                continue;
-            }
-            asset.names.extend(name);
-            asset.media_types.extend(media);
-            if let Some(size) = size {
-                asset.declared_sizes.push(size.parse().map_err(|error| {
-                    crate::StoreError::stored(
-                        2,
-                        format!("invalid declared asset size {size:?}: {error}"),
-                    )
-                })?);
-            }
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    // A sidecar describes this ID throughout the namespace. Read it once
+    // against its admitted revision, even with many same-ID members.
+    let mut meta=conn.prepare_cached(
+        "SELECT DISTINCT x.name,x.media_type,x.size FROM import_member m
+         JOIN import_asset_metadata x ON x.input=m.input AND x.sidecar=m.sidecar AND x.revision=m.revision
+         JOIN import_asset_sidecar s ON s.input=x.input AND s.sidecar=x.sidecar AND s.revision=x.revision
+         WHERE m.import_id=?1 AND x.source_id=?2 AND m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
+           AND s.error IS NULL AND s.version=?3")?;
+    for row in meta.query_map(params![scope, source_id, super::RULES], |r| {
+        <(Option<String>, Option<String>, Option<String>)>::try_from(r)
+    })? {
+        let (name, media, size) = row?;
+        let size = size
+            .map(|size| {
+                size.parse::<u64>().map_err(|error| {
+                    StoreError::stored(2, format!("invalid declared asset size {size:?}: {error}"))
+                })
+            })
+            .transpose()?;
+        for input in &inputs {
+            let asset = matches.get_mut(input).expect("the member was matched");
+            asset.names.extend(name.iter().cloned());
+            asset.media_types.extend(media.iter().cloned());
+            asset.declared_sizes.extend(size);
         }
     }
     Ok(())
-}
-
-impl Reader<'_> {
-    /// Stated bindings for the stored bytes behind a message's attachments, for
-    /// slots no stored binding covers. Each import namespace that read the
-    /// message's shown source states one binding per slot: its candidates are the
-    /// complete bytes of the members carrying the slot's source ID, and none
-    /// when no such member is stored.
-    pub fn current_attachment_bindings(
-        &self,
-        message: &MessageId,
-        source_version: BlobHash,
-        slots: &[AttachmentSlot],
-    ) -> Result<Vec<AttachmentBinding>> {
-        use polylogue_model::attachment_binding::{AttachmentCandidate, StatedAttachmentSource};
-        if slots.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut shown = conn.prepare(
-            "SELECT i.id,p.chain,i.origin FROM message m JOIN message_parse p ON p.pk=m.statement_pk
-             JOIN input_key i ON i.pk=p.input_pk WHERE m.id=?1 AND p.hash=?2",
-        )?;
-        let shown = shown
-            .query_map(
-                params![message.to_string(), source_version.0.as_slice()],
-                |r| <(String, i64, String)>::try_from(r),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stated = Vec::new();
-        for (input, chain, origin) in shown {
-            let is_ai_studio = origin == polylogue_sources::ai_studio::ORIGIN;
-            let scopes = attachment_scopes(conn, &input, chain, is_ai_studio)?;
-            if scopes.is_empty() {
-                continue;
-            }
-            if origin == bundle::FORMAT {
-                let bindings = self.bundle_bindings(message, &source_version.0)?;
-                for scope in scopes {
-                    let context = AttachmentNamespace {
-                        input: input.clone(),
-                        chain,
-                        import_id: scope,
-                    };
-                    stated.extend(
-                        bindings
-                            .iter()
-                            .filter(|claim| {
-                                slots.iter().any(|slot| binding_matches_slot(claim, slot))
-                            })
-                            .cloned()
-                            .map(|mut claim| {
-                                claim.exported_from = context.clone();
-                                claim
-                            }),
-                    );
-                }
-                continue;
-            }
-            for scope in scopes {
-                let namespace = AttachmentNamespace {
-                    input: input.clone(),
-                    chain,
-                    import_id: scope.clone(),
-                };
-                for slot in slots {
-                    let mut known = std::collections::HashMap::new();
-                    let mut matches = std::collections::BTreeMap::new();
-                    if is_ai_studio {
-                        takeout_matches(conn, &scope, &input, &slot.source_id, &mut matches)?;
-                    } else {
-                        let size =
-                            if message.origin().as_str() == polylogue_sources::chatgpt::ORIGIN {
-                                slot.size
-                            } else {
-                                None
-                            };
-                        scope_matches(
-                            conn,
-                            &scope,
-                            &slot.source_id,
-                            size,
-                            &mut known,
-                            &mut matches,
-                        )?;
-                    }
-                    let mut candidates =
-                        std::collections::BTreeMap::<([u8; 32], u64), AttachmentCandidate>::new();
-                    for (_, mut asset) in matches {
-                        unique(&mut asset.members);
-                        unique(&mut asset.names);
-                        unique(&mut asset.media_types);
-                        unique(&mut asset.declared_sizes);
-                        let hash = match asset.blob {
-                            Some(hash) => hash,
-                            None => {
-                                let pin = AssetSource {
-                                    chain: asset.chain,
-                                    length: asset.size,
-                                    version: asset.source_version.clone(),
-                                    blob: None,
-                                };
-                                hash_member(self, &asset.input, asset.chain, &pin)?
-                            }
-                        };
-                        candidates
-                            .entry((hash.0, asset.size))
-                            .or_insert_with(|| AttachmentCandidate {
-                                hash,
-                                size: asset.size,
-                                sources: Vec::new(),
-                            })
-                            .sources
-                            .push(StatedAttachmentSource {
-                                namespace: Some(AttachmentNamespace {
-                                    input: asset.input.clone(),
-                                    chain: asset.chain,
-                                    import_id: scope.clone(),
-                                }),
-                                input: asset.input,
-                                chain: asset.chain,
-                                source_version: asset.source_version,
-                                members: asset.members,
-                                names: asset.names,
-                                media_types: asset.media_types,
-                                declared_sizes: asset.declared_sizes,
-                            });
-                    }
-                    stated.push(AttachmentBinding {
-                        source_version,
-                        namespace: namespace.clone(),
-                        exported_from: namespace.clone(),
-                        prior_exports: Vec::new(),
-                        block: slot.block,
-                        attachment: slot.attachment,
-                        source_id: slot.source_id.clone(),
-                        candidates: candidates.into_values().collect(),
-                    });
-                }
-            }
-        }
-        Ok(stated)
-    }
 }
 
 /// The BLAKE3 hash of a pinned member's bytes, read in fixed-size chunks.
@@ -759,9 +887,6 @@ fn hash_member(
     chain: i64,
     pin: &AssetSource,
 ) -> Result<BlobHash> {
-    if pin.length == 0 {
-        return Ok(BlobHash::of(&super::empty::read(reader, pin)?));
-    }
     let size = pin.length;
     let mut source = reader
         .stored_chain(input, chain, size)?
@@ -770,7 +895,7 @@ fn hash_member(
     let mut digest = blake3::Hasher::new();
     let mut length = 0u64;
     loop {
-        reader.conn()?;
+        reader.check()?;
         let read = source.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -788,11 +913,7 @@ fn hash_member(
     Ok(BlobHash(*digest.finalize().as_bytes()))
 }
 
-fn unique<T: Ord + Clone>(values: &mut Vec<T>) {
-    *values = values
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+fn unique<T: Ord>(values: &mut Vec<T>) {
+    values.sort_unstable();
+    values.dedup();
 }

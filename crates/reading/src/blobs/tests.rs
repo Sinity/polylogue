@@ -136,3 +136,58 @@ fn an_attachment_whose_size_differs_is_unavailable_and_the_export_continues() {
     assert_eq!(events[3].1["offset"], 0);
     assert_eq!(events[3].1["base64"], "cgo=");
 }
+
+#[test]
+fn cancellation_between_attachment_chunks_never_confirms_a_partial_blob() {
+    use polylogue_store::{StoreError, cancellation::Cancellation, read::limit::ReadLimit};
+    let mut archive = WriterArchive::new();
+    archive.write(
+        "attachments",
+        vec![message(
+            "a",
+            "attachments",
+            Role::User,
+            1,
+            vec![Block::File(Attachment::default())],
+        )],
+    );
+    let pool = ReadPool::open(&archive.archive).unwrap();
+    let cancelled = Cancellation::default();
+    let mut output = Vec::new();
+    ReadLimit::without_deadline(cancelled.clone()).scope(|| {
+        let reader = pool.reader().unwrap();
+        let mut transfer = Blobs::new(&reader).unwrap();
+        let check = || crate::still_wanted(&reader);
+        let mut stream = Stream::begin(&mut output, &check, &begin()).unwrap();
+        let bytes = vec![7u8; CHUNK_BYTES + 1];
+        let hash = BlobHash::of(&bytes);
+        let mut body = bytes.as_slice();
+        let result = transfer.write_blob(
+            hash,
+            bytes.len() as u64,
+            |buffer| {
+                let n = body.read(buffer)?;
+                if body.is_empty() {
+                    cancelled.cancel();
+                }
+                Ok(n)
+            },
+            &mut stream,
+            &check,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Store(StoreError::ReadCancelled))
+        ));
+        assert!(!transfer.sent(hash).unwrap());
+    });
+    let frames = events(&output);
+    assert_eq!(
+        frames
+            .iter()
+            .map(|(kind, _)| kind.as_str())
+            .collect::<Vec<_>>(),
+        ["begin", "record", "blob"]
+    );
+    assert_eq!(frames[2].1["offset"], 0);
+}

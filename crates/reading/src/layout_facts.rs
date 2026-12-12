@@ -80,6 +80,7 @@ pub(super) fn annotate(
 }
 
 pub(super) struct Layout<'a> {
+    pub attachments: Option<&'a polylogue_store::assets::AttachmentExport>,
     pub options: &'a ReadOptions,
     pub facts: &'a LayoutFacts,
     pub selected: &'a dyn Fn(&Source) -> Result<bool, Error>,
@@ -368,7 +369,7 @@ pub(super) fn visit_parts(
                 if layout.page_start.is_some_and(|start| ordinal > start) {
                     continue;
                 }
-                let item = attachment_item(reader, item, attachment_index, layout)?;
+                let item = attachment_item(reader, record, item, attachment_index, layout)?;
                 if !visit(item, ordinal)? {
                     return Ok(false);
                 }
@@ -389,7 +390,7 @@ pub(super) fn visit_parts(
                 if layout.page_start.is_some_and(|start| ordinal < start) {
                     return Ok(true);
                 }
-                let item = attachment_item(reader, item, attachment_index, layout)?;
+                let item = attachment_item(reader, record, item, attachment_index, layout)?;
                 visit(item, ordinal)
             })?;
             if !keep {
@@ -405,12 +406,29 @@ pub(super) fn visit_parts(
 
 fn attachment_item(
     reader: &Reader<'_>,
+    record: &ReadRecord,
     item: ReadItem,
     index: Option<u64>,
     layout: &Layout<'_>,
 ) -> Result<ReadItem, Error> {
     if let Some(index) = index {
-        super::attachment_facts::prepare(reader, item, index, layout.ready_attachment)
+        use super::attachment_facts::Evidence;
+        let evidence = match record.record() {
+            Some(polylogue_model::bundle::Record::Message(row))
+                if item.source.message.as_ref() == Some(&row.message.id)
+                    && item
+                        .source
+                        .block
+                        .is_some_and(|block| row.block_ordinals.binary_search(&block).is_ok()) =>
+            {
+                Some(match layout.attachments {
+                    Some(export) => Evidence::Stream(export),
+                    None => Evidence::Page(row),
+                })
+            }
+            _ => None,
+        };
+        super::attachment_facts::prepare(reader, item, index, evidence, layout.ready_attachment)
     } else {
         Ok(item)
     }

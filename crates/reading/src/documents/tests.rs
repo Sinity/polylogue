@@ -52,6 +52,7 @@ fn layout<'a>(
     backwards: bool,
 ) -> layout_facts::Layout<'a> {
     layout_facts::Layout {
+        attachments: None,
         options,
         facts,
         selected: &selected,
@@ -124,7 +125,7 @@ fn raw_document_reads_only_the_shown_original_exact_range() {
             4,
             None,
             &layout(&options, &facts, false),
-            &mut |record, at, local| {
+            &mut |record, at, local, _| {
                 assert_eq!(at, position(4, 0));
                 assert_eq!(local, Some(0));
                 items.push(item(record));
@@ -178,7 +179,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
             7,
             None,
             &layout(&options, &facts, false),
-            &mut |record, at, local| {
+            &mut |record, at, local, _| {
                 let value = item(record);
                 seen.push((value.clone(), at, local));
                 Ok(page.push_at(at, local.unwrap(), value).unwrap() != PagerPush::Full)
@@ -262,7 +263,7 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
                 7,
                 Some(start),
                 &layout(&options, &facts, backwards),
-                &mut |record, at, local| {
+                &mut |record, at, local, _| {
                     assert_eq!(
                         page.push_at(at, local.unwrap(), item(record)).unwrap(),
                         PagerPush::Accepted
@@ -300,7 +301,7 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
                 7,
                 Some(changed),
                 &layout(&options, &facts, backwards),
-                &mut |record, at, local| {
+                &mut |record, at, local, _| {
                     mismatch = Some(page.push_at(at, local.unwrap(), item(record)).unwrap_err());
                     Ok(false)
                 }
@@ -333,7 +334,7 @@ fn document_block_decode_obeys_cancellation_and_generation_changes_between_items
                 0,
                 None,
                 &layout(&options, &facts, false),
-                &mut |record, _, _| {
+                &mut |record, _, _, _| {
                     assert_eq!(item(record), expected(&id, 0, "first"));
                     emitted += 1;
                     if reset {

@@ -453,22 +453,6 @@ pub(super) fn message_record(
             .binary_search(&facts.block)
             .is_ok()
     });
-    let slots = polylogue_model::attachment_binding::attachment_slots(
-        &message.blocks,
-        &block_selection.block_ordinals,
-    );
-    let mut bindings = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for binding in
-        reader.current_attachment_bindings(&message.id, block_selection.source_version, &slots)?
-    {
-        binding
-            .validate()
-            .map_err(|e| Error::from(polylogue_store::StoreError::stored_data(e.to_string())))?;
-        if seen.insert(binding.clone()) {
-            bindings.push(binding);
-        }
-    }
     Ok(Record::Message(Box::new(MessageRecord {
         reference: polylogue_model::message_reference(&message.id.to_string()),
         commit,
@@ -480,7 +464,7 @@ pub(super) fn message_record(
         block_count: block_selection.block_count,
         block_ordinals: block_selection.block_ordinals,
         injections,
-        bindings,
+        bindings: Vec::new(),
         copied_for: reader.copied_for(&message.id).map_err(Error::from)?,
         message,
     })))

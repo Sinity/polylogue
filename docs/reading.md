@@ -208,7 +208,8 @@ How attachments appear in a transcript is [transcripts.md](transcripts.md#attach
 
 - One answer is one checked range: the attachment's descriptor on the first, the receiving input, the blob hash and size, the range's offset, its bytes as base64 and `next`, the cursor of the following range, absent on the last. `--budget N` sizes a range to about 3N bytes (base64 carries three bytes in about one token); the default range is 64 KiB.
 - A transcript's attachment action carries a cursor for the attachment it showed, starting at byte zero. A changed or removed selection gives `stale_cursor`; reopen the transcript to choose the current attachment. A bare reference reads the current attachment. Links generated before first opens carried a cursor also read the current attachment, because their URLs only identify the slot.
-- `--input ID` chooses the stored input to read when several hold the attachment's bytes; the descriptor lists them.
+- When a slot declares several possible bodies, choose one with `--input ID`, even if only one is available here. A refusal lists the available choices. If several revisions of one input qualify, each choice includes its observation as `ID@OBSERVATION`.
+- A sparse message can draw blocks from different original statements. Each attachment uses the statement that supplied its block and its original block and attachment positions. A cursor follows that same choice and expires if the supplying statement, eligible bodies or their evidence change.
 - On the CLI, `polylogue attachment:claude-code:01JC4F2A#0 read --to ~/tmp/plot.png` reads every range and writes the exact bytes through a temporary file that replaces the target only once the length and hash agree.
 - Over MCP, an image comes back as MCP image content; other bytes come back as base64 pages, each sized so its encoded text fits the budget and each carrying its `next`.
 - Over HTTP the bytes come back with their media type.

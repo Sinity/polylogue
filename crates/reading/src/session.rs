@@ -847,8 +847,9 @@ pub(super) fn stream(
         )?;
         let mut records = laid.records.into_iter().peekable();
         for (slot, items) in laid.items.into_iter().enumerate() {
-            if records.peek().is_some_and(|(at, _)| *at == slot) {
-                let (_, record) = records.next().expect("the slot has its prepared record");
+            if records.peek().is_some_and(|(at, _, _)| *at == slot) {
+                let (_, record, attachments) =
+                    records.next().expect("the slot has its prepared record");
                 let reference = record
                     .record()
                     .and_then(Record::reference)
@@ -871,7 +872,7 @@ pub(super) fn stream(
                     }
                     stream.record(&record)?;
                     if let Some(blobs) = &mut blobs {
-                        blobs.record(&record, &mut stream, &check)?;
+                        blobs.record(&record, attachments.as_deref(), &mut stream, &check)?;
                     }
                 }
             }

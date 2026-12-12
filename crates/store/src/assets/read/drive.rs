@@ -14,29 +14,35 @@ pub(super) fn matches(
     output: &mut BTreeMap<String, AssetMatch>,
 ) -> Result<()> {
     let mut observations = conn.prepare_cached(
-        "SELECT DISTINCT o.machine,o.path_bytes,
-             (SELECT max(v.length) FROM inputs.revision v WHERE v.input=o.input AND v.chain=?2)
+        "SELECT o.machine,o.path_bytes,p.parsed_length,o.id
          FROM inputs.observation o
+         JOIN input_key i ON i.id=o.input
+         JOIN parse_state p ON p.input_pk=i.pk AND p.chain=?2
          LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
-         WHERE o.input=?1 AND coalesce(o.chain,r.chain)=?2 AND o.kind NOT IN ('imported','deleted')",
+         WHERE o.input=?1 AND coalesce(o.chain,r.chain)=p.chain
+           AND o.kind NOT IN ('imported','deleted')
+         ORDER BY o.machine,o.path_bytes,o.id",
     )?;
-    let observations = observations
-        .query_map(params![input, chain], |row| {
-            <(String, Vec<u8>, Option<i64>)>::try_from(row)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let observations = observations.query_map(params![input, chain], |row| {
+        <(String, Vec<u8>, i64, String)>::try_from(row)
+    })?;
     let mut prompt = None;
     let mut bodies = conn.prepare_cached(
-        "SELECT DISTINCT o.input,o.path_bytes FROM inputs.observation o
+        "SELECT o.input,o.path_bytes,o.id FROM inputs.observation o
          JOIN inputs.input i ON i.id=o.input AND i.origin=?4
          WHERE o.machine=?1 AND o.path_bytes>=?2 AND o.path_bytes<?3
-           AND o.kind NOT IN ('imported','deleted')",
+           AND o.kind NOT IN ('imported','deleted') ORDER BY o.input,o.id",
     )?;
-    for (machine, path, length) in observations {
-        let path = Path::new(OsStr::from_bytes(&path));
-        let Some(length) = length.filter(|_| assets::prompt_id(path).is_some()) else {
+    for observation in observations {
+        reader.check()?;
+        let (machine, path, length, observation) = observation?;
+        if !crate::assets::received::observed_length(conn, &observation, length)? {
             continue;
-        };
+        }
+        let path = Path::new(OsStr::from_bytes(&path));
+        if assets::prompt_id(path).is_none() {
+            continue;
+        }
         let (hash, size) = if let Some(prompt) = prompt {
             prompt
         } else {
@@ -58,15 +64,16 @@ pub(super) fn matches(
         start.push(b'/');
         end.push(b'0');
         let candidates = bodies.query_map(params![machine, start, end, assets::ORIGIN], |row| {
-            <(String, Vec<u8>)>::try_from(row)
+            <(String, Vec<u8>, String)>::try_from(row)
         })?;
         for candidate in candidates {
-            let (input, observed) = candidate?;
+            reader.check()?;
+            let (input, observed, observation) = candidate?;
             let observed = Path::new(OsStr::from_bytes(&observed));
             let Some(body) = AssetBody::from_path(observed) else {
                 continue;
             };
-            let Some(source) = asset_source(conn, &input)? else {
+            let Some(source) = received_source(conn, &input, &observation)? else {
                 continue;
             };
             if source.length != body.size {
@@ -92,6 +99,8 @@ pub(super) fn matches(
                 })
                 .or_insert(AssetMatch {
                     input,
+                    observation,
+                    body_offset: None,
                     chain: source.chain,
                     blob: source.blob,
                     source_version: source.version,

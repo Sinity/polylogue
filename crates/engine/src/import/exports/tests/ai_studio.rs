@@ -897,30 +897,22 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
                         expected_bytes
                     );
                     assert_eq!(resolved.source.blob, None);
-                    let row = reader
-                        .query(
-                            "SELECT lower(hex(p.hash)) AS version FROM message m
-                             JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1",
-                            &[polylogue_store::read::SqlValue::Text(
-                                message.id.to_string(),
-                            )],
-                        )
+                    let (selected, shown) = reader
+                        .message_with_block_selection(&message.id)
                         .unwrap()
-                        .pop()
                         .unwrap();
-                    let version = serde_json::from_value(row["version"].clone()).unwrap();
-                    let bindings = reader
-                        .current_attachment_bindings(
-                            &message.id,
-                            version,
-                            &[polylogue_model::attachment_binding::AttachmentSlot {
-                                block: block as u64,
-                                attachment: 0,
-                                source_id: "file-exact".into(),
-                                size: None,
-                            }],
-                        )
+                    let export = reader
+                        .export_attachments(&selected, shown.source_version, &shown.block_ordinals)
                         .unwrap();
+                    let bindings = export
+                        .bindings
+                        .iter()
+                        .filter(|binding| binding.block == block as u64)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        export.bodies[&expected_hash].size,
+                        expected_bytes.len() as u64
+                    );
                     assert_eq!(bindings[0].candidates[0].hash, expected_hash);
                 } else {
                     assert_eq!(resolved.state, AttachmentState::Unavailable);

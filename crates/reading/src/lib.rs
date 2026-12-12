@@ -681,8 +681,13 @@ fn present<T>(
     )
 }
 
-type EmitRecord<'a> =
-    dyn FnMut(&ReadRecord, SelectionLocator, Option<u64>) -> Result<bool, Error> + 'a;
+type EmitRecord<'a> = dyn FnMut(
+        &ReadRecord,
+        SelectionLocator,
+        Option<u64>,
+        Option<&polylogue_store::assets::AttachmentExport>,
+    ) -> Result<bool, Error>
+    + 'a;
 
 /// Whether an item of a row's reading is in the selection. `session_messages`
 /// holds the messages of the row's session once the first item asked: a
@@ -1418,7 +1423,10 @@ fn rows_page(
     }
     .map_err(Error::from)?;
     let mut keys = RowKeys::default();
-    let mut emit = |record: &ReadRecord, at: SelectionLocator, ordinal: Option<u64>| {
+    let mut emit = |record: &ReadRecord,
+                    at: SelectionLocator,
+                    ordinal: Option<u64>,
+                    _: Option<&polylogue_store::assets::AttachmentExport>| {
         let Some(ordinal) = ordinal else {
             return Ok(true);
         };
@@ -1645,10 +1653,10 @@ fn rows_stream(
         },
         &mut RowKeys::default(),
         &mut footer,
-        &mut |record, _, _| {
+        &mut |record, _, _, attachments| {
             stream.record(record)?;
             if let Some(blobs) = &mut blobs {
-                blobs.record(record, &mut stream, &check)?;
+                blobs.record(record, attachments, &mut stream, &check)?;
             }
             Ok(true)
         },

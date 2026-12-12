@@ -56,12 +56,13 @@ pub(crate) fn visit_rows(
                 ));
             }
             if !rendering.page {
-                emit(record, at, None)?;
+                emit(record, at, None, None)?;
                 return Ok(());
             }
             let selected = |_: &Source| Ok(false);
             let empty_facts = LayoutFacts::default();
             let layout = layout_facts::Layout {
+                attachments: None,
                 options: rendering.options,
                 facts: rendering.object_facts.unwrap_or(&empty_facts),
                 selected: &selected,
@@ -244,6 +245,7 @@ fn visit_history(
         };
         let keep = if rendering.page {
             let layout = layout_facts::Layout {
+                attachments: None,
                 options: rendering.options,
                 facts: &facts,
                 selected: &selected,
@@ -254,7 +256,7 @@ fn visit_history(
             };
             output::emit_record(reader, &record, at, &layout, emit)?
         } else {
-            emit(&record, at, None)?
+            emit(&record, at, None, None)?
         };
         if !keep {
             return Ok(false);
@@ -309,7 +311,12 @@ impl Walk<'_, '_, '_, '_> {
             if place.is_some_and(|place| place.selection != at) {
                 return Err(Error::stale_cursor("a result row on this page changed"));
             }
-            return (self.emit)(&presentation(self.selection, &row.values), at, Some(0));
+            return (self.emit)(
+                &presentation(self.selection, &row.values),
+                at,
+                Some(0),
+                None,
+            );
         };
         let options = self.rendering.options;
         let mixed = self.selection.direct_target().is_none();
@@ -346,6 +353,7 @@ impl Walk<'_, '_, '_, '_> {
                 },
                 at,
                 Some(0),
+                None,
             );
         }
         if self.rendering.page
@@ -354,6 +362,7 @@ impl Walk<'_, '_, '_, '_> {
             let selected = |_: &Source| Ok(false);
             let facts = LayoutFacts::default();
             let layout = layout_facts::Layout {
+                attachments: None,
                 options,
                 facts: &facts,
                 selected: &selected,
@@ -377,7 +386,7 @@ impl Walk<'_, '_, '_, '_> {
                         "the document omitted on this page changed",
                     ));
                 }
-                return (self.emit)(&record, at, Some(0));
+                return (self.emit)(&record, at, Some(0), None);
             }
             return documents::visit(self.reader, id, ordinal, place, &layout, self.emit);
         }
@@ -428,7 +437,7 @@ impl Walk<'_, '_, '_, '_> {
                 )?;
             }
             polylogue_store::read::limit::ReadLimit::set_stage("read layout");
-            let Some(record) = output::project(record, options, &facts, mixed, footer)? else {
+            let Some(mut record) = output::project(record, options, &facts, mixed, footer)? else {
                 if place.is_some_and(|place| place.selection.record == position) {
                     return Err(Error::stale_cursor(
                         "the record this page continues from is no longer shown",
@@ -451,7 +460,13 @@ impl Walk<'_, '_, '_, '_> {
                     source,
                 )
             };
+            let attachments = if rendering.page {
+                None
+            } else {
+                output::attachments(reader, &mut record)?
+            };
             let layout = layout_facts::Layout {
+                attachments: attachments.as_ref(),
                 options,
                 facts: &facts,
                 selected: &selected,

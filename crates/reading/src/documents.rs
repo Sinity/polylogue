@@ -68,6 +68,7 @@ fn emit_items(
             },
             at,
             Some(item),
+            None,
         )? {
             return Ok(false);
         }
@@ -108,6 +109,7 @@ fn block_items(
                 reader,
                 item.clone(),
                 attachment,
+                None,
                 layout.ready_attachment,
             )?;
             attachment = attachment.checked_add(1).ok_or_else(|| {

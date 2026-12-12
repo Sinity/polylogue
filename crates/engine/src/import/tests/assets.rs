@@ -235,13 +235,15 @@ fn same_chatgpt_export_member_must_match_the_declared_attachment_size() {
             assert_eq!(state, AttachmentState::Unavailable);
         }
         let (message, shown) = reader.message_with_block_selection(&id).unwrap().unwrap();
-        let slots = polylogue_model::attachment_binding::attachment_slots(
-            &message.blocks,
-            &shown.block_ordinals,
-        );
-        let bindings = reader
-            .current_attachment_bindings(&id, shown.source_version, &slots)
+        let export = reader
+            .export_attachments(&message, shown.source_version, &shown.block_ordinals)
             .unwrap();
+        assert_eq!(export.slots[&(0, 0)].binding, resolution.binding);
+        assert_eq!(
+            export.bodies.len(),
+            usize::from(state == AttachmentState::Available)
+        );
+        let bindings = export.bindings;
         let [binding] = bindings.as_slice() else {
             panic!("expected one attachment namespace: {bindings:?}");
         };
@@ -318,6 +320,19 @@ fn chatgpt_attachment_uses_only_compatible_current_export_sources() {
             reader.attachment_range(asset, 0..asset.size).unwrap(),
             bytes
         );
+        // An agreeing export can supply bytes locally without turning its
+        // unrelated receiving namespace into a claim of the selected input.
+        let (message, shown) = reader
+            .message_with_block_selection(&message_id())
+            .unwrap()
+            .unwrap();
+        let export = reader
+            .export_attachments(&message, shown.source_version, &shown.block_ordinals)
+            .unwrap();
+        assert_eq!(export.slots[&(0, 0)].binding, resolution.binding);
+        assert!(export.bodies.is_empty());
+        assert_eq!(export.bindings.len(), 1);
+        assert!(export.bindings[0].candidates.is_empty());
     }
 
     let (conflict, _) = package(
