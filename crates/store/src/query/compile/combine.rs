@@ -195,19 +195,18 @@ impl<'a> Compiler<'a> {
             program.rows = RowSql::Derived(format!("SELECT * FROM {name}"));
         }
         for output in &mut relation.columns {
+            let name = &output.declaration.name;
             let Some(evidence) = &mut output.evidence else {
                 continue;
             };
             let mut shares_source = relation.sources.contains(&evidence.source);
-            let all_supply = members
-                .iter()
-                .all(|input| match input.column(&output.name) {
-                    Some(column) => column.evidence.as_ref().is_some_and(|field| {
-                        shares_source &= input.sources.contains(&field.source);
-                        evidence.same_field(field)
-                    }),
-                    None => output.name.starts_with("match."),
-                });
+            let all_supply = members.iter().all(|input| match input.column(name) {
+                Some(column) => column.evidence.as_ref().is_some_and(|field| {
+                    shares_source &= input.sources.contains(&field.source);
+                    evidence.same_field(field)
+                }),
+                None => name.starts_with("match."),
+            });
             if !all_supply {
                 output.evidence = None;
             } else if !shares_source {
