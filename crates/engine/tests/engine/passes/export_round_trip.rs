@@ -159,6 +159,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
             records.push(Record::Message(Box::new(MessageRecord {
                 reference: format!("message:{}", message.id),
                 commit: reader.message_commit(&message.id).unwrap().unwrap(),
+                owner: reader.message_session(&message.id).unwrap().unwrap(),
                 order: reader.message_order(&message.id).unwrap().unwrap(),
                 source_version: block_selection.source_version,
                 block_count: block_selection.block_count,
@@ -556,9 +557,10 @@ fn separate_chatgpt_acquisitions_round_trip_as_restatements() {
             "{report:?}"
         );
     }
+    let owner = SessionId::parse("chatgpt:owner").unwrap();
     let child = SessionId::parse("chatgpt:restated").unwrap();
     let shared = polylogue_model::MessageId::parse("chatgpt:shared").unwrap();
-    let read_observations = |archive: &ClaudeHome| {
+    let read_observations = |archive: &ClaudeHome, phase| {
         let pool = archive.reads();
         let reader = pool.reader().unwrap();
         assert!(reader.links(&child).unwrap().is_empty());
@@ -567,19 +569,29 @@ fn separate_chatgpt_acquisitions_round_trip_as_restatements() {
             shown.iter().map(|m| m.id.to_string()).collect::<Vec<_>>(),
             ["chatgpt:shared"]
         );
-        assert_eq!(shown[0].session.to_string(), "chatgpt:owner");
+        assert_eq!(
+            reader.message_session(&shared).unwrap().as_ref(),
+            Some(&owner),
+            "{phase}"
+        );
+        let (body, _) = reader
+            .message_with_block_selection(&shared)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.session, child, "{phase}: original body donor");
         reader.copied_for(&shared).unwrap()
     };
-    let expected = read_observations(&original);
+    let expected = read_observations(&original, "original");
     let [restatement] = expected.as_slice() else {
         panic!("{expected:?}")
     };
     assert_eq!(restatement.run.mode, CopyMode::Restated);
     assert_eq!(restatement.run.child, child);
-    assert_eq!(restatement.run.parent.to_string(), "chatgpt:owner");
+    assert_eq!(restatement.run.parent, owner);
     assert!(restatement.agreeing_blocks.is_some());
 
-    let file = export_file(&original, &["chatgpt:owner", "chatgpt:restated"]);
+    let sessions = ["chatgpt:owner", "chatgpt:restated"];
+    let file = export_file(&original, &sessions);
     let receiving = ClaudeHome::new();
     let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
     let report = target.import(&[file]).unwrap();
@@ -587,7 +599,17 @@ fn separate_chatgpt_acquisitions_round_trip_as_restatements() {
         report.refused.is_empty() && report.work.errors.is_empty(),
         "{report:?}"
     );
-    assert_eq!(read_observations(&receiving), expected);
+    assert_eq!(read_observations(&receiving, "restored"), expected);
+
+    let second = ClaudeHome::new();
+    let file = export_file(&receiving, &sessions);
+    let (mut target, _second_lock) = second.installed_engine(64 << 20);
+    let report = target.import(&[file]).unwrap();
+    assert!(
+        report.refused.is_empty() && report.work.errors.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(read_observations(&second, "second transfer"), expected);
 }
 
 #[test]
@@ -797,7 +819,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
             assert_eq!(expected.1, ["shared", "own"]);
         } else {
             assert!(
-                matches!(expected.0.issues.as_slice(),[polylogue_model::read::ParentIssue::MissingCopiedMessage {parent,..}] if parent==&copied_for.run.parent)
+                matches!(expected.0.issues.as_slice(), [polylogue_model::read::ParentIssue::MissingCopiedMessage {run, position: [42, 7], ..}] if run.as_ref() == &copied_for.run)
             );
             assert_eq!(expected.1, ["own"]);
         }

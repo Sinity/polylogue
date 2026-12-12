@@ -163,6 +163,9 @@ pub struct MessageRecord {
     /// Immutable admission of the selected source body; metadata sidecars
     /// are covered by the enclosing read snapshot's `missing` list.
     pub commit: u64,
+    /// Physical session of the projected message and its order. The
+    /// selected source body can have been stated in another session.
+    pub owner: crate::SessionId,
     /// Snapshot ordinal over the canonical, unfiltered physical session's full
     /// display order, including native ordering ties. Subsets never renumber it;
     /// it is independent of native counters, commit order and local byte extents.
@@ -438,6 +441,8 @@ pub enum BundleError {
     InvalidLink(&'static str),
     #[error("invalid copied history observation")]
     InvalidCopy,
+    #[error("message placement and body must belong to the message's origin")]
+    InvalidMessagePlacement,
     #[error("block selection has invalid original block positions")]
     InvalidBlockSelection,
     #[error("hook injection does not match its source message or field")]
@@ -612,6 +617,11 @@ impl MessageRecord {
     pub fn validate(&self) -> Result<(), BundleError> {
         if self.reference != crate::Reference::Message(self.message.id.clone()).to_string() {
             return Err(BundleError::ReferenceMismatch);
+        }
+        if self.owner.origin() != self.message.id.origin()
+            || self.message.session.origin() != self.message.id.origin()
+        {
+            return Err(BundleError::InvalidMessagePlacement);
         }
         self.message.time_accuracy().validate(self.message.at)?;
         self.block_selection().validate(self.message.blocks.len())?;

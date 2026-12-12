@@ -161,7 +161,9 @@ impl Bundle {
             };
             match (&mut record, &*previous) {
                 (Record::Message(new), Record::Message(old))
-                    if new.commit == old.commit && new.order == old.order =>
+                    if new.commit == old.commit
+                        && new.owner == old.owner
+                        && new.order == old.order =>
                 {
                     let merged = old
                         .block_selection()
@@ -686,7 +688,7 @@ fn line(file: &mut File, value: &impl serde::Serialize) -> std::result::Result<(
 fn order_key(record: &Record) -> Vec<u8> {
     let mut key = record.commit().unwrap_or(u64::MAX).to_be_bytes().to_vec();
     if let Record::Message(message) = record {
-        key.extend_from_slice(message.message.session.to_string().as_bytes());
+        key.extend_from_slice(message.owner.to_string().as_bytes());
         key.push(0);
         key.extend_from_slice(&message.order.to_be_bytes());
     }
@@ -696,7 +698,7 @@ fn order_key(record: &Record) -> Vec<u8> {
 fn session_id(record: &Record) -> Option<&SessionId> {
     match record {
         Record::Session(r) => Some(&r.session.id),
-        Record::Message(r) => Some(&r.message.session),
+        Record::Message(r) => Some(&r.owner),
         Record::Event(r) => r.event.session.as_ref(),
         Record::Link(r) => Some(&r.link.child),
         _ => None,

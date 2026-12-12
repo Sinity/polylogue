@@ -215,6 +215,7 @@ fn message_record() -> MessageRecord {
     MessageRecord {
         reference: "message:codex:message".into(),
         commit: 1,
+        owner: message.session.clone(),
         order: 0,
         source_version: message.content_hash().unwrap(),
         block_count: 2,
@@ -224,6 +225,21 @@ fn message_record() -> MessageRecord {
         copied_for: Vec::new(),
         message,
     }
+}
+
+#[test]
+fn message_placement_is_independent_of_the_original_body_session() {
+    let mut record = message_record();
+    let original = record.message.clone();
+    record.owner = crate::SessionId::new(
+        original.session.origin().clone(),
+        crate::NativeId::new("physical-owner").unwrap(),
+    );
+    assert_eq!(record.validate(), Ok(()));
+    assert_eq!(record.message, original);
+
+    record.owner = crate::SessionId::parse("other:owner").unwrap();
+    assert_eq!(record.validate(), Err(BundleError::InvalidMessagePlacement));
 }
 
 #[test]

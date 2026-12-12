@@ -292,7 +292,7 @@ fn long_opaque_names_have_bounded_distinct_components() {
 }
 
 #[test]
-fn sparse_records_union_and_later_partial_does_not_downgrade_content() {
+fn sparse_records_union_in_the_physical_session_and_preserve_the_body_source() {
     let message:polylogue_model::Message=serde_json::from_value(serde_json::json!({"id":"codex:message","session":"codex:session","role":"assistant","blocks":[{"type":"text","text":"first"},{"type":"text","text":"second"}]})).unwrap();
     let full = MessageRecord {
         injections: Vec::new(),
@@ -300,6 +300,7 @@ fn sparse_records_union_and_later_partial_does_not_downgrade_content() {
         copied_for: Vec::new(),
         reference: "message:codex:message".into(),
         commit: 2,
+        owner: SessionId::parse("codex:owner").unwrap(),
         order: 0,
         source_version: message.content_hash().unwrap(),
         block_count: 2,
@@ -315,7 +316,7 @@ fn sparse_records_union_and_later_partial_does_not_downgrade_content() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     let mut sink = Bundle::new(&destination, begin(), Format::Json, false).unwrap();
-    sink.push(session("session")).unwrap();
+    sink.push(session("owner")).unwrap();
     for record in [second, first.clone(), full.clone(), first] {
         sink.push(ReadRecord::Original {
             record: Box::new(Record::Message(Box::new(record))),
@@ -333,8 +334,7 @@ fn sparse_records_union_and_later_partial_does_not_downgrade_content() {
     })
     .unwrap();
     let records: Vec<Record> =
-        serde_json::from_reader(File::open(destination.join("codex/session.json")).unwrap())
-            .unwrap();
+        serde_json::from_reader(File::open(destination.join("codex/owner.json")).unwrap()).unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(records[1], Record::Message(Box::new(full)));
     assert_eq!(manifest(&destination).counts.messages, 1);

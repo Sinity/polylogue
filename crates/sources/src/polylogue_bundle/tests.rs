@@ -14,6 +14,7 @@ fn message_record(id: &str, order: u64) -> MessageRecord {
     MessageRecord {
         reference: format!("message:codex:{id}"),
         commit: order,
+        owner: message.session.clone(),
         order,
         source_version,
         block_count: 1,
@@ -82,7 +83,8 @@ fn fragment_record() -> TextFragmentRecord {
 
 #[test]
 fn bundle_import_keeps_stated_hook_fields_declared() {
-    let records = [message_record("first", 21), message_record("second", 22)];
+    let mut records = [message_record("first", 21), message_record("second", 22)];
+    records[0].owner = polylogue_model::SessionId::parse("codex:owner").unwrap();
     let mut bytes = Vec::new();
     for record in &records {
         bytes.extend(serde_json::to_vec(&Record::Message(Box::new(record.clone()))).unwrap());
@@ -93,6 +95,7 @@ fn bundle_import_keeps_stated_hook_fields_declared() {
     assert_eq!(step.output.messages.len(), 2);
     for (row, record) in step.output.messages.iter().zip(&records) {
         assert_eq!(row.message, record.message);
+        assert_eq!(row.session(), &record.owner);
         assert_eq!(
             row.attributes.block_selection,
             Some(ShownBlocks {

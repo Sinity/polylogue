@@ -209,6 +209,7 @@ impl ExportParser for Bundle {
                     end: at,
                     message: record.message,
                     attributes: polylogue_model::MessageAttributes {
+                        owner: Some(record.owner),
                         declared_injections: record
                             .injections
                             .into_iter()

@@ -45,6 +45,7 @@ fn record(message: Message) -> Record {
     Record::Message(Box::new(MessageRecord {
         reference: format!("message:{}", message.id),
         commit: 3,
+        owner: message.session.clone(),
         order: 7,
         source_version,
         block_count: message.blocks.len() as u64,

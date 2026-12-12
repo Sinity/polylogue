@@ -119,6 +119,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
         Record::Message(Box::new(bundle::MessageRecord {
             reference: format!("message:{}", message.id),
             commit: 1,
+            owner: message.session.clone(),
             order: 0,
             source_version: message.content_hash().unwrap(),
             block_count: 1,

@@ -62,6 +62,7 @@ fn message(blocks: Vec<Block>) -> Record {
     Record::Message(Box::new(MessageRecord {
         reference: format!("message:{}", message.id),
         commit: 1,
+        owner: message.session.clone(),
         order: 0,
         source_version: message.content_hash().unwrap(),
         block_count: message.blocks.len() as u64,

@@ -472,6 +472,9 @@ pub(super) fn message_record(
     Ok(Record::Message(Box::new(MessageRecord {
         reference: polylogue_model::message_reference(&message.id.to_string()),
         commit,
+        owner: reader.message_session(&message.id)?.ok_or_else(|| {
+            Error::not_yet_available(format!("message {} has no physical session", message.id))
+        })?,
         order,
         source_version: block_selection.source_version,
         block_count: block_selection.block_count,

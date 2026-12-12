@@ -21,6 +21,7 @@ fn exported(name: &str, text: &str, parent: Option<(&str, Option<&str>)>) -> Vec
         Record::Message(Box::new(bundle::MessageRecord {
             reference: format!("message:{}", message.id),
             commit: 1,
+            owner: message.session.clone(),
             order: 0,
             source_version: message.content_hash().unwrap(),
             block_count: 1,
@@ -536,14 +537,24 @@ fn native_bundle_preserves_absent_empty_and_mixed_copy_runs() {
         "10000",
     );
     assert_eq!(texts(&partial), ["own prompt"]);
-    assert!(issues(&partial).iter().any(|issue| matches!(
-        issue,
-        polylogue_model::read::ParentIssue::IncompleteCopy {
-            expected: 1,
-            available: 0,
-            ..
-        }
-    )));
+    let missing: std::collections::BTreeSet<_> = issues(&partial)
+        .into_iter()
+        .map(|issue| {
+            let polylogue_model::read::ParentIssue::IncompleteCopy {
+                run,
+                expected: 1,
+                available: 0,
+            } = issue
+            else {
+                panic!("unexpected issue {issue:?}");
+            };
+            *run
+        })
+        .collect();
+    assert_eq!(
+        missing,
+        witnesses.iter().map(|copy| copy.run.clone()).collect()
+    );
 
     let parent_bundle = root.path().join("parent");
     let parent_records =

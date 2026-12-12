@@ -60,6 +60,7 @@ fn fragment_staging_keeps_conflicting_stated_fragments() {
     let message_record = Record::Message(Box::new(MessageRecord {
         reference: "message:codex:source".into(),
         commit: 17,
+        owner: message.session.clone(),
         order: 0,
         source_version: version,
         block_count: 1,

@@ -34,6 +34,7 @@ pub fn session_bundle(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Record>
             records.push(Record::Message(Box::new(MessageRecord {
                 reference: polylogue_model::Reference::Message(message.id.clone()).to_string(),
                 commit: 0,
+                owner: id.clone(),
                 order,
                 source_version: blocks.source_version,
                 block_count: blocks.block_count,

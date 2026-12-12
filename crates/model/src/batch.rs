@@ -150,6 +150,17 @@ pub struct MessageRow {
     pub attributes: MessageAttributes,
 }
 
+impl MessageRow {
+    /// The message's stated placement. A portable reading can place a
+    /// message in a different conversation from its selected original body.
+    pub fn session(&self) -> &SessionId {
+        self.attributes
+            .owner
+            .as_ref()
+            .unwrap_or(&self.message.session)
+    }
+}
+
 /// What a step states about one of its messages that is not part of the
 /// message: where values left in the stored bytes are, the hook fields its
 /// record cites, and what an imported bundle declares of it.
@@ -166,6 +177,9 @@ pub struct MessageAttributes {
     /// Imported hook evidence remains declared, independent of local capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_injections: Vec<crate::injection::InjectionEvidence>,
+    /// Physical placement declared by a portable reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SessionId>,
     /// An explicit place in its session's reading order; byte ranges stay local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u64>,
