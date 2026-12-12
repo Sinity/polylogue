@@ -267,7 +267,7 @@ impl Pending {
     pub fn admit(&mut self, tx: &Connection, earlier: Option<&ChangedNames>) -> Result<()> {
         let touched = &mut self.names;
         for (source, prior) in std::mem::take(&mut touched.replaced) {
-            parses::finish_replacement(tx, &self.changes, source, prior, earlier, touched)?;
+            parses::finish_replacement(tx, source, prior, earlier, touched)?;
         }
         super::session_rows::validate_sparse(tx, earlier, touched)?;
         if touched.capture_counts_changed {
