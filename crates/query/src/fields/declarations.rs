@@ -1198,7 +1198,7 @@ macro_rules! polylogue_field_declarations {
             SessionLinksReason = v(SessionLinks, "reason", LINK_REASON_NAMES, "why the sessions reference each other")
                 => Rule::NONE.sql("{r}.reason"),
             SessionLinksCopiesPrefix = f(SessionLinks, "copies_prefix", Bool, "the child holds a copy of the parent's prefix")
-                => Rule::NONE.sql("({r}.copies_prefix OR EXISTS(SELECT 1 FROM shared_prefix {r}x WHERE {r}x.parent_id = {r}.parent_id AND {r}x.child_id = {r}.child_id))"),
+                => Rule::NONE.sql("{r}.copies_prefix"),
             SessionLinksParent = sp(SessionLinks, "parent", "the parent session").reference(Sessions)
                 => Rule::NONE.custom(custom::link_parent).sql("{r}.parent_id"),
             SessionLinksChild = sp(SessionLinks, "child", "the child session").reference(Sessions)

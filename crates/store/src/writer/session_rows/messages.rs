@@ -2383,7 +2383,9 @@ impl<'c> CompositionWork<'_, 'c> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut copies = tx.prepare_cached(
-            "SELECT DISTINCT child_id, parent_id FROM shared_prefix_message WHERE message_id=?1",
+            "SELECT DISTINCT r.child_id, r.parent_id FROM shared_prefix_message m
+             JOIN shared_prefix r ON r.pk=m.prefix_pk
+             WHERE m.message_id=?1 AND r.mode='listed'",
         )?;
         let copies = copies.query_map([id], |row| <(String, String)>::try_from(row))?;
         compose::chatgpt_owner(claims, copies.map(|copy| Ok(copy?)))

@@ -259,47 +259,7 @@ pub(crate) fn write(
         ])?;
     }
     write_links(tx, chain, step, touched)?;
-    for prefix in &step.output.prefix_copies {
-        write_prefix_copy(
-            tx,
-            chain,
-            &prefix.parent.to_string(),
-            &prefix.child.to_string(),
-            prefix.explicit_members,
-            touched,
-        )?;
-    }
-    for member in &step.output.prefix_members {
-        let (parent, child) = (member.parent.to_string(), member.child.to_string());
-        let source = member
-            .source
-            .clone()
-            .unwrap_or_else(|| polylogue_model::PrefixSource {
-                input: chain.input.to_owned(),
-                chain: chain.chain,
-                parse_version: step.parse_version.clone(),
-            });
-        tx.prepare_cached("INSERT INTO shared_prefix_message(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,position,record_position,commit_number) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET commit_number=coalesce(max(shared_prefix_message.commit_number,excluded.commit_number),shared_prefix_message.commit_number,excluded.commit_number)")?
-            .execute(params![chain.input_pk,chain.chain,parent,child,member.message.to_string(),source.input,source.chain,source.parse_version,member.position[0].to_string(),member.position[1].to_string(),chain.committed])?;
-        write_prefix_copy(tx, chain, &parent, &child, true, touched)?;
-        // A membership observation can arrive after both conversations.
-        // Replacement compares old and new membership after its last part.
-        if member.message.origin().as_str() == "chatgpt"
-            && !touched
-                .replaced
-                .contains_key(&(chain.input_pk, chain.chain))
-        {
-            let id = member.message.to_string();
-            if !touched.messages.contains_key(&id)
-                && tx.exists(
-                    "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 LIMIT 1 OFFSET 1)",
-                    [&id],
-                )?
-            {
-                touched.messages.entry(id).or_default();
-            }
-        }
-    }
+    write_copies(tx, chain, step, touched)?;
     if batch
         .input
         .route
@@ -391,23 +351,92 @@ fn write_background_outcomes(
     Ok(())
 }
 
-fn write_prefix_copy(
+/// Admit each reading once per step, whether the declaration or one of
+/// its members arrived first. A declaration with zero members is evidence.
+fn write_copies(
     tx: &Connection,
     chain: &Chain<'_>,
-    parent: &str,
-    child: &str,
-    explicit_members: bool,
+    step: &ParsePart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    chain.changes.link_child(tx, child)?;
-    tx.prepare_cached(
-        "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,commit_number,explicit_members) VALUES (?1,?2,?3,?4,?5,?6)
-         ON CONFLICT DO UPDATE SET explicit_members=max(explicit_members,excluded.explicit_members),
-         commit_number=coalesce(max(shared_prefix.commit_number,excluded.commit_number),shared_prefix.commit_number,excluded.commit_number)",
-    )?
-    .execute(params![chain.input_pk, chain.chain, parent, child, chain.committed, explicit_members])?;
-    touched.sessions.insert(parent.to_owned());
-    touched.sessions.insert(child.to_owned());
+    use polylogue_model::{CopyMode, CopyObservation};
+    let mut runs = HashMap::new();
+    for observation in &step.output.copies {
+        let (run, expected) = match observation {
+            CopyObservation::Source {
+                run,
+                expected_members,
+            } => (run, *expected_members),
+            CopyObservation::Member { run, .. } => (run, None),
+        };
+        let key = match runs.get(run) {
+            Some(&key) if expected.is_none() => key,
+            _ => {
+                let (parent, child) = (run.parent.to_string(), run.child.to_string());
+                let (input, number, version) = match &run.source {
+                    Some(source) => (
+                        source.input.as_str(),
+                        source.chain,
+                        source.parse_version.as_str(),
+                    ),
+                    None => (chain.input, chain.chain, step.parse_version.as_str()),
+                };
+                chain.changes.link_child(tx, &child)?;
+                let key: i64 = tx.prepare_cached(
+                    "INSERT INTO shared_prefix(input_pk,chain,parent_id,child_id,mode,source_input,source_chain,source_version,expected_members,commit_number)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                     ON CONFLICT DO UPDATE SET
+                       expected_members=coalesce(max(expected_members,excluded.expected_members),expected_members,excluded.expected_members),
+                       commit_number=coalesce(max(commit_number,excluded.commit_number),commit_number,excluded.commit_number)
+                     RETURNING pk",
+                )?.query_row(params![
+                    chain.input_pk, chain.chain, parent, child, run.mode.as_str(), input, number,
+                    version, expected, chain.committed
+                ], |row| row.get(0))?;
+                touched.sessions.insert(parent);
+                touched.sessions.insert(child);
+                runs.insert(run, key);
+                key
+            }
+        };
+        let CopyObservation::Member {
+            message,
+            position,
+            agreeing_blocks,
+            ..
+        } = observation
+        else {
+            continue;
+        };
+        let id = message.to_string();
+        let admitted = tx.prepare_cached(
+            "INSERT INTO shared_prefix_message(prefix_pk,message_id,position,record_position,agreeing_blocks)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT DO UPDATE SET agreeing_blocks=excluded.agreeing_blocks
+             WHERE agreeing_blocks IS excluded.agreeing_blocks",
+        )?.execute(params![key,id,position[0].to_string(),position[1].to_string(),agreeing_blocks.as_ref().map(|hash| hash.0.as_slice())])?;
+        if admitted == 0 {
+            return Err(StoreError::Invalid(
+                "one copy witness gives conflicting block evidence".into(),
+            ));
+        }
+
+        // Only a listed copy names the original owner. A late observation
+        // can settle a contest. Replacement compares membership at its end.
+        if run.mode == CopyMode::Listed
+            && message.origin().as_str() == "chatgpt"
+            && !touched
+                .replaced
+                .contains_key(&(chain.input_pk, chain.chain))
+            && !touched.messages.contains_key(&id)
+            && tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE message_id=?1 LIMIT 1 OFFSET 1)",
+                [&id],
+            )?
+        {
+            touched.messages.entry(id).or_default();
+        }
+    }
     Ok(())
 }
 

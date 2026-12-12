@@ -2823,8 +2823,7 @@ fn part_weight(part: &ParsePart) -> usize {
         + part.output.documents.len()
         + part.output.events.len()
         + part.output.links.len()
-        + part.output.prefix_copies.len()
-        + part.output.prefix_members.len()
+        + part.output.copies.len()
 }
 
 #[cfg(test)]

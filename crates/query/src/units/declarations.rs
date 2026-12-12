@@ -342,12 +342,7 @@ macro_rules! polylogue_unit_declarations {
                     ("child", Text, T("{r}.child_id")),
                     ("kind", Text, T("{r}.kind")),
                     ("reason", Text, T("{r}.reason")),
-                    (
-                        "copies_prefix", Bool,
-                        T(
-                            "({r}.copies_prefix OR EXISTS(SELECT 1 FROM shared_prefix {r}x WHERE {r}x.parent_id = {r}.parent_id AND {r}x.child_id = {r}.child_id))",
-                        ),
-                    ),
+                    ("copies_prefix", Bool, T("{r}.copies_prefix")),
                     ("evidence", Text, T("{r}.evidence")),
                     ("pending", Bool, T("({r}p.pk IS NULL)")),
                 ],
@@ -358,7 +353,7 @@ macro_rules! polylogue_unit_declarations {
                 ],
                 store: {
                     from: T(
-                        "session_link {r} LEFT JOIN session {r}p ON {r}p.id = {r}.parent_id LEFT JOIN session {r}c ON {r}c.id = {r}.child_id",
+                        "effective_link {r} LEFT JOIN session {r}p ON {r}p.id = {r}.parent_id LEFT JOIN session {r}c ON {r}c.id = {r}.child_id",
                     ),
                     key: "{r}.pk",
                     time: "{r}p.last_active_at",

@@ -89,12 +89,28 @@ impl PreparedRows {
                 ));
             }
         }
-        for member in &output.prefix_members {
-            if member.source.as_ref().is_some_and(|source| {
+        for copy in &output.copies {
+            use polylogue_model::{CopyMode, CopyObservation};
+            let run = match copy {
+                CopyObservation::Source { run, .. } => run,
+                CopyObservation::Member {
+                    run,
+                    agreeing_blocks,
+                    ..
+                } => {
+                    if agreeing_blocks.is_some() && run.mode != CopyMode::Restated {
+                        return Err(StoreError::Invalid(
+                            "only a restatement carries block agreement".into(),
+                        ));
+                    }
+                    run
+                }
+            };
+            if run.source.as_ref().is_some_and(|source| {
                 source.input.is_empty() || source.chain < 1 || source.parse_version.is_empty()
             }) {
                 return Err(StoreError::Invalid(
-                    "copied-prefix member names no source parse".into(),
+                    "copy observation names no source parse".into(),
                 ));
             }
         }

@@ -394,21 +394,28 @@ WHERE NOT (r.id_kind = 'content' AND EXISTS(SELECT 1 FROM parse_state p
       (SELECT q.latest_revision FROM parse_state q WHERE q.input_pk = r.input_pk AND q.chain = r.chain),
       r.chain)));
 
--- Copied-prefix relations: from links that say a child copies its parent's
--- prefix, and from recorded shared prefixes. Never a logical-session edge.
+-- Keep a link's own assertion for transfer. Readers can also observe a
+-- separate declaration for the pair. Restating a message establishes
+-- neither a relationship nor its direction.
+CREATE VIEW effective_link AS
+SELECT l.pk, l.parent_id, l.child_id, l.kind, l.reason,
+       l.copies_prefix AS recorded_copy,
+       (l.copies_prefix OR EXISTS (
+         SELECT 1 FROM shared_prefix p
+         WHERE p.parent_id=l.parent_id AND p.child_id=l.child_id AND p.mode <> 'restated'
+       )) AS copies_prefix,
+       l.branch_point, l.spawning_call, l.evidence, l.source_chain, l.input_pk
+FROM session_link l;
+
+-- A declaration may have no corresponding link. It supplies a copied
+-- prefix, never a logical-session edge.
 CREATE VIEW session_prefix AS
-SELECT DISTINCT l.parent_id, l.child_id, l.branch_point, 1 AS copies_prefix
-FROM session_link l
-WHERE l.kind <> 'reference' AND (l.copies_prefix = 1
-  OR EXISTS(SELECT 1 FROM shared_prefix p WHERE p.parent_id = l.parent_id AND p.child_id = l.child_id))
+SELECT l.parent_id, l.child_id, l.branch_point, l.copies_prefix
+FROM effective_link l
+WHERE l.kind <> 'reference' AND (l.copies_prefix OR l.kind IN ('fork', 'continuation', 'resume'))
 UNION
-SELECT DISTINCT l.parent_id, l.child_id, l.branch_point, 0
-FROM session_link l
-WHERE l.kind IN ('fork', 'continuation', 'resume') AND l.copies_prefix = 0
-  AND NOT EXISTS(SELECT 1 FROM shared_prefix p WHERE p.parent_id = l.parent_id AND p.child_id = l.child_id)
-UNION
-SELECT DISTINCT p.parent_id, p.child_id, NULL, 1
+SELECT p.parent_id, p.child_id, NULL, 1
 FROM shared_prefix p
-WHERE NOT EXISTS (
+WHERE p.mode <> 'restated' AND NOT EXISTS (
   SELECT 1 FROM session_link l
   WHERE l.parent_id = p.parent_id AND l.child_id = p.child_id AND l.kind <> 'reference');

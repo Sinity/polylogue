@@ -819,11 +819,15 @@ fn copied_messages_are_stored_once_and_read_logically() {
     }];
     child.parse[0]
         .output
-        .prefix_copies
-        .push(polylogue_model::PrefixCopy {
-            parent: sid("parent"),
-            child: sid("child"),
-            explicit_members: false,
+        .copies
+        .push(polylogue_model::CopyObservation::Source {
+            run: polylogue_model::CopyRun {
+                parent: sid("parent"),
+                child: sid("child"),
+                mode: polylogue_model::CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         });
     w.store_reading(child, Some(&SOURCE_RECORD)).unwrap();
     w.writer.flush().unwrap();

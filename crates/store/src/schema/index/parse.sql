@@ -139,36 +139,37 @@ CREATE TABLE complete_export (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX complete_export_origin ON complete_export(origin, latest_at);
 
--- One copied-prefix fact a chain states between two sessions.
+-- A copy can be recorded by a native reading or carried in another
+-- input. The admitting chain owns its lifetime. Keep the original reading
+-- to distinguish co-resident witnesses and give them their source order.
 CREATE TABLE shared_prefix (
+  pk                INTEGER PRIMARY KEY,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
   parent_id         TEXT NOT NULL,
   child_id          TEXT NOT NULL,
-  commit_number     INTEGER,
-  explicit_members  INTEGER NOT NULL CHECK (explicit_members IN (0, 1)),
-  PRIMARY KEY (input_pk, chain, parent_id, child_id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX shared_prefix_pair ON shared_prefix(parent_id, child_id);
-CREATE INDEX shared_prefix_child ON shared_prefix(child_id, parent_id);
-
--- One copied message occurrence of a shared prefix, with where it was seen.
-CREATE TABLE shared_prefix_message (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  parent_id         TEXT NOT NULL,
-  child_id          TEXT NOT NULL,
-  message_id        TEXT NOT NULL,
+  mode              TEXT NOT NULL CHECK (mode IN ('listed', 'from_chain', 'restated')),
   source_input      TEXT NOT NULL,
   source_chain      INTEGER NOT NULL,
   source_version    TEXT NOT NULL,
+  expected_members  INTEGER CHECK (expected_members >= 0),
+  commit_number     INTEGER,
+  UNIQUE (input_pk, chain, parent_id, child_id, mode, source_input, source_chain, source_version)
+) STRICT;
+CREATE INDEX shared_prefix_pair ON shared_prefix(parent_id, child_id, mode);
+CREATE INDEX shared_prefix_child ON shared_prefix(child_id, parent_id, mode);
+
+-- Positions are unsigned source coordinates. Deleting the declaration
+-- withdraws exactly its occurrences, including projected restatements.
+CREATE TABLE shared_prefix_message (
+  prefix_pk         INTEGER NOT NULL REFERENCES shared_prefix(pk) ON DELETE CASCADE,
+  message_id        TEXT NOT NULL,
   position          TEXT NOT NULL,
   record_position   TEXT NOT NULL,
-  commit_number     INTEGER,
-  PRIMARY KEY (input_pk, chain, parent_id, child_id, message_id, source_input, source_chain, source_version, position, record_position)
+  agreeing_blocks   BLOB CHECK (length(agreeing_blocks) = 32),
+  PRIMARY KEY (prefix_pk, message_id, position, record_position)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX shared_prefix_message_child ON shared_prefix_message(child_id, parent_id, message_id);
-CREATE INDEX shared_prefix_message_id ON shared_prefix_message(message_id, parent_id);
+CREATE INDEX shared_prefix_message_id ON shared_prefix_message(message_id, prefix_pk);
 
 -- One hook field a parse's message states (a declaration until its receiver
 -- is authenticated).

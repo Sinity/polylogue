@@ -668,12 +668,16 @@ fn late_parent_of_the_displayed_claim_resolves_in_its_own_conversation() {
         let mut copy = reading(false, 300, false);
         copy.parse[0]
             .output
-            .prefix_members
-            .push(polylogue_model::PrefixMember {
-                parent: session("original"),
-                child: session("branch"),
+            .copies
+            .push(polylogue_model::CopyObservation::Member {
+                run: polylogue_model::CopyRun {
+                    parent: session("original"),
+                    child: session("branch"),
+                    mode: polylogue_model::CopyMode::Listed,
+                    source: None,
+                },
                 message: shared.clone(),
-                source: None,
+                agreeing_blocks: None,
                 position: [310, 0],
             });
         publish(copy);

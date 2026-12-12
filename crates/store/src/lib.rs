@@ -491,6 +491,7 @@ fn bundle_code(issue: &polylogue_model::bundle::BundleError) -> polylogue_model:
         | BundleError::InvalidPath
         | BundleError::ReferenceMismatch
         | BundleError::InvalidLink(_)
+        | BundleError::InvalidCopy
         | BundleError::InvalidBlockSelection
         | BundleError::InvalidInjectionEvidence
         | BundleError::InvalidAttachmentBinding

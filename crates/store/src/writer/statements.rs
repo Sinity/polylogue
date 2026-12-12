@@ -176,14 +176,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
     ),
     statements("parse_unused", ReadAsStated, &[], None, true),
     statements(
-        "shared_prefix_message",
-        // The copied prefix whose members it lists.
-        PartOf,
-        &[],
-        None,
-        true,
-    ),
-    statements(
         "message_hook_field",
         // The message that states the field.
         PartOf,
@@ -441,8 +433,10 @@ impl Owners {
         // chatgpt_owner reads the relation, independent of occurrence
         // position or multiplicity. A sole claim has no competing owner.
         let mut members = tx.prepare_cached(
-            "SELECT message_id,child_id,parent_id FROM shared_prefix_message m
-             WHERE input_pk=?1 AND chain=?2 AND message_id >= 'chatgpt:' AND message_id < 'chatgpt;'
+            "SELECT m.message_id,r.child_id,r.parent_id FROM shared_prefix r
+             JOIN shared_prefix_message m ON m.prefix_pk=r.pk
+             WHERE r.input_pk=?1 AND r.chain=?2 AND r.mode='listed'
+               AND m.message_id >= 'chatgpt:' AND m.message_id < 'chatgpt;'
                AND EXISTS (SELECT 1 FROM message_parse p WHERE p.message_id=m.message_id LIMIT 1 OFFSET 1)",
         )?;
         for member in members.query_map(params![input, chain], |row| <(_, _, _)>::try_from(row))? {
@@ -661,6 +655,10 @@ mod tests {
         (
             "event",
             "a projection selecting its source by statement key",
+        ),
+        (
+            "shared_prefix_message",
+            "occurrences withdrawn by their copy declaration",
         ),
         ("document_block", "a shown document's blocks"),
         (
