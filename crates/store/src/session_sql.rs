@@ -347,6 +347,10 @@ pub fn triage_score(s: &str) -> String {
     )
 }
 
+/// A foreign statement has to support the selected blocks, including
+/// original ordinals when either statement is a fragment.
+pub(crate) const RESTATED_BLOCKS: &str = "(o.pk=selected.pk OR (o.blocks_hash=selected.blocks_hash AND o.block_shape=selected.block_shape))";
+
 /// Origin-native call IDs can follow a ChatGPT message to another owner.
 /// Resolve them through the exact statement that supports the shown blocks.
 pub(crate) fn tool_call_membership(session: &str, call: &str, chatgpt: bool) -> String {
@@ -365,9 +369,12 @@ pub(crate) fn tool_call_membership(session: &str, call: &str, chatgpt: bool) -> 
          JOIN tool_call t ON t.session_pk=m.session_pk AND t.call_id={call}
          JOIN block b ON b.pk=t.call_block_pk AND b.message_pk=m.pk
          WHERE m.id='chatgpt:'||{call} AND m.duplicate_of IS NULL AND s.id<>{session}
-           AND EXISTS(SELECT 1 FROM message_parse o
+           AND (EXISTS(SELECT 1 FROM message_parse o
                 WHERE o.message_pk=m.pk AND o.message_id=m.id AND o.session_id={session}
-                  AND (o.pk=selected.pk OR o.blocks_hash=selected.blocks_hash))"
+                  AND {RESTATED_BLOCKS})
+                OR EXISTS(SELECT 1 FROM shared_prefix_message w JOIN shared_prefix p ON p.pk=w.prefix_pk
+                    WHERE w.message_id=m.id AND p.child_id={session} AND p.mode='restated'
+                      AND w.agreeing_blocks=selected.blocks_hash))"
     )
 }
 

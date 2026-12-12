@@ -14,12 +14,6 @@ row! {
         pub(super) message: MessageId,
         ordinal: String,
     }
-    statements {
-        const OF_CALL = "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
-            FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
-            JOIN message m ON m.pk=b.message_pk JOIN session s ON s.pk=t.session_pk
-            WHERE s.id=?1 AND t.call_id=?2 ORDER BY t.pk LIMIT 2";
-    }
 }
 
 impl CallSource {
@@ -37,20 +31,20 @@ pub(super) fn call_source(
 ) -> Result<Option<CallSource>> {
     let session_text = session.to_string();
     let keys = params![session_text, call];
-    let rows = if session.origin().as_str() == "chatgpt" {
-        let members = crate::session_sql::tool_call_membership("?1", "?2", true);
-        conn.all(
-            &Statement::<CallSource>::built(format!(
-                "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
-                 FROM ({members}) picked JOIN tool_call t ON t.pk=picked.pk
-                 JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
-                 ORDER BY t.pk LIMIT 2"
-            )),
-            keys,
-        )?
-    } else {
-        conn.all(&CallSource::OF_CALL, keys)?
-    };
+    let members = crate::session_sql::tool_call_membership(
+        "?1",
+        "?2",
+        session.origin().as_str() == "chatgpt",
+    );
+    let rows = conn.all(
+        &Statement::<CallSource>::built(format!(
+            "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
+             FROM ({members}) picked JOIN tool_call t ON t.pk=picked.pk
+             JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+             ORDER BY t.pk LIMIT 2"
+        )),
+        keys,
+    )?;
     if rows.len() > 1 {
         return Err(StoreError::Ambiguous {
             reference: Reference::ToolCall(session.clone(), call.into()).to_string(),
@@ -570,7 +564,6 @@ fn tool_pair_fact(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<BlockAt>();
-    check.row::<CallSource>();
     check.row::<CallAndResult>();
 }
 

@@ -17,6 +17,13 @@ pub enum ParentIssue {
         parent: SessionId,
         message: MessageId,
     },
+    #[error("copy from {parent} to {child} has {available} of {expected} recorded members")]
+    IncompleteCopy {
+        child: SessionId,
+        parent: SessionId,
+        expected: u64,
+        available: u64,
+    },
     #[error("parent ID {parent} of {child} is invalid")]
     InvalidParent { child: SessionId, parent: String },
     #[error(

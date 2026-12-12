@@ -880,6 +880,7 @@ name_columns!(
     polylogue_model::BlockKind,
     polylogue_model::ToolAction,
     polylogue_model::LinkKind,
+    polylogue_model::CopyMode,
     polylogue_model::ReferenceReason
 );
 

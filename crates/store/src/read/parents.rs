@@ -1,7 +1,9 @@
 //! Message selection in one pinned read, with incomplete parents kept explicit.
 use super::*;
+mod copies;
 mod navigation;
-use std::collections::VecDeque;
+use polylogue_model::PrefixSource;
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 pub use polylogue_model::read::{ParentIssue, Parents};
@@ -11,14 +13,6 @@ struct Key {
     session: SessionId,
     message_pk: MessagePk,
     id: String,
-    order: i64,
-    inherited: bool,
-}
-
-struct Prefix {
-    parent: String,
-    copies_prefix: bool,
-    branch_point: Option<String>,
 }
 
 row! {
@@ -26,113 +20,12 @@ row! {
     pub(super) struct OwnKey {
         pub(super) pk: MessagePk,
         pub(super) id: String,
-        pub(super) record_order: i64,
     }
     statements {
-        const OF_SESSION = concat!(
-            super::order::record_ranks!(),
-            "SELECT m.pk, m.id, c.record_order FROM record_ranks c JOIN message m ON m.pk=c.pk
-            ORDER BY c.record_order"
-        );
+        const OF_SESSION = "SELECT pk, id FROM message WHERE session_pk=?1
+            AND duplicate_of IS NULL ORDER BY session_order,id";
     }
 }
-
-row! {
-    /// A parent's message that a session's file copied, at its place in the
-    /// copying reading.
-    struct CopiedMessage {
-        pk: MessagePk,
-        id: String,
-        record_order: i64,
-        input: String,
-        chain: i64,
-        position: u64,
-        record_position: u64,
-    }
-    statements {
-        const OF_COPY = concat!(
-            super::order::record_ranks!(),
-            "SELECT DISTINCT m.pk, m.id, c.record_order, ir.id AS input, s.chain, s.position, s.record_position
-            FROM record_ranks c JOIN message m ON m.pk=c.pk
-            JOIN message_parse s ON s.message_pk=m.pk
-            JOIN input_key ir ON ir.pk=s.input_pk
-            WHERE m.duplicate_of IS NULL
-              AND EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
-              AND NOT EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=1)
-            ORDER BY m.session_order, m.id"
-        );
-    }
-}
-
-/// A listed copy (`p`) can reach the canonical row (`m`) when the
-/// recorded parent owns it, states it, or itself has an exact copy from
-/// its owner.
-macro_rules! listed_copy_evidence {
-    () => {
-        "(m.session_pk=(SELECT pk FROM session WHERE id=p.parent_id)
-          OR EXISTS(SELECT 1 FROM message_parse o
-                    WHERE o.message_pk=m.pk AND o.message_id=p.message_id AND o.session_id=p.parent_id)
-          OR EXISTS(SELECT 1 FROM shared_prefix_message prior JOIN session owner ON owner.pk=m.session_pk
-                    WHERE prior.child_id=p.parent_id AND prior.parent_id=owner.id
-                      AND prior.message_id=p.message_id))"
-    };
-}
-
-row! {
-    /// A parent's message that a copy lists by name, at its stated place in
-    /// the copying reading.
-    struct ListedMessage {
-        pk: MessagePk,
-        id: String,
-        session_pk: SessionPk,
-        session: SessionId,
-        record_order: i64,
-        source_input: String,
-        source_chain: i64,
-        source_version: String,
-        position: String,
-        record_position: String,
-    }
-    statements {
-        const OF_COPY = concat!(
-            "WITH members AS (
-               SELECT DISTINCT p.message_id, m.pk, m.session_pk,
-                      p.source_input, p.source_chain, p.source_version, p.position, p.record_position
-               FROM shared_prefix_message p LEFT JOIN message m ON m.id=p.message_id
-                 AND m.duplicate_of IS NULL AND ",
-            listed_copy_evidence!(),
-            " WHERE p.child_id=?1 AND p.parent_id=?2),
-             ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
-                       FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
-                         AND duplicate_of IS NULL)
-             SELECT p.pk, p.message_id AS id, p.session_pk, s.id AS session, r.ordinal AS record_order,
-                    p.source_input,p.source_chain,p.source_version,p.position,p.record_position
-             FROM members p JOIN ranks r ON r.pk=p.pk JOIN session s ON s.pk=p.session_pk",
-        );
-        const STATED_ELSEWHERE = "WITH members AS (
-            SELECT m.pk,m.id AS message_id,m.session_pk,o.input_pk,o.chain,o.position,o.record_position
-            FROM message_parse o JOIN message m ON m.pk=o.message_pk
-            WHERE o.session_id=?1 AND o.message_id=m.id AND m.session_pk<>?2 AND m.duplicate_of IS NULL),
-          ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
-                    FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
-                      AND duplicate_of IS NULL)
-          SELECT m.pk,m.message_id AS id,m.session_pk,s.id AS session,r.ordinal AS record_order,
-                 i.id AS source_input,m.chain AS source_chain,p.parser_version AS source_version,
-                 CAST(m.position AS TEXT) AS position,CAST(m.record_position AS TEXT) AS record_position
-          FROM members m JOIN ranks r ON r.pk=m.pk JOIN session s ON s.pk=m.session_pk
-          JOIN input_key i ON i.pk=m.input_pk JOIN parse_state p ON p.input_pk=m.input_pk AND p.chain=m.chain
-          WHERE NOT EXISTS(SELECT 1 FROM shared_prefix_message listed WHERE listed.child_id=?1
-            AND listed.message_id=m.message_id AND listed.input_pk=m.input_pk AND listed.chain=m.chain)";
-    }
-}
-
-const MISSING_LISTED_MESSAGES: &str = concat!(
-    "SELECT DISTINCT p.message_id FROM shared_prefix_message p
-     WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(
-       SELECT 1 FROM message m WHERE m.id=p.message_id AND m.duplicate_of IS NULL AND ",
-    listed_copy_evidence!(),
-    ") ORDER BY p.message_id",
-);
 
 row! {
     /// A message's session and its place there.
@@ -146,51 +39,18 @@ row! {
 }
 
 struct CopiedKey {
-    input: String,
-    chain: i64,
-    version: String,
-    sequence: u64,
-    position: u64,
+    source: PrefixSource,
+    position: [u64; 2],
     key: Key,
-}
-
-impl ListedMessage {
-    fn into_copy(self) -> Result<CopiedKey> {
-        let coordinate = |value: &str| -> Result<u64> {
-            value.parse().map_err(|_| {
-                StoreError::stored_data(format!(
-                    "a listed copy's coordinate {value:?} is not a number"
-                ))
-            })
-        };
-        Ok(CopiedKey {
-            input: self.source_input,
-            chain: self.source_chain,
-            version: self.source_version,
-            sequence: coordinate(&self.position)?,
-            position: coordinate(&self.record_position)?,
-            key: Key {
-                session_pk: self.session_pk,
-                session: self.session,
-                message_pk: self.pk,
-                id: self.id,
-                order: self.record_order,
-                inherited: true,
-            },
-        })
-    }
 }
 
 struct Frame {
     pk: SessionPk,
     session: SessionId,
-    prefixes: VecDeque<Prefix>,
-    keys: Vec<Key>,
+    through: Option<(SessionPk, SessionId, String)>,
     copied: Vec<CopiedKey>,
     issues: Vec<ParentIssue>,
     unstored_copy: bool,
-    /// The fork whose parent view this frame is constructing.
-    via: Option<(SessionId, Option<String>)>,
 }
 
 /// A message's place in a selection, and its key when the caller knows it.
@@ -341,7 +201,7 @@ impl<'a> Reader<'a> {
 
 #[derive(Default)]
 struct CopiedPath {
-    chatgpt: bool,
+    chatgpt: Option<SessionPk>,
     members: HashSet<String>,
     marked: bool,
 }
@@ -360,14 +220,15 @@ impl CopiedPath {
             [pk],
         )?;
         Ok(Self {
-            chatgpt: true,
+            chatgpt: Some(pk),
             members: members.into_iter().collect(),
             marked,
         })
     }
 
     fn mark(&self, key: &Key) -> Option<Option<bool>> {
-        (self.chatgpt && key.inherited).then(|| self.marked.then(|| self.members.contains(&key.id)))
+        (self.chatgpt.is_some_and(|pk| key.session_pk != pk))
+            .then(|| self.marked.then(|| self.members.contains(&key.id)))
     }
 }
 
@@ -380,72 +241,98 @@ fn parent_frame(
     conn: &Connection,
     pk: SessionPk,
     session: SessionId,
-    via: Option<(SessionId, Option<String>)>,
+    active: &HashSet<SessionPk>,
+    scope: &mut KeyScope<'_>,
 ) -> Result<Frame> {
-    let mut prefixes: VecDeque<Prefix> =
-        crate::lineage::inherited_prefixes(conn, &session.to_string())?
-            .into_iter()
-            .map(|(parent, branch_point, copies_prefix)| Prefix {
-                parent,
-                branch_point,
-                copies_prefix,
-            })
-            .collect();
-    let forks: std::collections::BTreeSet<_> = prefixes
-        .iter()
-        .filter_map(|link| {
-            Some((
-                SessionId::parse(&link.parent).ok()?,
-                link.branch_point.as_ref()?.clone(),
-            ))
-        })
-        .collect();
-    let mut issues = Vec::new();
-    if forks.len() > 1 {
-        let mut recorded = forks.into_iter();
-        let (first, first_branch_point) = recorded.next().expect("conflicting recorded forks");
-        for (second, second_branch_point) in recorded {
-            issues.push(ParentIssue::ConflictingParents {
-                child: session.clone(),
-                first: first.clone(),
-                first_branch_point: first_branch_point.clone(),
-                second,
-                second_branch_point,
-            });
-        }
-        // No branch is selected from incompatible recorded fork points.
-        prefixes.retain(|prefix| {
-            prefix.branch_point.is_none() || SessionId::parse(&prefix.parent).is_err()
-        });
-        // Conflicting provider branch points do not erase separately recorded
-        // byte copies. Their listed members choose no provider branch_point.
-        let copies: Vec<String> = conn.values(
-            "SELECT DISTINCT parent_id FROM shared_prefix WHERE child_id=?1 AND explicit_members=1 ORDER BY parent_id",
-            [session.to_string()],
-        )?;
-        for parent in copies {
-            if !prefixes
-                .iter()
-                .any(|prefix| prefix.parent == parent && prefix.branch_point.is_none())
-            {
-                prefixes.push_back(Prefix {
-                    parent,
-                    copies_prefix: true,
-                    branch_point: None,
-                });
-            }
-        }
-    }
-    Ok(Frame {
+    let mut frame = Frame {
         pk,
         session,
-        prefixes,
-        keys: Vec::new(),
+        through: None,
         copied: Vec::new(),
-        issues,
+        issues: Vec::new(),
         unstored_copy: false,
-        via,
-    })
+    };
+    let child = &frame.session;
+    let mut prefixes = BTreeMap::<SessionId, bool>::new();
+    let mut forks = BTreeSet::new();
+    for (name, point, copies) in crate::lineage::inherited_prefixes(conn, &child.to_string())? {
+        let Ok(parent) = SessionId::parse(&name) else {
+            frame.issues.push(ParentIssue::InvalidParent {
+                child: child.clone(),
+                parent: name,
+            });
+            continue;
+        };
+        *prefixes.entry(parent.clone()).or_default() |= copies;
+        if let Some(point) = point {
+            forks.insert((parent, point));
+        }
+    }
+
+    let conflict = forks.len() > 1;
+    if conflict {
+        let mut recorded = forks.iter();
+        let (first, first_branch_point) = recorded.next().expect("conflicting recorded forks");
+        for (second, second_branch_point) in recorded {
+            frame.issues.push(ParentIssue::ConflictingParents {
+                child: child.clone(),
+                first: first.clone(),
+                first_branch_point: first_branch_point.clone(),
+                second: second.clone(),
+                second_branch_point: second_branch_point.clone(),
+            });
+        }
+    }
+    let copies = copies::Copies::of(conn, child)?;
+    let listed = copies.listed();
+    let points: BTreeMap<_, _> = forks.into_iter().collect();
+    let mut members = HashSet::new();
+    for (parent, copied) in prefixes {
+        // A list (including a declared empty list) chooses members. Without
+        // one a located link cuts composed order, ahead of chain inference.
+        let point = points.get(&parent).filter(|_| !listed.contains(&parent));
+        if point.is_some() && conflict {
+            continue;
+        }
+        if point.is_none() && !copied {
+            frame.issues.push(ParentIssue::MissingBranchPoint {
+                child: child.clone(),
+                parent,
+                branch_point: None,
+            });
+            continue;
+        }
+        let parent_pk: Option<SessionPk> = conn.value(
+            "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",
+            [parent.to_string()],
+        )?;
+        let Some(parent_pk) = parent_pk else {
+            if point.is_some() {
+                frame.issues.push(ParentIssue::MissingParent {
+                    child: child.clone(),
+                    parent,
+                });
+            } else {
+                frame.unstored_copy = true;
+                members.insert(parent);
+            }
+            continue;
+        };
+        if active.contains(&parent_pk) {
+            frame.issues.push(ParentIssue::Cycle { session: parent });
+            continue;
+        }
+        if let KeyScope::Inherited(sources) = scope {
+            sources.insert(parent.clone());
+        }
+        if let Some(point) = point {
+            frame.through = Some((parent_pk, parent, point.clone()));
+        } else {
+            members.insert(parent);
+        }
+    }
+    copies.select(&mut frame, &members);
+    Ok(frame)
 }
 
 fn key_list(keys: &[Key]) -> Result<String> {
@@ -482,171 +369,63 @@ fn parent_keys(
     id: &SessionId,
     mut scope: KeyScope<'_>,
 ) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
-    let mut frames = vec![parent_frame(conn, pk, id.clone(), None)?];
     let mut active = HashSet::from([pk]);
-    // Short indexed lookups on a deep path can each finish before SQLite's
-    // progress handler runs.
+    let mut frames = Vec::new();
+    let mut frame = parent_frame(conn, pk, id.clone(), &active, &mut scope)?;
+    // At most one undisputed cut per child. Direct copies add no recursion.
+    while let Some((parent_pk, parent, point)) = frame.through.take() {
+        crate::cancellation::check_current()?;
+        active.insert(parent_pk);
+        frames.push((frame, point));
+        frame = parent_frame(conn, parent_pk, parent, &active, &mut scope)?;
+    }
+
+    // Reuse one composed prefix as cuts are applied on the way back down.
+    let mut keys = Vec::new();
     loop {
         crate::cancellation::check_current()?;
-        let frame = frames
-            .last_mut()
-            .expect("the root frame remains until return");
-        if let Some(link) = frame.prefixes.pop_front() {
-            let parent = match SessionId::parse(&link.parent) {
-                Ok(parent) => parent,
-                Err(_) => {
-                    frame.issues.push(ParentIssue::InvalidParent {
-                        child: frame.session.clone(),
-                        parent: link.parent,
-                    });
-                    continue;
-                }
-            };
-            let parent_pk: Option<SessionPk> = conn.value(
-                "SELECT pk FROM session WHERE id=?1 AND has_transcript=1",
-                [parent.to_string()],
-            )?;
-            let Some(parent_pk) = parent_pk else {
-                // A copied prefix whose source is not stored leaves the
-                // child's messages its own; it is no broken link.
-                if link.copies_prefix {
-                    frame.unstored_copy = true;
-                } else if link.branch_point.is_none() {
-                    frame.issues.push(ParentIssue::MissingBranchPoint {
-                        child: frame.session.clone(),
-                        parent,
-                        branch_point: None,
-                    });
-                } else {
-                    frame.issues.push(ParentIssue::MissingParent {
-                        child: frame.session.clone(),
-                        parent,
-                    });
-                }
-                continue;
-            };
-            if active.contains(&parent_pk) {
-                frame.issues.push(ParentIssue::Cycle { session: parent });
-                continue;
-            }
-            if let KeyScope::Inherited(sources) = &mut scope {
-                sources.insert(parent.clone());
-            }
-            let explicit: bool = conn.exists("SELECT EXISTS(SELECT 1 FROM shared_prefix WHERE parent_id=?1 AND child_id=?2 AND explicit_members=1)", params![parent.to_string(),frame.session.to_string()])?;
-            if explicit || link.copies_prefix && link.branch_point.is_none() {
-                let (child_text, parent_text) = (frame.session.to_string(), parent.to_string());
-                let params = params![parent_pk, child_text, parent_text];
-                let key = |message_pk, id, order| Key {
-                    session_pk: parent_pk,
-                    session: parent.clone(),
-                    message_pk,
-                    id,
-                    order,
-                    inherited: true,
-                };
-                for copied in conn.all(&CopiedMessage::OF_COPY, params)? {
-                    frame.copied.push(CopiedKey {
-                        input: copied.input,
-                        chain: copied.chain,
-                        version: String::new(),
-                        sequence: copied.position,
-                        position: copied.record_position,
-                        key: key(copied.pk, copied.id, copied.record_order),
-                    });
-                }
-                let missing: Vec<MessageId> =
-                    conn.values(MISSING_LISTED_MESSAGES, params![child_text, parent_text])?;
-                frame.issues.extend(missing.into_iter().map(|message| {
-                    ParentIssue::MissingCopiedMessage {
-                        child: frame.session.clone(),
-                        parent: parent.clone(),
-                        message,
-                    }
-                }));
-                for listed in conn.all(&ListedMessage::OF_COPY, params![child_text, parent_text])? {
-                    frame.copied.push(listed.into_copy()?);
-                }
-            } else if link.branch_point.is_none() {
-                frame.issues.push(ParentIssue::MissingBranchPoint {
-                    child: frame.session.clone(),
-                    parent,
-                    branch_point: None,
-                });
-            } else {
-                let child = frame.session.clone();
-                active.insert(parent_pk);
-                frames.push(parent_frame(
-                    conn,
-                    parent_pk,
-                    parent,
-                    Some((child, link.branch_point)),
-                )?);
-            }
-            continue;
-        }
-        let mut done = frames.pop().expect("the current frame exists");
-        if done.session.origin().as_str() == "chatgpt" {
-            for listed in conn.all(
-                &ListedMessage::STATED_ELSEWHERE,
-                params![done.session.to_string(), done.pk],
-            )? {
-                done.copied.push(listed.into_copy()?);
-            }
-        }
         if let KeyScope::Inherited(sources) = &mut scope {
-            // A listed message may be stored under a different session.
-            for item in &done.copied {
+            for item in &frame.copied {
                 if !sources.contains(&item.key.session) {
                     sources.insert(item.key.session.clone());
                 }
             }
         }
-        let (copied, issue) = copied_order(&done.session, std::mem::take(&mut done.copied))?;
-        done.keys.extend(copied);
-        done.issues.extend(issue);
-        if matches!(scope, KeyScope::Complete) || done.via.is_some() {
-            for own in own_keys(conn, done.pk)? {
-                done.keys.push(Key {
-                    session_pk: done.pk,
-                    session: done.session.clone(),
+        let (copied, issue) = copied_order(&frame.session, frame.copied)?;
+        frame.issues.extend(issue);
+        // A through-prefix can reach a row now owned here. Keep its own
+        // slot, matching the unfiltered own tail appended to transcript parts.
+        keys.retain(|key: &Key| key.session_pk != frame.pk);
+        keys.extend(copied);
+        if matches!(scope, KeyScope::Complete) || !frames.is_empty() {
+            for own in own_keys(conn, frame.pk)? {
+                keys.push(Key {
+                    session_pk: frame.pk,
+                    session: frame.session.clone(),
                     message_pk: own.pk,
                     id: own.id,
-                    order: own.record_order,
-                    inherited: false,
                 });
             }
         }
-        active.remove(&done.pk);
-        let Some(child_frame) = frames.last_mut() else {
+        let Some((mut child, branch_point)) = frames.pop() else {
             let mut seen = HashSet::new();
-            done.keys.retain(|key| seen.insert(key.message_pk));
-            return Ok((done.keys, done.issues, done.unstored_copy));
+            keys.retain(|key| seen.insert(key.message_pk));
+            return Ok((keys, frame.issues, frame.unstored_copy));
         };
-        let (child, branch_point) = done.via.expect("only the root has no incoming fork");
-        match done
-            .keys
-            .iter()
-            .position(|key| Some(&key.id) == branch_point.as_ref())
-        {
-            Some(at) => done.keys.truncate(at + 1),
+        match keys.iter().position(|key| key.id == branch_point) {
+            Some(at) => keys.truncate(at + 1),
             None => {
-                done.keys.clear();
-                done.issues.push(ParentIssue::MissingBranchPoint {
-                    child,
-                    parent: done.session,
-                    branch_point,
+                keys.clear();
+                frame.issues.push(ParentIssue::MissingBranchPoint {
+                    child: child.session.clone(),
+                    parent: frame.session,
+                    branch_point: Some(branch_point),
                 });
             }
         }
-        // Move the common single-parent prefix rather than copying it at
-        // every ancestor of a long chain.
-        if child_frame.keys.is_empty() {
-            child_frame.keys = done.keys;
-        } else {
-            child_frame.keys.extend(done.keys);
-        }
-        child_frame.issues.extend(done.issues);
-        child_frame.unstored_copy |= done.unstored_copy;
+        child.issues.extend(frame.issues);
+        child.unstored_copy |= frame.unstored_copy;
+        frame = child;
     }
 }
 
@@ -713,29 +492,28 @@ fn copied_order(
     child: &SessionId,
     copies: Vec<CopiedKey>,
 ) -> Result<(Vec<Key>, Option<ParentIssue>)> {
-    let mut parses =
-        std::collections::BTreeMap::<(String, i64, String), Vec<(u64, u64, MessagePk)>>::new();
-    let mut keys = std::collections::BTreeMap::new();
+    let mut parses = BTreeMap::<PrefixSource, Vec<([u64; 2], MessagePk)>>::new();
+    let mut keys = BTreeMap::new();
     for copy in copies {
         parses
-            .entry((copy.input, copy.chain, copy.version))
+            .entry(copy.source)
             .or_default()
-            .push((copy.sequence, copy.position, copy.key.message_pk));
+            .push((copy.position, copy.key.message_pk));
         keys.entry(copy.key.message_pk).or_insert(copy.key);
     }
-    let mut edges =
-        std::collections::BTreeMap::<MessagePk, std::collections::BTreeSet<MessagePk>>::new();
-    let mut incoming: std::collections::BTreeMap<MessagePk, usize> =
-        keys.keys().map(|key| (*key, 0)).collect();
+    let mut edges = BTreeMap::<MessagePk, BTreeSet<MessagePk>>::new();
+    let mut incoming: BTreeMap<MessagePk, usize> = keys.keys().map(|key| (*key, 0)).collect();
     let message = |key: MessagePk| -> Result<MessageId> {
         MessageId::parse(&keys[&key].id).map_err(|error| StoreError::stored(0, error.to_string()))
     };
     for positions in parses.values_mut() {
-        positions.sort_unstable_by_key(|(sequence, position, _)| (*sequence, *position));
+        positions.sort_unstable_by(|(a, left), (b, right)| {
+            a.cmp(b).then_with(|| keys[left].id.cmp(&keys[right].id))
+        });
         positions.dedup();
         for pair in positions.windows(2) {
-            let (left, right) = (pair[0].2, pair[1].2);
-            if left != right && (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) {
+            let (left, right) = (pair[0].1, pair[1].1);
+            if left != right && pair[0].0 == pair[1].0 {
                 return Ok((
                     Vec::new(),
                     Some(ParentIssue::UnknownOrder {
@@ -752,28 +530,30 @@ fn copied_order(
             }
         }
     }
-    let mut ready: std::collections::BTreeSet<_> = incoming
+    let mut ready: BTreeSet<_> = incoming
         .iter()
         .filter(|(_, count)| **count == 0)
-        .map(|(key, _)| *key)
+        .map(|(key, _)| (&keys[key].id, *key))
         .collect();
     let mut order = Vec::new();
     while !incoming.is_empty() {
-        let candidates: Vec<_> = ready.iter().copied().take(2).collect();
+        let candidates: Vec<_> = ready.iter().map(|(_, key)| *key).take(2).collect();
         let issue = match candidates.as_slice() {
             [] => {
                 let (left, right) = edges
                     .iter()
-                    .find_map(|(left, next)| {
+                    .filter_map(|(left, next)| {
                         incoming
                             .contains_key(left)
                             .then(|| {
                                 next.iter()
-                                    .find(|right| incoming.contains_key(right))
+                                    .filter(|right| incoming.contains_key(right))
+                                    .min_by_key(|right| &keys[right].id)
                                     .map(|right| (*left, *right))
                             })
                             .flatten()
                     })
+                    .min_by_key(|(left, _)| &keys[left].id)
                     .expect("a remaining cycle has an edge");
                 Some(ParentIssue::ConflictingOrder {
                     child: child.clone(),
@@ -791,14 +571,14 @@ fn copied_order(
         if let Some(issue) = issue {
             return Ok((Vec::new(), Some(issue)));
         }
-        let key = ready.pop_first().expect("one uniquely ordered member");
+        let (_, key) = ready.pop_first().expect("one uniquely ordered member");
         incoming.remove(&key);
         order.push(key);
         for next in edges.get(&key).into_iter().flatten() {
             let count = incoming.get_mut(next).expect("unvisited source successor");
             *count -= 1;
             if *count == 0 {
-                ready.insert(*next);
+                ready.insert((&keys[next].id, *next));
             }
         }
     }
@@ -809,6 +589,22 @@ fn copied_order(
             .collect(),
         None,
     ))
+}
+
+/// Snapshot ordinals are physical export metadata. Only sourced visits
+/// need them, once per contributing owner, before any view filtering.
+fn export_orders(conn: &Connection, keys: &[Key]) -> Result<HashMap<MessagePk, i64>> {
+    let mut statement = conn.prepare_cached(
+        "WITH picked AS (SELECT value AS pk FROM json_each(?1)),
+         ranks AS (SELECT pk, row_number() OVER (
+                      PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
+                   FROM message WHERE duplicate_of IS NULL AND session_pk IN (
+                      SELECT m.session_pk FROM picked k JOIN message m ON m.pk=k.pk))
+         SELECT pk, ordinal FROM ranks WHERE pk IN (SELECT pk FROM picked)",
+    )?;
+    Ok(statement
+        .query_map([key_list(keys)?], |row| <(_, _)>::try_from(row))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 impl MessageSelection<'_, '_> {
@@ -875,15 +671,23 @@ impl MessageSelection<'_, '_> {
     ) -> Result<Option<MessagePk>> {
         if let Some(keys) = &self.with_parents {
             let mut last = None;
-            for key in keys.iter().skip(start.message) {
+            let remaining = &keys[start.message.min(keys.len())..];
+            let orders = if ordered {
+                Some(export_orders(self.reader.conn()?, remaining)?)
+            } else {
+                None
+            };
+            for key in remaining {
                 let mut flow = ControlFlow::Continue(());
                 let _ = self.reader.visit_messages_where(
                     key.session_pk,
                     &key.session,
                     Some(key.message_pk),
                     MessageContent {
-                        order: if ordered {
-                            RecordOrder::Known(key.order)
+                        order: if let Some(orders) = &orders {
+                            RecordOrder::Known(*orders.get(&key.message_pk).ok_or_else(|| {
+                                StoreError::internal("selected message has no physical order")
+                            })?)
                         } else {
                             RecordOrder::Skip
                         },
@@ -1003,8 +807,6 @@ impl MessageSelection<'_, '_> {
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<OwnKey>();
-    check.row::<CopiedMessage>();
-    check.row::<ListedMessage>();
     check.row::<MessagePlace>();
 }
 

@@ -35,11 +35,9 @@ pub(crate) fn is_lineage(kind: &str) -> bool {
 pub(crate) fn relation_identity(conn: &Connection, child: &str) -> Result<String> {
     conn.value(
         "SELECT json_group_array(json_array(parent_id,child_id,kind,reason,branch_point,spawning_call,
-                                            copies_prefix OR EXISTS(
-                                                SELECT 1 FROM shared_prefix p
-                                                WHERE p.parent_id=l.parent_id AND p.child_id=l.child_id)))
-         FROM (SELECT * FROM session_link WHERE child_id=?1
-               ORDER BY parent_id, kind, reason, branch_point, spawning_call) l",
+                                            copies_prefix))
+         FROM (SELECT * FROM effective_link WHERE child_id=?1
+               ORDER BY parent_id, kind, reason, branch_point, spawning_call)",
         [child],
     )?
     .ok_or_else(|| crate::StoreError::internal("an aggregate read no row"))
@@ -76,18 +74,6 @@ impl SessionLink {
 }
 
 row! {
-    /// A parent and child a recorded prefix copy names.
-    struct CopiedPair {
-        parent_id: String,
-        child_id: String,
-    }
-    statements {
-        const OF_PARENT = "SELECT DISTINCT parent_id, child_id FROM shared_prefix WHERE parent_id = ?1";
-        const OF_CHILD = "SELECT DISTINCT parent_id, child_id FROM shared_prefix WHERE child_id = ?1";
-    }
-}
-
-row! {
     /// One relation between two sessions, as stored.
     struct LinkRow {
         parent_id: String,
@@ -100,10 +86,10 @@ row! {
     }
     statements {
         const OF_PARENT = "SELECT parent_id, child_id, kind, reason, branch_point, spawning_call, copies_prefix
-            FROM session_link INDEXED BY session_link_key WHERE parent_id = ?1
+            FROM effective_link WHERE parent_id = ?1
             ORDER BY parent_id, child_id, kind, reason, branch_point, spawning_call";
         const OF_CHILD = "SELECT parent_id, child_id, kind, reason, branch_point, spawning_call, copies_prefix
-            FROM session_link INDEXED BY session_link_child WHERE child_id = ?1
+            FROM effective_link WHERE child_id = ?1
             ORDER BY parent_id, child_id, kind, reason, branch_point, spawning_call";
     }
 }
@@ -120,21 +106,15 @@ enum End {
 fn links_where(conn: &Connection, end: End, session: &str) -> Result<Vec<SessionLink>> {
     #[cfg(any(test, feature = "fixture"))]
     LINK_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (copies, stored) = match end {
-        End::Parent => (&CopiedPair::OF_PARENT, &LinkRow::OF_PARENT),
-        End::Child => (&CopiedPair::OF_CHILD, &LinkRow::OF_CHILD),
+    let stored = match end {
+        End::Parent => &LinkRow::OF_PARENT,
+        End::Child => &LinkRow::OF_CHILD,
     };
-    let copied: std::collections::HashSet<(String, String)> = conn
-        .all(copies, [session])?
-        .into_iter()
-        .map(|pair| (pair.parent_id, pair.child_id))
-        .collect();
     Ok(conn
         .all(stored, [session])?
         .into_iter()
         .map(|link| SessionLink {
-            copies_prefix: link.copies_prefix
-                || copied.contains(&(link.parent_id.clone(), link.child_id.clone())),
+            copies_prefix: link.copies_prefix,
             parent: link.parent_id,
             child: link.child_id,
             kind: link.kind,
@@ -550,7 +530,6 @@ impl crate::read::Reader<'_> {
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<CopiedPair>();
     check.row::<LinkRow>();
     check.row::<StoredLineage>();
 }
