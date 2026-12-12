@@ -163,9 +163,7 @@ pub fn call_turn(
 /// An archive of `sessions`, each written through the real writer.
 pub fn written(sessions: Vec<(Session, Vec<Message>)>) -> WriterArchive {
     let mut fx = WriterArchive::new();
-    for (session, messages) in sessions {
-        fx.write_session(session, messages);
-    }
+    fx.write_many(sessions);
     fx
 }
 

@@ -35,3 +35,31 @@ fn fixture_keeps_each_inputs_stored_bytes_and_committed_parse_position() {
         "other input"
     );
 }
+
+#[test]
+fn grouped_inputs_can_be_reparsed_and_extended_independently() {
+    let mut fixture = WriterArchive::new();
+    let session = |id: &str| Session::new(sid(id), SessionKind::Main);
+    fixture.write_many(vec![
+        (session("alpha"), prose("alpha", 1, 1_000, "first")),
+        (session("beta"), prose("beta", 1, 2_000, "second")),
+    ]);
+    fixture.reparse_session(
+        "input-alpha",
+        session("alpha"),
+        prose("alpha", 1, 1_000, "revised"),
+    );
+    fixture.write("beta", prose("beta", 2, 3_000, "appended"));
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let texts = |id| {
+        reader
+            .messages(&sid(id), false)
+            .unwrap()
+            .iter()
+            .map(Message::text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts("alpha"), ["revised"]);
+    assert_eq!(texts("beta"), ["second", "appended"]);
+}

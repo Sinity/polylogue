@@ -87,6 +87,46 @@ fn input_key(session: &Session) -> String {
     format!("input-{}", session.id.native().as_str())
 }
 
+fn message_rows(messages: Vec<Message>, start: u64) -> Vec<MessageRow> {
+    messages
+        .into_iter()
+        .enumerate()
+        .map(|(i, message)| MessageRow {
+            response: None,
+            page_text: false,
+            id_kind: polylogue_model::IdKind::Native,
+            offset: start + i as u64,
+            end: start + i as u64 + 1,
+            message,
+            attributes: Default::default(),
+        })
+        .collect()
+}
+
+fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
+    let rows = message_rows(messages, start);
+    // This fixture writes one harness session file. Rows naming another
+    // session are copies of its messages, independent of any provider relation.
+    let prefix_copies = rows
+        .iter()
+        .filter(|row| row.message.session != s.id)
+        .map(|row| row.message.session.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|parent| polylogue_model::PrefixCopy {
+            parent,
+            child: s.id.clone(),
+            explicit_members: false,
+        })
+        .collect();
+    Output {
+        sessions: vec![s],
+        messages: rows,
+        prefix_copies,
+        ..Output::default()
+    }
+}
+
 /// One tool call and its result, as two messages. `result` is the output,
 /// `Ok` for a successful call and `Err` for a failed one.
 pub fn call(
@@ -359,8 +399,7 @@ impl WriterArchive {
         self.write_from(&input, s, messages);
     }
 
-    /// Writes distinct sessions in sequence, then settles their summaries and
-    /// search once. Each session retains its own input and active-path events.
+    /// Write distinct inputs together, each with its own active-path events.
     pub fn write_sessions_with_events(
         &mut self,
         sessions: impl IntoIterator<Item = (Session, Vec<Message>, Vec<polylogue_model::Event>)>,
@@ -369,14 +408,11 @@ impl WriterArchive {
             self.events.is_empty(),
             "a pending event needs its own write"
         );
-        for (session, messages, events) in sessions {
-            self.events = events;
-            let input = input_key(&session);
-            self.write_from_underived(&input, session, messages);
-        }
-        self.writer
-            .summarize()
-            .expect("derive the generated sessions");
+        self.write_distinct(sessions.into_iter().map(|(s, messages, events)| {
+            let mut output = session_output(s, messages, 0);
+            output.events = events.into_iter().map(Into::into).collect();
+            output
+        }));
     }
 
     /// Observe message revisions from a source that repeats snapshots. Plain
@@ -435,46 +471,11 @@ impl WriterArchive {
     ) {
         let path = format!("/p/{}", s.id.native().as_str());
         let start = self.positions.get(input).copied().unwrap_or(0);
-        let rows: Vec<MessageRow> = messages
-            .into_iter()
-            .enumerate()
-            .map(|(i, message)| MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: polylogue_model::IdKind::Native,
-                offset: start + i as u64,
-                end: start + i as u64 + 1,
-                message,
-                attributes: Default::default(),
-            })
-            .collect();
-        let records = rows.len() as u64;
-        // This fixture writes one harness session file. Rows naming another
-        // session are copies of its messages, independent of any provider relation.
-        let prefix_copies = rows
-            .iter()
-            .filter(|row| row.message.session != s.id)
-            .map(|row| row.message.session.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|parent| polylogue_model::PrefixCopy {
-                parent,
-                child: s.id.clone(),
-                explicit_members: false,
-            })
-            .collect();
-        let output = Output {
-            sessions: vec![s],
-            messages: rows,
-            prefix_copies,
-            links: std::mem::take(&mut self.links),
-            events: std::mem::take(&mut self.events)
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            repo_lookups: std::mem::take(&mut self.repo_lookups),
-            ..Output::default()
-        };
+        let records = messages.len() as u64;
+        let mut output = session_output(s, messages, start);
+        output.links = std::mem::take(&mut self.links);
+        output.events = self.events.drain(..).map(Into::into).collect();
+        output.repo_lookups = std::mem::take(&mut self.repo_lookups);
         self.write_output_mode(
             input,
             "claude-code",
@@ -491,11 +492,10 @@ impl WriterArchive {
     /// of many sessions through the real writer, at the cost of a few
     /// transactions rather than one per session.
     pub fn write_many(&mut self, sessions: Vec<(Session, Vec<Message>)>) {
-        self.write_many_linked(
+        self.write_distinct(
             sessions
                 .into_iter()
-                .map(|(s, messages)| (s, messages, vec![]))
-                .collect(),
+                .map(|(s, messages)| session_output(s, messages, 0)),
         );
     }
 
@@ -505,75 +505,22 @@ impl WriterArchive {
         &mut self,
         sessions: Vec<(Session, Vec<Message>, Vec<polylogue_model::Link>)>,
     ) {
-        let mut stores = Vec::with_capacity(sessions.len());
-        let mut parses = Vec::with_capacity(sessions.len());
-        let mut source_bytes = std::collections::BTreeMap::new();
-        for (s, messages, links) in sessions {
-            let input = input_key(&s);
-            assert!(
-                !self.positions.contains_key(&input),
-                "write_many writes new inputs only"
-            );
+        self.write_distinct(sessions.into_iter().map(|(s, messages, links)| {
+            let mut output = session_output(s, messages, 0);
+            output.links = links;
+            output
+        }));
+    }
+
+    fn write_distinct(&mut self, sessions: impl Iterator<Item = Output>) {
+        let batches = sessions.map(|output| {
+            let s = &output.sessions[0];
+            let input = input_key(s);
             let path = format!("/p/{}", s.id.native().as_str());
-            let records = messages.len() as u64;
-            let rows = messages
-                .into_iter()
-                .enumerate()
-                .map(|(i, message)| MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind: polylogue_model::IdKind::Native,
-                    offset: i as u64,
-                    end: i as u64 + 1,
-                    message,
-                    attributes: Default::default(),
-                })
-                .collect();
-            let output = Output {
-                sessions: vec![s],
-                messages: rows,
-                links,
-                ..Output::default()
-            };
-            let mut batch = step(&input, "claude-code", &path, output, 0, records);
-            // The synthetic input's bytes are determined by its record count.
-            let (new_blob, file) = source_bytes
-                .entry(records)
-                .or_insert_with(|| {
-                    let count = usize::try_from(records).expect("synthetic record count");
-                    let mut bytes = vec![b'r'; count];
-                    bytes.push(b'\n');
-                    self.archive
-                        .prepare_blob(&bytes)
-                        .expect("prepare source bytes")
-                })
-                .clone();
-            let parse = std::mem::take(&mut batch.parse);
-            let mut raw = batch.clone();
-            batch.parse = parse;
-            raw.new_blob = Some(new_blob);
-            stores.push(crate::staging::PreparedBatch {
-                batch: raw,
-                files: file.into_iter().collect(),
-            });
-            parses.push(batch);
-        }
-        let stored = self
-            .writer
-            .store_group(stores)
-            .expect("commit source bytes");
-        for (result, mut batch) in stored.into_iter().zip(parses) {
-            let stored = result.expect("store one input").stored;
-            assert_eq!(stored.length, batch.length);
-            batch.change = crate::Change::Reparse {
-                chain: stored.chain,
-            };
-            batch.observation = None;
-            self.positions.insert(batch.input.id.clone(), stored.length);
-            self.writer.send(batch).expect("send the parse");
-        }
-        let report = self.writer.flush().expect("flush");
-        assert!(report.errors.is_empty(), "{report:?}");
+            let records = output.messages.len() as u64;
+            step(&input, "claude-code", &path, output, 0, records)
+        });
+        self.commit_inputs(batches, true);
     }
 
     /// The last written input's next byte offset.
@@ -607,8 +554,6 @@ impl WriterArchive {
         derive: bool,
     ) {
         let start = self.positions.get(input).copied().unwrap_or(0);
-        let mut bytes = vec![b'r'; usize::try_from(records).expect("synthetic record count")];
-        bytes.push(b'\n');
         let mut batch = step(input, format, path, output, start, records);
         let mid_parse = std::mem::take(&mut self.mid_parse);
         for parsed in &mut batch.parse {
@@ -616,23 +561,64 @@ impl WriterArchive {
             parsed.order_from = snapshot_from;
             parsed.at_end &= !mid_parse;
         }
-        let parse = std::mem::take(&mut batch.parse);
-        let raw = batch.clone();
-        batch.parse = parse;
-        let prepared = self
-            .archive
-            .prepare_bytes(&bytes[..])
-            .expect("prepare source bytes");
+        self.commit_inputs([batch], derive);
+    }
+
+    /// Commit the source group before sending any of its parses. Each input
+    /// keeps its own chain and can be appended to or reparsed afterwards.
+    fn commit_inputs(&mut self, batches: impl IntoIterator<Item = Batch>, derive: bool) {
+        let mut stores = Vec::new();
+        let mut parses = Vec::new();
+        let mut source_bytes = std::collections::BTreeMap::new();
+        for mut batch in batches {
+            if matches!(batch.change, crate::Change::First) {
+                assert!(
+                    self.positions.insert(batch.input.id.clone(), 0).is_none(),
+                    "expected a new input"
+                );
+            }
+            let records = batch.parse[0].counts.records;
+            let (blob, file) = source_bytes
+                .entry(records)
+                .or_insert_with(|| {
+                    let count = usize::try_from(records).expect("synthetic record count");
+                    let mut bytes = vec![b'r'; count];
+                    bytes.push(b'\n');
+                    self.archive
+                        .prepare_blob(&bytes)
+                        .expect("prepare source bytes")
+                })
+                .clone();
+            let parse = std::mem::take(&mut batch.parse);
+            let mut raw = batch.clone();
+            batch.parse = parse;
+            raw.new_blob = Some(blob);
+            stores.push(crate::staging::PreparedBatch {
+                batch: raw,
+                files: file.into_iter().collect(),
+            });
+            parses.push(batch);
+        }
         let stored = self
             .writer
-            .store_bytes(prepared, raw)
+            .store_group(stores)
             .expect("commit source bytes");
-        assert_eq!(stored.length, batch.length);
-        batch.change = crate::Change::Reparse {
-            chain: stored.chain,
-        };
-        batch.observation = None;
-        self.writer.send(batch).expect("send the parse");
+        assert_eq!(stored.len(), parses.len());
+        for (result, mut batch) in stored.into_iter().zip(parses) {
+            let stored = result.expect("store one input").stored;
+            assert_eq!(stored.length, batch.length);
+            let path = batch.observation.take().expect("source observation").path;
+            self.offset = stored.length;
+            self.positions.insert(batch.input.id.clone(), stored.length);
+            self.chains.insert(
+                batch.input.id.clone(),
+                (stored.chain, batch.input.format.clone(), path),
+            );
+            batch.change = crate::Change::Reparse {
+                chain: stored.chain,
+            };
+            self.writer.send(batch).expect("send the parse");
+        }
         let report = if derive {
             self.writer.flush()
         } else {
@@ -640,10 +626,6 @@ impl WriterArchive {
         }
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
-        self.offset = stored.length;
-        self.positions.insert(input.into(), stored.length);
-        self.chains
-            .insert(input.into(), (stored.chain, format.into(), path.into()));
     }
 
     /// Parses the whole stored chain of `input` again into `s` and
@@ -661,22 +643,9 @@ impl WriterArchive {
     }
 
     fn reparse_rows(&mut self, input: &str, s: Session, messages: Vec<Message>, derive: bool) {
-        let rows = messages
-            .into_iter()
-            .enumerate()
-            .map(|(i, message)| MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: polylogue_model::IdKind::Native,
-                offset: i as u64,
-                end: i as u64 + 1,
-                message,
-                attributes: Default::default(),
-            })
-            .collect();
         let output = Output {
             sessions: vec![s],
-            messages: rows,
+            messages: message_rows(messages, 0),
             links: std::mem::take(&mut self.links),
             events: std::mem::take(&mut self.events)
                 .into_iter()
