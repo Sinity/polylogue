@@ -566,6 +566,69 @@ fn joint_export_lends_fields_without_changing_the_source_record() {
 }
 
 #[test]
+fn joint_export_credits_each_field_to_its_stated_conversation() {
+    let reading = |model_from_branch: bool| {
+        let mut branch = joint_claim("branch", 30, None);
+        let mut sibling = joint_claim("sibling", 60, None);
+        let (model, usage) = if model_from_branch {
+            (&mut branch, &mut sibling)
+        } else {
+            (&mut sibling, &mut branch)
+        };
+        model.message.model = Some("fixture-model".into());
+        usage.message.usage.output = Some(17);
+        let mut source = joint_export(vec![
+            joint_claim("original", 10, Some("answer")),
+            branch,
+            sibling,
+        ]);
+        source.parse[0].output.sessions.push(Session::new(
+            SessionId::parse("chatgpt:sibling").unwrap(),
+            SessionKind::Main,
+        ));
+        source
+    };
+    let w = test_archive();
+    w.store_reading(reading(true), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let credits = |reader: &crate::Reader<'_>| {
+        reader
+            .query(
+                "SELECT r.field_group,p.session_id,p.source_start
+             FROM message_route r JOIN message_parse p
+               USING(input_pk,chain,message_id,session_id)
+             JOIN message m ON m.pk=r.message_pk
+             WHERE m.id='chatgpt:shared' AND m.model='fixture-model' AND m.output_tokens=17
+             ORDER BY r.field_group",
+                &[],
+            )
+            .unwrap()
+    };
+    record_row_writes(&w);
+    let pinned = pool.reader().unwrap();
+    let branch = json!({"field_group":"model","session_id":"chatgpt:branch","source_start":30});
+    let sibling = json!({"field_group":"usage","session_id":"chatgpt:sibling","source_start":60});
+    assert_eq!(credits(&pinned), [branch.clone(), sibling.clone()]);
+    // Only the credits change. Neither the shown values nor their input and chain change.
+    replace(&w, reading(false));
+    assert_eq!(
+        credits(&pool.reader().unwrap()),
+        [
+            json!({"field_group":"model","session_id":"chatgpt:sibling","source_start":60}),
+            json!({"field_group":"usage","session_id":"chatgpt:branch","source_start":30}),
+        ]
+    );
+    assert_eq!(credits(&pinned), [branch, sibling]);
+    let writes = row_writes(&w);
+    assert!(
+        !writes.iter().any(|write| write.contains(" block ")),
+        "{writes:?}"
+    );
+}
+
+#[test]
 fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
     use polylogue_model::bundle::ShownBlocks;
     let mut full = joint_claim("original", 10, Some("first")).message;

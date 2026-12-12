@@ -3023,9 +3023,9 @@ impl<'c> CompositionWork<'_, 'c> {
             self.compose_dependents(pk, id, session_pk)?;
             return Ok((pk, session));
         };
-        let mut routes: Vec<(String, i64, i64)> = groups
+        let mut routes: Vec<_> = groups
             .iter()
-            .map(|(group, source)| (group.as_str().to_owned(), source.input_pk, source.chain))
+            .map(|(group, source)| (group.as_str().to_owned(), source.key()))
             .collect();
         routes.sort();
         let message = &value.message;
@@ -3067,23 +3067,33 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
+        let mut stored_routes = Vec::new();
         let (pk, rows_kept) = match row {
             Some(row) => {
                 let pk = row.pk;
                 let before = self.stored_message_columns(pk)?;
-                let stored_routes = tx
+                stored_routes = tx
                     .prepare_cached(
-                        "SELECT field_group,input_pk,chain FROM message_route
+                        "SELECT field_group,input_pk,chain,message_id,session_id FROM message_route
                          WHERE message_pk=?1 ORDER BY field_group",
                     )?
-                    .query_map([pk], |row| <(String, i64, i64)>::try_from(row))?
+                    .query_map([pk], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            StatementKey {
+                                input_pk: row.get(1)?,
+                                chain: row.get(2)?,
+                                id: row.get(3)?,
+                                stated_session: row.get(4)?,
+                            },
+                        ))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 self.context.changes.message(tx, pk)?;
                 if before[..CONTENT_COLUMNS] == new_row[..CONTENT_COLUMNS]
-                    && stored_routes == routes
                     && self.shows_blocks(pk, &blocks)?
                 {
-                    // The block, call and route rows stay. The same blocks
+                    // The block and call rows stay. The same blocks
                     // may be stored elsewhere (another statement of the
                     // content): they name it there.
                     self.move_blocks(pk, &value.pieces)?;
@@ -3094,8 +3104,6 @@ impl<'c> CompositionWork<'_, 'c> {
                 } else {
                     self.clear_blocks(pk)?;
                     self.update_message(&UPDATE_MESSAGE, pk, &new_row)?;
-                    tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
-                        .execute([pk])?;
                     if row.session_pk != session_pk {
                         self.context.changes.session(row.session_pk);
                     }
@@ -3147,13 +3155,23 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         };
         self.compose_dependents(pk, id, session_pk)?;
-        if !rows_kept {
-            for (group, input, chain) in &routes {
-                tx.prepare_cached(
-                    "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
-                )?
-                .execute(params![pk, group, input, chain])?;
+        // Two claims in a joint export can exchange field credit without
+        // changing any displayed value or block.
+        let credits_changed = stored_routes != routes;
+        if credits_changed {
+            if !stored_routes.is_empty() {
+                tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
+                    .execute([pk])?;
             }
+            for (group, source) in &routes {
+                tx.prepare_cached(
+                    "INSERT INTO message_route(message_pk,field_group,input_pk,chain,message_id,session_id)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                )?
+                .execute(params![pk, group, source.input_pk, source.chain, source.id, source.stated_session])?;
+            }
+        }
+        if !rows_kept || credits_changed {
             self.written += 1;
         }
         Ok((pk, session))

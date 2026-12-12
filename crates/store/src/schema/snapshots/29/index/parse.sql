@@ -648,6 +648,8 @@ CREATE TABLE message_route (
   field_group       TEXT NOT NULL,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
+  message_id        TEXT NOT NULL,           -- as stated, before alias resolution
+  session_id        TEXT NOT NULL,           -- conversation within the chain
   PRIMARY KEY (message_pk, field_group)
 ) STRICT, WITHOUT ROWID;
 
