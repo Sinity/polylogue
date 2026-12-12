@@ -126,6 +126,14 @@ const ON_ROW: &str =
 
 use StatementKind::{Computed, PartOf, ReadAsStated};
 
+const CALL_OUTCOMES: ChainTable = statements(
+    "background_outcome",
+    StatementKind::CallOutcome,
+    &["t.session_id"],
+    Some("t.call_id"),
+    true,
+);
+
 /// Every table of chain rows.
 pub(crate) const TABLES: &[ChainTable] = &[
     statements(
@@ -182,13 +190,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.document_id"),
         true,
     ),
-    statements(
-        "background_outcome",
-        StatementKind::CallOutcome,
-        &["t.session_id"],
-        Some("t.call_id"),
-        true,
-    ),
+    CALL_OUTCOMES,
     statements(
         "shared_prefix",
         StatementKind::CopiedPrefix,
@@ -295,7 +297,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
 /// The statements whose change is being followed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Scope {
-    /// Which of the input's chains is the most recent has changed.
+    /// Every chain of the input, for changes to facts shared across chains.
     Input(i64),
     /// The chain's parse is being replaced. Its messages and events are
     /// compared with the new parse's as they arrive, and those not stated
@@ -334,7 +336,7 @@ impl ChainTable {
     fn row_keys(&self, scope: Scope) -> String {
         format!(
             "SELECT {}, {} FROM {} t WHERE {}",
-            self.item.expect("a message or event ID"),
+            self.item.expect("a statement's item"),
             self.sessions[0],
             self.table,
             self.in_scope(scope)
@@ -525,6 +527,20 @@ impl Restated {
 }
 
 impl Scope {
+    /// Schedule pairing for the calls whose outcome statements are in this scope.
+    pub(super) fn affect_call_outcomes(
+        self,
+        tx: &Connection,
+        touched: &mut ChangedNames,
+    ) -> Result<()> {
+        let (input, chain) = self.key();
+        let mut query = tx.prepare_cached(&CALL_OUTCOMES.row_keys(self))?;
+        for pair in query.query_map(params![input, chain], |row| Ok((row.get(1)?, row.get(0)?)))? {
+            touched.calls.insert(pair?);
+        }
+        Ok(())
+    }
+
     /// Mark existing statements before they change. A replacement's writes
     /// name their new keys in the ordinary append path. Its old keys are
     /// needed here even if nothing in the new parse mentions them.
@@ -570,13 +586,7 @@ impl Scope {
                         }
                     }
                 }
-                StatementKind::CallOutcome => {
-                    for (call, session) in items()? {
-                        if let (Some(call), Some(session)) = (text(call), text(session)) {
-                            touched.calls.insert((session, call));
-                        }
-                    }
-                }
+                StatementKind::CallOutcome => self.affect_call_outcomes(tx, touched)?,
                 StatementKind::Event => {
                     for (event, session) in items()? {
                         if session == Value::Null

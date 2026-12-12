@@ -5,6 +5,7 @@
 //! when it ends ([`Pending::finish`]).
 
 use super::parses::{self, ChangedNames};
+use super::statements::Scope;
 use super::*;
 use crate::change_summary::ChangeSummary;
 use polylogue_model::chain::ChainState;
@@ -51,20 +52,23 @@ pub(crate) fn write_append(
     if !crate::wire_shapes::admit_export(tx, &b.input.id, chain, b.length, p)? {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
     }
-    let known: Option<(i64, bool)> = tx
-        .prepare_cached(
-            "SELECT pk, origin IS NOT ?2 OR route IS NOT ?3 FROM input_key WHERE id=?1",
-        )?
+    let known: Option<(i64, bool, bool)> = tx
+        .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
             params![b.input.id, b.input.format, b.input.route.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     let (input_pk, previous) = match known {
-        Some((pk, changed)) => {
-            if changed {
+        Some((pk, origin_changed, route_changed)) => {
+            if origin_changed || route_changed {
                 tx.prepare_cached("UPDATE input_key SET origin=?2,route=?3 WHERE pk=?1")?
                     .execute(params![pk, b.input.format, b.input.route.as_str()])?;
+            }
+            // Background outcomes take their rank from this input's route
+            // even when the chain being written states no outcome.
+            if route_changed {
+                Scope::Input(pk).affect_call_outcomes(tx, touched)?;
             }
             (pk, crate::parse_state::state(tx, pk, chain)?)
         }

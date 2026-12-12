@@ -954,6 +954,62 @@ fn a_file_saved_back_to_earlier_contents_gives_its_calls_their_earlier_outcome()
     );
 }
 
+#[test]
+fn an_inputs_route_change_reselects_a_background_outcome_on_another_chain() {
+    let reports = |failed| Part {
+        outcomes: vec![outcome("t0", false, failed)],
+        ..Part::default()
+    };
+    let empty_chain = |route| reading("report", route, "s", false, 0, &Part::default());
+    let build = |route| {
+        let w = test_archive();
+        for (name, route, part) in [
+            (
+                "call",
+                Route::Live,
+                stating(vec![turn("t0", Some(1_000), Body::Call)]),
+            ),
+            ("rival", Route::Capture, reports(true)),
+            ("report", route, reports(false)),
+        ] {
+            w.store_reading(
+                reading(name, route, "s", false, 0, &part),
+                Some(&bytes(name, 0)),
+            )
+            .unwrap();
+        }
+        let mut sibling = empty_chain(route);
+        sibling.change = Change::Rewritten;
+        let stored = w
+            .store_reading(sibling, Some(&bytes("sibling", 0)))
+            .unwrap();
+        assert_eq!(stored.chain, 2);
+        flushed(&w);
+        (w, stored.chain)
+    };
+    let (incremental, sibling) = build(Route::Live);
+    assert_eq!(
+        query(&incremental, &calls()),
+        [json!({"call_id": "s~t0:code1", "outcome": "ok", "outcome_reason": null})]
+    );
+
+    // Only the sibling's empty parse arrives with the corrected route.
+    // Its older chain still reports the call and competes with the capture.
+    let mut replay = empty_chain(Route::Recorded);
+    replay.change = Change::Reparse { chain: sibling };
+    replay.observation = None;
+    incremental.store_reading(replay, None).unwrap();
+    super::super::recompute::settled(&incremental);
+
+    let (rebuilt, _) = build(Route::Recorded);
+    super::super::recompute::settled(&rebuilt);
+    assert_eq!(
+        query(&rebuilt, &calls()),
+        [json!({"call_id": "s~t0:code1", "outcome": "error", "outcome_reason": null})]
+    );
+    assert_eq!(differences(&rebuilt, &incremental), "");
+}
+
 /// A session's message makes a call the tool named; a copy's input reports
 /// its outcome; a third input records the copy as the session's alias.
 fn a_call_whose_outcome_a_copy_reports(claimed_twice: bool) -> World {
