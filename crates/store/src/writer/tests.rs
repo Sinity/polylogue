@@ -5,6 +5,7 @@ use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
 };
+use std::sync::mpsc::TryRecvError;
 
 impl WriterSender {
     /// Replaces one chain's parsed rows in one index transaction and waits
