@@ -221,6 +221,7 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
     let old = archive.index_db().canonicalize().unwrap();
     let serving = crate::ReadPool::open(&archive).unwrap();
     let served = serving.reader().unwrap();
+    let delivery = served.scope_token();
     let observer = crate::ReadPool::observe(archive.paths()).unwrap();
     let started = observer.reader().unwrap();
     let before = started.read_position().unwrap();
@@ -252,8 +253,9 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
         served.read_position(),
         Err(crate::StoreError::Stopped)
     ));
+    assert!(matches!(serving.reader(), Err(crate::StoreError::Stopped)));
     assert!(matches!(
-        serving.reader(),
+        delivery.check(),
         Err(crate::StoreError::ScopeChanged)
     ));
     drop(served);
