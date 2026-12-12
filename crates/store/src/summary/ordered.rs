@@ -92,8 +92,8 @@ impl EndStates {
             .max_by(|a, b| a.after.cmp(&b.after))
     }
 
-    /// Candidates share the cache bound with published states. A concurrent
-    /// fold may replace or evict one before its write commits.
+    /// Candidates share the cache bound with published states. Other folds
+    /// can evict a candidate before its write commits.
     fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) -> u64 {
         self.next_candidate += 1;
         let candidate = self.next_candidate;

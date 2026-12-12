@@ -30,9 +30,11 @@ use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::Catalog;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 
 mod active_path;
+pub(crate) mod admission;
 pub(crate) mod ask;
 pub(crate) mod cost;
 pub(crate) mod counts;
@@ -388,6 +390,7 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
         &mut |write| apply(index, &write, &versions),
         &|| false,
         true,
+        &mut || Ok(()),
     )
 }
 
@@ -399,6 +402,8 @@ pub(crate) struct Pass<'a> {
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
     fold_workers: Option<parallel::FoldWorkers>,
+    admission: Option<Arc<admission::Admission>>,
+    work_kib: u64,
 }
 
 /// Marks every session pending when the owner's summary versions have moved.
@@ -451,6 +456,7 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
 impl<'a> Pass<'a> {
     pub(crate) fn for_archive(archive: &'a crate::Archive) -> Self {
         Self::new(archive.price_catalog(), &archive.state.prices.versions)
+            .with_work_kib(archive.memory_budget().summary_work_kib())
     }
 
     pub(crate) fn new(catalog: &'a Catalog, versions: &'a Versions) -> Self {
@@ -459,7 +465,19 @@ impl<'a> Pass<'a> {
             versions,
             end_states: None,
             fold_workers: None,
+            admission: None,
+            work_kib: crate::archive::MemoryBudget::default().summary_work_kib(),
         }
+    }
+
+    pub(crate) fn with_work_kib(mut self, work_kib: u64) -> Self {
+        self.work_kib = work_kib;
+        self
+    }
+
+    pub(crate) fn with_admission(mut self, admission: Arc<admission::Admission>) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     pub(crate) fn with_fold_workers(mut self, workers: Option<parallel::FoldWorkers>) -> Self {
@@ -490,6 +508,7 @@ impl<'a> Pass<'a> {
         write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
         waiting: bool,
+        between_batches: &mut dyn FnMut() -> Result<()>,
     ) -> Result<u64> {
         let mut done = 0;
         let mut progress = Progress {
@@ -502,8 +521,13 @@ impl<'a> Pass<'a> {
             },
             whole: FromStartCount::default(),
         };
-        while let Some(n) = self.round(read, write, &mut progress, stopping)? {
-            done += n;
+        between_batches()?;
+        while let Some(mut pending) = self.next_page(read, &mut progress)? {
+            while !pending.is_empty() {
+                let batch = self.admit_batch(read, &mut pending, waiting, stopping)?;
+                done += self.compute(read, write, batch, stopping, &mut progress.whole)?;
+                between_batches()?;
+            }
         }
         let whole = progress.whole;
         if whole.sessions > 0 {
@@ -525,6 +549,7 @@ impl<'a> Pass<'a> {
         write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
         asked: Vec<ask::SummaryRequest>,
+        mut defer: Option<&mut dyn FnMut(Vec<ask::SummaryRequest>)>,
     ) -> Result<()> {
         let mut positions = std::collections::HashMap::new();
         let mut sessions: Vec<(polylogue_model::SessionId, Vec<ask::SummaryRequest>)> = Vec::new();
@@ -537,25 +562,40 @@ impl<'a> Pass<'a> {
             sessions[*position].1.push(request);
         }
         let mut first_error = None;
-        for (session, requests) in sessions {
+        for (session, mut requests) in sessions {
             if !requests.iter().any(ask::SummaryRequest::is_waited_for) {
                 continue;
             }
             let result: Result<bool> = (|| {
-                let pk: Option<i64> = read.scalar_optional(
+                let snapshot = read.unchecked_transaction()?;
+                let pk: Option<i64> = snapshot.scalar_optional(
                     "SELECT s.pk FROM session s JOIN summary_pending d ON d.session_pk=s.pk WHERE s.id=?1",
                     [session.to_string()],
                 )?;
-                if let Some(pk) = pk {
-                    self.compute(
-                        read,
-                        write,
-                        vec![pk],
-                        stopping,
-                        &mut FromStartCount::default(),
-                    )?;
+                let Some(pk) = pk else { return Ok(false) };
+                let claim = if let Some(admission) = &self.admission {
+                    let Some(claim) = admission.claim(pk, &mut requests) else {
+                        return Ok(true);
+                    };
+                    Some(claim)
+                } else {
+                    None
+                };
+                let Some(prepared) = Prepared::read(&snapshot, pk, self.work_kib)? else {
+                    return Ok(false);
+                };
+                drop(snapshot);
+                if prepared.kib > self.work_kib
+                    && let Some(defer) = defer.as_deref_mut()
+                {
+                    drop(claim);
+                    defer(std::mem::take(&mut requests));
+                    return Ok(true);
                 }
-                Ok(pk.is_some())
+                let mut batch = Batch::default();
+                batch.push(prepared, claim);
+                self.compute(read, write, batch, stopping, &mut FromStartCount::default())?;
+                Ok(true)
             })();
             for request in requests {
                 request.answer(match &result {
@@ -571,15 +611,12 @@ impl<'a> Pass<'a> {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Computes the next due sessions below `progress.below` through both steps;
-    /// `None` when none are left.
-    fn round(
+    /// Finds the next page of due sessions, before admitting any of them.
+    fn next_page(
         &self,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Applied>,
         progress: &mut Progress,
-        stopping: &dyn Fn() -> bool,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<VecDeque<i64>>> {
         // Newest activity first, so the sessions a person is working in now
         // are summarized before old ones a catch-up reached.
         let page: Vec<(i64, i64)> = read
@@ -603,9 +640,56 @@ impl<'a> Pass<'a> {
             return Ok(None);
         };
         progress.below = (at, last);
-        let pending = page.into_iter().map(|(pk, _)| pk).collect();
-        self.compute(read, write, pending, stopping, &mut progress.whole)
-            .map(Some)
+        Ok(Some(page.into_iter().map(|(pk, _)| pk).collect()))
+    }
+
+    /// Reserve each session before either step can materialize its results.
+    /// Work over the allowance takes a batch by itself.
+    fn admit_batch(
+        &self,
+        read: &Connection,
+        pending: &mut VecDeque<i64>,
+        waiting: bool,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<Batch> {
+        let mut batch = Batch::default();
+        while let Some(&pk) = pending.front() {
+            if stopping() {
+                return Err(StoreError::WriterGone);
+            }
+            let snapshot = read.unchecked_transaction()?;
+            let prepared = Prepared::read(&snapshot, pk, self.work_kib)?;
+            drop(snapshot);
+            let Some(prepared) = prepared else {
+                pending.pop_front();
+                continue;
+            };
+            if batch.kib > 0 && batch.kib + prepared.kib > self.work_kib {
+                break;
+            }
+            let claim = if let Some(admission) = &self.admission {
+                match admission.claim(pk, &mut Vec::new()) {
+                    Some(claim) => Some(claim),
+                    None if waiting && batch.kib > 0 => break,
+                    None if waiting => {
+                        admission.wait(pk);
+                        continue;
+                    }
+                    None => {
+                        pending.pop_front();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            pending.pop_front();
+            batch.push(prepared, claim);
+            if batch.kib >= self.work_kib {
+                break;
+            }
+        }
+        Ok(batch)
     }
 
     /// Computes `due` through both steps; returns the sessions applied.
@@ -613,7 +697,7 @@ impl<'a> Pass<'a> {
         &self,
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Applied>,
-        pending: Vec<i64>,
+        batch: Batch,
         stopping: &dyn Fn() -> bool,
         whole: &mut FromStartCount,
     ) -> Result<u64> {
@@ -622,7 +706,12 @@ impl<'a> Pass<'a> {
         let mut first = Vec::new();
         // Sessions gone since they were marked: their marks are cleared.
         let mut second = Vec::new();
-        for pk in pending {
+        for Prepared {
+            pk,
+            token: estimated,
+            ..
+        } in batch.sessions
+        {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
@@ -631,6 +720,10 @@ impl<'a> Pass<'a> {
             let Some((token, pending)) = Token::read(snapshot, pk)? else {
                 continue;
             };
+            if token != estimated {
+                // A different cut can have grown past its reservation.
+                continue;
+            }
             if token.changed.is_none() {
                 second.push(SessionWrite {
                     pk,
@@ -768,6 +861,7 @@ impl<'a> Pass<'a> {
         if !first.is_empty() {
             let applied = write(Write {
                 sessions: first,
+                claims: Vec::new(),
                 finish: false,
             })?;
             let mut accepted = applied.accepted.into_iter();
@@ -782,21 +876,22 @@ impl<'a> Pass<'a> {
         }
         let folds = taken.into_iter();
         if let Some(workers) = &self.fold_workers
-            && folds.size_hint().1.is_some_and(|n| n > 1)
+            && folds.len() > 1
         {
-            return workers.finish(self, read, write, stopping, whole, folds, second);
-        }
-        for fold in folds {
-            if stopping() {
-                return Err(crate::StoreError::WriterGone);
+            workers.finish(self, read, stopping, whole, folds, &mut second)?;
+        } else {
+            for fold in folds {
+                if stopping() {
+                    return Err(StoreError::WriterGone);
+                }
+                finish_fold(
+                    fold.run(read, self.end_states.as_deref())?,
+                    whole,
+                    &mut second,
+                );
             }
-            finish_fold(
-                fold.run(read, self.end_states.as_deref())?,
-                whole,
-                &mut second,
-            );
         }
-        write_folds(write, &mut second)
+        write_folds(write, second, batch.claims)
     }
 
     /// Each session is read in a pinned snapshot.
@@ -858,6 +953,38 @@ impl<'a> Pass<'a> {
             })
             .collect();
         Ok((stale, folds_moved, lines_moved))
+    }
+}
+
+/// The memory charge and the cut it covers.
+struct Prepared {
+    pk: i64,
+    token: Token,
+    kib: u64,
+}
+
+impl Prepared {
+    fn read(snapshot: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
+        let Some((token, _)) = Token::read(snapshot, pk)? else {
+            return Ok(None);
+        };
+        let kib = admission::estimate_kib(snapshot, pk, work_kib)?;
+        Ok(Some(Self { pk, token, kib }))
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    kib: u64,
+    sessions: Vec<Prepared>,
+    claims: Vec<admission::Claim>,
+}
+
+impl Batch {
+    fn push(&mut self, prepared: Prepared, claim: Option<admission::Claim>) {
+        self.kib += prepared.kib;
+        self.sessions.push(prepared);
+        self.claims.extend(claim);
     }
 }
 
@@ -1000,13 +1127,15 @@ fn finish_fold(
 
 fn write_folds(
     write: &mut dyn FnMut(Write) -> Result<Applied>,
-    output: &mut Vec<SessionWrite>,
+    output: Vec<SessionWrite>,
+    claims: Vec<admission::Claim>,
 ) -> Result<u64> {
     if output.is_empty() {
         return Ok(0);
     }
     let applied = write(Write {
-        sessions: std::mem::take(output),
+        sessions: output,
+        claims,
         finish: true,
     })?;
     Ok(applied.accepted.into_iter().filter(|ok| *ok).count() as u64)
@@ -1101,11 +1230,16 @@ impl Token {
 /// to apply ([`apply`]).
 pub(crate) struct Write {
     sessions: Vec<SessionWrite>,
+    pub(crate) claims: Vec<admission::Claim>,
     /// The round's last step: an applied session's mark is cleared.
     finish: bool,
 }
 
 impl Write {
+    pub(crate) fn is_waited_for(&self) -> bool {
+        self.claims.iter().any(admission::Claim::is_waited_for)
+    }
+
     /// The fold reads this step's marks from a separate connection.
     pub(crate) fn precedes_folds(&self) -> bool {
         !self.finish

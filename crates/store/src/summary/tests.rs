@@ -73,6 +73,7 @@ fn rename_command_and_fold(interrupt: bool) {
         },
         &|| false,
         true,
+        &mut || Ok(()),
     );
     assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
     assert_eq!(

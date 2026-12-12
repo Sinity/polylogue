@@ -89,6 +89,7 @@ fn summaries(w: &TestArchive, waiting: bool) -> u64 {
             &mut |write| write_summary(&sender, write),
             &|| false,
             waiting,
+            &mut || Ok(()),
         )
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
@@ -218,9 +219,23 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     let w = test_archive();
     let sender = w.writer.sender();
     let pause = sender.pause_summary_for_test();
-    opening(&w, 4);
+    w.store_reading(
+        batch(
+            "blocker",
+            Route::Live,
+            0,
+            vec![row(
+                0,
+                text_message("blocked", "blocker", Role::Assistant, "other work", None),
+            )],
+            &["blocker"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
     pause.wait().unwrap();
-    assert_eq!(summaries(&w, true), 1);
+    opening(&w, 4);
+    assert_eq!(summaries(&w, true), 2);
 
     background(&w, hooks("old-hook", [0]));
     assert!(waiting_since(&w).is_some());

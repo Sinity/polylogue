@@ -350,9 +350,18 @@ pub fn many_sessions(
 
 impl WriterArchive {
     pub fn new() -> Self {
+        Self::with_memory_budget(crate::archive::MemoryBudget::default())
+    }
+
+    pub(crate) fn with_memory_budget(budget: crate::archive::MemoryBudget) -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
-        Self::open(dir, &root, polylogue_model::Catalog::builtin_shared())
+        Self::open(
+            dir,
+            &root,
+            polylogue_model::Catalog::builtin_shared(),
+            budget,
+        )
     }
 
     /// An archive at `root`, for a test that serves it once this value is
@@ -362,6 +371,7 @@ impl WriterArchive {
             tempfile::tempdir().expect("temporary directory"),
             root,
             polylogue_model::Catalog::builtin_shared(),
+            crate::archive::MemoryBudget::default(),
         )
     }
 
@@ -374,6 +384,7 @@ impl WriterArchive {
             tempfile::tempdir().expect("temporary directory"),
             root,
             catalog,
+            crate::archive::MemoryBudget::default(),
         )
     }
 
@@ -381,11 +392,13 @@ impl WriterArchive {
         dir: tempfile::TempDir,
         root: &std::path::Path,
         catalog: std::sync::Arc<polylogue_model::Catalog>,
+        budget: crate::archive::MemoryBudget,
     ) -> Self {
         let (archive, lock, _) = Archive::open_with_prepared_index(root, None, catalog, |_| {})
             .expect("open the archive");
         // The archive's open created its empty index; the writer catches up
         // into it as the daemon's does.
+        let archive = archive.with_memory_budget(budget);
         let writer = Writer::start(&archive).expect("start the writer");
         Self {
             _dir: dir,

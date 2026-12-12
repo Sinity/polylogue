@@ -3,10 +3,11 @@
 //! values there, and sends each step's values to the writer, which only
 //! applies them ([`crate::summary::apply`]). Parse batches and user writes
 //! are served while a derivation computes. A reader waiting for one due
-//! session's summary asks a separate worker ([`crate::summary::ask`]).
-//! Both use the same fold and publish through the index writer.
+//! session's summary can use a separate worker ([`crate::summary::ask`]).
+//! Both use the same admission and fold and publish through the index writer.
 
 use super::*;
+use crate::summary::{admission::Admission, ask::SummaryRequest};
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
@@ -44,6 +45,8 @@ pub(super) enum SummaryWaiter {
     Flush(SyncSender<Result<WriteReport>>, Box<WriteReport>),
     /// A background pass, requested without waiting for its values.
     Nobody,
+    /// A requested session too large for the foreground allowance.
+    Requested,
 }
 
 /// The summary thread's handle. Dropping it stops the thread: a computation
@@ -67,11 +70,18 @@ impl SummaryThread {
         cache_mib: i64,
     ) -> Result<Self> {
         let (requests, rx) = channel::<SummaryWaiter>();
-        let (requested, asks) = channel::<crate::summary::ask::SummaryRequest>();
+        let (requested, asks) = channel::<SummaryRequest>();
+        let (oversized, large_requests) = channel::<Vec<SummaryRequest>>();
+        let wake_background = requests.clone();
+        let admission = Arc::new(Admission::default());
+        let work_kib = queue.location.memory_budget().summary_work_kib();
+        let foreground_kib = (work_kib / 8).max(1);
         let interrupt = Arc::new(Mutex::new(Vec::new()));
         let end_states = Arc::default();
-        let worker = |cache_mib| Worker {
+        let worker = |cache_mib, work_kib| Worker {
             cache_mib,
+            work_kib,
+            admission: Arc::clone(&admission),
             files: Arc::clone(&files),
             queue: Arc::clone(&queue),
             stopping: stopping.clone(),
@@ -82,8 +92,11 @@ impl SummaryThread {
         };
         // Both lanes share the previous cache allowance, apart from the
         // minimum page cache when the allowance is already at its floor.
-        let mut foreground = worker((cache_mib / 4).max(1));
-        let mut background = worker((cache_mib - foreground.cache_mib).max(1));
+        let mut foreground = worker((cache_mib / 4).max(1), foreground_kib);
+        let mut background = worker(
+            (cache_mib - foreground.cache_mib).max(1),
+            work_kib.saturating_sub(foreground_kib).max(1),
+        );
         let mut thread = Self {
             requests: Some(requests),
             stopping,
@@ -96,14 +109,21 @@ impl SummaryThread {
         thread
             .handles
             .push(polylogue_model::spawn_named(THREAD, move || {
-                background.run(&rx)
+                background.run(&rx, &large_requests)
             })?);
         thread.handles.push(polylogue_model::spawn_named(
             "polylogue-summary-read",
             move || {
                 while let Ok(first) = asks.recv() {
                     let requests = std::iter::once(first).chain(asks.try_iter()).collect();
-                    foreground.answer(requests);
+                    foreground.answer(
+                        requests,
+                        Some(&mut |requests| {
+                            if oversized.send(requests).is_ok() {
+                                let _ = wake_background.send(SummaryWaiter::Requested);
+                            }
+                        }),
+                    );
                 }
             },
         )?);
@@ -133,7 +153,7 @@ impl SummaryThread {
                 ));
                 let _ = reply.send(Ok(*report));
             }
-            Some(SummaryWaiter::Nobody) | None => {}
+            Some(SummaryWaiter::Nobody | SummaryWaiter::Requested) | None => {}
         }
     }
 
@@ -161,6 +181,8 @@ impl Drop for SummaryThread {
 
 struct Worker {
     cache_mib: i64,
+    work_kib: u64,
+    admission: Arc<Admission>,
     files: Arc<IndexFiles>,
     queue: Arc<WriterQueue>,
     stopping: crate::cancellation::Cancellation,
@@ -201,7 +223,11 @@ impl BackgroundFailures {
 }
 
 impl Worker {
-    fn run(&mut self, requests: &Receiver<SummaryWaiter>) {
+    fn run(
+        &mut self,
+        requests: &Receiver<SummaryWaiter>,
+        large_requests: &Receiver<Vec<SummaryRequest>>,
+    ) {
         let mut waiting_left = false;
         loop {
             let next = if waiting_left {
@@ -215,13 +241,21 @@ impl Worker {
             };
             let Ok(first) = next else { break };
             let waiting: Vec<_> = std::iter::once(first).chain(requests.try_iter()).collect();
+            if waiting
+                .iter()
+                .all(|w| matches!(w, SummaryWaiter::Requested))
+            {
+                self.answer(large_requests.try_iter().flatten().collect(), None);
+                continue;
+            }
             // A caller that waits takes every due session; a pass after a
             // commit leaves sessions whose changes are still settling.
             let every = waiting
                 .iter()
                 .any(|w| matches!(w, SummaryWaiter::Summarize(_) | SummaryWaiter::Flush(..)));
-            let result =
-                crate::timing::time(crate::timing::TimedStage::Summarize, || self.pass(every));
+            let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
+                self.pass(every, large_requests)
+            });
             waiting_left = self
                 .conn
                 .as_ref()
@@ -246,6 +280,7 @@ impl Worker {
                         }
                         let _ = reply.send(Ok(*report));
                     }
+                    SummaryWaiter::Requested => {}
                     SummaryWaiter::Nobody => {
                         if let Err(e) = &result {
                             self.unreported
@@ -272,7 +307,11 @@ impl Worker {
     }
 
     /// Computes the sessions readers wait for.
-    fn answer(&mut self, asked: Vec<crate::summary::ask::SummaryRequest>) {
+    fn answer(
+        &mut self,
+        asked: Vec<SummaryRequest>,
+        defer: Option<&mut dyn FnMut(Vec<SummaryRequest>)>,
+    ) {
         if asked.is_empty() {
             return;
         }
@@ -283,8 +322,18 @@ impl Worker {
             }
             return;
         }
-        let pass = crate::summary::Pass::for_archive(&self.queue.location)
-            .with_end_states(Arc::clone(&self.end_states));
+        self.answer_opened(asked, defer);
+    }
+
+    fn answer_opened(
+        &self,
+        asked: Vec<SummaryRequest>,
+        defer: Option<&mut dyn FnMut(Vec<SummaryRequest>)>,
+    ) {
+        if asked.is_empty() {
+            return;
+        }
+        let pass = self.new_pass();
         let conn = self.conn.as_ref().expect("opened above");
         let _ = pass.answer(
             conn,
@@ -293,12 +342,19 @@ impl Worker {
                 self.queue
                     .dispatch
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
-                // A reader waits to read these.
                 self.publish(write, true)
             },
             &|| self.stopping.is_cancelled(),
             asked,
+            defer,
         );
+    }
+
+    fn new_pass(&self) -> crate::summary::Pass<'_> {
+        crate::summary::Pass::for_archive(&self.queue.location)
+            .with_work_kib(self.work_kib)
+            .with_admission(Arc::clone(&self.admission))
+            .with_end_states(Arc::clone(&self.end_states))
     }
 
     fn open(&mut self) -> Result<()> {
@@ -316,7 +372,7 @@ impl Worker {
         Ok(())
     }
 
-    fn pass(&mut self, every: bool) -> Result<u64> {
+    fn pass(&mut self, every: bool, large_requests: &Receiver<Vec<SummaryRequest>>) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
         let workers = self
@@ -333,7 +389,6 @@ impl Worker {
                     archive: self.queue.location.clone(),
                     path: self.files.path.clone(),
                     cache_mib: remote_cache / slots as i64,
-                    row_budget: self.queue.location.memory_budget().summary_work_rows(),
                     stop: self.stopping.clone(),
                 })
             });
@@ -343,9 +398,7 @@ impl Worker {
             self.cache_mib
         };
         conn.pragma_update(None, "cache_size", -(local_cache * 1024))?;
-        let pass = crate::summary::Pass::for_archive(&self.queue.location)
-            .with_end_states(Arc::clone(&self.end_states))
-            .with_fold_workers(workers);
+        let pass = self.new_pass().with_fold_workers(workers);
         let result = pass.run(
             conn,
             &mut |write| {
@@ -359,6 +412,10 @@ impl Worker {
             },
             &|| self.stopping.is_cancelled(),
             every,
+            &mut || {
+                self.answer_opened(large_requests.try_iter().flatten().collect(), None);
+                Ok(())
+            },
         );
         match result {
             Err(StoreError::Sqlite(error))

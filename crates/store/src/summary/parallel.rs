@@ -16,7 +16,6 @@ pub(crate) struct FoldWorkers {
     pub(crate) archive: Archive,
     pub(crate) path: PathBuf,
     pub(crate) cache_mib: i64,
-    pub(crate) row_budget: u64,
     pub(crate) stop: Cancellation,
 }
 
@@ -35,7 +34,6 @@ type FoldResult = Result<Option<(SessionWrite, u64)>>;
 struct Running {
     fold: Fold,
     result: Receiver<FoldResult>,
-    rows: u64,
 }
 
 impl Drop for Running {
@@ -46,12 +44,7 @@ impl Drop for Running {
 }
 
 impl FoldWorkers {
-    fn lend(
-        &self,
-        fold: &Fold,
-        rows: u64,
-        states: Option<Arc<Mutex<ordered::EndStates>>>,
-    ) -> Option<Running> {
+    fn lend(&self, fold: &Fold, states: Option<Arc<Mutex<ordered::EndStates>>>) -> Option<Running> {
         let (done, result) = channel();
         let archive = self.archive.clone();
         let path = self.path.clone();
@@ -79,123 +72,55 @@ impl FoldWorkers {
         (self.submit)(job).then(|| Running {
             fold: fold.clone(),
             result,
-            rows,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &self,
         pass: &Pass<'_>,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
         whole: &mut FromStartCount,
         folds: impl Iterator<Item = Fold>,
-        output: Vec<SessionWrite>,
-    ) -> Result<u64> {
-        let mut round = Round {
-            pass,
-            read,
-            write,
-            whole,
-            in_flight: VecDeque::new(),
-            output,
-            rows: 0,
-            done: 0,
-        };
+        output: &mut Vec<SessionWrite>,
+    ) -> Result<()> {
+        let mut in_flight = VecDeque::new();
         for fold in folds {
             if stopping() {
-                return Err(crate::StoreError::WriterGone);
+                return Err(StoreError::WriterGone);
             }
-            let rows = estimate_rows(read, fold.pk, self.row_budget)?;
-            if round.rows + rows > self.row_budget {
-                round.drain()?;
-            }
-            if rows > self.row_budget {
-                // A session that needs the whole allowance runs alone. Its
-                // output leaves before the next session starts.
-                round.fold_here(fold)?;
-                round.publish()?;
-                continue;
-            }
-            round.rows += rows;
-            if round.in_flight.len() < self.slots
-                && let Some(job) = self.lend(&fold, rows, pass.end_states.clone())
+            if in_flight.len() < self.slots
+                && let Some(job) = self.lend(&fold, pass.end_states.clone())
             {
-                round.in_flight.push_back(job);
+                in_flight.push_back(job);
             } else {
-                round.fold_here(fold)?;
-                round.collect()?;
+                finish_fold(fold.run(read, pass.end_states.as_deref())?, whole, output);
+                if let Some(running) = in_flight.pop_front() {
+                    finish_fold(
+                        running.finish(read, pass.end_states.as_deref())?,
+                        whole,
+                        output,
+                    );
+                }
             }
         }
-        round.drain()?;
-        Ok(round.done)
-    }
-}
-
-struct Round<'a, 'catalog> {
-    pass: &'a Pass<'catalog>,
-    read: &'a Connection,
-    write: &'a mut dyn FnMut(Write) -> Result<Applied>,
-    whole: &'a mut FromStartCount,
-    in_flight: VecDeque<Running>,
-    output: Vec<SessionWrite>,
-    rows: u64,
-    done: u64,
-}
-
-impl Round<'_, '_> {
-    fn publish(&mut self) -> Result<()> {
-        self.done += write_folds(self.write, &mut self.output)?;
-        // Completed outputs have left; reserve only what is still running.
-        self.rows = self.in_flight.iter().map(|job| job.rows).sum();
-        Ok(())
-    }
-
-    fn drain(&mut self) -> Result<()> {
-        while !self.in_flight.is_empty() {
-            self.collect()?;
-        }
-        self.publish()
-    }
-
-    fn collect(&mut self) -> Result<()> {
-        if let Some(running) = self.in_flight.pop_front() {
-            match running.result.recv() {
-                Ok(result) => finish_fold(result?, self.whole, &mut self.output),
-                // The parse pool may be replaced with queued jobs still in it.
-                Err(_) => self.fold_here(running.fold.clone())?,
-            }
+        for running in in_flight {
+            finish_fold(
+                running.finish(read, pass.end_states.as_deref())?,
+                whole,
+                output,
+            );
         }
         Ok(())
     }
-
-    fn fold_here(&mut self, fold: Fold) -> Result<()> {
-        finish_fold(
-            fold.run(self.read, self.pass.end_states.as_deref())?,
-            self.whole,
-            &mut self.output,
-        );
-        Ok(())
-    }
 }
 
-fn estimate_rows(read: &Connection, pk: i64, budget: u64) -> Result<u64> {
-    // These are covering-index counts, capped at the first row that would
-    // exceed the current allowance. The stored summary count can be stale.
-    let rows: u64 = read
-        .prepare_cached(
-            "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
-        )?
-        .query_row(params![pk, budget + 1], |row| row.get(0))?;
-    if rows > budget {
-        return Ok(rows);
+impl Running {
+    fn finish(self, read: &Connection, states: Option<&Mutex<ordered::EndStates>>) -> FoldResult {
+        match self.result.recv() {
+            Ok(result) => result,
+            // The parse pool may be replaced with queued jobs still in it.
+            Err(_) => self.fold.clone().run(read, states),
+        }
     }
-    let events: u64 = read
-        .prepare_cached(
-            "SELECT count(*) FROM (SELECT 1 FROM event WHERE session_pk = ?1 LIMIT ?2)",
-        )?
-        .query_row(params![pk, budget - rows + 1], |row| row.get(0))?;
-    Ok(rows + events)
 }
