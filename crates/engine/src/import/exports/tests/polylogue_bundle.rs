@@ -4,7 +4,7 @@ fn authored_bundle() -> Vec<u8> {
     // Independent wire literals: the manifest's stated operator is unrelated
     // to the current program accepting this historical setting.
     let manifest = json!({"record":"manifest","data":{
-        "format":"polylogue-bundle","version":3,"query":format!("query:{}","0".repeat(64)),"query_text":"synthetic",
+        "format":"polylogue-bundle","version":3,"selection":{"kind":"query","query":"0".repeat(64)},"selector":"synthetic",
         "ran_at":"2026-01-01T00:00:00Z","read_position":{"index_instance":"synthetic","index":100,"inputs":100,"authored":100,"queries":0},
         "counts":{"sessions":1,"messages":0,"documents":0,"events":0,"links":0,"authored":1,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":0},
         "flags":{"format":"jsonl","with_blobs":false,"read":{"view":"transcript"}},"enabled_alternates":[],"author":"operator"}});
@@ -45,7 +45,7 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
 
 /// Imports `bytes` as a fresh input and checks that exactly that file is
 /// refused and nothing is written.
-fn assert_refused_before_writes(bytes: Vec<u8>) {
+fn assert_refused_before_writes(bytes: Vec<u8>) -> String {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("input.jsonl");
     fs::write(&path, bytes).unwrap();
@@ -55,6 +55,7 @@ fn assert_refused_before_writes(bytes: Vec<u8>) {
     assert_eq!(report.refused[0].path, path);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 0);
+    report.refused[0].reason.clone()
 }
 
 #[test]
@@ -65,6 +66,24 @@ fn malformed_bundle_suffix_is_refused_before_writes() {
             b"{\"record\":\"session\",\"data\":false}\n".to_vec(),
         ]
         .concat(),
+    );
+}
+
+#[test]
+fn forged_fixed_bundle_proof_is_refused_before_writes() {
+    let original = authored_bundle();
+    let boundary = original.iter().position(|byte| *byte == b'\n').unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&original[..boundary]).unwrap();
+    manifest["data"]["selection"] = json!({
+        "kind":"fixed", "identity":"0".repeat(64),
+        "references":["session:claude-code:bundle-session"]
+    });
+    let mut forged = serde_json::to_vec(&manifest).unwrap();
+    forged.extend_from_slice(&original[boundary..]);
+    let reason = assert_refused_before_writes(forged);
+    assert!(
+        reason.contains("fixed read identity does not match its ordered references"),
+        "{reason}"
     );
 }
 

@@ -1,7 +1,7 @@
 //! Transfer units for the same selected, projected reading. Directory and file
 //! destinations belong to the client and never cross this boundary.
 use super::{Format, ReadDocument, ReadPart};
-use crate::bundle::Record;
+use crate::bundle::{Record, SelectionProof};
 use serde::{Deserialize, Serialize};
 
 /// Paging and streaming share selection and view; only transfer changes.
@@ -37,12 +37,13 @@ pub struct ReadPage {
     pub document: ReadDocument,
 }
 
-/// The fixed reading identity and unavailable ranking for a budgeted page.
-/// Query text and other metadata belong in budgeted items or the full stream header.
+/// The compact reading proof and unavailable ranking for a budgeted page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadPageSnapshot {
-    pub query: String,
+    pub selection: SelectionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::RunId>,
     pub ran_at: crate::Timestamp,
     pub read_position: crate::ReadPosition,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -53,11 +54,42 @@ pub struct ReadPageSnapshot {
 impl From<&crate::bundle::ReadSnapshot> for ReadPageSnapshot {
     fn from(snapshot: &crate::bundle::ReadSnapshot) -> Self {
         Self {
-            query: snapshot.query.clone(),
+            selection: SelectionKey::from(&snapshot.selection),
+            execution: snapshot.execution.clone(),
             ran_at: snapshot.ran_at,
             read_position: snapshot.read_position.clone(),
             missing: snapshot.missing.clone(),
             incomplete: snapshot.incomplete.clone(),
+        }
+    }
+}
+
+/// A page commits to a fixed population without repeating it in every frame.
+/// The stream header and bundle manifest have the full ordered witness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectionKey {
+    Query { query: crate::BlobHash },
+    Fixed { identity: crate::BlobHash },
+    Empty { query: crate::BlobHash },
+}
+
+impl SelectionKey {
+    pub fn address(reference: &crate::Reference) -> Result<Self, serde_json::Error> {
+        let identity =
+            crate::query_objects::FixedReadPopulation::identity(std::slice::from_ref(reference))?;
+        Ok(Self::Fixed {
+            identity: crate::BlobHash(identity.0),
+        })
+    }
+}
+
+impl From<&SelectionProof> for SelectionKey {
+    fn from(proof: &SelectionProof) -> Self {
+        match *proof {
+            SelectionProof::Query { query } => Self::Query { query },
+            SelectionProof::Fixed { identity, .. } => Self::Fixed { identity },
+            SelectionProof::Empty { query } => Self::Empty { query },
         }
     }
 }

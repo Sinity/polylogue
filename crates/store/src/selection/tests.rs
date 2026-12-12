@@ -1225,7 +1225,7 @@ fn fixed_identity_commits_to_order_and_multiplicity_independently_of_query_or() 
     assert_ne!(ordered, union.query_id());
     assert_ne!(
         ordered,
-        population_id(&[references[1].clone(), references[0].clone()]).unwrap()
+        FixedReadPopulation::identity(&[references[1].clone(), references[0].clone()]).unwrap()
     );
 
     let many: Vec<_> = references.iter().cycle().take(1_100).cloned().collect();

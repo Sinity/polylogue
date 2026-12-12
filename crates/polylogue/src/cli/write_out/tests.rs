@@ -8,8 +8,7 @@ fn begin() -> serde_json::Value {
         "title":{"state":"value", "value":"Synthetic session"},
         "kind":{"kind":"query", "query":"sessions"}, "figures":[],
         "snapshot": {
-            "query": format!("query:{}", "a".repeat(64)),
-            "query_text": "sessions",
+            "selection":{"kind":"query","query":"a".repeat(64)},"selector":"sessions",
             "ran_at": "2026-01-01T00:00:00Z",
             "read_position": {"index_instance":"synthetic", "index":1, "inputs":1, "authored":1, "queries":1},
             "enabled_alternates":[], "author":"operator"

@@ -83,7 +83,7 @@ fn terminal_printers_escape_archived_text() {
     ));
     let page = json!({
         "format":"markdown",
-        "snapshot":{"incomplete":[],"query":"query:synthetic","ran_at":"2026-03-01T12:00:00Z","read_position":{"index_instance":"synthetic","index":0,"inputs":0,"authored":0,"queries":0}},
+        "snapshot":{"incomplete":[],"selection":{"kind":"query","query":"0".repeat(64)},"ran_at":"2026-03-01T12:00:00Z","read_position":{"index_instance":"synthetic","index":0,"inputs":0,"authored":0,"queries":0}},
         "document":{
             "header":{"target":"event:synthetic","view":"transcript","title":{"state":"value","value":HOSTILE},"kind":{"kind":"event","event_type":"synthetic"}},
             "items":[{"source":{"ref":"event:synthetic"},"kind":{"kind":"text","text":HOSTILE}}],

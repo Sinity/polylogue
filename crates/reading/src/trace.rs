@@ -105,7 +105,8 @@ pub(super) fn page(
         services,
         operation,
         &reading,
-        |compiled, snapshot, header, near| {
+        |compiled, mut snapshot, header, near| {
+            snapshot.selector.clone_from(&request.target);
             let header = trace_header(reader, request, compiled, header, near)?;
             let page = rows_page(
                 reader,
@@ -116,9 +117,6 @@ pub(super) fn page(
                 &rows::Rows::Object(&record, ReadRecordKind::Presentation),
                 snapshot,
                 header,
-                ReadFraming::Query {
-                    query_id: compiled.selection.query_id(),
-                },
                 digest,
                 None,
                 None,
@@ -147,7 +145,8 @@ pub(super) fn stream(
         services,
         operation,
         &reading,
-        |compiled, snapshot, header, near| {
+        |compiled, mut snapshot, header, near| {
+            snapshot.selector.clone_from(&request.target);
             let header = trace_header(reader, request, compiled, header, near)?;
             rows_stream(
                 reader,

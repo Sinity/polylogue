@@ -387,7 +387,7 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
         );
         for item in &page.document.items {
             if matches!(item.kind, polylogue_model::read::ItemKind::Fragment { .. }) {
-                assert_eq!(item.source.reference, page.snapshot.query);
+                assert_eq!(item.source.reference, page.document.header.target);
             }
         }
     }

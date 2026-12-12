@@ -239,6 +239,16 @@ pub struct FixedReadPopulation {
     pub references: Vec<crate::Reference>,
 }
 
+impl FixedReadPopulation {
+    /// Commit to each ordered occurrence, including repeats.
+    pub fn identity(references: &[crate::Reference]) -> Result<QueryId, serde_json::Error> {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"polylogue.fixed-read.occurrences\0");
+        serde_json::to_writer(&mut digest, references)?;
+        Ok(QueryId(*digest.finalize().as_bytes()))
+    }
+}
+
 impl RunBinding {
     pub fn original(&self) -> Option<&ExecutionBinding> {
         match self {

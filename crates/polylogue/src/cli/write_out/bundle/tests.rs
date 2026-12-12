@@ -12,8 +12,11 @@ fn begin() -> ReadHeader {
         figures: vec![],
         zone: None,
         snapshot: Some(Box::new(ReadSnapshot {
-            query: format!("query:{}", "a".repeat(64)),
-            query_text: "sessions".into(),
+            selection: SelectionProof::Query {
+                query: polylogue_model::BlobHash([170; 32]),
+            },
+            execution: None,
+            selector: "sessions".into(),
             ran_at: Timestamp::from_unix_ms(1).unwrap(),
             read_position: ReadPosition {
                 index_instance: "synthetic".into(),
@@ -73,6 +76,41 @@ fn manifest(path: &Path) -> Manifest {
         Record::Manifest(manifest) => *manifest,
         _ => panic!("manifest first"),
     }
+}
+
+#[test]
+fn bundle_selection_keeps_repeated_occurrences_when_records_are_deduplicated() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("bundle");
+    let mut begin = begin();
+    let references = ["session:codex:b", "session:codex:a", "session:codex:b"];
+    begin.snapshot.as_mut().unwrap().selection = SelectionProof::fixed(
+        references
+            .iter()
+            .map(|text| polylogue_model::Reference::parse(text).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let mut sink = Bundle::new(&destination, begin, Format::Jsonl, false).unwrap();
+    for id in ["b", "a", "b"] {
+        sink.push(session(id)).unwrap();
+    }
+    sink.finish(complete(3)).unwrap();
+    let file = File::open(destination.join("records.jsonl")).unwrap();
+    let manifest = polylogue_sources::polylogue_bundle::manifest(file)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.counts.sessions, 2);
+    let SelectionProof::Fixed {
+        references: actual, ..
+    } = manifest.selection
+    else {
+        panic!("fixed selection missing")
+    };
+    assert_eq!(
+        actual.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        references
+    );
 }
 #[test]
 fn bundle_formats_pin_inventory_and_keep_source_records() {

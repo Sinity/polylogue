@@ -4,8 +4,11 @@ fn manifest() -> Manifest {
     Manifest {
         format: FORMAT.into(),
         version: VERSION,
-        query: format!("query:{}", "a".repeat(64)),
-        query_text: "sessions".into(),
+        selection: SelectionProof::Query {
+            query: BlobHash([0xaa; 32]),
+        },
+        execution: None,
+        selector: "sessions".into(),
         ran_at: Timestamp::from_unix_ms(1).unwrap(),
         read_position: ReadPosition {
             index_instance: "generation".into(),
@@ -51,12 +54,7 @@ fn bundle_header_refuses_earlier_and_newer_formats() {
 }
 
 #[test]
-fn manifest_refuses_a_query_that_is_no_question_or_run_and_a_bad_position() {
-    for query in ["session:test:one", "not a reference", ""] {
-        let mut value = manifest();
-        value.query = query.into();
-        assert_eq!(value.validate(), Err(BundleError::InvalidQuery), "{query}");
-    }
+fn manifest_refuses_a_bad_position() {
     let mut value = manifest();
     value.read_position.index_instance.clear();
     assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
@@ -72,6 +70,60 @@ fn manifest_refuses_a_query_that_is_no_question_or_run_and_a_bad_position() {
     let mut value = manifest();
     value.read_position.queries = -1;
     assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
+}
+
+#[test]
+fn fixed_bundle_proof_commits_to_exact_order_and_multiplicity() {
+    let a = Reference::parse("session:codex:a").unwrap();
+    let b = Reference::parse("session:codex:b").unwrap();
+    let mut value = manifest();
+    let singleton = SelectionProof::fixed(vec![a.clone()]).unwrap();
+    value.selection = singleton.clone();
+    assert_eq!(value.validate(), Ok(()));
+    let ordered = SelectionProof::fixed(vec![a.clone(), b.clone(), a.clone()]).unwrap();
+    value.selection = ordered.clone();
+    let wire = serde_json::to_string(&value).unwrap();
+    let decoded: Manifest = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded.selection, ordered);
+    assert_eq!(decoded.validate(), Ok(()));
+
+    let SelectionProof::Fixed { identity, .. } = ordered else {
+        unreachable!()
+    };
+    for references in [
+        vec![b.clone(), a.clone(), a.clone()],
+        vec![a.clone(), b],
+        vec![a],
+    ] {
+        value.selection = SelectionProof::Fixed {
+            identity,
+            references,
+        };
+        assert_eq!(
+            value.validate(),
+            Err(BundleError::SelectionIdentityMismatch)
+        );
+    }
+    for references in [vec![], vec![Reference::parse("query:some-name").unwrap()]] {
+        value.selection = SelectionProof::Fixed {
+            identity,
+            references,
+        };
+        assert_eq!(value.validate(), Err(BundleError::InvalidFixedSelection));
+    }
+}
+
+#[test]
+fn query_proof_refuses_addresses_and_run_references() {
+    let mut wire = serde_json::to_value(manifest()).unwrap();
+    for query in [
+        "session:codex:a",
+        "run:018f0000-0000-7000-8000-000000000011",
+        "deadbeef",
+    ] {
+        wire["selection"]["query"] = serde_json::json!(query);
+        assert!(serde_json::from_value::<Manifest>(wire.clone()).is_err());
+    }
 }
 
 #[test]
@@ -434,8 +486,7 @@ fn declared_blob_records_require_blob_transfer() {
     let mut value: Manifest = serde_json::from_str(
         r#"{
         "format":"polylogue-bundle","version":3,
-        "query":"query:0000000000000000000000000000000000000000000000000000000000000000",
-        "query_text":"synthetic","ran_at":"2026-01-01T00:00:00Z",
+        "selection":{"kind":"query","query":"0000000000000000000000000000000000000000000000000000000000000000"},"selector":"synthetic","ran_at":"2026-01-01T00:00:00Z",
         "read_position":{"index_instance":"synthetic","index":0,"inputs":0,"authored":0,"queries":0},
         "counts":{"sessions":0,"messages":0,"documents":0,"events":0,"links":0,
                   "authored":0,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":1},

@@ -101,7 +101,7 @@ pub fn read(
     let selection = request
         .arguments
         .str("selection")
-        .unwrap_or(&page.snapshot.query);
+        .unwrap_or(&page.document.header.target);
     // A reading of a query's rows is named by the question, which its
     // header carries however the page was asked for.
     let target = &page.document.header.target;

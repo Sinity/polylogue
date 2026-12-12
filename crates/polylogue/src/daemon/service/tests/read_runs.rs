@@ -202,9 +202,11 @@ fn run_card_reads_the_selected_record_and_offers_an_executable_question() {
     let rerun = crate::test_answers::listing(Call::from_request(&next.request).answer(&d.daemon));
     assert_eq!(rerun.value().unwrap()["count"], 1);
     assert_eq!(rerun.value().unwrap()["unit"], "sessions");
-    let Reference::Run(read_id) = Reference::parse(&page.snapshot.query).unwrap() else {
-        panic!("read's own run")
-    };
+    let read_id = page.snapshot.execution.clone().expect("read's own run");
+    assert_eq!(
+        page.snapshot.selection,
+        SelectionKey::address(&Reference::Run(run.id.clone())).unwrap()
+    );
     {
         let reader = d.daemon.reads.reader().unwrap();
         let read = reader.query_run(&read_id).unwrap().unwrap();
@@ -419,10 +421,8 @@ fn object_read_runs_have_no_invented_question_or_followup() {
     );
     d.daemon.writer().archive().user(request).unwrap();
     let original = crate::test_answers::read(Call::new("rows",json!({"selection":"request:no-query-object","steps":[{"verb":"read","budget":100_000}]})).answer(&d.daemon));
-    assert_eq!(original.document.header.target, original.snapshot.query);
-    let Reference::Run(id) = Reference::parse(&original.snapshot.query).unwrap() else {
-        panic!("object run")
-    };
+    let id = original.snapshot.execution.clone().expect("object run");
+    assert_eq!(original.document.header.target, format!("run:{id}"));
     let run = d
         .daemon
         .reads

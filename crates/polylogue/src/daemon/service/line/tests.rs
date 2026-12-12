@@ -876,12 +876,7 @@ fn fixed_empty_read_and_save_keep_the_accepted_question_after_name_withdrawal() 
     let kept = saved_result(&d, &first[2]);
     assert_eq!(kept["rows"], json!([]));
     let first_read = &first[1]["outcome"]["reply"]["reply"];
-    assert!(
-        first_read["snapshot"]["query"]
-            .as_str()
-            .unwrap()
-            .starts_with("query:")
-    );
+    assert_eq!(first_read["snapshot"]["selection"]["kind"], "empty");
     let original_revision = &first_read["document"]["header"]["kind"]["selected_revision"];
     assert!(
         original_revision
@@ -896,7 +891,10 @@ fn fixed_empty_read_and_save_keep_the_accepted_question_after_name_withdrawal() 
     );
     let repeated = steps(&d, "accepted-empty", arguments);
     let read = &repeated[1]["outcome"]["reply"]["reply"];
-    assert_eq!(read["snapshot"]["query"], first_read["snapshot"]["query"]);
+    assert_eq!(
+        read["snapshot"]["selection"],
+        first_read["snapshot"]["selection"]
+    );
     assert_eq!(
         read["document"]["header"]["kind"]["selected_revision"],
         *original_revision
@@ -946,10 +944,22 @@ fn streamed_read_keeps_message_grain_in_a_fixed_reference_population() {
         &d,
         "message-population",
         json!({
-            "references":["message:claude-code:u2","message:claude-code:u1"],
-            "steps":[{"verb":"tag","name":"message-only"},{"verb":"read","delivery":"stream","view":"transcript"}]
+            "references":["message:claude-code:u2","message:claude-code:u1","message:claude-code:u2"],
+            "all":true,
+            "steps":[{"verb":"read","delivery":"stream","view":"transcript"}]
         }),
     );
+    let snapshot = &events.iter().find(|(event, _)| event == "begin").unwrap().1["snapshot"];
+    assert_eq!(snapshot["selection"]["kind"], "fixed");
+    assert_eq!(
+        snapshot["selection"]["references"],
+        json!([
+            "message:claude-code:u2",
+            "message:claude-code:u1",
+            "message:claude-code:u2"
+        ])
+    );
+    assert!(snapshot.get("execution").is_none());
     let mut messages = Vec::new();
     for (_, value) in events.iter().filter(|(event, _)| event == "record") {
         let record: polylogue_model::read::ReadRecord =
@@ -966,7 +976,11 @@ fn streamed_read_keeps_message_grain_in_a_fixed_reference_population() {
     }
     assert_eq!(
         messages,
-        ["message:claude-code:u2", "message:claude-code:u1"]
+        [
+            "message:claude-code:u2",
+            "message:claude-code:u1",
+            "message:claude-code:u2"
+        ]
     );
 }
 

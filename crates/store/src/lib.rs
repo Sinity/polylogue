@@ -484,7 +484,9 @@ fn bundle_code(issue: &polylogue_model::bundle::BundleError) -> polylogue_model:
         | BundleError::TextFragment(_)
         | BundleError::WrongFormat(_)
         | BundleError::UnsupportedVersion { .. }
-        | BundleError::InvalidQuery
+        | BundleError::InvalidFixedSelection
+        | BundleError::SelectionIdentityMismatch
+        | BundleError::SelectionEncoding(_)
         | BundleError::InvalidPosition
         | BundleError::BlobFlagMismatch
         | BundleError::ReadOptions(_)

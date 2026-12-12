@@ -361,7 +361,7 @@ fn fixed_stale_cursor_restarts_the_same_ordered_read() {
         restarted.snapshot.read_position.index_instance
     );
     assert_eq!(restarted.format, fresh.format);
-    assert_eq!(restarted.snapshot.query, fresh.snapshot.query);
+    assert_eq!(restarted.snapshot.selection, fresh.snapshot.selection);
     assert_eq!(restarted.document.header, fresh.document.header);
     assert_eq!(restarted.document.items, fresh.document.items);
     let next = restarted

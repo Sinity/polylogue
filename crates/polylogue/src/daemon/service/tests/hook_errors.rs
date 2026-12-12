@@ -167,13 +167,13 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
         &archive,
         json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read", "show":["harness:full"], "budget":1}]}),
     );
-    assert_eq!(page.snapshot.query, full.snapshot.query);
-    let query = page.snapshot.query.clone();
+    assert_eq!(page.snapshot.selection, full.snapshot.selection);
+    let selection = page.snapshot.selection;
     let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     let mut root = None;
     loop {
-        assert_eq!(page.snapshot.query, query);
+        assert_eq!(page.snapshot.selection, selection);
         assert!(serde_json::to_vec(&page).unwrap().len() <= 25_000);
         items.push(&page);
         let Some(next) = page.document.footer.next else {

@@ -53,8 +53,11 @@ fn write_bundle(path: &Path, sessions: Vec<Vec<Record>>) -> Vec<u8> {
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.into(),
         version: bundle::VERSION,
-        query: format!("query:{}", "a".repeat(64)),
-        query_text: "sessions".into(),
+        selection: bundle::SelectionProof::Query {
+            query: polylogue_model::BlobHash([170; 32]),
+        },
+        execution: None,
+        selector: "sessions".into(),
         ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
         read_position: polylogue_model::ReadPosition {
             index_instance: "synthetic".into(),

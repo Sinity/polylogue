@@ -13,8 +13,8 @@ use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
     Card, CursorError, CursorSeal, Figure, HeaderKind, ItemKind, ItemPlace, PageBudget,
     ReadDirection, ReadFooter, ReadFraming, ReadHeader, ReadItem, ReadOptions, ReadPage,
-    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionLocator, SlotContent, SlotItem,
-    Source, TimeValue, ValueState, View, options_digest,
+    ReadPageSnapshot, ReadRecordKind, ReadRecordLocator, SelectionKey, SelectionLocator,
+    SlotContent, SlotItem, Source, TimeValue, ValueState, View, options_digest,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
 use polylogue_reading::operation::Context;
@@ -171,7 +171,9 @@ pub(crate) fn read(
     let clock = Clock::new(at.into(), context.clock.day.clone());
     let evaluation = Arc::new(context.rerun_clock(clock).map_err(Failure::from)?);
     let snapshot = ReadPageSnapshot {
-        query: target.clone(),
+        selection: SelectionKey::address(&Reference::Page(shown.clone()))
+            .map_err(Failure::internal)?,
+        execution: None,
         ran_at: at,
         read_position: position,
         missing: Vec::new(),
@@ -204,7 +206,7 @@ pub(crate) fn read(
         .len();
     budget.bytes = std::num::NonZeroUsize::new(budget.bytes.get().saturating_sub(snapshot_bytes))
         .ok_or(polylogue_model::Reason::BudgetBelowFraming {})?;
-    let framing = ReadFraming::Page {
+    let framing = ReadFraming::Address {
         reference: printed(&shown),
     };
     let mut pager = if let Some(start) = start.filter(|_| backwards) {

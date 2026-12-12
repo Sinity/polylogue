@@ -41,7 +41,10 @@ fn page() -> ReadPage {
         format: Format::Html,
         snapshot: ReadPageSnapshot {
             incomplete: Vec::new(),
-            query: format!("query:{}", "a".repeat(64)),
+            selection: SelectionKey::Query {
+                query: polylogue_model::BlobHash([0xaa; 32]),
+            },
+            execution: None,
             ran_at: Timestamp::from_unix_ms(0).unwrap(),
             read_position: ReadPosition {
                 index_instance: "synthetic".into(),

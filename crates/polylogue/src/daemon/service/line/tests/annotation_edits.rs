@@ -9,7 +9,7 @@ fn import_claim(d: &TestDaemon, value: &Value) {
     let records = [
         json!({"record":"manifest","data":{
             "format":"polylogue-bundle","version":3,
-            "query":format!("query:{}", "0".repeat(64)),"query_text":"synthetic claim",
+            "selection":{"kind":"query","query":"0".repeat(64)},"selector":"synthetic claim",
             "ran_at":"2026-01-01T00:00:00Z",
             "read_position":{"index_instance":"synthetic","index":100,"inputs":100,"authored":100,"queries":0},
             "counts":{"sessions":1,"messages":0,"documents":0,"events":0,"links":0,"authored":1,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":0},

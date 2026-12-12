@@ -223,8 +223,11 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
     records.sort_by(|a, b| (a.commit(), a.reference()).cmp(&(b.commit(), b.reference())));
     let manifest = Manifest::from_snapshot(
         ReadSnapshot {
-            query: format!("query:{}", "0".repeat(64)),
-            query_text: "synthetic session and authored state".into(),
+            selection: polylogue_model::bundle::SelectionProof::Query {
+                query: polylogue_model::BlobHash([0; 32]),
+            },
+            execution: None,
+            selector: "synthetic session and authored state".into(),
             ran_at: Timestamp::from_unix_ms(1_790_000_000_000).unwrap(),
             read_position: reader.read_position().unwrap(),
             missing: Vec::new(),

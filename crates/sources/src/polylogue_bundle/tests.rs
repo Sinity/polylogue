@@ -242,11 +242,28 @@ fn link_import_uses_its_recorded_hint() {
 
 #[test]
 fn a_bundle_must_start_with_its_manifest() {
-    const REFUSAL: &str = "a Polylogue bundle starts with its manifest";
     let first_message =
         serde_json::to_vec(&Record::Message(Box::new(message_record("m1", 1)))).unwrap();
-    assert_eq!(manifest(first_message.as_slice()).unwrap_err(), REFUSAL);
-    assert_eq!(manifest(&b""[..]).unwrap_err(), REFUSAL);
+    assert!(manifest(first_message.as_slice()).is_none());
+    assert!(manifest(&b""[..]).is_none());
+}
+
+#[test]
+fn a_manifest_reports_its_unsupported_version_before_decoding_its_body() {
+    for version in [
+        polylogue_model::bundle::VERSION - 1,
+        polylogue_model::bundle::VERSION + 1,
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "record":"manifest",
+            "data":{"format":"polylogue-bundle", "version":version, "old_or_future_field":true}
+        }))
+        .unwrap();
+        assert_eq!(
+            manifest(bytes.as_slice()).unwrap().unwrap_err(),
+            polylogue_model::bundle::BundleError::UnsupportedVersion { found: version }.to_string()
+        );
+    }
 }
 
 /// A message record states its message's time as the newest time; a record

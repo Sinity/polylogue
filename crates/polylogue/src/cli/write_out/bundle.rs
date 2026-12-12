@@ -30,8 +30,7 @@ pub struct Bundle {
     /// The reading's header as the stream opened it, without the snapshot
     /// and options, which the manifest records.
     header: ReadHeader,
-    snapshot: ReadSnapshot,
-    options: ReadOptions,
+    manifest: Option<Manifest>,
     format: Format,
     with_blobs: bool,
     items: Option<ExportItems>,
@@ -63,22 +62,20 @@ impl Bundle {
             })?
             .keep();
         let opening = header.snapshot.take().zip(header.options.take());
-        let build = || -> std::result::Result<(ExportItems, ReadSnapshot, ReadOptions), String> {
+        let build = || -> std::result::Result<(ExportItems, Manifest), String> {
             let (snapshot, options) =
                 opening.ok_or("the read stream's header has no snapshot or options")?;
-            options.validate().map_err(|e| e.to_string())?;
-            Manifest::from_snapshot(
-                (*snapshot).clone(),
+            let manifest = Manifest::from_snapshot(
+                *snapshot,
                 Counts::default(),
                 Flags {
                     format,
                     with_blobs,
-                    read: (*options).clone(),
+                    read: *options,
                 },
                 None,
-            )
-            .validate()
-            .map_err(|e| e.to_string())?;
+            );
+            manifest.validate().map_err(string)?;
             check_destination(destination)?;
             let internal = staging.join("_staging");
             fs::create_dir(&internal).map_err(string)?;
@@ -86,9 +83,9 @@ impl Bundle {
             serde_json::to_writer(&mut opened, &header).map_err(string)?;
             opened.sync_all().map_err(string)?;
             let items = ExportItems::in_directory(&internal).map_err(|e| e.to_string())?;
-            Ok((items, *snapshot, *options))
+            Ok((items, manifest))
         };
-        let (items, snapshot, options) = build().map_err(|message| Error {
+        let (items, manifest) = build().map_err(|message| Error {
             message,
             staging: staging.clone(),
         })?;
@@ -96,8 +93,7 @@ impl Bundle {
             destination: destination.to_owned(),
             staging,
             header,
-            snapshot,
-            options,
+            manifest: Some(manifest),
             format,
             with_blobs,
             items: Some(items),
@@ -316,16 +312,8 @@ impl Bundle {
     fn write_members(&mut self, footer: &ReadFooter) -> std::result::Result<Counts, String> {
         let mut inventory = File::create(self.staging.join("members.jsonl")).map_err(string)?;
         let counts = self.write_blob_members(&mut inventory)?;
-        let mut manifest = Manifest::from_snapshot(
-            self.snapshot.clone(),
-            counts,
-            Flags {
-                format: self.format,
-                with_blobs: self.with_blobs,
-                read: self.options.clone(),
-            },
-            None,
-        );
+        let mut manifest = self.manifest.take().expect("open bundle");
+        manifest.counts = counts;
         manifest.coverage = footer.coverage.clone();
         if matches!(self.format, Format::Markdown | Format::Html) {
             self.write_records_member(&mut inventory)?;
@@ -808,15 +796,9 @@ fn check_destination(path: &Path) -> std::result::Result<(), String> {
             let file = File::open(path.join("manifest.json"))
                 .or_else(|_| File::open(path.join("records.jsonl")))
                 .map_err(|_| "destination is not a current bundle directory".to_owned())?;
-            let record: Record = serde_json::Deserializer::from_reader(file)
-                .into_iter()
-                .next()
-                .ok_or("empty bundle")?
-                .map_err(string)?;
-            let Record::Manifest(manifest) = record else {
-                return Err("destination has no manifest".into());
-            };
-            manifest.validate().map_err(string)
+            polylogue_sources::polylogue_bundle::manifest(file)
+                .ok_or_else(|| "destination has no manifest".to_owned())?
+                .map(|_| ())
         }
     }
 }

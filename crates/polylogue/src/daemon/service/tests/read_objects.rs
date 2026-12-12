@@ -4,7 +4,7 @@ use polylogue_model::{
     Author,
     annotation::{AnnotationKind, NewAnnotation},
     authorship::{Authorship, Channel},
-    bundle::Record,
+    bundle::{Record, SelectionProof},
     user::UserWrite,
 };
 use polylogue_model::{
@@ -112,11 +112,13 @@ fn assert_single_object_run(d: &Daemon, reference: &str, begin: &ReadHeader) {
         )
         .unwrap();
     assert_eq!(count[0]["n"], 1);
-    let Reference::Run(id) = Reference::parse(&begin.snapshot.as_ref().unwrap().query).unwrap()
-    else {
-        panic!("object reading must cite its real Run, not a question")
-    };
-    let run = reader.query_run(&id).unwrap().unwrap();
+    let snapshot = begin.snapshot.as_ref().unwrap();
+    assert!(
+        matches!(&snapshot.selection, SelectionProof::Fixed { references, .. }
+        if references == &[Reference::parse(reference).unwrap()])
+    );
+    let id = snapshot.execution.as_ref().expect("object read execution");
+    let run = reader.query_run(id).unwrap().unwrap();
     assert_eq!(run.query_id, None);
     assert!(
         matches!(run.binding, RunBinding::OriginalObject { execution } if execution.reference.to_string() == reference)
@@ -252,23 +254,30 @@ fn object_stream_stops_on_scope_reset_and_cancellation_before_record_body() {
 }
 
 fn assert_object_page_run(daemon: &Daemon, page: &ReadPage) {
-    assert_eq!(page.document.header.target, page.snapshot.query);
-    let Reference::Run(id) = Reference::parse(&page.snapshot.query).unwrap() else {
-        panic!("an object page names its committed run")
-    };
+    let id = page
+        .snapshot
+        .execution
+        .as_ref()
+        .expect("committed object read execution");
+    let execution = format!("run:{id}");
+    assert_eq!(page.document.header.target, execution);
+    assert_eq!(
+        page.snapshot.selection,
+        SelectionKey::address(&Reference::Request("large-object".into())).unwrap()
+    );
     let reader = daemon.reads.reader().unwrap();
-    let run = reader.query_run(&id).unwrap().unwrap();
+    let run = reader.query_run(id).unwrap().unwrap();
     assert!(
         matches!(run.binding, RunBinding::OriginalObject { execution }
         if execution.reference == Reference::Request("large-object".into()))
     );
-    let outcome = reader.query_run_outcome(&id).unwrap().unwrap();
+    let outcome = reader.query_run_outcome(id).unwrap().unwrap();
     assert_eq!(outcome.outcome, RunOutcome::Ok);
     assert_eq!(outcome.count, Some(1));
     assert!(outcome.exact);
     for item in &page.document.items {
         if matches!(item.kind, ItemKind::Fragment { .. }) {
-            assert_eq!(item.source, Source::record(page.snapshot.query.clone()));
+            assert_eq!(item.source, Source::record(execution.clone()));
         }
     }
 }
@@ -350,7 +359,10 @@ fn object_read_pages_past_its_budget() {
             let mut expected = first.clone().unwrap();
             for item in &mut expected {
                 if matches!(item.kind, ItemKind::Fragment { .. }) {
-                    item.source = Source::record(before.snapshot.query.clone());
+                    item.source = Source::record(format!(
+                        "run:{}",
+                        before.snapshot.execution.as_ref().unwrap()
+                    ));
                 }
             }
             assert_eq!(before.document.items, expected);

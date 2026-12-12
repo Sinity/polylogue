@@ -533,13 +533,13 @@ pub(super) fn page(
         },
         ..ReadFooter::default()
     };
-    let snapshot = ReadPageSnapshot {
-        query: target.clone(),
-        ran_at: operation.invocation().at,
-        read_position: reader.read_position()?,
-        missing: services.missing(reader)?,
-        incomplete: Vec::new(),
-    };
+    let snapshot = ReadPageSnapshot::from(&super::addressed_snapshot(
+        reader,
+        services,
+        request,
+        operation,
+        super::addressed_source(&scope),
+    )?);
     Ok(ReadPage {
         format,
         snapshot,
@@ -554,11 +554,10 @@ pub(super) fn page(
 /// The whole links tree as a stream, walked once from its start.
 pub(super) fn stream(
     reader: &Reader<'_>,
-    _services: &impl ReadServices,
+    services: &impl ReadServices,
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: super::session::Scope,
-    snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
     let seed = &scope.session;
@@ -566,7 +565,13 @@ pub(super) fn stream(
     let mut header =
         super::session::header(reader, seed, &request.target, &request.options, operation)?;
     header.figures = super::session::figures(reader, seed, &request.options, operation)?;
-    header.snapshot = Some(Box::new(snapshot));
+    header.snapshot = Some(Box::new(super::addressed_snapshot(
+        reader,
+        services,
+        request,
+        operation,
+        super::addressed_source(&scope),
+    )?));
     header.options = Some(Box::new(request.options.clone()));
     let token = reader.scope_token();
     let check = || {

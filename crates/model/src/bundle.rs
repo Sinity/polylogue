@@ -1,7 +1,9 @@
 //! Portable readings over the domain records. Provider bytes stay
 //! in their archive; imported stated sources never become local byte extents.
 
-use crate::{Author, BlobHash, Document, Event, Link, Message, ReadPosition, Session, Timestamp};
+use crate::{
+    Author, BlobHash, Document, Event, Link, Message, ReadPosition, Reference, Session, Timestamp,
+};
 use crate::{CopyMode, CopyRun, PrefixSource};
 use serde::{Deserialize, Serialize};
 
@@ -14,13 +16,70 @@ pub use fragments::{
 pub const FORMAT: &str = "polylogue-bundle";
 pub const VERSION: u32 = 3;
 
+/// How the reader obtained its selected occurrences. Fixed occurrences keep
+/// their order and multiplicity, independent of deduplication of source records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectionProof {
+    Query {
+        query: BlobHash,
+    },
+    Fixed {
+        identity: BlobHash,
+        references: Vec<Reference>,
+    },
+    /// A prior query supplied no selected occurrences to this read step.
+    Empty {
+        query: BlobHash,
+    },
+}
+
+impl SelectionProof {
+    pub fn fixed(references: Vec<Reference>) -> Result<Self, BundleError> {
+        let identity = Self::fixed_identity(&references)?;
+        Ok(Self::Fixed {
+            identity,
+            references,
+        })
+    }
+
+    fn fixed_identity(references: &[Reference]) -> Result<BlobHash, BundleError> {
+        if references.is_empty()
+            || references
+                .iter()
+                .any(|reference| matches!(reference, Reference::Query { .. }))
+        {
+            return Err(BundleError::InvalidFixedSelection);
+        }
+        crate::query_objects::FixedReadPopulation::identity(references)
+            .map(|identity| BlobHash(identity.0))
+            .map_err(|e| BundleError::SelectionEncoding(e.to_string()))
+    }
+
+    pub fn validate(&self) -> Result<(), BundleError> {
+        if let Self::Fixed {
+            identity,
+            references,
+        } = self
+            && *identity != Self::fixed_identity(references)?
+        {
+            return Err(BundleError::SelectionIdentityMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// One reader's immutable context. Streaming batches share this snapshot;
 /// delivery computes record counts without collecting the complete selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadSnapshot {
-    pub query: String,
-    pub query_text: String,
+    pub selection: SelectionProof,
+    /// The original selector, before resolution to an exact source or query.
+    pub selector: String,
+    /// A recorded read execution, separate from the objects it reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::RunId>,
     pub ran_at: Timestamp,
     pub read_position: ReadPosition,
     /// The work the daemon had not finished when this was written.
@@ -41,8 +100,10 @@ pub struct ReadSnapshot {
 pub struct Manifest {
     pub format: String,
     pub version: u32,
-    pub query: String,
-    pub query_text: String,
+    pub selection: SelectionProof,
+    pub selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::RunId>,
     pub ran_at: Timestamp,
     pub read_position: ReadPosition,
     /// The work the daemon had not finished when this was written.
@@ -426,8 +487,12 @@ pub enum BundleError {
         "Polylogue bundle version {found} is unsupported; this build reads only version {VERSION}"
     )]
     UnsupportedVersion { found: u32 },
-    #[error("bundle query reference must be query: followed by its full BLAKE3 hash")]
-    InvalidQuery,
+    #[error("a fixed read requires at least one reference and cannot contain a query")]
+    InvalidFixedSelection,
+    #[error("fixed read identity does not match its ordered references")]
+    SelectionIdentityMismatch,
+    #[error("cannot encode a fixed read population: {0}")]
+    SelectionEncoding(String),
     #[error("bundle read position is invalid")]
     InvalidPosition,
     #[error("bundle declares blob records while with_blobs is false")]
@@ -521,8 +586,9 @@ impl Manifest {
         Self {
             format: FORMAT.into(),
             version: VERSION,
-            query: snapshot.query,
-            query_text: snapshot.query_text,
+            selection: snapshot.selection,
+            selector: snapshot.selector,
+            execution: snapshot.execution,
             ran_at: snapshot.ran_at,
             read_position: snapshot.read_position,
             missing: snapshot.missing,
@@ -537,23 +603,19 @@ impl Manifest {
         }
     }
 
+    pub fn check_version(format: &str, version: u32) -> Result<(), BundleError> {
+        if format != FORMAT {
+            return Err(BundleError::WrongFormat(format.into()));
+        }
+        if version != VERSION {
+            return Err(BundleError::UnsupportedVersion { found: version });
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), BundleError> {
-        if self.format != FORMAT {
-            return Err(BundleError::WrongFormat(self.format.clone()));
-        }
-        if self.version != VERSION {
-            return Err(BundleError::UnsupportedVersion {
-                found: self.version,
-            });
-        }
-        if !crate::Reference::parse(&self.query)
-            .ok()
-            .is_some_and(|reference| {
-                reference.query_id().is_some() || matches!(reference, crate::Reference::Run(_))
-            })
-        {
-            return Err(BundleError::InvalidQuery);
-        }
+        Self::check_version(&self.format, self.version)?;
+        self.selection.validate()?;
         if self.read_position.index_instance.is_empty()
             || self.read_position.index < 0
             || self.read_position.inputs < 0

@@ -395,7 +395,8 @@ pub(super) fn page(
         ..ReadFooter::default()
     };
     let snapshot = ReadPageSnapshot {
-        query: target.clone(),
+        selection: SelectionKey::address(&reading.addressed).map_err(Error::internal)?,
+        execution: None,
         ran_at: operation.invocation().at,
         read_position: positions,
         missing: ReadLimit::during_stage("read coverage", || services.missing(reader))?,

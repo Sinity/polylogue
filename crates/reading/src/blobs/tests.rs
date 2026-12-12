@@ -18,8 +18,11 @@ fn begin() -> ReadHeader {
         figures: vec![],
         zone: None,
         snapshot: Some(Box::new(ReadSnapshot {
-            query: format!("query:{}", "a".repeat(64)),
-            query_text: "sessions".into(),
+            selection: SelectionProof::Query {
+                query: polylogue_model::BlobHash([170; 32]),
+            },
+            execution: None,
+            selector: "sessions".into(),
             ran_at: Timestamp::from_unix_ms(1).unwrap(),
             read_position: ReadPosition {
                 index_instance: "synthetic".into(),

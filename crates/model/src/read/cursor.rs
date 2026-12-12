@@ -306,14 +306,16 @@ pub struct ItemPlace {
 pub enum ReadFraming {
     Query { query_id: QueryId },
     Object { run: crate::RunId },
-    Page { reference: String },
+    Address { reference: String },
+    Fixed { identity: BlobHash },
 }
 impl ReadFraming {
     pub fn source(&self) -> super::Source {
         super::Source::record(match self {
             Self::Query { query_id } => format!("query:{query_id}"),
             Self::Object { run } => format!("run:{run}"),
-            Self::Page { reference } => reference.clone(),
+            Self::Address { reference } => reference.clone(),
+            Self::Fixed { identity } => format!("fixed:{identity}"),
         })
     }
 }

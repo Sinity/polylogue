@@ -120,7 +120,7 @@ impl Items {
                 continue;
             };
             assert_eq!(
-                item.source.reference, page.snapshot.query,
+                item.source.reference, page.document.header.target,
                 "fragment source must be the acknowledged question"
             );
             let key = (position.selection, position.item, position.item_hash);
@@ -377,7 +377,7 @@ pub(super) fn collect(
         .as_ref()
         .map(|next| AllItems::from_root(daemon, next));
     let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
-    let query = page.snapshot.query.clone();
+    let selection = page.snapshot.selection;
     let format = page.format;
     let mut root = None;
     let mut cursors = BTreeSet::new();
@@ -387,7 +387,7 @@ pub(super) fn collect(
     let mut footer_total = 0;
     let mut wire_total = 0;
     loop {
-        assert_eq!(page.snapshot.query, query);
+        assert_eq!(page.snapshot.selection, selection);
         assert_eq!(
             page.format, format,
             "continuation changed the original format"
@@ -700,5 +700,5 @@ fn an_omitted_read_deadline_stays_default_in_the_next_call() {
     };
     assert!(read.cursor.is_some());
     let continued = execute_ready(&archive, &next).unwrap();
-    assert_eq!(continued.snapshot.query, page.snapshot.query);
+    assert_eq!(continued.snapshot.selection, page.snapshot.selection);
 }

@@ -117,7 +117,7 @@ fn imported_fragments_keep_originals_and_open_only_with_native_source() {
     fn bundle(counts: Counts, records: &[Record]) -> Vec<u8> {
         let manifest = json!({"record":"manifest","data":{
             "format":"polylogue-bundle","version":3,
-            "query":format!("query:{}","0".repeat(64)),"query_text":"synthetic",
+            "selection":{"kind":"query","query":"0".repeat(64)},"selector":"synthetic",
             "ran_at":"2026-01-01T00:00:00Z",
             "read_position":{"index_instance":"synthetic","index":100,"inputs":100,"authored":100,"queries":0},
             "counts":counts,"flags":{"format":Format::Jsonl,"with_blobs":false,"read":{"view":"transcript"}},

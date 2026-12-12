@@ -6,7 +6,7 @@ use command_surface::Deadline;
 pub use error::Error;
 use operation::Context;
 use polylogue_model::Reason;
-use polylogue_model::bundle::ReadSnapshot;
+use polylogue_model::bundle::{ReadSnapshot, SelectionProof};
 use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
 use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
@@ -82,25 +82,22 @@ pub struct FixedRun {
 impl ReadRequest {
     /// A result address selects its stored rows. Only the name can move,
     /// and the plan already resolved it on the reader that visits those rows.
-    fn pinned_result(&self, selected: &rows::Rows<'_>) -> Option<ReadRequest> {
-        let [Reference::Result { id, row }] = self.references.as_deref()? else {
+    fn pinned_result(&self, proof: &SelectionProof) -> Option<ReadRequest> {
+        let [written @ Reference::Result { .. }] = self.references.as_deref()? else {
             return None;
         };
-        let rows::Rows::Selection(selection) = selected else {
+        let SelectionProof::Fixed { references, .. } = proof else {
             return None;
         };
-        let id = selection
-            .question()?
-            .bindings()
-            .saved_result_names
-            .get(id)?;
-        let reference = Reference::Result {
-            id: id.clone(),
-            row: *row,
+        let [reference @ Reference::Result { .. }] = references.as_slice() else {
+            return None;
         };
+        if reference == written {
+            return None;
+        }
         let mut pinned = self.clone();
         pinned.target = reference.selection_text();
-        pinned.references = Some(vec![reference]);
+        pinned.references = Some(vec![reference.clone()]);
         Some(pinned)
     }
 
@@ -391,6 +388,37 @@ enum ReadSelection<'a> {
 }
 
 impl ReadSelection<'_> {
+    fn proof(&self, references: Option<&[Reference]>) -> Result<SelectionProof, Error> {
+        let fixed = match self {
+            Self::Fixed(selection) => selection.references(),
+            Self::Query { selection, .. } => {
+                let Some([Reference::Result { row, .. }]) = references else {
+                    return Ok(SelectionProof::Query {
+                        query: polylogue_model::BlobHash(selection.query_id().0),
+                    });
+                };
+                let query_language::ast::Source::Result { reference, .. } =
+                    &selection.plan().bound_query().query().source
+                else {
+                    return Err(Error::internal("the accepted result has no bound source"));
+                };
+                let id = reference
+                    .strip_prefix("result:")
+                    .ok_or_else(|| Error::internal("the bound result has no identity"))?;
+                vec![Reference::Result {
+                    id: id.to_owned(),
+                    row: *row,
+                }]
+            }
+        };
+        if fixed.is_empty() {
+            return Ok(SelectionProof::Empty {
+                query: polylogue_model::BlobHash(self.query_id().0),
+            });
+        }
+        SelectionProof::fixed(fixed).map_err(Error::internal)
+    }
+
     fn query(&self) -> Option<&PreparedSelection<'_>> {
         match self {
             Self::Query { selection, .. } => Some(selection),
@@ -567,11 +595,9 @@ fn present<T>(
     let program = selection.query().map(PreparedSelection::program);
     let question = reading.target.clone();
     let snapshot = ReadSnapshot {
-        query: selection.direct_target().map_or_else(
-            || format!("query:{}", selection.query_id()),
-            ToString::to_string,
-        ),
-        query_text: question.clone(),
+        selection: selection.proof(reading.references.as_deref())?,
+        selector: question.clone(),
+        execution: None,
         ran_at: operation.invocation().at,
         read_position: reader.read_position()?,
         missing: services.missing(reader)?,
@@ -600,6 +626,15 @@ fn present<T>(
             unit: None,
         }],
     };
+    let target = match &snapshot.selection {
+        SelectionProof::Query { query } | SelectionProof::Empty { query } => {
+            format!("query:{query}")
+        }
+        SelectionProof::Fixed { references, .. } => match references.as_slice() {
+            [reference] => reference.to_string(),
+            _ => question.clone(),
+        },
+    };
     let (title, mut kind) = match selection.direct_target() {
         Some(ReadTarget::Session(id)) => session::title_and_kind(reader, id)?,
         Some(target) => (
@@ -625,9 +660,7 @@ fn present<T>(
         kind = HeaderKind::SavedQuery(Box::new(saved.header.clone()));
     }
     let header = ReadHeader {
-        target: selection
-            .direct_target()
-            .map_or_else(|| snapshot.query.clone(), ToString::to_string),
+        target,
         view: reading.options.view,
         title,
         kind,
@@ -742,16 +775,6 @@ fn record_compiled(
     history
         .record(Some(object), run, outcome)
         .map_err(Error::from)
-}
-
-/// Direct addresses and an already accepted population read stored records.
-fn executes_query(reading: &ResolvedRead, compiled: &CompiledTarget<'_>) -> bool {
-    reading.references.is_none()
-        && compiled.selection.direct_target().is_none()
-        && !matches!(
-            polylogue_model::Reference::parse(&reading.target),
-            Ok(reference) if !matches!(reference, polylogue_model::Reference::Query { .. })
-        )
 }
 
 fn compiled_run(
@@ -885,6 +908,27 @@ fn addressed_source(scope: &session::Scope) -> polylogue_model::Reference {
     }
 }
 
+fn addressed_snapshot(
+    reader: &Reader<'_>,
+    services: &impl ReadServices,
+    request: &ReadRequest,
+    operation: &Context,
+    source: Reference,
+) -> Result<ReadSnapshot, Error> {
+    Ok(ReadSnapshot {
+        selection: SelectionProof::fixed(vec![source]).map_err(Error::internal)?,
+        selector: request.target.clone(),
+        execution: None,
+        ran_at: operation.invocation().at,
+        read_position: reader.read_position()?,
+        missing: services.missing(reader)?,
+        enabled_alternates: request.alternates.clone(),
+        author: operation.invocation().authorship.author.clone(),
+        notes: Vec::new(),
+        incomplete: Vec::new(),
+    })
+}
+
 /// Record only the source that supplied a direct read. A completed page
 /// already proved this address at this cut and needs no query preparation.
 fn record_addressed_page(
@@ -900,7 +944,8 @@ fn record_addressed_page(
     let references = vec![reference];
     let fixed = FixedRun {
         id: operation::new_run_id(),
-        identity: polylogue_store::selection::population_id(&references)?,
+        identity: polylogue_model::query_objects::FixedReadPopulation::identity(&references)
+            .map_err(Error::internal)?,
     };
     record_fixed(
         reader, services, operation, history, fixed, references, None,
@@ -1169,6 +1214,7 @@ pub fn page(
                 operation,
                 &reading,
                 |compiled, snapshot, header, near| {
+                    let executes_query = matches!(snapshot.selection, SelectionProof::Query { .. });
                     let execute = || {
                         rows_page(
                             reader,
@@ -1184,16 +1230,13 @@ pub fn page(
                             },
                             snapshot,
                             header,
-                            ReadFraming::Query {
-                                query_id: compiled.selection.query_id(),
-                            },
                             compiled.page_version()?,
                             near,
                             None,
                             ReadFooter::default(),
                         )
                     };
-                    if cursor.is_none() && executes_query(&reading, compiled) {
+                    if cursor.is_none() && executes_query {
                         // The beginning and outcome use the writer's ordinary
                         // acknowledged queue. Release the completed-read slot.
                         drop(history);
@@ -1250,7 +1293,6 @@ fn rows_page(
     selected: &rows::Rows<'_>,
     snapshot: ReadSnapshot,
     header: ReadHeader,
-    framing: ReadFraming,
     versions: polylogue_model::BlobHash,
     near: Option<&NearFn<'_>>,
     object_facts: Option<&LayoutFacts>,
@@ -1258,10 +1300,35 @@ fn rows_page(
 ) -> Result<ReadPage, Error> {
     let key = cursor_seal(reader)?;
     let digest = request.row_digest();
-    let target = if matches!(request.references.as_deref(), Some([_, _, ..])) {
-        &snapshot.query
-    } else {
-        &reading.target
+    let framing = match (&snapshot.selection, &snapshot.execution) {
+        (_, Some(run)) => ReadFraming::Object { run: run.clone() },
+        (SelectionProof::Query { query } | SelectionProof::Empty { query }, None) => {
+            ReadFraming::Query {
+                query_id: query_language::identity::QueryId(query.0),
+            }
+        }
+        (
+            SelectionProof::Fixed {
+                identity,
+                references,
+            },
+            None,
+        ) => match references.as_slice() {
+            [reference] => ReadFraming::Address {
+                reference: reference.to_string(),
+            },
+            _ => ReadFraming::Fixed {
+                identity: *identity,
+            },
+        },
+    };
+    let fixed_target;
+    let target = match &framing {
+        ReadFraming::Fixed { identity } => {
+            fixed_target = format!("fixed:{identity}");
+            &fixed_target
+        }
+        _ => &reading.target,
     };
     let opened = request
         .cursor
@@ -1390,7 +1457,7 @@ fn rows_page(
     let first_row = backwards
         .then(|| pager.first_position().map(|place| place.selection.row))
         .flatten();
-    let pinned = request.pinned_result(selected);
+    let pinned = request.pinned_result(&snapshot.selection);
     let (request, target, digest) = match &pinned {
         Some(exact) => (exact, &exact.target, exact.row_digest()),
         None => (request, target, digest),
@@ -1463,32 +1530,23 @@ pub fn stream(
     if !request.delivery.streams() {
         return Err(Reason::StreamNeedsStreamDelivery {}.into());
     }
-    let route = match route(reader, request)? {
+    match route(reader, request)? {
         Route::Trace => return trace::stream(reader, services, request, operation, output),
         Route::Object(reference) => {
             return object::stream(reader, services, request, operation, reference, output);
         }
         Route::Session(scope) => {
-            let (reading, _) = reading(request)?;
             let session =
                 session::with_snapshot(reader, request, operation, scope, |request, scope| {
                     session::SessionReading::open(reader, request, operation, scope, None)
                 })?;
-            return prepared(
-                reader,
-                services,
-                operation,
-                &reading,
-                |_, snapshot, _, _| {
-                    session::stream(
-                        reader, services, request, operation, session, snapshot, output,
-                    )
-                },
-            );
+            return session::stream(reader, services, request, operation, session, output);
         }
-        route => route,
-    };
-    let query_route = matches!(&route, Route::Rows);
+        Route::Links(scope) => {
+            return links::stream(reader, services, request, operation, scope, output);
+        }
+        Route::Rows => (),
+    }
     let (reading, _) = reading(request)?;
     prepared(
         reader,
@@ -1496,13 +1554,9 @@ pub fn stream(
         operation,
         &reading,
         |compiled, snapshot, header, near| {
-            let record = query_route && executes_query(&reading, compiled);
-            let execute = || match route {
-                Route::Session(_) => unreachable!("session already prepared"),
-                Route::Links(scope) => links::stream(
-                    reader, services, request, operation, scope, snapshot, output,
-                ),
-                Route::Trace | Route::Object(_) | Route::Rows => rows_stream(
+            let record = matches!(snapshot.selection, SelectionProof::Query { .. });
+            let execute = || {
+                rows_stream(
                     reader,
                     services,
                     request,
@@ -1518,7 +1572,7 @@ pub fn stream(
                     ReadFooter::default(),
                     output,
                     !record,
-                ),
+                )
             };
             if record {
                 let footer = record_stream(

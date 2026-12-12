@@ -733,7 +733,11 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
 
 #[test]
 fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored_bytes() {
-    use polylogue_model::read::{ItemKind, ReadHeader, ReadItem, ValueState};
+    use polylogue_model::Reference;
+    use polylogue_model::bundle::SelectionProof;
+    use polylogue_model::read::{ItemKind, ReadHeader, ReadItem, SelectionKey, ValueState};
+
+    const ADDRESS: &str = "session:ai-studio:drive-id";
 
     fn reading(env: &crate::Fixture) -> (ReadHeader, Vec<ReadItem>) {
         // The system instruction is a harness message, which a default read
@@ -754,6 +758,11 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
         let mut header = None;
         let mut continuations = std::collections::BTreeSet::new();
         loop {
+            assert_eq!(
+                page.snapshot.selection,
+                SelectionKey::address(&Reference::parse(ADDRESS).unwrap()).unwrap()
+            );
+            assert!(page.snapshot.execution.is_none());
             if let Some(expected) = &header {
                 assert_eq!(&page.document.header, expected);
             } else {
@@ -795,6 +804,12 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
             panic!("bundle must start with its manifest");
         };
         manifest.validate().unwrap();
+        assert_eq!(manifest.selector, ADDRESS);
+        assert!(manifest.execution.is_none());
+        assert!(
+            matches!(manifest.selection, SelectionProof::Fixed { references, .. }
+            if references == [Reference::parse(ADDRESS).unwrap()])
+        );
         records
             .filter_map(|record| match record {
                 polylogue_model::bundle::Record::Message(row) => Some(row.message),
@@ -893,6 +908,30 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
     );
     assert!(!prompt.exists() && !listing.exists());
     drop(daemon);
+
+    let restored = polylogue_testkit::ClaudeHome::new();
+    let restored_config = restored.dir.path().join("config");
+    let restored_env = crate::Fixture::new(&restored.root, &restored.home, &restored_config);
+    let _restored_daemon = start_daemon(&restored_env);
+    let imported = cli(
+        &restored_env,
+        &[
+            "--deadline",
+            "none",
+            "--json",
+            "import",
+            w.dir.path().join("before-bundle").to_str().unwrap(),
+        ],
+    );
+    assert!(imported.status.success(), "{imported:?}");
+    wait_status(&restored_env, |s| {
+        s["store"]["messages"].as_u64() == Some(3)
+    });
+    assert_eq!(reading(&restored_env).0.title, before.0.title);
+    assert_eq!(
+        messages(&restored_env, &restored.dir.path().join("restored-bundle")),
+        before_messages
+    );
 }
 
 #[test]

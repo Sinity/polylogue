@@ -825,8 +825,11 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
         call.arguments["steps"][0]["physical"] = json!(physical);
         let first = crate::test_answers::read(call.at(now).answer(&d.daemon));
         assert_eq!(
-            first.snapshot.query, target,
-            "the acknowledged reading retains its original selector"
+            first.snapshot.selection,
+            polylogue_model::read::SelectionKey::address(
+                &polylogue_model::Reference::parse("session:claude-code:s1").unwrap()
+            )
+            .unwrap()
         );
         assert_eq!(first.document.header.target, target);
         let resume = first
@@ -867,6 +870,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
         d.pause_notices();
         let mut next = Some(resume);
         let mut previous = None;
+        let selection = first.snapshot.selection;
         let mut items = first.document.items;
         let mut seen = std::collections::BTreeSet::new();
         while let Some(ready) = next {
@@ -888,6 +892,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             );
             let page =
                 crate::test_answers::read(Call::from_request(&ready.request).answer(&d.daemon));
+            assert_eq!(page.snapshot.selection, selection);
             let repeat =
                 crate::test_answers::read(Call::from_request(&ready.request).answer(&d.daemon));
             assert_eq!(page.document.items, repeat.document.items);
@@ -1228,7 +1233,7 @@ fn accepted_fixed_read_keeps_family_revision_and_population_identity() {
         .answer(&d.daemon),
     );
     let repeated = crate::test_answers::read(Call::from_request(&restart).answer(&d.daemon));
-    assert_eq!(repeated.snapshot.query, first.snapshot.query);
+    assert_eq!(repeated.snapshot.selection, first.snapshot.selection);
     assert_eq!(repeated.document.items, first.document.items);
     let denied =
         crate::test_answers::refusal(Call::from_request(&restart).by_operator().answer(&d.daemon));

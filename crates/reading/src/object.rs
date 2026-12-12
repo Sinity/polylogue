@@ -2,7 +2,7 @@
 use super::ReadRequest;
 use super::*;
 use polylogue_model::Reason;
-use polylogue_model::{Reference, RunId, query_objects::*};
+use polylogue_model::{Reference, query_objects::*};
 
 fn accepted(operation: &crate::operation::Context) -> Result<Option<serde_json::Value>, Error> {
     operation
@@ -40,7 +40,6 @@ fn execute<T>(
         ReadRecord,
         ReadSnapshot,
         ReadHeader,
-        RunId,
         ReadFooter,
         &LayoutFacts,
         polylogue_model::BlobHash,
@@ -111,8 +110,10 @@ fn execute<T>(
             scope.check()?;
             let run_reference = Reference::Run(id.clone()).to_string();
             let snapshot = ReadSnapshot {
-                query: run_reference.clone(),
-                query_text: reference.to_string(),
+                selection: SelectionProof::fixed(vec![reference.clone()])
+                    .map_err(Error::internal)?,
+                selector: request.target.clone(),
+                execution: Some(id.clone()),
                 ran_at: operation.invocation().at,
                 read_position: positions,
                 missing: services.missing(reader)?,
@@ -209,15 +210,7 @@ fn execute<T>(
                     }
                 }
             };
-            let (value, next) = run(
-                projected,
-                snapshot,
-                header,
-                id,
-                footer,
-                &facts,
-                content_hash,
-            )?;
+            let (value, next) = run(projected, snapshot, header, footer, &facts, content_hash)?;
             reader.check()?;
             scope.check()?;
             Ok(crate::execution::InvocationResult {
@@ -252,7 +245,7 @@ pub(super) fn page(
         request,
         operation,
         reference,
-        |record, snapshot, header, id, footer, facts, content_hash| {
+        |record, snapshot, header, footer, facts, content_hash| {
             let (reading, _) = reading(request)?;
             crate::require_page_delivery(&reading)?;
             let page = rows_page(
@@ -264,7 +257,6 @@ pub(super) fn page(
                 &rows::Rows::Object(&record, kind),
                 snapshot,
                 header,
-                ReadFraming::Object { run: id },
                 content_hash,
                 None,
                 Some(facts),
@@ -291,7 +283,7 @@ pub(super) fn stream(
         request,
         operation,
         reference,
-        |record, snapshot, header, _, footer, facts, _| {
+        |record, snapshot, header, footer, facts, _| {
             let (reading, _) = reading(request)?;
             let footer = rows_stream(
                 reader,

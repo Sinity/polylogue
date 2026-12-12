@@ -47,20 +47,36 @@ pub fn visit(
     Ok(stats)
 }
 
-/// Identify a primary even when its version is unsupported. Ingress checks
-/// the manifest before admitting any of the package members.
-pub fn manifest(reader: impl std::io::Read) -> Result<Manifest, String> {
-    let mut stream = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader))
-        .into_iter::<Record>();
-    match stream.next() {
-        Some(Ok(Record::Manifest(manifest)))
-            if manifest.format == polylogue_model::bundle::FORMAT =>
-        {
-            Ok(*manifest)
-        }
-        Some(Ok(_)) | None => Err("a Polylogue bundle starts with its manifest".into()),
-        Some(Err(error)) => Err(error.to_string()),
+/// Recognize the manifest envelope before decoding its versioned body.
+/// An unsupported or invalid primary remains a bundle refusal.
+pub fn manifest(reader: impl std::io::Read) -> Option<Result<Manifest, String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        record: String,
+        data: Box<serde_json::value::RawValue>,
     }
+    #[derive(serde::Deserialize)]
+    struct Version {
+        format: String,
+        version: u32,
+    }
+    let mut stream = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader))
+        .into_iter::<Envelope>();
+    let first = stream.next()?.ok()?;
+    if first.record != "manifest" {
+        return None;
+    }
+    Some((|| {
+        let header: Version =
+            serde_json::from_str(first.data.get()).map_err(|error| error.to_string())?;
+        Manifest::check_version(&header.format, header.version)
+            .map_err(|error| error.to_string())?;
+        let manifest: Manifest =
+            serde_json::from_str(first.data.get()).map_err(|error| error.to_string())?;
+        manifest.validate().map_err(|error| error.to_string())?;
+        Ok(manifest)
+    })())
 }
 pub fn recognize(_: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;

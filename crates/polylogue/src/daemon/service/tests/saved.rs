@@ -282,13 +282,13 @@ fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
     assert_eq!(listing["references"], json!(["message:claude-code:u2"]));
 
     let named = test_answers::read(read("result:kept-name", 1));
-    assert_eq!(named.snapshot.query, whole.snapshot.query);
+    assert_eq!(named.snapshot.selection, whole.snapshot.selection);
     let named_row = test_answers::read(read("result:kept-name#1", 1));
-    assert_eq!(named_row.snapshot.query, one.snapshot.query);
+    assert_eq!(named_row.snapshot.selection, one.snapshot.selection);
     let transformed = test_answers::read(read("result:kept-name | limit 2", 1));
     let continuation = transformed.document.footer.next.unwrap().request;
     let unchanged = test_answers::read(Call::from_request(&continuation).answer(&d.daemon));
-    assert_eq!(unchanged.snapshot.query, transformed.snapshot.query);
+    assert_eq!(unchanged.snapshot.selection, transformed.snapshot.selection);
 
     let replacement = report(
         save(
@@ -300,8 +300,8 @@ fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
     );
     let current = test_answers::read(read("result:kept-name", 4_000));
     let latest = test_answers::read(read(&replacement.saved_rows.result, 4_000));
-    assert_eq!(current.snapshot.query, latest.snapshot.query);
-    assert_ne!(current.snapshot.query, whole.snapshot.query);
+    assert_eq!(current.snapshot.selection, latest.snapshot.selection);
+    assert_ne!(current.snapshot.selection, whole.snapshot.selection);
     let items = serde_json::to_string(&current.document.items).unwrap();
     assert!(items.contains("First original message"), "{items}");
     assert!(!items.contains("Second original message"), "{items}");
@@ -314,14 +314,14 @@ fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
         assert_eq!(next.arguments["references"], json!([address]));
         next.arguments["steps"][0]["budget"] = json!(4_000);
         let resumed = test_answers::read(Call::from_request(&next).answer(&d.daemon));
-        assert_eq!(resumed.snapshot.query, first.snapshot.query);
+        assert_eq!(resumed.snapshot.selection, first.snapshot.selection);
         let items = serde_json::to_string(&resumed.document.items).unwrap();
         assert_eq!(items.contains("First original message"), both, "{items}");
         assert!(items.contains("Second original message"), "{items}");
         let previous = resumed.document.footer.previous.unwrap().request;
         assert_eq!(previous.arguments["references"], json!([address]));
         let back = test_answers::read(Call::from_request(&previous).answer(&d.daemon));
-        assert_eq!(back.snapshot.query, first.snapshot.query);
+        assert_eq!(back.snapshot.selection, first.snapshot.selection);
         assert_eq!(back.document.items, first.document.items);
     }
 }

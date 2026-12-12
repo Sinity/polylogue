@@ -1,8 +1,8 @@
 //! Prepared queries and streaming rows bound to one Reader and access scope.
 pub use crate::query::{Param, Program, RowKind};
 use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
-use polylogue_model::read::ReadTarget;
 use polylogue_model::{DocumentId, MessageId, Reference, RevisionReference, SessionId};
+use polylogue_model::{query_objects::FixedReadPopulation, read::ReadTarget};
 use polylogue_query::catalog::{reference_unit, target_unit};
 pub use polylogue_query::plan::{Plan, ResolvedDefinition};
 use polylogue_query::{
@@ -116,15 +116,6 @@ impl PreparedSelection<'_> {
         check_selection_owner(self.reader, &self.scope, reader)
     }
 }
-/// Commit to each position, including repeats. A fixed population is not
-/// the canonical disjunction used when the user names a question.
-pub fn population_id(references: &[Reference]) -> crate::Result<QueryId> {
-    let mut digest = blake3::Hasher::new();
-    digest.update(b"polylogue.fixed-read.occurrences\0");
-    serde_json::to_writer(&mut digest, references)?;
-    Ok(QueryId(*digest.finalize().as_bytes()))
-}
-
 /// A population already chosen by the caller. It cannot execute a query.
 pub struct FixedSelection<'read> {
     reader: usize,
@@ -328,7 +319,7 @@ impl Reader<'_> {
         {
             return self.fixed_selection(
                 &[reference.clone()],
-                population_id(&[reference])?,
+                FixedReadPopulation::identity(&[reference])?,
                 None,
                 clock,
             );
@@ -349,7 +340,7 @@ impl Reader<'_> {
         accepted: Option<&polylogue_model::query_objects::RerunBinding>,
     ) -> Result<FixedSelection<'read>, StoreError> {
         let (query_id, saved_definition) = match (references.is_empty(), accepted) {
-            (false, _) => (population_id(references)?, None),
+            (false, _) => (FixedReadPopulation::identity(references)?, None),
             (true, Some(accepted)) => {
                 let ast = &accepted.bound_ast;
                 let root = match &ast.source {

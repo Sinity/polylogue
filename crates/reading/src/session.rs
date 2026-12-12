@@ -435,7 +435,7 @@ impl SessionReading {
             return Err(Reason::PhysicalNeedsRoot {}.into());
         }
         polylogue_store::read::limit::ReadLimit::set_stage("read composition");
-        let addressed = super::addressed_source(&resolved);
+        let addressed = bind::addressed(request, &resolved, opened);
         let scope =
             match bind::session_read(request).filter(|bound| opened.is_some() && bound.logical) {
                 Some(bound) => Scope {
@@ -775,14 +775,19 @@ pub(super) fn stream(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     mut reading: SessionReading,
-    snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
     let attribution = reading.runs.request.take();
     let shown = reading.shown(reader)?;
     let check = || still_wanted(reader);
     let mut header = reading.header.clone();
-    header.snapshot = Some(Box::new(snapshot));
+    header.snapshot = Some(Box::new(super::addressed_snapshot(
+        reader,
+        services,
+        request,
+        operation,
+        reading.addressed.clone(),
+    )?));
     header.options = Some(Box::new(request.options.clone()));
     let mut stream = output::Stream::begin(output, &check, &header)?;
     let mut emitted = HashSet::new();
