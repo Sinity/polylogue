@@ -57,11 +57,18 @@ fn exercise(sessions: u32) -> usize {
         }),
     )
     .unwrap();
+    // The live worker often observes a commit before the next status
+    // request. Its reads must advance through the same changed sessions.
+    let observed = new.running_candidates(now).unwrap();
+    assert!(observed.roots().is_empty());
+    assert!(observed.edited_files(now).is_empty());
+    assert_eq!(observed.untils(now).len(), 1);
     let totals = new.visible_activity_counts().unwrap();
     let origins = new.origin_sessions().unwrap();
     let running = new.running_candidates(now).unwrap().at(now);
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     assert_eq!(old.origin_sessions().unwrap(), old_origins);
+    assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
     assert_eq!(origins.len(), 1);
     assert_eq!(origins[0].sessions, u64::from(sessions));
     let all = recount(conn).unwrap();

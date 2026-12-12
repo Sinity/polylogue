@@ -149,6 +149,58 @@ struct RunningCandidate {
 pub struct RunningCandidates(Vec<RunningCandidate>);
 
 impl RunningCandidates {
+    /// Every root that the live events still say is alive, including
+    /// processes idle for longer than the live window.
+    pub fn roots(&self) -> Vec<LiveRoot> {
+        self.0
+            .iter()
+            .filter_map(|candidate| {
+                let facts = candidate.facts.as_ref()?;
+                if facts.root_gone_at.is_some() || facts.ended_at.is_some() {
+                    return None;
+                }
+                Some(LiveRoot {
+                    session: candidate.session.clone(),
+                    root: facts.root.clone()?,
+                    open_call: facts.open_call.is_some(),
+                })
+            })
+            .collect()
+    }
+
+    /// A stale session keeps its edited files until a commit or its end.
+    pub fn edited_files(&self, now: i64) -> Vec<LiveEditedFiles> {
+        self.0
+            .iter()
+            .filter_map(|candidate| {
+                let facts = candidate.facts.as_ref()?;
+                let cwd = candidate.cwd.as_ref()?;
+                if facts.edited_files.is_empty()
+                    || live::view(Some(facts), candidate.grew_at, now).state
+                        == live::LiveState::Ended
+                {
+                    return None;
+                }
+                Some(LiveEditedFiles {
+                    session: candidate.session.clone(),
+                    cwd: cwd.clone(),
+                    files: facts.edited_files.iter().cloned().collect(),
+                })
+            })
+            .collect()
+    }
+
+    /// The next clock transition of each session, without any new events.
+    pub fn untils(&self, now: i64) -> Vec<(String, i64)> {
+        self.0
+            .iter()
+            .filter_map(|candidate| {
+                let view = live::view(candidate.facts.as_ref(), candidate.grew_at, now);
+                Some((candidate.session.clone(), view.until?))
+            })
+            .collect()
+    }
+
     /// The running sessions at `now`: waiting first, then by how long each
     /// has been in its state.
     pub fn at(&self, now: i64) -> Vec<RunningSession> {
@@ -193,24 +245,6 @@ pub struct LiveRoot {
 }
 
 impl crate::Reader<'_> {
-    /// The sessions whose live state or stall would change at an instant
-    /// with no new live event, with that instant (`live_until`).
-    pub fn live_untils(&self, now: i64) -> Result<Vec<(String, i64)>> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT id, pl_live(live_facts, last_active_at, ?1, 'until') AS until FROM session s WHERE {}",
-            crate::session_sql::live_candidates("s", "?1")
-        ))?;
-        let rows = statement.query_map([now], |r| <(String, Option<i64>)>::try_from(r))?;
-        let mut out = Vec::new();
-        for row in rows {
-            if let (session, Some(until)) = row? {
-                out.push((session, until));
-            }
-        }
-        Ok(out)
-    }
-
     /// The sessions that may be running at `now`: those with live events or
     /// activity inside the live window, or an open root. Their states are
     /// computed at a later time by [`RunningCandidates::at`]; a session that
@@ -423,58 +457,5 @@ impl crate::Reader<'_> {
             messages,
             tool_calls,
         }))
-    }
-
-    /// The sessions not ended with edited files: each with its working
-    /// directory and the files it changed and has not committed.
-    pub fn live_edited_files(&self, now: i64) -> Result<Vec<LiveEditedFiles>> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT id, live_facts, last_active_at, cwd FROM session s WHERE {} AND cwd IS NOT NULL AND json_extract(live_facts, '$.edited_files') IS NOT NULL",
-            crate::session_sql::live_candidates("s", "?1")
-        ))?;
-        let rows = statement.query_map([now], |r| {
-            <(String, String, Option<i64>, String)>::try_from(r)
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (session, facts, grew_at, cwd) = row?;
-            let facts: LiveFacts = serde_json::from_str(&facts)?;
-            // A stale session keeps its edited files until a commit or its end.
-            if facts.edited_files.is_empty()
-                || live::view(Some(&facts), grew_at, now).state == live::LiveState::Ended
-            {
-                continue;
-            }
-            out.push(LiveEditedFiles {
-                session,
-                cwd,
-                files: facts.edited_files.into_iter().collect(),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Every session whose root process is alive by its live events.
-    pub fn live_roots(&self) -> Result<Vec<LiveRoot>> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(&format!(
-            "SELECT id, live_facts FROM session s WHERE {}",
-            crate::session_sql::live_root("s")
-        ))?;
-        let rows = statement.query_map([], |r| <(String, String)>::try_from(r))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (session, facts) = row?;
-            let facts: LiveFacts = serde_json::from_str(&facts)?;
-            if let Some(root) = facts.root {
-                out.push(LiveRoot {
-                    session,
-                    root,
-                    open_call: facts.open_call.is_some(),
-                });
-            }
-        }
-        Ok(out)
     }
 }

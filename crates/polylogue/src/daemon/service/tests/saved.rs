@@ -204,7 +204,15 @@ fn bare_result_matches_and_quoted_literal_ids_select_the_same_kept_population() 
         panic!("expected a kept result")
     };
     assert_eq!(id, "kept#source.matches-1");
-    let rows = crate::test_answers::ok(query(&d, r#"result:"kept#source.matches-1""#));
+    let rows = crate::test_answers::ok(query(&d, &kept.result));
+    for selection in [
+        format!("{}.rows", kept.result),
+        r#"result:"kept#source.matches-1".rows"#.into(),
+        r#"result:"kept#source.matches-1" | limit 1"#.into(),
+    ] {
+        let selected = crate::test_answers::ok(query(&d, &selection));
+        assert_eq!(selected["rows"], rows["rows"], "{selection}");
+    }
     for selection in [
         format!("{}.matches", kept.result),
         r#"result:"kept#source.matches-1".matches"#.into(),
@@ -212,6 +220,23 @@ fn bare_result_matches_and_quoted_literal_ids_select_the_same_kept_population() 
         let matches = crate::test_answers::ok(query(&d, &selection));
         assert_eq!(matches["count"], 1, "{selection}: {matches}");
         assert_ne!(matches["rows"], rows["rows"], "{selection}");
+    }
+}
+
+#[test]
+fn opaque_kept_row_addresses_select_the_stored_ordinal() {
+    let d = test_daemon::start("synthetic prompt");
+    for (id, row) in [
+        ("alpha|beta", "result:alpha|beta-1#0"),
+        ("alpha | limit 2", "result:alpha | limit 2-1#0"),
+        ("left(right", "result:left(right-1#0"),
+        ("left\"right", "result:left\"right-1#0"),
+        ("token#part%23", "result:token%23part%2523-1#0"),
+    ] {
+        let kept = report(save(id, None, "messages").answer(&d.daemon)).saved_rows;
+        assert_eq!(row, format!("{}#0", kept.result));
+        let listing = crate::test_answers::ok(query(&d, row));
+        assert_eq!(listing["references"], json!(["message:claude-code:u1"]));
     }
 }
 
