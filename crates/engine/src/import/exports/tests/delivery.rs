@@ -182,6 +182,74 @@ fn interrupted_delivery_delivers_the_same_sealed_prefix_again_from_archived_byte
 }
 
 #[test]
+fn forced_export_reread_corrects_the_clock_with_identical_callbacks() {
+    use polylogue_store::writer::{Again, Replacement};
+
+    let home = ClaudeHome::new();
+    let raw = source();
+    let (engine, _lock, plan) = plan(&home, &raw);
+    let writer = engine.writer();
+    let due = &plan.due;
+    let input = &due.input.id;
+    // Model a previous scan with an incorrect activity time. The clock
+    // isn't part of the callback seal, so the entire prefix will match.
+    let (mut staged, committed) =
+        Replacement::of(&writer, due.input.clone(), due.chain, due.stored).unwrap();
+    parse_export(
+        due,
+        &plan.chain,
+        &mut *parser(&plan),
+        &engine.blobs,
+        |item| {
+            let (mut step, cursor) = item.into_parse(due)?;
+            step.export_newest_at = Some(500);
+            staged.part(step)?;
+            Ok(cursor)
+        },
+    )
+    .unwrap();
+    staged.end().unwrap();
+    committed.recv().unwrap().unwrap();
+    assert!(engine.writer.flush().unwrap().errors.is_empty());
+    fs::remove_file(plan.path()).unwrap();
+    let clock = || home.count("SELECT stated_activity_at AS n FROM parse_state");
+    let order = || home.count("SELECT observed_at AS n FROM catch_up_order");
+    assert_eq!((clock(), order()), (500, 500));
+    assert!(engine.pending(input).unwrap().is_none());
+    let records = || home.count("SELECT used+skipped+unreadable AS n FROM parse_state");
+    assert_eq!(records(), 4);
+    let version = due.origin.parse_version();
+    let checkpoint = || {
+        writer
+            .chain_rows(input, due.chain, &version, due.stored)
+            .unwrap()
+    };
+    assert!(checkpoint().is_some());
+    assert_eq!(writer.again(Again::Origin("chatgpt".into())).unwrap(), 1);
+    assert!(checkpoint().is_none());
+    let pending = engine.pending(input).unwrap().unwrap();
+    assert!(pending.reparse);
+    let parsed = engine.parse_now(pending, None);
+    assert!(
+        matches!(parsed.end, crate::parse::End::Done),
+        "{:?}",
+        parsed.end
+    );
+    assert_eq!((clock(), order()), (2_000, 2_000));
+    assert_eq!(
+        writer
+            .again(Again::OriginWaiting("chatgpt".into()))
+            .unwrap(),
+        0
+    );
+    assert!(engine.pending(input).unwrap().is_none());
+    assert!(checkpoint().is_some());
+    assert_eq!(records(), 4);
+    assert_eq!(texts(&home, "chatgpt:old"), ["old body"]);
+    assert_eq!(texts(&home, "chatgpt:new"), ["new body"]);
+}
+
+#[test]
 fn an_element_the_parser_cannot_read_does_not_refuse_its_siblings() {
     let home = ClaudeHome::new();
     let mut readable = conversation("readable", 1, &[("kept-message", "kept body")]);

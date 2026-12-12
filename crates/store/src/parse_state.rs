@@ -9,6 +9,16 @@ use polylogue_model::chain::{ChainState, Outcomes};
 use polylogue_model::{ChainFailure, ChainFailureKind};
 use rusqlite::{Connection, params};
 
+/// The parser version a checkpoint can continue under (parse_state as p).
+/// A requested reread invalidates every kind of continuation together,
+/// while readers of the committed rows still see their original version.
+macro_rules! checkpoint_version {
+    () => {
+        "CASE WHEN p.force_reparse=1 THEN '' ELSE p.parser_version END"
+    };
+}
+pub(crate) use checkpoint_version;
+
 polylogue_model::stored_names! {
     /// The stored word of a chain that has a row.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +45,10 @@ row! {
         pub failure_detail: Option<String>,
     }
     statements {
-        pub(crate) const OF_CHAIN = "SELECT input_pk, chain, state,
-            CASE WHEN force_reparse=1 THEN '' ELSE parser_version END AS parser_version, parsed_length,
+        pub(crate) const OF_CHAIN = concat!("SELECT input_pk, chain, state, ",
+            checkpoint_version!(), " AS parser_version, parsed_length,
             waiting, used, skipped, unreadable, parser_state, failure_kind, failure_detail
-            FROM parse_state WHERE input_pk = ?1 AND chain = ?2";
+            FROM parse_state p WHERE input_pk = ?1 AND chain = ?2");
         pub(crate) const OF_INPUT_CHAIN = "SELECT p.input_pk, p.chain, p.state, p.parser_version,
             p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.parser_state, p.failure_kind,
             p.failure_detail
@@ -57,10 +67,13 @@ row! {
 /// The columns of a `parse_state` row aliased `p`, in [`ParseStateRow`]'s
 /// order, with the resume state read only as present or absent: what
 /// planning needs, without decoding every chain's parser state.
-pub(crate) const PLANNED_COLUMNS: &str = "p.input_pk, p.chain, p.state,
-    CASE WHEN p.force_reparse=1 THEN '' ELSE p.parser_version END,
+pub(crate) const PLANNED_COLUMNS: &str = concat!(
+    "p.input_pk, p.chain, p.state, ",
+    checkpoint_version!(),
+    ",
     p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
-    p.failure_kind, p.failure_detail";
+    p.failure_kind, p.failure_detail"
+);
 
 impl ParseStateRow {
     /// The state of a joined `parse_state` row whose [`PLANNED_COLUMNS`]

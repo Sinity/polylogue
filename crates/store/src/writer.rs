@@ -2531,7 +2531,7 @@ impl IndexWriterThread {
     }
 
     /// Whether `step` is an export delivery the index has already applied
-    /// ([`crate::wire_shapes::admit_export`]): a group of such steps changes
+    /// ([`crate::wire_shapes::admit`]): a group of such steps changes
     /// nothing and opens no transaction.
     fn export_applied(
         &self,
@@ -2541,7 +2541,7 @@ impl IndexWriterThread {
         step: &ParsePart,
     ) -> Result<bool> {
         Ok(step.delivery.is_some()
-            && !crate::wire_shapes::admit_export(&self.index, input, chain, length, step)?)
+            && crate::wire_shapes::admit(&self.index, input, chain, length, step)?.is_none())
     }
 
     /// Writes parse rows in one index transaction: `write` puts the steps'

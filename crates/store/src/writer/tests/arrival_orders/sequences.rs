@@ -1711,6 +1711,44 @@ fn a_parse_that_fails_in_place_of_an_exports_leaves_no_stated_activity() {
     );
 }
 
+/// Export deliveries can also come from an origin whose route is Copy.
+/// A replacement without deliveries no longer states the scan's time.
+#[test]
+fn replacing_an_export_scan_with_a_copy_restores_file_activity() {
+    for route in [Route::Export, Route::Copy] {
+        let w = test_archive();
+        let mut read = batch("scan", route, 0, Vec::new(), &[]);
+        read.input.id = BlobHash::of(&SOURCE_RECORD).to_string();
+        read.observation.as_mut().unwrap().seen_at_ms = 1_000;
+        read.parse = delivered(read.parse.remove(0));
+        for step in &mut read.parse {
+            step.export_newest_at = Some(300);
+        }
+        let mut input = read.input.clone();
+        let stored = w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        flushed(&w);
+        let activity = || {
+            query(
+                &w,
+                "SELECT stated_activity_at AS stated, observed_at AS ordered
+                 FROM parse_state CROSS JOIN catch_up_order",
+            )
+        };
+        assert_eq!(activity(), [json!({"stated": 300, "ordered": 300})]);
+
+        input.route = Route::Copy;
+        let mut replacement = Replacement::new().unwrap();
+        let mut step = ParsePart::new(Output::default(), RecordCounts::default(), 0..100, true);
+        step.parse_version = "synthetic=2".into();
+        replacement.part(step).unwrap();
+        w.writer
+            .replace_chain(input, stored.chain, 100, replacement)
+            .unwrap();
+        flushed(&w);
+        assert_eq!(activity(), [json!({"stated": null, "ordered": 1_000})]);
+    }
+}
+
 /// A chain states which repository a directory is, and its parse is
 /// replaced by one that does not: the sessions that ran there are of no
 /// repository, as when the chain was only ever read that way.
@@ -2103,11 +2141,12 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
             Some(&bytes("first", 0)),
         )
         .unwrap();
-    w.store_reading(
-        export("second", Some(200), "synthetic=1"),
-        Some(&bytes("second", 0)),
-    )
-    .unwrap();
+    let b = w
+        .store_reading(
+            export("second", Some(200), "synthetic=1"),
+            Some(&bytes("second", 0)),
+        )
+        .unwrap();
     let check = |w: &TestArchive, expected: &str| {
         flushed(w);
         assert_eq!(texts(w, "s"), [expected]);
@@ -2142,4 +2181,25 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
         check(&fresh, winner);
         check(&w, winner);
     }
+    // Both prefixes match their stored seals. Rereading just the first
+    // one must already change the winner, before its rival is replayed.
+    assert_eq!(
+        w.writer.again(Again::Origin("claude-code".into())).unwrap(),
+        2
+    );
+    for (chain, mut read) in [
+        (a.chain, export("first", Some(300), "synthetic=3")),
+        (b.chain, export("second", Some(200), "synthetic=1")),
+    ] {
+        read.observation = None;
+        read.change = Change::Reparse { chain };
+        w.store_reading(read, None).unwrap();
+        check(&w, "first");
+    }
+    assert_eq!(
+        w.writer
+            .again(Again::OriginWaiting("claude-code".into()))
+            .unwrap(),
+        0
+    );
 }

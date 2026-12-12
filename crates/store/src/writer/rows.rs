@@ -49,9 +49,9 @@ pub(crate) fn write_append(
     p.prepared.validate(&p.output)?;
     let chain = w.chain;
     validate_range(b, p)?;
-    if !crate::wire_shapes::admit_export(tx, &b.input.id, chain, b.length, p)? {
+    let Some(admitted) = crate::wire_shapes::admit(tx, &b.input.id, chain, b.length, p)? else {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
-    }
+    };
     let known: Option<(i64, bool, bool)> = tx
         .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
@@ -128,12 +128,7 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    let apply_wire = if first_replacement {
-        crate::wire_shapes::replace
-    } else {
-        crate::wire_shapes::apply
-    };
-    apply_wire(
+    crate::wire_shapes::apply_admitted(
         tx,
         crate::wire_shapes::Source {
             input_pk,
@@ -147,6 +142,8 @@ pub(crate) fn write_append(
             observed_at_ms: source_commit.observed_at_ms,
         },
         p,
+        admitted,
+        first_replacement,
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
@@ -158,8 +155,10 @@ pub(crate) fn write_append(
     // conversation the same however their deliveries interleave. It is kept
     // with the chain's parse, so the catch-up order can be computed again
     // from the parses present.
-    if p.delivery.is_some() || (p.reset && b.input.route == polylogue_model::Route::Export) {
-        let stated = p.export_newest_at.map(|newest| {
+    // A scan can arrive on any route. A reset without deliveries must
+    // withdraw its clock, even if the new parse is a copy.
+    if p.delivery.is_some() || (p.reset && known.is_some()) {
+        let stated = p.delivery.and(p.export_newest_at).map(|newest| {
             source_commit
                 .observed_at_ms
                 .map_or(newest, |read| newest.min(read))
@@ -175,7 +174,9 @@ pub(crate) fn write_append(
         if changed != 0 && known.is_some() {
             reselect_shared_messages(tx, input_pk, chain, touched)?;
         }
-        super::capture::take_in_stated_activity(tx, &b.input.id)?;
+        if changed != 0 || p.delivery.is_some() {
+            super::capture::take_in_stated_activity(tx, &b.input.id)?;
+        }
     }
     let mut attachment_faults = std::collections::BTreeMap::new();
     for failure in p

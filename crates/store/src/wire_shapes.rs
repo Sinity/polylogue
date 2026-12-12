@@ -8,7 +8,6 @@ use crate::{ParsePart, Result, StoreError};
 use polylogue_model::WireShape;
 use polylogue_model::batch::{ExportCursor, ExportDeliverySource, ReadRange};
 mod export;
-pub(crate) use export::admit_export;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -278,19 +277,43 @@ impl ChainParse {
     }
 }
 
-/// The stored state of one chain's parse under a parse version.
-fn stored_parse(tx: &Connection, source: Source<'_>, version: &str) -> Result<Option<ChainParse>> {
-    let state: Option<String> = tx
-        .prepare_cached(
-            "SELECT state FROM field_shape_parse WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
-        )?
-        .query_row(params![source.input_pk, source.chain, version], |row| {
-            row.get(0)
+/// The observations to update if this step writes rows. A reset keeps
+/// historical occurrences even when its old cursor cannot be used.
+pub(crate) struct Admitted {
+    previous: Option<ChainParse>,
+}
+
+/// Check the callback once before either the rows or their counts change.
+/// None means this export delivery is already committed.
+pub(crate) fn admit(
+    tx: &Connection,
+    input: &str,
+    chain: i64,
+    length: u64,
+    step: &ParsePart,
+) -> Result<Option<Admitted>> {
+    let stored = tx
+        .prepare_cached(concat!(
+            "SELECT w.state, w.active AND NOT EXISTS (
+                 SELECT 1 FROM parse_state p WHERE p.input_pk=w.input_pk AND p.chain=w.chain
+                 AND ",
+            crate::parse_state::checkpoint_version!(),
+            "<>?3)
+             FROM field_shape_parse w JOIN input_key i ON i.pk=w.input_pk
+             WHERE i.id=?1 AND w.chain=?2 AND w.parser_version=?3"
+        ))?
+        .query_row(params![input, chain, step.parse_version], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
         })
         .optional()?;
-    Ok(state
-        .map(|json| serde_json::from_str::<ChainParse>(&json))
-        .transpose()?)
+    let (previous, reusable) = match stored {
+        Some((json, reusable)) => (Some(serde_json::from_str(&json)?), reusable),
+        None => (None, false),
+    };
+    if !export::accept(previous.as_ref().filter(|_| reusable), length, step)? {
+        return Ok(None);
+    }
+    Ok(Some(Admitted { previous }))
 }
 
 /// Apply before or after the parse checkpoint, in the same transaction.
@@ -300,26 +323,25 @@ fn stored_parse(tx: &Connection, source: Source<'_>, version: &str) -> Result<Op
 /// so its bytes are not compared); a step that starts inside the frontier and
 /// extends past it, or repeats the last range with different bytes, fails.
 pub fn apply(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
-    apply_inner(tx, source, step, false)
+    if let Some(admitted) = admit(tx, source.input, source.chain, source.length, step)? {
+        apply_admitted(tx, source, step, admitted, false)?;
+    }
+    Ok(())
 }
 
-/// A whole-chain replacement starts a new aggregate in its existing
-/// transaction. Parser reset flags alone do not grant this operation.
-pub(crate) fn replace(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
-    if !step.reset || step.delivery.is_some() {
+pub(crate) fn apply_admitted(
+    tx: &Connection,
+    source: Source<'_>,
+    step: &ParsePart,
+    Admitted { previous }: Admitted,
+    replacement: bool,
+) -> Result<()> {
+    // Only a whole-chain byte replacement can restart the aggregate.
+    if replacement && (!step.reset || step.delivery.is_some()) {
         return Err(StoreError::internal(
             "wire replacement requires its first reset step",
         ));
     }
-    apply_inner(tx, source, step, true)
-}
-
-fn apply_inner(
-    tx: &Connection,
-    source: Source<'_>,
-    step: &ParsePart,
-    replacement: bool,
-) -> Result<()> {
     // A failed parse observed no records; its standing is the parse state's.
     if step
         .failure
@@ -353,32 +375,31 @@ fn apply_inner(
         },
     };
     let export_delivery = step.delivery.is_some();
-    if !admit_export(tx, source.input, source.chain, source.length, step)? {
-        return Ok(());
-    }
     let reset = if export_delivery {
         step.reset
     } else {
         step.reset || step.start == 0
     };
-    let computed_hash = blake3::hash(&serde_json::to_vec(&(
-        step.start,
-        step.parsed_upto,
-        reset,
-        &step.counts.wire_shapes,
-        step.counts.records,
-        step.counts
-            .unreadable
-            .values()
-            .copied()
-            .try_fold(0u64, add)?,
-    ))?)
-    .to_hex()
-    .to_string();
-    let hash = step
-        .delivery
-        .map_or(computed_hash, |delivery| delivery.body_hash.to_string());
-    let previous = stored_parse(tx, source, &step.parse_version)?;
+    let unreadable = step
+        .counts
+        .unreadable
+        .values()
+        .copied()
+        .try_fold(0u64, add)?;
+    let hash = if let Some(delivery) = step.delivery {
+        delivery.body_hash.to_string()
+    } else {
+        blake3::hash(&serde_json::to_vec(&(
+            step.start,
+            step.parsed_upto,
+            reset,
+            &step.counts.wire_shapes,
+            step.counts.records,
+            unreadable,
+        ))?)
+        .to_hex()
+        .to_string()
+    };
     // The observations are of the parse's rows and follow them. A step
     // from the chain's first byte that ends before the observations do
     // starts the parse again: the row writer drops the chain's rows and
@@ -451,12 +472,7 @@ fn apply_inner(
                 old.prefix_missing || (!export_delivery && step.start != old.parsed_to)
             })
         },
-        unreadable: step
-            .counts
-            .unreadable
-            .values()
-            .copied()
-            .try_fold(0u64, add)?,
+        unreadable,
         first: if export_delivery && step.reset {
             occurrence.clone()
         } else {
