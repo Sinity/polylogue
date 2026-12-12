@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+runner=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --memory-fixtures)
+            # The job still owns TMPDIR and Cargo's target. Only the
+            # disposable test archives live in this private mount.
+            fixtures=${DEVKIT_SCRATCH:?memory fixtures need a job scratch directory}/fixtures
+            runner=(
+                bwrap --die-with-parent --bind / / --dev-bind /dev /dev
+                --size 268435456 --perms 0700 --tmpfs "$fixtures"
+                --setenv DEVKIT_SCRATCH "$fixtures" --
+            )
+            shift
+            ;;
         --incremental)
             export CARGO_INCREMENTAL=1
             shift
@@ -25,4 +37,4 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-exec "$(dirname -- "$0")/shell" cargo run --locked --quiet -p xtask -- test "$@"
+exec "$(dirname -- "$0")/shell" "${runner[@]}" cargo run --locked --quiet -p xtask -- test "$@"
