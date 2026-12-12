@@ -300,7 +300,12 @@ fn overlapping_writer_cost() {
     const WIDTH: u64 = 1024;
     const INPUTS: u64 = 12;
     crate::timing::set_workers_enabled(true);
-    for (stride, reverse) in [(0, false), (8, false), (8, true), (1, false)] {
+    for (stride, reverse, changed) in [
+        (0, false, 0),
+        (8, false, 128),
+        (8, true, 128),
+        (1, false, WIDTH),
+    ] {
         let w = test_archive();
         let mut parts = Vec::new();
         for n in 0..INPUTS {
@@ -375,7 +380,6 @@ fn overlapping_writer_cost() {
             .unwrap(),
             WIDTH * (INPUTS - 1)
         );
-        let changed = if stride == 0 { 0 } else { WIDTH / stride };
         assert_eq!(
             conn.scalar::<u64>(
                 "SELECT count(*) FROM (SELECT DISTINCT message_id, hash FROM message_parse)",
