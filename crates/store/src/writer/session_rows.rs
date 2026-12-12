@@ -1326,7 +1326,8 @@ pub(super) struct RowPlace<'a> {
 pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<Value>> {
     let held = row.statement;
     let text = |x: Option<&str>| x.map_or(Value::Null, |x| Value::Text(x.to_owned()));
-    let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len());
+    // Inserts append the row key and ID to this same buffer.
+    let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len() + 2);
     columns.push(Value::Integer(row.session_pk));
     columns.push(Value::Blob(held.hash.clone()));
     columns.push(held.blocks_hash.clone().map_or(Value::Null, Value::Blob));

@@ -34,7 +34,7 @@ pub(in crate::writer) struct NewMessage {
     pub parent: Option<String>,
     pub at: Option<i64>,
     pub order: Vec<u8>,
-    /// Its row ([`MESSAGE_COLUMNS`]).
+    /// Its row ([`MESSAGE_COLUMNS`]), consumed by the insert.
     pub row: Vec<Value>,
     pub blocks: Vec<NewBlock>,
 }
@@ -55,6 +55,12 @@ struct WrittenResult<'a> {
     position: i64,
     outcome: &'a Option<ResultOutcome>,
     at: Option<i64>,
+}
+
+impl WrittenResult<'_> {
+    fn place(&self) -> (&[u8], &str, i64) {
+        (self.order, self.message, self.position)
+    }
 }
 
 /// Keys listed per statement: a statement's list is one JSON parameter.
@@ -90,7 +96,7 @@ fn for_keys<T>(
 pub(in crate::writer) fn write_messages(
     tx: &Connection,
     changes: &ChangeSummary,
-    messages: &[NewMessage],
+    messages: &mut [NewMessage],
     alone: bool,
     dependents: Dependents<'_>,
 ) -> Result<Vec<i64>> {
@@ -100,35 +106,25 @@ pub(in crate::writer) fn write_messages(
     let mut written = Vec::with_capacity(messages.len());
     let mut next_message: i64 = tx.scalar("SELECT coalesce(max(pk), 0) FROM message", [])?;
     let mut next_block: i64 = tx.scalar("SELECT coalesce(max(pk), 0) FROM block", [])?;
-    let mut rows = Vec::new();
-    let mut blocks = Vec::new();
-    // Calls and results written, by (session row, call ID).
+    let mut rows = Vec::with_capacity(messages.len());
+    let mut blocks = Vec::with_capacity(messages.iter().map(|m| m.blocks.len()).sum());
     let mut calls = BTreeMap::<(i64, &str), Vec<(i64, &CallFacts, Option<i64>)>>::new();
-    let mut results = BTreeMap::<(i64, &str), Vec<WrittenResult<'_>>>::new();
+    let mut results = BTreeMap::<(i64, &str), WrittenResult<'_>>::new();
     let mut unnamed_calls = Vec::new();
-    // How many replies written each parent has, and each written message's
-    // order.
-    let mut orders = HashMap::<(i64, &str), &[u8]>::new();
-    let mut replies = HashMap::<(i64, &str), i64>::new();
-    for message in messages {
+    let int = |n: Option<i64>| n.map_or(Value::Null, Value::Integer);
+    for message in messages.iter_mut() {
         let pk = match message.pk {
             Some(pk) => pk,
             None => {
                 next_message += 1;
-                let mut row = Vec::with_capacity(message.row.len() + 2);
-                row.push(Value::Integer(next_message));
-                row.push(Value::Text(message.id.clone()));
-                row.extend(message.row.iter().cloned());
-                rows.push(row);
+                message.row.push(Value::Integer(next_message));
+                message.row.push(Value::Text(message.id.clone()));
+                rows.push(message.row.as_slice());
                 if alone {
                     changes.inserted_message(
                         message.session_pk,
                         Key::message(&message.order, &message.id),
                     );
-                    if let Some(parent) = &message.parent {
-                        *replies.entry((message.session_pk, parent)).or_default() += 1;
-                    }
-                    orders.insert((message.session_pk, &message.id), &message.order);
                 } else {
                     changes.new_message(next_message);
                 }
@@ -139,27 +135,33 @@ pub(in crate::writer) fn write_messages(
         for (position, block) in message.blocks.iter().enumerate() {
             next_block += 1;
             let call_id = block.facts.call_id.as_deref();
-            let mut row = vec![
+            let [hash, media, file, size, url, direction, encrypted, other] =
+                block.facts.tail.clone();
+            blocks.push([
                 Value::Integer(next_block),
                 Value::Integer(pk),
                 Value::Integer(message.session_pk),
                 Value::Integer(position as i64),
                 Value::Text(block.facts.kind.to_owned()),
-                block.text_id.map_or(Value::Null, Value::Integer),
+                int(block.text_id),
                 Value::Integer(block.piece.group),
                 Value::Integer(block.piece.start),
                 Value::Integer(block.piece.length),
-                block.piece.data_length.map_or(Value::Null, Value::Integer),
-                call_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
-            ];
-            row.extend(block.facts.tail.iter().cloned());
-            row.push(
+                int(block.piece.data_length),
+                block.facts.call_id.clone().map_or(Value::Null, Value::Text),
+                hash,
+                media,
+                file,
+                size,
+                url,
+                direction,
+                encrypted,
+                other,
                 block
                     .source_position
                     .clone()
                     .map_or(Value::Null, Value::Text),
-            );
-            blocks.push(row);
+            ]);
             if let Some(call) = &block.call {
                 match call_id {
                     Some(id) => calls
@@ -170,22 +172,25 @@ pub(in crate::writer) fn write_messages(
                 }
             }
             if let (Some(outcome), Some(id)) = (&block.result, call_id) {
-                results
-                    .entry((message.session_pk, id))
-                    .or_default()
-                    .push(WrittenResult {
-                        order: &message.order,
-                        message: &message.id,
-                        position: position as i64,
-                        outcome,
-                        at: message.at,
-                    });
+                let candidate = WrittenResult {
+                    order: &message.order,
+                    message: &message.id,
+                    position: position as i64,
+                    outcome,
+                    at: message.at,
+                };
+                let key = (message.session_pk, id);
+                if results
+                    .get(&key)
+                    .is_none_or(|r| candidate.place() < r.place())
+                {
+                    results.insert(key, candidate);
+                }
             }
         }
         changes.session(message.session_pk);
     }
-    // The call IDs the sessions' stored rows name already, and what the
-    // sessions hold of the parents these messages reply to.
+    // Look for earlier calls and results before inserting any blocks.
     let mut open = BTreeSet::<(i64, String)>::new();
     if alone {
         let mut by_session = BTreeMap::<i64, BTreeSet<&str>>::new();
@@ -208,72 +213,8 @@ pub(in crate::writer) fn write_messages(
                 open.insert((session, call));
             }
         }
-        let mut by_session = BTreeMap::<i64, Vec<&str>>::new();
-        for &(session, parent) in replies.keys() {
-            by_session.entry(session).or_default().push(parent);
-        }
-        for (session, parents) in by_session {
-            let stored: HashMap<String, i64> = for_keys(
-                tx,
-                "SELECT parent_id, count(*) FROM message INDEXED BY message_parent
-                 WHERE session_pk=?2 AND parent_id IN (SELECT value FROM json_each(?1))
-                   AND duplicate_of IS NULL GROUP BY parent_id",
-                &parents,
-                session,
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )?
-            .into_iter()
-            .collect();
-            // A parent with a second reply may have become a branch point:
-            // the change reaches its row.
-            let branching: Vec<&str> = parents
-                .iter()
-                .copied()
-                .filter(|parent| {
-                    stored.get(*parent).copied().unwrap_or(0) + replies[&(session, *parent)] >= 2
-                })
-                .collect();
-            let held: Vec<&str> = branching
-                .iter()
-                .copied()
-                .filter(|parent| !orders.contains_key(&(session, *parent)))
-                .collect();
-            let held: HashMap<String, Vec<u8>> = for_keys(
-                tx,
-                "SELECT id, session_order FROM message
-                 WHERE session_pk=?2 AND id IN (SELECT value FROM json_each(?1))",
-                &held,
-                session,
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )?
-            .into_iter()
-            .collect();
-            for parent in branching {
-                let order = orders
-                    .get(&(session, parent))
-                    .copied()
-                    .or_else(|| held.get(parent).map(Vec::as_slice));
-                if let Some(order) = order {
-                    changes.reached(session, Key::message(order, parent));
-                }
-            }
-        }
-        // An event that arrived before the message it follows is placed
-        // again now that the message is here.
-        let ids: Vec<&str> = orders.keys().map(|(_, id)| *id).collect();
-        for (pk, event) in for_keys(
-            tx,
-            "SELECT pk, coalesce(stated_id, id) FROM event
-             WHERE after_message_id IN (SELECT value FROM json_each(?1)) AND ?2",
-            &ids,
-            1,
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )? {
-            changes.event(tx, pk)?;
-            dependents.events.insert(event);
-        }
     }
-    let mut call_rows = Vec::new();
+    let mut call_rows = Vec::with_capacity(unnamed_calls.len() + calls.len());
     let mut call_row = |session_pk: i64,
                         block_pk: i64,
                         call_id: Option<&str>,
@@ -281,8 +222,7 @@ pub(in crate::writer) fn write_messages(
                         facts: &CallFacts,
                         pairing: &Pairing| {
         let text = |value: &Option<String>| value.clone().map_or(Value::Null, Value::Text);
-        let int = |value: Option<i64>| value.map_or(Value::Null, Value::Integer);
-        call_rows.push(vec![
+        call_rows.push([
             Value::Integer(session_pk),
             Value::Integer(block_pk),
             call_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
@@ -321,11 +261,7 @@ pub(in crate::writer) fn write_messages(
             dependents.calls.insert((session_pk, call.to_owned()));
             Pairing::unpaired()
         } else {
-            let first = results.get(&(session_pk, call)).and_then(|found| {
-                found.iter().min_by(|a, b| {
-                    (a.order, a.message, a.position).cmp(&(b.order, b.message, b.position))
-                })
-            });
+            let first = results.get(&(session_pk, call));
             Pairing::of(
                 first.map(|result| {
                     (
@@ -344,7 +280,7 @@ pub(in crate::writer) fn write_messages(
     }
     parses::insert_rows(
         tx,
-        &format!("INSERT INTO message(pk,id,{})", MESSAGE_COLUMNS.join(",")),
+        &format!("INSERT INTO message({},pk,id)", MESSAGE_COLUMNS.join(",")),
         MESSAGE_COLUMNS.len() + 2,
         &rows,
     )?;
@@ -364,5 +300,52 @@ pub(in crate::writer) fn write_messages(
         17,
         &call_rows,
     )?;
+    if alone {
+        // Each inserted key already reaches its own summary position.
+        // Only an older parent can move the starting point farther back.
+        let ids: HashSet<_> = messages.iter().map(|m| m.id.as_str()).collect();
+        let mut parents = BTreeMap::<i64, BTreeSet<&str>>::new();
+        for message in messages.iter() {
+            if let Some(parent) = message.parent.as_deref()
+                && !ids.contains(parent)
+            {
+                parents
+                    .entry(message.session_pk)
+                    .or_default()
+                    .insert(parent);
+            }
+        }
+        for (session, parents) in parents {
+            for key in for_keys(
+                tx,
+                "SELECT p.session_order,p.id FROM message p INDEXED BY message_id
+                 WHERE p.session_pk=?2 AND p.id IN (SELECT value FROM json_each(?1))
+                   AND EXISTS (SELECT 1 FROM message c INDEXED BY message_parent
+                         WHERE c.session_pk=?2 AND c.parent_id=p.id AND c.duplicate_of IS NULL
+                         LIMIT 1 OFFSET 1)",
+                &parents.into_iter().collect::<Vec<_>>(),
+                session,
+                |row| {
+                    Ok(Key::message(
+                        &row.get::<_, Vec<u8>>(0)?,
+                        &row.get::<_, String>(1)?,
+                    ))
+                },
+            )? {
+                changes.reached(session, key);
+            }
+        }
+        for (pk, event) in for_keys(
+            tx,
+            "SELECT pk, coalesce(stated_id, id) FROM event
+             WHERE after_message_id IN (SELECT value FROM json_each(?1)) AND ?2",
+            &ids.into_iter().collect::<Vec<_>>(),
+            1,
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )? {
+            changes.event(tx, pk)?;
+            dependents.events.insert(event);
+        }
+    }
     Ok(written)
 }

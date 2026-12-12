@@ -126,3 +126,34 @@ fn oversized_background_duration_keeps_the_stored_result() {
         .collect();
     assert_eq!(results, [&messages(27).1.blocks[0]]);
 }
+
+#[test]
+fn a_batch_pairs_by_source_order_even_when_a_later_result_arrives_first() {
+    let w = test_archive();
+    let (call, first) = messages(27);
+    let (_, mut later) = messages(91);
+    later.id = MessageId::parse("claude-code:later").unwrap();
+    w.store_reading(
+        batch(
+            "duration",
+            Route::Live,
+            0,
+            vec![row(0, call), row(20, later), row(10, first)],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.summarize().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .query(
+                "SELECT result_message_id, reported_duration_ms FROM tool_call",
+                &[]
+            )
+            .unwrap(),
+        [serde_json::json!({"result_message_id":"claude-code:r","reported_duration_ms":27})]
+    );
+}

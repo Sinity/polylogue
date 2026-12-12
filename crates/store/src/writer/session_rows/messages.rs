@@ -1933,6 +1933,16 @@ pub(in crate::writer) fn write(
                     true,
                 );
         }
+        // Only an unclaimed key with no possible renaming may go
+        // straight to the display. Overlap requires reduction of
+        // this key, regardless of whether its session needs work.
+        let alone = found.unclaimed()
+            && !repeated.contains(id.as_str())
+            && plain.names_only(&row.message)?
+            && prepared.has_all_blocks()
+            && message_rows.messages[i].is_some()
+            && !(row.id_kind == IdKind::Content
+                && facts.newer_complete(tx, chain.input_pk, chain.chain)?);
         // A merge is a new value: its content and texts are prepared here.
         let (layout, hash, blocks_hash, content, keys) = match merged {
             Some((mut message, selection)) => {
@@ -1968,7 +1978,7 @@ pub(in crate::writer) fn write(
                     merged.hash,
                     merged.blocks_hash,
                     content,
-                    serde_json::to_string(&keys)?,
+                    Some(serde_json::to_string(&keys)?),
                 )
             }
             None => {
@@ -1979,7 +1989,15 @@ pub(in crate::writer) fn write(
                 if texts.is_none() {
                     texts = Some(step_texts(tx, step, &written)?);
                 }
-                let keys = text_keys(&prepared.texts, texts.as_ref().expect("resolved above"))?;
+                // A direct statement names its texts through its block rows.
+                let keys = if alone {
+                    None
+                } else {
+                    Some(text_keys(
+                        &prepared.texts,
+                        texts.as_ref().expect("resolved above"),
+                    )?)
+                };
                 (
                     prepared.layout(),
                     prepared.hash,
@@ -2016,7 +2034,7 @@ pub(in crate::writer) fn write(
             blocks_hash: blocks_hash.map(|hash| hash.to_vec()),
             stored: content,
             layout,
-            text_keys: Some(keys),
+            text_keys: keys,
             start: kept_place.map_or(offset, |own| own.start),
             length: kept_place.map_or(parses::position(row.end.max(row.offset))? - offset, |own| {
                 own.length
@@ -2094,16 +2112,6 @@ pub(in crate::writer) fn write(
                 touch(&held, touched);
             }
             None => {
-                // Only an unclaimed key with no possible renaming may go
-                // straight to the display. Overlap requires reduction of
-                // this key, regardless of whether its session needs work.
-                let alone = found.unclaimed()
-                    && !repeated.contains(id.as_str())
-                    && plain.names_only(&row.message)?
-                    && held.layout.is_complete()
-                    && message_rows.messages[i].is_some()
-                    && !(held.content_named
-                        && facts.newer_complete(tx, chain.input_pk, chain.chain)?);
                 if !alone {
                     let beside = found.shown;
                     let insert = match &mut insert_beside {
@@ -2195,7 +2203,7 @@ pub(in crate::writer) fn write(
     write_messages(
         tx,
         chain.changes,
-        &new_messages,
+        &mut new_messages,
         true,
         Dependents {
             calls: &mut touched.unpaired,
@@ -3069,7 +3077,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     write_messages(
                         tx,
                         self.context.changes,
-                        &[NewMessage {
+                        &mut [NewMessage {
                             pk: Some(pk),
                             id: id.to_owned(),
                             session_pk,
@@ -3092,7 +3100,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 let pk = write_messages(
                     tx,
                     self.context.changes,
-                    &[NewMessage {
+                    &mut [NewMessage {
                         pk: None,
                         id: id.to_owned(),
                         session_pk,
