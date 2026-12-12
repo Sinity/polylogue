@@ -68,8 +68,22 @@ Put a representative source file in the printed home. Use the printed CLI
 path from a second terminal to read the conversation, or open the printed web
 address. Reuse `"$dev_root"` to keep the archive and inputs across restarts. The printed `archive:` line is the archive the started daemon reports serving. The root's `config/polylogue/polylogue.toml` is written only when missing; if one already there sends the daemon to another archive, a `note:` line under it says which file, why, and the `archive = ` line that serves the root's own.
 Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
-through `PATH`, sets home, XDG, source and temporary directories under the
-root, and chooses a free web port.
+through `PATH`, clears the rest of the inherited environment, and sets
+`HOME`, the XDG directories and `TMPDIR` under the root. It chooses a free
+web port. Use a fresh root and the printed CLI to keep source discovery and
+client requests within the temporary deployment. The
+`cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon`
+scenario exercises this launcher with `--binary` and a parent environment
+pointing to separate synthetic provider homes.
+
+When launching the checkout binary directly, use the same environment
+boundary for the daemon and every client. Set an absolute temporary
+`HOME` and XDG directories, clear inherited provider overrides, and pass
+an explicit `--archive` (and `--config` when using a separate deployment
+file). The installed command may set deployment paths itself. An alternate
+`--archive` gets its own spools automatically, and source capture still
+uses the supplied home and provider overrides. Use `daemon --no-sources`
+for archive-only work.
 
 Use a fresh root when testing first capture. To compare two builds,
 start both binaries from separate copies of the same stopped archive and

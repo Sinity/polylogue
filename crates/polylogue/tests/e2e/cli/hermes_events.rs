@@ -98,8 +98,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
         }));
         let second_archive = dir.path().join("second-archive");
         let second_env =
-            crate::Fixture::new(second_archive.as_path(), home.as_path(), config.as_path())
-                .with_own_state();
+            crate::Fixture::new(second_archive.as_path(), home.as_path(), config.as_path());
         {
             let _second = start_daemon(&second_env);
             let result = cli(

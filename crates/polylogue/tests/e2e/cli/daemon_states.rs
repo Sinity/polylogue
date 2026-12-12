@@ -368,11 +368,11 @@ impl Downgrading {
 
 /// A managed MCP server through `downgrading`; `installed`, when given, is
 /// what `polylogue` on its `PATH` runs.
-fn managed_mcp(
+fn managed_command(
     env: &crate::Fixture,
     downgrading: &Downgrading,
     installed: Option<&std::path::Path>,
-) -> Mcp {
+) -> Command {
     let mut command = env.native_command();
     command.env("POLYLOGUE_MCP_SOCKET", &downgrading.socket);
     if let Some(installed) = installed {
@@ -381,7 +381,7 @@ fn managed_mcp(
         std::os::unix::fs::symlink(installed, bin.join("polylogue")).unwrap();
         command.env("PATH", std::env::join_paths([bin, env.tools()]).unwrap());
     }
-    Mcp::start_command(command)
+    command
 }
 
 fn call(id: u64, method: &str, params: Value) -> String {
@@ -403,7 +403,7 @@ fn relaunched(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/environ"))
         .unwrap()
         .split(|byte| *byte == 0)
-        .any(|variable| variable == b"POLYLOGUE_MCP_RELAUNCHED=1")
+        .any(|variable| variable.starts_with(b"POLYLOGUE_MCP_RELAUNCHED=/"))
 }
 
 /// An MCP server older than the daemon (one an agent session started
@@ -424,7 +424,7 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
     let _daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
-    let mut mcp = managed_mcp(&env, &downgrading, Some(&installed));
+    let mut mcp = Mcp::start_command(managed_command(&env, &downgrading, Some(&installed)));
     let pid = mcp.pid();
     // Tool lists answered without the daemon, more than the output pipe
     // holds, the call the daemon refuses and the start of the next request
@@ -491,6 +491,128 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
     assert!(relaunched(pid));
 }
 
+#[test]
+fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive");
+    let env = crate::Fixture::new(
+        &archive,
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let relay = Downgrading::start(&env, dir.path(), 1);
+    let client = crate::Fixture::new(
+        &archive,
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    )
+    .with_runtime(dir.path().join("client"));
+    std::fs::create_dir_all(client.socket().parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&relay.socket, client.socket()).unwrap();
+    let launcher = dir.path().join("installed");
+    std::fs::write(&launcher, "#!/bin/sh\nexec \"$BINARY\" mcp \"$@\"\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Explicit selectors take precedence over a managed default socket.
+    // This must remain true when a wrapper already supplies the verb.
+    let mut command = client.command();
+    command
+        .env("POLYLOGUE_MCP_COMMAND", launcher)
+        .env("POLYLOGUE_MCP_SOCKET", dir.path().join("other.sock"))
+        .env("BINARY", std::fs::canonicalize(crate::BIN).unwrap());
+    let mut mcp = Mcp::start_command(command);
+    let reply = mcp.request(
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["value"]["archive"],
+        archive.to_str().unwrap(),
+        "{reply}"
+    );
+    assert_eq!(relay.downgraded(), 1);
+}
+
+#[test]
+fn a_handoff_to_a_different_endpoint_stops_before_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let out = env
+        .native_command()
+        .arg("mcp")
+        .env("POLYLOGUE_MCP_RELAUNCHED", dir.path().join("other.sock"))
+        .env("POLYLOGUE_MCP_HANDOFF", "987")
+        .stdin(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("different daemon socket"), "{stderr}");
+}
+
+/// An inline client sends its version with each request. There is no
+/// initialize exchange to repeat when the daemon changes.
+#[test]
+fn an_inline_mcp_call_survives_a_daemon_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let downgrading = Downgrading::start(&env, dir.path(), 1);
+    let installed = std::fs::canonicalize(crate::BIN).unwrap();
+    let mut mcp = Mcp::spawn(managed_command(&env, &downgrading, Some(&installed)));
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let discover = mcp.request("server/discover", json!({"_meta":meta}));
+    assert_eq!(discover["result"]["resultType"], "complete");
+    let reply = mcp.request(
+        "tools/call",
+        json!({
+            "_meta":meta, "name":"polylogue_read",
+            "arguments":{"operation":"status","arguments":{}}
+        }),
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["resultType"], "complete");
+    assert_eq!(
+        reply["result"]["structuredContent"]["value"]["archive"],
+        env.archive().to_str().unwrap()
+    );
+    assert!(relaunched(mcp.pid()));
+    assert_eq!(downgrading.downgraded(), 1);
+    // Handing over an invented initialize would make this request legal.
+    let rejected = mcp.request("tools/list", json!({}));
+    assert_eq!(rejected["error"]["code"], -32602);
+    let list = mcp.request("tools/list", json!({"_meta":meta}));
+    assert!(list["result"]["tools"].is_array());
+}
+
+#[test]
+fn mcp_request_ids_belong_to_the_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let mut mcp = Mcp::start(&env);
+    mcp.write_raw(b"{\"jsonrpc\":\"2.0\",\"id\":\"polylogue-relaunch\",\"method\":\"ping\"}\n");
+    let reply = mcp.next_message();
+    assert_eq!(reply["id"], "polylogue-relaunch", "{reply}");
+    assert_eq!(reply["result"], json!({}));
+}
+
 /// An older MCP server that finds no program to relaunch writes the
 /// daemon's refusal, which names the older side and asks for the client to
 /// be started again. Never a deadline.
@@ -505,7 +627,7 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
     let _daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), usize::MAX);
     // No `polylogue` on its PATH.
-    let mut older = managed_mcp(&env, &downgrading, None);
+    let mut older = Mcp::start_command(managed_command(&env, &downgrading, None));
     let reply = older.request(
         "tools/call",
         json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
@@ -535,7 +657,7 @@ fn an_mcp_server_relaunches_at_most_once() {
     let _daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), usize::MAX);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
-    let mut older = managed_mcp(&env, &downgrading, Some(&installed));
+    let mut older = Mcp::start_command(managed_command(&env, &downgrading, Some(&installed)));
     for _ in 0..2 {
         let reply = older.request(
             "tools/call",

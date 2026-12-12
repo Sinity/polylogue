@@ -261,17 +261,14 @@ impl Reader<'_> {
         self.check()?;
         let scope = self.scope_token();
         scope.check()?;
-        let mut options = options.clone();
-        let named = self.selection_definitions(target, &options.origins)?;
-        options.saved = named.saved;
-        options.saved_results = named.saved_results;
+        let bindings = self.selection_definitions(target, &options.origins)?;
         let direct = match Reference::parse(target)
             .ok()
             .filter(|reference| reference_unit(reference).is_some())
         {
             Some(reference) => Some(reference),
             None => {
-                let parsed = polylogue_query::parse::with_catalog(target, &options.catalog())?;
+                let parsed = polylogue_query::parse::with_catalog(target, &bindings.catalog())?;
                 direct_reference(&parsed)?
             }
         };
@@ -294,29 +291,18 @@ impl Reader<'_> {
                 ));
             }
         }
-        let prepare_plan =
-            |text: &str| polylogue_query::plan::prepare(text, &options.bindings(), |_| Ok(()));
-        // Each selection is compiled once: a direct reference as the query
-        // over its unit, anything else from its prepared plan.
-        let (plan, mut program) = match &direct {
-            Some(reference) => {
-                let program = crate::query::compile(&reference_query(reference), &options)?;
-                let identity_text = format!(
-                    "{} where {}",
-                    program.unit.name(),
-                    reference_atom(reference)
-                );
-                (prepare_plan(&identity_text)?, program)
-            }
-            None => {
-                let plan = prepare_plan(target)?;
-                let program = crate::query::lower(&plan, &options)?;
-                (plan, program)
-            }
-        };
+        let addressed = direct.as_ref().map(reference_query);
+        let plan = polylogue_query::plan::prepare(
+            addressed.as_deref().unwrap_or(target),
+            &bindings,
+            |_| Ok(()),
+        )?;
+        let mut current = options.clone();
+        current.saved_results = bindings.saved_results;
+        let mut program = crate::query::lower(&plan, &current)?;
         self.validate_selection(&program)?;
         program.query = target.to_owned();
-        self.finish_selection(plan, program, direct, &options)
+        self.finish_selection(plan, program, direct, options)
     }
 
     /// A line's already accepted population, in its original order and grain.
@@ -454,8 +440,8 @@ impl Reader<'_> {
         };
         let mut row = None;
         if fields == SESSION_RESPONSE_FIELDS {
-            // A stored ID can still be a stub. Let the selection program
-            // choose the row, just as it does for the individual fields.
+            // Use the same reference population as individual fields,
+            // including sessions that only have recorded events.
             let keys = self.query_keys(
                 prepared.program(),
                 crate::query::execute::QueryPopulation::Answer,

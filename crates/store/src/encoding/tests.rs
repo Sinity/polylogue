@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+mod event;
+
 #[test]
 fn repeated_text_blocks_reuse_the_same_frame_and_keep_distinct_text_ids() {
     let blocks = [

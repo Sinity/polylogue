@@ -365,8 +365,8 @@ pub struct HostConfig {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub socket: PathBuf,
-    /// The hook spool, whose `registry/` the status lines go to.
-    pub spool: PathBuf,
+    /// The daemon's hook spool, if it captures sources.
+    pub spool: Option<PathBuf>,
     /// The session's native ID when it is known before the agent starts.
     pub session_id: Option<String>,
 }
@@ -401,6 +401,9 @@ fn status_line(
     event: &str,
     word: Option<&str>,
 ) {
+    let Some(spool) = &config.spool else {
+        return;
+    };
     if relay.stopping.load(Ordering::Acquire) && event != "HostedEnded" {
         return;
     }
@@ -421,12 +424,15 @@ fn status_line(
     }
     let line =
         crate::live_events::line("registry", event, session, jiff::Timestamp::now(), payload);
-    let _ = relay.spool.append(&config.spool, &relay.boot, &[line]);
+    let _ = relay.spool.append(spool, &relay.boot, &[line]);
 }
 
 /// Writes out the spool's pending lines, adding none.
 fn flush_spool(relay: &mut Relay, config: &HostConfig) -> std::io::Result<()> {
-    relay.spool.append(&config.spool, &relay.boot, &[])
+    if let Some(spool) = &config.spool {
+        relay.spool.append(spool, &relay.boot, &[])?;
+    }
+    Ok(())
 }
 
 /// Called under the relay lock, as is the stop decision and the final flush.
@@ -686,7 +692,7 @@ pub(crate) fn spawn_host(
     harness: &str,
     socket: &Path,
     cwd: &Path,
-    spool: &Path,
+    spool: Option<&Path>,
     session_id: Option<&str>,
 ) -> std::io::Result<(u32, UnixStream)> {
     let program = std::env::current_exe()?;
@@ -698,11 +704,12 @@ pub(crate) fn spawn_host(
         .arg(socket)
         .arg("--cwd")
         .arg(cwd)
-        .arg("--spool")
-        .arg(spool)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit());
+    if let Some(spool) = spool {
+        command.arg("--spool").arg(spool);
+    }
     if let Some(id) = session_id {
         command.arg("--session-id").arg(id);
     }
@@ -1226,7 +1233,7 @@ impl HostedStdio {
         protocol: StdioProtocol,
         dir: &Path,
         cwd: &Path,
-        spool: &Path,
+        spool: Option<&Path>,
         started_by: &polylogue_model::Author,
         start_request: &str,
     ) -> std::io::Result<(CreatedStdio, SessionId)> {

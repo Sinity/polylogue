@@ -2753,7 +2753,7 @@ fn start_session(
                 stdio,
                 &d.acts.hosts,
                 new.cwd,
-                &d.acts.spool,
+                d.captures_sources.then_some(d.acts.spool.as_path()),
                 &invocation.authorship.author,
                 new.request_id,
             )

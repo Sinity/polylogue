@@ -1522,18 +1522,14 @@ pub(crate) fn run(
         }
         let due = live_clock.take_due(now_ms);
         if committed || refreshed.is_none_or(|at| at.elapsed() >= REFRESH) {
-            if let Ok(reader) = daemon.reads.reader() {
-                // A failed read keeps the previous sets: an empty set would
-                // drop every watched root without its Ended lines.
-                if let Ok(live) = reader.live_roots() {
-                    roots = live;
-                }
-                if let Ok(files) = reader.live_edited_files(now_ms) {
-                    edited_files = files;
-                }
-                if let Ok(untils) = reader.live_untils(now_ms) {
-                    live_clock.remember(&untils);
-                }
+            // Read one snapshot for all three watches. On failure keep
+            // the previous sets so no root loses its Ended lines.
+            if let Ok(reader) = daemon.reads.reader()
+                && let Ok(live) = reader.running_candidates(now_ms)
+            {
+                roots = live.roots();
+                edited_files = live.edited_files(now_ms);
+                live_clock.remember(&live.untils(now_ms));
             }
             refreshed = Some(Instant::now());
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);

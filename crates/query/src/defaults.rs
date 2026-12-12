@@ -78,6 +78,7 @@ impl DefaultId {
         matches!(
             self,
             Self::LogicalSessions
+                | Self::NotStub
                 | Self::SessionsVisible
                 | Self::NotDuplicate
                 | Self::OnActivePath

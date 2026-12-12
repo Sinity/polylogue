@@ -1315,7 +1315,7 @@ fn session_response_fields_follow_the_snapshot_and_the_listing() {
 }
 
 #[test]
-fn session_response_fields_apply_the_same_stub_default_as_a_listing() {
+fn session_response_fields_reach_event_only_sessions_by_exact_reference() {
     use crate::fixture::writer::{event, sid};
     let mut f = WriterArchive::new();
     let mut output = polylogue_model::Output::default();
@@ -1326,14 +1326,21 @@ fn session_response_fields_apply_the_same_stub_default_as_a_listing() {
     let id = sid("stub");
     assert!(reader.session(&id).unwrap().is_some());
     let clock = options().clock;
-    for fields in [&["model"][..], SESSION_RESPONSE_FIELDS] {
-        assert!(
-            reader
-                .session_fields(&id, fields, &clock)
-                .unwrap()
-                .is_empty()
-        );
-    }
+    // A listing omits an event-only stub. The header names this session
+    // explicitly, so the response fields remain available (docs/query.md).
+    let grouped = reader
+        .session_fields(&id, SESSION_RESPONSE_FIELDS, &clock)
+        .unwrap();
+    let individual: Vec<_> = SESSION_RESPONSE_FIELDS
+        .iter()
+        .flat_map(|field| reader.session_fields(&id, &[*field], &clock).unwrap())
+        .collect();
+    assert_eq!(grouped, individual);
+    assert_eq!(grouped.len(), 4);
+    assert!(grouped[0].value.is_null());
+    assert!(grouped[1].value.is_null());
+    assert!(grouped[2].value.is_null());
+    assert_eq!(grouped[3].value, true);
 }
 
 #[test]
