@@ -665,8 +665,10 @@ A single live append can be a batch of one group. Catch-up and construction
 of a private replacement use the same bounded batches.
 
 Each unit writes its statements, checks overlapping sparse views and
-withdraws missing claims inside its savepoint. An uncontested complete
-message can go straight onto its row. For a contested message the writer
+withdraws missing claims inside its savepoint. A sparse view must agree
+with the other statements of its version even after their blocks form a
+complete message. An uncontested complete message can go straight onto
+its row. For a contested message the writer
 reads the carrier and the chain's own statement, checking other packed
 pieces when necessary. A retired carrier may still occupy its row until
 composition. Later units see the replacement claim in its place.

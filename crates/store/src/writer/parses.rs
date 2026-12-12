@@ -996,18 +996,28 @@ pub(crate) fn merge_version(
         crate::content::ContentRange,
     )>,
 ) -> Result<Option<StoredParse>> {
-    let mut versions = versions.into_iter().map(|(keys, layout, content)| {
-        read_known_parse(conn, reader, &keys, &layout, hash, content)
-    });
-    let Some(mut stored) = versions.next().transpose()? else {
-        return Ok(None);
-    };
-    if stored.selection.block_count == stored.message.blocks.len() as u64 {
-        return Ok(Some(stored));
+    if versions.iter().all(|(_, layout, _)| layout.is_complete()) {
+        return versions
+            .into_iter()
+            .next()
+            .map(|(keys, layout, content)| {
+                read_known_parse(conn, reader, &keys, &layout, hash, content)
+            })
+            .transpose();
     }
     let mut merged: Option<(Message, polylogue_model::bundle::ShownBlocks)> = None;
     let mut blocks = HashMap::new();
-    loop {
+    for (keys, layout, content) in versions {
+        // Another complete statement of this hash supplies no new blocks.
+        // A sparse statement can still disagree after the union is complete.
+        if layout.is_complete()
+            && merged.as_ref().is_some_and(|(message, selection)| {
+                selection.block_count == message.blocks.len() as u64
+            })
+        {
+            continue;
+        }
+        let stored = read_known_parse(conn, reader, &keys, &layout, hash, content)?;
         for ((&ordinal, piece), text_id) in stored
             .selection
             .block_ordinals
@@ -1018,29 +1028,12 @@ pub(crate) fn merge_version(
             blocks.entry(ordinal).or_insert((piece, text_id));
         }
         let (message, selection) = (stored.message, stored.selection);
-        let complete = selection.block_count == message.blocks.len() as u64;
         merged = Some(match merged {
             None => (message, selection),
-            Some(_) if complete => (message, selection),
-            Some((held, held_selection)) => {
-                if held_selection.block_count == held.blocks.len() as u64 {
-                    (held, held_selection)
-                } else {
-                    held_selection
-                        .merge(&held, &selection, &message)?
-                        .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?
-                }
-            }
+            Some((held, held_selection)) => held_selection
+                .merge(&held, &selection, &message)?
+                .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?,
         });
-        if let Some((held, held_selection)) = &merged
-            && held_selection.block_count == held.blocks.len() as u64
-        {
-            break;
-        }
-        let Some(next) = versions.next().transpose()? else {
-            break;
-        };
-        stored = next;
     }
     merged
         .map(|(message, selection)| {

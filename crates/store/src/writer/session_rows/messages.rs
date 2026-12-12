@@ -420,6 +420,8 @@ const HAS_ALTERNATES: &str = "SELECT 1 FROM message_other_parse WHERE message_id
 const OTHER_PIECES: &str = "SELECT content_group, content_start, content_length
     FROM message_other_parse WHERE message_id=?1 AND hash=?2
     AND typeof(block_shape)='integer' AND content_length=?3";
+const SPARSE_ALTERNATE: &str = "SELECT 1 FROM message_other_parse
+    WHERE message_id=?1 AND hash=?2 AND typeof(block_shape)='blob' LIMIT 1";
 /// Where a chain's messages of one session end.
 const SESSION_END: &str = "SELECT position,record_position,order_time FROM chain_session_end
      WHERE input_pk=?1 AND chain=?2 AND session_id=?3";
@@ -441,6 +443,7 @@ pub(crate) fn statement_reads() -> Vec<String> {
                 CHAIN_ORDER,
                 HAS_ALTERNATES,
                 OTHER_PIECES,
+                SPARSE_ALTERNATE,
                 STATED_CARRIER_KEYS,
                 STATED_ELSEWHERE_KEYS,
                 PARENT_CONSUMERS,
@@ -766,20 +769,26 @@ pub(crate) struct ChangedMessage {
     /// message's row: composition hands the row to another statement or
     /// removes it.
     pub(super) withdrawn: Vec<StatementKey>,
-    /// Only partial views can conflict with another input at admission.
+    /// A partial view or new complete witness requires validation at admission.
     sparse: bool,
-    /// When this batch supplied every alternate, its distinct complete
-    /// versions can be found without searching earlier inputs repeatedly.
+    /// When this batch supplied every alternate and tracked complete
+    /// versions alone, look them up without reading the alternates again.
     pieces: Option<BTreeMap<[u8; 32], ContentRange>>,
 }
 
 impl ChangedMessage {
+    fn complete_pieces(&self) -> Option<&BTreeMap<[u8; 32], ContentRange>> {
+        self.pieces.as_ref().filter(|_| !self.sparse)
+    }
+
     pub(in crate::writer) fn merge(&mut self, unit: Self) {
         if let Some(place) = unit.place {
             self.place = Some(self.place.map_or(place, |old| old.min(place)));
         }
         self.withdrawn.extend(unit.withdrawn);
-        if let Some(pieces) = unit.pieces {
+        if unit.sparse {
+            self.pieces = None;
+        } else if let Some(pieces) = unit.pieces {
             self.pieces.get_or_insert_default().extend(pieces);
         }
     }
@@ -1635,15 +1644,16 @@ pub(in crate::writer) fn read(
                 let earlier = chain
                     .earlier
                     .and_then(|names| names.messages.get(id))
-                    .and_then(|change| change.pieces.as_ref());
+                    .and_then(ChangedMessage::complete_pieces);
                 let change = touched.messages.entry(id.clone()).or_default();
-                if earlier.is_some()
-                    || (change.pieces.is_none()
-                        && tx.scalar_optional::<i64>(HAS_ALTERNATES, [id])?.is_none())
+                if !change.sparse
+                    && (earlier.is_some()
+                        || (change.pieces.is_none()
+                            && tx.scalar_optional::<i64>(HAS_ALTERNATES, [id])?.is_none()))
                 {
                     change.pieces.get_or_insert_default();
                 }
-                if let Some(pieces) = &change.pieces {
+                if let Some(pieces) = change.complete_pieces() {
                     let Some(&range) = pieces
                         .get(&incoming.hash)
                         .or_else(|| earlier?.get(&incoming.hash))
@@ -1933,12 +1943,23 @@ pub(in crate::writer) fn write(
         }
         if held.layout.is_complete() && (found.shown.is_some() || !found.statements.is_empty()) {
             let change = touched.messages.entry(id.clone()).or_default();
-            if change.pieces.is_some()
+            let known_alternates = change.complete_pieces().is_some()
                 || chain
                     .earlier
                     .and_then(|names| names.messages.get(id))
-                    .is_some_and(|change| change.pieces.is_some())
-            {
+                    .and_then(ChangedMessage::complete_pieces)
+                    .is_some();
+            if !change.sparse {
+                change.sparse = found
+                    .statements
+                    .iter()
+                    .any(|source| source.hash == held.hash && !source.layout.is_complete())
+                    || (!known_alternates
+                        && tx
+                            .scalar_optional::<i64>(SPARSE_ALTERNATE, params![id, held.hash])?
+                            .is_some());
+            }
+            if known_alternates && !change.sparse {
                 change
                     .pieces
                     .get_or_insert_default()
