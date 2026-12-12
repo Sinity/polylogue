@@ -595,14 +595,13 @@ fn input_rows_at(
                 unreachable!()
             }
         };
-        // An append to the file the input was last observed as, at the same
-        // location, is the revision alone: an observation records a change
-        // of location or of file (a return after it was gone, another
-        // inode). A database read's observation carries its log's facts, so
-        // it is always written.
-        let unmoved = matches!(b.change, Change::Appended { .. })
+        // Only a plain, unmoved file's revision carries all the append
+        // facts. A container's encoded hash and length and a database's
+        // log facts travel with the observation.
+        let revision_only = matches!(b.change, Change::Appended { .. })
             && b.observation.as_ref().is_some_and(|o| {
                 o.database.is_none()
+                    && o.container.is_none()
                     && last_location(tx, &b.input.id)
                         .ok()
                         .flatten()
@@ -617,7 +616,7 @@ fn input_rows_at(
                                 })
                         })
             });
-        if !unmoved {
+        if !revision_only {
             rows.observation = observation(tx, b, seen, seq)?;
         }
     }

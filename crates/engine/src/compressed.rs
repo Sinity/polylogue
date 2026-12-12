@@ -206,7 +206,7 @@ impl CapturedRollout {
 }
 
 impl RolloutCapture {
-    /// Prepares the rollout's bytes (and a compressed file's own bytes) and
+    /// Prepares the rollout's bytes and any container observation and
     /// hands them to the writer as one group. Runs on a parse worker, which
     /// goes on to other work while the writer stores them.
     pub(crate) fn run(self, context: &crate::pool::Context) -> CapturedRollout {
@@ -346,8 +346,7 @@ impl RolloutCapture {
                 }
             }
         }
-        // Equal decoded content still has a body that was read. Keep its
-        // encoding through the immutable Accepted/Unresolved outcome.
+        // An equal or historical read still records its decoded body.
         // A shorter copy stores no bytes: the chain holds them already.
         let prepared = match shorter {
             Some(_) => None,

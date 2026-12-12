@@ -278,9 +278,8 @@ pub(crate) struct Capture {
     dispatched: u64,
     /// The roots the last look at each found unreadable.
     pub(crate) unreadable: BTreeSet<PathBuf>,
-    /// Inputs found changed while their capture was queued or storing:
-    /// their paths are looked at again when it ends.
-    seen_meanwhile: HashSet<String>,
+    /// Paths to look at again when their queued or running capture ends.
+    seen_meanwhile: HashSet<PathBuf>,
     /// Captures of files that changed, ahead of those of files never read.
     changed_files: VecDeque<Queued>,
     new_files: VecDeque<Queued>,
@@ -869,12 +868,27 @@ impl Capture {
     }
 
     fn queue(&mut self, capture: Queued, ahead: bool, report: &mut Report) {
-        // One input is captured by one request at a time: a provider-named
-        // input found at two paths keeps the first.
-        let queued =
-            |queue: &VecDeque<Queued>| queue.iter().any(|queued| queued.input() == capture.input());
-        if queued(&self.changed_files) || queued(&self.new_files) {
-            self.seen_meanwhile.insert(capture.input().to_owned());
+        // Each rollout copy can carry a distinct container. The worker
+        // compares it against the chain at dispatch, serialized by input.
+        let same = |queued: &Queued| {
+            queued.input() == capture.input()
+                && (!matches!(capture, Queued::Rollout(_)) || queued.path() == capture.path())
+        };
+        if self
+            .in_flight
+            .get(capture.input())
+            .is_some_and(|p| p == capture.path())
+        {
+            self.seen_meanwhile.insert(capture.path().to_owned());
+            return;
+        }
+        if let Some(queued) = self
+            .changed_files
+            .iter()
+            .chain(&self.new_files)
+            .find(|q| same(q))
+        {
+            self.seen_meanwhile.insert(queued.path().to_owned());
             return;
         }
         report.inputs_changed += 1;
@@ -919,10 +933,10 @@ impl Capture {
                 .insert(file.path.clone(), Location::new(id, file.origin));
         }
         let known = &self.locations[&file.path];
-        if self.in_flight.contains_key(&known.input_id) {
+        if let Some(path) = self.in_flight.get(&known.input_id) {
             // What the archive holds of it is about to change: it is
             // compared with that once its capture has ended.
-            self.seen_meanwhile.insert(known.input_id.clone());
+            self.seen_meanwhile.insert(path.clone());
             return Ok(None);
         }
         // Bytes the archive holds are catch-up's to parse.
@@ -1230,7 +1244,7 @@ impl Capture {
     /// was found changed meanwhile.
     pub(crate) fn ended(&mut self, input: &str) {
         if let Some(path) = self.in_flight.remove(input)
-            && self.seen_meanwhile.remove(input)
+            && self.seen_meanwhile.remove(&path)
         {
             self.changed.insert(path);
         }

@@ -14,6 +14,7 @@ struct SourceRevision {
     mtime_ns: Option<i64>,
     ctime_ns: Option<i64>,
     commit_number: i64,
+    located: bool,
 }
 
 /// At startup read each table in storage order. Joining by path would
@@ -70,6 +71,7 @@ fn sources(
                 mtime_ns: row.get(4)?,
                 ctime_ns: row.get(5)?,
                 commit_number: row.get(6)?,
+                located: false,
             });
         }
     }
@@ -95,7 +97,7 @@ impl Observation {
         if self.deleted {
             return None;
         }
-        // An append at the same location records only the revision.
+        // A plain append at the same location records only the revision.
         let (size, mtime, ctime) = match revision {
             Some(r) if r.commit_number > self.commit_number => {
                 (Some(r.length), r.mtime_ns, r.ctime_ns)
@@ -142,13 +144,18 @@ impl Reader<'_> {
         include_imported: bool,
     ) -> Result<Vec<KnownInput>> {
         let conn = self.conn()?;
-        let inputs = sources(conn, machine, path, include_imported)?;
+        let mut inputs = sources(conn, machine, path, include_imported)?;
 
         // For the whole machine, unary + keeps SQLite off the path index.
         // Read newest first so only the first eligible row per path is kept.
         let args = params![machine, path];
         let (location, args) = match path {
-            Some(_) => ("machine = ?1 AND path_bytes = ?2", args),
+            // Other paths of these same inputs can own the latest revision.
+            Some(_) => (
+                "+machine = ?1 AND input IN (SELECT input FROM inputs.observation
+                         WHERE machine = ?1 AND path_bytes = ?2)",
+                args,
+            ),
             None => ("+machine = ?1", &args[..1]),
         };
         let mut observations = conn.prepare_cached(&format!(
@@ -160,30 +167,47 @@ impl Reader<'_> {
         let mut rows = observations.query(args)?;
         let mut paths = HashMap::new();
         while let Some(row) = rows.next()? {
-            // Check the borrowed path before decoding a superseded observation.
-            let path = row
+            // Only the last location at the revision's commit can inherit
+            // its file facts. Account for it even if that path was reused.
+            let input = row
+                .get_ref(1)?
+                .as_str()
+                .map_err(|_| StoreError::stored(1, "invalid observation input"))?;
+            let Some(source) = inputs.get_mut(input) else {
+                continue;
+            };
+            let commit: i64 = row.get(3)?;
+            let revision = match &mut source.revision {
+                Some(r) if !r.located && commit <= r.commit_number => {
+                    r.located = true;
+                    Some(&*r)
+                }
+                _ => None,
+            };
+            let observed = row
                 .get_ref(0)?
                 .as_blob()
                 .map_err(|_| StoreError::stored(0, "invalid observation path"))?;
-            if paths.contains_key(path) {
+            if path.is_some_and(|requested| requested != observed) || paths.contains_key(observed) {
                 continue;
             }
             let o = Observation::from_row(row)?;
-            if let Some(source) = inputs.get(&o.input) {
-                let facts = o.facts(source.revision.as_ref());
-                paths.insert(o.path_bytes, (o.input, source, facts));
-            }
+            let facts = o.facts(revision);
+            paths.insert(o.path_bytes, (o.input, facts));
         }
         let mut out: Vec<_> = paths
             .into_iter()
-            .map(|(path_bytes, (input_id, source, facts))| KnownInput {
-                path: String::from_utf8_lossy(&path_bytes).into_owned(),
-                path_bytes,
-                input_id,
-                format: source.origin.clone(),
-                facts,
-                chain: source.revision.as_ref().map(|r| r.chain),
-                stored: source.revision.as_ref().map_or(0, |r| r.length as u64),
+            .map(|(path_bytes, (input_id, facts))| {
+                let source = &inputs[&input_id];
+                KnownInput {
+                    path: String::from_utf8_lossy(&path_bytes).into_owned(),
+                    path_bytes,
+                    input_id,
+                    format: source.origin.clone(),
+                    facts,
+                    chain: source.revision.as_ref().map(|r| r.chain),
+                    stored: source.revision.as_ref().map_or(0, |r| r.length as u64),
+                }
             })
             .collect();
         // Keep the same byte-path order for every read.
