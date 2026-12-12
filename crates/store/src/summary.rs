@@ -285,6 +285,7 @@ pub(crate) fn publish_transcript(
     mut from: Key,
     check_duplicates: bool,
     check_path: bool,
+    projected: &mut lines::ProjectedEntries,
 ) -> Result<Key> {
     let duplicates = if check_duplicates || from.is_start() {
         let marks = duplicates::compute(tx, pk)?;
@@ -351,7 +352,7 @@ pub(crate) fn publish_transcript(
             }
         }
     }
-    lines::publish(tx, pk, &from)?;
+    lines::publish(tx, pk, &from, projected)?;
     Ok(from.min(fold_from))
 }
 

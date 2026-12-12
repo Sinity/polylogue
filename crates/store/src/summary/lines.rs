@@ -10,12 +10,11 @@
 //! session's units (message versions and events, in reading order) from the
 //! last message at or before it; lines before that message are not
 //! read. Of the rebuilt units, those equal to the ones already written keep
-//! their lines; a message whose content is unchanged takes its lines from
-//! the stored ones, so only new or changed messages are read from their
-//! blocks. When the difference is only new units at the end, `append_seq`
-//! moves; when a written unit changed, moved or disappeared, or the links
-//! that compose the session changed, `rewrite_version` moves and
-//! outstanding cursors go stale.
+//! their lines. Composition supplies the entries of each message it bound.
+//! Other messages reuse their published lines or, when newly visible, are
+//! read from their stored blocks. Appending units moves `append_seq`. When
+//! a written unit changed, moved or disappeared, or the composing links
+//! changed, `rewrite_version` moves and outstanding cursors go stale.
 //!
 //! Without a displayed anchor, a timed event goes before the first message
 //! with a later clock, or at the end. Each message's first line keeps the
@@ -25,20 +24,19 @@
 use super::ordered::Key;
 #[cfg(test)]
 mod tests;
-use crate::content::{ContentPiece, ContentRange};
 use crate::items::entry_bytes::{EntryOf, decode, encode};
 use crate::items::{decode_counts, encode_counts, read_entries};
 use crate::row::{Row as _, row};
 use crate::writer::parses::{ROWS_PER_INSERT, insert_rows};
 use crate::{Result, StoreError};
 use polylogue_model::read::{
-    IndexEntry, ItemCounts, MessagePlace, entry_classes, event_entry, message_entries,
+    EntryKey, IndexEntry, ItemCounts, MessagePlace, entry_classes, event_entry, message_entries,
 };
 use polylogue_model::{Message, MessageId, PromptKind, Role, SessionId, Timestamp, Usage};
 use rusqlite::types::{Null, ToSqlOutput};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::fmt::Write as _;
+use std::io::Write as _;
 #[cfg(test)]
 pub(crate) use tests::computed_entries;
 
@@ -184,8 +182,15 @@ fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish(tx: &Connection, session_pk: i64, from: &Key) -> Result<()> {
-    let lines = compute(tx, session_pk, from, state(tx, session_pk)?)?;
+pub(crate) type ProjectedEntries = HashMap<String, Box<[IndexEntry]>>;
+
+pub(super) fn publish(
+    tx: &Connection,
+    session_pk: i64,
+    from: &Key,
+    projected: &mut ProjectedEntries,
+) -> Result<()> {
+    let lines = compute(tx, session_pk, from, state(tx, session_pk)?, projected)?;
     apply(tx, session_pk, &lines)
 }
 
@@ -196,6 +201,7 @@ fn compute(
     session_pk: i64,
     from: &Key,
     state: Option<LineState>,
+    projected: &mut ProjectedEntries,
 ) -> Result<Lines> {
     let (session, changed): (String, i64) = conn
         .prepare_cached("SELECT id, commit_number FROM session WHERE pk = ?1")?
@@ -222,7 +228,7 @@ fn compute(
             Start::From(point) => Layout::new(conn, session_pk, Some(point), from, true)?,
         },
     };
-    layout.messages(conn, session_pk, state.as_ref(), &session)?;
+    layout.messages(conn, session_pk, state.as_ref(), &session, projected)?;
     layout.finish(conn, session_pk, state, links, changed)
 }
 
@@ -366,7 +372,6 @@ fn timed_place(conn: &Connection, session_pk: i64, at: i64) -> Result<i64> {
 enum Unit {
     Message {
         pk: i64,
-        id: String,
         key: Key,
         at: Option<i64>,
         /// Names the message's content and the row fields its lines read.
@@ -449,8 +454,13 @@ impl Unit {
     }
 }
 
-/// Only the selected statement and block spans needed for a transcript.
-/// Bodies are decoded lazily when a unit cannot reuse its published lines.
+/// Projected entries already name their original ordinals. For retained
+/// messages only the ordinals are needed to check for reusable lines.
+enum MessageSource {
+    Projected(Box<[IndexEntry]>),
+    Stored(Vec<u64>),
+}
+
 struct MessageRow {
     pk: i64,
     id: String,
@@ -462,7 +472,7 @@ struct MessageRow {
     version: Vec<u8>,
     tokens: [Option<i64>; 3],
     place: MessagePlace,
-    blocks: Vec<BlockFields>,
+    source: MessageSource,
 }
 
 impl MessageRow {
@@ -483,21 +493,31 @@ impl MessageRow {
         digest.update(b"\0");
         // Keep the identity's original ordinal encoding, including holes in
         // partial occurrences and the empty list for a message without blocks.
-        match self.blocks.as_slice() {
-            [] => {}
-            [block] if block.ordinal == 0 => {
+        let mut first = true;
+        let mut add = |ordinal: u64| {
+            if !first {
+                digest.update(b",");
+            }
+            first = false;
+            if ordinal == 0 {
                 digest.update(b"0");
+            } else {
+                write!(&mut digest, "{ordinal}").expect("write to hasher");
             }
-            blocks => {
-                let mut shown = String::new();
-                for (n, block) in blocks.iter().enumerate() {
-                    if n > 0 {
-                        shown.push(',');
+        };
+        match &self.source {
+            MessageSource::Projected(entries) => {
+                for entry in entries {
+                    if let EntryKey::Message {
+                        block: Some(ordinal),
+                        ..
+                    } = entry.key
+                    {
+                        add(ordinal);
                     }
-                    write!(&mut shown, "{}", block.ordinal).expect("write to string");
                 }
-                digest.update(shown.as_bytes());
             }
+            MessageSource::Stored(ordinals) => ordinals.iter().copied().for_each(add),
         }
         for value in self.tokens {
             digest.update(&value.map_or([0xFF; 9], |n| {
@@ -507,39 +527,6 @@ impl MessageRow {
             }));
         }
         *digest.finalize().as_bytes()
-    }
-}
-
-struct BlockFields {
-    ordinal: u64,
-    piece: ContentPiece,
-    text: Option<ContentRange>,
-}
-
-impl BlockFields {
-    fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
-        let ordinal = match row.get::<_, Option<String>>(at + 1)? {
-            Some(source) => crate::encoding::source_ordinal(&source).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    at + 1,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
-            None => row.get(at)?,
-        };
-        Ok(Self {
-            ordinal,
-            piece: ContentPiece::of(row, at + 2)?,
-            text: match row.get(at + 6)? {
-                Some(group) => Some(ContentRange {
-                    group,
-                    start: row.get(at + 7)?,
-                    length: row.get(at + 8)?,
-                }),
-                None => None,
-            },
-        })
     }
 }
 
@@ -619,8 +606,7 @@ pub(crate) mod counted {
     pub(super) static EVENT_ROWS: AtomicU64 = AtomicU64::new(0);
     /// Units (messages and events) a run placed.
     pub(super) static UNITS: AtomicU64 = AtomicU64::new(0);
-    /// Messages whose lines were made from their blocks, not taken from
-    /// their stored lines.
+    /// Message bodies reconstructed from stored blocks during layout.
     pub(super) static BODIES: AtomicU64 = AtomicU64::new(0);
     /// Lines written.
     pub(super) static LINES: AtomicU64 = AtomicU64::new(0);
@@ -940,6 +926,7 @@ impl Layout {
         session_pk: i64,
         state: Option<&LineState>,
         session: &str,
+        projected: &mut ProjectedEntries,
     ) -> Result<()> {
         let mut messages = conn.prepare_cached(
             "SELECT m.pk, m.id, m.session_order, m.at, m.prompt_kind, m.model, m.role, s.hash,
@@ -953,12 +940,9 @@ impl Layout {
                AND m.duplicate_of IS NULL
              ORDER BY m.session_order,m.id",
         )?;
-        let mut blocks = conn.prepare_cached(&format!(
-            "SELECT b.position, b.source_position, {}
-             FROM block b {} WHERE b.message_pk=?1 ORDER BY b.position",
-            crate::ordered_blocks::COLUMNS,
-            crate::ordered_blocks::TEXT_JOIN,
-        ))?;
+        let mut blocks = conn.prepare_cached(
+            "SELECT position, source_position FROM block WHERE message_pk=?1 ORDER BY position",
+        )?;
         let mut rows = messages.query(params![
             session_pk,
             self.first.order(),
@@ -967,6 +951,20 @@ impl Layout {
         while let Some(row) = rows.next()? {
             let pk: i64 = row.get(0)?;
             let id: String = row.get(1)?;
+            let source = match projected.remove(&id) {
+                Some(entries) => MessageSource::Projected(entries),
+                None => {
+                    let mut ordinals = Vec::new();
+                    let mut rows = blocks.query([pk])?;
+                    while let Some(block) = rows.next()? {
+                        ordinals.push(match block.get::<_, Option<String>>(1)? {
+                            Some(source) => crate::encoding::source_ordinal(&source)?,
+                            None => block.get(0)?,
+                        });
+                    }
+                    MessageSource::Stored(ordinals)
+                }
+            };
             let message = MessageRow {
                 pk,
                 key: Key::message(&row.get::<_, Vec<u8>>(2)?, &id),
@@ -981,11 +979,9 @@ impl Layout {
                     active_path: (row.get::<_, Option<i64>>(11)? == Some(0)).then_some(false),
                     branch_point: row.get(12)?,
                 },
-                blocks: blocks
-                    .query_map([pk], |r| BlockFields::read(r, 0))?
-                    .collect::<rusqlite::Result<_>>()?,
+                source,
             };
-            self.message(conn, session_pk, state, session, &message)?;
+            self.message(conn, session_pk, state, session, message)?;
         }
         Ok(())
     }
@@ -996,7 +992,7 @@ impl Layout {
         session_pk: i64,
         state: Option<&LineState>,
         session: &str,
-        message: &MessageRow,
+        message: MessageRow,
     ) -> Result<()> {
         if let Some(at) = message.at {
             while self.timed.front().is_some_and(|(time, _)| *time < at) {
@@ -1008,14 +1004,14 @@ impl Layout {
         let unit = Unit::Message {
             pk: message.pk,
             key: message.key.clone(),
-            id: message.id.clone(),
             at: message.at,
             content: message.content(),
             place: message.place,
             time_bound: self.time_bound,
         };
+        let pk = message.pk;
         self.emit(conn, session_pk, state, unit, Some((session, message)))?;
-        if let Some(events) = self.after.remove(&message.pk) {
+        if let Some(events) = self.after.remove(&pk) {
             for event in events {
                 self.emit(conn, session_pk, state, event, None)?;
             }
@@ -1029,7 +1025,7 @@ impl Layout {
         session_pk: i64,
         state: Option<&LineState>,
         unit: Unit,
-        message: Option<(&str, &MessageRow)>,
+        message: Option<(&str, MessageRow)>,
     ) -> Result<()> {
         self.read += 1;
         let identity = unit.identity()?;
@@ -1198,53 +1194,49 @@ fn unit_counts(conn: &Connection, session_pk: i64, seq: i64) -> Result<ItemCount
     }
 }
 
-/// A unit's entries: a message's from its stored lines when its content
-/// is the one they were written from, otherwise from its block rows; an
-/// event's from its row or its stored line.
+/// Place the projected or reusable entries. A previously hidden message
+/// may have neither, in which case its stored rows supply the body.
 fn unit_entries(
     conn: &Connection,
     session_pk: i64,
     unit: &Unit,
     stored: Option<(i64, i64, &[u8])>,
-    message: Option<(&str, &MessageRow)>,
+    message: Option<(&str, MessageRow)>,
     reader: &mut crate::content::Reader,
 ) -> Result<Vec<IndexEntry>> {
     match unit {
         Unit::Message {
-            id,
-            at,
-            content,
-            place,
-            ..
+            at, content, place, ..
         } => {
-            if let Some((seq, until, identity)) = stored
-                && identity.get(..32) == Some(&content[..])
-            {
-                let id = MessageId::parse(id).map_err(StoreError::stored_data)?;
-                let stored =
-                    read_entries(conn, session_pk, seq..until, true, usize::MAX, |_| true)?;
-                let mut entries: Vec<_> = stored.into_iter().map(|stored| stored.entry).collect();
-                if entries.is_empty() {
-                    return Err(StoreError::stored_data(format!(
-                        "message {id} has no transcript lines"
-                    )));
-                }
-                for entry in &mut entries {
-                    if let polylogue_model::read::EntryKey::Message { message, .. } = &mut entry.key
-                    {
-                        *message = id.clone();
-                    }
-                    entry.at = *at;
-                    entry.active_path = place.active_path;
-                    entry.branch_point = place.branch_point;
-                }
-                return Ok(entries);
-            }
-            #[cfg(any(test, feature = "fixture"))]
-            counted::add(&counted::BODIES, 1);
             let (session, row) = message.expect("layout message");
-            let (message, ordinals) = message_body(conn, reader, session, row)?;
-            Ok(message_entries(&message, &ordinals, *place))
+            let mut entries = match row.source {
+                MessageSource::Projected(entries) => entries.into_vec(),
+                MessageSource::Stored(ref ordinals) => {
+                    let Some((seq, until, _)) =
+                        stored.filter(|(_, _, identity)| identity.get(..32) == Some(&content[..]))
+                    else {
+                        let message = message_body(conn, reader, session, &row)?;
+                        return Ok(message_entries(&message, ordinals, *place));
+                    };
+                    // The stored run was selected by this row's pk and
+                    // read_entries joins that same row for the shown ID.
+                    let stored =
+                        read_entries(conn, session_pk, seq..until, true, usize::MAX, |_| true)?;
+                    if stored.is_empty() {
+                        return Err(StoreError::stored_data(format!(
+                            "message {} has no transcript lines",
+                            row.id
+                        )));
+                    }
+                    stored.into_iter().map(|stored| stored.entry).collect()
+                }
+            };
+            for entry in &mut entries {
+                entry.at = *at;
+                entry.active_path = place.active_path;
+                entry.branch_point = place.branch_point;
+            }
+            Ok(entries)
         }
         Unit::Event {
             id,
@@ -1304,24 +1296,16 @@ fn event_identity(id: &str, entry: &IndexEntry) -> Result<Vec<u8>> {
     Ok(digest.finalize().as_bytes().to_vec())
 }
 
-/// A message's row and its blocks with their original ordinals: the fields
-/// its lines are estimated from. Structured tool data is not read.
+/// Reconstruct a retained message without structured tool result data.
 fn message_body(
     conn: &Connection,
     reader: &mut crate::content::Reader,
     session: &str,
     row: &MessageRow,
-) -> Result<(Message, Vec<u64>)> {
-    let mut blocks = Vec::with_capacity(row.blocks.len());
-    let mut ordinals = Vec::with_capacity(row.blocks.len());
-    for block in &row.blocks {
-        let mut body = crate::ordered_blocks::body(conn, reader, block.piece, false)?;
-        if let Some(text) = block.text {
-            crate::encoding::restore_text(&mut body, reader.text(conn, text)?);
-        }
-        blocks.push(body);
-        ordinals.push(block.ordinal);
-    }
+) -> Result<Message> {
+    #[cfg(any(test, feature = "fixture"))]
+    counted::add(&counted::BODIES, 1);
+    let blocks = crate::ordered_blocks::message(conn, row.pk, false, reader)?;
     reader.release_large_group();
     let token = |n: Option<i64>| {
         n.map(u64::try_from)
@@ -1366,7 +1350,7 @@ fn message_body(
         production: Default::default(),
         attrs: Default::default(),
     };
-    Ok((message, ordinals))
+    Ok(message)
 }
 
 /// The links that compose a session as a child: a change to them changes

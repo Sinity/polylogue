@@ -7,6 +7,7 @@ use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
 use polylogue_model::bundle::BlockUnion;
+use polylogue_model::read::{MessagePlace, message_entries};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -1720,8 +1721,8 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             (None, None)
         } else {
-            let reduced = self.reduce_message(shown, &standing, &candidates)?;
-            let bound = self.bind_message(shown, &reduced)?;
+            let mut reduced = self.reduce_message(shown, &standing, &candidates)?;
+            let bound = self.bind_message(shown, &mut reduced)?;
             if row.is_none() && standing.len() == 1 && standing[0].message_pk.is_none() {
                 // A single voter has no exceptional donors. The paged
                 // insert links it by statement_pk and pairs its calls.
@@ -1954,7 +1955,7 @@ impl<'c> CompositionWork<'_, 'c> {
 
     /// Resolve value, price, placement and block columns together for
     /// new and existing destinations under the same final identities.
-    fn bind_message(&mut self, id: &str, reduced: &ReducedMessage<'_>) -> Result<NewMessage> {
+    fn bind_message(&mut self, id: &str, reduced: &mut ReducedMessage<'_>) -> Result<NewMessage> {
         let ReducedMessage {
             content,
             value,
@@ -1972,7 +1973,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 .then_some(value.selection.block_count),
             statement_pk: content.pk,
         };
-        let message = &value.message;
+        let message = &mut value.message;
         if value.pieces.len() != message.blocks.len()
             || value.text_ids.len() != message.blocks.len()
         {
@@ -2009,6 +2010,25 @@ impl<'c> CompositionWork<'_, 'c> {
                 source_position: (ordinal != idx as u64).then(|| ordinal.to_string()),
             });
         }
+        // Match the input counts retained by value_columns, after pricing
+        // the full value. Entries use the body's provider call IDs, while
+        // the resolved IDs above belong to pairing.
+        let usage = &mut message.usage;
+        for count in [
+            &mut usage.input,
+            &mut usage.cached_input,
+            &mut usage.cache_write,
+        ] {
+            *count = count.filter(|n| i64::try_from(*n).is_ok());
+        }
+        self.context.changes.projected_message(
+            id,
+            message_entries(
+                message,
+                &value.selection.block_ordinals,
+                MessagePlace::default(),
+            ),
+        );
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
         Ok(NewMessage {
@@ -2017,7 +2037,7 @@ impl<'c> CompositionWork<'_, 'c> {
             session_pk,
             parent,
             at,
-            order: order.clone(),
+            order: std::mem::take(order),
             row: new_row,
             blocks,
         })

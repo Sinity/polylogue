@@ -3,9 +3,11 @@
 //! changes the row. When the transaction ends, each session it touched is
 //! published with its transcript and marked pending for delayed summaries
 //! from the earliest row reached ([`ChangeSummary::mark_pending`]). It lives for one
-//! transaction and is never stored; nothing here is a value of a session.
+//! transaction and is never stored.
 use crate::summary::Key;
+use crate::summary::lines::ProjectedEntries;
 use crate::{ConnExt as _, Result};
+use polylogue_model::read::IndexEntry;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +75,10 @@ struct ChangedMessages {
     /// with the session, parent and place each had before the change (none
     /// for a new one).
     messages: BTreeMap<i64, Option<MessagePosition>>,
+    /// One header and one entry per projected block in this transaction.
+    /// Layout consumes them by unique shown ID. Hidden rows drop with the
+    /// change set. No message bodies or unselected statements are retained.
+    projected: ProjectedEntries,
     /// Events whose row changed, with the session and row key each had
     /// before.
     events: BTreeMap<i64, Option<EventPosition>>,
@@ -107,6 +113,7 @@ impl ChangeSummary {
         for (pk, before) in unit.messages {
             into.messages.entry(pk).or_insert(before);
         }
+        into.projected.extend(unit.projected);
         for (pk, before) in unit.events {
             into.events.entry(pk).or_insert(before);
         }
@@ -138,6 +145,15 @@ impl ChangeSummary {
         }
         self.changed.borrow_mut().messages.insert(pk, before);
         Ok(())
+    }
+
+    /// Composition binds each destination after resolving aliases and donors.
+    /// A later binding replaces the first even if its row number changed.
+    pub(crate) fn projected_message(&self, id: &str, entries: Vec<IndexEntry>) {
+        self.changed
+            .borrow_mut()
+            .projected
+            .insert(id.to_owned(), entries.into_boxed_slice());
     }
 
     /// Records the activity time of a chain the transaction parsed.
@@ -285,7 +301,7 @@ impl ChangeSummary {
     /// branch point, so the parent's key is reached too when the parent
     /// has more than one reply or the reply existed before.
     pub(crate) fn mark_pending(&self, conn: &Connection, counter: i64) -> Result<()> {
-        let changed = self.changed.borrow();
+        let mut changed = self.changed.borrow_mut();
         if changed.linked_sessions_changed {
             crate::meta_set(
                 conn,
@@ -426,6 +442,7 @@ impl ChangeSummary {
                 from,
                 duplicates.contains(&session),
                 active_path.contains(&session),
+                &mut changed.projected,
             )?;
             crate::summary::mark(conn, session, &from, self.observed_at.get())?;
         }
