@@ -522,11 +522,8 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
     assert_eq!(pass.messages_written, 2);
     // The comparison saw the terminating newline, so the local-file
     // scan needs no lookback. Parsing reads just the appended records.
-    assert_eq!(
-        e.blobs.bytes_read() - before,
-        (first.len() + appended.len()) as u64
-    );
-    assert_eq!(pass.file_capture.prefix_stored_bytes, first.len() as u64);
+    assert_eq!(e.blobs.bytes_read() - before, appended.len() as u64);
+    assert_eq!(pass.file_capture.prefix_stored_bytes, 0);
     assert_eq!(pass.file_capture.prefix_bytes, first.len() as u64);
     assert!(
         (first.len() as u64..=(first.len() + 2 * appended.len()) as u64).contains(&pass.bytes_read),
@@ -550,6 +547,97 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
     assert_eq!(texts(&e, session).len(), 403);
     assert_eq!(texts(&e, session), texts(&once, session));
     assert_eq!(w.export(session), whole.export(session));
+}
+
+/// Each append is a separate blob, even when the source switches to
+/// concatenated zstd frames. Only parsing the suffix needs archive bytes.
+#[test]
+fn plain_and_compressed_appends_prove_every_prior_rollout_extent() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions/2026/10/17");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-live.jsonl");
+    let mut whole = rollout("live") + &answer("large", &"a".repeat(150_000));
+    std::fs::write(&path, &whole).unwrap();
+    let (mut e, _lock) = engine(&w, 1 << 20);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    for i in 0..3 {
+        let suffix = answer(&format!("next-{i}"), &format!("answer {i}"));
+        if i < 2 {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(suffix.as_bytes())
+                .unwrap();
+        } else {
+            let (head, tail) = whole.as_bytes().split_at(70_000);
+            std::fs::write(
+                path.with_extension("jsonl.zst"),
+                frames(&[head, tail, suffix.as_bytes()]),
+            )
+            .unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        let before = e.blobs.bytes_read();
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(pass.file_capture.prefix_bytes, whole.len() as u64);
+        assert_eq!(pass.file_capture.prefix_stored_bytes, 0);
+        assert_eq!(pass.bytes_stored, suffix.len() as u64);
+        assert_eq!(e.blobs.bytes_read() - before, suffix.len() as u64);
+        whole.push_str(&suffix);
+    }
+    assert_eq!(
+        captured(&e, "codex:rollout:live@test-machine"),
+        whole.as_bytes()
+    );
+}
+
+#[test]
+fn a_missing_segment_or_corrupt_partial_blob_cannot_confirm_a_rollout() {
+    for missing in [true, false] {
+        let w = ClaudeHome::new();
+        let dir = w.home.join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-unavailable.jsonl");
+        let head = rollout("unavailable");
+        let first = head.clone() + &answer("a", "first");
+        std::fs::write(&path, &first).unwrap();
+        let (mut e, _lock) = engine(&w, 1 << 20);
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        let blob = e
+            .blobs
+            .extent(&hashed_blobs::Hash(
+                *blake3::hash(first.as_bytes()).as_bytes(),
+            ))
+            .unwrap();
+        let segment = e.blobs.root().join(&blob.segment);
+        let held = w.root.join("aside");
+        std::fs::rename(&segment, &held).unwrap();
+        if missing {
+            std::fs::write(&path, first.clone() + &answer("b", "later")).unwrap();
+        } else {
+            // A shorter copy must consult the stored frame. Damage it
+            // without changing the size or removing the segment.
+            let mut bytes = std::fs::read(&held).unwrap();
+            bytes[(blob.offset + blob.len - 1) as usize] ^= 1;
+            std::fs::write(&segment, bytes).unwrap();
+            std::fs::write(&path, &head).unwrap();
+        }
+        let pass = e.run_until_idle().unwrap();
+        std::fs::rename(&held, &segment).unwrap();
+        assert_eq!(pass.errors.len(), 1, "{pass:?}");
+        assert_eq!(pass.bytes_stored, 0);
+        assert_eq!(
+            captured(&e, "codex:rollout:unavailable@test-machine"),
+            first.as_bytes()
+        );
+        assert_eq!(
+            w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='back'"),
+            0
+        );
+    }
 }
 
 /// A stored rollout changed before its old end and then grown is not taken
@@ -746,6 +834,50 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
         session_texts(&e, "shorter-native"),
         ["independent payload", "second turn", "third turn"]
     );
+}
+
+/// EOF in a later buffer has to prove the earlier buffers in that
+/// unfinished extent too. The preceding complete extent needs no read.
+#[test]
+fn a_short_rollout_checks_only_the_partial_blob_and_detects_an_early_edit() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-cut.jsonl");
+    let first = rollout("cut");
+    std::fs::write(&path, &first).unwrap();
+    let (mut e, _lock) = engine(&w, 1 << 20);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    let part = answer("part", &"a".repeat(150_000));
+    let whole = first.clone() + &part + &answer("last", "last answer");
+    std::fs::write(&path, &whole).unwrap();
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    let copy = dir.join("rollout-short.jsonl.zst");
+    let mut short = first.clone() + &part;
+    let input = "codex:rollout:cut@test-machine";
+    for edited in [false, true] {
+        if edited {
+            short.replace_range(first.len() + 500..first.len() + 501, "b");
+        }
+        std::fs::write(
+            &copy,
+            zstd::stream::encode_all(short.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let before = e.blobs.bytes_read();
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(pass.file_capture.prefix_bytes, short.len() as u64);
+        assert_eq!(pass.file_capture.prefix_stored_bytes, part.len() as u64);
+        if edited {
+            assert_eq!(pass.bytes_stored, short.len() as u64);
+            assert_eq!(captured(&e, input), short.as_bytes());
+        } else {
+            assert_eq!(pass.bytes_stored, 0);
+            assert_eq!(e.blobs.bytes_read() - before, part.len() as u64);
+            assert_eq!(captured(&e, input), whole.as_bytes());
+        }
+    }
 }
 
 /// A shorter copy that differs from the stored chain in one byte inside the
