@@ -489,3 +489,65 @@ fn failed_pager_leaves_the_displayed_candidate_unread() {
     );
     assert_eq!(count(&env), 1);
 }
+
+#[test]
+fn pager_progress_survives_a_later_follow_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _daemon) = super::read_pages::three_prompts(dir.path());
+    let target = "session:claude-code:pager";
+    let run = |pager| {
+        env.command()
+            .env("PAGER", pager)
+            .args([
+                "--deadline",
+                "1000",
+                target,
+                "read",
+                "--to",
+                "pager",
+                "read",
+                "--follow",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let failed = run("cat; exit 1");
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stdout).contains("third marker gamma"),
+        "{failed:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("pager exited"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        count(&env),
+        0,
+        "pager output that exited with an error is unread"
+    );
+
+    let displayed = run("cat");
+    assert_eq!(displayed.status.code(), Some(7), "{displayed:?}");
+    assert!(
+        String::from_utf8_lossy(&displayed.stdout).contains("third marker gamma"),
+        "{displayed:?}"
+    );
+    assert_eq!(count(&env), 1);
+
+    let remainder = cli(
+        &env,
+        &[
+            "--json", target, "read", "--from", "seen", "--budget", "100000",
+        ],
+    );
+    assert!(remainder.status.success(), "{remainder:?}");
+    assert!(
+        read_page(json(&remainder))
+            .document
+            .items
+            .iter()
+            .all(|item| item.source.message.is_none())
+    );
+}

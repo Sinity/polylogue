@@ -20,6 +20,7 @@ use polylogue_model::user::UserWrite;
 use polylogue_model::{Code, Reference};
 use polylogue_reading::operation::Context;
 use polylogue_store::read::limit::ReadLimit;
+use std::cell::RefCell;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -137,6 +138,7 @@ impl Operation for Line {
                 Some(Stream {
                     context: &context,
                     output: &mut events,
+                    progress: call.progress,
                 }),
             )?;
             if rows.return_selection {
@@ -901,6 +903,7 @@ fn step_request(line: &str, index: usize) -> String {
 struct Stream<'a> {
     context: &'a Arc<Context>,
     output: &'a mut dyn Write,
+    progress: &'a RefCell<verbs::read::Progress>,
 }
 impl Stream<'_> {
     fn reports(
@@ -919,7 +922,9 @@ impl Stream<'_> {
             })),
             envelope: std::mem::take(envelope),
         };
-        crate::protocol::stream::event(self.output, "steps", &answer).map_err(Failure::io)
+        crate::protocol::stream::event(self.output, "steps", &answer).map_err(Failure::io)?;
+        self.progress.borrow_mut().reports_emitted();
+        Ok(())
     }
     fn read(
         &mut self,

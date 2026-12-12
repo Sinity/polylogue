@@ -691,3 +691,78 @@ fn only_the_acknowledged_step_moves_its_original_reader_at_the_page_snapshot() {
         "other readers have their own progress"
     );
 }
+
+#[test]
+fn a_stream_refusal_keeps_only_the_reports_accepted_by_the_transport() {
+    use crate::daemon::output::{CollectedReply, Output};
+    use crate::protocol::wire::Displayed;
+    use command_surface::{Answer, FailureKind};
+    use serde_json::Value;
+    use std::io;
+
+    #[derive(Default)]
+    struct FailingOutput(CollectedReply);
+    impl Output for FailingOutput {
+        fn events(&mut self, frames: &[u8]) -> io::Result<()> {
+            if !self.0.events.is_empty() {
+                return Err(io::Error::other("second report did not reach the client"));
+            }
+            self.0.events(frames)
+        }
+
+        fn answer(&mut self, answer: Answer<Value>, inside: Option<FailureKind>) -> io::Result<()> {
+            self.0.answer(answer, inside)
+        }
+    }
+
+    let d = fixture();
+    let call = Call::new(
+        "rows",
+        json!({
+            "selection":"session:claude-code:s1",
+            "steps":[
+                {"verb":"read", "budget":800},
+                {"verb":"read", "budget":100000},
+                {"verb":"read", "follow":true}
+            ]
+        }),
+    )
+    .channel(command_surface::Via::Cli);
+    let mut output = FailingOutput::default();
+    let mut progress =
+        crate::daemon::handler::answer(&d.daemon, &call.request(), &call.caller, &mut output);
+    let frames = command_surface::SseDecoder::new()
+        .push(&output.0.events)
+        .unwrap();
+    let [frame] = &frames[..] else {
+        panic!("expected a single report, got {frames:?}");
+    };
+    assert_eq!(frame.event, "steps");
+    let report: Answer<Value> = serde_json::from_str(&frame.data).unwrap();
+    let page = crate::test_answers::read(report);
+    assert!(page.document.footer.next.is_some());
+    let failure = output.0.answer.unwrap();
+    assert!(failure.value().is_none(), "{failure:?}");
+    assert!(
+        failure
+            .failure()
+            .unwrap()
+            .message
+            .contains("second report did not reach the client")
+    );
+
+    progress.acknowledge(&d.daemon, Displayed::Step(1));
+    assert!(
+        marks(&d).is_empty(),
+        "the rejected report cannot be acknowledged"
+    );
+    progress.acknowledge(&d.daemon, Displayed::Step(0));
+    assert_eq!(
+        marks(&d),
+        [SeenMark {
+            target: "session:claude-code:s1".into(),
+            item: Some("block:claude-code:u1#0".into()),
+            at: page.snapshot.read_position,
+        }]
+    );
+}
