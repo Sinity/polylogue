@@ -749,6 +749,8 @@ pub struct Sample {
     pub exports: Vec<String>,
     /// The origin an export is imported as, where its import names one.
     pub export_origins: BTreeMap<String, String>,
+    /// Files and bytes from the source tree, before decoding or import.
+    watched: BTreeMap<String, (u64, u64)>,
     /// Every entry's path and size.
     pub sizes: BTreeMap<String, u64>,
 }
@@ -776,6 +778,7 @@ impl Sample {
         let mut sizes = BTreeMap::new();
         let mut exports = Vec::new();
         let mut export_origins = BTreeMap::new();
+        let mut watched = BTreeMap::<String, (u64, u64)>::new();
         for entry in entries {
             let rel = entry["rel"]
                 .as_str()
@@ -798,6 +801,13 @@ impl Sample {
                 if let Some(origin) = entry["import_origin"].as_str() {
                     export_origins.insert(rel.clone(), origin.to_owned());
                 }
+            } else if rel.starts_with("home/") {
+                let origin = entry["origin"]
+                    .as_str()
+                    .ok_or("a watched file without an origin")?;
+                let totals = watched.entry(origin.to_owned()).or_default();
+                totals.0 += 1;
+                totals.1 += bytes;
             }
             sizes.insert(rel, bytes);
         }
@@ -812,8 +822,40 @@ impl Sample {
             bytes: sizes.values().sum(),
             exports,
             export_origins,
+            watched,
             sizes,
         })
+    }
+
+    /// The last complete walk must account for at least the sample's watched
+    /// files and source bytes per origin. The daemon may also create inputs.
+    /// These totals detect omissions, not the identity of individual files.
+    pub fn source_gaps(&self, status: &Value) -> Vec<Value> {
+        fn rows(value: &Value) -> &[Value] {
+            value.as_array().map_or(&[], Vec::as_slice)
+        }
+        let mut found = BTreeMap::<_, (u64, u64)>::new();
+        for entry in rows(&status["sources"]["walks"]["machines"])
+            .iter()
+            .flat_map(|machine| rows(&machine["roots"]))
+            .flat_map(|root| rows(&root["entries"]))
+            .filter(|entry| entry["class"] == "collected")
+        {
+            if let Some(origin) = entry["origin"].as_str() {
+                let (files, bytes) = found.entry(origin).or_default();
+                *files += entry["files"].as_u64().unwrap_or_default();
+                *bytes += entry["bytes"].as_u64().unwrap_or_default();
+            }
+        }
+        let mut gaps = Vec::new();
+        for (origin, &(files, bytes)) in &self.watched {
+            let (seen, size) = found.get(origin.as_str()).copied().unwrap_or_default();
+            if seen < files || size < bytes {
+                gaps.push(json!({"origin": origin, "files": files, "bytes": bytes,
+                                "collected_files": seen, "collected_bytes": size}));
+            }
+        }
+        gaps
     }
 
     pub fn to_json(&self) -> Value {

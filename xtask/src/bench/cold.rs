@@ -2,9 +2,8 @@
 //! from nothing.
 //!
 //! Each run reflinks the sample's home and exports into a run directory (so
-//! the daemon may write into its home without changing the sample, and
-//! every input starts with no cached pages), starts the daemon on a fresh
-//! archive in a transient unit under the run's memory limit and CPU set,
+//! the daemon may write into its home without changing the sample), starts
+//! the daemon on a fresh archive in a transient unit with the requested limits,
 //! offers the exports in order, and polls every `--poll-seconds`:
 //! `status --details`, the session count per origin, and each origin's most
 //! recently active session. The run ends when status shows the archive
@@ -323,7 +322,11 @@ impl Judged<'_> {
 
     /// Parsing settles independently of search and session details.
     pub fn parsed(&self) -> bool {
-        let initial_scan_ended = self.walked || self.status["caught_up"] == true;
+        // Replaying stored originals never scans source folders. Waiting
+        // for caught_up there would fold all summary time into parsing.
+        let initial_scan_ended = self.walked
+            || self.status["caught_up"] == true
+            || self.status["sources"]["watching"] == false;
         if self.legacy() {
             return initial_scan_ended && self.fresh("parsing");
         }
@@ -730,6 +733,10 @@ impl Run {
         program.push(self.client.binary.clone().into_os_string());
         program.push("--archive".into());
         program.push(self.archive.clone().into_os_string());
+        // An explicit archive otherwise gets its own empty state directory,
+        // separate from the hook and browser spools in the copied home.
+        program.push("--state-home".into());
+        program.push(self.home.join(".local/state").into_os_string());
         program.push("daemon".into());
         program.extend(extra.iter().map(OsString::from));
         let name = format!("polylogue-bench-{}-{}.service", self.id, self.segments);
@@ -1002,7 +1009,7 @@ impl ReadTiming {
 }
 
 /// Reads at a fixed rate: a listing, a read of its first session, a search
-/// for a word from that session's title, in turn.
+/// for a title word (or "test" without one), in turn.
 fn read_load(
     client: Client,
     per_minute: u32,
@@ -1019,14 +1026,20 @@ fn read_load(
                 "read",
                 client.request(&[format!("session:{id}").as_str(), "read", "--budget", "4000"]),
             ),
-            (2, Some((_, Some(word)))) => (
-                "search",
-                client.request(&[
-                    format!("messages where \"{word}\"").as_str(),
-                    "--page-size",
-                    "5",
-                ]),
-            ),
+            (2, _) => {
+                let word = session
+                    .as_ref()
+                    .and_then(|(_, word)| word.as_deref())
+                    .unwrap_or("test");
+                (
+                    "search",
+                    client.request(&[
+                        format!("messages where \"{word}\"").as_str(),
+                        "--page-size",
+                        "5",
+                    ]),
+                )
+            }
             _ => {
                 let reply = client.request(&["sessions", "--page-size", "20"]);
                 if let Some(row) = reply
@@ -1411,20 +1424,23 @@ pub fn run(
         .iter()
         .filter(|item| item["incomplete"] == true)
         .count();
-    let outcome = if outcome == "completed" && incomplete_imports > 0 {
-        "imports_incomplete"
-    } else {
-        outcome
-    };
-    let found = milestones(&observations, imports_done);
-    let complete_imports = incomplete_imports == 0;
-    let converged = found.converged.filter(|_| complete_imports);
     let instructions = run.wrapper.instructions(&run.dir, run.segments);
     let last_status = observations
         .iter()
         .rev()
         .find_map(|o| o.status.clone())
         .unwrap_or(Value::Null);
+    let gaps = capture_sample
+        .map(|s| s.source_gaps(&last_status))
+        .unwrap_or_default();
+    let outcome = match outcome {
+        "completed" if incomplete_imports > 0 => "imports_incomplete",
+        "completed" if !gaps.is_empty() => "sources_incomplete",
+        other => other,
+    };
+    let found = milestones(&observations, imports_done);
+    let covered = incomplete_imports == 0 && gaps.is_empty();
+    let converged = found.converged.filter(|_| covered);
     let mut figures = Figures::default();
     let input_bytes = if from_sample {
         Some(sample.bytes)
@@ -1512,14 +1528,14 @@ pub fn run(
         );
     }
     figures.time("first_status_seconds", Some(first_status_seconds));
-    figures.time("parsed_seconds", found.parsed.filter(|_| complete_imports));
+    figures.time("parsed_seconds", found.parsed.filter(|_| covered));
     figures.time(
         "search_complete_seconds",
-        found.search_complete.filter(|_| complete_imports),
+        found.search_complete.filter(|_| covered),
     );
     figures.time(
         "summaries_complete_seconds",
-        found.summaries_complete.filter(|_| complete_imports),
+        found.summaries_complete.filter(|_| covered),
     );
     figures.time("converged_seconds", converged);
     for (origin, seconds) in &found.first_session {
@@ -1585,7 +1601,8 @@ pub fn run(
             "chains_parsed_again": reparsed_chains,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
-            "accepted_inputs_settled_seconds": found.converged.filter(|_| !complete_imports),
+            "source_gaps": gaps,
+            "accepted_inputs_settled_seconds": found.converged.filter(|_| !covered),
             "restarts": restarts,
             "reads": reads,
             "probes": probes,

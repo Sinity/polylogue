@@ -202,15 +202,14 @@ impl<'t> TypingAt<'t> {
         self.typing.query(&self.base)
     }
 
-    fn operand(&self, path: &NodePath) -> Option<&query_language::scope::TypedOperand> {
-        self.typing.operand(&self.at(path).base)
-    }
-
     pub(crate) fn subtree_prefix(&self, op: Op, left: &NodePath) -> bool {
         op == Op::Prefix
-            && self.operand(left).is_some_and(|operand| {
-                operand.result.field.natural_match() == NaturalMatch::Subtree
-            })
+            && self
+                .typing
+                .operand(&self.at(left).base)
+                .is_some_and(|operand| {
+                    operand.result.field.natural_match() == NaturalMatch::Subtree
+                })
     }
 }
 
