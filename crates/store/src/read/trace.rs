@@ -2,15 +2,14 @@
 use super::{tool_pairs::call_source, *};
 use crate::archive::writer::agreement;
 use polylogue_model::{
-    Reference, Route,
+    FieldGroup, Reference, Route,
     bundle::fragments::seek::SourceTextPiece,
     read::{Source, TraceCard, TraceStep},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 row! {
-    /// A parse of a message: its input and byte range, whether it is the
-    /// shown one, and its chain's parse standing.
+    /// A statement of a message and the field credits attached to it.
     struct TraceSource {
         input: String,
         chain: i64,
@@ -18,17 +17,34 @@ row! {
         source_end: u64,
         route: Route,
         shown: bool,
+        stated_message: MessageId,
+        stated_session: SessionId,
+        renamed: bool,
+        sparse: bool,
+        field_groups: Json<Vec<FieldGroup>>,
     }
     statements {
-        // The statement on the message's row, then those beside it.
-        const OF_MESSAGE = "SELECT i.id AS input, m.source_chain AS chain, m.source_start,
-                m.source_start + m.source_length AS source_end, m.route, 1 AS shown
-            FROM message m JOIN input_key i ON i.pk=m.input_pk WHERE m.id=?1
+        const OF_MESSAGE = "WITH statements AS (
+            SELECT m.pk AS message_pk, m.input_pk, m.source_chain AS chain,
+                m.source_start, m.source_start + m.source_length AS source_end, m.route,
+                1 AS shown, coalesce(m.stated_id,m.id) AS stated_message,
+                coalesce(m.stated_session,s.id) AS stated_session,
+                m.stated_id IS NOT NULL OR m.stated_session IS NOT NULL AS renamed,
+                typeof(m.block_shape)='blob' AS sparse
+            FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id=?1
             UNION ALL
-            SELECT i.id, o.chain, o.source_start, o.source_start + o.source_length, o.route, 0
-            FROM message m JOIN message_other_parse o ON o.message_pk=m.pk
-            JOIN input_key i ON i.pk=o.input_pk WHERE m.id=?1
-            ORDER BY shown DESC, input, chain";
+            SELECT m.pk, o.input_pk, o.chain, o.source_start, o.source_start + o.source_length,
+                o.route, 0, o.message_id, o.session_id, 0, 0
+            FROM message m JOIN message_other_parse o ON o.message_pk=m.pk WHERE m.id=?1
+        )
+        SELECT i.id AS input, claim.chain, claim.source_start, claim.source_end,
+            claim.route, claim.shown, claim.stated_message, claim.stated_session, claim.renamed, claim.sparse,
+            (SELECT json_group_array(r.field_group ORDER BY r.field_group)
+             FROM message_route r
+             WHERE r.message_pk=claim.message_pk AND r.input_pk=claim.input_pk AND r.chain=claim.chain
+               AND r.message_id=claim.stated_message AND r.session_id=claim.stated_session) AS field_groups
+        FROM statements claim JOIN input_key i ON i.pk=claim.input_pk
+        ORDER BY claim.shown DESC, input, claim.chain, claim.stated_message, claim.stated_session";
     }
 }
 
@@ -168,6 +184,7 @@ impl Reader<'_> {
             });
         }
         let matching = matching_input_bytes(conn, &sources)?;
+        let multiple = sources.len() > 1;
         for TraceSource {
             input,
             chain,
@@ -175,6 +192,11 @@ impl Reader<'_> {
             source_end: end,
             route,
             shown,
+            stated_message,
+            stated_session,
+            renamed,
+            sparse,
+            field_groups: Json(field_groups),
         } in sources
         {
             let state = crate::parse_state::state_of_input(conn, &input, chain)?;
@@ -184,6 +206,11 @@ impl Reader<'_> {
                     "record source byte end precedes its start",
                 ));
             }
+            if sparse {
+                card.missing
+                    .push("per-block origins for sparse content".into());
+            }
+            let identify = multiple || renamed;
             card.chain.push(TraceStep::InputRecord {
                 input: input.clone(),
                 chain,
@@ -191,6 +218,9 @@ impl Reader<'_> {
                 end,
                 route,
                 shown,
+                stated_message: identify.then_some(stated_message),
+                stated_session: identify.then_some(stated_session),
+                field_groups,
             });
             if end == start {
                 card.chain.push(TraceStep::Unavailable {

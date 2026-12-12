@@ -250,6 +250,18 @@ fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
         provenance(&before).as_slice(),
         std::slice::from_ref(&branch_credit)
     );
+    let trace = before
+        .record_chain(&polylogue_model::Reference::Message(shared.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &trace.chain[1],
+        polylogue_model::read::TraceStep::InputRecord {
+            shown: true,
+            stated_session: Some(session),
+            ..
+        } if session == &native("branch")
+    ));
     let mut branch_without_shared = first;
     branch_without_shared.parse[0].output.messages.clear();
     replace(&w, branch_without_shared);
@@ -593,34 +605,89 @@ fn joint_export_credits_each_field_to_its_stated_conversation() {
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
-    let credits = |reader: &crate::Reader<'_>| {
-        reader
-            .query(
-                "SELECT r.field_group,p.session_id,p.source_start
-             FROM message_route r JOIN message_parse p
-               USING(input_pk,chain,message_id,session_id)
-             JOIN message m ON m.pk=r.message_pk
-             WHERE m.id='chatgpt:shared' AND m.model='fixture-model' AND m.output_tokens=17
-             ORDER BY r.field_group",
-                &[],
-            )
+    let check = |reader: &crate::Reader<'_>, model_from_branch: bool| {
+        use polylogue_model::{FieldGroup, Reference, read::TraceStep};
+        let body = joint_claim("original", 10, Some("answer")).message;
+        let mut shown = body.clone();
+        shown.model = Some("fixture-model".into());
+        shown.usage.output = Some(17);
+        assert_eq!(reader.messages(&body.session, false).unwrap(), [shown]);
+        let card = reader
+            .record_chain(&Reference::Message(body.id.clone()))
             .unwrap()
+            .unwrap();
+        let blob = polylogue_model::BlobHash::of(&SOURCE_RECORD);
+        let id = blob.to_string();
+        let sources: Vec<_> = card
+            .chain
+            .iter()
+            .filter_map(|step| match step {
+                TraceStep::InputRecord {
+                    input,
+                    chain,
+                    start,
+                    end,
+                    route,
+                    shown,
+                    stated_message,
+                    stated_session,
+                    field_groups,
+                } => {
+                    assert_eq!((input, *chain, *route), (&id, 1, Route::Export));
+                    assert_eq!(stated_message.as_ref(), Some(&body.id));
+                    Some((
+                        stated_session.as_ref().unwrap().to_string(),
+                        *start,
+                        *end,
+                        *shown,
+                        field_groups.as_slice(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let (branch, sibling) = if model_from_branch {
+            (FieldGroup::Model, FieldGroup::Usage)
+        } else {
+            (FieldGroup::Usage, FieldGroup::Model)
+        };
+        assert_eq!(
+            sources,
+            [
+                ("chatgpt:original".into(), 10, 15, true, &[][..]),
+                (
+                    "chatgpt:branch".into(),
+                    30,
+                    35,
+                    false,
+                    std::slice::from_ref(&branch)
+                ),
+                (
+                    "chatgpt:sibling".into(),
+                    60,
+                    65,
+                    false,
+                    std::slice::from_ref(&sibling)
+                ),
+            ]
+        );
+        assert_eq!(
+            card.chain
+                .iter()
+                .filter(|step| matches!(step,
+                    TraceStep::StoredBytes { blob: hash, offset: 0, .. } if *hash == blob
+                ))
+                .count(),
+            3
+        );
     };
     record_row_writes(&w);
     let pinned = pool.reader().unwrap();
-    let branch = json!({"field_group":"model","session_id":"chatgpt:branch","source_start":30});
-    let sibling = json!({"field_group":"usage","session_id":"chatgpt:sibling","source_start":60});
-    assert_eq!(credits(&pinned), [branch.clone(), sibling.clone()]);
+    check(&pinned, true);
     // Only the credits change. Neither the shown values nor their input and chain change.
     replace(&w, reading(false));
-    assert_eq!(
-        credits(&pool.reader().unwrap()),
-        [
-            json!({"field_group":"model","session_id":"chatgpt:sibling","source_start":60}),
-            json!({"field_group":"usage","session_id":"chatgpt:branch","source_start":30}),
-        ]
-    );
-    assert_eq!(credits(&pinned), [branch, sibling]);
+    check(&pool.reader().unwrap(), false);
+    check(&pinned, true);
     let writes = row_writes(&w);
     assert!(
         !writes.iter().any(|write| write.contains(" block ")),
@@ -630,7 +697,7 @@ fn joint_export_credits_each_field_to_its_stated_conversation() {
 
 #[test]
 fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
-    use polylogue_model::bundle::ShownBlocks;
+    use polylogue_model::{Reference, bundle::ShownBlocks, read::TraceStep};
     let mut full = joint_claim("original", 10, Some("first")).message;
     full.blocks.push(Block::Text {
         text: "second".into(),
@@ -666,6 +733,19 @@ fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
         pinned.messages(&full.session, false).unwrap().as_slice(),
         std::slice::from_ref(&full)
     );
+    let trace = pinned
+        .record_chain(&Reference::parse("block:chatgpt:shared#1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        trace
+            .missing
+            .iter()
+            .any(|item| item == "per-block origins for sparse content")
+    );
+    assert!(!trace.chain.iter().any(|step| matches!(
+        step, TraceStep::InputRecord { field_groups, .. } if !field_groups.is_empty()
+    )));
     // The same-session exception for finished text must compare both
     // recovered text blocks too, even if the first fragment agrees.
     let mut short = joint_claim("original", 10, Some("first"));
