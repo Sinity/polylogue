@@ -1,7 +1,6 @@
 //! Derived import associations. The engine parses the sources; reads check
 //! the archive's current state before returning any bytes.
 use crate::ConnExt as _;
-use crate::archive::writer::Position;
 use crate::row::{Rows as _, row};
 use crate::{ImportMember, Reader, Result, StoreError, export_items::ExportItems};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,9 +13,6 @@ pub use read::{AssetMatch, AttachmentResolution, AttachmentState};
 
 pub const RULES: u32 = 1;
 
-/// The meta key holding the archive position through which import
-/// observations are projected. Observations of one commit become visible
-/// together, so a position is a complete cursor.
 /// The meta key holding the last inputs.db commit whose import observations
 /// the import tables have taken in; a recompute of the `parse` group removes
 /// it ([`crate::schema::groups`]).
@@ -36,7 +32,7 @@ row! {
         length: i64,
     }
     statements {
-        const LATEST = "SELECT chain,length FROM inputs.revision WHERE input=?1 AND (?2 IS NULL OR commit_number<=?2) ORDER BY number DESC LIMIT 1";
+        const LATEST = "SELECT chain,length FROM inputs.revision WHERE input=?1 ORDER BY number DESC LIMIT 1";
     }
 }
 
@@ -51,7 +47,7 @@ row! {
     statements {
         const OF_CHAIN = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size
             FROM inputs.extent e LEFT JOIN inputs.blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND (?3 IS NULL OR e.commit_number<=?3) ORDER BY e.chain_offset";
+            WHERE e.input=?1 AND e.chain=?2 ORDER BY e.chain_offset";
     }
 }
 
@@ -113,36 +109,25 @@ row! {
     }
 }
 
-/// The input's latest revision through `cut` (all of it when `None`), with a
-/// fingerprint of its stored extents; `index` holds the import members.
-fn asset_source(
-    index: &Connection,
-    conn: &Connection,
-    input: &str,
-    cut: Option<Position>,
-) -> Result<Option<AssetSource>> {
-    let through = cut.map(|position| position.inputs);
-    let Some(AssetRevision { chain, length }) =
-        conn.maybe(&AssetRevision::LATEST, params![input, through])?
-    else {
+/// The selected index and its attached inputs share one pinned snapshot.
+fn asset_source(conn: &Connection, input: &str) -> Result<Option<AssetSource>> {
+    let Some(AssetRevision { chain, length }) = conn.maybe(&AssetRevision::LATEST, [input])? else {
         return Ok(None);
     };
-    asset_on_chain(index, conn, input, chain, length, through)
+    asset_on_chain(conn, input, chain, length)
 }
 
 fn asset_on_chain(
-    index: &Connection,
     conn: &Connection,
     input: &str,
     chain: i64,
     length: i64,
-    through: Option<u64>,
 ) -> Result<Option<AssetSource>> {
     let extents = &AssetExtent::OF_CHAIN;
     let length =
         u64::try_from(length).map_err(|_| crate::StoreError::stored(0, "negative asset length"))?;
     if length == 0 {
-        return empty::source(index, conn, input, chain, None, None);
+        return empty::source(conn, input, chain, None, None);
     }
     let mut hash = blake3::Hasher::new();
     hash.update(&chain.to_le_bytes());
@@ -150,7 +135,7 @@ fn asset_on_chain(
     let mut end = 0u64;
     let mut count = 0;
     let mut blob = None;
-    let _ = conn.each(extents, params![input, chain, through], |row| {
+    let _ = conn.each(extents, params![input, chain], |row| {
         let AssetExtent {
             offset,
             length: size,
@@ -262,7 +247,7 @@ pub enum ImportAssetState {
 
 impl Reader<'_> {
     pub fn asset_source(&self, input: &str) -> Result<Option<AssetSource>> {
-        asset_source(self.conn()?, self.conn()?, input, None)
+        asset_source(self.conn()?, input)
     }
     /// Check the member in its receiving namespace and any sidecar read
     /// against the member's current stored bytes.
@@ -285,7 +270,7 @@ impl Reader<'_> {
         let Some(sidecar) = sidecar else {
             return Ok(ImportAssetState::Ready);
         };
-        let Some(source) = asset_source(conn, conn, input, None)? else {
+        let Some(source) = asset_source(conn, input)? else {
             return Ok(ImportAssetState::Pending);
         };
         let parsed: Option<Option<String>> = conn.scalar_optional(
@@ -311,22 +296,7 @@ impl Reader<'_> {
             )?
             .unwrap_or(0);
         let mut out = Vec::new();
-        let through = visit_import_members(conn, after, None, None, |member| {
-            out.push(member);
-            Ok(())
-        })?;
-        Ok((out, through))
-    }
-
-    /// The import members needed by a fresh index of this cut, regardless
-    /// of what an older installed index has already taken in.
-    pub fn import_members_through(
-        &self,
-        cut: Position,
-    ) -> Result<(Vec<ObservedMember>, Option<i64>)> {
-        let conn = self.conn()?;
-        let mut out = Vec::new();
-        let through = visit_import_members(conn, 0, None, Some(cut), |member| {
+        let through = visit_import_members(conn, after, None, |member| {
             out.push(member);
             Ok(())
         })?;
@@ -334,41 +304,25 @@ impl Reader<'_> {
     }
 
     pub fn pending_asset_sidecars(&self) -> Result<Vec<(String, String, AssetSource)>> {
-        pending_sidecars(self.conn()?, None)
-    }
-}
-
-/// Reads the sidecars from the index being populated, and their bytes from
-/// the archive at the same cut as that index.
-pub(crate) fn pending_sidecars(
-    conn: &Connection,
-    cut: Option<Position>,
-) -> Result<Vec<(String, String, AssetSource)>> {
-    let mut pending = Vec::new();
-    let _ = conn.each(&AssetSidecar::WITH_REVISION, [], |row| {
-        let AssetSidecar {
-            input,
-            sidecar,
-            version,
-            source_version: recorded,
-        } = row;
-        let Some(source) = asset_source(conn, conn, &input, cut)? else {
-            if cut.is_none() {
-                return Err(StoreError::internal(
-                    "a stored sidecar has no current revision",
-                ));
+        let conn = self.conn()?;
+        let mut pending = Vec::new();
+        let _ = conn.each(&AssetSidecar::WITH_REVISION, [], |row| {
+            let AssetSidecar {
+                input,
+                sidecar,
+                version,
+                source_version: recorded,
+            } = row;
+            let source = asset_source(conn, &input)?
+                .ok_or_else(|| StoreError::internal("a stored sidecar has no current revision"))?;
+            if version != Some(RULES) || recorded.as_deref() != Some(source.version.as_str()) {
+                pending.push((input, sidecar, source));
             }
-            return Ok(ControlFlow::Continue(()));
-        };
-        if version != Some(RULES) || recorded.as_deref() != Some(source.version.as_str()) {
-            pending.push((input, sidecar, source));
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok(pending)
-}
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(pending)
+    }
 
-impl Reader<'_> {
     /// Attachment presentation depends on every receiving namespace of the
     /// session's inputs (those whose parses state it, as its summary reads
     /// them), including newly ambiguous membership. It is read from those
@@ -393,25 +347,17 @@ impl Reader<'_> {
     }
 }
 
-/// Visits the import members observed after commit `after` and through `cut`
-/// (all when `None`), inside the caller's source snapshot.
+/// Visits complete import commits after `after` in the pinned source snapshot.
 fn visit_import_members(
     conn: &Connection,
     after: i64,
     input: Option<&str>,
-    cut: Option<Position>,
     mut visit: impl FnMut(ObservedMember) -> Result<()>,
 ) -> Result<Option<i64>> {
-    let through: i64 = match cut {
-        Some(position) => conn.scalar(
-            "SELECT COALESCE(max(commit_number),0) FROM inputs.observation WHERE commit_number<=?1",
-            [position.inputs],
-        )?,
-        None => conn.scalar(
-            "SELECT COALESCE(max(commit_number),0) FROM inputs.observation",
-            [],
-        )?,
-    };
+    let through: i64 = conn.scalar(
+        "SELECT COALESCE(max(commit_number),0) FROM inputs.observation",
+        [],
+    )?;
     let observations = &ImportObservation::BETWEEN;
     let _ = conn.each(observations, params![after, through, input], |row| {
         let ImportObservation {
@@ -652,7 +598,7 @@ pub(crate) fn install(tx: &Connection, mut staged: ExportItems) -> Result<()> {
                 source_version: recorded,
                 error,
             } => {
-                if asset_source(tx, tx, &input, None)?
+                if asset_source(tx, &input)?
                     .as_ref()
                     .map(|source| source.version.as_str())
                     != Some(recorded.as_str())

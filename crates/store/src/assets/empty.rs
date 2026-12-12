@@ -5,7 +5,6 @@ use crate::source_read::{RawRange, ReadRoute, SourceRead};
 use polylogue_model::BlobHash;
 
 pub(crate) fn source(
-    index: &Connection,
     conn: &Connection,
     input: &str,
     chain: i64,
@@ -31,7 +30,7 @@ pub(crate) fn source(
         let path: Option<Vec<u8>> = row.get(2)?;
         let details: Option<String> = row.get(3)?;
         let format: String = row.get(4)?;
-        let membership: Option<(String, String)> = index
+        let membership: Option<(String, String)> = conn
             .query_row(
                 "SELECT import_id,member FROM import_member WHERE observation=?1 AND input=?2",
                 params![id, input],

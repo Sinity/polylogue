@@ -2052,7 +2052,6 @@ impl Reader<'_> {
             }
             crate::assets::empty::source(
                 self.conn()?,
-                self.conn()?,
                 &asset.input,
                 asset.chain,
                 None,

@@ -40,7 +40,7 @@ pub(super) fn matches(
         let (hash, size) = if let Some(prompt) = prompt {
             prompt
         } else {
-            let Some(source) = asset_on_chain(conn, conn, input, chain, length, None)? else {
+            let Some(source) = asset_on_chain(conn, input, chain, length)? else {
                 continue;
             };
             let full = source
@@ -66,7 +66,7 @@ pub(super) fn matches(
             let Some(body) = AssetBody::from_path(observed) else {
                 continue;
             };
-            let Some(source) = asset_source(conn, conn, &input, None)? else {
+            let Some(source) = asset_source(conn, &input)? else {
                 continue;
             };
             if source.length != body.size {

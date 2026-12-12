@@ -363,7 +363,7 @@ fn bundle_matches(
          ORDER BY member,observation",
     )?;
     let mut members = stmt.query(params![scope, input, path])?;
-    let Some(current) = asset_source(conn, conn, &input, None)? else {
+    let Some(current) = asset_source(conn, &input)? else {
         return Ok(());
     };
     if current.length != size || current.blob != Some(hash) {
@@ -372,7 +372,6 @@ fn bundle_matches(
     while let Some(member) = members.next()? {
         let pin = if size == 0 {
             let Some(pin) = super::empty::source(
-                conn,
                 conn,
                 &input,
                 current.chain,
@@ -472,12 +471,12 @@ fn takeout_matches(
             found.members.push(member);
             continue;
         }
-        let Some(source) = asset_source(conn, conn, &input, None)? else {
+        let Some(source) = asset_source(conn, &input)? else {
             continue;
         };
         let source = if size == 0 {
             let Some(bound) =
-                super::empty::source(conn, conn, &input, source.chain, Some(&observation), None)?
+                super::empty::source(conn, &input, source.chain, Some(&observation), None)?
             else {
                 continue;
             };
@@ -543,7 +542,7 @@ pub(super) fn scope_matches(
     })? {
         let (input, member, observation) = row?;
         if !known.contains_key(&input) {
-            known.insert(input.clone(), asset_source(conn, conn, &input, None)?);
+            known.insert(input.clone(), asset_source(conn, &input)?);
         }
         let Some(mut current) = known[&input].clone() else {
             continue;
@@ -553,7 +552,7 @@ pub(super) fn scope_matches(
         }
         if current.length == 0 {
             let Some(bound) =
-                super::empty::source(conn, conn, &input, current.chain, Some(&observation), None)?
+                super::empty::source(conn, &input, current.chain, Some(&observation), None)?
             else {
                 continue;
             };
@@ -588,7 +587,7 @@ pub(super) fn scope_matches(
         })? {
             let (name, media, size, input, recorded) = row?;
             if !known.contains_key(&input) {
-                known.insert(input.clone(), asset_source(conn, conn, &input, None)?);
+                known.insert(input.clone(), asset_source(conn, &input)?);
             }
             if known[&input].as_ref().map(|source| source.version.as_str())
                 != Some(recorded.as_str())
