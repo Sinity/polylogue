@@ -273,6 +273,28 @@ fn historical_observation_requires_the_stored_revision_point_and_has_no_new_byte
 }
 
 #[test]
+fn a_standalone_file_has_no_member_and_only_one_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    for _ in 0..2 {
+        let mut item = stage(&archive, MEMBER, "unused", "standalone", None);
+        item.batch_mut().observation.as_mut().unwrap().import = None;
+        let answers = writer.admit_group(vec![item]).unwrap();
+        answers.outcome.into_iter().next().unwrap().unwrap();
+    }
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+    let (count, membership): (i64, i64) = db
+        .query_row(
+            "SELECT count(*),count(json_type(details_json,'$.import')) FROM observation",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, membership), (1, 0));
+}
+
+#[test]
 fn parallel_admissions_write_one_receipt_per_equal_occurrence() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();

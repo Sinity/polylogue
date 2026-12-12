@@ -361,7 +361,8 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
 const BY_MESSAGES: &str =
     "SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
      FROM session s JOIN message m ON m.session_pk=s.pk
-     JOIN input_key i ON i.pk=m.input_pk
+     JOIN message_parse p ON p.pk=m.statement_pk AND p.message_pk=m.pk
+     JOIN input_key i ON i.pk=p.input_pk
      JOIN import_member im ON im.input=i.id
      LEFT JOIN import_change c ON c.import_id=im.import_id
      WHERE s.id=?1 ORDER BY im.import_id";
