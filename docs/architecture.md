@@ -186,8 +186,8 @@ The archive files, each written by exactly one writer
 
 | File | Holds | Writer |
 |---|---|---|
-| `segments/NNNNNNNN.seg` | the bytes of every input revision, as content-addressed blobs in seekable zstd frames; a new segment starts after about 4 GiB | the segment writer |
-| `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the segment writer (blob rows) and the capture writer |
+| `segments/NNNNNNNN.seg` | the bytes of every input revision, as content-addressed blobs in seekable zstd frames; a new segment starts after about 4 GiB | the inputs writer |
+| `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the inputs writer |
 | `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices, chat actions and import jobs | the authored writer |
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
 | `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
@@ -206,9 +206,11 @@ identity, so a release that changes one group recomputes that group alone
 ([index groups](#the-indexs-table-groups)). The full-text files beside it are
 named by the index and replaced with it.
 
-The index stores each message, event and block once. A thing one chain
-states is one row. Further statements of the same thing are stored beside
-it, and only where they exist.
+The index retains the statements each parse made about a message or event,
+including their source positions. The selection names the winning statement
+and any other statements supplying individual fields. Physical placement
+is independent of the selected body. Replacing a parse removes its claims
+and recomputes the affected selections ([composition](#composition)).
 
 The segment container, blob hashing and member access are the common
 [`hashed-blobs`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/hashed-blobs/README.md)
@@ -220,19 +222,16 @@ bytes Sinex has not acknowledged yet ([primary mode](primary-mode.md#local-state
 
 Writes reach disk in one order:
 
-1. Bytes are stored: appended to the current segment and synced once per
-   capture commit. A capture commit takes every group of stores waiting, and
-   keeps taking groups as they arrive while the index writer has not yet
-   taken in the groups stored before them, up to 64 MiB of new bytes; a live
-   file's group closes it and is stored next on its own.
-2. The bytes' `blob` rows, with how far the segment is committed, and the
-   capture rows that cite them (extents, revisions, chains and observations)
-   commit in one `inputs.db` transaction of the capture writer, before any of
-   those stores returns or their parsed rows go to the index writer.
-   If the capture rows are refused, the byte store commits the synced blobs
-   on their own before the refusal returns.
-   Authored records commit in `authored.db` transactions, query objects and
-   runs in `queries.db` transactions, each on its own writer.
+1. The inputs writer takes a bounded group of queued submissions. It stops
+   taking more when the queue is empty, the group reaches 64 MiB or a live
+   submission joins it. It appends the new bodies and syncs the segments
+   before committing any references to those bytes.
+2. One `inputs.db` transaction records the synced blobs, the committed
+   segment lengths and the accepted sources. A savepoint protects each
+   source unit. Refusing a unit leaves its synced blobs in the catalog and
+   rolls back all of that unit's source rows. A successful receipt identifies
+   the committed original independently of any serving index.
+   Authored facts and query definitions commit on their respective writers.
 3. `index.db` commits a parse's rows, read from bytes `inputs.db` already
    names, together with the state of the chain they were read from, the
    session rows they change, and the `inputs.db` commit number the index has
@@ -577,12 +576,14 @@ population. All publish through the same archive cut and reader fence.
   files are still being stored, and files are stored while a long session is
   parsed. A chain is parsed from whatever length is stored of it, so a file
   that keeps changing is parsed while it changes. Nothing of this blocks the
-  loop that watches files and answers requests. Capture waits for parsing
-  in one case: while a new index that was already finished once is being
-  selected, capture starts nothing (below).
-- **An import is a capture.** It answers once its bytes are committed and
-  it has waited, within its own deadline, for the serving index to parse
-  them.
+  loop that watches files and answers requests. Capture continues while a
+  replacement index catches up and settles.
+- **An import is a capture.** File preparation runs outside the service loop.
+  The inputs writer returns the receipt for each original. The caller can
+  then wait up to two seconds within its deadline to observe those exact
+  members in the serving index. The reply distinguishes accepted originals
+  from what is already readable. The ordinary scheduler follows any remaining
+  work.
 - **Exports do not hold up other sources.** An export is stored like any file,
   then parsed on one worker, its conversations delivered newest first where
   the scan gives their times, each delivery committed like any other batch.
@@ -595,22 +596,19 @@ population. All publish through the same archive cut and reader fence.
   served from what is already committed. Replies say what they are missing
   until it is done ([query](query.md#replies)). `rebuild-index` on a running
   daemon is a second catch-up, on a new index beside the serving one, with
-  its own writer and the same workers; the new index serves once it holds
-  every archive commit, and nothing parsed for one index can reach the other.
-  While it is built, the serving index parses what the archive commits and
-  leaves the chains its own walk found to the new index, which will hold
-  them. The new index comes to serve although the archive keeps committing:
-  once it has been finished and the archive had moved meanwhile, or a
-  capture was under way that may commit through the writer it took,
-  capture starts nothing until it serves, which takes the time to parse
-  what was committed since. The build belongs to the request that asked for it: when
-  that request is cancelled or its deadline passes, the build is given up
-  and its files are removed. A chain whose parse fails for a cause other
-  than its bytes does not keep the new index from serving: it stays pending
-  there and is tried again, as in any index. `status` shows it as failing
-  in the index being built. The new index then serves without that chain's
-  sessions, which the index it replaces may have shown, until the parse
-  succeeds.
+  its own writer and the same workers. Each parse belongs to one generation.
+  Prepared startup and online replacement share one publication rule.
+  Once the candidate covers the input and authored commits, it stops
+  dispatching parses for that generation, finishes derived work, verifies
+  archive history and search identity, then syncs its files. These steps run
+  outside the publication lock. Under that lock it checks both commit
+  positions again. If either advanced, the candidate resumes catch-up.
+  Otherwise the selector changes and new reads use the new generation.
+  Existing readers finish on the files they pinned. A queued capture
+  neither blocks selection nor loses its place when the generation changes.
+  Cancellation or expiry before selection abandons the online build.
+  Retryable parse failures remain visible in status and follow the selected
+  generation until those chains succeed.
 - **A part read from an earlier state changes nothing.** The writer commits
   a part only where the chain's state ends ([Parses](#parses)). A part
   refused for that is not a failure and is not reported: the chain is still
