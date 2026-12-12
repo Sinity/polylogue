@@ -102,9 +102,6 @@ impl SpanBounds {
     pub fn resolved_start(&self) -> Option<u64> {
         self.start_byte
     }
-    pub fn resolved_end(&self) -> Option<u64> {
-        self.end_byte
-    }
     pub fn finish(self) -> Result<Range<u64>, SpanError> {
         self.resolved().ok_or(SpanError::OutOfRange)
     }

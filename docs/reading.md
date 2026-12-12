@@ -197,6 +197,7 @@ This writes a bundle; `read --to FILE` writes one document. Annotations are writ
 - Sessions carry copy declarations with the original reading and mode. A declaration can record an empty list. Messages carry the witnesses that name them, with original order and observed sessions. The modes distinguish a listed copy, a copy from the records of one chain and a restatement. Restatements carry no ownership vote. Links carry the recorded copy hint separately from the value shown after applying copy evidence. A through-point remains a link and can replay when its parent is available. A subset can omit witnesses from a declared source. When their expected count is known it travels with that declaration.
 - Sessions are written one at a time to a temporary directory renamed over the previous bundle only when complete; memory is bounded by the largest item, not the selection. Progress goes to standard error.
 - **Round trip:** importing a bundle into a fresh archive ([capture.md](capture.md#import)) gives the same session, message, document and event IDs and the same annotations and alternates. Importing it again changes nothing except recording the input. A bundle carries the projected reading and its copy witnesses. Recovering omitted provider claims and their field credit requires the original provider inputs. A whole-archive selection is a plain query.
+- Imported text fragment records are retained and counted with their declared source versions. A span in a reading resolves against the native source when that source is available.
 - MCP and HTTP do not write bundles, since they cannot write files on the caller's host.
 
 ## Attachments
@@ -256,6 +257,8 @@ $ polylogue 'span:message:codex:019d0f2a:m42#c=120-380' read --view trace
 Record traces show the stored input chain and record byte range, every overlapping byte extent with its BLAKE3 address and offsets, and the current reader checkpoint (version, status and parsed position). The shown source carries the message and supplies its present field groups unless the trace credits them to another statement. A contributing statement lists the borrowed groups by name, such as `model` or `usage`. Additional statements carry no recorded field credit, and an absent field has no supplier. For multiple statements or a renamed record, the trace gives the message and session as stated in the input. This distinguishes conversations even within one export chain. A sparse message can recover blocks from several statements. Its trace lists the record routes and field credits and identifies the gap in per-block attribution.
 
 Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. Quote origins, paste origins and file-line lineage are not built yet and are named in the trace card. A file-line trace returns `not_built`.
+
+A span trace checks both bounds in the available prefix and points to the original block at the start. A start inside the separator belongs to the preceding block. A span that crosses an unavailable block is refused. A span addressed directly to an available block uses that block's own text.
 
 Matching input bytes identify other stored chains where the recorded prefix
 agreement reaches the cited range. The match describes the bytes at those

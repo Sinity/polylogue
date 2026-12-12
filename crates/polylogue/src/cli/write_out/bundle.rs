@@ -138,10 +138,7 @@ impl Bundle {
             }
         };
         record.validate().map_err(|e| self.error(e))?;
-        if matches!(record, Record::Manifest(_)) {
-            return Err(self.error("manifest inside record stream"));
-        }
-        increment(&mut self.received, &record);
+        increment(&mut self.received, &record).map_err(|error| self.error(error))?;
         let reference = record.reference().expect("non-manifest").to_owned();
         let previous = self
             .items
@@ -350,7 +347,7 @@ impl Bundle {
             .map_err(string)?;
         while let Some(item) = self.next()? {
             if let Some(record) = item.record() {
-                increment(&mut counts, record);
+                increment(&mut counts, record).map_err(string)?;
             }
             if let Some(Record::Blob(blob)) = item.record() {
                 if !self.with_blobs {
@@ -752,9 +749,9 @@ fn session_path(id: &SessionId) -> String {
     };
     format!("{origin}/{name}")
 }
-fn increment(counts: &mut Counts, record: &Record) {
+fn increment(counts: &mut Counts, record: &Record) -> std::result::Result<(), &'static str> {
     match record {
-        Record::Manifest(_) => {}
+        Record::Manifest(_) => return Err("manifest inside record stream"),
         Record::Session(_) => counts.sessions += 1,
         Record::Message(_) => counts.messages += 1,
         Record::Document(_) => counts.documents += 1,
@@ -764,9 +761,10 @@ fn increment(counts: &mut Counts, record: &Record) {
         Record::Annotation(_) => counts.annotations += 1,
         Record::Alternate(_) => counts.alternates += 1,
         Record::AlternatePart(_) => counts.alternate_parts += 1,
-        Record::TextFragment(_) => counts.text_fragments += 1,
+        Record::TextFragment(_) => return Err("text fragment records are import-only"),
         Record::Blob(_) => counts.blobs += 1,
     }
+    Ok(())
 }
 fn describe(root: &Path, path: &str) -> std::result::Result<FileDescriptor, String> {
     let mut file = File::open(root.join(path)).map_err(string)?;

@@ -779,7 +779,6 @@ fn compiled_run(
             delivery: *delivery,
             format: reading.format,
             page_budget: reading.budget,
-            direct_source: None,
         },
         accepted,
     )?;

@@ -243,7 +243,6 @@ pub enum ReadRecordKind {
     Alternate,
     AlternatePart,
     Blob,
-    TextFragment,
     Presentation,
 }
 

@@ -281,6 +281,7 @@ pub enum Record {
     Annotation(Box<crate::annotation::AnnotationRecord>),
     Alternate(AlternateRecord),
     AlternatePart(AlternatePartRecord),
+    /// A received source observation retained with the original bundle.
     TextFragment(Box<TextFragmentRecord>),
     Blob(BlobRecord),
 }

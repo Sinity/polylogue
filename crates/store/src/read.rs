@@ -61,7 +61,6 @@ pub(crate) mod session_counts;
 mod snapshot_cache;
 mod span;
 mod status_totals;
-pub use span::SpanSource;
 pub use status_totals::{OriginSessions, SideFiles};
 #[cfg(any(test, feature = "fixture"))]
 mod source_observation;

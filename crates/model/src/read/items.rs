@@ -253,10 +253,6 @@ pub enum ItemKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open: Option<Box<ReadyCall>>,
     },
-    TextFragment {
-        record: Box<crate::bundle::TextFragmentRecord>,
-        origin: ValueState<super::FragmentOrigin>,
-    },
     Other {
         type_name: String,
         data: serde_json::Value,
@@ -716,7 +712,6 @@ stored_names! {
         Message => "message",
         Block => "block",
         Document => "document",
-        TextFragment => "text_fragment",
         Event => "event",
         Authored => "authored",
         Query => "query",

@@ -27,7 +27,6 @@ pub(super) fn project(
     let reference = record.reference().unwrap_or_default().to_owned();
     let target_kind = match &record {
         Record::Document(_) => Some(TargetKind::Document),
-        Record::TextFragment(_) => Some(TargetKind::TextFragment),
         _ => None,
     };
     match project_record(record, options, facts) {
@@ -93,12 +92,7 @@ fn view_error(
                     source: Source::record(reference),
                     kind: ItemKind::Omission {
                         count: ValueState::known(1),
-                        unit: match target_kind {
-                            TargetKind::Document => "document",
-                            TargetKind::TextFragment => "text fragment",
-                            _ => unreachable!("mixed shown family"),
-                        }
-                        .into(),
+                        unit: "document".into(),
                         why: ReadError::UnsupportedTarget {
                             view,
                             target,
@@ -165,10 +159,6 @@ impl<'a> Stream<'a> {
     }
 
     pub(super) fn record(&mut self, record: &ReadRecord) -> Result<(), Error> {
-        if matches!(record.record(), Some(Record::Manifest(_))) {
-            return Err(Error::internal("a read cannot emit an embedded manifest"));
-        }
-        self.emit("record", record)?;
         if let Some(record) = record.record() {
             match record {
                 Record::Session(_) => self.counts.sessions += 1,
@@ -180,13 +170,16 @@ impl<'a> Stream<'a> {
                 Record::Annotation(_) => self.counts.annotations += 1,
                 Record::Alternate(_) => self.counts.alternates += 1,
                 Record::AlternatePart(_) => self.counts.alternate_parts += 1,
-                Record::TextFragment(_) => self.counts.text_fragments += 1,
+                Record::TextFragment(_) => {
+                    return Err(Error::internal("text fragment records are import-only"));
+                }
                 Record::Blob(_) => self.counts.blobs += 1,
                 Record::Manifest(_) => {
                     return Err(Error::internal("a read cannot emit an embedded manifest"));
                 }
             }
         }
+        self.emit("record", record)?;
         self.shown += record
             .parts()
             .iter()

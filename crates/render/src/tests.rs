@@ -2667,14 +2667,8 @@ fn authored_selection_keeps_the_stored_request_and_coverage() {
     assert_eq!(restored, doc);
 }
 
-fn selected_fragment(text: &str, start: u64) -> Record {
-    selected_fragment_in(
-        polylogue_model::Reference::Message(MessageId::parse("test:session:message").unwrap()),
-        text,
-        start,
-    )
-}
-fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start: u64) -> Record {
+#[test]
+fn imported_fragment_records_are_refused_at_read_boundaries() {
     use polylogue_model::{
         BlobHash, Reference, SpanUnit,
         bundle::{
@@ -2682,6 +2676,9 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
             TextSourceVersion, TextSpanOrigin,
         },
     };
+    let container = Reference::Message(MessageId::parse("test:session:message").unwrap());
+    let text = "selected text";
+    let start = 9;
     let end = start + text.len() as u64;
     let span = Reference::Span {
         container: Box::new(container.clone()),
@@ -2689,7 +2686,7 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
         start,
         end,
     };
-    Record::TextFragment(Box::new(TextFragmentRecord {
+    let record = Record::TextFragment(Box::new(TextFragmentRecord {
         reference: span.to_string(),
         commit: 7,
         fragment: TextFragment {
@@ -2715,299 +2712,23 @@ fn selected_fragment_in(container: polylogue_model::Reference, text: &str, start
                 imports: vec![],
             },
         },
-    }))
-}
-fn known_fragment_origin(kind: polylogue_model::BlockKind, start: u64, end: u64) -> FragmentOrigin {
-    FragmentOrigin {
-        message: Some(FragmentMessageOrigin {
-            role: Role::Assistant,
-            prompt_kind: None,
-        }),
-        bodies: vec![FragmentBodyOrigin { start, end, kind }],
-    }
-}
-#[test]
-fn partial_stated_sources_do_not_invent_roles() {
-    use polylogue_model::BlockKind;
-    let record = selected_fragment("<script>\u{9b}quote</script>", 9);
+    }));
     record.validate().unwrap();
-    let stated = known_fragment_origin(BlockKind::Text, 9, 42);
-    for (origin, classification) in [
-        (ValueState::default(), "unknown"),
-        (
-            ValueState::Unavailable {
-                reason: "source unavailable".into(),
-            },
-            "unavailable (source unavailable)",
-        ),
-        (
-            ValueState::Partial {
-                value: stated.clone(),
-                unknown: 1,
-            },
-            "≥ assistant message · text (1 unknown)",
-        ),
-        (
-            ValueState::Inferred {
-                value: stated.clone(),
-            },
-            "≈ assistant message · text",
-        ),
-        (
-            ValueState::Stale {
-                value: Some(stated.clone()),
-                reason: "source changed".into(),
-            },
-            "stale: assistant message · text (source changed)",
-        ),
-        (
-            ValueState::Inherited { value: stated },
-            "↳ assistant message · text",
-        ),
-    ] {
-        let facts = LayoutFacts {
-            fragment_origin: origin.clone(),
-            ..Default::default()
-        };
-        let projected = project_record(record.clone(), &ReadOptions::default(), &facts)
-            .unwrap()
-            .unwrap();
-        assert_eq!(projected, record);
-        let items = layout(projected, &ReadOptions::default(), &facts);
-        assert_eq!(items.len(), 1);
-        assert!(
-            matches!(&items[0].kind,ItemKind::TextFragment {origin:actual,..} if actual==&origin)
-        );
-        let doc = document(items);
-        let encoded = encode(&doc, Format::Json);
-        assert_eq!(serde_json::from_str::<ReadDocument>(&encoded).unwrap(), doc);
-        let parts: Vec<ReadPart> = encode(&doc, Format::Jsonl)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(parts, doc.clone().into_parts().collect::<Vec<_>>());
-        assert_eq!(
-            encode(&doc, Format::Html),
-            format!(
-                concat!(
-                    "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                    "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                    "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"span:message:test:session:message#b=9-33\">",
-                    "<aside class=\"partial-source\"><p>Selected source text · <code>span:message:test:session:message#b=9-33</code> · bytes 9..33</p>",
-                    "<p>Source classification: {} · recorded source length: unknown</p><pre class=\"archived-text\">&lt;script&gt;\\x9bquote&lt;/script&gt;</pre></aside></section></article>"
-                ),
-                classification
-            )
-        );
-        assert_eq!(
-            encode(&doc, Format::Markdown),
-            format!(
-                concat!(
-                    "# session:test:session\nsession:test:session · transcript\n\n",
-                    "Selected source text · span:message:test:session:message#b=9-33 · bytes 9..33\n",
-                    "Source classification: {} · recorded source length: unknown\n",
-                    "```text\n<script>\\x9bquote</script>\n```\n\n"
-                ),
-                classification
-            )
-        );
-        for view in [View::Dialogue, View::Context] {
-            assert!(matches!(
-                project_record(
-                    record.clone(),
-                    &ReadOptions {
-                        view,
-                        ..Default::default()
-                    },
-                    &facts
-                ),
-                Err(ReadError::MissingPreparedData { .. })
-            ));
-        }
-    }
-}
-#[test]
-fn known_fragment_origins_apply_existing_view_and_expansion_rules_without_mutation() {
-    use polylogue_model::BlockKind;
-    let record = selected_fragment("selected", 12);
-    for (kind, option) in [
-        (BlockKind::Thinking, "thinking"),
-        (BlockKind::ToolResult, "tools"),
-    ] {
-        let facts = LayoutFacts {
-            fragment_origin: ValueState::known(known_fragment_origin(kind, 10, 30)),
+    let facts = LayoutFacts::default();
+    for view in [View::Transcript, View::Raw] {
+        let options = ReadOptions {
+            view,
             ..Default::default()
         };
         assert!(matches!(
-            project_record(record.clone(), &ReadOptions::default(), &facts),
-            Err(ReadError::RequiredExpansion { .. })
+            project_record(record.clone(), &options, &facts),
+            Err(ReadError::InvalidPreparedData(_))
         ));
         assert!(matches!(
-            project_record(
-                record.clone(),
-                &ReadOptions {
-                    view: View::Dialogue,
-                    ..Default::default()
-                },
-                &facts
-            ),
-            Err(ReadError::UnsupportedTarget { .. })
+            crate::layout_record(&record, &options, &facts),
+            Err(ReadError::InvalidPreparedData(_))
         ));
-        let full = ReadOptions {
-            show: vec![format!("{option}:full")],
-            ..ReadOptions::default()
-        };
-        assert_eq!(
-            project_record(record.clone(), &full, &facts).unwrap(),
-            Some(record.clone())
-        );
-        let items = layout(record.clone(), &full, &facts);
-        assert!(matches!(&items[0].kind, ItemKind::TextFragment { .. }));
     }
-    let text = LayoutFacts {
-        fragment_origin: ValueState::known(known_fragment_origin(BlockKind::Text, 10, 30)),
-        ..Default::default()
-    };
-    assert_eq!(
-        project_record(
-            record.clone(),
-            &ReadOptions {
-                view: View::Dialogue,
-                ..Default::default()
-            },
-            &text
-        )
-        .unwrap(),
-        Some(record.clone())
-    );
-    let mut harness = text.clone();
-    let ValueState::Value { value: origin } = &mut harness.fragment_origin else {
-        panic!()
-    };
-    origin.message.as_mut().unwrap().prompt_kind = Some(polylogue_model::PromptKind::Harness);
-    assert!(matches!(
-        project_record(record.clone(), &ReadOptions::default(), &harness),
-        Err(ReadError::RequiredExpansion { .. })
-    ));
-    assert_eq!(
-        project_record(
-            record.clone(),
-            &ReadOptions {
-                show: vec!["harness:full".into()],
-                ..Default::default()
-            },
-            &harness
-        )
-        .unwrap(),
-        Some(record.clone())
-    );
-    assert!(matches!(
-        project_record(
-            record.clone(),
-            &ReadOptions {
-                view: View::Dialogue,
-                ..Default::default()
-            },
-            &harness
-        ),
-        Err(ReadError::UnsupportedTarget { .. })
-    ));
-    let record = selected_fragment_in(
-        polylogue_model::Reference::Document(
-            polylogue_model::DocumentId::parse("test:document").unwrap(),
-        ),
-        "selected",
-        12,
-    );
-    let mut document = text;
-    let ValueState::Value { value: origin } = &mut document.fragment_origin else {
-        panic!()
-    };
-    origin.message = None;
-    assert!(matches!(
-        project_record(
-            record,
-            &ReadOptions {
-                view: View::Dialogue,
-                ..Default::default()
-            },
-            &document
-        ),
-        Err(ReadError::UnsupportedTarget { .. })
-    ));
-}
-#[test]
-fn separator_ranges_need_complete_adjacent_bodies() {
-    use polylogue_model::BlockKind;
-    let record = selected_fragment("\n\n", 2);
-    let mut origin = FragmentOrigin {
-        message: Some(FragmentMessageOrigin {
-            role: Role::Assistant,
-            prompt_kind: None,
-        }),
-        bodies: vec![
-            FragmentBodyOrigin {
-                start: 0,
-                end: 2,
-                kind: BlockKind::Text,
-            },
-            FragmentBodyOrigin {
-                start: 4,
-                end: 9,
-                kind: BlockKind::Thinking,
-            },
-        ],
-    };
-    let dialogue = ReadOptions {
-        view: View::Dialogue,
-        ..Default::default()
-    };
-    assert_eq!(
-        project_record(
-            record.clone(),
-            &dialogue,
-            &LayoutFacts {
-                fragment_origin: ValueState::known(origin.clone()),
-                ..Default::default()
-            }
-        )
-        .unwrap(),
-        Some(record.clone())
-    );
-    origin.bodies[1].start = 5;
-    assert!(matches!(
-        project_record(
-            record,
-            &dialogue,
-            &LayoutFacts {
-                fragment_origin: ValueState::known(origin),
-                ..Default::default()
-            }
-        ),
-        Err(ReadError::InvalidPreparedData(_))
-    ));
-    let empty = selected_fragment_in(
-        polylogue_model::Reference::Document(
-            polylogue_model::DocumentId::parse("test:empty").unwrap(),
-        ),
-        "",
-        0,
-    );
-    let bodyless = LayoutFacts {
-        fragment_origin: ValueState::known(FragmentOrigin {
-            message: None,
-            bodies: vec![],
-        }),
-        ..Default::default()
-    };
-    assert_eq!(
-        project_record(empty.clone(), &ReadOptions::default(), &bodyless).unwrap(),
-        Some(empty.clone())
-    );
-    assert!(matches!(
-        project_record(empty, &dialogue, &bodyless),
-        Err(ReadError::UnsupportedTarget { .. })
-    ));
 }
 
 fn upper_place(item: &ReadItem, ordinal: u64, character: u64) -> ItemPlace {
@@ -3836,12 +3557,6 @@ fn every_kind_document() -> ReadDocument {
         reference: "page:flaky-ci".into(),
         role: "cites".into(),
         open: None,
-    }];
-    doc.footer.coverage = vec![OmissionCount {
-        target: TargetKind::TextFragment,
-        view: View::Transcript,
-        omitted: 2,
-        accepted_views: vec![View::Transcript],
     }];
     doc
 }

@@ -23,8 +23,7 @@ impl PreparedSelection<'_> {
                 "execution options differ from the prepared selection",
             ));
         }
-        let direct = self.direct.as_ref().map(ReadTarget::reference);
-        let references = direct.clone().map(|reference| vec![reference]);
+        let references = self.direct.as_ref().map(|target| vec![target.reference()]);
         if query_options.references.is_some() && query_options.references != references {
             return Err(SelectionError::invalid(
                 polylogue_model::Code::Conflict,
@@ -36,21 +35,6 @@ impl PreparedSelection<'_> {
                 polylogue_model::Code::Conflict,
                 "query execution requires query rows, not direct read presentation",
             ));
-        }
-        if let ExecutionPresentation::Read {
-            direct_source: Some(source),
-            ..
-        } = &presentation
-        {
-            source.validate().map_err(|error| {
-                SelectionError::invalid(polylogue_model::Code::InvalidQuery, error.to_string())
-            })?;
-            if direct.as_ref() != Some(&source.origin().reference) {
-                return Err(SelectionError::invalid(
-                    polylogue_model::Code::Conflict,
-                    "span source differs from the accepted direct target",
-                ));
-            }
         }
         query_options.references = references;
         let binding = bind_execution(

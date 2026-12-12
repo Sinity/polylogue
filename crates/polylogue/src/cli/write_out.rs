@@ -892,7 +892,7 @@ fn count_record(counts: &mut Counts, record: &polylogue_model::bundle::Record) -
         Record::Annotation(_) => &mut counts.annotations,
         Record::Alternate(_) => &mut counts.alternates,
         Record::AlternatePart(_) => &mut counts.alternate_parts,
-        Record::TextFragment(_) => &mut counts.text_fragments,
+        Record::TextFragment(_) => return Err(invalid("text fragment records are import-only")),
         Record::Blob(_) => &mut counts.blobs,
         Record::Manifest(_) => {
             return Err(invalid("a read cannot contain an embedded manifest"));

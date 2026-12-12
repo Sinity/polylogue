@@ -85,13 +85,6 @@ impl Reader<'_> {
             })?
             .map(|_| BlobHash(*hash.finalize().as_bytes())))
     }
-    pub(crate) fn source_block_selection(
-        &self,
-        message: i64,
-        reference: &Reference,
-    ) -> Result<polylogue_model::bundle::ShownBlocks> {
-        ReferenceText::new(self.conn()?, self.conn()?).source_block_selection(message, reference)
-    }
 }
 
 /// Source text is read from the pinned original store and authored text from
@@ -171,14 +164,16 @@ impl<'a> ReferenceText<'a> {
                 crate::ordered_blocks::visit_text(conn, pk, |block| text.block(&block))?;
                 Ok(true)
             }
-            Reference::Message(_) | Reference::Block { .. } | Reference::Document(_) => {
-                self.source_text_while(reference, true, None, &mut |_, text| visit(text))
-            }
+            Reference::Message(_) | Reference::Block { .. } | Reference::Document(_) => Ok(self
+                .source_text_while(reference, true, &mut |_, text| visit(text))?
+                .is_some()),
             Reference::ToolCall(session, call) => {
                 let Some(result) = crate::read::tool_result_reference(conn, session, call)? else {
                     return Ok(false);
                 };
-                self.source_text_while(&result, true, None, &mut |_, text| visit(text))
+                Ok(self
+                    .source_text_while(&result, true, &mut |_, text| visit(text))?
+                    .is_some())
             }
             Reference::MessageRange { first, last } => self.range_text(first, last, visit),
             Reference::Alternate { revision, part } => {

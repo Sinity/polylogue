@@ -119,8 +119,8 @@ pub fn project_record(
         Record::Document(document) => {
             document_view(options.view, &document.reference)?;
         }
-        Record::TextFragment(row) => {
-            super::fragments::project_fragment(row, options, facts)?;
+        Record::TextFragment(_) => {
+            return Err(ReadError::invalid("text fragment records are import-only"));
         }
         Record::Authored(_) | Record::Annotation(_) => {
             if !options.annotations() {

@@ -1495,7 +1495,6 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                 delivery: polylogue_model::read::ReadDelivery::Stream,
                 format: polylogue_model::read::Format::Jsonl,
                 page_budget: None,
-                direct_source: None,
             },
             accepted_request: None,
         }),

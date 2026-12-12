@@ -267,12 +267,11 @@ pub(crate) fn text_read<'a>(
     Ok(pk.map(|pk| TextRead { conn, pk }))
 }
 impl TextRead<'_> {
-    pub(crate) fn visit_text_blocks_from(
+    pub(crate) fn visit_text_blocks(
         &self,
-        from: u64,
         visit: impl FnMut(u64, Block) -> ControlFlow<()>,
     ) -> Result<()> {
-        visit_blocks_selected_from((self.conn, None), self.pk, from, None, true, false, visit)
+        visit_blocks_selected_from((self.conn, None), self.pk, 0, None, true, false, visit)
     }
 }
 

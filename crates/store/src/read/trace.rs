@@ -3,7 +3,6 @@ use super::{tool_pairs::call_source, *};
 use crate::archive::writer::agreement;
 use polylogue_model::{
     FieldGroup, Reference, Route,
-    bundle::fragments::seek::SourceTextPiece,
     read::{Source, TraceCard, TraceStep},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,16 +75,10 @@ impl Reader<'_> {
                     Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
                 ) =>
             {
-                let Some(span) = self.select_span_source(reference)? else {
+                let Some((message, block)) = self.span_start(reference)? else {
                     return Ok(None);
                 };
-                let message = self.trace_message(span.container())?;
-                let block = match span.seek().start.piece {
-                    SourceTextPiece::Body { body } => Some(body.block),
-                    SourceTextPiece::Separator { before, .. } => Some(before.block),
-                    SourceTextPiece::Empty => None,
-                };
-                (message, block)
+                (Some(message), block)
             }
             _ => return Ok(None),
         };

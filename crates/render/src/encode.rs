@@ -399,18 +399,6 @@ impl<'a, W: Write> Encoder<'a, W> {
                     self.line(&self.call_text(open)?)?;
                 }
             }
-            ItemKind::TextFragment { record, origin } => {
-                let fragment = &record.fragment;
-                self.line(&format!(
-                    "Selected source text · {} · bytes {}..{}",
-                    record.reference, fragment.coverage.start, fragment.coverage.end
-                ))?;
-                self.line(&source_classification(
-                    origin,
-                    fragment.coverage.total_bytes,
-                ))?;
-                self.literal(&fragment.text, "text")?;
-            }
             ItemKind::LinkIssue { issue } => {
                 self.line(&format!("Parents incomplete: {issue}"))?;
             }
@@ -1364,19 +1352,6 @@ fn json_word(word: &str, at_start: bool, at_end: bool) -> bool {
             (false, true) => literal.starts_with(word),
             (true, true) => literal.contains(word),
         })
-}
-
-/// The second line of a selected source text: its classification and the
-/// recorded length of its source.
-pub(crate) fn source_classification<T: Display>(
-    origin: &ValueState<T>,
-    total_bytes: Option<u64>,
-) -> String {
-    format!(
-        "Source classification: {} · recorded source length: {}",
-        value_text(origin),
-        total_bytes.map_or_else(|| "unknown".into(), |total| total.to_string())
-    )
 }
 
 /// A session card's heading: its reference and title.

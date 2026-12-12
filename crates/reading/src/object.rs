@@ -77,7 +77,6 @@ fn execute<T>(
             delivery,
             format,
             page_budget: budget,
-            direct_source: None,
         },
         accepted_request: accepted(operation)?,
     };

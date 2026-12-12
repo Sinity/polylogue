@@ -107,6 +107,9 @@ pub(crate) fn visit_record(
     mut visit: impl FnMut(ReadItem) -> bool,
 ) -> Result<(), ReadError> {
     options.validate()?;
+    if matches!(record, Record::TextFragment(_)) {
+        return Err(ReadError::invalid("text fragment records are import-only"));
+    }
     let reference = record.reference().unwrap_or("manifest");
     let source = Source::record(reference);
     if options.view == View::Raw {
@@ -433,13 +436,6 @@ fn visit_content(
             };
             ReadItem { source, kind }
         }
-        Record::TextFragment(row) => ReadItem {
-            source,
-            kind: ItemKind::TextFragment {
-                record: row.clone(),
-                origin: facts.fragment_origin.clone(),
-            },
-        },
         Record::Annotation(row) if options.annotations() => ReadItem {
             source,
             kind: ItemKind::Other {
