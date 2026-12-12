@@ -1047,7 +1047,7 @@ pub(in crate::writer) fn read(
         .output
         .messages
         .iter()
-        .map(|row| row.message.session.to_string())
+        .map(|row| row.session().to_string())
         .collect();
     for (i, id) in ids.iter().enumerate() {
         by_id
@@ -1127,7 +1127,7 @@ pub(in crate::writer) fn read(
     for &i in &taken {
         if keeps[i] {
             by_session
-                .entry(step.output.messages[i].message.session.to_string())
+                .entry(step.output.messages[i].session().to_string())
                 .or_default()
                 .push(i);
         }
@@ -1442,7 +1442,7 @@ pub(in crate::writer) fn write(
                 .remove(id)
                 .unwrap_or_default()
         };
-        let session = row.message.session.to_string();
+        let session = row.session().to_string();
         let own = found.of(statement_session(id, &session));
         // Statements of one version that each select some of its blocks
         // are one statement holding every block any of them selected.

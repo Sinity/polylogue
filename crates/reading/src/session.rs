@@ -849,10 +849,10 @@ pub(super) fn stream(
                     .and_then(Record::reference)
                     .ok_or_else(|| Error::internal("a composed source has no reference"))?;
                 if emitted.insert(reference.to_owned()) {
-                    // Copied membership can name a canonical source session
-                    // outside the display parts. Preserve that source header too.
+                    // An inherited message can belong to a session outside
+                    // the display parts. Include the header that owns its order.
                     let source_session = match record.record() {
-                        Some(Record::Message(row)) => Some(&row.message.session),
+                        Some(Record::Message(row)) => Some(&row.owner),
                         Some(Record::Event(row)) => row.event.session.as_ref(),
                         _ => None,
                     };

@@ -220,27 +220,24 @@ impl<B: EarlierRows> ChainNames<B> {
         let entry = |new: bool| if new { ENTRY_BYTES } else { 0 };
         for row in &out.messages {
             let mut new_session = false;
-            let opened = self
-                .opened
-                .entry(row.message.session.clone())
-                .or_insert_with(|| {
-                    new_session = true;
-                    (row.offset, row.message.id.clone())
-                });
+            let opened = self.opened.entry(row.session().clone()).or_insert_with(|| {
+                new_session = true;
+                (row.offset, row.message.id.clone())
+            });
             if row.offset >= opened.0 {
                 *opened = (row.offset, row.message.id.clone());
             }
             self.held += entry(new_session);
             let new = self
                 .sessions
-                .insert(row.message.id.clone(), row.message.session.clone())
+                .insert(row.message.id.clone(), row.session().clone())
                 .is_none();
             self.held += entry(new);
             if let Some(key) = &row.response {
                 self.held += row_bytes(row);
                 if let Some(replaced) = self
                     .responses
-                    .insert((row.message.session.clone(), key.clone()), row.clone())
+                    .insert((row.session().clone(), key.clone()), row.clone())
                 {
                     self.held -= row_bytes(&replaced);
                 }
@@ -638,12 +635,12 @@ fn join<E>(
                 if let Some(parent) = row.message.parent.take() {
                     row.message.parent = resolve(&names, earlier, parent)?;
                 }
-                sessions.insert(row.message.id.clone(), row.message.session.clone());
+                sessions.insert(row.message.id.clone(), row.session().clone());
                 let Some(key) = row.response.clone() else {
-                    opened.insert(row.message.session.clone(), row.message.id.clone());
+                    opened.insert(row.session().clone(), row.message.id.clone());
                     continue;
                 };
-                let response = (row.message.session.clone(), key);
+                let response = (row.session().clone(), key);
                 let alias = if let Some(&first) = open.get(&response) {
                     removed[index] = true;
                     let part = out.messages[index].clone();
@@ -665,7 +662,7 @@ fn join<E>(
                 } else {
                     open.insert(response, index);
                     let row = &out.messages[index];
-                    opened.insert(row.message.session.clone(), row.message.id.clone());
+                    opened.insert(row.session().clone(), row.message.id.clone());
                     continue;
                 };
                 reordered = true;

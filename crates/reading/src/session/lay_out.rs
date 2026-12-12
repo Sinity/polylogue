@@ -911,7 +911,7 @@ fn project_layout(
         {
             if selected(&Source::block(
                 &row.message.id,
-                &row.message.session,
+                &row.owner,
                 ordinal,
                 facts.inherited,
             ))? {

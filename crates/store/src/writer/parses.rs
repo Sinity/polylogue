@@ -268,9 +268,7 @@ pub(crate) fn write(
         let mut latest = HashMap::<&str, i64>::new();
         for row in &step.output.messages {
             if let Some(at) = row.message.at.map(Timestamp::unix_ms) {
-                let origin = latest
-                    .entry(row.message.session.origin().as_str())
-                    .or_insert(at);
+                let origin = latest.entry(row.session().origin().as_str()).or_insert(at);
                 *origin = (*origin).max(at);
             }
         }

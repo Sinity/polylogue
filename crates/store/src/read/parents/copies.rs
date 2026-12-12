@@ -197,8 +197,7 @@ impl Copies {
                 && available < expected
             {
                 frame.issues.push(ParentIssue::IncompleteCopy {
-                    child: frame.session.clone(),
-                    parent: run.parent.clone(),
+                    run: Box::new(run.clone()),
                     expected,
                     available,
                 });
@@ -212,9 +211,9 @@ impl Copies {
                     }),
                     Some(_) => {} // The child's own slot is canonical.
                     None => frame.issues.push(ParentIssue::MissingCopiedMessage {
-                        child: frame.session.clone(),
-                        parent: run.parent.clone(),
+                        run: Box::new(run.clone()),
                         message,
+                        position,
                     }),
                 }
             }
