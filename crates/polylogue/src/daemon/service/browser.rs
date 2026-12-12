@@ -61,12 +61,17 @@ fn apply(
         request_id.map_or_else(user_writes::new_request_id, str::to_owned),
         write,
     );
+    let preparation = user_writes::PreparationContext::for_submission(
+        &d.state_dir.join(polylogue_sources::browser_capture::ORIGIN),
+        &request,
+    )
+    .map_err(|error| refused(&error))?;
     let result = writes
         .archive()
         .user(polylogue_store::writer::CheckedRequest {
             request,
             scope: None,
-            preparation: None,
+            preparation,
             parent: invocation.parent_lifetime(),
         });
     match result {

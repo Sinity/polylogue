@@ -379,16 +379,96 @@ fn began(action: &ChatAction) -> Option<&ChatEvent> {
         .find(|e| e.kind == "begin_submit" || (e.kind == "progress" && e.phase == "sending"))
 }
 
+/// Prepared from the configured spool before queueing a write. Bind the
+/// proof to the same authenticated intent the writer uses for retries.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedSubmission {
+    request_hash: [u8; 32],
+    text: BlobHash,
+}
+
+// Match the extension's ECMAScript whitespace normalization across text parts.
+fn normalized_text_hash(text: &str) -> BlobHash {
+    let words = text
+        .split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
+        .filter(|s| !s.is_empty());
+    let mut hash = blake3::Hasher::new();
+    for word in words {
+        hash.update(word.as_bytes());
+        hash.update(b" ");
+    }
+    BlobHash(*hash.finalize().as_bytes())
+}
+
+impl crate::user_writes::PreparationContext {
+    /// Missing or mismatched evidence cannot authorize a new event. The
+    /// writer can still return an already committed, authenticated retry.
+    pub fn for_submission(spool: &std::path::Path, request: &UserRequest) -> Result<Option<Self>> {
+        use polylogue_sources::browser_capture;
+        use std::io::ErrorKind;
+        let UserWrite::ChatUpdate { claim, update, .. } = &request.write else {
+            return Ok(None);
+        };
+        let ChatUpdate::Submitted {
+            binding,
+            conversation,
+            turn,
+            capture,
+            ..
+        } = update.as_ref()
+        else {
+            return Ok(None);
+        };
+        if conversation.trim().is_empty()
+            || turn.trim().is_empty()
+            || capture.observation_id != format!("{}:{}", claim.by, claim.generation)
+            || capture.provider != "chatgpt"
+            || capture.conversation != *conversation
+        {
+            return Ok(None);
+        }
+        let bytes = match browser_capture::read_frame(spool, capture) {
+            Ok(bytes) => bytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Some(text) = browser_capture::submitted_text(&bytes, capture, &binding.scope, turn)
+        else {
+            return Ok(None);
+        };
+        let mut context = Self::new(Vec::new());
+        context.submission = Some(VerifiedSubmission {
+            request_hash: crate::authored_records::request_hash(request)?,
+            text: normalized_text_hash(&text),
+        });
+        Ok(Some(context))
+    }
+}
+
 /// Only the writer can grant a click. A lost grant reply consumes permission
 /// just as a delivered reply does. Evidence may outlive that execution lease.
 pub(crate) fn report(
     tx: &Connection,
     request: &UserRequest,
-    id: &str,
-    claim: &ChatClaim,
-    update: &ChatUpdate,
     seq: i64,
+    submission: Option<&VerifiedSubmission>,
 ) -> Result<()> {
+    let UserWrite::ChatUpdate {
+        action: id,
+        claim,
+        update,
+    } = &request.write
+    else {
+        return Err(refused("unknown_report"));
+    };
+    let update = update.as_ref();
     let at = request.at.unix_ms();
     let action = read(tx, id)?.ok_or_else(|| refused("unknown_chat_action"))?;
     require_claim(tx, &action, claim, &request.authorship, &request.machine)?;
@@ -453,8 +533,6 @@ pub(crate) fn report(
         ChatUpdate::Submitted {
             binding,
             conversation,
-            turn,
-            capture,
             ..
         } => {
             let grant = begin.ok_or_else(|| refused("not_the_claimant"))?;
@@ -473,30 +551,18 @@ pub(crate) fn report(
             {
                 return Err(refused("not_the_claimant"));
             }
-            if conversation.trim().is_empty()
-                || turn.trim().is_empty()
-                || capture.observation_id != format!("{}:{}", claim.by, claim.generation)
-                || capture.provider != "chatgpt"
-                || capture.conversation != *conversation
-                || capture.input
-                    != polylogue_sources::browser_capture::capture_log_path(
-                        &capture.provider,
-                        conversation,
-                    )
-                || capture.start
-                    < (polylogue_model::capture_log::MAGIC.len()
-                        + polylogue_model::capture_log::HEADER_LEN) as u64
-                || capture.end <= capture.start
-                || blake3::Hash::from_hex(&capture.digest).is_err()
-            {
-                return Err(refused("submission_receipt_required"));
-            }
             if action
                 .request
                 .str("conversation")
                 .is_some_and(|requested| requested != conversation)
             {
                 return Err(refused("submission_conversation_mismatch"));
+            }
+            let proof = submission.ok_or_else(|| refused("submission_receipt_required"))?;
+            if proof.request_hash != crate::authored_records::request_hash(request)?
+                || action.request.str("text").map(normalized_text_hash) != Some(proof.text)
+            {
+                return Err(refused("submission_receipt_required"));
             }
             (
                 "submitted",

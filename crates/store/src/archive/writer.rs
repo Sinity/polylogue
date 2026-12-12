@@ -147,7 +147,7 @@ pub struct CheckedRequest<W = UserWrite> {
     pub request: UserRequest<W>,
     /// The pinned read that selected the request.
     pub scope: Option<crate::ReadScopeToken>,
-    /// Trusted catalog context.
+    /// Trusted catalog or evidence prepared before the transaction.
     pub preparation: Option<crate::user_writes::PreparationContext>,
     /// The caller's deadline and cancellation.
     pub parent: Option<Arc<ParentLifetime>>,
@@ -1212,9 +1212,10 @@ impl WriterThread {
             number,
             crate::user_writes::Preparation {
                 reused_page: reused_page.as_deref(),
-                ..crate::user_writes::Preparation::plain(preparation.map(|context| {
+                submission: preparation.and_then(|context| context.submission.as_ref()),
+                saved: preparation.map(|context| {
                     crate::annotations::SavedPreparation::new(&source, &tx, context, &mut pending)
-                }))
+                }),
             },
         )?;
         if let Some(winner) = previous {

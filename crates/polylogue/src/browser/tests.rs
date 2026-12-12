@@ -837,28 +837,99 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
         409
     );
     let observation = format!("{by}:{generation}");
-    let bytes = json!({
+    let envelope = json!({
         "capture_id":observation, "polylogue_capture_kind":"browser_llm_session","schema_version":2,
         "provenance":{"scope":"workspace", "captured_at":"2026-03-01T10:00:00Z"},
         "session":{"provider":"chatgpt","provider_session_id":"conversation-1"},
         "raw_provider_payload":{"conversation_id":"conversation-1","current_node":"m",
-            "mapping":{"m":{"message":{"id":"captured-turn","author":{"role":"user"},"content":{"parts":["summarize this"]}}}}}
-    }).to_string();
-    let capture = &store_capture(&host, bytes.as_bytes()).json()["receipt"];
-    assert_eq!(capture["observation_id"], observation);
+            "mapping":{"m":{"message":{"id":"captured-turn","author":{"role":"user"},"content":{"parts":["summarize  ", "this"]}}}}}
+    });
+    // The confirmation can be surrounded by ordinary observations. Only
+    // this generation's original provider response authorizes the event.
+    let previous = store_capture(&host, &capture("conversation-1", "earlier")).json();
+    let receipt = &store_capture(&host, &serde_json::to_vec(&envelope).unwrap()).json()["receipt"];
+    assert_eq!(receipt["observation_id"], observation);
+    let later = store_capture(&host, &capture("conversation-1", "later")).json();
     let confirmation = json!({"outcome":"submitted", "binding":binding,
-        "conversation":"conversation-1", "turn":"captured-turn","capture":capture,"evidence":{"current_node":"m"}});
+        "conversation":"conversation-1", "turn":"captured-turn","capture":receipt,"evidence":{"current_node":"m"}});
     let mut stale = claim.clone();
     stale["generation"] = json!("other");
     assert_eq!(report(&host, id, &stale, confirmation.clone()).status, 409);
-    let response = report(&host, id, claim, confirmation);
+    let request = uuid::Uuid::now_v7().to_string();
+    let confirm = |update: &Value| {
+        exchange(
+            &host,
+            json!({"version":2,"type":"call","operation":"internal chat report",
+            "arguments":{"id":id,"claim":claim,"update":update},"request_id":request}),
+        )
+    };
+    // Even an authentic receipt for this generation must establish the
+    // named turn, scope and text in its own provider response.
+    for (conversation, field, value) in [
+        ("wrong-account", "/provenance/scope", "other"),
+        (
+            "wrong-conversation",
+            "/raw_provider_payload/conversation_id",
+            "other",
+        ),
+        (
+            "wrong-author",
+            "/raw_provider_payload/mapping/m/message/author/role",
+            "assistant",
+        ),
+        (
+            "wrong-text",
+            "/raw_provider_payload/mapping/m/message/content/parts/0",
+            "other",
+        ),
+    ] {
+        let mut other = envelope.clone();
+        other["session"]["provider_session_id"] = json!(conversation);
+        other["raw_provider_payload"]["conversation_id"] = json!(conversation);
+        *other.pointer_mut(field).unwrap() = json!(value);
+        let stored = store_capture(&host, &serde_json::to_vec(&other).unwrap());
+        assert_eq!(stored.status, 200);
+        let mut changed = confirmation.clone();
+        changed["conversation"] = json!(conversation);
+        changed["capture"] = stored.json()["receipt"].clone();
+        assert_eq!(
+            confirm(&changed).json()["error"],
+            "submission_receipt_required",
+            "{conversation}"
+        );
+    }
+    for wrong in [&previous, &later] {
+        let mut changed = confirmation.clone();
+        changed["capture"] = wrong["receipt"].clone();
+        changed["capture"]["observation_id"] = json!(observation);
+        assert_eq!(
+            confirm(&changed).json()["error"],
+            "submission_receipt_required"
+        );
+    }
+    for (field, value) in [
+        ("digest", json!("ab".repeat(32))),
+        ("start", json!(receipt["start"].as_u64().unwrap() + 1)),
+        ("end", json!(receipt["end"].as_u64().unwrap() - 1)),
+    ] {
+        let mut changed = confirmation.clone();
+        changed["capture"][field] = value;
+        assert_eq!(
+            confirm(&changed).json()["error"],
+            "submission_receipt_required",
+            "{field}"
+        );
+    }
+    let response = confirm(&confirmation);
     assert_eq!(response.status, 200, "{}", response.json());
     assert_eq!(response.json()["action"]["status"], "submitted");
-    assert_eq!(response.json()["action"]["receipt"]["capture"], *capture);
-    assert_eq!(
-        response.json()["action"]["receipt"]["turn"],
-        "captured-turn"
-    );
+    assert_eq!(response.json()["action"]["receipt"], confirmation);
+    let retry = confirm(&confirmation).json();
+    assert_eq!(retry["action"]["receipt"], confirmation);
+    assert_eq!(retry["grant"], Value::Null);
+    let mut changed = confirmation;
+    changed["evidence"]["current_node"] = json!("different");
+    assert_eq!(confirm(&changed).status, 409);
 }
 
 #[test]

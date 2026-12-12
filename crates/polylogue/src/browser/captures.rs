@@ -1,6 +1,7 @@
 //! Each conversation's captures, appended to one log file and synced. A
 //! lock file beside the log serializes writers.
 use polylogue_model::capture_log::{FILE_MAGIC, FileResult, HEADER_LEN, Header, MAGIC, Receipt};
+use polylogue_sources::browser_capture::{check_spool_entry, observation_prefix, read_frame};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,22 +20,6 @@ struct Frame {
     new: bool,
 }
 
-// Every new producer writes the observation key first. During the existing
-// frame walk a small prefix read suffices even for multi-megabyte captures.
-fn prefix(id: &str) -> String {
-    format!(r#"{{"capture_id":"{id}","#)
-}
-
-fn check_entry(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(io::Error::other("symlink in the spool"))
-        }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
 fn append(path: &Path, bytes: &[u8], id: &str) -> io::Result<Frame> {
     let dir = path
         .parent()
@@ -46,7 +31,7 @@ fn append(path: &Path, bytes: &[u8], id: &str) -> io::Result<Frame> {
     }
     let lock_path = path.with_extension("lock");
     for target in [dir, path, &lock_path] {
-        check_entry(target)?;
+        check_spool_entry(target)?;
     }
     let lock = OpenOptions::new()
         .create(true)
@@ -58,7 +43,7 @@ fn append(path: &Path, bytes: &[u8], id: &str) -> io::Result<Frame> {
     let mut file = open(path)?;
     let submitted = Header::of(bytes);
     let encoded = submitted.encode();
-    let identity = prefix(id);
+    let identity = observation_prefix(id);
     let mut key = vec![0; identity.len()];
     let recorded = |file: &File, position: u64, new| -> io::Result<Frame> {
         file.sync_all()?;
@@ -255,7 +240,7 @@ pub(super) fn store(
                 .iter()
                 .all(|s| uuid::Uuid::parse_str(s).is_ok_and(|id| id.to_string() == *s))
         })
-        || !bytes.starts_with(prefix(id).as_bytes())
+        || !bytes.starts_with(observation_prefix(id).as_bytes())
         || value["schema_version"] != 2
         || polylogue_sources::origin::by_extension_name(provider).is_none()
         || value.pointer("/session/attachments").is_some()
@@ -291,42 +276,16 @@ pub(super) fn inspect(
     host: &super::BrowserHost,
     receipt: &Receipt,
 ) -> Result<Answer<Value>, Failure> {
-    let bytes = payload(host, receipt)?;
+    let bytes = read_frame(&host.spool, receipt).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            invalid(error)
+        } else {
+            Failure::io(error)
+        }
+    })?;
     let files = polylogue_sources::browser_capture::files(&bytes)
         .map_err(|problem| Failure::refusal(Reason::CaptureUnreadable { problem }))?;
     Ok(Answer::ok(files))
-}
-
-fn payload(host: &super::BrowserHost, receipt: &Receipt) -> Result<Vec<u8>, Failure> {
-    if receipt.input != super::capture_log_path(&receipt.provider, &receipt.conversation)
-        || receipt.start < (MAGIC.len() + HEADER_LEN) as u64
-        || receipt.end <= receipt.start
-    {
-        return Err(invalid("invalid capture receipt"));
-    }
-    let path = host.spool.join(&receipt.input);
-    check_entry(path.parent().unwrap_or(&host.spool)).map_err(Failure::io)?;
-    check_entry(&path).map_err(Failure::io)?;
-    let mut log = File::open(path).map_err(Failure::io)?;
-    if receipt.end > log.metadata().map_err(Failure::io)?.len() {
-        return Err(invalid("missing capture interval"));
-    }
-    log.seek(SeekFrom::Start(receipt.start - HEADER_LEN as u64))
-        .map_err(Failure::io)?;
-    let mut header = [0; HEADER_LEN];
-    log.read_exact(&mut header).map_err(Failure::io)?;
-    let header = Header::decode(&header).map_err(invalid)?;
-    if header.length != receipt.end - receipt.start || header.digest != receipt.digest {
-        return Err(invalid("capture interval changed"));
-    }
-    let mut bytes = Vec::new();
-    log.take(header.length)
-        .read_to_end(&mut bytes)
-        .map_err(Failure::io)?;
-    if !header.verifies(&bytes) || !bytes.starts_with(prefix(&receipt.observation_id).as_bytes()) {
-        return Err(invalid("capture identity changed"));
-    }
-    Ok(bytes)
 }
 
 /// Staging is a sibling of the watched spool. Only a complete, synced file
@@ -363,8 +322,8 @@ fn destination(
         .spool
         .join(&receipt.input)
         .with_file_name(format!("{prefix}{id}.pfile"));
-    check_entry(path.parent().unwrap_or(&host.spool)).map_err(Failure::io)?;
-    check_entry(&path).map_err(Failure::io)?;
+    check_spool_entry(path.parent().unwrap_or(&host.spool)).map_err(Failure::io)?;
+    check_spool_entry(&path).map_err(Failure::io)?;
     Ok(path)
 }
 

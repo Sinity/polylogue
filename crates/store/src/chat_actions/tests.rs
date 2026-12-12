@@ -86,18 +86,35 @@ fn draft() -> ChatUpdate {
         attachment_count: 0,
     }
 }
+fn observation(conversation: &str) -> Vec<u8> {
+    json!({
+        "capture_id": "profile:run",
+        "schema_version": 2,
+        "provenance": {"scope": "workspace"},
+        "session": {"provider":"chatgpt","provider_session_id":conversation},
+        "raw_provider_payload":{"conversation_id":conversation,"current_node":"new-turn","title":"sample",
+            "mapping":{"new-turn":{"message":{"id":"new-turn","author":{"role":"user"},
+                "content":{"parts":["key"]}}}}}
+    })
+    .to_string()
+    .into_bytes()
+}
+
 fn submitted(conversation: &str) -> ChatUpdate {
+    use polylogue_model::capture_log::{HEADER_LEN, MAGIC, Receipt};
+    let bytes = observation(conversation);
+    let start = (MAGIC.len() + HEADER_LEN) as u64;
     ChatUpdate::Submitted {
         binding: binding(),
         conversation: conversation.into(),
         turn: "new-turn".into(),
-        capture: Box::new(polylogue_model::capture_log::Receipt {
+        capture: Box::new(Receipt {
             provider: "chatgpt".into(),
             conversation: conversation.into(),
             input: polylogue_sources::browser_capture::capture_log_path("chatgpt", conversation),
-            start: 256,
-            end: 1024,
-            digest: "ab".repeat(32),
+            start,
+            end: start + bytes.len() as u64,
+            digest: blake3::hash(&bytes).to_hex().to_string(),
             observation_id: "profile:run".into(),
         }),
         evidence: json!({"current_node": "new-turn"}),
@@ -314,8 +331,12 @@ fn expired_preparation_can_be_reclaimed_even_by_the_same_profile_but_old_reports
 
 #[test]
 fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown() {
+    use crate::user_writes::PreparationContext;
+    use crate::writer::CheckedRequest;
+    use polylogue_model::capture_log::{Header, MAGIC};
+
     for late in [false, true] {
-        let (_dir, _archive, _lock, writer, reads) = setup();
+        let (dir, _archive, _lock, writer, reads) = setup();
         let mut action = new("send", "key", true);
         action.request["conversation"] = json!("conversation");
         write(&writer, UserWrite::ChatEnqueue(action)).unwrap();
@@ -399,7 +420,63 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
             assert_eq!(take(&writer, "next-run", when).unwrap().id, "next");
         }
         write(&writer, setting("off")).unwrap();
-        let confirm = |update| write_at(&writer, when, send(update));
+        let spool = dir.path().join("browser-capture");
+        let prepare = |update| {
+            let mut request =
+                crate::fixture::authored::operator_request("confirmation".into(), send(update));
+            request.at = polylogue_model::Timestamp::from_unix_ms(when).unwrap();
+            let preparation = PreparationContext::for_submission(&spool, &request).unwrap();
+            CheckedRequest {
+                request,
+                preparation,
+                scope: None,
+                parent: None,
+            }
+        };
+        let confirm = |update| writer.archive().user(prepare(update));
+        let valid = submitted("conversation");
+        // Every field matches the future frame, but it has not arrived.
+        assert!(matches!(
+            confirm(valid.clone()),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        let path = spool.join(polylogue_sources::browser_capture::capture_log_path(
+            "chatgpt",
+            "conversation",
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = observation("conversation");
+        let mut log = MAGIC.to_vec();
+        log.extend(Header::of(&bytes).encode());
+        log.extend(bytes);
+        // A matching header does not prove custody of the named bytes.
+        let mut damaged = log.clone();
+        let offset = damaged.windows(6).position(|w| w == b"sample").unwrap();
+        damaged[offset] = b'S';
+        std::fs::write(&path, damaged).unwrap();
+        assert!(matches!(
+            confirm(valid.clone()),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        std::fs::write(&path, &log).unwrap();
+        // The serialized request alone never authorizes an event.
+        let request = prepare(valid.clone()).request;
+        assert!(matches!(
+            writer.archive().user(request.clone()),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
+        let mut switched = prepare(valid.clone());
+        let UserWrite::ChatUpdate { update, .. } = &mut switched.request.write else {
+            unreachable!()
+        };
+        let ChatUpdate::Submitted { evidence, .. } = update.as_mut() else {
+            unreachable!()
+        };
+        *evidence = json!({"current_node":"other"});
+        assert!(matches!(
+            writer.archive().user(switched),
+            Err(StoreError::ChatAction("submission_receipt_required"))
+        ));
         assert!(matches!(
             confirm(submitted("another")),
             Err(StoreError::ChatAction("submission_conversation_mismatch"))
@@ -429,10 +506,10 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
                 "scope" => binding.scope = "other".into(),
                 "document" => binding.document = "other".into(),
                 "tab" => binding.tab += 1,
-                "turn" => *turn = " ".into(),
+                "turn" => *turn = "other".into(),
                 "observation" => capture.observation_id = "profile:first".into(),
-                "digest" => capture.digest.clear(),
-                "range" => capture.end = capture.start,
+                "digest" => capture.digest = "ab".repeat(32),
+                "range" => capture.end -= 1,
                 "input" => capture.input = "other".into(),
                 "provider" => capture.provider = "other".into(),
                 _ => unreachable!(),
@@ -447,7 +524,23 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
                 "{field}"
             );
         }
-        confirm(submitted("conversation")).unwrap();
+        assert!(!confirm(valid.clone()).unwrap().repeat);
+        // A committed retry returns its original receipt, even after the
+        // spool disappears. It still has to be the same authenticated write.
+        std::fs::remove_file(&path).unwrap();
+        assert!(confirm(valid.clone()).unwrap().repeat);
+        for change_machine in [true, false] {
+            let mut changed = request.clone();
+            if change_machine {
+                changed.machine = "another-machine".into();
+            } else {
+                changed.authorship.author = polylogue_model::Author::Agent(None);
+            }
+            assert!(matches!(
+                writer.archive().user(changed),
+                Err(StoreError::Conflict(_))
+            ));
+        }
         let action = reads
             .reader()
             .unwrap()
@@ -456,11 +549,16 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
             .unwrap();
         assert_eq!(action.status(when), (ChatStatus::Submitted, None));
         assert_eq!(
-            action.events.last().unwrap().receipt.as_ref().unwrap()["turn"],
-            "new-turn"
+            action
+                .events
+                .iter()
+                .filter(|event| event.kind == "submitted")
+                .count(),
+            1
         );
+        assert_eq!(action.events.last().unwrap().receipt, Some(json!(valid)));
         assert!(matches!(
-            confirm(submitted("conversation")),
+            write_at(&writer, when, send(valid)),
             Err(StoreError::ChatAction("action_finished"))
         ));
     }

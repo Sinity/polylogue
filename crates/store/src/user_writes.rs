@@ -88,17 +88,17 @@ impl WriteResult {
     }
 }
 
-/// Product catalog captured by trusted acceptance, outside the serialized
-/// request and its retry identity. Saved/kept bindings come from the snapshot.
-/// Who authored a request and whether its actions may run on this host stay
-/// separate from this catalog.
+/// Trusted inputs prepared outside the serialized request and its retry
+/// identity. A client cannot supply the proof of a stored browser frame.
 #[derive(Debug, Clone)]
 pub struct PreparationContext {
     bindings: polylogue_query::Bindings,
+    pub(crate) submission: Option<crate::chat_actions::VerifiedSubmission>,
 }
 impl PreparationContext {
     pub fn new(origins: Vec<String>) -> Self {
         Self {
+            submission: None,
             bindings: polylogue_query::Bindings {
                 origins,
                 ..Default::default()
@@ -112,12 +112,14 @@ impl PreparationContext {
 
 pub(crate) struct Preparation<'a> {
     pub reused_page: Option<&'a str>,
+    pub submission: Option<&'a crate::chat_actions::VerifiedSubmission>,
     pub saved: Option<crate::annotations::SavedPreparation<'a>>,
 }
 impl<'a> Preparation<'a> {
     pub(crate) fn plain(saved: Option<crate::annotations::SavedPreparation<'a>>) -> Self {
         Self {
             reused_page: None,
+            submission: None,
             saved,
         }
     }
@@ -657,12 +659,8 @@ pub(crate) fn apply_resolving(
         UserWrite::HistoricalChatReport { .. } => {
             return Err(StoreError::ChatAction("unknown_report"));
         }
-        UserWrite::ChatUpdate {
-            action,
-            claim,
-            update,
-        } => {
-            crate::chat_actions::report(tx, r, action, claim, update, seq)?;
+        UserWrite::ChatUpdate { action, .. } => {
+            crate::chat_actions::report(tx, r, seq, preparation.submission)?;
             Ok(UserOutcome {
                 id: action.clone(),
                 repeat: false,

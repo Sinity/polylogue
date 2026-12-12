@@ -25,10 +25,13 @@ use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
 use crate::parse::{DocumentParser, MessageRow, Output, Parse};
 use crate::{RecordOutcome, Records};
+use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC, Receipt};
 use polylogue_model::{
     Attachment, AttachmentDirection, AttachmentFailure, BlobHash, Block, Event, IdKind, Json,
     Message, PromptKind, Role, Session, SessionKind, TitleSource,
 };
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const ORIGIN: &str = "browser-capture";
@@ -66,6 +69,108 @@ pub fn capture_log_path(provider: &str, conversation: &str) -> String {
         safe_token(provider),
         safe_token(conversation),
         &hash.to_hex()[..12]
+    )
+}
+
+/// Every new producer writes the observation key first. During the log
+/// walk a small prefix read suffices even for multi-megabyte captures.
+pub fn observation_prefix(id: &str) -> String {
+    format!(r#"{{"capture_id":"{id}","#)
+}
+
+/// The host creates missing entries, but never follows a provider or file symlink.
+pub fn check_spool_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(io::Error::other("symlink in the spool"))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Read exactly one observation from the native host's append-only log.
+/// Follow headers from the magic so that an interval inside another frame
+/// cannot stand in for an observation. Earlier bodies need no decoding.
+pub fn read_frame(spool: &Path, receipt: &Receipt) -> io::Result<Vec<u8>> {
+    let invalid = |problem| io::Error::new(io::ErrorKind::InvalidData, problem);
+    if receipt.input != capture_log_path(&receipt.provider, &receipt.conversation)
+        || receipt.start < (MAGIC.len() + HEADER_LEN) as u64
+        || receipt.end <= receipt.start
+    {
+        return Err(invalid("invalid capture receipt"));
+    }
+    let path = spool.join(&receipt.input);
+    check_spool_entry(path.parent().unwrap_or(spool))?;
+    check_spool_entry(&path)?;
+    let mut log = File::open(path)?;
+    let mut magic = [0; MAGIC.len()];
+    if receipt.end > log.metadata()?.len() {
+        return Err(invalid("missing capture interval"));
+    }
+    log.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Err(invalid("invalid capture log"));
+    }
+    let mut position = MAGIC.len() as u64;
+    let header = loop {
+        let mut encoded = [0; HEADER_LEN];
+        log.read_exact(&mut encoded)?;
+        let header = Header::decode(&encoded)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let start = position + HEADER_LEN as u64;
+        if start == receipt.start {
+            break header;
+        }
+        position = start
+            .checked_add(header.length)
+            .filter(|end| *end <= receipt.start - HEADER_LEN as u64)
+            .ok_or_else(|| invalid("invalid capture boundary"))?;
+        log.seek(SeekFrom::Start(position))?;
+    };
+    if header.length != receipt.end - receipt.start || header.digest != receipt.digest {
+        return Err(invalid("capture interval changed"));
+    }
+    let mut bytes = Vec::new();
+    log.take(header.length).read_to_end(&mut bytes)?;
+    if !header.verifies(&bytes)
+        || !bytes.starts_with(observation_prefix(&receipt.observation_id).as_bytes())
+    {
+        return Err(invalid("capture identity changed"));
+    }
+    Ok(bytes)
+}
+
+/// The user turn the extension names must occur unambiguously in the
+/// provider response from this account and conversation.
+pub fn submitted_text(bytes: &[u8], receipt: &Receipt, scope: &str, turn: &str) -> Option<String> {
+    let capture: Json = serde_json::from_slice(bytes).ok()?;
+    let raw = &capture["raw_provider_payload"];
+    if capture["schema_version"] != 2
+        || capture["capture_id"] != receipt.observation_id
+        || capture["provenance"]["scope"] != scope
+        || capture["session"]["provider"] != "chatgpt"
+        || capture["session"]["provider_session_id"] != receipt.conversation
+        || raw["conversation_id"] != receipt.conversation
+    {
+        return None;
+    }
+    let mut matches = raw
+        .object("mapping")?
+        .values()
+        .map(|node| &node["message"])
+        .filter(|message| message["id"] == turn);
+    let message = matches.next()?;
+    if matches.next().is_some() || message["author"]["role"] != "user" {
+        return None;
+    }
+    Some(
+        message["content"]
+            .array("parts")?
+            .iter()
+            .filter_map(Json::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
 }
 
