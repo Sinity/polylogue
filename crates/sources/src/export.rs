@@ -11,7 +11,7 @@ mod path;
 mod state;
 
 use crate::document::{BYTE_ORDER_MARK, after_byte_order_mark};
-use polylogue_model::Json;
+use polylogue_model::{CopyObservation, Json};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -556,9 +556,11 @@ pub fn parse_item(
         row.offset = source.start;
         row.end = source.end;
     }
-    for member in &mut output.prefix_members {
-        if member.source.is_none() {
-            member.position[0] = range.start;
+    for copy in &mut output.copies {
+        if let CopyObservation::Member { run, position, .. } = copy
+            && run.source.is_none()
+        {
+            position[0] = range.start;
         }
     }
     for row in &mut output.documents {

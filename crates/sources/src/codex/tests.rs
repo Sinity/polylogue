@@ -535,11 +535,15 @@ fn a_subagents_copied_history_is_stored_once_in_the_parent() {
     let settled = crate::chain_names::tests::settled(&[step]);
     let step = &settled[0];
     assert_eq!(
-        step.output.prefix_copies,
-        [polylogue_model::PrefixCopy {
-            parent: SessionId::parse(&format!("codex:{PARENT}")).unwrap(),
-            child: SessionId::parse(&format!("codex:{THREAD}")).unwrap(),
-            explicit_members: false,
+        step.output.copies,
+        [CopyObservation::Source {
+            run: CopyRun {
+                parent: SessionId::parse(&format!("codex:{PARENT}")).unwrap(),
+                child: SessionId::parse(&format!("codex:{THREAD}")).unwrap(),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         }]
     );
     let placed: Vec<_> = step

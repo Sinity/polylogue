@@ -21,7 +21,7 @@ use polylogue_model::JsonExt;
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 6);
 pub const EXPORT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("chatgpt-export", 1);
+    crate::origin::ParserPart::new("chatgpt-export", 2);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -31,8 +31,9 @@ use crate::document::{Sink, message_id, session_id, time_of};
 use crate::fields::{Fields, Rule};
 use crate::parse::Parse;
 use polylogue_model::{
-    Attachment, AttachmentDirection, Block, ErrorReason, Event, Json, Link, LinkKind, Message,
-    PromptKind, Role, Session, SessionKind, TitleSource, ToolAction, ToolOutcome, UnknownReason,
+    Attachment, AttachmentDirection, Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Event,
+    Json, Link, LinkKind, Message, PromptKind, Role, Session, SessionKind, TitleSource, ToolAction,
+    ToolOutcome, UnknownReason,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -433,24 +434,16 @@ fn conversation_with_sessions(
                 state.claim_native_id(message.id.native().as_str(), &sid)?
             && first_session != sid
         {
-            if !sink
-                .out
-                .prefix_copies
-                .iter()
-                .any(|copy| copy.parent == first_session && copy.child == sid)
-            {
-                sink.out.prefix_copies.push(polylogue_model::PrefixCopy {
+            sink.out.copies.push(CopyObservation::Member {
+                run: CopyRun {
                     parent: first_session.clone(),
                     child: sid.clone(),
-                    explicit_members: true,
-                });
-            }
-            sink.out.prefix_members.push(polylogue_model::PrefixMember {
-                parent: first_session.clone(),
-                child: sid.clone(),
+                    mode: CopyMode::Listed,
+                    source: None,
+                },
                 message: message.id.clone(),
-                source: None,
                 position: [0, position as u64],
+                agreeing_blocks: None,
             });
             branch = Some((first_session, message.id.clone()));
         }

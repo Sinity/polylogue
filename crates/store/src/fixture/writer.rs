@@ -6,9 +6,9 @@
 use crate::writer::{Batch, InputKey, Observation, ParsePart};
 use crate::{Archive, ReadPool, Writer};
 use polylogue_model::{
-    Block, ErrorReason, Json, Message, MessageId, MessageRow, Output, PromptKind, RecordCounts,
-    RecordOutcome, Role, Session, SessionId, SessionKind, Timestamp, ToolAction, ToolOutcome,
-    Usage,
+    Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Json, Message, MessageId, MessageRow,
+    Output, PromptKind, RecordCounts, RecordOutcome, Role, Session, SessionId, SessionKind,
+    Timestamp, ToolAction, ToolOutcome, Usage,
 };
 
 /// An archive in a temporary directory with its writer running.
@@ -107,22 +107,26 @@ fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
     let rows = message_rows(messages, start);
     // This fixture writes one harness session file. Rows naming another
     // session are copies of its messages, independent of any provider relation.
-    let prefix_copies = rows
+    let copies = rows
         .iter()
         .filter(|row| row.message.session != s.id)
         .map(|row| row.message.session.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .map(|parent| polylogue_model::PrefixCopy {
-            parent,
-            child: s.id.clone(),
-            explicit_members: false,
+        .map(|parent| CopyObservation::Source {
+            run: CopyRun {
+                parent,
+                child: s.id.clone(),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         })
         .collect();
     Output {
         sessions: vec![s],
         messages: rows,
-        prefix_copies,
+        copies,
         ..Output::default()
     }
 }

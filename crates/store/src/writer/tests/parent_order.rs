@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::{CopyMode, CopyObservation, CopyRun};
 
 fn copy(parent: &str) -> Link {
     Link {
@@ -54,16 +55,20 @@ fn child(w: &TestArchive, input: &str, order: &[(&str, &str)], links: Vec<Link>)
         })
         .collect();
     let mut b = batch(input, Route::Live, 0, rows, &["p0", "c0", "c1"]);
-    b.parse[0].output.prefix_copies = order
+    b.parse[0].output.copies = order
         .iter()
         .map(|(session, _)| *session)
         .filter(|session| *session != "c1")
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .map(|parent| polylogue_model::PrefixCopy {
-            parent: sid(parent),
-            child: sid("c1"),
-            explicit_members: false,
+        .map(|parent| CopyObservation::Source {
+            run: CopyRun {
+                parent: sid(parent),
+                child: sid("c1"),
+                mode: CopyMode::FromChain,
+                source: None,
+            },
+            expected_members: None,
         })
         .collect();
     b.parse[0].output.links = links;

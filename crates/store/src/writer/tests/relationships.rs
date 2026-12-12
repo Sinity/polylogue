@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::{CopyMode, CopyObservation, CopyRun};
 
 fn relationship_version(w: &TestArchive) -> polylogue_model::BlobHash {
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -311,14 +312,15 @@ fn copied_prefix_enrichment_changes_visible_relations_and_the_cursor_version() {
     let before = relationship_version(&w);
     assert!(!child_relations(&w, "parent")[0].copies_prefix);
     let mut copied = batch("physical-copy", Route::Live, 0, vec![], &[]);
-    copied.parse[0]
-        .output
-        .prefix_copies
-        .push(polylogue_model::PrefixCopy {
+    copied.parse[0].output.copies.push(CopyObservation::Source {
+        run: CopyRun {
             parent: sid("parent"),
             child: sid("child"),
-            explicit_members: false,
-        });
+            mode: CopyMode::FromChain,
+            source: None,
+        },
+        expected_members: None,
+    });
     w.store_reading(copied, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     assert!(child_relations(&w, "parent")[0].copies_prefix);

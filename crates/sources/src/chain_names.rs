@@ -30,7 +30,9 @@
 //! Its output is versioned by [`crate::content_ids::PART`].
 
 use crate::content_ids;
-use polylogue_model::{Alias, IdKind, Json, MessageId, MessageRow, Output, SessionId};
+use polylogue_model::{
+    Alias, CopyObservation, IdKind, Json, MessageId, MessageRow, Output, SessionId,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The rows a chain's parse already holds before the step being settled.
@@ -347,7 +349,14 @@ fn settle_from<E>(
     let written = number_content(out, &written, earlier, start)?;
     let mut seen = std::collections::HashSet::new();
     out.links.retain(|link| seen.insert(link.clone()));
-    dedup(&mut out.prefix_copies);
+    let mut declared = HashSet::new();
+    out.copies.retain(|copy| match copy {
+        CopyObservation::Source {
+            run,
+            expected_members,
+        } => declared.insert((run.clone(), *expected_members)),
+        CopyObservation::Member { .. } => true,
+    });
     Ok(written)
 }
 
@@ -481,8 +490,12 @@ fn number_content<E>(
             rename(at)?;
         }
     }
-    for member in &mut out.prefix_members {
-        rename(&mut member.message)?;
+    for copy in &mut out.copies {
+        if let CopyObservation::Member { run, message, .. } = copy
+            && run.source.is_none()
+        {
+            rename(message)?;
+        }
     }
     for alias in &mut out.aliases {
         if let Some(target) = &mut alias.target {
@@ -746,16 +759,6 @@ fn remove_messages(out: &mut Output, removed: &[bool]) {
         .collect();
     kept.sort_by_key(|row| row.offset);
     out.messages = kept;
-}
-
-fn dedup<T: PartialEq>(items: &mut Vec<T>) {
-    let mut kept: Vec<T> = Vec::with_capacity(items.len());
-    for item in items.drain(..) {
-        if !kept.contains(&item) {
-            kept.push(item);
-        }
-    }
-    *items = kept;
 }
 
 #[cfg(test)]

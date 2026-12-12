@@ -230,7 +230,15 @@ fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports(
                     ),
                     0
                 );
-                assert_eq!(w.count("SELECT count(*) AS n FROM shared_prefix_message WHERE child_id='chatgpt:child' AND parent_id='chatgpt:branch'"), 3);
+                assert_eq!(
+                    w.count(
+                        "SELECT count(*) AS n FROM shared_prefix p
+                         JOIN shared_prefix_message m ON m.prefix_pk=p.pk
+                         WHERE p.child_id='chatgpt:child' AND p.parent_id='chatgpt:branch'
+                           AND p.mode='listed'"
+                    ),
+                    3
+                );
                 let shown = reader.query(
                     "SELECT s.session_id AS stated_session,m.on_active_path
                      FROM message m JOIN message_parse s ON s.pk=m.statement_pk WHERE m.id='chatgpt:answer'", &[],

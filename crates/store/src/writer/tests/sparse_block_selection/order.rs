@@ -1,5 +1,6 @@
 use super::*;
 use crate::read::MessagePosition;
+use polylogue_model::{CopyMode, CopyObservation, CopyRun};
 
 fn message(id: &str, session: &str) -> Message {
     text_message(id, session, Role::User, id, None)
@@ -132,14 +133,15 @@ fn fork_prefixes_keep_parent_ordinals_and_the_childs_own_order() {
         call_id: None,
         evidence: "synthetic".into(),
     });
-    child.parse[0]
-        .output
-        .prefix_copies
-        .push(polylogue_model::PrefixCopy {
+    child.parse[0].output.copies.push(CopyObservation::Source {
+        run: CopyRun {
             parent: sid("s"),
             child: sid("child"),
-            explicit_members: false,
-        });
+            mode: CopyMode::FromChain,
+            source: None,
+        },
+        expected_members: None,
+    });
     write(&w, child);
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -195,14 +197,15 @@ fn copied_parent_subsets_do_not_renumber_their_original_own_session() {
         call_id: None,
         evidence: "synthetic".into(),
     });
-    child.parse[0]
-        .output
-        .prefix_copies
-        .push(polylogue_model::PrefixCopy {
+    child.parse[0].output.copies.push(CopyObservation::Source {
+        run: CopyRun {
             parent: sid("s"),
             child: sid("child"),
-            explicit_members: false,
-        });
+            mode: CopyMode::FromChain,
+            source: None,
+        },
+        expected_members: None,
+    });
     write(&w, child);
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();

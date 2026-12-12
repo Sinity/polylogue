@@ -22,7 +22,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 6);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 1);
+    crate::origin::ParserPart::new("codex-rollout", 2);
 
 mod fields;
 mod header;
@@ -39,9 +39,9 @@ use crate::time;
 use crate::{RecordOutcome, Records};
 use items::ItemCompletion;
 use polylogue_model::{
-    Block, Event, IdKind, Json, Link, LinkKind, Message, MessageId, NativeId, Origin, Production,
-    PromptKind, QuotaLimit, QuotaSample, QuotaWindow, Role, Session, SessionId, SessionKind,
-    TitleSource, ToolAction, ToolOutcome, Usage,
+    Block, CopyMode, CopyObservation, CopyRun, Event, IdKind, Json, Link, LinkKind, Message,
+    MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
+    Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -786,10 +786,14 @@ impl Rollout {
             if let Some(child) = self.own(parser_state)
                 && parent != child
             {
-                out.prefix_copies.push(polylogue_model::PrefixCopy {
-                    parent,
-                    child,
-                    explicit_members: false,
+                out.copies.push(CopyObservation::Source {
+                    run: CopyRun {
+                        parent,
+                        child,
+                        mode: CopyMode::FromChain,
+                        source: None,
+                    },
+                    expected_members: None,
                 });
             }
             parser_state.branch_point = Some(id);
