@@ -46,7 +46,23 @@ How the author of a record affects rendering: operator annotations are quoted as
 
 `polylogue mcp` (stdio) is a thin proxy: each tool call goes to the daemon as the request the CLI sends for the same line, with the caller identity of [annotations.md](annotations.md#how-each-channel-decides). It holds no archive state. `polylogue install HARNESS` registers it with Claude Code, Codex, Gemini CLI and Hermes ([installing.md#installing](installing.md#installing)).
 
-**An MCP server older than the daemon replaces itself.** A server keeps the program it was started with, so one an agent session started before an activation outlives it, and the daemon refuses its requests by their socket protocol ([interfaces.md](interfaces.md#operation-table)). Instead of writing that refusal, the server stops writing replies once every reply it has already produced is written (a reply produced after that is not written, and its request is handed over), then executes the program its environment names now (`polylogue` on its `PATH` with the arguments it was run with, or `POLYLOGUE_MCP_COMMAND`), keeping its standard input and output. The new process continues the session: it receives, through an inherited anonymous file, the client's `initialize`, every request not yet answered (the refused ones, which the daemon did not read, among them), and the input bytes read but not yet parsed; it answers those requests, and sends `notifications/tools/list_changed`, since the client holds the tool list of the build it started with. The instructions the client received at `initialize` stay those of the earlier build until it reconnects: MCP has no notice that replaces them. A relaunched process that cannot read what was handed over exits with the reason on standard error, so the client reports a stopped server. A server relaunches at most once. One that finds no program to run writes the daemon's refusal; one that relaunched and is still refused is the installed program, so it says the daemon is not the installed build and is replaced at the operator's next activation. A server reading a terminal does not relaunch.
+**When the daemon changes protocol**, it refuses requests from the older
+MCP server before reading them. The server finishes admitted writes, then
+executes the installed program (`polylogue` on its `PATH` with the original
+arguments, or `POLYLOGUE_MCP_COMMAND`) with the same standard input and
+output. An inherited anonymous file carries unanswered requests and the
+bytes of any unfinished input. Cancellation removes a pending request.
+
+Inline clients supply their protocol version and capabilities with each
+request. They continue without a handshake. For clients that used
+`initialize`, the new server repeats that exchange internally and sends
+`notifications/tools/list_changed` in place of the duplicate reply. The
+client keeps its original instructions until it reconnects.
+
+A terminal session never relaunches. If no executable is available, the
+server forwards the refusal. If the new process cannot read the handoff,
+it exits with a diagnostic. If the daemon refuses the replacement too,
+the server reports the installed build mismatch and stops retrying.
 
 ### Three tools, nested by access
 

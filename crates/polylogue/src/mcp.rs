@@ -20,6 +20,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, CompleteRequestParams,
     CompleteResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, Implementation,
     JsonRpcMessage, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    ServerResult,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::Transport;
@@ -563,25 +564,29 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         item: rmcp::service::TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let relaunching = self.relaunch.clone();
-        let message = relaunching
-            .as_ref()
-            .and_then(|_| serde_json::to_value(&item).ok())
-            .unwrap_or_default();
-        let id = message.get("id").cloned();
-        // The handed-over initialize was answered to its client by the
-        // process this one replaced; its tools may have changed since.
-        let item = if relaunching.is_some() && message["id"] == relaunch::RELAUNCH_ID {
+        // Inspect the typed reply without constructing a second copy of its
+        // text, structured readings and embedded data. Client ids are opaque.
+        let (id, result) = match &item {
+            JsonRpcMessage::Response(reply) => (Some(&reply.id), Some(&reply.result)),
+            JsonRpcMessage::Error(error) => (error.id.as_ref(), None),
+            _ => (None, None),
+        };
+        let id = id.and_then(|id| serde_json::to_value(id).ok());
+        let refused = matches!(result, Some(ServerResult::CallToolResult(call))
+            if call.structured_content.as_ref().is_some_and(|body|
+                body["error"]["code"] == polylogue_model::Code::DaemonProtocolMismatch.as_str()))
+            && relaunching.as_ref().is_some_and(|r| !r.relaunch.relaunched);
+        // A handed-over initialize was answered by the previous process.
+        // Inline clients never initialize. Their first reply belongs to them.
+        let item = if matches!(result, Some(ServerResult::InitializeResult(_)))
+            && relaunching
+                .as_ref()
+                .is_some_and(|r| r.relaunch.handoff.is_some())
+        {
             relaunch::tools_changed()
         } else {
             item
         };
-        // A server relaunched once does not relaunch again: what it gets
-        // refused, the server writes (as the daemon not being the installed
-        // build).
-        let refused = relaunching
-            .as_ref()
-            .is_some_and(|relaunching| !relaunching.relaunch.relaunched)
-            && relaunch::refused_as_another_build(&message);
         // Not written until awaited.
         let write = self.inner.send(item);
         async move {

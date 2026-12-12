@@ -13,7 +13,11 @@ fn handoff_file_is_unlinked_and_starts_at_the_first_byte() {
         ..Relaunch::default()
     };
     let pending_input = vec![b'x'; 128 * 1024];
-    let mut file = prepare_handoff(&relaunch, &pending_input).unwrap();
+    let session = Session {
+        unread: pending_input.clone(),
+        ..Default::default()
+    };
+    let mut file = prepare_handoff(&relaunch, &session).unwrap();
     assert_eq!(file.metadata().unwrap().nlink(), 0);
     assert!(
         rustix::io::fcntl_getfd(&file)
@@ -26,7 +30,7 @@ fn handoff_file_is_unlinked_and_starts_at_the_first_byte() {
 }
 
 /// What a relaunched process reads first continues the session: the
-/// client's initialize under the relaunch id, `initialized`, the requests
+/// client's original initialize, `initialized`, the requests
 /// not answered in arrival order, then the bytes of a line not yet ended.
 #[test]
 fn the_handoff_continues_the_session_where_the_client_is() {
@@ -47,11 +51,13 @@ fn the_handoff_continues_the_session_where_the_client_is() {
     let mut session = session.into_inner().unwrap();
     session.partial = br#"{"jsonrpc":"2.0","id":5,"me"#.to_vec();
     session.unread = br#"thod":"ping"}"#.to_vec();
-    let handoff = String::from_utf8(session.handoff().unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    session.handoff(&mut bytes).unwrap();
+    let handoff = String::from_utf8(bytes).unwrap();
     assert_eq!(
         handoff,
         concat!(
-            r#"{"jsonrpc":"2.0","id":"polylogue-relaunch","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#,
             "\n",
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             "\n",
@@ -62,12 +68,26 @@ fn the_handoff_continues_the_session_where_the_client_is() {
     );
 }
 
-/// A session that never initialized has nothing to hand over.
+/// A cancelled inline call does not accompany the next call on handoff.
 #[test]
-fn a_session_without_initialize_hands_over_nothing() {
+fn inline_handoff_preserves_only_unanswered_requests() {
     let mut session = Session::default();
-    session.line(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_vec());
-    assert_eq!(session.handoff(), None);
+    let mut retained = Vec::new();
+    for id in [1, 2] {
+        let line = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"polylogue_read","_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}}}});
+        retained = format!("{line}\n").into_bytes();
+        session.line(retained.clone());
+    }
+    session.line(
+        br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#
+            .to_vec(),
+    );
+    let mut bytes = Vec::new();
+    session.handoff(&mut bytes).unwrap();
+    assert_eq!(bytes, retained);
 }
 
 /// The relaunch target is the command the environment names, else
