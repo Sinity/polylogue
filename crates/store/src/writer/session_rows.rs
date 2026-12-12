@@ -441,7 +441,6 @@ impl<'c> CompositionWork<'_, 'c> {
             replaced: _,
             inserted: _,
             counter: _,
-            capture_counts_changed: _,
         } = touched;
         self.calls.extend(unpaired);
         self.released_texts = released_texts;

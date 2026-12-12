@@ -45,8 +45,6 @@ pub(crate) enum StatementKind {
     CopiedPrefix,
     /// Which repository a directory is; the item is the directory.
     RepositoryLookup,
-    /// Counts of what a parse did not use, which capture diagnostics read.
-    UnusedCounts,
     /// Part of another statement, read where that statement is read.
     PartOf,
     /// Stated by a chain and read as stated: nothing shown is composed
@@ -206,7 +204,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.path"),
         true,
     ),
-    statements("parse_unused", StatementKind::UnusedCounts, &[], None, true),
+    statements("parse_unused", ReadAsStated, &[], None, true),
     statements(
         "shared_prefix_message",
         // The copied prefix whose members it lists.
@@ -642,19 +640,6 @@ impl Scope {
                             crate::repo_lookup::mark_sessions_under(tx, &path)?;
                         }
                     }
-                }
-                StatementKind::UnusedCounts => {
-                    touched.capture_counts_changed |= tx
-                        .prepare_cached(&format!(
-                            concat!(
-                                "SELECT EXISTS(SELECT 1 FROM {} t WHERE {} AND ",
-                                crate::read::capture_count_item!(),
-                                ")"
-                            ),
-                            declared.table,
-                            declared.in_scope(self)
-                        ))?
-                        .query_row(params![input_pk, chain], |row| row.get::<_, bool>(0))?;
                 }
                 PartOf | ReadAsStated | Computed => {}
             }

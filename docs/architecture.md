@@ -395,11 +395,15 @@ store's module documentation, not of this page.
   names the parent supplies the displayed content. A changed ancestry edge
   can also decide between competing parents in the same session. Sharing
   a session alone does not require composing it again. Ordered summaries
-  resume from before the earliest affected row. Changes to capture counts
-  invalidate capture diagnostics on their own.
+  resume from before the earliest affected row.
   A change to wider facts such as session aliases can require composing
   whole sessions and restarting their summaries. Each replacement owns
   a unit inside the batch and its reply waits for the outer commit.
+- **Capture diagnostics follow their chain evidence.** Each chain keeps
+  its own counts, including skipped records and zero counts. In the same
+  transaction, its changes adjust the positive totals for unread fields,
+  unreadable records and field faults. Status reads the ranked totals
+  from its index snapshot.
 
 ### Parsers
 

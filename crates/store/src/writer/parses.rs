@@ -55,8 +55,6 @@ pub(crate) struct ChangedNames {
     /// Messages inserted as their own statements show them; they are not
     /// among `messages`.
     pub inserted: u64,
-    /// A stored row read by capture diagnostics was inserted, changed or removed.
-    pub capture_counts_changed: bool,
 }
 
 impl ChangedNames {
