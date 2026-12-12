@@ -538,6 +538,21 @@ fn identity_withdrawal_checks_existence_without_calling_the_text_resolver() {
         Err(StoreError::NotFound(_))
     ));
     assert!(get(&conn, "missing").unwrap().is_none());
+    // Neither an annotation root nor an exact annotation is evidence
+    // for the same name in the alternate namespace.
+    for target in ["alternate:first", "alternate:first@first"] {
+        assert!(matches!(
+            write(
+                &conn,
+                &request("missing"),
+                &[withdrawal(target)],
+                2,
+                &|_| panic!("identity-only withdrawal requested text"),
+                SettingMode::Standalone
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+    }
     write(
         &conn,
         &request("withdrawal"),
@@ -672,7 +687,8 @@ fn normal_revision_of_an_undated_rubric_uses_its_own_request_time_and_slot() {
     assert_eq!(revised.root, original.root);
     assert_eq!(get(&conn, "undated").unwrap().unwrap().fact, original);
     assert_eq!(
-        crate::annotations::current_revisions::stored_heads(&conn, "undated").unwrap(),
+        crate::annotations::current_revisions::stored_heads(&conn, Entity::Annotation, "undated")
+            .unwrap(),
         [Reference::Annotation(RevisionReference::exact(
             "undated".into(),
             outcome.id

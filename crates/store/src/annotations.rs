@@ -1,7 +1,7 @@
 //! Annotation records in authored.db, their links and the stored
 //! current-revision index. Write policy resolves selectors before this layer
 //! receives immutable records; every record written here updates
-//! `annotation_current` for exactly the roots it can affect, in the same
+//! `revision_standing` for exactly the roots it can affect, in the same
 //! transaction.
 use crate::row::{Rows as _, row};
 use crate::row::{decode_hash, decode_id, decode_name, decode_time};
@@ -91,6 +91,9 @@ row! {
     }
     statements {
         const OF_ROOT = "SELECT id,created_at,commit_number FROM authored.annotation WHERE root=?1 ORDER BY id";
+        const ALTERNATES = "SELECT id,created_at,commit_number FROM authored.alternate WHERE root=?1 ORDER BY id";
+        const OF_BASE = "SELECT id,created_at,commit_number FROM authored.alternate WHERE root=?1 AND base=?2 ORDER BY id";
+        const BASE_OF = "SELECT base AS id,created_at,commit_number FROM authored.alternate WHERE root=?1 AND id=?2 AND base IS NOT NULL";
     }
 }
 
@@ -115,17 +118,6 @@ row! {
     statements {
         const OF_KEY = "SELECT a.root,a.id FROM authored.annotation_key s
             JOIN authored.annotation a ON a.id=s.id WHERE s.key_hash=?1 ORDER BY a.root,a.id";
-    }
-}
-
-row! {
-    struct AlternateIdRow {
-        id: String,
-    }
-    statements {
-        const OF_ROOT = "SELECT id FROM authored.alternate WHERE root=?1 ORDER BY id";
-        const OF_BASE = "SELECT id FROM authored.alternate WHERE root=?1 AND base=?2 ORDER BY id";
-        const BASE_OF = "SELECT base AS id FROM authored.alternate WHERE root=?1 AND id=?2 AND base IS NOT NULL";
     }
 }
 
@@ -226,7 +218,7 @@ pub(crate) fn changed_roots(conn: &Connection, after: i64) -> Result<BTreeSet<St
         )?);
         Ok(())
     })?;
-    Ok(roots)
+    Ok(annotation_roots(roots))
 }
 
 pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {
@@ -304,9 +296,81 @@ fn slots_of(conn: &Connection, fact: &AnnotationFact) -> Result<Vec<UniqueSlot>>
         .unwrap_or_default())
 }
 
-/// The shared header of a stored fact: its revisions and withdrawals of
-/// annotations. Withdrawals of alternates name no annotation root.
-pub(crate) fn header(fact: &AnnotationFact) -> authored::Header {
+/// The shared graph uses string keys. Qualify both fields because Plan
+/// uses a new revision ID as its family key too. The suffix is opaque:
+/// splitting only the first colon preserves order and every native name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entity {
+    Annotation,
+    Alternate,
+}
+
+impl Entity {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Annotation => "annotation",
+            Self::Alternate => "alternate",
+        }
+    }
+    pub(crate) fn key(self, id: &str) -> String {
+        format!("{}:{id}", self.name())
+    }
+    fn split(key: &str) -> (Self, &str) {
+        match key.split_once(':') {
+            Some(("annotation", raw)) => (Self::Annotation, raw),
+            Some(("alternate", raw)) => (Self::Alternate, raw),
+            _ => unreachable!("only graph keys constructed by Entity enter Currency"),
+        }
+    }
+    fn revision(self, root: &str, id: &str) -> Revision {
+        Revision::new(self.key(root), self.key(id))
+    }
+    fn target(self, revision: &RevisionReference) -> Target {
+        match &revision.revision {
+            Some(id) => Target::Revision(self.revision(&revision.root, id)),
+            None => Target::Root(self.key(&revision.root)),
+        }
+    }
+    fn reference(self, root: &str, id: Option<&str>) -> Reference {
+        let revision = RevisionReference {
+            root: root.into(),
+            revision: id.map(String::from),
+        };
+        match self {
+            Self::Annotation => Reference::Annotation(revision),
+            Self::Alternate => Reference::Alternate {
+                revision,
+                part: None,
+            },
+        }
+    }
+}
+
+fn native(key: &str) -> &str {
+    Entity::split(key).1
+}
+
+fn annotation_roots(keys: BTreeSet<String>) -> BTreeSet<String> {
+    keys.into_iter()
+        .filter_map(|key| {
+            let (entity, root) = Entity::split(&key);
+            (entity == Entity::Annotation).then(|| root.to_owned())
+        })
+        .collect()
+}
+
+fn withdrawal_target(reference: &Reference) -> Option<Target> {
+    match reference {
+        Reference::Annotation(revision) => Some(Entity::Annotation.target(revision)),
+        Reference::Alternate {
+            revision,
+            part: None,
+        } => Some(Entity::Alternate.target(revision)),
+        _ => None,
+    }
+}
+
+fn header(fact: &AnnotationFact) -> authored::Header {
     let mut revises = BTreeSet::new();
     let mut withdraws = BTreeSet::new();
     for link in &fact.links {
@@ -318,17 +382,17 @@ pub(crate) fn header(fact: &AnnotationFact) -> authored::Header {
                     revision: Some(id),
                 }),
             ) => {
-                revises.insert(Revision::new(root, id));
+                revises.insert(Entity::Annotation.revision(root, id));
             }
-            (LinkRole::Withdraws, Reference::Annotation(revision)) => {
-                withdraws.insert(target(revision));
+            (LinkRole::Withdraws, reference) => {
+                withdraws.extend(withdrawal_target(reference));
             }
             _ => {}
         }
     }
     authored::Header {
-        root: fact.root.clone(),
-        rev: fact.id.clone(),
+        root: Entity::Annotation.key(&fact.root),
+        rev: Entity::Annotation.key(&fact.id),
         kind: fact.kind.as_str().into(),
         key: fact.key.clone(),
         value: fact.value.clone(),
@@ -340,21 +404,31 @@ pub(crate) fn header(fact: &AnnotationFact) -> authored::Header {
     }
 }
 
-fn target(revision: &RevisionReference) -> Target {
-    match &revision.revision {
-        Some(id) => Target::Revision(Revision::new(&revision.root, id)),
-        None => Target::Root(revision.root.clone()),
-    }
-}
-
-/// Stores facts with their links and slots and brings `annotation_current` up to
+/// Stores facts with their links and slots and brings `revision_standing` up to
 /// date for every root they can affect. The caller owns the transaction,
 /// including its commit number. An exact repeat of a stored fact changes
 /// nothing; a different fact under a stored ID is refused.
 pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: i64) -> Result<()> {
+    apply_revisions(
+        conn,
+        annotations,
+        &polylogue_model::AlternateEffect::default(),
+        counter,
+    )
+}
+
+/// A restored effect may contain both namespaces. Admit all its records
+/// before computing standing so even reconnected families refresh once.
+pub(crate) fn apply_revisions(
+    conn: &Connection,
+    annotations: &[AnnotationFact],
+    alternates: &polylogue_model::AlternateEffect,
+    counter: i64,
+) -> Result<()> {
     if counter < 0 {
         return Err(crate::StoreError::stored_data("negative commit position"));
     }
+    let mut roots = crate::alternates::insert_facts(conn, alternates, counter)?;
     let mut written = Vec::new();
     for annotation in annotations {
         let annotation = canonical_fact(annotation)?;
@@ -372,7 +446,6 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
         written.push(record);
     }
     let mut stored = StoredLinks::new(conn)?;
-    let mut roots = BTreeSet::new();
     for record in &written {
         roots.extend(authored::affected_roots(&mut stored, record)?);
     }
@@ -402,12 +475,12 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
             .into());
         }
         let Some((root, kind)) = identity
-            .query_row([&base.rev], |row| <(String, String)>::try_from(row))
+            .query_row([native(&base.rev)], |row| <(String, String)>::try_from(row))
             .optional()?
         else {
             continue;
         };
-        if root != base.root {
+        if root != native(&base.root) {
             return Err(wrong_family(&arriving, &reference(base).to_string(), &root).into());
         }
         if kind != record.kind {
@@ -429,9 +502,9 @@ fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<
     let mut rows = incoming.query([&target])?;
     while let Some(row) = rows.next()? {
         let (root, id, kind, claimed) = <(String, String, String, String)>::try_from(row)?;
-        let child = Revision::new(root, id);
+        let child = Entity::Annotation.revision(&root, &id);
         if claimed != target {
-            return Err(wrong_family(&child, &claimed, &record.root).into());
+            return Err(wrong_family(&child, &claimed, native(&record.root)).into());
         }
         if kind != record.kind {
             return Err(polylogue_model::Reason::RevisionChangesKind {}.into());
@@ -501,15 +574,16 @@ fn exact(root: &str, revision: &str) -> Reference {
 }
 
 fn reference(revision: &Revision) -> Reference {
-    exact(&revision.root, &revision.rev)
+    let (entity, root) = Entity::split(&revision.root);
+    entity.reference(root, Some(native(&revision.rev)))
 }
 
 fn target_reference(target: &Target) -> Reference {
     match target {
-        Target::Root(root) => Reference::Annotation(RevisionReference {
-            root: root.clone(),
-            revision: None,
-        }),
+        Target::Root(key) => {
+            let (entity, root) = Entity::split(key);
+            entity.reference(root, None)
+        }
         Target::Revision(revision) => reference(revision),
     }
 }
@@ -607,7 +681,7 @@ impl<'a> StoredLinks<'a> {
             |row| {
                 check_read()?;
                 if self.in_view(row.created_at) && self.committed(row.commit_number) {
-                    incoming.push(Revision::new(row.root, row.id));
+                    incoming.push(Entity::Annotation.revision(&row.root, &row.id));
                 }
                 Ok(ControlFlow::Continue(()))
             },
@@ -615,22 +689,18 @@ impl<'a> StoredLinks<'a> {
         Ok(incoming)
     }
 
-    fn outgoing(&self, record: &Revision, role: LinkRole) -> Result<Vec<RevisionReference>> {
+    fn outgoing(&self, record: &Revision, role: LinkRole) -> Result<Vec<Reference>> {
         check_read()?;
         let mut references = Vec::new();
         let _ = self.conn.each(
             &OutgoingLinkRow::OF_ANNOTATION,
-            params![record.rev, role.as_str(), record.root],
+            params![native(&record.rev), role.as_str(), native(&record.root)],
             |row| {
                 let text = row.reference;
-                if self.in_view(row.created_at)
-                    && self.committed(row.commit_number)
-                    && let Reference::Annotation(revision) =
-                        Reference::parse(&text).map_err(|error| {
-                            StoreError::stored(0, format!("reference {text:?}: {error}"))
-                        })?
-                {
-                    references.push(revision);
+                if self.in_view(row.created_at) && self.committed(row.commit_number) {
+                    references.push(Reference::parse(&text).map_err(|error| {
+                        StoreError::stored(0, format!("reference {text:?}: {error}"))
+                    })?);
                 }
                 Ok(ControlFlow::Continue(()))
             },
@@ -641,35 +711,75 @@ impl<'a> StoredLinks<'a> {
 
 impl Links for StoredLinks<'_> {
     type Error = StoreError;
-    fn revisions(&mut self, root: &str) -> Result<Vec<Revision>> {
+    fn revisions(&mut self, key: &str) -> Result<Vec<Revision>> {
         check_read()?;
+        let (entity, root) = Entity::split(key);
+        let statement = match entity {
+            Entity::Annotation => &RevisionRow::OF_ROOT,
+            Entity::Alternate => &RevisionRow::ALTERNATES,
+        };
         let mut result = Vec::new();
-        let _ = self.conn.each(&RevisionRow::OF_ROOT, [root], |row| {
+        let _ = self.conn.each(statement, [root], |row| {
             if self.in_view(row.created_at) && self.committed(row.commit_number) {
-                result.push(Revision::new(root, row.id));
+                result.push(entity.revision(root, &row.id));
             }
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(result)
     }
     fn revisers(&mut self, revision: &Revision) -> Result<Vec<Revision>> {
-        self.incoming(&reference(revision), LinkRole::Revises)
+        let (entity, root) = Entity::split(&revision.root);
+        match entity {
+            Entity::Annotation => self.incoming(&reference(revision), LinkRole::Revises),
+            Entity::Alternate => {
+                check_read()?;
+                Ok(self
+                    .conn
+                    .all(&RevisionRow::OF_BASE, params![root, native(&revision.rev)])?
+                    .into_iter()
+                    .filter(|row| self.in_view(row.created_at) && self.committed(row.commit_number))
+                    .map(|row| entity.revision(root, &row.id))
+                    .collect())
+            }
+        }
     }
     fn withdrawers(&mut self, target: &Target) -> Result<Vec<Revision>> {
         self.incoming(&target_reference(target), LinkRole::Withdraws)
     }
     fn revises(&mut self, record: &Revision) -> Result<Vec<Revision>> {
-        Ok(self
-            .outgoing(record, LinkRole::Revises)?
-            .into_iter()
-            .filter_map(|base| base.revision.map(|rev| Revision::new(base.root, rev)))
-            .collect())
+        let (entity, root) = Entity::split(&record.root);
+        match entity {
+            Entity::Annotation => Ok(self
+                .outgoing(record, LinkRole::Revises)?
+                .into_iter()
+                .filter_map(|base| match base {
+                    Reference::Annotation(RevisionReference {
+                        root,
+                        revision: Some(id),
+                    }) => Some(entity.revision(&root, &id)),
+                    _ => None,
+                })
+                .collect()),
+            Entity::Alternate => {
+                check_read()?;
+                Ok(self
+                    .conn
+                    .all(&RevisionRow::BASE_OF, params![root, native(&record.rev)])?
+                    .into_iter()
+                    .filter(|row| self.in_view(row.created_at) && self.committed(row.commit_number))
+                    .map(|row| entity.revision(root, &row.id))
+                    .collect())
+            }
+        }
     }
     fn withdraws(&mut self, record: &Revision) -> Result<Vec<Target>> {
+        if Entity::split(&record.root).0 == Entity::Alternate {
+            return Ok(Vec::new());
+        }
         Ok(self
             .outgoing(record, LinkRole::Withdraws)?
             .iter()
-            .map(target)
+            .filter_map(withdrawal_target)
             .collect())
     }
 }
@@ -681,100 +791,8 @@ impl Holders for StoredLinks<'_> {
             .conn
             .all(&SlotHolderRow::OF_KEY, [slot.digest().as_slice()])?
             .into_iter()
-            .map(|row| Revision::new(row.root, row.id))
+            .map(|row| Entity::Annotation.revision(&row.root, &row.id))
             .collect())
-    }
-}
-
-/// Alternate revisions follow the same current-revision rule: an alternate's `base` is the
-/// revision it revises, and a `withdrawal` annotation withdraws it. A withdrawal
-/// of a withdrawal is an annotation, so lookups that leave the alternate's own
-/// revisions go to the stored annotations.
-pub(crate) struct AlternateLinks<'a> {
-    annotations: StoredLinks<'a>,
-}
-
-impl<'a> AlternateLinks<'a> {
-    pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
-        Ok(Self {
-            annotations: StoredLinks::new(conn)?,
-        })
-    }
-    fn alternate(&self, root: &str) -> Result<bool> {
-        Ok(self
-            .annotations
-            .conn
-            .prepare_cached("SELECT 1 FROM authored.alternate WHERE root=?1 LIMIT 1")?
-            .exists([root])?)
-    }
-    fn alternate_reference(target: &Target) -> Reference {
-        let (root, revision) = match target {
-            Target::Root(root) => (root.clone(), None),
-            Target::Revision(revision) => (revision.root.clone(), Some(revision.rev.clone())),
-        };
-        Reference::Alternate {
-            revision: RevisionReference { root, revision },
-            part: None,
-        }
-    }
-}
-
-impl Links for AlternateLinks<'_> {
-    type Error = StoreError;
-    fn revisions(&mut self, root: &str) -> Result<Vec<Revision>> {
-        if !self.alternate(root)? {
-            return self.annotations.revisions(root);
-        }
-        check_read()?;
-        Ok(self
-            .annotations
-            .conn
-            .all(&AlternateIdRow::OF_ROOT, [root])?
-            .into_iter()
-            .map(|row| Revision::new(root, row.id))
-            .collect())
-    }
-    fn revisers(&mut self, revision: &Revision) -> Result<Vec<Revision>> {
-        if !self.alternate(&revision.root)? {
-            return self.annotations.revisers(revision);
-        }
-        check_read()?;
-        Ok(self
-            .annotations
-            .conn
-            .all(
-                &AlternateIdRow::OF_BASE,
-                params![revision.root, revision.rev],
-            )?
-            .into_iter()
-            .map(|row| Revision::new(&revision.root, row.id))
-            .collect())
-    }
-    fn withdrawers(&mut self, target: &Target) -> Result<Vec<Revision>> {
-        if !self.alternate(target.root())? {
-            return self.annotations.withdrawers(target);
-        }
-        self.annotations
-            .incoming(&Self::alternate_reference(target), LinkRole::Withdraws)
-    }
-    fn revises(&mut self, revision: &Revision) -> Result<Vec<Revision>> {
-        if !self.alternate(&revision.root)? {
-            return self.annotations.revises(revision);
-        }
-        check_read()?;
-        Ok(self
-            .annotations
-            .conn
-            .all(
-                &AlternateIdRow::BASE_OF,
-                params![revision.root, revision.rev],
-            )?
-            .into_iter()
-            .map(|row| Revision::new(&revision.root, row.id))
-            .collect())
-    }
-    fn withdraws(&mut self, record: &Revision) -> Result<Vec<Target>> {
-        self.annotations.withdraws(record)
     }
 }
 
@@ -782,7 +800,7 @@ pub(crate) fn currency_error(error: CurrencyError<StoreError>) -> StoreError {
     match error {
         CurrencyError::Source(error) => error,
         CurrencyError::Cycle(revision) => polylogue_model::Reason::WithdrawalCycle {
-            revision: revision.to_string(),
+            revision: reference(&revision).to_string(),
         }
         .into(),
     }
@@ -791,11 +809,11 @@ pub(crate) fn currency_error(error: CurrencyError<StoreError>) -> StoreError {
 /// The current revisions of an annotation or alternate root, sorted. More than
 /// one is a conflict; none means every revision is withdrawn.
 pub(crate) fn heads(conn: &Connection, root: &Reference) -> Result<Vec<Reference>> {
-    match root {
+    let (entity, root) = match root {
         Reference::Annotation(RevisionReference {
             root,
             revision: None,
-        }) => current_revisions::stored_heads(conn, root),
+        }) => (Entity::Annotation, root),
         Reference::Alternate {
             revision:
                 RevisionReference {
@@ -803,25 +821,14 @@ pub(crate) fn heads(conn: &Connection, root: &Reference) -> Result<Vec<Reference
                     revision: None,
                 },
             part: None,
-        } => {
-            let mut links = AlternateLinks::new(conn)?;
-            Ok(Currency::new(&mut links)
-                .heads(root)
-                .map_err(currency_error)?
-                .into_iter()
-                .map(|revision| Reference::Alternate {
-                    revision: RevisionReference {
-                        root: revision.root,
-                        revision: Some(revision.rev),
-                    },
-                    part: None,
-                })
-                .collect())
+        } => (Entity::Alternate, root),
+        _ => {
+            return Err(StoreError::internal(
+                "heads require an annotation or alternate root",
+            ));
         }
-        _ => Err(crate::StoreError::internal(
-            "heads require an annotation or alternate root",
-        )),
-    }
+    };
+    current_revisions::stored_heads(conn, entity, root)
 }
 
 #[cfg(test)]
@@ -835,6 +842,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<RevisionRow>();
     check.row::<OutgoingLinkRow>();
     check.row::<SlotHolderRow>();
-    check.row::<AlternateIdRow>();
+
     saved::declared_rows(check);
 }

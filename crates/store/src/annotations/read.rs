@@ -53,7 +53,7 @@ impl Reader<'_> {
             kind: AnnotationKind::Tag.as_str().into(),
             problem: error.to_string(),
         })?;
-        let mut statement = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM authored.annotation_key s JOIN authored.annotation_current r ON r.id=s.id WHERE s.key_hash=?1 AND r.state='current')")?;
+        let mut statement = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM authored.annotation_key s JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=s.id WHERE s.key_hash=?1 AND r.state='current')")?;
         let mut found = BTreeSet::new();
         for target in targets {
             self.check()?;
@@ -100,7 +100,7 @@ impl Reader<'_> {
         let sql = if at.is_some() {
             "SELECT a.root,a.id,l.ref FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation WHERE l.role='about' AND (?6 IS NULL OR a.commit_number<=?6) AND (?7 IS NULL OR a.created_at<=?7) AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
         } else {
-            "SELECT a.root,a.id,l.ref FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation JOIN authored.annotation_current r ON r.id=a.id WHERE l.role='about' AND r.state='current' AND ?6 IS NULL AND ?7 IS NULL AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
+            "SELECT a.root,a.id,l.ref FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation JOIN authored.revision_standing r ON r.kind='annotation' AND r.id=a.id WHERE l.role='about' AND r.state='current' AND ?6 IS NULL AND ?7 IS NULL AND (l.ref=?1 OR (l.ref>=?2 AND l.ref<?3) OR (l.ref>=?4 AND l.ref<?5)) ORDER BY a.root,a.id,l.ref"
         };
         let mut statement = conn.prepare_cached(sql)?;
         let mut links = at
@@ -127,10 +127,10 @@ impl Reader<'_> {
                 previous = Some(revision.clone());
                 if let Some(graph) = &mut graph
                     && !graph
-                        .current(&authored::Revision::new(
-                            &revision.root,
-                            revision.revision.as_ref().unwrap(),
-                        ))
+                        .current(
+                            &Entity::Annotation
+                                .revision(&revision.root, revision.revision.as_ref().unwrap()),
+                        )
                         .map_err(currency_error)?
                 {
                     continue;
@@ -239,7 +239,7 @@ impl Reader<'_> {
             let revision = RevisionReference::exact(root, id.clone());
             let current = if let Some(graph) = &mut graph {
                 graph
-                    .current(&authored::Revision::new(&revision.root, &id))
+                    .current(&Entity::Annotation.revision(&revision.root, &id))
                     .map_err(currency_error)?
             } else {
                 self.annotation_revision_state(&revision)?

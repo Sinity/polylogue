@@ -50,7 +50,7 @@ These properties are required for every input; named tests identify existing cov
 - A crash after each of append, sync and commit leaves only a state the open path resumes (it truncates an uncommitted segment tail), with no repair step (`crash_leaves_only_a_tail_at_each_product_commit_boundary`).
 - Rebuilding the index (catch-up from an empty index) gives the same replies, and keeps authored records and paid vectors (`a_deliberate_index_rebuild_keeps_authored_rows_and_vectors`).
 - An export imported into a fresh archive gives the same sessions, IDs and user state (`an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_state`, `read_to_bundle_import_round_trip_preserves_structured_values_and_unknown_tool_fields`).
-- The current revision of an authored record is a pure function of its revision links (`current_revisions`, `annotation_current`).
+- The current revision of an authored record is a pure function of its revision links (`current_revisions`, `revision_standing`).
 - Budgeted pages concatenate to the whole read (`fused_pages_concatenate_to_the_whole_reply`).
 - Archived text renders inert in every format (`archived_html_and_dangerous_urls_stay_inert`, `archive_quotes_escape_roles_and_controls_without_changing_source`).
 - Writes between pages neither repeat nor skip rows, and a rebuild retires the cursor (`writes_between_pages_neither_refuse_nor_repeat_rows`).

@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::OptionalExtension as _;
 
 const COLUMNS: &str = "id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_number";
 
@@ -98,22 +99,82 @@ pub(super) fn get_part(conn: &Connection, id: &str, n: u64) -> Result<Option<Alt
     rows.next()?.map(part).transpose()
 }
 
-pub(super) fn insert(conn: &Connection, v: &Alternate, counter: i64) -> Result<()> {
+/// An alternate has a single predecessor. Both lookup directions matter:
+/// the arriving row may itself be a missing base. A missing endpoint
+/// carries no evidence about its binding yet.
+pub(super) fn check_links(
+    conn: &Connection,
+    v: &Alternate,
+    checked: &mut BTreeSet<String>,
+) -> Result<()> {
+    if conn
+        .prepare_cached(
+            "SELECT 1 FROM authored.alternate WHERE (id=?1 OR base=?2)
+           AND (root<>?3 OR source<>?4 OR source_hash<>?5 OR kind<>?6
+                OR from_lang IS NOT ?7 OR to_lang IS NOT ?8) LIMIT 1",
+        )?
+        .exists(params![
+            v.base,
+            v.id,
+            v.root,
+            v.source,
+            &v.source_hash.0[..],
+            v.kind.as_str(),
+            v.from_lang,
+            v.to_lang
+        ])?
+    {
+        return Err(polylogue_model::Reason::AlternateRevisionChanges {}.into());
+    }
+    let Some(base) = &v.base else { return Ok(()) };
+    // A new leaf cannot close a cycle. Imports in the opposite order
+    // may reconnect both sides of a chain in a single insert.
+    if base != &v.id
+        && !conn
+            .prepare_cached("SELECT 1 FROM authored.alternate WHERE base=?1 LIMIT 1")?
+            .exists([&v.id])?
+    {
+        return Ok(());
+    }
+    let mut predecessor = conn.prepare_cached("SELECT base FROM authored.alternate WHERE id=?1")?;
+    let mut path = BTreeSet::from([v.id.clone()]);
+    let mut next = Some(base.clone());
+    while let Some(id) = next {
+        if checked.contains(&id) {
+            break;
+        }
+        if !path.insert(id.clone()) {
+            return Err(StoreError::stored_data(format!(
+                "alternate revision cycle at {}",
+                reference_string(&v.root, &id)
+            )));
+        }
+        next = predecessor
+            .query_row([id], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+    }
+    checked.extend(path);
+    Ok(())
+}
+
+pub(super) fn insert(conn: &Connection, v: &Alternate, counter: i64) -> Result<bool> {
     if let Some(existing) = get(conn, &v.id)? {
         let mut expected = v.clone();
         expected.commit_number = existing.commit_number;
         // The time is stored in Unix milliseconds.
         expected.created_at = millis(v.created_at)?;
         return if existing == expected {
-            Ok(())
+            Ok(false)
         } else {
             Err(StoreError::Conflict(super::reference_string(
                 &v.root, &v.id,
             )))
         };
     }
+    check_links(conn, v, &mut BTreeSet::new())?;
     conn.execute("INSERT INTO authored.alternate(id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![v.id,v.root,v.base,v.source,&v.source_hash.0[..],v.kind.as_str(),v.from_lang,v.to_lang,v.author.to_string(),v.via,v.method,v.machine,v.created_at.unix_ms(),counter])?;
-    Ok(())
+    Ok(true)
 }
 pub(super) fn insert_part(conn: &Connection, p: &AlternatePart) -> Result<()> {
     if let Some(existing) = get_part(conn, &p.alternate, p.n)? {

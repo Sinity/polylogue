@@ -182,7 +182,8 @@ fn validate_value(
 
 /// Withdrawals of alternates are checked here; withdrawals of annotations are
 /// checked by the request rules, which see this request's earlier writes.
-fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Result<()> {
+fn alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Result<BTreeSet<String>> {
+    let mut roots = BTreeSet::new();
     for link in &statement.links {
         let (
             LinkRole::Withdraws,
@@ -194,16 +195,20 @@ fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Resu
         else {
             continue;
         };
-        let revisions = AlternateLinks::new(conn)?.revisions(&revision.root)?;
         let found = match &revision.revision {
-            None => !revisions.is_empty(),
-            Some(id) => revisions.iter().any(|known| known.rev == *id),
+            None => conn
+                .prepare_cached("SELECT 1 FROM authored.alternate WHERE root=?1 LIMIT 1")?
+                .exists([&revision.root])?,
+            Some(id) => conn
+                .prepare_cached("SELECT 1 FROM authored.alternate WHERE id=?1 AND root=?2")?
+                .exists(params![id, revision.root])?,
         };
         if !found {
             return Err(StoreError::NotFound(link.reference.to_string()));
         }
+        roots.insert(Entity::Alternate.key(&revision.root));
     }
-    Ok(())
+    Ok(roots)
 }
 
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
@@ -239,7 +244,7 @@ fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
             crate::StoreError::internal(format!("write {write} of this request was refused"))
         }
         Refusal::Cycle(revision) => Reason::WithdrawalCycle {
-            revision: revision.to_string(),
+            revision: reference(&revision).to_string(),
         }
         .into(),
         Refusal::Links(error) => error,
@@ -429,7 +434,7 @@ fn accept(
         let (value, rubric) =
             validate_value(conn, request, &mut statement, live_value, mode, saved)?;
         pages::bind_links(conn, &mut statement, counter)?;
-        check_alternate_targets(conn, &statement)?;
+        let alternates = alternate_targets(conn, &statement)?;
         let unique = statement
             .unique(&value, &request.authorship.author, rubric.as_ref())
             .map_err(|error| Reason::BadAnnotation {
@@ -445,15 +450,15 @@ fn accept(
                         root,
                         revision: Some(id),
                     }),
-                ) => revises.push(Revision::new(root, id)),
+                ) => revises.push(Entity::Annotation.revision(root, id)),
                 (LinkRole::Withdraws, Reference::Annotation(revision)) => {
-                    withdraws.push(target(revision))
+                    withdraws.push(Entity::Annotation.target(revision))
                 }
                 _ => {}
             }
         }
         let id = authored::write_id(&request.id, index + 1, statements.len());
-        let mut plan = Plan::new(id, 1, arrival.clone(), &mut store);
+        let mut plan = Plan::new(Entity::Annotation.key(&id), 1, arrival.clone(), &mut store);
         let placed = plan
             .add(Write {
                 kind: statement.kind.as_str().into(),
@@ -470,27 +475,31 @@ fn accept(
             Placed::Already { heads } => {
                 let head = heads.first().expect("an occupied slot has a holder");
                 parts.push(UserOutcome {
-                    id: head.rev.clone(),
+                    id: native(&head.rev).into(),
                     repeat: true,
                 });
                 continue;
             }
             Placed::Written { revision, .. } => {
                 parts.push(UserOutcome {
-                    id: revision.rev,
+                    id: native(&revision.rev).into(),
                     repeat: false,
                 });
             }
         }
         let record = planned.records.pop().expect("one placed record");
         let header = &record.header;
+        // Alternate edges stay inside one family and never withdraw
+        // anything themselves. Undo through an annotation, in contrast,
+        // follows all of its outgoing targets in Plan's affected_roots.
+        dirty.extend(alternates);
         withdrew |= !header.withdraws.is_empty();
         revised |= !header.revises.is_empty();
         if conn
             .prepare_cached("SELECT 1 FROM authored.annotation WHERE id=?1")?
-            .exists([&header.rev])?
+            .exists([&id])?
         {
-            return Err(StoreError::Conflict(header.rev.clone()));
+            return Err(StoreError::Conflict(id.clone()));
         }
         let mut links = Vec::with_capacity(statement.links.len() + header.revises.len());
         for link in statement
@@ -535,8 +544,8 @@ fn accept(
             });
         }
         let fact = canonical_fact(&AnnotationFact::from_request(
-            header.rev.clone(),
-            header.root.clone(),
+            id,
+            native(&header.root).into(),
             statement,
             links,
             request,
@@ -546,6 +555,7 @@ fn accept(
         dirty.extend(planned.affected_roots.iter().cloned());
         affected.extend(planned.affected_roots);
     }
+    let affected = annotation_roots(affected);
     if request.authorship.author != Author::Operator && (revised || withdrew) {
         // A family withdrawal or a withdrawal of a withdrawal can change
         // the current setting. Check the same roots we will recompute.

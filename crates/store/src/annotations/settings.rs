@@ -83,11 +83,11 @@ fn history_boundaries(
     for root in &relevant {
         pending.extend(
             links
-                .revisions(root)?
+                .revisions(&Entity::Annotation.key(root))?
                 .into_iter()
                 .map(authored::Target::Revision),
         );
-        pending.push(authored::Target::Root(root.clone()));
+        pending.push(authored::Target::Root(Entity::Annotation.key(root)));
     }
     let mut times = BTreeSet::new();
     let mut visited = BTreeSet::new();
@@ -97,7 +97,7 @@ fn history_boundaries(
             continue;
         }
         if let authored::Target::Revision(revision) = &target {
-            let row = get(conn, &revision.rev)?
+            let row = get(conn, native(&revision.rev))?
                 .ok_or_else(|| StoreError::NotFound(reference(revision).to_string()))?;
             times.extend(row.fact.created_at);
             pending.push(authored::Target::Root(revision.root.clone()));
@@ -265,7 +265,7 @@ fn history(conn: &Connection, key: &str, until: Timestamp) -> Result<Vec<(Timest
         let (mut selected, conflicts) =
             candidates(conn, key, None, families.iter().cloned(), |root| {
                 Ok(Currency::new(&mut StoredLinks::as_of(conn, boundary)?)
-                    .heads(&root)
+                    .heads(&Entity::Annotation.key(&root))
                     .map_err(currency_error)?
                     .iter()
                     .map(reference)

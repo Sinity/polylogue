@@ -9,6 +9,7 @@ pub(crate) use sql::{current_sql, withdrawn_sql};
 mod tests;
 
 use crate::ResultExt as _;
+use crate::annotations::{Entity, current_revisions};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::user::{UserOutcome, UserRequest};
 use polylogue_model::{
@@ -16,6 +17,7 @@ use polylogue_model::{
     NewAlternate, Timestamp,
 };
 use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
 
 /// Derive the stable preference key used by `reading.alternates`.
 pub fn key(alternate: &Alternate) -> String {
@@ -26,28 +28,9 @@ pub fn key(alternate: &Alternate) -> String {
 }
 
 pub(crate) fn heads(conn: &Connection, root: &str) -> Result<Vec<Alternate>> {
-    let root_ref = polylogue_model::Reference::Alternate {
-        revision: polylogue_model::RevisionReference {
-            root: root.into(),
-            revision: None,
-        },
-        part: None,
-    };
-    crate::annotations::heads(conn, &root_ref)?
+    current_revisions::head_ids(conn, Entity::Alternate, root)?
         .into_iter()
-        .map(|reference| {
-            let polylogue_model::Reference::Alternate {
-                revision,
-                part: None,
-            } = reference
-            else {
-                return Err(StoreError::stored_data(
-                    "alternate graph returned another reference kind",
-                ));
-            };
-            let id = revision
-                .revision
-                .ok_or_else(|| StoreError::stored(0, "alternate head is not exact"))?;
+        .map(|id| {
             rows::get(conn, &id)?.ok_or_else(|| StoreError::NotFound(reference_string(root, &id)))
         })
         .collect()
@@ -120,14 +103,6 @@ pub(crate) fn write(
                     .collect(),
             });
         }
-        if previous.source != new.source
-            || previous.source_hash != new.source_hash
-            || previous.kind != new.kind
-            || previous.from_lang != new.from_lang
-            || previous.to_lang != new.to_lang
-        {
-            return Err(polylogue_model::Reason::AlternateRevisionChanges {}.into());
-        }
         previous.root
     } else {
         r.id.clone()
@@ -148,7 +123,7 @@ pub(crate) fn write(
         created_at: rows::millis(r.at)?,
         commit_number: counter.try_into().or_stored("negative alternate counter")?,
     };
-    rows::insert(conn, &v, counter)?;
+    let inserted = rows::insert(conn, &v, counter)?;
     for (n, p) in new.parts.iter().enumerate() {
         rows::insert_part(
             conn,
@@ -161,6 +136,9 @@ pub(crate) fn write(
                 body: p.body.clone(),
             },
         )?;
+    }
+    if inserted {
+        current_revisions::recompute(conn, BTreeSet::from([Entity::Alternate.key(&v.root)]))?;
     }
     Ok(UserOutcome {
         id: r.id.clone(),
@@ -181,15 +159,43 @@ pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Resul
     Ok(effect)
 }
 /// Stores recorded alternates as they are; no stale-base check runs again.
-pub fn apply(conn: &Connection, effect: &AlternateEffect, counter: i64) -> Result<()> {
+pub(crate) fn insert_facts(
+    conn: &Connection,
+    effect: &AlternateEffect,
+    counter: i64,
+) -> Result<BTreeSet<String>> {
+    let mut roots = BTreeSet::new();
     for v in &effect.alternates {
-        rows::insert(conn, v, counter)?;
+        if rows::insert(conn, v, counter)? {
+            roots.insert(Entity::Alternate.key(&v.root));
+        }
     }
     for p in &effect.alternate_parts {
         rows::insert_part(conn, p)?;
     }
-    Ok(())
+    Ok(roots)
 }
+
+/// Check every historical edge before publishing the converted index.
+/// Only the conversion sees a complete static population, so it can reuse
+/// checked paths even across families with missing predecessors.
+pub(crate) fn index_existing(conn: &Connection) -> Result<()> {
+    let mut roots = BTreeSet::new();
+    let mut checked = BTreeSet::new();
+    rows::visit(conn, "", None, |v| {
+        rows::check_links(conn, &v, &mut checked).map_err(|error| match error {
+            StoreError::Refused(reason) => StoreError::stored_data(format!(
+                "inconsistent alternate edge at {}: {reason}",
+                reference_string(&v.root, &v.id)
+            )),
+            error => error,
+        })?;
+        roots.insert(Entity::Alternate.key(&v.root));
+        Ok(())
+    })?;
+    current_revisions::recompute(conn, roots)
+}
+
 impl Reader<'_> {
     pub fn alternate(&self, id: &str) -> Result<Option<Alternate>> {
         rows::get(self.conn()?, id)

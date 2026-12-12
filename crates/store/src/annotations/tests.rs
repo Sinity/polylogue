@@ -372,8 +372,9 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
         created_at: Timestamp::from_unix_ms(1).unwrap(),
         commit_number: 90,
     };
-    crate::alternates::apply(
+    apply_revisions(
         &conn,
+        &[],
         &AlternateEffect {
             alternates: vec![alternate],
             alternate_parts: Vec::new(),
@@ -408,7 +409,7 @@ fn withdrawals_cover_alternate_roots_and_restore_together() {
 
 fn states(conn: &Connection, root: &str) -> Vec<(String, bool, bool)> {
     conn.prepare(
-        "SELECT id,state='current',state='withdrawn' FROM authored.annotation_current WHERE root=?1 ORDER BY id",
+        "SELECT id,state='current',state='withdrawn' FROM authored.revision_standing WHERE kind='annotation' AND root=?1 ORDER BY id",
     )
     .unwrap()
     .query_map([root], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -605,7 +606,7 @@ fn recorded_revisions_keep_their_base_kind_and_family() {
     apply(&conn, &[early], 3).unwrap();
     apply(&conn, &[same], 4).unwrap();
     assert_eq!(
-        current_revisions::stored_heads(&conn, "base").unwrap(),
+        current_revisions::stored_heads(&conn, Entity::Annotation, "base").unwrap(),
         vec![r("annotation:base@next")]
     );
 }
@@ -633,7 +634,9 @@ fn a_revision_has_one_stored_standing_and_an_unknown_one_is_refused() {
     )
     .unwrap();
     let stored: Vec<(String, String)> = conn
-        .prepare("SELECT id,state FROM authored.annotation_current ORDER BY id")
+        .prepare(
+            "SELECT id,state FROM authored.revision_standing WHERE kind='annotation' ORDER BY id",
+        )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
@@ -647,12 +650,12 @@ fn a_revision_has_one_stored_standing_and_an_unknown_one_is_refused() {
         ]
     );
     conn.execute(
-        "UPDATE authored.annotation_current SET state='retired' WHERE id='first'",
+        "UPDATE authored.revision_standing SET state='retired' WHERE kind='annotation' AND id='first'",
         [],
     )
     .unwrap();
     let read: rusqlite::Result<Standing> = conn.query_row(
-        "SELECT state FROM authored.annotation_current WHERE id='first'",
+        "SELECT state FROM authored.revision_standing WHERE kind='annotation' AND id='first'",
         [],
         |row| crate::row::Columns::name(row, 0),
     );

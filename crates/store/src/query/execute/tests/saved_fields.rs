@@ -852,6 +852,75 @@ fn alternate_true_admits_alternate_text() {
     // supplies no prose match or score, even when a translation admits it.
     assert!(translated[0]["rank"].is_number());
     assert_eq!(translated[0]["rank"], translated[1]["rank"]);
+
+    // Standalone imports and local requests have independent ID spaces.
+    // The withdrawal here has exactly the name of the harness alternate.
+    withdraw("undo-last", "annotation:withdraw-last@withdraw-last");
+    let assert_translation = |id: &str| {
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(
+            reader
+                .selected_alternate(source, source_hash, &["translation:pl".into()], false)
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        let mut hits = Vec::new();
+        reader
+            .visit_alternate_search("trzeci", Some("pl"), |hit| {
+                hits.push(hit.alternate.id);
+                Ok(())
+            })
+            .unwrap();
+        let expected = usize::from(id == "translated-last");
+        assert_eq!(hits.len(), expected);
+        assert_eq!(read("messages where lang:pl trzeci").len(), expected);
+        let current = read("alternates where current:true to_lang:pl");
+        assert_eq!(current.len(), 2);
+        assert!(current.iter().any(|row| row["id"] == id));
+        assert!(current.iter().any(|row| row["id"] == "translated-harness"));
+    };
+    assert_translation("translated-last");
+    use polylogue_model::annotation::{AnnotationFact, AnnotationLink};
+    let mut imported = AnnotationFact::from_request(
+        "translated-harness".into(),
+        "translated-harness".into(),
+        NewAnnotation {
+            kind: AnnotationKind::Withdrawal,
+            key: None,
+            value: None,
+            valid_until: None,
+            links: vec![],
+        },
+        vec![AnnotationLink {
+            role: LinkRole::Withdraws,
+            reference: Reference::parse("alternate:translated@translated-last").unwrap(),
+            seen_hash: None,
+            quote: None,
+        }],
+        &operator_request(
+            "translated-harness".into(),
+            UserWrite::WithdrawAnnotations {
+                targets: vec![Reference::parse("alternate:translated@translated-last").unwrap()],
+                reason: None,
+            },
+        ),
+    );
+    imported.via = polylogue_model::authorship::Channel::Import;
+    archive
+        .writer
+        .archive()
+        .restore_annotation(imported, None)
+        .unwrap();
+    archive.writer.flush_rows().unwrap();
+    assert_translation("translated");
+    withdraw(
+        "undo-import",
+        "annotation:translated-harness@translated-harness",
+    );
+    assert_translation("translated-last");
 }
 
 #[test]

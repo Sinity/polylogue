@@ -462,8 +462,7 @@ pub(super) fn apply(
     counter: i64,
     historical: bool,
 ) -> Result<()> {
-    crate::alternates::apply(conn, &effect.alternates, counter)?;
-    crate::annotations::apply(conn, &effect.annotations, counter)?;
+    crate::annotations::apply_revisions(conn, &effect.annotations, &effect.alternates, counter)?;
     for value in &effect.saved_rows {
         insert_saved_result(conn, value, counter)?;
     }

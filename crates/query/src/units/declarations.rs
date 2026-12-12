@@ -625,7 +625,7 @@ macro_rules! polylogue_unit_declarations {
                     (
                         "watched", Bool,
                         T(
-                            "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)",
+                            "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.revision_standing ws ON ws.kind='annotation' AND ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)",
                         ),
                     ),
                 ],
@@ -633,7 +633,7 @@ macro_rules! polylogue_unit_declarations {
                 relations: [],
                 store: {
                     from: T(
-                        "(SELECT q.hash,q.commit_number,a.key AS name,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.id) END AS revision,coalesce(CASE WHEN count(DISTINCT a.id)<=1 THEN min(json_extract(a.value,'$.text')) END,q.normal_form) AS text,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.created_at) END AS saved_at FROM queries.query q LEFT JOIN authored.annotation a ON a.kind='saved_query' AND json_extract(a.value,'$.hash')=q.hash AND EXISTS(SELECT 1 FROM authored.annotation_current rs WHERE rs.id=a.id AND rs.state='current') GROUP BY q.hash,a.key) {r}",
+                        "(SELECT q.hash,q.commit_number,a.key AS name,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.id) END AS revision,coalesce(CASE WHEN count(DISTINCT a.id)<=1 THEN min(json_extract(a.value,'$.text')) END,q.normal_form) AS text,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.created_at) END AS saved_at FROM queries.query q LEFT JOIN authored.annotation a ON a.kind='saved_query' AND json_extract(a.value,'$.hash')=q.hash AND EXISTS(SELECT 1 FROM authored.revision_standing rs WHERE rs.kind='annotation' AND rs.id=a.id AND rs.state='current') GROUP BY q.hash,a.key) {r}",
                     ),
                     key: "({r}.hash || ':' || coalesce({r}.name,''))",
                     time: "coalesce({r}.saved_at,{r}.commit_number)",
@@ -801,7 +801,7 @@ macro_rules! polylogue_unit_declarations {
                 relations: [],
                 store: {
                     from: T(
-                        "authored.annotation {r} JOIN authored.annotation_current {r}c ON {r}c.id={r}.id AND {r}c.state='current' AND {r}.kind='page'",
+                        "authored.annotation {r} JOIN authored.revision_standing {r}c ON {r}c.kind='annotation' AND {r}c.id={r}.id AND {r}c.state='current' AND {r}.kind='page'",
                     ),
                     key: "{r}.rowid",
                     time: PAGE_LAST_CHANGE,
@@ -844,7 +844,7 @@ macro_rules! polylogue_unit_declarations {
                 relations: [],
                 store: {
                     from: T(
-                        "authored.annotation {r} JOIN authored.annotation_current {r}c ON {r}c.id={r}.id AND {r}c.state='current' AND {r}.kind='slot'",
+                        "authored.annotation {r} JOIN authored.revision_standing {r}c ON {r}c.kind='annotation' AND {r}c.id={r}.id AND {r}c.state='current' AND {r}.kind='slot'",
                     ),
                     key: "{r}.rowid",
                     time: "{r}.created_at",
@@ -884,7 +884,7 @@ macro_rules! polylogue_unit_declarations {
                 store: {
                     from: T(
                         "authored.annotation_link {r} JOIN authored.annotation {r}a ON {r}a.id={r}.annotation AND {r}a.kind NOT IN ('seen','withdrawal') \
-                         JOIN authored.annotation_current {r}c ON {r}c.id={r}.annotation AND {r}c.state='current' AND {r}.role NOT IN ('revises','withdraws')",
+                         JOIN authored.revision_standing {r}c ON {r}c.kind='annotation' AND {r}c.id={r}.annotation AND {r}c.state='current' AND {r}.role NOT IN ('revises','withdraws')",
                     ),
                     key: "({r}.annotation||char(31)||{r}.role||char(31)||{r}.ref)",
                     time: "{r}a.created_at",

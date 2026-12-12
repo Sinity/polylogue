@@ -54,7 +54,7 @@ fn current_named(conn: &Connection, name: &str) -> Result<Vec<String>> {
     texts(
         conn,
         "SELECT DISTINCT a.root FROM authored.annotation a
-         JOIN authored.annotation_current c ON c.id=a.id AND c.state='current'
+         JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=a.id AND c.state='current'
          WHERE a.kind='page' AND a.key=?1 ORDER BY a.root",
         name,
     )
@@ -89,7 +89,7 @@ pub(crate) fn lookup(
     let heads = texts(
         conn,
         "SELECT a.id FROM authored.annotation a
-         JOIN authored.annotation_current c ON c.id=a.id AND c.state='current'
+         JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=a.id AND c.state='current'
          WHERE a.root=?1 ORDER BY a.id",
         &root,
     )?;
@@ -147,7 +147,7 @@ pub(crate) fn slots(conn: &Connection, root: &str) -> Result<Vec<Annotation>> {
     texts(
         conn,
         "SELECT l.annotation FROM authored.annotation_link l
-         JOIN authored.annotation_current c ON c.id=l.annotation AND c.state='current'
+         JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=l.annotation AND c.state='current'
          WHERE l.ref=?1 AND l.role='slot_of' ORDER BY l.annotation",
         &page,
     )?
@@ -370,9 +370,9 @@ pub(crate) fn check_restored_names(conn: &Connection, roots: &BTreeSet<String>) 
     use rusqlite::OptionalExtension as _;
     let mut held = conn.prepare_cached(
         "SELECT a.key,o.root FROM authored.annotation a
-         JOIN authored.annotation_current c ON c.id=a.id AND c.state='current'
+         JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=a.id AND c.state='current'
          JOIN authored.annotation o ON o.kind='page' AND o.key=a.key AND o.root<>a.root
-         JOIN authored.annotation_current oc ON oc.id=o.id AND oc.state='current'
+         JOIN authored.revision_standing oc ON oc.kind='annotation' AND oc.id=o.id AND oc.state='current'
          WHERE a.root=?1 AND a.kind='page' ORDER BY o.root LIMIT 1",
     )?;
     for root in roots {

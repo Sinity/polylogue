@@ -717,7 +717,7 @@ pub fn default_sql(id: DefaultId, a: &Aliases) -> String {
 
 /// The pages named by a `page:` reference's root, as a join every page
 /// expression shares.
-const CURRENT_PAGE: &str = "authored.annotation pg JOIN authored.annotation_current pgc ON pgc.id=pg.id AND pgc.state='current' WHERE pg.kind='page'";
+const CURRENT_PAGE: &str = "authored.annotation pg JOIN authored.revision_standing pgc ON pgc.kind='annotation' AND pgc.id=pg.id AND pgc.state='current' WHERE pg.kind='page'";
 
 /// The current name of the page a stored `page:<root>` reference names;
 /// what the reference holds when no current page has that root (a wanted
@@ -808,7 +808,7 @@ pub(crate) fn link_page(a: &Aliases) -> String {
     a.expand(&format!(
         "coalesce(CASE WHEN {{r}}a.kind='page' THEN {own} END,{slot},\
          (SELECT group_concat(name,' ') FROM (SELECT DISTINCT {placed} AS name \
-          FROM authored.annotation_link pa JOIN authored.annotation_current pac ON pac.id=pa.annotation AND pac.state='current' \
+          FROM authored.annotation_link pa JOIN authored.revision_standing pac ON pac.kind='annotation' AND pac.id=pa.annotation AND pac.state='current' \
           JOIN authored.annotation_link ps ON ps.annotation=pa.annotation AND ps.role='slot_of' \
           JOIN authored.annotation placed_slot ON placed_slot.id=pa.annotation AND placed_slot.kind='slot' \
           WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{{r}}a.root),pl_reference('annotation',{{r}}a.root,{{r}}a.id)) \
@@ -819,6 +819,6 @@ pub(crate) fn link_page(a: &Aliases) -> String {
 
 /// Page records: one row per current page, so a withdrawn page leaves the
 /// listing.
-pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.annotation_current sc ON sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
+pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.revision_standing sc ON sc.kind='annotation' AND sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
 
 polylogue_query::polylogue_unit_declarations!(unit_specs);
