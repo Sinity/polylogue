@@ -2,11 +2,12 @@
 //! then count its population within the same read transaction. A slow optional
 //! count leaves the completed rows available.
 
+use polylogue_model::user::{LineMatches, LineRelation};
 use polylogue_store::Reader;
 use polylogue_store::measure::Page as MeasurePage;
 use polylogue_store::query::{Options, Program, RowKind, Shape};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Failure;
@@ -241,49 +242,6 @@ pub(crate) fn save_selected(
         .map_err(Failure::internal)
 }
 
-/// A query's rows as a save keeps them: what was shown, read back later and
-/// never run again. This is the stored `rows_json`, in its stored key order.
-#[derive(Serialize, Deserialize)]
-struct SavedRows {
-    unit: String,
-    shape: Shape,
-    columns: Vec<polylogue_query::Column>,
-    rows: Vec<Value>,
-    query: String,
-    now: jiff::Timestamp,
-    read_position: crate::protocol::query::Position,
-    definitions: Vec<polylogue_query::Definition>,
-    /// Absent for a measurement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ranked: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    notes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    incomplete: Option<Vec<String>>,
-    /// Each row's native identity, for rows of a unit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    identities: Option<Vec<Vec<Value>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    match_columns: Option<Vec<polylogue_query::Column>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    matches: Option<Vec<Value>>,
-    output_metadata: polylogue_model::saved_result::OutputMetadata,
-}
-
-/// Rows a caller already visited, kept as they were shown.
-struct CapturedRows {
-    rows: Vec<Value>,
-    identities: Option<Vec<Vec<Value>>>,
-}
-
-/// Match rows retain their own column declaration and exact accepted values.
-#[derive(Serialize, Deserialize)]
-struct CapturedMatches {
-    rows: Vec<Value>,
-    columns: Vec<polylogue_query::Column>,
-    schema: Option<query_language::catalog::OutputSchema>,
-}
-
 fn hydration_options(
     retained: &polylogue_model::user::LineSelection,
     context: &polylogue_reading::operation::Context,
@@ -304,34 +262,35 @@ fn hydration_options(
     ))
 }
 
-fn saved_rows(
+fn saved_rows<'a>(
     reader: &Reader<'_>,
     text: &str,
     context: &polylogue_reading::operation::Context,
-    retained: &polylogue_model::user::LineSelection,
+    retained: &'a polylogue_model::user::LineSelection,
     references: Option<&[polylogue_model::Reference]>,
-) -> Result<SavedRows, Failure> {
+) -> Result<std::borrow::Cow<'a, LineRelation>, Failure> {
+    use std::borrow::Cow;
     reader.check()?;
     let relation = retained.relation.as_ref().ok_or_else(|| {
         Failure::not_yet_available("this accepted line has no retained output declaration")
     })?;
-    let mut saved: SavedRows =
-        serde_json::from_value(relation.clone()).map_err(Failure::internal)?;
+    if retained.matches.is_none() && retained.current_fields.is_none() {
+        return Ok(Cow::Borrowed(relation));
+    }
+    let mut saved = relation.clone();
     if let Some(matches) = &retained.matches {
-        let matches: CapturedMatches =
-            serde_json::from_value(matches.clone()).map_err(Failure::internal)?;
-        saved.match_columns = Some(matches.columns);
-        saved.matches = Some(matches.rows);
-        saved.output_metadata.matches = matches.schema;
+        saved.match_columns = Some(matches.columns.clone());
+        saved.matches = Some(matches.rows.clone());
+        saved.output_metadata.matches = matches.schema.clone();
     }
     let Some(paths) = &retained.current_fields else {
-        return Ok(saved);
+        return Ok(Cow::Owned(saved));
     };
     let references =
         references.ok_or_else(|| Failure::internal("native cells need accepted references"))?;
     if references.is_empty() {
         saved.identities = Some(Vec::new());
-        return Ok(saved);
+        return Ok(Cow::Owned(saved));
     }
     let unit = polylogue_query::ast::Unit::from_name(&saved.unit)
         .ok_or_else(|| Failure::internal("unknown accepted unit"))?;
@@ -341,12 +300,14 @@ fn saved_rows(
         ));
     }
     let opts = hydration_options(retained, context)?;
+    let columns: Vec<polylogue_query::Column> =
+        Deserialize::deserialize(&saved.columns).map_err(Failure::internal)?;
     let mut identities = Vec::with_capacity(references.len());
     let mut rows = Vec::with_capacity(references.len());
     reader.visit_current_rows(
         unit,
         paths,
-        &saved.columns,
+        &columns,
         &opts,
         references,
         |ordinal, mut row, key| {
@@ -363,8 +324,8 @@ fn saved_rows(
     saved.rows = rows;
     saved.identities = Some(identities);
     saved.query = text.to_owned();
-    saved.read_position = read_position(reader)?;
-    Ok(saved)
+    saved.read_position = json!(read_position(reader)?);
+    Ok(Cow::Owned(saved))
 }
 
 fn capture_matches(
@@ -372,7 +333,7 @@ fn capture_matches(
     near: Option<&NearFn<'_>>,
     plan: &polylogue_query::plan::Plan,
     opts: &Options,
-) -> Result<Option<CapturedMatches>, Failure> {
+) -> Result<Option<LineMatches>, Failure> {
     let Some(bound) = plan.match_rows(opts)? else {
         return Ok(None);
     };
@@ -381,13 +342,13 @@ fn capture_matches(
     let program = polylogue_store::query::lower_bound(plan, Some(&bound), &opts)?;
     let mut rows = Vec::new();
     reader.visit_query_values(&program, near, |value| {
-        rows.push(value);
+        rows.push(serde_json::from_value(value).map_err(Failure::internal)?);
         Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
     })?;
-    Ok(Some(CapturedMatches {
+    Ok(Some(LineMatches {
         rows,
         schema: Some(program.output_schema().clone()),
-        columns: program.columns,
+        columns: json!(program.columns),
     }))
 }
 
@@ -395,9 +356,10 @@ fn describe_saved(
     reader: &Reader<'_>,
     text: &str,
     program: &Program,
-    CapturedRows { rows, identities }: CapturedRows,
-    matches: Option<&CapturedMatches>,
-) -> Result<SavedRows, Failure> {
+    rows: Vec<Value>,
+    identities: Option<Vec<Vec<Value>>>,
+    matches: Option<&LineMatches>,
+) -> Result<LineRelation, Failure> {
     let unit = if program.shape == Shape::Matches {
         "matches"
     } else {
@@ -444,18 +406,26 @@ fn describe_saved(
             && matches!(&program.row_kind, RowKind::UnitRows { .. }),
         unit: unit.into(),
         columns: columns.clone(),
-        match_columns: matches.map(|part| part.columns.clone()).unwrap_or_default(),
+        match_columns: matches
+            .map(|part| Deserialize::deserialize(&part.columns))
+            .transpose()
+            .map_err(Failure::internal)?
+            .unwrap_or_default(),
     }
     .validate_output_metadata()?;
-    Ok(SavedRows {
+    Ok(LineRelation {
         unit: unit.into(),
-        shape: program.shape,
-        columns,
+        shape: json!(program.shape)
+            .as_str()
+            .expect("shape is a word")
+            .into(),
+        columns: json!(columns),
         rows,
         query: text.into(),
-        now: program.clock.now,
-        read_position: read_position(reader)?,
-        definitions: program.definitions.clone(),
+        now: program.clock.now.into(),
+        read_position: json!(read_position(reader)?),
+        definitions: json!(program.definitions),
+        hits: Default::default(),
         ranked: Some(program.ranked),
         notes: Some(program.notes.clone()),
         incomplete: Some(program.incomplete.clone()),
@@ -482,39 +452,28 @@ pub(super) fn picked_rows(
         .relation
         .as_ref()
         .ok_or_else(|| Failure::internal("missing picker rows"))?;
-    let rows = relation["rows"]
-        .as_array()
-        .ok_or_else(|| Failure::internal("missing picker cells"))?;
+    let rows = &relation.rows;
     if !rows.is_empty() && rows.len() != references.len() {
         return Err(Failure::internal(
             "picker cells do not cover the accepted references",
         ));
     }
-    let mut present = |ordinal: usize, mut cells: Value| {
+    let mut present = |ordinal: usize, cells: &Value| {
         let fields = cells
-            .as_object_mut()
+            .as_object()
             .ok_or_else(|| Failure::internal("expected native cells"))?;
-        if let Some(evidence) = rows.get(ordinal).and_then(Value::as_object) {
-            fields.extend(evidence.clone());
-        }
-        let hit = relation["hits"]
-            .get(ordinal.to_string())
-            .map(polylogue_model::Reference::deserialize)
-            .transpose()
-            .map_err(Failure::internal)?;
         send(Candidate::from_row(
             ordinal,
             &references[ordinal],
-            hit.as_ref(),
+            relation.hits.get(&ordinal),
             fields,
         ))
     };
     if let Some(paths) = &retained.current_fields {
-        let unit =
-            polylogue_query::ast::Unit::from_name(relation["unit"].as_str().unwrap_or_default())
-                .ok_or_else(|| Failure::internal("unknown accepted unit"))?;
+        let unit = polylogue_query::ast::Unit::from_name(&relation.unit)
+            .ok_or_else(|| Failure::internal("unknown accepted unit"))?;
         let columns: Vec<polylogue_query::Column> =
-            serde_json::from_value(relation["columns"].clone()).map_err(Failure::internal)?;
+            Deserialize::deserialize(&relation.columns).map_err(Failure::internal)?;
         let opts = hydration_options(retained, context)?;
         reader.visit_current_rows(
             unit,
@@ -523,14 +482,14 @@ pub(super) fn picked_rows(
             &opts,
             references,
             |ordinal, row, _| {
-                present(ordinal, row)?;
+                present(ordinal, &row)?;
                 Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
             },
         )?;
     } else {
-        for ordinal in 0..references.len() {
+        for (ordinal, row) in rows.iter().enumerate() {
             reader.check()?;
-            present(ordinal, json!({}))?;
+            present(ordinal, row)?;
         }
     }
     Ok(())
@@ -540,10 +499,7 @@ pub(super) fn picked_rows(
 /// naming it is a disjunction. A browser action requires one occurrence.
 pub(super) enum SelectionUse<'a> {
     Capture(Option<&'a [polylogue_model::Reference]>),
-    Pick {
-        fixed: Option<&'a [polylogue_model::Reference]>,
-        save: bool,
-    },
+    Pick(Option<&'a [polylogue_model::Reference]>),
     Gather(&'a mut dyn FnMut(Candidate) -> Result<(), Failure>),
     Targets,
     Browser(&'a polylogue_model::Reference),
@@ -567,8 +523,8 @@ pub(super) fn accept_selection(
     let mut options = execution_options(reader, ask, uuid::Uuid::now_v7().as_u128() as u64)?;
     options.page_size = None;
     let mut prepared = reader.prepare_query_selection(ask.text, &options)?;
-    let picking = matches!(usage, SelectionUse::Pick { .. } | SelectionUse::Gather(_));
-    let capture = matches!(usage, SelectionUse::Capture(_) | SelectionUse::Pick { .. });
+    let picking = matches!(usage, SelectionUse::Pick(_) | SelectionUse::Gather(_));
+    let capture = matches!(usage, SelectionUse::Capture(_) | SelectionUse::Pick(_));
     let native = prepared.program().shape == Shape::Rows && prepared.program().measure.is_none();
     if picking && !native {
         return Err(Failure::bad_request("pick needs native rows"));
@@ -659,11 +615,7 @@ pub(super) fn accept_selection(
         let mut rows = Vec::new();
         let mut seen = 0;
         let mut hits = std::collections::BTreeMap::new();
-        if let SelectionUse::Capture(Some(fixed))
-        | SelectionUse::Pick {
-            fixed: Some(fixed), ..
-        } = usage
-        {
+        if let SelectionUse::Capture(Some(fixed)) | SelectionUse::Pick(Some(fixed)) = usage {
             references = Some(fixed.to_vec());
             seen = fixed.len();
         } else if !measure {
@@ -737,10 +689,7 @@ pub(super) fn accept_selection(
         let exact = count.is_some() && current && program.incomplete.is_empty();
         let retained = if capture || (!picking && references.as_ref().is_some_and(Vec::is_empty)) {
             let current_fields = current_fields.cloned();
-            let matches = if capture
-                && !measure
-                && !matches!(usage, SelectionUse::Pick { save: false, .. })
-            {
+            let matches = if capture && !measure {
                 capture_matches(reader, near, plan, &options)?
             } else {
                 None
@@ -748,7 +697,7 @@ pub(super) fn accept_selection(
             let relation = if !capture {
                 None
             } else {
-                let saved = if measure {
+                let mut saved = if measure {
                     reader.with_selection(&prepared, near, |program| {
                         save_measure(reader, ask, program)
                     })?
@@ -757,25 +706,20 @@ pub(super) fn accept_selection(
                         reader,
                         ask.text,
                         program,
-                        CapturedRows { rows, identities },
+                        rows,
+                        identities,
                         matches.as_ref(),
                     )?
                 };
-                let mut relation = serde_json::to_value(saved).map_err(Failure::internal)?;
-                if !hits.is_empty() {
-                    relation["hits"] = serde_json::to_value(hits).map_err(Failure::internal)?;
-                }
-                Some(relation)
+                saved.hits = hits;
+                Some(saved)
             };
             Some(Box::new(polylogue_model::user::LineSelection {
                 run,
                 binding,
                 current_fields,
                 relation,
-                matches: matches
-                    .map(serde_json::to_value)
-                    .transpose()
-                    .map_err(Failure::internal)?,
+                matches,
             }))
         } else {
             None
@@ -840,7 +784,7 @@ fn save_measure(
     reader: &Reader<'_>,
     ask: &QueryRequest<'_>,
     program: &Program,
-) -> Result<SavedRows, Failure> {
+) -> Result<LineRelation, Failure> {
     let what = &program.measure.as_ref().expect("measurement program").what;
     let data = super::measure::run(reader, program, MeasurePage::default())?.data;
     let columns = vec![
@@ -868,15 +812,16 @@ fn save_measure(
         match_columns: vec![],
     }
     .validate_output_metadata()?;
-    Ok(SavedRows {
+    Ok(LineRelation {
         unit: program.unit.name().into(),
-        shape: Shape::Summary,
-        columns,
+        shape: "summary".into(),
+        columns: json!(columns),
         rows: vec![json!({"measure": what, "data": data})],
         query: ask.text.into(),
-        now: program.clock.now,
-        read_position: read_position(reader)?,
-        definitions: program.definitions.clone(),
+        now: program.clock.now.into(),
+        read_position: json!(read_position(reader)?),
+        definitions: json!(program.definitions),
+        hits: Default::default(),
         ranked: None,
         notes: None,
         incomplete: None,
@@ -1087,17 +1032,13 @@ pub(crate) fn preview(
     })
 }
 
-/// A stale cursor names the query to run again from its first page, in
-/// words and as a ready query; this is the one place that says so.
-fn cursor_failure(mut failure: Failure, text: &str) -> Failure {
+/// The handler builds the restart from the entire admitted operation.
+fn cursor_failure(mut failure: Failure) -> Failure {
     const AGAIN: &str = "; run the query again without its cursor";
-    if failure.code() == polylogue_model::Code::StaleCursor.as_str() {
-        if !failure.message.ends_with(AGAIN) {
-            failure.error.message.push_str(AGAIN);
-        }
-        failure.error = failure
-            .error
-            .with_suggestion(command_surface::Suggestion::Query(text.to_owned()));
+    if failure.code() == polylogue_model::Code::StaleCursor.as_str()
+        && !failure.message.ends_with(AGAIN)
+    {
+        failure.error.message.push_str(AGAIN);
     }
     failure
 }
@@ -1114,7 +1055,7 @@ fn prepare_internal<'read, 'pool>(
     ask: QueryRequest<'_>,
     preview_seed: Option<u64>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_with(reader, ask, None, None, preview_seed, |page| {
+    prepare_with(reader, ask, None, None, None, preview_seed, |page| {
         Ok(polylogue_reading::execution::InvocationResult {
             value: page,
             count: None,
@@ -1130,18 +1071,28 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
     call: &super::handler::Call<'daemon>,
+    fixed: Option<&[polylogue_model::Reference]>,
     waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
 ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure> {
-    prepare_with(reader, ask, Some(call), waiting, None, finish)
+    prepare_with(
+        reader,
+        ask,
+        fixed.is_none().then_some(call),
+        fixed,
+        waiting,
+        None,
+        finish,
+    )
 }
 
 fn prepare_with<'read, 'pool, 'daemon, T>(
     reader: &'read Reader<'pool>,
     ask: QueryRequest<'_>,
     call: Option<&super::handler::Call<'daemon>>,
+    fixed: Option<&[polylogue_model::Reference]>,
     waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
     preview_seed: Option<u64>,
     finish: impl FnOnce(
@@ -1166,7 +1117,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 &position.index_instance,
                 &query_language::cursor::SealedCursor::from_wire(cursor),
             )
-            .map_err(|failure| cursor_failure(failure.into(), ask.text))
+            .map_err(|failure| cursor_failure(failure.into()))
         })
         .transpose()?;
     let plan = if let Some(cursor) = authenticated.as_ref().filter(|_| call.is_some()) {
@@ -1174,8 +1125,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             plan,
             options,
             count,
-        } = history::rerun(reader, cursor, &ask, &opts)
-            .map_err(|failure| cursor_failure(failure, ask.text))?;
+        } = history::rerun(reader, cursor, &ask, &opts).map_err(cursor_failure)?;
         original_count = count;
         opts = options;
         plan
@@ -1186,11 +1136,16 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     } else {
         reader.prepare_query_plan(ask.text, &opts)?
     };
-    let query_id = plan.query_id();
+    let query_id = match fixed {
+        Some(references) => {
+            polylogue_model::query_objects::FixedReadPopulation::identity(references)
+                .map_err(Failure::internal)?
+        }
+        None => plan.query_id(),
+    };
     let cursor = authenticated
         .map(|cursor| {
-            page::bind(cursor, query_id, &position, index_file, &opts)
-                .map_err(|failure| cursor_failure(failure, ask.text))
+            page::bind(cursor, query_id, &position, index_file, &opts).map_err(cursor_failure)
         })
         .transpose()?;
     let operation_versions =
@@ -1212,8 +1167,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         None
     };
     if let Some(previous) = previous {
-        page::same_operation(previous, &operation_versions)
-            .map_err(|failure| cursor_failure(failure, ask.text))?;
+        page::same_operation(previous, &operation_versions).map_err(cursor_failure)?;
     }
     let seed = cursor.as_ref().map_or_else(
         || {
@@ -1228,8 +1182,14 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         opts.clock = cursor.context.clock.clone();
     }
     opts.random_seed = Some(seed);
-    let (plan, mut program, prepared_context) =
+    let (plan, mut program, mut prepared_context) =
         reader.prepare_plan_selection(plan, &opts)?.into_execution();
+    if fixed.is_some() {
+        prepared_context.query = query_id;
+        prepared_context
+            .versions
+            .insert("fixed".into(), "ordinal".into());
+    }
     if program.measure.is_some()
         && let Some(previous) = &cursor
     {
@@ -1238,10 +1198,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         if ["index", "inputs", "authored"].iter().any(|key| {
             previous.context.read_positions.get(*key) != prepared_context.read_positions.get(*key)
         }) {
-            return Err(cursor_failure(
-                Failure::stale_cursor("the measurement population changed"),
-                ask.text,
-            ));
+            return Err(cursor_failure(Failure::stale_cursor(
+                "the measurement population changed",
+            )));
         }
     }
     if let Some(measure) = &program.measure {
@@ -1256,10 +1215,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     }
     let place = cursor
         .as_ref()
-        .map(|cursor| {
-            page::check(cursor, &program, &opts, ask.why)
-                .map_err(|failure| cursor_failure(failure, ask.text))
-        })
+        .map(|cursor| page::check(cursor, &program, &opts, ask.why).map_err(cursor_failure))
         .transpose()?
         .unwrap_or_default();
     let continuing = cursor.is_some();
@@ -1274,7 +1230,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             continuing,
             program.measure.is_some() || program.cursor_depends_on_search_rank(),
         )
-        .map_err(|failure| cursor_failure(failure, ask.text))?;
+        .map_err(cursor_failure)?;
     }
     context.versions.extend(operation_versions);
     let evaluation = ask.context.rerun_clock(program.clock.clone())?;
@@ -1303,7 +1259,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             program.near.is_some(),
             program.ranking(reader, ask.near)?,
         )
-        .map_err(|failure| cursor_failure(failure, ask.text))?;
+        .map_err(cursor_failure)?;
         let paging = page::Paging {
             seal: &seal,
             context,
@@ -1324,7 +1280,14 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         };
         let mut answer =
             reader.with_query_context(&program, ask.near.map(|_| &ready as &NearFn<'_>), || {
-                answer(reader, &program, &place, &paging, resolved)
+                answer(
+                    reader,
+                    &program,
+                    &place,
+                    &paging,
+                    resolved,
+                    fixed.map(|references| (references, &opts)),
+                )
             })?;
         if ask.cursor.is_some() && call.is_some() {
             answer.value.restore_first_page_count(original_count);
@@ -1332,7 +1295,8 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 answer.count_note("count observed on the first page".into());
             }
         }
-        let why_program = (ask.why
+        let why_program = (fixed.is_none()
+            && ask.why
             && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
         .then(|| program.clone());
         // An answer cut to a number of rows is counted by the page that
@@ -1349,12 +1313,15 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }
             _ => false,
         };
-        let count_program =
-            if (call.is_some() && ask.cursor.is_some()) || counted || program.measure.is_some() {
-                None
-            } else {
-                Some(program)
-            };
+        let count_program = if fixed.is_some()
+            || (call.is_some() && ask.cursor.is_some())
+            || counted
+            || program.measure.is_some()
+        {
+            None
+        } else {
+            Some(program)
+        };
         finish(PreparedQuery {
             reader,
             answer,
@@ -1383,6 +1350,7 @@ fn answer(
     place: &page::Place,
     paging: &page::Paging<'_>,
     resolved: crate::protocol::query::ResolvedQuery,
+    fixed: Option<(&[polylogue_model::Reference], &Options)>,
 ) -> Result<QueryAnswer, Failure> {
     use crate::protocol::query::{Answer, Measure, PagedMeasure, Rows};
     let read_position = read_position(reader)?;
@@ -1423,43 +1391,101 @@ fn answer(
             })
         }));
     }
-    let PageRows {
-        mut rows,
-        offset,
-        previous,
-        next,
-    } = read_page(reader, program, place, paging)?;
-
-    polylogue_store::read::limit::ReadLimit::set_stage("attached rows");
-    let hits = enrich(reader, program, &mut rows)?;
-    let references = if matches!(program.row_kind, RowKind::UnitRows { .. }) {
-        rows.iter()
-            .map(|row| polylogue_store::selection::row_reference(program, row))
-            .collect::<Option<Vec<_>>>()
+    let (
+        PageRows {
+            mut rows,
+            offset,
+            previous,
+            next,
+        },
+        references,
+        hits,
+        count,
+    ) = if let Some((references, options)) = fixed {
+        let count = references.len() as u64;
+        let (start, end) = if place.before {
+            (place.offset.saturating_sub(program.page_size), place.offset)
+        } else {
+            (
+                place.offset,
+                count.min(place.offset.saturating_add(program.page_size)),
+            )
+        };
+        let selected = references
+            .get(start as usize..end as usize)
+            .ok_or_else(|| Failure::stale_cursor("the requested occurrence is unavailable"))?;
+        let paths = program
+            .current_fields
+            .as_deref()
+            .ok_or_else(|| Failure::bad_request("the selected unit has no native projection"))?;
+        let mut rows = Vec::with_capacity(selected.len());
+        reader.visit_current_rows(
+            program.unit,
+            paths,
+            &program.columns,
+            options,
+            selected,
+            |_, row, _| {
+                rows.push(row);
+                Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
+            },
+        )?;
+        let previous = (start > 0)
+            .then(|| page::beside(vec![json!(start)], paging, true, start))
+            .transpose()?;
+        let next = (end < count)
+            .then(|| page::beside(vec![json!(end)], paging, false, end))
+            .transpose()?;
+        (
+            PageRows {
+                rows,
+                offset: start,
+                previous,
+                next,
+            },
+            Some(selected.to_vec()),
+            Default::default(),
+            Some(count),
+        )
     } else {
-        None
+        let mut page = read_page(reader, program, place, paging)?;
+        polylogue_store::read::limit::ReadLimit::set_stage("attached rows");
+        let hits = enrich(reader, program, &mut page.rows)?;
+        let references = if matches!(program.row_kind, RowKind::UnitRows { .. }) {
+            page.rows
+                .iter()
+                .map(|row| polylogue_store::selection::row_reference(program, row))
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        (page, references, hits, None)
     };
     let short_references = references
         .as_deref()
         .map(|references| short_references(reader, references))
         .transpose()?;
-    let logical_sessions =
-        if program.unit == polylogue_query::ast::Unit::Sessions && program.shape == Shape::Rows {
-            rows.iter()
-                .map(|row| {
-                    program.session_rows.logical(row).ok_or_else(|| {
-                        Failure::new(
-                            polylogue_model::Code::Internal,
-                            "a selected session has no physical/logical coordinate",
-                        )
-                    })
+    let logical_sessions = if fixed.is_none()
+        && program.unit == polylogue_query::ast::Unit::Sessions
+        && program.shape == Shape::Rows
+    {
+        rows.iter()
+            .map(|row| {
+                program.session_rows.logical(row).ok_or_else(|| {
+                    Failure::new(
+                        polylogue_model::Code::Internal,
+                        "a selected session has no physical/logical coordinate",
+                    )
                 })
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            Vec::new()
-        };
-    for row in &mut rows {
-        present(program, row)?;
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    if fixed.is_none() {
+        for row in &mut rows {
+            present(program, row)?;
+        }
     }
     let rows: Vec<_> = rows
         .into_iter()
@@ -1501,7 +1527,7 @@ fn answer(
                 .into_iter()
                 .map(|(index, hit)| (index.to_string(), hit))
                 .collect(),
-            count: None,
+            count,
             count_exact: None,
             offset,
             previous,

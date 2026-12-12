@@ -876,7 +876,7 @@ impl Source for Scripted {
     }
 }
 
-/// The page state in words, with the page number and the cursors known.
+/// The displayed page and whether it was reached through a continuation.
 fn page_state(state: &State) -> String {
     let page = match &state.page {
         CurrentPage::Loading { highlight, .. } => format!("loading, to highlight {highlight:?}"),
@@ -894,13 +894,12 @@ fn page_state(state: &State) -> String {
         CurrentPage::Failed(why) => format!("failed: {why}"),
     };
     format!(
-        "page {} of {:?}: {page}",
-        state.page_number + 1,
-        state
-            .cursors
-            .iter()
-            .map(|cursor| cursor.as_ref().map(|_| "continuation"))
-            .collect::<Vec<_>>()
+        "{}: {page}",
+        if state.cursor.is_some() {
+            "continuation"
+        } else {
+            "first"
+        }
     )
 }
 
@@ -946,59 +945,53 @@ fn page_state_transitions() {
     );
     assert_eq!(
         page_state(&state),
-        "page 1 of [None]: loaded Alpha title,Beta title, highlighted 1"
+        "first: loaded Alpha title,Beta title, highlighted 1"
     );
     assert!(!state.settle(), "a loaded page waits for nothing");
 
     // Moving inside a loaded page keeps it loaded.
-    state.move_row(false, &source, &runtime);
-    state.move_row(true, &source, &runtime);
+    state.move_row(false, &source, &runtime).unwrap();
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 1 of [None]: loaded Alpha title,Beta title, highlighted 2"
+        "first: loaded Alpha title,Beta title, highlighted 2"
     );
     state.marked.push((1, "session:codex:Beta".into()));
 
     // Past the last row the next page is loading, and arrives.
-    state.move_row(true, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"continuation\")]: loading, to highlight First"
+        "continuation: loading, to highlight First"
     );
     assert_eq!(state.highlighted(), None);
     settled(&mut state);
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"continuation\")]: loaded Gamma title, highlighted 1"
+        "continuation: loaded Gamma title, highlighted 1"
     );
-    state.move_row(true, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"continuation\")]: loaded Gamma title, highlighted 1",
+        "continuation: loaded Gamma title, highlighted 1",
         "the last page has no page after it"
     );
 
     // Before the first row the earlier page is loading, and fails.
-    state.move_row(false, &source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None, Some(\"continuation\")]: loading, to highlight Last"
-    );
+    state.move_row(false, &source, &runtime).unwrap();
+    assert_eq!(page_state(&state), "first: loading, to highlight Last");
     settled(&mut state);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None, Some(\"continuation\")]: failed: unavailable"
-    );
+    assert_eq!(page_state(&state), "first: failed: unavailable");
     assert_eq!(state.highlighted(), None);
     assert!(
         state.chosen().is_empty(),
         "a failed page cannot confirm old marks"
     );
-    state.move_row(true, &source, &runtime);
-    state.move_row(false, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
+    state.move_row(false, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 1 of [None, Some(\"continuation\")]: failed: unavailable",
+        "first: failed: unavailable",
         "a failed first page has no page on either side"
     );
 
@@ -1006,38 +999,29 @@ fn page_state_transitions() {
     // request it replaces takes its highlight with it.
     state.fuzzy.push('a');
     state.restart(&source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None]: loading, to highlight First"
-    );
+    assert_eq!(page_state(&state), "first: loading, to highlight First");
     assert!(state.chosen().is_empty());
     assert!(!state.settle(), "the page has not arrived");
-    state.move_row(true, &source, &runtime);
-    state.move_row(false, &source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None]: loading, to highlight First"
-    );
+    state.move_row(true, &source, &runtime).unwrap();
+    state.move_row(false, &source, &runtime).unwrap();
+    assert_eq!(page_state(&state), "first: loading, to highlight First");
     state.fuzzy.push('l');
     state.restart(&source, &runtime);
     settled(&mut state);
     assert_eq!(
         page_state(&state),
-        "page 1 of [None]: loaded Alpha title,Beta title, highlighted 1"
+        "first: loaded Alpha title,Beta title, highlighted 1"
     );
 
     // The earlier page can be asked for while a later one is on its way.
-    state.move_row(true, &source, &runtime);
-    state.move_row(true, &source, &runtime);
+    state.move_row(true, &source, &runtime).unwrap();
+    state.move_row(true, &source, &runtime).unwrap();
     assert_eq!(
         page_state(&state),
-        "page 2 of [None, Some(\"continuation\")]: loading, to highlight First"
+        "continuation: loading, to highlight First"
     );
-    state.move_row(false, &source, &runtime);
-    assert_eq!(
-        page_state(&state),
-        "page 1 of [None, Some(\"continuation\")]: loading, to highlight Last"
-    );
+    state.move_row(false, &source, &runtime).unwrap();
+    assert_eq!(page_state(&state), "first: loading, to highlight Last");
 }
 
 #[test]
@@ -1097,4 +1081,67 @@ fn picker_incomplete_singleton_needs_confirmation() {
     assert!(!page.singleton());
     page.count = Some(1);
     assert!(page.singleton());
+    page.rows[0].ordinal = 2;
+    page.count = None;
+    assert!(!page.singleton());
+}
+
+#[test]
+fn picker_resume_keeps_destination_out_of_candidate_scope() {
+    use crate::protocol::steps::ResumeStep;
+    let mut resume: ResumeStep = serde_json::from_value(json!({
+        "in":"codex","at":"message:claude-code:u1","stop_source":true,
+        "cwd":"/destination","for":"claude-code:s1","page_size":4
+    }))
+    .unwrap();
+    let listing = resume.take_listing();
+    assert_eq!(
+        serde_json::to_value(listing).unwrap(),
+        json!({"for":"claude-code:s1","page_size":4})
+    );
+    assert_eq!(
+        serde_json::to_value(resume).unwrap(),
+        json!({
+            "in":"codex","at":"message:claude-code:u1","stop_source":true,"cwd":"/destination"
+        })
+    );
+    let mut ordinary = ResumeStep {
+        cwd: Some("/candidates".into()),
+        ..ResumeStep::default()
+    };
+    assert_eq!(ordinary.take_listing().cwd, Some("/candidates".into()));
+    assert_eq!(ordinary, ResumeStep::default());
+}
+
+#[test]
+fn picker_backtracking_preserves_each_cursor_and_replaces_abandoned_pages() {
+    let mut back = BackPages::default();
+    for ordinal in 1..=65 {
+        back.push(&Cursor::File { byte: 137, ordinal }).unwrap();
+    }
+    assert!(matches!(
+        back.pop().unwrap(),
+        Some(Cursor::File { ordinal: 65, .. })
+    ));
+    back.push(&Cursor::Call(
+        Box::new(polylogue_model::read::ReadyCall {
+            request: command_surface::RunnableRequest::new(
+                "rows",
+                json!({"selection":"sessions"}),
+                "replacement",
+            ),
+        }),
+        12,
+    ))
+    .unwrap();
+    let Some(Cursor::Call(call, 12)) = back.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(call.request.request_id, "replacement");
+    for expected in (1..=64).rev() {
+        assert!(
+            matches!(back.pop().unwrap(), Some(Cursor::File { byte:137, ordinal }) if ordinal == expected)
+        );
+    }
+    assert!(back.pop().unwrap().is_none());
 }

@@ -223,6 +223,83 @@ fn unrelated_query_steps_flat_with_500_kept() {
 }
 
 #[test]
+fn picker_keeps_the_selected_occurrence_of_a_saved_projection() {
+    let w = morrow();
+    let text = "sessions | fields id, title | first 2";
+    let mut body = {
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        save_rows(&reader, ask(text)).unwrap()
+    };
+    let mut other = body["rows"][0].clone();
+    other["title"] = json!("Third occurrence");
+    let key = body["identities"][0].clone();
+    body["rows"].as_array_mut().unwrap().push(other);
+    body["identities"].as_array_mut().unwrap().push(key);
+    w.keep_result("repeats", text, &body.to_string());
+    let request = ask("result:repeats");
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let accepted = accept_selection(&reader, &request, None, SelectionUse::Pick(None)).unwrap();
+    let targets = accepted.references.unwrap();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0], targets[2]);
+    let named = [targets[2].clone(), targets[0].clone()];
+    let mut selection = accepted.retained.unwrap();
+    assert!(selection.choose(&targets, &[2, 2], &named).is_none());
+    selection.choose(&targets, &[2, 0], &named).unwrap();
+    let kept = save_selected(
+        &reader,
+        request.text,
+        &request.context,
+        &selection,
+        Some(&named),
+    )
+    .unwrap();
+    assert_eq!(kept["rows"], json!([body["rows"][2], body["rows"][0]]));
+    assert_eq!(
+        kept["identities"],
+        json!([body["identities"][2], body["identities"][0]])
+    );
+}
+
+#[test]
+fn picker_retains_matches_for_selected_parents_in_mark_order() {
+    let w = morrow();
+    for text in [
+        "sessions where exists tool_calls(action:shell AND outcome:error)",
+        "sessions where exists tool_calls(action:shell)",
+    ] {
+        let request = ask(text);
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let accepted = accept_selection(&reader, &request, None, SelectionUse::Pick(None)).unwrap();
+        let targets = accepted.references.unwrap();
+        let mut selection = accepted.retained.unwrap();
+        let before =
+            save_selected(&reader, text, &request.context, &selection, Some(&targets)).unwrap();
+        let last = targets.len() - 1;
+        let named = &targets[last..];
+        selection.choose(&targets, &[last], named).unwrap();
+        let kept = save_selected(&reader, text, &request.context, &selection, Some(named)).unwrap();
+        let expected: Vec<_> = before["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["parent"] == named[0].to_string())
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(kept["matches"], json!(expected));
+        assert_eq!(kept["match_columns"], before["match_columns"]);
+        assert_eq!(
+            kept["output_metadata"]["matches"],
+            before["output_metadata"]["matches"]
+        );
+        assert_eq!(kept["rows"], json!([before["rows"][last]]));
+    }
+}
+
+#[test]
 fn kept_results_read_back_as_they_were_kept() {
     let w = morrow();
     let saved_result_of = |w: &WriterArchive, text: &str| {

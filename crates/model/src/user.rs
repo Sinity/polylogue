@@ -3,6 +3,8 @@
 
 use crate::{BlobHash, DeliveryOutcome, Timestamp, authorship::Authorship};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Trusted host and wall-clock inputs captured by the binary. Authored writes
 /// receive one timestamp from this handle; storage never samples another clock.
@@ -41,10 +43,145 @@ pub struct LineSelection {
     pub run: Option<crate::RunId>,
     pub binding: crate::query_objects::ExecutionBinding,
     /// The output description and fixed cells, including empty schemas.
-    pub relation: Option<serde_json::Value>,
+    pub relation: Option<LineRelation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_fields: Option<Vec<String>>,
-    pub matches: Option<serde_json::Value>,
+    pub matches: Option<LineMatches>,
+}
+
+/// The accepted output in saved-body order. Compiler and presentation
+/// declarations are opaque here. Occurrences, keys and hits are indexed
+/// together, including when native cells can be read by key later.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineRelation {
+    pub unit: String,
+    pub shape: String,
+    pub columns: Value,
+    pub rows: Vec<Value>,
+    pub query: String,
+    pub now: Timestamp,
+    pub read_position: Value,
+    pub definitions: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<Vec<Vec<Value>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_columns: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<LineMatch>>,
+    pub output_metadata: crate::saved_result::OutputMetadata,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "line_hits"
+    )]
+    pub hits: BTreeMap<usize, crate::Reference>,
+}
+
+// Internally tagged UserWrite buffers keys as strings. Decode JSON object
+// keys through the JSON deserializer so ordinals remain numeric.
+fn line_hits<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<usize, crate::Reference>, D::Error> {
+    serde_json::from_value(Value::deserialize(input)?).map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineMatches {
+    pub rows: Vec<LineMatch>,
+    pub columns: Value,
+    pub schema: Option<query_language::catalog::OutputSchema>,
+}
+
+/// The matches relation declares a parent address before the match,
+/// position, step and any projected child fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LineMatch {
+    pub parent: String,
+    #[serde(flatten)]
+    pub cells: serde_json::Map<String, Value>,
+}
+
+impl LineSelection {
+    /// A mark names one original ordinal. Equal targets may occur more
+    /// than once, but the same mark cannot be submitted twice.
+    pub fn choose(
+        &mut self,
+        targets: &[crate::Reference],
+        ordinals: &[usize],
+        named: &[crate::Reference],
+    ) -> Option<()> {
+        let relation = self.relation.as_mut()?;
+        let mut seen = BTreeSet::new();
+        if ordinals.len() != named.len()
+            || ordinals
+                .iter()
+                .zip(named)
+                .any(|(&index, target)| targets.get(index) != Some(target) || !seen.insert(index))
+            || (!relation.rows.is_empty() && relation.rows.len() != targets.len())
+            || relation
+                .identities
+                .as_ref()
+                .is_some_and(|keys| keys.len() != targets.len())
+        {
+            return None;
+        }
+        if !relation.rows.is_empty() {
+            relation.rows = ordinals
+                .iter()
+                .map(|&index| relation.rows[index].take())
+                .collect();
+        }
+        if let Some(keys) = &mut relation.identities {
+            *keys = ordinals
+                .iter()
+                .map(|&index| std::mem::take(&mut keys[index]))
+                .collect();
+        }
+        relation.hits = ordinals
+            .iter()
+            .enumerate()
+            .filter_map(|(chosen, index)| relation.hits.remove(index).map(|hit| (chosen, hit)))
+            .collect();
+        // Only an unstaged native question produces a separate match
+        // table. Its parent address is unique before narrowing.
+        if let Some(matches) = &mut self.matches {
+            let parent = |target: &crate::Reference| match target {
+                // The matches relation identifies the particular annotation
+                // fact, while its read address also names the family.
+                crate::Reference::Annotation(crate::RevisionReference {
+                    revision: Some(id),
+                    ..
+                }) => crate::Reference::Annotation(crate::RevisionReference {
+                    root: id.clone(),
+                    revision: None,
+                })
+                .to_string(),
+                _ => target.to_string(),
+            };
+            let mut parents: BTreeMap<_, Vec<_>> = named
+                .iter()
+                .map(|target| (parent(target), Vec::new()))
+                .collect();
+            for row in std::mem::take(&mut matches.rows) {
+                if let Some(group) = parents.get_mut(&row.parent) {
+                    group.push(row);
+                }
+            }
+            matches.rows = named
+                .iter()
+                .flat_map(|target| parents.remove(&parent(target)).unwrap_or_default())
+                .collect();
+        }
+        Some(())
+    }
 }
 
 /// One Save step's accepted rows and optional named query and watch.
@@ -288,6 +425,11 @@ impl UserWrite {
     /// The caller's content, without data resolved when the write runs.
     pub fn intent(&self) -> Self {
         let mut intent = match self {
+            Self::ResolveLine { request, .. } => Self::ResolveLine {
+                request: request.clone(),
+                resolved: None,
+                retained: None,
+            },
             Self::Save(save) => Self::Save(Box::new(Save {
                 name: save.name.clone(),
                 query: save.query.clone(),
@@ -308,15 +450,8 @@ impl UserWrite {
             }
             _ => self.clone(),
         };
-        match &mut intent {
-            Self::AssertQuery { resolved, .. } => resolved.clear(),
-            Self::ResolveLine {
-                resolved, retained, ..
-            } => {
-                *resolved = None;
-                *retained = None;
-            }
-            _ => {}
+        if let Self::AssertQuery { resolved, .. } = &mut intent {
+            resolved.clear();
         }
         intent
     }

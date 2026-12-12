@@ -42,7 +42,7 @@ pub struct Rows {
     /// Return when rows match or this long passes (`30m`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<String>,
-    /// Positions chosen from a previously accepted effectful line.
+    /// Positions in the accepted population of a line with effects before or after pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("unlisted" = true))]
     pub picked: Option<Picked>,
@@ -110,8 +110,20 @@ impl Candidate {
 pub use crate::daemon::verbs::Step;
 
 impl Rows {
+    /// Candidate discovery does not resume a session. Keep it out of
+    /// the authored line journal even though a selected resume is an act.
+    pub(crate) fn resume_listing(&self) -> bool {
+        self.selection.is_none()
+            && self.references.is_empty()
+            && matches!(self.steps.as_slice(),
+                [Step::Resume(step)] | [Step::Resume(step), Step::Pick(_)] if step.harness.is_none())
+    }
+
     /// The highest step's access; a line without steps reads.
     pub fn access(&self) -> ToolAccess {
+        if self.resume_listing() {
+            return ToolAccess::Read;
+        }
         self.steps
             .iter()
             .map(Step::access)

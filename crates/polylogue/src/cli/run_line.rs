@@ -3,6 +3,7 @@ use super::{line::*, picker};
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use command_surface::{Answer, Outcome, RunnableRequest};
 use polylogue_model::Code;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Read, Write},
@@ -389,33 +390,48 @@ fn choose_in_picker(
         let split = pick.unwrap_or(0);
         let terminal_picker = terminal()
             || (pick.is_some() && io::stdin().is_terminal() && io::stderr().is_terminal());
-        let frozen = pick.is_some()
-            && (split > 0 || matches!(parsed.selection, Some(SelectionWord::References(_))))
-            && terminal_picker
-            && !json;
+        let failed = |error: &command_surface::Failure| {
+            Break(super::fail_with(client.output, json, error, &[]))
+        };
+        let durable = if pick.is_some() && terminal_picker && !json {
+            match crate::protocol::line::Rows::deserialize(&request.arguments) {
+                Ok(rows) => rows.access() > crate::commands::ToolAccess::Read,
+                Err(error) => return failed(&crate::protocol::protocol_mismatch("rows", error)),
+            }
+        } else {
+            false
+        };
+        let frozen = durable
+            || (pick.is_some()
+                && (split > 0 || matches!(parsed.selection, Some(SelectionWord::References(_))))
+                && terminal_picker
+                && !json);
         let mut before = request.clone();
         before.request_id = format!(
             "{}-pick-{}",
             request.request_id,
             if frozen { "prefix" } else { "listing" }
         );
-        before.arguments["steps"] = if frozen {
-            json!(
-                parsed.steps[..=split]
-                    .iter()
-                    .map(|step| &step.step)
-                    .collect::<Vec<_>>()
-            )
-        } else {
-            json!([])
-        };
+        // The daemon accepts the whole intent, including any effects after
+        // the picker, but stops execution at the choice boundary.
+        if !frozen {
+            before.arguments["steps"] = json!([]);
+        }
         if needs_choice {
             if parsed.steps[0].verb == "resume" {
-                before.arguments["steps"] = json!([parsed.steps[0].step]);
-                before.arguments["steps"][0]
-                    .as_object_mut()
-                    .expect("resume step")
-                    .remove("in");
+                let mut step = match crate::protocol::line::Step::deserialize(&parsed.steps[0].step)
+                {
+                    Ok(crate::protocol::line::Step::Resume(step)) => step,
+                    _ => {
+                        return failed(&crate::protocol::protocol_mismatch(
+                            "rows",
+                            "invalid resume step",
+                        ));
+                    }
+                };
+                let listing = step.take_listing();
+                before.arguments["steps"] = json!([crate::protocol::line::Step::Resume(listing)]);
+                parsed.steps[0].step = json!(crate::protocol::line::Step::Resume(step));
             } else {
                 before.arguments["selection"] = json!(format!(
                     "query:{}",
@@ -433,23 +449,8 @@ fn choose_in_picker(
                 "references"
             })
             .to_owned();
-        let failed = |error: &command_surface::Failure| {
-            Break(super::fail_with(client.output, json, error, &[]))
-        };
         let directory = client.paths.runtime_dir(&client.archive);
-        let mut durable = false;
         let mut choices = if frozen {
-            durable = match serde_json::from_value::<crate::protocol::line::Rows>(
-                before.arguments.clone(),
-            ) {
-                Ok(rows) => rows.access() > crate::commands::ToolAccess::Read,
-                Err(error) => {
-                    return failed(&crate::protocol::protocol_mismatch(
-                        "rows",
-                        &error.to_string(),
-                    ));
-                }
-            };
             output_state.spool = Some(match picker::Spool::new(&directory) {
                 Ok(spool) => spool,
                 Err(error) => return failed(&client_failure(error)),
@@ -529,9 +530,6 @@ fn choose_in_picker(
                             .map(|step| &step.step)
                             .collect::<Vec<_>>()
                     );
-                    if resume_candidates {
-                        strip_resume_listing(&mut suggested.arguments["steps"][0]);
-                    }
                     let line = crate::protocol::person_line(&suggested);
                     if resume_candidates {
                         format!("{line}\n    {}", row.description)
@@ -609,9 +607,6 @@ fn choose_in_picker(
                 0
             }));
         }
-        if resume_candidates && after == 0 {
-            strip_resume_listing(&mut parsed.steps[0].step);
-        }
         output_state.spool = None;
         let (ordinals, references): (Vec<_>, Vec<_>) = chosen.into_iter().unzip();
         if durable {
@@ -637,10 +632,21 @@ fn choose_in_picker(
     Continue(())
 }
 
-fn strip_resume_listing(step: &mut Value) {
-    let step = step.as_object_mut().expect("resume arguments");
-    for option in ["cwd", "for", "page_size", "cursor"] {
-        step.remove(option);
+impl crate::protocol::steps::ResumeStep {
+    /// Without a harness cwd scopes candidates. With one it belongs only
+    /// to the destination, which is never part of candidate discovery.
+    pub(crate) fn take_listing(&mut self) -> Self {
+        Self {
+            cwd: if self.harness.is_none() {
+                self.cwd.take()
+            } else {
+                None
+            },
+            for_session: self.for_session.take(),
+            page_size: self.page_size.take(),
+            cursor: self.cursor.take(),
+            ..Self::default()
+        }
     }
 }
 
@@ -700,6 +706,18 @@ impl<'a> Delivery<'a> {
         delivery
     }
 
+    /// The journal can replay an accepted picker and its confirmed suffix.
+    /// Follow and JSON events may already be visible outside a committed step.
+    pub(super) fn reconnect(&self) -> bool {
+        !self.json
+            && (!self.request.arguments["picked"].is_null()
+                || self.steps.iter().any(|step| step["verb"] == "pick"))
+            && !self.steps.iter().any(|step| step["follow"] == true)
+            && crate::protocol::line::Rows::deserialize(&self.request.arguments).is_ok_and(|rows| {
+                !rows.dry_run && !rows.explain && rows.access() > crate::commands::ToolAccess::Read
+            })
+    }
+
     pub fn destination(&self, index: usize) -> Option<&Destination> {
         self.local.get(index)?.to.as_ref()
     }
@@ -734,6 +752,16 @@ pub(crate) fn write_json(answer: &Answer<Value>) -> io::Result<()> {
     stdout.flush()
 }
 
+pub(super) fn lost_connection(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
 fn deliver(
     delivery: &Delivery<'_>,
     socket: Option<&std::path::Path>,
@@ -766,14 +794,31 @@ fn deliver(
             output_state,
         ));
     }
-    let exchange = crate::client::Exchange {
-        connection: Some(&output_state.connection),
-        ..crate::client::Exchange::new(request)
+    let send = |connection: &crate::client::Connection| {
+        let exchange = crate::client::Exchange {
+            connection: Some(connection),
+            ..crate::client::Exchange::new(request)
+        };
+        match socket {
+            Some(path) => crate::client::answer_with_deadline(exchange.call(path)),
+            None => {
+                exchange.call_ready(&crate::client::Address::of(&client.paths, &client.archive))
+            }
+        }
     };
-    let result = match socket {
-        Some(path) => crate::client::answer_with_deadline(exchange.call(path)),
-        None => exchange.call_ready(&crate::client::Address::of(&client.paths, &client.archive)),
-    };
+    let mut result = send(&output_state.connection);
+    if delivery.reconnect()
+        && match &result {
+            Ok(answer) => {
+                answer.failure().and_then(|error| error.code.as_deref())
+                    == Some(Code::NotRunning.as_str())
+            }
+            Err(error) => lost_connection(error),
+        }
+    {
+        output_state.connection = Arc::default();
+        result = send(&output_state.connection);
+    }
     let answer = match result.map_err(client_failure) {
         // The grammar part of `--explain` was printed without the daemon.
         Ok(answer)

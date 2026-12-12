@@ -296,6 +296,7 @@ pub(super) fn check(
             .0
             .paging()
             .map_or(0, |p| p.arity()),
+        None if cursor.context.versions.contains_key("fixed") => 1,
         None => program.order.len(),
     };
     if cursor.context.versions.get("binding") != Some(&binding(options, why)?)

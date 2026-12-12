@@ -19,7 +19,7 @@ pub use crate::protocol::line::Candidate;
 
 /// Server continuations are complete admitted calls. Ranks are private to
 /// this picker and never cross the daemon boundary.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Cursor {
     Call(Box<polylogue_model::read::ReadyCall>, usize),
     Rank(matching::Rank),
@@ -39,7 +39,7 @@ impl Page {
     pub fn singleton(&self) -> bool {
         !self.incomplete
             && self.next.is_none()
-            && self.rows.len() == 1
+            && matches!(self.rows.as_slice(), [row] if row.ordinal == 0)
             && self.count.is_none_or(|count| count == 1)
     }
 }
@@ -333,14 +333,54 @@ impl Overview {
     }
 }
 
+/// Resume and local ranks have forward-only cursors. A cursor can include
+/// a whole admitted call, so keep the path back in an anonymous file, with
+/// one trailing length per entry for reverse traversal.
+#[derive(Default)]
+struct BackPages(Option<std::fs::File>);
+
+impl BackPages {
+    fn push(&mut self, cursor: &Cursor) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.0.is_none() {
+            self.0 = Some(tempfile::tempfile()?);
+        }
+        let file = self.0.as_mut().expect("opened history");
+        let bytes = serde_json::to_vec(cursor)?;
+        file.write_all(&bytes)?;
+        file.write_all(&(bytes.len() as u64).to_le_bytes())
+    }
+
+    fn pop(&mut self) -> std::io::Result<Option<Cursor>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(file) = &mut self.0 else {
+            return Ok(None);
+        };
+        if file.stream_position()? == 0 {
+            return Ok(None);
+        }
+        let end = file.seek(SeekFrom::Current(-8))?;
+        let mut length = [0; 8];
+        file.read_exact(&mut length)?;
+        let size = u64::from_le_bytes(length);
+        let start = end
+            .checked_sub(size)
+            .ok_or_else(|| std::io::Error::other("invalid picker history"))?;
+        file.seek(SeekFrom::Start(start))?;
+        let cursor = serde_json::from_reader(std::io::BufReader::new((&mut *file).take(size)))?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Some(cursor))
+    }
+}
+
 struct State {
     selection: String,
     mode: Mode,
     fuzzy: String,
     query: String,
     page: CurrentPage,
-    cursors: Vec<Option<Cursor>>,
-    page_number: usize,
+    cursor: Option<Cursor>,
+    back: BackPages,
     marked: Vec<(usize, String)>,
     preview: bool,
     overview: Overview,
@@ -357,8 +397,8 @@ impl State {
             mode: Mode::Fuzzy,
             fuzzy: String::new(),
             page: CurrentPage::loaded(page, Highlight::First),
-            cursors: vec![cursor],
-            page_number: 0,
+            cursor,
+            back: BackPages::default(),
             marked: Vec::new(),
             preview: true,
             overview: Overview::Absent,
@@ -390,7 +430,7 @@ impl State {
         PageRequest {
             selection: self.selection().to_owned(),
             fuzzy: (self.mode == Mode::Fuzzy).then(|| self.fuzzy.clone()),
-            cursor: self.cursors[self.page_number].clone(),
+            cursor: self.cursor.clone(),
         }
     }
     fn highlighted(&self) -> Option<&Candidate> {
@@ -426,7 +466,7 @@ impl State {
     // loading to loaded or failed. `restart` and `move_row` decide which page
     // to load and call `load`.
 
-    /// Asks for the page `page_number` names, in place of whatever was shown
+    /// Asks for the page at the current cursor, in place of whatever was shown
     /// or on its way.
     fn load<S: Source>(
         &mut self,
@@ -461,8 +501,8 @@ impl State {
     }
     /// A changed filter, query or mode starts again from the first page.
     fn restart<S: Source>(&mut self, source: &Arc<S>, runtime: &tokio::runtime::Runtime) {
-        self.cursors = vec![None];
-        self.page_number = 0;
+        self.cursor = None;
+        self.back = BackPages::default();
         self.marked.clear();
         self.message.clear();
         self.load(source, runtime, Highlight::First);
@@ -474,7 +514,7 @@ impl State {
         next: bool,
         source: &Arc<S>,
         runtime: &tokio::runtime::Runtime,
-    ) {
+    ) -> Result<()> {
         self.overview = Overview::Absent;
         let later = match &mut self.page {
             CurrentPage::Loaded {
@@ -482,26 +522,28 @@ impl State {
             } => {
                 if next && *highlighted + 1 < page.rows.len() {
                     *highlighted += 1;
-                    return;
+                    return Ok(());
                 }
                 if !next && *highlighted > 0 {
                     *highlighted -= 1;
-                    return;
+                    return Ok(());
                 }
                 page.next.clone()
             }
             CurrentPage::Loading { .. } | CurrentPage::Failed(_) => None,
         };
         if next {
-            let Some(cursor) = later else { return };
-            self.cursors.truncate(self.page_number + 1);
-            self.cursors.push(Some(cursor));
-            self.page_number += 1;
+            let Some(cursor) = later else { return Ok(()) };
+            if let Some(current) = &self.cursor {
+                self.back.push(current).map_err(Failure::io)?;
+            }
+            self.cursor = Some(cursor);
             self.load(source, runtime, Highlight::First);
-        } else if self.page_number > 0 {
-            self.page_number -= 1;
+        } else if self.cursor.is_some() {
+            self.cursor = self.back.pop().map_err(Failure::io)?;
             self.load(source, runtime, Highlight::Last);
         }
+        Ok(())
     }
 }
 
@@ -629,7 +671,7 @@ fn interact<S: Source>(
                 }
             }
             Some(Command::Next | Command::Previous) => {
-                state.move_row(matches!(command, Some(Command::Next)), &source, runtime);
+                state.move_row(matches!(command, Some(Command::Next)), &source, runtime)?;
             }
             Some(Command::Mark) => {
                 if let Some(row) = state.highlighted().cloned() {
@@ -643,7 +685,7 @@ fn interact<S: Source>(
                         }
                         state.marked.push((row.ordinal, row.reference));
                     }
-                    state.move_row(true, &source, runtime);
+                    state.move_row(true, &source, runtime)?;
                 }
             }
             Some(Command::Mode) => {

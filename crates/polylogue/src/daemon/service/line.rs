@@ -160,10 +160,10 @@ impl Operation for Line {
         if streams(&rows) {
             let context = call.context()?;
             let mut events = call.events();
-            let pick = picking(&rows);
+            let pick = pick_position(&rows);
             let mut steps = rows.steps;
-            if pick {
-                steps.pop();
+            if let Some(boundary) = pick {
+                steps.truncate(boundary);
             }
             let mut answer = execute_steps(
                 steps,
@@ -176,7 +176,7 @@ impl Operation for Line {
                     progress: call.progress,
                 }),
             )?;
-            if pick
+            if pick.is_some()
                 && let Outcome::Ok(steps)
                 | Outcome::Empty(steps)
                 | Outcome::Degraded { value: steps, .. } = &mut answer.outcome
@@ -227,7 +227,10 @@ impl Operation for Line {
 }
 
 fn standalone_brief(rows: &Rows) -> bool {
-    !rows.explain && !rows.dry_run && matches!(rows.steps.as_slice(), [Step::Brief(_)])
+    rows.picked.is_none()
+        && !rows.explain
+        && !rows.dry_run
+        && matches!(rows.steps.as_slice(), [Step::Brief(_)])
 }
 
 fn expand_sessions(
@@ -286,8 +289,21 @@ fn expand_named(
     })
 }
 
+fn pick_position(rows: &Rows) -> Option<usize> {
+    if rows.dry_run || rows.explain {
+        return None;
+    }
+    rows.steps
+        .iter()
+        .position(|step| matches!(step, Step::Pick(_)))
+}
+
 fn picking(rows: &Rows) -> bool {
-    !rows.dry_run && !rows.explain && matches!(rows.steps.last(), Some(Step::Pick(_)))
+    pick_position(rows).is_some()
+}
+
+fn prefix(rows: &Rows) -> &[Step] {
+    &rows.steps[..pick_position(rows).unwrap_or(rows.steps.len())]
 }
 
 fn emit(output: &mut dyn Write, candidate: Candidate) -> Result<(), Failure> {
@@ -620,14 +636,12 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
             "picked positions need a suffix over named references",
         ));
     }
-    if !rows.dry_run
-        && rows
-            .steps
+    if let Some(index) = pick_position(rows)
+        && rows.steps[index + 1..]
             .iter()
-            .enumerate()
-            .any(|(index, step)| matches!(step, Step::Pick(_)) && index + 1 != rows.steps.len())
+            .any(|step| matches!(step, Step::Pick(_)))
     {
-        return Err(refused_pick());
+        return Err(Failure::bad_request("a line takes one picker"));
     }
     if let Some(position) = rows
         .steps
@@ -749,18 +763,18 @@ fn prepare<'a>(
             None,
         ));
     }
-    let durable = !rows.dry_run && rows.access() > ToolAccess::Read;
-    let intended = UserWrite::ResolveLine {
-        request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
-        resolved: None,
-        retained: None,
-    };
-    let original = if durable {
-        answers::accepted_write(&intended, call)?
+    let intended = if !rows.dry_run && rows.access() > ToolAccess::Read {
+        Some(UserWrite::ResolveLine {
+            request: serde_json::to_value(repeated(rows, call)?).map_err(Failure::internal)?,
+            resolved: None,
+            retained: None,
+        })
     } else {
         None
     };
-    if let Some(original) = original {
+    if let Some(intended) = &intended
+        && let Some(original) = answers::accepted_write(intended, call)?
+    {
         let UserWrite::ResolveLine {
             resolved, retained, ..
         } = original
@@ -791,8 +805,10 @@ fn prepare<'a>(
     if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
-        && rows.access() > ToolAccess::Read
-        && !live_page_slots(&rows.steps)
+        && prefix(rows)
+            .iter()
+            .any(|step| step.access() > ToolAccess::Read)
+        && !live_page_slots(prefix(rows))
     {
         // The refusal carries this same line with `all` set, ready to run.
         let mut retry = repeated(rows, call)?;
@@ -809,18 +825,15 @@ fn prepare<'a>(
         .with_suggestion(command_surface::Suggestion::Request(retry))
         .into());
     }
-    if durable {
-        let UserWrite::ResolveLine { request, .. } = &intended else {
-            unreachable!()
-        };
+    if let Some(intended @ UserWrite::ResolveLine { request, .. }) = &intended {
         let accepted = answers::write(
             call.daemon,
             call.invocation,
             call.request_id.into(),
             UserWrite::ResolveLine {
                 request: request.clone(),
-                resolved: selection.resolved.clone(),
-                retained: selection.retained.clone(),
+                resolved: selection.resolved,
+                retained: selection.retained,
             },
         );
         if let Outcome::Error(error) = accepted.outcome {
@@ -830,7 +843,7 @@ fn prepare<'a>(
         // Read back the journal's body rather than keeping our speculative rows.
         if let Some(UserWrite::ResolveLine {
             resolved, retained, ..
-        }) = answers::accepted_write(&intended, call)?
+        }) = answers::accepted_write(intended, call)?
         {
             return Ok((
                 Selection {
@@ -865,7 +878,9 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
     let pick = picking(rows);
     // An exact saved name with withdrawal denotes its authored record. Query
     // expressions (including parameters, revisions and pipelines) denote results.
-    if steps.iter().any(|step| matches!(step, Step::Withdraw(_)))
+    if prefix(rows)
+        .iter()
+        .any(|step| matches!(step, Step::Withdraw(_)))
         && let LineSubject::Query(text) = &given
         && let Ok(query) = polylogue_query::parse::parse(text)
         && query.attach.is_empty()
@@ -961,10 +976,7 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
     .then_some(daemon);
     let usage = if capture {
         if pick {
-            SelectionUse::Pick {
-                fixed,
-                save: keeps_rows,
-            }
+            SelectionUse::Pick(fixed)
         } else {
             SelectionUse::Capture(fixed)
         }
@@ -1051,41 +1063,15 @@ fn chosen(
     else {
         return Err(invalid());
     };
-    if !request["arguments"]["steps"]
-        .as_array()
-        .and_then(|steps| steps.last())
-        .is_some_and(|step| step["verb"] == "pick")
-        || picked.ordinals.len() != named.len()
-        || picked
-            .ordinals
-            .iter()
-            .zip(named)
-            .any(|(index, reference)| targets.get(*index) != Some(reference))
-    {
+    let request: command_surface::RunnableRequest =
+        serde_json::from_value(request).map_err(|_| invalid())?;
+    let original: Rows = serde_json::from_value(request.arguments).map_err(|_| invalid())?;
+    if !picking(&original) {
         return Err(invalid());
     }
-    let relation = retained
-        .relation
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
+    retained
+        .choose(&targets, &picked.ordinals, named)
         .ok_or_else(invalid)?;
-    // The parent match table describes the whole original question. It
-    // cannot be attached to a subset of its occurrences.
-    retained.matches = None;
-    relation.remove("hits");
-    for key in ["rows", "identities"] {
-        if let Some(values) = relation
-            .get_mut(key)
-            .and_then(serde_json::Value::as_array_mut)
-            && !values.is_empty()
-        {
-            *values = picked
-                .ordinals
-                .iter()
-                .map(|&index| values.get(index).cloned().ok_or_else(invalid))
-                .collect::<Result<_, _>>()?;
-        }
-    }
     Ok(Selection {
         resolved: Some(named.clone()),
         retained: Some(retained),
@@ -1190,6 +1176,7 @@ fn execute_steps(
                 limit.check()?;
             }
             if access == ToolAccess::Act
+                && !matches!(&step, Step::Resume(resume) if resume.harness.is_none() && selection.given == LineSubject::None)
                 && !step_call.reader()?.owns_line_execution(call.request_id)?
             {
                 return Err(Failure::conflict(
@@ -1307,6 +1294,7 @@ fn rows_page<'daemon>(
     call: &Call<'daemon>,
     rows: &Rows,
     query: &str,
+    fixed: Option<&[Reference]>,
     waiting: Option<&mut Option<crate::daemon::query::history::StartedQuery<'daemon>>>,
 ) -> Result<polylogue_reading::execution::InvocationResult<(Answer<LineAnswer>, bool)>, Failure> {
     let reader = call.reader()?;
@@ -1330,7 +1318,7 @@ fn rows_page<'daemon>(
                     .ranked(ranking_identity, near)
             };
             let may_wait = waiting.is_some();
-            crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
+            crate::daemon::query::listing(&reader, ask, call, fixed, waiting, |prepared| {
                 let wait_again = may_wait && prepared.is_empty();
                 let mut answer = if wait_again {
                     prepared.without_exact_count()?
@@ -1392,23 +1380,43 @@ fn rows_page<'daemon>(
 
 /// The selection alone: its rows, a page at a time.
 fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
-    let query = Selection {
-        given,
-        resolved: None,
-        query: None,
-        retained: None,
-    }
-    .query_text()
-    .ok_or_else(|| Failure::refusal(polylogue_model::Reason::ListingNeedsSelection {}))?;
+    // An explicit population already supplies membership and order. The
+    // unit only declares its projection, never a union to run as a query.
+    let (query, fixed) = match &given {
+        LineSubject::References(references) => {
+            let unit = references
+                .first()
+                .and_then(polylogue_query::catalog::reference_unit)
+                .ok_or_else(|| Failure::bad_request("listing needs references to native rows"))?;
+            if references
+                .iter()
+                .any(|reference| polylogue_query::catalog::reference_unit(reference) != Some(unit))
+            {
+                return Err(Failure::bad_request(
+                    "a listing needs references of the same unit",
+                ));
+            }
+            (unit.name().to_owned(), Some(references.as_slice()))
+        }
+        LineSubject::Query(text) => (text.clone(), None),
+        LineSubject::Reference(reference) => (reference.selection_text(), None),
+        LineSubject::None => {
+            return Err(Failure::refusal(
+                polylogue_model::Reason::ListingNeedsSelection {},
+            ));
+        }
+    };
     let wait = rows
         .wait
         .as_deref()
         .map(|wait| listing_wait(wait, call.caller.channel()))
         .transpose()?;
-    call.runs_query(&query);
-    crate::daemon::query::prefetch_ranking(call, &query);
+    if fixed.is_none() {
+        call.runs_query(&query);
+        crate::daemon::query::prefetch_ranking(call, &query);
+    }
     let Some(duration) = wait else {
-        return rows_page(call, &rows, &query, None).map(|completed| completed.value.0);
+        return rows_page(call, &rows, &query, fixed, None).map(|completed| completed.value.0);
     };
     // Subscribe before starting the run. A recheck only reads, so even waits
     // over the run history cannot generate further commits by waking each other.
@@ -1417,7 +1425,7 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
     let mut started = None;
     let observed = (|| loop {
         commits.check(call.daemon)?;
-        let mut completed = rows_page(call, &rows, &query, Some(&mut started))?;
+        let mut completed = rows_page(call, &rows, &query, fixed, Some(&mut started))?;
         if !completed.value.1 {
             return Ok(completed);
         }

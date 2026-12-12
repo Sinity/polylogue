@@ -181,28 +181,30 @@ pub(crate) fn line_stream(
     // Reconnect at most once, using the exact admitted request. The daemon
     // journal owns the resolution and every completed effect. Suppress only
     // reports already delivered, and never splice two candidate transfers.
-    let mut retry = state.spool.is_some()
-        && serde_json::from_value::<crate::protocol::line::Rows>(call.arguments.clone())
-            .is_ok_and(|rows| rows.access() > crate::commands::ToolAccess::Read);
+    let mut retry = delivery.reconnect();
+    // A complete event publishes its bytes before the corresponding
+    // steps event. A disconnect in this gap must replay only the report.
+    let mut published = false;
     let result = loop {
         let connection = state.connection.clone();
         let mut delivered = state.offset;
+        let mut skip_document = published;
         let result = write_read_stream(client, delivery, state, &mut io::stdout(), |callback| {
             crate::client::Exchange {
                 connection: Some(&connection),
                 ..crate::client::Exchange::new(&call)
             }
             .stream(&daemon, |frame| {
-                if delivered > 0 {
-                    if frame.event != "steps" {
-                        if matches!(
-                            frame.event.as_str(),
-                            "begin" | "record" | "blob" | "complete"
-                        ) {
-                            return Ok(false);
-                        }
-                        return Err(invalid("missing replayed step receipts"));
+                if (delivered > 0 || skip_document) && frame.event != "steps" {
+                    if matches!(
+                        frame.event.as_str(),
+                        "begin" | "record" | "blob" | "complete"
+                    ) {
+                        return Ok(false);
                     }
+                    return Err(invalid("missing replayed step receipts"));
+                }
+                if delivered > 0 {
                     let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
                     let crate::protocol::line::LineAnswer::Steps(batch) =
                         super::run_line::decoded(&answer)
@@ -215,7 +217,13 @@ pub(crate) fn line_stream(
                         .ok_or_else(|| invalid("unexpected replayed step count"))?;
                     return Ok(false);
                 }
-                callback(frame)
+                skip_document = false;
+                let complete = frame.event == "complete";
+                // An output or decoding failure came from this client,
+                // including a broken stdout pipe. Never replay it.
+                let stop = callback(frame).map_err(invalid)?;
+                published = complete;
+                Ok(stop)
             })
         });
         if retry
@@ -225,11 +233,13 @@ pub(crate) fn line_stream(
         {
             retry = false;
             state.connection = Arc::default();
-            state.spool =
-                match super::picker::Spool::new(&client.paths.runtime_dir(&client.archive)) {
-                    Ok(spool) => Some(spool),
-                    Err(error) => break Err(OutputError::Text(error.to_string())),
-                };
+            if state.spool.is_some() {
+                state.spool =
+                    match super::picker::Spool::new(&client.paths.runtime_dir(&client.archive)) {
+                        Ok(spool) => Some(spool),
+                        Err(error) => break Err(OutputError::Text(error.to_string())),
+                    };
+            }
             continue;
         }
         break result;
@@ -746,7 +756,7 @@ fn write_read_stream(
     };
     let result = match run(&mut on_frame) {
         Ok(Some(mut answer)) => {
-            if state.spool.is_some()
+            if delivery.reconnect()
                 && answer.failure().and_then(|error| error.code.as_deref())
                     == Some(polylogue_model::Code::NotRunning.as_str())
             {
@@ -818,15 +828,7 @@ fn write_read_stream(
             }
             OutputError::Answer(Box::new(answer))
         }
-        Err(error)
-            if state.spool.is_some()
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-        {
+        Err(error) if delivery.reconnect() && super::run_line::lost_connection(&error) => {
             OutputError::Answer(Box::new(command_surface::Answer::error(
                 crate::protocol::failure(polylogue_model::Code::NotRunning, error.to_string()),
             )))
