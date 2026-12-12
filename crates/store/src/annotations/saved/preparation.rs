@@ -3,7 +3,7 @@
 //! (syntax only); the real write requires each object to be stored.
 use super::*;
 use crate::{
-    selection::{Plan, ProvisionalQueries, SelectionError},
+    selection::{Plan, ProvisionalQueries},
     user_writes::{Preparation, PreparationContext},
 };
 use polylogue_model::{query_objects::QueryObject, user::UserRequest};
@@ -55,8 +55,7 @@ impl<'a> SavedPreparation<'a> {
             text,
             context.bindings(),
             self.provisional.as_deref(),
-        )
-        .map_err(SelectionError::into_store_error)?;
+        )?;
         self.admit_plan(&plan)?;
         Ok(plan)
     }
@@ -77,9 +76,7 @@ impl<'a> SavedPreparation<'a> {
     }
     fn admit_plan(&mut self, plan: &Plan) -> Result<()> {
         if let Some(provisional) = self.provisional.as_deref_mut() {
-            provisional
-                .record(plan)
-                .map_err(SelectionError::into_store_error)?;
+            provisional.record(plan)?;
             return Ok(());
         }
         let object = self.object(plan.query_id())?;

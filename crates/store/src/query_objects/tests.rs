@@ -456,7 +456,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
             .unwrap();
         let mut count = 0;
         reader
-            .visit_selection::<crate::selection::SelectionError>(
+            .visit_selection::<crate::StoreError>(
                 &selection,
                 crate::read::VisitFrom::First,
                 None,

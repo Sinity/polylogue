@@ -120,12 +120,6 @@ fn accepting_preparation_uses_original_rows() {
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    let refused =
-        prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None).unwrap_err();
-    let message = refused.to_string();
-    let roundtrip = SelectionError::from(refused.into_store_error());
-    assert_eq!(roundtrip.code(), polylogue_model::Code::NotYetAvailable);
-    assert_eq!(roundtrip.to_string(), message);
     let mut supplied = Bindings {
         origins: vec!["test".into()],
         ..Default::default()

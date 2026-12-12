@@ -11,14 +11,14 @@ pub(crate) struct ProvisionalQueries {
     objects: BTreeMap<String, polylogue_model::query_objects::QueryObject>,
 }
 impl ProvisionalQueries {
-    pub(crate) fn record(&mut self, plan: &Plan) -> Result<(), SelectionError> {
+    pub(crate) fn record(&mut self, plan: &Plan) -> Result<(), StoreError> {
         let object = plan.query_object()?;
         if self
             .objects
             .get(&object.id.to_string())
             .is_some_and(|old| !crate::query_objects::equivalent(old, &object))
         {
-            return Err(StoreError::Conflict(format!("query:{}", object.id)).into());
+            return Err(StoreError::Conflict(format!("query:{}", object.id)));
         }
         self.objects.entry(object.id.to_string()).or_insert(object);
         Ok(())
@@ -64,7 +64,7 @@ pub(crate) fn prepare_query_plan_on(
     text: &str,
     supplied: &Bindings,
     provisional: Option<&ProvisionalQueries>,
-) -> Result<Plan, SelectionError> {
+) -> Result<Plan, StoreError> {
     if original.is_autocommit() || authored.is_autocommit() {
         return Err(QueryError::Unavailable {
             reason: "query preparation requires pinned original and authored views".into(),
@@ -73,13 +73,13 @@ pub(crate) fn prepare_query_plan_on(
     }
     if let Ok(Reference::Run(id)) = Reference::parse(text) {
         let run = crate::query_objects::lookup_run(original, &id)?.ok_or_else(|| {
-            SelectionError::invalid(
+            StoreError::selection(
                 polylogue_model::Code::NotFound,
                 format!("no saved run {id}"),
             )
         })?;
         let query_id = run.query_id.ok_or_else(|| {
-            SelectionError::invalid(
+            StoreError::selection(
                 polylogue_model::Code::BadRequest,
                 "this run read an object and has no query to run again",
             )
@@ -110,7 +110,7 @@ pub(crate) fn named_definitions(
     text: &str,
     origins: &[String],
     provisional: Option<&ProvisionalQueries>,
-) -> Result<Bindings, SelectionError> {
+) -> Result<Bindings, StoreError> {
     let mut bindings = Bindings {
         origins: origins.to_vec(),
         ..Default::default()
@@ -295,7 +295,7 @@ fn saved_queries_from(
     conn: &Connection,
     provisional: Option<&ProvisionalQueries>,
     definitions: BTreeMap<String, Vec<crate::annotations::CurrentSavedDefinition>>,
-) -> Result<BTreeMap<String, Vec<SavedQuery>>, SelectionError> {
+) -> Result<BTreeMap<String, Vec<SavedQuery>>, StoreError> {
     let mut saved = BTreeMap::<String, Vec<SavedQuery>>::new();
     for (name, definitions) in definitions {
         for definition in definitions {
@@ -306,13 +306,13 @@ fn saved_queries_from(
                 .as_deref()
                 .map(|reference| {
                     polylogue_query::plan::query_id_from_reference(reference)
-                        .map_err(SelectionError::from)
+                        .map_err(StoreError::from)
                 })
                 .transpose()?;
             let mut value = SavedQuery {
                 text: definition.value.text,
                 revision: definition.reference.revision.clone().ok_or_else(|| {
-                    SelectionError::invalid(
+                    StoreError::selection(
                         polylogue_model::Code::Store,
                         "saved definition does not name a revision",
                     )
@@ -332,10 +332,12 @@ fn saved_queries_from(
                         keep_missing(&mut saved, saved_nodes);
                     }
                     Ok(None) => {}
-                    Err(SelectionError::Store(error))
+                    Err(error)
                         if !matches!(
                             error,
                             StoreError::NotFound(_)
+                                | StoreError::Query(_)
+                                | StoreError::Selection { .. }
                                 | StoreError::Invalid(_)
                                 | StoreError::Refused(_)
                                 | StoreError::Internal(_)
@@ -344,7 +346,7 @@ fn saved_queries_from(
                                 | StoreError::Ambiguous { .. }
                         ) =>
                     {
-                        return Err(error.into());
+                        return Err(error);
                     }
                     Err(error) => {
                         value.body = SavedQueryBody::Unavailable {
@@ -367,7 +369,7 @@ fn stored_bindings(
     authored: &Connection,
     provisional: Option<&ProvisionalQueries>,
     hash: QueryId,
-) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, SelectionError> {
+) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, StoreError> {
     let object = crate::query_objects::query_object_on(original, &hash.to_string())?
         .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));
     let Some(object) = object else {

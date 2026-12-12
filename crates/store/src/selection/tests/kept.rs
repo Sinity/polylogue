@@ -94,7 +94,7 @@ fn kept_stages_use_captured_values_after_rows_change() {
         .prepare_selection("result:snapshot", &options())
         .unwrap();
     reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
             assert!(matches!(row.identity, Some(RowIdentity::Entity { .. })));
             assert!(row.target.is_some());
             Ok(ControlFlow::Continue(()))
@@ -122,7 +122,7 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
     let mut identities = vec![];
     let mut after = None;
     reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
             assert_eq!(row.values, json!({"label":"same"}));
             assert!(row.target.is_none());
             assert!(matches!(row.identity, Some(RowIdentity::Distinct { .. })));
@@ -132,7 +132,7 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
         })
         .unwrap();
     reader
-        .visit_selection::<SelectionError>(
+        .visit_selection::<StoreError>(
             &prepared,
             after
                 .as_ref()
@@ -342,7 +342,7 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
             .unwrap();
         let mut first = None;
         reader
-            .visit_selection::<SelectionError>(&prepared, from, None, |row| {
+            .visit_selection::<StoreError>(&prepared, from, None, |row| {
                 first = Some(row.values);
                 Ok(ControlFlow::Break(()))
             })

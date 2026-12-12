@@ -929,7 +929,7 @@ fn cancellation_is_not_a_deferred_count() {
         cancellation.cancel();
         assert!(matches!(
             reader.query_count(&program),
-            Err(SelectionError::Store(crate::StoreError::ReadCancelled))
+            Err(crate::StoreError::ReadCancelled)
         ));
     });
 }

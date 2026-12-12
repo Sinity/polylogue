@@ -17,8 +17,8 @@ mod saved;
 use polylogue_model::Timestamp;
 use polylogue_model::authorship::{Authorship, Channel};
 use polylogue_model::user::{UserRequest, UserWrite};
+use polylogue_store::StoreError;
 use polylogue_store::query::{Options, Program, execute::present};
-use polylogue_store::selection::SelectionError;
 use polylogue_store::user_writes::PreparationContext;
 use polylogue_store::writer::CheckedRequest;
 use polylogue_store::{Reader, WriterSender};
@@ -57,11 +57,7 @@ pub fn options() -> Options {
 /// `text` compiled as the daemon compiles it: bound against the reader's
 /// saved definitions, then lowered, showing `fields` (the unit's default
 /// columns when empty).
-pub fn program(
-    reader: &Reader<'_>,
-    text: &str,
-    fields: &[&str],
-) -> Result<Program, SelectionError> {
+pub fn program(reader: &Reader<'_>, text: &str, fields: &[&str]) -> Result<Program, StoreError> {
     let mut options = options();
     options.fields = fields.iter().map(|field| (*field).to_owned()).collect();
     let plan = reader.prepare_query_plan(text, &options)?;

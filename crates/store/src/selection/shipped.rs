@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 type Definitions = BTreeMap<String, Vec<SavedQuery>>;
 static SHIPPED: Mutex<BTreeMap<Vec<String>, Arc<Definitions>>> = Mutex::new(BTreeMap::new());
 
-pub fn shipped_bindings(origins: &[String]) -> Result<Arc<Definitions>, SelectionError> {
+pub fn shipped_bindings(origins: &[String]) -> Result<Arc<Definitions>, StoreError> {
     let mut cache = SHIPPED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

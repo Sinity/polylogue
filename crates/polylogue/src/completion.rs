@@ -237,9 +237,7 @@ pub(crate) fn complete(
 /// The saved query `name` binds to, authored or shipped, described for
 /// completion; `None` when no saved query has the name.
 fn saved(reader: &Reader<'_>, origins: &[String], name: &str) -> Result<Option<SavedName>> {
-    let bindings = reader
-        .selection_definitions(&format!("query:{name}"), origins)
-        .map_err(|error| error.into_store_error())?;
+    let bindings = reader.selection_definitions(&format!("query:{name}"), origins)?;
     let Some(definitions) = bindings.saved.get(name) else {
         return Ok(None);
     };

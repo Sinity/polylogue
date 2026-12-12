@@ -469,7 +469,7 @@ fn fused_search_counts_and_pages_the_same_population() {
     let query = "messages where needle similar:report";
     let program = crate::query::compile(query, &options).unwrap();
     reader
-        .with_query_context(&program, Some(&near), || -> Result<_, SelectionError> {
+        .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
             let rows = pages(&reader, &program);
             assert_eq!(ids(&rows), ["test:vector", "test:strong", "test:middle"]);
             let before: Vec<_> = program
@@ -499,7 +499,7 @@ fn fused_search_counts_and_pages_the_same_population() {
     )
     .unwrap();
     reader
-        .with_query_context(&limited, Some(&near), || -> Result<_, SelectionError> {
+        .with_query_context(&limited, Some(&near), || -> Result<_, StoreError> {
             assert!(pages(&reader, &limited).is_empty());
             assert!(
                 reader
@@ -526,7 +526,7 @@ fn fused_search_counts_and_pages_the_same_population() {
     ] {
         let program = crate::query::compile(query, &options).unwrap();
         reader
-            .with_query_context(&program, Some(&near), || -> Result<_, SelectionError> {
+            .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
                 let rows = pages(&reader, &program);
                 let messages: Vec<_> = rows.iter().map(|row| &row["message"]).collect();
                 assert_eq!(messages, expected, "{query}");
@@ -1935,7 +1935,7 @@ fn a_search_stopped_inside_the_index_is_a_stopped_read() {
             (outcome, steps.load(Ordering::Relaxed))
         });
         match outcome {
-            (Err(SelectionError::Store(crate::StoreError::ReadCancelled)), _) => {}
+            (Err(crate::StoreError::ReadCancelled), _) => {}
             // The page was complete before the step was reached.
             (Ok(_), steps) if steps < stop_at => {}
             other => panic!("stopped at step {stop_at}: {other:?}"),

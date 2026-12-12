@@ -39,52 +39,20 @@ pub struct SessionField {
     pub unit: Option<&'static str>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum SelectionError {
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    #[error(transparent)]
-    Query(#[from] QueryError),
-    #[error(transparent)]
-    Language(#[from] query_language::Error),
-    #[error("{message}")]
-    Invalid {
-        kind: polylogue_model::Code,
-        message: String,
-    },
+impl From<query_language::Error> for StoreError {
+    fn from(error: query_language::Error) -> Self {
+        Self::Query(QueryError::Language {
+            diagnostic: error.to_string(),
+            error: Box::new(error),
+        })
+    }
 }
-impl SelectionError {
-    pub(crate) fn invalid(kind: polylogue_model::Code, message: impl Into<String>) -> Self {
-        Self::Invalid {
-            kind,
-            message: message.into(),
-        }
-    }
 
-    /// Preserve typed query diagnostics and Store control failures at accepting
-    /// and metadata boundaries. No string code is reclassified here.
-    pub fn into_store_error(self) -> StoreError {
-        match self {
-            Self::Store(error) => error,
-            Self::Query(error) => StoreError::Query(error),
-            Self::Language(error) => StoreError::Query(QueryError::Language {
-                diagnostic: error.to_string(),
-                error: Box::new(error),
-            }),
-            Self::Invalid { kind, message } => StoreError::Selection {
-                code: kind,
-                message,
-            },
-        }
-    }
-    /// The product failure code: the store's one mapping for a store error,
-    /// and the diagnostic's own code otherwise.
-    pub fn code(&self) -> polylogue_model::Code {
-        match self {
-            Self::Store(error) => error.code(),
-            Self::Query(error) => error.kind(),
-            Self::Language(error) => error.kind.into(),
-            Self::Invalid { kind, .. } => *kind,
+impl StoreError {
+    pub(crate) fn selection(code: polylogue_model::Code, message: impl Into<String>) -> Self {
+        Self::Selection {
+            code,
+            message: message.into(),
         }
     }
 }
@@ -104,9 +72,7 @@ pub struct PreparedSelection<'read> {
     execution_options: polylogue_model::query_objects::QueryExecutionOptions,
 }
 impl PreparedSelection<'_> {
-    pub fn query_object(
-        &self,
-    ) -> Result<polylogue_model::query_objects::QueryObject, SelectionError> {
+    pub fn query_object(&self) -> Result<polylogue_model::query_objects::QueryObject, StoreError> {
         Ok(self.plan.query_object()?)
     }
     pub fn plan(&self) -> &Plan {
@@ -126,7 +92,7 @@ impl PreparedSelection<'_> {
         &mut self,
         reader: &Reader<'_>,
         near: Option<&NearFn<'_>>,
-    ) -> Result<Option<Arc<crate::vectors::Similarity>>, SelectionError> {
+    ) -> Result<Option<Arc<crate::vectors::Similarity>>, StoreError> {
         self.program.ranking(reader, near)
     }
 
@@ -145,7 +111,7 @@ impl PreparedSelection<'_> {
 
     /// The selection is read by the reader, and in the access scope, that
     /// prepared it, and that scope still holds.
-    fn check_owner(&self, reader: &Reader<'_>) -> Result<(), SelectionError> {
+    fn check_owner(&self, reader: &Reader<'_>) -> Result<(), StoreError> {
         check_selection_owner(self.reader, &self.scope, reader)
     }
 }
@@ -177,7 +143,7 @@ impl FixedSelection<'_> {
         &self.clock
     }
 
-    fn check_owner(&self, reader: &Reader<'_>) -> Result<(), SelectionError> {
+    fn check_owner(&self, reader: &Reader<'_>) -> Result<(), StoreError> {
         check_selection_owner(self.reader, &self.scope, reader)
     }
 }
@@ -186,12 +152,12 @@ fn check_selection_owner(
     owner: usize,
     scope: &ReadScopeToken,
     reader: &Reader<'_>,
-) -> Result<(), SelectionError> {
+) -> Result<(), StoreError> {
     scope.check()?;
     if owner != std::ptr::from_ref(reader).cast::<()>() as usize
         || !scope.same(&reader.scope_token())
     {
-        return Err(SelectionError::invalid(
+        return Err(StoreError::selection(
             polylogue_model::Code::ScopeChanged,
             "selection belongs to another reader or access scope",
         ));
@@ -254,11 +220,7 @@ impl RowIdentity {
 impl Reader<'_> {
     /// Bind a query at its declared grain using this Reader's immutable definitions.
     /// Execution options and the captured clock stay outside the query's identity.
-    pub fn prepare_query_plan(
-        &self,
-        text: &str,
-        options: &Options,
-    ) -> Result<Plan, SelectionError> {
+    pub fn prepare_query_plan(&self, text: &str, options: &Options) -> Result<Plan, StoreError> {
         let conn = self.conn()?;
         let plan = prepare_query_plan_on(conn, conn, text, &options.bindings(), None);
         self.conn()?;
@@ -270,7 +232,7 @@ impl Reader<'_> {
         &'read self,
         text: &str,
         options: &Options,
-    ) -> Result<PreparedSelection<'read>, SelectionError> {
+    ) -> Result<PreparedSelection<'read>, StoreError> {
         self.with_clock(&options.clock, || {
             let plan = self.prepare_query_plan(text, options)?;
             let program = self.lower_plan(&plan, options)?;
@@ -285,7 +247,7 @@ impl Reader<'_> {
         &'read self,
         target: &str,
         options: &Options,
-    ) -> Result<PreparedSelection<'read>, SelectionError> {
+    ) -> Result<PreparedSelection<'read>, StoreError> {
         self.with_clock(&options.clock, || {
             self.prepare_selection_scoped(target, options)
         })
@@ -294,7 +256,7 @@ impl Reader<'_> {
         &'read self,
         target: &str,
         options: &Options,
-    ) -> Result<PreparedSelection<'read>, SelectionError> {
+    ) -> Result<PreparedSelection<'read>, StoreError> {
         if matches!(Reference::parse(target), Ok(Reference::Run(_))) {
             return self.prepare_query_selection(target, options);
         }
@@ -325,7 +287,7 @@ impl Reader<'_> {
                 None => false,
             };
             if !present {
-                return Err(SelectionError::invalid(
+                return Err(StoreError::selection(
                     polylogue_model::Code::NotFound,
                     "referenced source is unavailable",
                 ));
@@ -353,7 +315,7 @@ impl Reader<'_> {
         references: &[Reference],
         options: &Options,
         accepted: Option<&polylogue_model::query_objects::RerunBinding>,
-    ) -> Result<FixedSelection<'read>, SelectionError> {
+    ) -> Result<FixedSelection<'read>, StoreError> {
         let (query_id, saved_definition) = match (references.is_empty(), accepted) {
             (false, _) => (polylogue_query::plan::reference_union_id(references)?, None),
             (true, Some(accepted)) => {
@@ -401,7 +363,7 @@ impl Reader<'_> {
         references: &[Reference],
         identity: QueryId,
         clock: &query_language::time::Clock,
-    ) -> Result<FixedSelection<'read>, SelectionError> {
+    ) -> Result<FixedSelection<'read>, StoreError> {
         self.fixed_selection(references, identity, None, clock)
     }
 
@@ -411,7 +373,7 @@ impl Reader<'_> {
         query_id: QueryId,
         saved_definition: Option<ResolvedDefinition>,
         clock: &query_language::time::Clock,
-    ) -> Result<FixedSelection<'read>, SelectionError> {
+    ) -> Result<FixedSelection<'read>, StoreError> {
         let scope = self.scope_token();
         let targets = references
             .iter()
@@ -432,11 +394,11 @@ impl Reader<'_> {
 
     /// The one point where a selected reference becomes a read target: an
     /// annotation family binds its current revision, other kinds are refused.
-    fn bind_direct_reference(&self, reference: Reference) -> Result<ReadTarget, SelectionError> {
+    fn bind_direct_reference(&self, reference: Reference) -> Result<ReadTarget, StoreError> {
         let reference = match reference {
             Reference::Annotation(revision) if revision.revision.is_none() => {
                 let row = self.annotation(&revision)?.ok_or_else(|| {
-                    SelectionError::invalid(
+                    StoreError::selection(
                         polylogue_model::Code::NotFound,
                         "annotation family has no current revision",
                     )
@@ -449,7 +411,7 @@ impl Reader<'_> {
             reference => reference,
         };
         ReadTarget::try_from(reference).map_err(|error| {
-            SelectionError::invalid(polylogue_model::Code::InvalidQuery, error.to_string())
+            StoreError::selection(polylogue_model::Code::InvalidQuery, error.to_string())
         })
     }
 
@@ -459,7 +421,7 @@ impl Reader<'_> {
         program: Program,
         direct: Option<ReadTarget>,
         options: &Options,
-    ) -> Result<PreparedSelection<'read>, SelectionError> {
+    ) -> Result<PreparedSelection<'read>, StoreError> {
         let scope = self.scope_token();
         scope.check()?;
         let position = self.read_position()?;
@@ -514,7 +476,7 @@ impl Reader<'_> {
         session: &SessionId,
         fields: &[&str],
         clock: &query_language::time::Clock,
-    ) -> Result<Vec<SessionField>, SelectionError> {
+    ) -> Result<Vec<SessionField>, StoreError> {
         let options = Options {
             clock: clock.clone(),
             origins: polylogue_sources::origin::ORIGINS
@@ -564,7 +526,7 @@ impl Reader<'_> {
         } else {
             self.visit_query_values(prepared.program(), None, |value| {
                 row = Some(value);
-                Ok::<_, SelectionError>(ControlFlow::Break(()))
+                Ok::<_, StoreError>(ControlFlow::Break(()))
             })?;
         }
         let Some(row) = row else {
@@ -602,7 +564,7 @@ impl Reader<'_> {
         mut visit: impl FnMut(SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         self.in_selection_context(selection, near, || {
             use crate::read::VisitFrom;
@@ -635,7 +597,7 @@ impl Reader<'_> {
         mut visit: impl FnMut(SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         selection.check_owner(self).map_err(E::from)?;
         use crate::read::VisitFrom;
@@ -646,7 +608,7 @@ impl Reader<'_> {
                 .and_then(Value::as_u64)
                 .and_then(|index| usize::try_from(index).ok())
                 .ok_or_else(|| {
-                    E::from(SelectionError::invalid(
+                    E::from(StoreError::selection(
                         polylogue_model::Code::InvalidQuery,
                         "fixed population cursor has no row position",
                     ))
@@ -656,7 +618,7 @@ impl Reader<'_> {
                 .get(index)
                 .is_none_or(|target| target.reference().to_string() != at.row_identity)
             {
-                return Err(E::from(SelectionError::invalid(
+                return Err(E::from(StoreError::selection(
                     polylogue_model::Code::StaleCursor,
                     "fixed population cursor no longer names its row",
                 )));
@@ -677,14 +639,8 @@ impl Reader<'_> {
             positions.next()
         } {
             let target = &selection.targets[index];
-            self.check()
-                .map_err(SelectionError::from)
-                .map_err(E::from)?;
-            selection
-                .scope
-                .check()
-                .map_err(SelectionError::from)
-                .map_err(E::from)?;
+            self.check().map_err(E::from)?;
+            selection.scope.check().map_err(E::from)?;
             if visit(SelectionRow {
                 target: Some(target.clone()),
                 values: Value::Null,
@@ -707,7 +663,7 @@ impl Reader<'_> {
         &self,
         selection: &FixedSelection<'_>,
         reference: &Reference,
-    ) -> Result<bool, SelectionError> {
+    ) -> Result<bool, StoreError> {
         selection.check_owner(self)?;
         for target in &selection.targets {
             let outer = target.reference();
@@ -726,7 +682,7 @@ impl Reader<'_> {
         visit: &mut impl FnMut(SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         let _visit = VisitGuard {
             previous: selection.visiting.replace(true),
@@ -736,11 +692,7 @@ impl Reader<'_> {
         // The enclosing selection context has validated the program once.
         let program = &selection.program;
         self.visit_page(program, after, None, reverse, -1, |mut row| {
-            selection
-                .scope
-                .check()
-                .map_err(SelectionError::from)
-                .map_err(E::from)?;
+            selection.scope.check().map_err(E::from)?;
             let order = program
                 .order
                 .iter()
@@ -788,18 +740,14 @@ impl Reader<'_> {
         run: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         selection.check_owner(self).map_err(E::from)?;
         self.validate_selection(&selection.program)
             .map_err(E::from)?;
         self.with_query_context(&selection.program, near, || {
             let result = run();
-            selection
-                .scope
-                .check()
-                .map_err(SelectionError::from)
-                .map_err(E::from)?;
+            selection.scope.check().map_err(E::from)?;
             result
         })
     }
@@ -837,7 +785,7 @@ impl Reader<'_> {
         selection: &PreparedSelection<'_>,
         reference: &Reference,
         near: Option<&NearFn<'_>>,
-    ) -> Result<bool, SelectionError> {
+    ) -> Result<bool, StoreError> {
         if selection.visiting.get() {
             return self.selection_contains_scoped(selection, reference);
         }
@@ -853,16 +801,16 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         reference: &Reference,
-    ) -> Result<bool, SelectionError> {
+    ) -> Result<bool, StoreError> {
         selection.check_owner(self)?;
         if selection.program.near.is_some() && !selection.visiting.get() {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::Embed,
                 "ranked membership needs the active selection visit",
             ));
         }
         if selection.program.shape != Shape::Rows {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::InvalidQuery,
                 "grouped or summarized rows have no member records",
             ));
@@ -897,7 +845,7 @@ impl Reader<'_> {
         &self,
         outer: &Reference,
         inner: &Reference,
-    ) -> Result<bool, SelectionError> {
+    ) -> Result<bool, StoreError> {
         let mut params = vec![];
         let Some(outer) = membership(Unit::Messages, outer, &mut params)? else {
             return Ok(false);
@@ -907,7 +855,7 @@ impl Reader<'_> {
         };
         Ok(self.query(&format!("SELECT EXISTS(SELECT 1 FROM ({outer}) a JOIN ({inner}) b ON a.pk=b.pk) AS present"),&params)?.first().and_then(|row|row["present"].as_i64())==Some(1))
     }
-    pub fn validate_selection(&self, program: &Program) -> Result<(), SelectionError> {
+    pub fn validate_selection(&self, program: &Program) -> Result<(), StoreError> {
         crate::read::limit::ReadLimit::runs_program(program.ranked || program.near.is_some());
         for cutoff in &program.annotation_cutoffs {
             self.prepare_annotation_history(*cutoff)?;
@@ -925,8 +873,8 @@ impl Reader<'_> {
                 // keeps waiting for the session.
                 0 if !check.reference => {}
                 0 => {
-                    return Err(SelectionError::Invalid {
-                        kind: polylogue_model::Code::NotFound,
+                    return Err(StoreError::Selection {
+                        code: polylogue_model::Code::NotFound,
                         message: format!(
                             "no session or message has an ID starting {:?}",
                             check.word
@@ -934,10 +882,10 @@ impl Reader<'_> {
                     });
                 }
                 _ => {
-                    return Err(SelectionError::Store(StoreError::Ambiguous {
+                    return Err(StoreError::Ambiguous {
                         reference: check.word.clone(),
                         candidates: ids,
-                    }));
+                    });
                 }
             }
         }
@@ -949,7 +897,7 @@ impl Reader<'_> {
         &self,
         text: &str,
         origins: &[String],
-    ) -> Result<polylogue_query::Bindings, SelectionError> {
+    ) -> Result<polylogue_query::Bindings, StoreError> {
         let conn = self.conn()?;
         let values = prepare::named_definitions(conn, conn, text, origins, None);
         self.conn()?;
@@ -958,7 +906,7 @@ impl Reader<'_> {
 
     /// Lower a plan against the saved results it reads as this snapshot holds
     /// them: lowering checks each against the plan's bound columns.
-    pub fn lower_plan(&self, plan: &Plan, options: &Options) -> Result<Program, SelectionError> {
+    pub fn lower_plan(&self, plan: &Plan, options: &Options) -> Result<Program, StoreError> {
         let conn = self.conn()?;
         let mut options = options.clone();
         options.saved_results = saved_results_named(
@@ -1192,9 +1140,7 @@ fn reference_atom(target: &ReadTarget) -> String {
     let value = &written[kind.len() + 1..];
     format!("{kind}:{}", polylogue_query::quoted(value))
 }
-fn direct_reference(
-    query: &polylogue_query::ast::Query,
-) -> Result<Option<Reference>, SelectionError> {
+fn direct_reference(query: &polylogue_query::ast::Query) -> Result<Option<Reference>, StoreError> {
     use polylogue_query::ast::{Source, Value as Scalar};
     if !query.transforms.is_empty() || !query.attach.is_empty() {
         return Ok(None);
@@ -1215,7 +1161,7 @@ fn direct_reference(
                 | polylogue_model::ReferenceError::UnknownKind(_),
             ) => return Ok(None),
             Err(error) => {
-                return Err(SelectionError::invalid(
+                return Err(StoreError::selection(
                     polylogue_model::Code::InvalidQuery,
                     error.to_string(),
                 ));
@@ -1237,7 +1183,7 @@ fn direct_reference(
         ) =>
         {
             Reference::parse(&format!("{field}:{text}")).map_err(|error| {
-                SelectionError::invalid(polylogue_model::Code::InvalidQuery, error.to_string())
+                StoreError::selection(polylogue_model::Code::InvalidQuery, error.to_string())
             })?
         }
         _ => return Ok(None),
@@ -1335,7 +1281,7 @@ fn membership(
     unit: Unit,
     reference: &Reference,
     params: &mut Vec<SqlValue>,
-) -> Result<Option<String>, SelectionError> {
+) -> Result<Option<String>, StoreError> {
     Ok(crate::query::references::membership(
         unit,
         reference,

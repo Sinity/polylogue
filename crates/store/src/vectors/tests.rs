@@ -762,7 +762,7 @@ fn ranked_ids(f: &WriterArchive, text: &str, similarity: &Arc<Similarity>) -> Ve
     reader
         .visit_query_values(&program, Some(&near), |row| {
             ids.push(row["id"].as_str().unwrap().to_owned());
-            Ok::<_, crate::selection::SelectionError>(std::ops::ControlFlow::Continue(()))
+            Ok::<_, crate::StoreError>(std::ops::ControlFlow::Continue(()))
         })
         .unwrap();
     ids
@@ -1135,7 +1135,7 @@ fn ranked_pages(
                 .map(|key| last[key.column.as_str()].clone())
                 .collect();
             let second = reader.query_page(&program, Some(&after))?;
-            Ok::<_, crate::selection::SelectionError>((ids(&first), ids(&second)))
+            Ok::<_, crate::StoreError>((ids(&first), ids(&second)))
         })
         .unwrap();
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
@@ -1613,7 +1613,7 @@ fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
                 reader.query_page(&program, None)?;
                 let page = reader.query_page_at(&program, Some(&after), None)?;
                 assert_eq!(page.rows.len(), 7);
-                Ok::<_, crate::selection::SelectionError>(())
+                Ok::<_, crate::StoreError>(())
             })
             .unwrap();
         reader
@@ -1654,7 +1654,7 @@ fn every_row(
         .with_query_context(&program, Some(&near), || {
             reader.visit_page(&program, before, None, reverse, -1, |row| {
                 rows.push(row);
-                Ok::<_, crate::selection::SelectionError>(std::ops::ControlFlow::Continue(()))
+                Ok::<_, crate::StoreError>(std::ops::ControlFlow::Continue(()))
             })
         })
         .unwrap();

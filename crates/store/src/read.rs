@@ -1442,8 +1442,7 @@ impl Reader<'_> {
         )
             -> std::result::Result<jiff::tz::TimeZone, query_language::Error>,
         available: impl FnOnce(&query_language::cursor::CursorContext) -> bool,
-    ) -> std::result::Result<query_language::cursor::Continuation, crate::selection::SelectionError>
-    {
+    ) -> std::result::Result<query_language::cursor::Continuation, crate::StoreError> {
         let seal = query_language::cursor::CursorSeal::new(self.cursor_key()?);
         let index_instance = self.read_position()?.index_instance;
         Ok(open_cursor(

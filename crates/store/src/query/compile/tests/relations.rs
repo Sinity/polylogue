@@ -1105,7 +1105,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
         );
     }
 
-    use crate::{read::VisitFrom, selection::SelectionError};
+    use crate::{StoreError, read::VisitFrom};
     use std::ops::ControlFlow;
 
     let pool = fixture.reads().unwrap();
@@ -1117,7 +1117,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
         let mut first_position = None;
         let mut targets = Vec::new();
         reader
-            .visit_selection::<SelectionError>(&prepared, VisitFrom::First, None, |row| {
+            .visit_selection::<StoreError>(&prepared, VisitFrom::First, None, |row| {
                 targets.push(row.target.unwrap().to_string());
                 first_position = Some(row.position);
                 Ok(ControlFlow::Break(()))
@@ -1125,7 +1125,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
             .unwrap();
         assert_eq!(targets, ["session:claude-code:child"], "{query}");
         reader
-            .visit_selection::<SelectionError>(
+            .visit_selection::<StoreError>(
                 &prepared,
                 VisitFrom::After(first_position.as_ref().unwrap()),
                 None,
@@ -1173,7 +1173,7 @@ fn text_matches_read_the_input_alias_beside_order_row() {
 
 #[test]
 fn grouped_references_keep_metadata_not_row_targets() {
-    use crate::selection::{RowIdentity, SelectionError};
+    use crate::{StoreError, selection::RowIdentity};
     use std::ops::ControlFlow;
     let fixture = fixture();
     let pool = fixture.reads().unwrap();
@@ -1186,23 +1186,18 @@ fn grouped_references_keep_metadata_not_row_targets() {
         );
         let mut seen = 0;
         reader
-            .visit_selection::<SelectionError>(
-                &prepared,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    assert!(row.target.is_none(), "{text}");
-                    assert!(
-                        matches!(
-                            row.identity,
-                            Some(RowIdentity::Group { .. } | RowIdentity::Summary)
-                        ),
-                        "{text}"
-                    );
-                    seen += 1;
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
+            .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+                assert!(row.target.is_none(), "{text}");
+                assert!(
+                    matches!(
+                        row.identity,
+                        Some(RowIdentity::Group { .. } | RowIdentity::Summary)
+                    ),
+                    "{text}"
+                );
+                seen += 1;
+                Ok(ControlFlow::Continue(()))
+            })
             .unwrap();
         assert!(seen > 0);
     }

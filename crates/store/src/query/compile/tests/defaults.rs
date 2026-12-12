@@ -121,8 +121,8 @@ fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
         let short = &after.as_deref().unwrap()[1..];
         assert!(matches!(
             reader.query_page(&program, Some(short)),
-            Err(crate::selection::SelectionError::Invalid {
-                kind: polylogue_model::Code::InvalidQuery,
+            Err(crate::selection::StoreError::Selection {
+                code: polylogue_model::Code::InvalidQuery,
                 ..
             })
         ));

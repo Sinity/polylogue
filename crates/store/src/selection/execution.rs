@@ -12,26 +12,26 @@ impl PreparedSelection<'_> {
         mut query_options: QueryExecutionOptions,
         presentation: ExecutionPresentation,
         accepted_request: Option<Value>,
-    ) -> Result<ExecutionBinding, SelectionError> {
+    ) -> Result<ExecutionBinding, StoreError> {
         self.scope.check()?;
         if query_options.fields != self.execution_options.fields
             || query_options.self_session != self.execution_options.self_session
             || query_options.embeddings != self.execution_options.embeddings
         {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::InvalidQuery,
                 "execution options differ from the prepared selection",
             ));
         }
         let references = self.direct.as_ref().map(|target| vec![target.reference()]);
         if query_options.references.is_some() && query_options.references != references {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::Conflict,
                 "direct presentation differs from the accepted selection",
             ));
         }
         if self.direct.is_some() && matches!(presentation, ExecutionPresentation::Query) {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::Conflict,
                 "query execution requires query rows, not direct read presentation",
             ));
@@ -58,7 +58,7 @@ pub fn bind_execution(
     query_options: QueryExecutionOptions,
     presentation: ExecutionPresentation,
     accepted_request: Option<Value>,
-) -> Result<ExecutionBinding, SelectionError> {
+) -> Result<ExecutionBinding, StoreError> {
     let object = plan.query_object()?;
     let definitions = plan
         .definitions()
@@ -69,7 +69,7 @@ pub fn bind_execution(
                 .iter()
                 .find(|saved| saved.query_id == definition.query_id)
                 .ok_or_else(|| {
-                    SelectionError::invalid(
+                    StoreError::selection(
                         polylogue_model::Code::Internal,
                         "bound definition has no saved body",
                     )
@@ -82,7 +82,7 @@ pub fn bind_execution(
                 ast: saved.query.clone(),
             })
         })
-        .collect::<Result<Vec<_>, SelectionError>>()?;
+        .collect::<Result<Vec<_>, StoreError>>()?;
     let mut versions = context.versions.clone();
     if let Some(identity) = &query_options.ranking_identity {
         versions.insert(

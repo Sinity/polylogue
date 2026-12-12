@@ -95,7 +95,7 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
     let mut refs = vec![];
     let mut after = None;
     reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
             refs.push(row.target.unwrap().to_string());
             after = Some(row.position);
             Ok(ControlFlow::Break(()))
@@ -103,7 +103,7 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
         .unwrap();
     assert_eq!(refs, ["session:test:three"]);
     reader
-        .visit_selection::<SelectionError>(
+        .visit_selection::<StoreError>(
             &prepared,
             after
                 .as_ref()
@@ -127,7 +127,7 @@ pub(super) fn all_rows(
 ) -> Vec<SelectionRow> {
     let mut rows = Vec::new();
     reader
-        .visit_selection::<SelectionError>(selection, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, None, |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })
@@ -457,15 +457,10 @@ fn model_authored_user_task_does_not_answer_a_turn() {
         let mut rows = vec![];
         let selection = reader.prepare_selection("turns", &options).unwrap();
         reader
-            .visit_selection::<SelectionError>(
-                &selection,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    rows.push(row.values);
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
+            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::First, None, |row| {
+                rows.push(row.values);
+                Ok(ControlFlow::Continue(()))
+            })
             .unwrap();
         rows
     };
@@ -637,16 +632,11 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
     for selection in [&opaque, &quoted, &explicit] {
         let mut found = Vec::new();
         reader
-            .visit_selection::<SelectionError>(
-                selection,
-                crate::read::VisitFrom::First,
-                None,
-                |row| {
-                    assert_eq!(row.values["id"], opaque_id);
-                    found.push(row.target.unwrap().reference());
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
+            .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, None, |row| {
+                assert_eq!(row.values["id"], opaque_id);
+                found.push(row.target.unwrap().reference());
+                Ok(ControlFlow::Continue(()))
+            })
             .unwrap();
         assert_eq!(found.as_slice(), std::slice::from_ref(&reference));
     }
@@ -733,7 +723,7 @@ fn direct_authored_reference_uses_family_revision_membership() {
     assert_eq!(selected, [reference]);
     let missing = format!("annotation:{first}@{second}");
     assert!(
-        matches!(reader.prepare_selection(&missing, &options()), Err(SelectionError::Invalid { kind, .. }) if kind == polylogue_model::Code::NotFound)
+        matches!(reader.prepare_selection(&missing, &options()), Err(StoreError::Selection { code, .. }) if code == polylogue_model::Code::NotFound)
     );
     let wrong_family = reader
         .prepare_query_selection(&missing, &options())
@@ -1127,7 +1117,7 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
             .unwrap();
         let mut rows = Vec::new();
         reader
-            .visit_fixed_selection::<SelectionError>(&selected, VisitFrom::First, |row| {
+            .visit_fixed_selection::<StoreError>(&selected, VisitFrom::First, |row| {
                 rows.push(row);
                 Ok(ControlFlow::Continue(()))
             })
@@ -1141,7 +1131,7 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
         if let Some(first) = rows.first() {
             let mut later = Vec::new();
             reader
-                .visit_fixed_selection::<SelectionError>(
+                .visit_fixed_selection::<StoreError>(
                     &selected,
                     VisitFrom::After(&first.position),
                     |row| {
@@ -1155,7 +1145,7 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
         if let Some(last) = rows.last() {
             let mut earlier = Vec::new();
             reader
-                .visit_fixed_selection::<SelectionError>(
+                .visit_fixed_selection::<StoreError>(
                     &selected,
                     VisitFrom::Before(&last.position),
                     |row| {
@@ -1206,7 +1196,7 @@ fn fixed_reference_union_has_the_query_identity_without_parsing_the_list() {
     assert_eq!(fixed.query_id(), legacy.query_id());
     let mut visited = Vec::new();
     reader
-        .visit_fixed_selection::<SelectionError>(&fixed, crate::read::VisitFrom::Last, |row| {
+        .visit_fixed_selection::<StoreError>(&fixed, crate::read::VisitFrom::Last, |row| {
             visited.push(row.target.unwrap().reference());
             Ok(ControlFlow::Continue(()))
         })

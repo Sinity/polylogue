@@ -61,7 +61,7 @@ fn page_steps(text: &str, sessions: usize, embeddings: bool) -> (u64, u64, u64) 
             i64::try_from(program.page_size + 1).unwrap(),
             |_| {
                 rows += 1;
-                Ok::<_, SelectionError>(ControlFlow::Continue(()))
+                Ok::<_, StoreError>(ControlFlow::Continue(()))
             },
         )
         .unwrap();

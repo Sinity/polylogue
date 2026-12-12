@@ -4,7 +4,7 @@ use super::{ColKind, Program};
 use crate::ResultExt as _;
 use crate::search::{HitScope, SearchDriver, SnippetIndex, SnippetQuery};
 use crate::selection::{sql_value, values};
-use crate::{Reader, SqlValue, selection::SelectionError};
+use crate::{Reader, SqlValue, StoreError};
 use serde_json::Value;
 
 /// One transfer page, prepared independently of its population count.
@@ -31,7 +31,7 @@ impl Program {
         &mut self,
         reader: &Reader<'_>,
         near: Option<&crate::selection::NearFn<'_>>,
-    ) -> Result<Option<std::sync::Arc<crate::vectors::Similarity>>, SelectionError> {
+    ) -> Result<Option<std::sync::Arc<crate::vectors::Similarity>>, StoreError> {
         let Some(request) = &self.near else {
             return Ok(None);
         };
@@ -54,7 +54,7 @@ impl Program {
                 if matches!(reason, polylogue_model::Reason::EmbeddingsOff {})
                     && !request.text_ranked
                 {
-                    return Err(crate::StoreError::Refused(reason).into());
+                    return Err(crate::StoreError::Refused(reason));
                 }
                 let order = if request.text_ranked {
                     "rows are ranked by text relevance alone"
@@ -66,7 +66,7 @@ impl Program {
                     crate::vectors::Similarity::unknown(),
                 )))
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 }
@@ -80,17 +80,14 @@ impl Reader<'_> {
         run: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         self.with_clock(&program.clock, || {
             if let Some(request) = &program.near {
                 let near = near.ok_or_else(|| {
-                    E::from(SelectionError::from(crate::StoreError::from(
-                        polylogue_model::Reason::EmbeddingsOff {},
-                    )))
+                    E::from(StoreError::from(polylogue_model::Reason::EmbeddingsOff {}))
                 })?;
-                let similarity =
-                    near(&request.text).map_err(|error| E::from(SelectionError::from(error)))?;
+                let similarity = near(&request.text).map_err(E::from)?;
                 crate::read::limit::ReadLimit::set_stage("similarity");
                 let params = crate::selection::values(&program.params);
                 // A selection larger than its best texts are likely to
@@ -107,7 +104,7 @@ impl Reader<'_> {
                                 ),
                                 &params,
                             )
-                            .map_err(|error| E::from(SelectionError::from(error)))?
+                            .map_err(E::from)?
                             .first()
                             .map(|_| plan),
                         None => None,
@@ -117,12 +114,12 @@ impl Reader<'_> {
                 let driven = match best_texts {
                     Some(plan) => self
                         .prepare_best_texts(&similarity, &plan.selected_texts, &params)
-                        .map_err(|error| E::from(SelectionError::from(error)))?,
+                        .map_err(E::from)?,
                     None => false,
                 };
                 if !driven {
                     self.rank_selection(&similarity, &program.statements.members(true), &params)
-                        .map_err(|error| E::from(SelectionError::from(error)))?;
+                        .map_err(E::from)?;
                 }
                 self.with_similarity(similarity, run)
             } else {
@@ -139,17 +136,17 @@ impl Reader<'_> {
         mut visit: impl FnMut(Value) -> Result<std::ops::ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         self.validate_selection(program).map_err(E::from)?;
         let scope = self.scope_token();
         self.with_query_context(program, near, || {
             self.visit_page(program, None, None, false, -1, |mut row| {
-                scope.check().map_err(SelectionError::from)?;
+                scope.check()?;
                 present(program, &mut row)?;
                 visit(row)
             })?;
-            scope.check().map_err(SelectionError::from).map_err(E::from)
+            scope.check().map_err(E::from)
         })
     }
 
@@ -157,7 +154,7 @@ impl Reader<'_> {
         &self,
         program: &Program,
         after: Option<&[Value]>,
-    ) -> Result<QueryPage, SelectionError> {
+    ) -> Result<QueryPage, StoreError> {
         self.query_page_at(program, after, None)
     }
 
@@ -169,10 +166,10 @@ impl Reader<'_> {
         program: &Program,
         after: Option<&[Value]>,
         served: Option<u64>,
-    ) -> Result<QueryPage, SelectionError> {
+    ) -> Result<QueryPage, StoreError> {
         self.validate_selection(program)?;
         if program.page_size == 0 {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::BadRequest,
                 "page size must be positive",
             ));
@@ -188,7 +185,7 @@ impl Reader<'_> {
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
                     rows.push(row);
-                    Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
+                    Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
                 },
             )?;
             let more = rows.len() as u64 > program.page_size;
@@ -203,10 +200,10 @@ impl Reader<'_> {
         &self,
         program: &Program,
         before: &[Value],
-    ) -> Result<QueryPage, SelectionError> {
+    ) -> Result<QueryPage, StoreError> {
         self.validate_selection(program)?;
         if program.page_size == 0 {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::BadRequest,
                 "page size must be positive",
             ));
@@ -222,7 +219,7 @@ impl Reader<'_> {
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
                     rows.push(row);
-                    Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
+                    Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
                 },
             )?;
             let more = rows.len() as u64 > program.page_size;
@@ -235,14 +232,14 @@ impl Reader<'_> {
 
     /// Reuse the exact count for the same query and source revisions.
     /// Called after all page presentation, under the request's original bound.
-    pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
+    pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, StoreError> {
         let count = || self.count_at_position(program);
         let result = match self.limit() {
             Some(limit) => limit.scope(count),
             None => count(),
         };
         match result {
-            Err(SelectionError::Store(crate::StoreError::ReadDeadlineExceeded)) => {
+            Err(crate::StoreError::ReadDeadlineExceeded) => {
                 self.scope_token().check()?;
                 if let Some(limit) = self.limit() {
                     limit.cancellation.check()?;
@@ -261,7 +258,7 @@ impl Reader<'_> {
     /// already known, from a listing that counted it; `None` when counting
     /// would mean running the count. A reader that only states the count
     /// asks here and says unknown otherwise.
-    pub fn counted_query(&self, program: &Program) -> Result<Option<u64>, SelectionError> {
+    pub fn counted_query(&self, program: &Program) -> Result<Option<u64>, StoreError> {
         let (key, _) = self.count_key(program)?;
         Ok(self
             .count_cache()
@@ -275,7 +272,7 @@ impl Reader<'_> {
 
     /// What identifies a count: the statement, its values, and everything
     /// it reads. The statement is returned with it.
-    fn count_key(&self, program: &Program) -> Result<(blake3::Hash, String), SelectionError> {
+    fn count_key(&self, program: &Program) -> Result<(blake3::Hash, String), StoreError> {
         let mut position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
         // The compiler qualifies every reference to the query archive.
@@ -307,7 +304,7 @@ impl Reader<'_> {
         Ok((key, sql))
     }
 
-    fn count_at_position(&self, program: &Program) -> Result<(u64, u64), SelectionError> {
+    fn count_at_position(&self, program: &Program) -> Result<(u64, u64), StoreError> {
         let (key, sql) = self.count_key(program)?;
         if let Some((_, count)) = self
             .count_cache()
@@ -353,13 +350,13 @@ impl Reader<'_> {
         mut visit: impl FnMut(Value) -> Result<std::ops::ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
-        E: From<SelectionError>,
+        E: From<StoreError>,
     {
         // The statement numbers its parameters: the program's, one per
         // order key, then the limit. A position of another length would put
         // the limit in a key's place.
         if after.is_some_and(|after| after.len() != program.order.len()) {
-            return Err(E::from(SelectionError::invalid(
+            return Err(E::from(StoreError::selection(
                 polylogue_model::Code::InvalidQuery,
                 "selection order position has the wrong arity",
             )));
@@ -433,7 +430,6 @@ impl Reader<'_> {
                         &search.expression,
                         scope.recent.is_some() && !reverse && limit > 0,
                     )
-                    .map_err(SelectionError::from)
                     .map_err(E::from)?
                 } else {
                     SearchDriver::Index
@@ -539,7 +535,7 @@ impl Reader<'_> {
                             .map(|key| sql_value(&order[&key.column])),
                     );
                     let row = self.query(&row_at, &row_params)?.pop().ok_or_else(|| {
-                        StreamError::Selection(SelectionError::invalid(
+                        StreamError::Selection(StoreError::selection(
                             polylogue_model::Code::StaleCursor,
                             "the selected row position is unavailable",
                         ))
@@ -563,7 +559,7 @@ impl Reader<'_> {
         search: &super::compile::TextSearch,
         after: Option<&[Value]>,
         limit: i64,
-    ) -> Result<Vec<Value>, SelectionError> {
+    ) -> Result<Vec<Value>, StoreError> {
         let recent = search
             .scope
             .as_ref()
@@ -642,7 +638,7 @@ impl Reader<'_> {
         search: &super::compile::TextSearch,
         after: Option<&[Value]>,
         limit: i64,
-    ) -> Result<Vec<Value>, SelectionError> {
+    ) -> Result<Vec<Value>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -710,7 +706,7 @@ impl Reader<'_> {
         plan: &super::compile::SimilarSearch,
         after: Option<&[Value]>,
         limit: i64,
-    ) -> Result<Option<Vec<Value>>, SelectionError> {
+    ) -> Result<Option<Vec<Value>>, StoreError> {
         let Some(similarity) = crate::sql_functions::current_similarity() else {
             return Ok(None);
         };
@@ -795,7 +791,7 @@ impl Reader<'_> {
         plan: &super::compile::SimilarSearch,
         after: Option<&[Value]>,
         limit: i64,
-    ) -> Result<Vec<Value>, SelectionError> {
+    ) -> Result<Vec<Value>, StoreError> {
         // Their rank is unknown, so they are ordered by the terms after it,
         // which lead with the time: the time index pages them.
         let skip = program
@@ -840,7 +836,7 @@ impl Reader<'_> {
             return Ok(());
         }
         let missing = |what: &str| {
-            StreamError::Selection(SelectionError::invalid(
+            StreamError::Selection(StoreError::selection(
                 polylogue_model::Code::Store,
                 format!("a selected row has no {what}"),
             ))
@@ -880,13 +876,13 @@ impl Reader<'_> {
     }
 
     /// Every row of the answer in order, before presentation.
-    pub fn query_rows(&self, program: &Program) -> Result<Vec<Value>, SelectionError> {
+    pub fn query_rows(&self, program: &Program) -> Result<Vec<Value>, StoreError> {
         self.validate_selection(program)?;
         let mut rows = Vec::new();
         self.with_clock(&program.clock, || {
             self.visit_page(program, None, None, false, -1, |row| {
                 rows.push(row);
-                Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
             })
         })?;
         Ok(rows)
@@ -897,13 +893,13 @@ impl Reader<'_> {
         &self,
         program: &Program,
         references: &[polylogue_model::Reference],
-    ) -> Result<Vec<Value>, SelectionError> {
+    ) -> Result<Vec<Value>, StoreError> {
         self.check()?;
         let hydrate = program
             .statements
             .hydrate(program.params.len())
             .ok_or_else(|| {
-                SelectionError::invalid(
+                StoreError::selection(
                     polylogue_model::Code::Internal,
                     "a derived relation cannot hydrate native rows",
                 )
@@ -916,14 +912,14 @@ impl Reader<'_> {
                 format!("?{}", params.len())
             })
             .ok_or_else(|| {
-                SelectionError::invalid(
+                StoreError::selection(
                     polylogue_model::Code::BadRequest,
                     "reference has no identity in the saved result's unit",
                 )
             })?;
             let rows = self.query(&format!("SELECT pk AS _pk FROM ({sql})"), &params)?;
             let [key] = rows.as_slice() else {
-                return Err(SelectionError::invalid(
+                return Err(StoreError::selection(
                     polylogue_model::Code::Conflict,
                     "a saved result's reference no longer names one row",
                 ));
@@ -934,7 +930,7 @@ impl Reader<'_> {
         match self.with_clock(&program.clock, || {
             self.visit_hydrated(program, &hydrate, keys, &mut |row| {
                 rows.push(row);
-                Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
             })
         }) {
             Ok(()) | Err(StreamError::Stop) => {}
@@ -947,7 +943,7 @@ impl Reader<'_> {
         &self,
         program: &Program,
         population: QueryPopulation,
-    ) -> Result<Vec<i64>, SelectionError> {
+    ) -> Result<Vec<i64>, StoreError> {
         self.validate_selection(program)?;
         let sql = match population {
             QueryPopulation::Answer => program.statements.members(program.counts_near),
@@ -956,7 +952,7 @@ impl Reader<'_> {
                 program
                     .measure
                     .as_ref()
-                    .ok_or_else(|| SelectionError::invalid(
+                    .ok_or_else(|| StoreError::selection(
                         polylogue_model::Code::BadRequest,
                         "query has no measure selection"
                     ))?
@@ -966,7 +962,7 @@ impl Reader<'_> {
                 .measure
                 .as_ref()
                 .ok_or_else(|| {
-                    SelectionError::invalid(
+                    StoreError::selection(
                         polylogue_model::Code::BadRequest,
                         "query has no measure population",
                     )
@@ -980,7 +976,7 @@ impl Reader<'_> {
                 if let Some(key) = row["_pk"].as_i64() {
                     keys.push(key);
                 }
-                Ok::<(), SelectionError>(())
+                Ok::<(), StoreError>(())
             })
         })?;
         Ok(keys)
@@ -993,7 +989,7 @@ pub fn snippets(
     reader: &Reader<'_>,
     program: &Program,
     rows: &mut [Value],
-) -> Result<(), SelectionError> {
+) -> Result<(), StoreError> {
     let queries = [SnippetIndex::Prose, SnippetIndex::Output]
         .into_iter()
         .filter(|&index| {
@@ -1064,7 +1060,7 @@ pub fn attach(
     reader: &Reader<'_>,
     program: &Program,
     rows: &mut [Value],
-) -> Result<(), SelectionError> {
+) -> Result<(), StoreError> {
     if program.attach.is_empty() {
         return Ok(());
     }
@@ -1094,7 +1090,7 @@ pub fn attach(
                 if let Some(parent) = parent {
                     children.entry(parent).or_default().push(child);
                 }
-                Ok::<_, SelectionError>(())
+                Ok::<_, StoreError>(())
             })?;
             for row in rows.iter_mut() {
                 let Some(pk) = row["_pk"].as_i64() else {
@@ -1108,7 +1104,7 @@ pub fn attach(
 }
 
 /// Shape declared output columns and keep generated snippets.
-pub fn present(program: &Program, row: &mut Value) -> Result<(), SelectionError> {
+pub fn present(program: &Program, row: &mut Value) -> Result<(), StoreError> {
     let mut output = serde_json::Map::new();
     for col in &program.columns {
         let mut value = row[program.column_slot(&col.name)].clone();
@@ -1137,15 +1133,12 @@ pub fn shape_value(
     kind: ColKind,
     zone: &jiff::tz::TimeZone,
     v: &mut Value,
-) -> Result<(), SelectionError> {
+) -> Result<(), StoreError> {
     match kind {
         ColKind::Json => {
             if let Some(text) = v.as_str() {
                 *v = serde_json::from_str(text).map_err(|_| {
-                    SelectionError::invalid(
-                        polylogue_model::Code::Store,
-                        "invalid stored JSON value",
-                    )
+                    StoreError::selection(polylogue_model::Code::Store, "invalid stored JSON value")
                 })?;
             }
         }
@@ -1155,7 +1148,7 @@ pub fn shape_value(
             }
             let selection: Value = if let Some(text) = v.as_str() {
                 serde_json::from_str(text).map_err(|e| {
-                    SelectionError::invalid(
+                    StoreError::selection(
                         polylogue_model::Code::Store,
                         format!("invalid stored selection: {e}"),
                     )
@@ -1171,7 +1164,7 @@ pub fn shape_value(
                 ids.iter()
                     .all(|id| id.as_str().is_some_and(|id| !id.is_empty()))
             }) {
-                return Err(SelectionError::invalid(
+                return Err(StoreError::selection(
                     polylogue_model::Code::Store,
                     "a stored selection must be an array of IDs",
                 ));
@@ -1181,7 +1174,7 @@ pub fn shape_value(
         ColKind::Time => {
             if let Some(ms) = v.as_i64() {
                 let time = polylogue_model::Timestamp::from_unix_ms(ms).ok_or_else(|| {
-                    SelectionError::invalid(polylogue_model::Code::Store, "invalid stored time")
+                    StoreError::selection(polylogue_model::Code::Store, "invalid stored time")
                 })?;
                 *v = Value::String(polylogue_model::rfc3339_in(time, zone));
             }
@@ -1196,7 +1189,7 @@ pub fn shape_value(
             if let Some(nusd) = v.as_i64() {
                 *v = Value::Number(polylogue_model::money::usd_number(nusd));
             } else if !v.is_null() {
-                return Err(SelectionError::invalid(
+                return Err(StoreError::selection(
                     polylogue_model::Code::Store,
                     "a money value must be integer nano-USD",
                 ));
@@ -1227,15 +1220,15 @@ pub fn why(
     reader: &Reader<'_>,
     program: &Program,
     params: &[SqlValue],
-) -> Result<Vec<Explanation>, SelectionError> {
+) -> Result<Vec<Explanation>, StoreError> {
     reader.with_clock(&program.clock, || {
-        let count = |sql: &str| -> Result<Option<u64>, SelectionError> {
+        let count = |sql: &str| -> Result<Option<u64>, StoreError> {
             let counted = (|| {
                 let rows = reader.query(sql, params)?;
                 rows.first()
                     .and_then(|row| row["count(*)"].as_u64())
                     .ok_or_else(|| {
-                        SelectionError::invalid(
+                        StoreError::selection(
                             polylogue_model::Code::Internal,
                             "an explanation count returned no count",
                         )
@@ -1243,7 +1236,7 @@ pub fn why(
             })();
             match counted {
                 Ok(count) => Ok(Some(count)),
-                Err(SelectionError::Store(crate::StoreError::ReadDeadlineExceeded)) => {
+                Err(crate::StoreError::ReadDeadlineExceeded) => {
                     reader.scope_token().check()?;
                     if let Some(limit) = reader.limit() {
                         limit.cancellation.check()?;
@@ -1310,12 +1303,12 @@ fn flow<E>(visited: Result<std::ops::ControlFlow<()>, E>) -> Result<(), StreamEr
 
 enum StreamError<E> {
     Consumer(E),
-    Selection(SelectionError),
+    Selection(StoreError),
     Stop,
 }
 impl<E> From<crate::StoreError> for StreamError<E> {
     fn from(error: crate::StoreError) -> Self {
-        Self::Selection(error.into())
+        Self::Selection(error)
     }
 }
 
@@ -1325,7 +1318,7 @@ pub fn options_snapshot(
     options: &super::Options,
     why: bool,
     ranking_identity: Option<String>,
-) -> Result<polylogue_model::query_objects::QueryExecutionOptions, SelectionError> {
+) -> Result<polylogue_model::query_objects::QueryExecutionOptions, StoreError> {
     Ok(polylogue_model::query_objects::QueryExecutionOptions {
         fields: options.fields.clone(),
         self_session: options
@@ -1334,7 +1327,7 @@ pub fn options_snapshot(
             .map(polylogue_model::SessionId::parse)
             .transpose()
             .map_err(|error| {
-                SelectionError::invalid(polylogue_model::Code::BadRequest, error.to_string())
+                StoreError::selection(polylogue_model::Code::BadRequest, error.to_string())
             })?,
         here: options.here.clone(),
         seen_marks_of: options.seen_marks_of.clone(),
@@ -1376,13 +1369,13 @@ pub fn prepare_measure(
     paging: Option<crate::measure::Paging>,
     options: &str,
     page_size: Option<u64>,
-) -> Result<(), SelectionError> {
+) -> Result<(), StoreError> {
     let Some(measure) = &program.measure else {
         return Ok(());
     };
     // A measured selection is a derived relation: its sessions in order.
     let super::compile::Statements::Derived(derived) = &mut program.statements else {
-        return Err(SelectionError::invalid(
+        return Err(StoreError::selection(
             polylogue_model::Code::BadRequest,
             "a measured query reads a derived relation",
         ));

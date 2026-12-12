@@ -9,16 +9,16 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         at: &OrderPosition,
-    ) -> Result<Option<Vec<serde_json::Value>>, SelectionError> {
+    ) -> Result<Option<Vec<serde_json::Value>>, StoreError> {
         let program = &selection.program;
         if program.order.is_empty() {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::StaleCursor,
                 "the selected row is no longer available; run the query again without its cursor",
             ));
         }
         if at.values.len() != program.order.len() {
-            return Err(SelectionError::invalid(
+            return Err(StoreError::selection(
                 polylogue_model::Code::InvalidQuery,
                 "selection order position has the wrong arity",
             ));
@@ -46,7 +46,7 @@ impl Reader<'_> {
                     .map(|key| row[&key.column].clone())
                     .collect(),
             );
-            Ok::<_, SelectionError>(())
+            Ok::<_, StoreError>(())
         })?;
         Ok(found)
     }

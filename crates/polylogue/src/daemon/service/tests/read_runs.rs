@@ -61,7 +61,7 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
         Author,
         authorship::{Authorship, Channel},
     };
-    use polylogue_store::{read::limit::ReadLimit, selection::SelectionError};
+    use polylogue_store::{StoreError, read::limit::ReadLimit};
     use std::time::{Duration, Instant};
 
     let mut d = test_daemon::start("waiting on query history");
@@ -84,7 +84,7 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
         let reader = daemon.reads.reader().unwrap();
         let mut count = 0;
         reader
-            .visit_query_values::<SelectionError>(&program, None, |_| {
+            .visit_query_values::<StoreError>(&program, None, |_| {
                 count += 1;
                 Ok(std::ops::ControlFlow::Continue(()))
             })
