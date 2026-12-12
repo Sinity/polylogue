@@ -4,13 +4,15 @@
 // a background tab, drafts the turn or sends it, and reports what happened.
 // Replies come back through regular capture.
 
-import { attachmentInPage, chatActionInPage, failureOutcome, submitInPage } from "../actions/chatgpt.js";
+import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, submitInPage } from "../actions/chatgpt.js";
 import { decode, encode } from "./base64.js";
+import { chatTurnDigest, submissionObservation } from "./capture.js";
 import { ProviderScheduler } from "./provider.js";
-import { askPage, loaded } from "./tabs.js";
+import { askPage, loaded, providerOf } from "./tabs.js";
 
 const CHUNK_BYTES = 256 * 1024;
 const RENEW_MS = 60_000;
+const CONFIRM_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** Where an action's turn is written. */
 export function actionUrl(action) {
@@ -23,10 +25,11 @@ export function actionUrl(action) {
 }
 
 export class ChatActions {
-  constructor({ chrome, host, instance, baseline, capture, scheduler = new ProviderScheduler(), log = () => {} }) {
+  constructor({ chrome, host, instance, outbox, baseline, capture, scheduler = new ProviderScheduler(), log = () => {} }) {
     this.chrome = chrome;
     this.host = host;
     this.instance = instance;
+    this.outbox = outbox;
     this.capture = capture;
     this.baseline = baseline;
     this.scheduler = scheduler;
@@ -40,6 +43,9 @@ export class ChatActions {
       this.running = (async () => {
         try {
           const by = await this.instance();
+          for (const submission of await this.outbox.submissions()) {
+            await this.confirm(submission, by).catch((error) => this.log(`Chat confirmation ${submission.id}: ${error.message}`));
+          }
           const { action, grant } = await this.host.call("internal chat claim", { by });
           if (grant?.kind === "prepare" && grant.claim?.by === by && grant.claim.generation
             && action?.status === "claimed" && action.claimed_by === by) await this.run(action, grant.claim);
@@ -82,11 +88,40 @@ export class ChatActions {
     }
   }
 
+  // A queued recipe is not proof of dispatch. Only the matching document
+  // can supply the turn, which must then be read back through the provider.
+  async confirm(submission, by) {
+    const { id, claim, binding, observation, expires } = submission;
+    const tab = await this.chrome.tabs.get(binding.tab).catch(() => null);
+    if (providerOf(tab?.url) !== "chatgpt" || claim.by !== by || Date.now() >= expires) {
+      await this.outbox.finishSubmission(observation);
+      return false;
+    }
+    if (!submission.witness) {
+      const target = { tabId: binding.tab, documentIds: [binding.document] };
+      const { result: witness } = await this.inPage(target, observeInPage, [id, claim.generation]);
+      // A prepared document may still be entering the original click RPC.
+      if (witness === undefined) return false;
+      if (!witness?.conversation || !witness.turn || !Number.isFinite(witness.clickedAt)
+        || (submission.conversation && submission.conversation !== witness.conversation)) {
+        await this.outbox.finishSubmission(observation);
+        return false;
+      }
+      submission = { ...submission, witness };
+      await this.outbox.trackSubmission(submission);
+    }
+    const { conversation, turn, url, clickedAt } = submission.witness;
+    const captured = await this.capture(binding.tab, { ...submission, conversation, turn, clickedAt,
+      evidence: { ...submission.evidence, url } });
+    return captured?.reported && captured.conversation === conversation && captured.confirmedTurn === turn;
+  }
+
   async run(action, claim) {
     const report = (update) => this.host.call("internal chat report", { id: action.id, claim, update });
     const runId = claim.generation;
     let target;
     let attempted = false;
+    let tracked = false;
     let lost = false;
     let renewal;
     const renew = () => {
@@ -125,27 +160,29 @@ export class ChatActions {
       if (lost) throw new Error("chat claim lost");
       if (await this.scope(tab.id, action.id, runId, true) !== scope) throw new Error("provider scope changed");
       const binding = { tab: tab.id, document: initial.documentId, scope };
-      // No retry, even if the connection dies while the writer is committing.
-      attempted = true;
-      const { grant, action: current } = await report({ outcome: "begin_submit", binding });
-      if (grant?.kind !== "submit" || grant.claim?.by !== claim.by || grant.claim.generation !== runId
-        || current?.id !== action.id || current.status !== "claimed" || current.claimed_by !== claim.by
-        || grant.binding?.tab !== tab.id
-        || grant.binding.document !== initial.documentId || grant.binding.scope !== scope) {
-        throw new Error("no fresh submit grant");
-      }
-      const { result: clicked } = await this.inPage(target, submitInPage, [action.id, runId, baseline]);
-      if (!clicked?.conversation || (action.conversation && action.conversation !== clicked.conversation)
-        || (action.conversation && !baseline && !clicked.turn)) throw new Error("unverified conversation after submit");
-      const captured = await this.capture(tab.id, {
-        id: action.id, claim, binding, conversation: clicked.conversation, turn: clicked.turn, text: action.text,
-        project: result.project || baseline?.project, baseline, previous: clicked.previous,
-        evidence: { url: clicked.url, model: action.model, effort: action.effort, attachment_count: action.attachments?.length || 0,
+      const submission = { id: action.id, claim, binding, observation: submissionObservation(claim), expires: Date.now() + CONFIRM_WINDOW_MS,
+        conversation: action.conversation ?? null, newConversation: !action.conversation, textDigest: await chatTurnDigest(action.text),
+        project: result.project, baseline: baseline && { scope: baseline.scope, project: baseline.project },
+        evidence: { model: action.model, effort: action.effort, attachment_count: action.attachments?.length || 0,
           baseline_complete: !action.conversation || Boolean(baseline) },
-      });
-      // The outbox owns submission evidence until the writer accepts it.
-      if (!captured?.reported || captured.conversation !== clicked.conversation
-        || !captured.confirmedTurn || (clicked.turn && captured.confirmedTurn !== clicked.turn)) {
+      };
+      const dispatch = await this.scheduler.run("chatgpt", async () => {
+        // No retry, even if the connection dies while the writer is committing.
+        attempted = true;
+        const { grant, action: current } = await report({ outcome: "begin_submit", binding });
+        if (grant?.kind !== "submit" || grant.claim?.by !== claim.by || grant.claim.generation !== runId
+          || current?.id !== action.id || current.status !== "claimed" || current.claimed_by !== claim.by
+          || grant.binding?.tab !== tab.id
+          || grant.binding.document !== initial.documentId || grant.binding.scope !== scope) {
+          throw new Error("no fresh submit grant");
+        }
+        await this.outbox.trackSubmission(submission);
+        tracked = true;
+        const { result } = await this.inPage(target, submitInPage, [action.id, runId, baseline, scope]);
+        return result;
+      }, { priority: -1, owner: tab.id });
+      if (dispatch?.status !== 200) throw new Error(dispatch?.error || "unverified chat dispatch");
+      if (!await this.confirm(submission, claim.by)) {
         throw new Error("the submitted turn has no acknowledged capture");
       }
       await this.chrome.tabs.remove(tab.id).catch(() => undefined);
@@ -158,7 +195,7 @@ export class ChatActions {
       this.log(`Chat action ${action.id} ended: ${update.detail}`);
     } finally {
       clearInterval(timer);
-      if (target) await this.inPage(target, attachmentInPage, [action.id, runId, "discard"]).catch(() => undefined);
+      if (target && !tracked) await this.inPage(target, attachmentInPage, [action.id, runId, "discard"]).catch(() => undefined);
     }
   }
 }

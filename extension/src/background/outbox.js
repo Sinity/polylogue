@@ -10,6 +10,7 @@ const DATABASE = "polylogue";
 const STORE = "outbox";
 const ACCEPTED = "accepted";
 const REFUSED = "refused";
+const SUBMISSIONS = "submissions";
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -26,7 +27,7 @@ export class Outbox {
 
   database() {
     if (!this.opening) {
-      const request = this.indexedDB.open(DATABASE, 4);
+      const request = this.indexedDB.open(DATABASE, 5);
       request.onupgradeneeded = (event) => {
         const db = request.result;
         for (const name of [STORE, REFUSED]) {
@@ -35,7 +36,8 @@ export class Outbox {
         if (event.oldVersion < 3) {
           db.createObjectStore(ACCEPTED, { keyPath: "id" }).createIndex("conversation", ["provider", "conversation"]);
         }
-        request.transaction.objectStore(ACCEPTED).createIndex("confirmation", "confirmation.request");
+        if (event.oldVersion < 4) request.transaction.objectStore(ACCEPTED).createIndex("confirmation", "confirmation.request");
+        db.createObjectStore(SUBMISSIONS, { keyPath: "observation" });
         // A pre-receipt item may already have been acknowledged. Retain its
         // exact bytes for export rather than inventing a new observation.
         if (event.oldVersion && event.oldVersion < 3) {
@@ -60,7 +62,7 @@ export class Outbox {
   /** Runs `work` on the stores in one transaction and waits for it to commit. */
   async run(mode, work, names = [STORE]) {
     const db = await this.database();
-    const tx = db.transaction(names, mode);
+    const tx = db.transaction(names, mode, mode === "readwrite" && names.includes(SUBMISSIONS) ? { durability: "strict" } : undefined);
     work(...names.map((name) => tx.objectStore(name)));
     await new Promise((resolve, reject) => {
       tx.oncomplete = resolve;
@@ -71,7 +73,27 @@ export class Outbox {
 
   async add({ provider, conversation, body, id, fingerprint, scope, confirmation }) {
     const bytes = await body.arrayBuffer();
-    await this.run("readwrite", (store) => store.add({ provider, conversation, bytes, id, fingerprint, scope, confirmation }));
+    await this.run("readwrite", (store, submissions) => {
+      store.add({ provider, conversation, bytes, id, fingerprint, scope, confirmation });
+      if (confirmation) submissions.delete(id);
+    }, confirmation ? [STORE, SUBMISSIONS] : [STORE]);
+  }
+
+  trackSubmission(submission) {
+    return this.run("readwrite", (store) => store.put(submission), [SUBMISSIONS]);
+  }
+
+  finishSubmission(observation) {
+    return this.run("readwrite", (store) => store.delete(observation), [SUBMISSIONS]);
+  }
+
+  async submissions() {
+    let rows;
+    await this.run("readonly", (store) => {
+      const request = store.getAll();
+      request.onsuccess = () => { rows = request.result; };
+    }, [SUBMISSIONS]);
+    return rows;
   }
 
   async oldest() {

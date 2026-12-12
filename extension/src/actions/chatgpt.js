@@ -75,15 +75,31 @@ export function attachmentInPage(actionId, runId, command, item = null, offset =
   return { ok: true };
 }
 
-/** Only the prepared document has this closure. Consume it synchronously,
- * before any DOM dispatch, including when the page subsequently throws. */
-export function submitInPage(actionId, runId, baseline) {
-  const state = globalThis.__polylogueChatAttachments;
-  if (!state || state.actionId !== actionId || state.runId !== runId || !state.submit) {
+/** Consume the prepared closure before checking scope or dispatching. */
+export async function submitInPage(actionId, runId, baseline, scope) {
+  const prepared = globalThis.__polylogueChatAttachments;
+  if (!prepared || prepared.actionId !== actionId || prepared.runId !== runId || !prepared.submit) {
     throw new Error("chat_run_unavailable");
   }
-  delete globalThis.__polylogueChatAttachments;
-  return state.submit(baseline);
+  const state = { actionId, runId };
+  globalThis.__polylogueChatAttachments = state;
+  const dispatch = (async () => {
+    await globalThis.polylogueProvider.checkScope(scope);
+    if (globalThis.__polylogueChatAttachments !== state) throw new Error("chat_run_unavailable");
+    return { observation: prepared.submit(baseline) };
+  })();
+  // Keep the read in the document even if the scripting reply is lost.
+  state.observation = dispatch.then(({ observation }) => observation, () => null);
+  return dispatch.then(() => ({ status: 200 }), (error) => ({
+    status: error.status || 409, error: String(error.message || error), retry_after: error.retryAfter ?? null,
+  }));
+}
+
+/** Read the one-shot dispatch's observation, without access to its composer. */
+export function observeInPage(actionId, runId) {
+  const state = globalThis.__polylogueChatAttachments;
+  if (!state || state.actionId !== actionId || state.runId !== runId) return null;
+  return state.observation;
 }
 
 /** Perform all slow, reversible page work before asking for a grant. */
@@ -366,17 +382,23 @@ export async function chatActionInPage(action, runId) {
         throw new Error("prepared_composer_changed");
       }
     };
-    attachmentState.submit = async (baseline) => {
+    attachmentState.submit = (baseline) => {
       attachmentState.verify();
       const previous = new Set([...(baseline?.ids || []), ...domUserMessages().map((message) => message.id)]);
+      const clickedAt = Math.floor(Date.now() / 1000) * 1000;
       pointerClick(send);
-      const conversation = await waitFor(conversationIdFromLocation, 30_000, "conversation_navigation");
-      const hint = () => {
-        const fresh = domUserMessages().filter((message) => !previous.has(message.id) && message.text === expectedText);
-        return fresh.length === 1 ? fresh[0].id : null;
-      };
-      const turn = reply && !baseline ? await waitFor(hint, 30_000, "provider_turn_receipt") : hint();
-      return { conversation, turn, previous: [...previous], url: location.href };
+      let conversation = action.conversation;
+      return waitFor(() => {
+        const current = conversationIdFromLocation();
+        if (!current && !conversation && location.href === preparedUrl) return null;
+        if (!current || (conversation && conversation !== current)) throw new Error("chat_document_changed");
+        conversation = current;
+        const fresh = new Set(domUserMessages().filter((message) => !previous.has(message.id)
+          && message.text === expectedText).map((message) => message.id));
+        if (fresh.size > 1) throw new Error("ambiguous_provider_turn");
+        if (fresh.size === 1) return { conversation, turn: [...fresh][0], url: location.href, clickedAt };
+        return null;
+      }, 30_000, "provider_turn_receipt").catch(() => null);
     };
     return { ok: true, outcome: "prepared", project: expectedProject };
   } catch (error) {

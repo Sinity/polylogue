@@ -72,6 +72,14 @@ async function sha256(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export function chatTurnDigest(text) {
+  return sha256(String(text ?? "").replace(/\s+/g, " ").trim());
+}
+
+export function submissionObservation({ by, generation }) {
+  return `${by}:${generation}`;
+}
+
 function activeBranch(snapshot) {
   const seen = new Set();
   const messages = new Map();
@@ -103,6 +111,11 @@ async function coversPage(snapshot, shown) {
 function userTurns(snapshot) {
   return Object.values(snapshot?.mapping || {}).map((node) => node?.message)
     .filter((message) => message?.id && message.author?.role === "user");
+}
+
+function turnTime(value) {
+  if (typeof value !== "number") return Date.parse(value);
+  return value < 1e10 ? value * 1000 : value;
 }
 
 export class Capturer {
@@ -212,17 +225,21 @@ export class Capturer {
       if (provider !== "chatgpt" || !raw || snapshot.conversation_id !== conversation
         || (confirm.baseline && (snapshot.gizmo_id ?? null) !== confirm.baseline.project)
         || (confirm.project && snapshot.gizmo_id !== confirm.project)) throw new CaptureError("wrong_provider_conversation");
-      const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
-      const previous = new Set([...(confirm.baseline?.ids || []), ...(confirm.previous || [])]);
-      const matches = userTurns(snapshot).filter((message) => !previous.has(message.id)
-        && (!confirm.turn || message.id === confirm.turn)
-        && normalize((message.content?.parts || []).filter((part) => typeof part === "string").join("\n")) === normalize(confirm.text));
-      if (matches.length !== 1 || (snapshot.current_node && activeBranch(snapshot)?.get(matches[0].id) !== matches[0])) {
+      const users = userTurns(snapshot);
+      const matches = users.filter((message) => message.id === confirm.turn);
+      const [turn] = matches;
+      const parts = turn?.content?.parts;
+      // Without a baseline, a newly rendered message might already have
+      // existed on an unrendered branch or in a conversation just opened.
+      if (matches.length !== 1 || (confirm.newConversation && users.length !== 1)
+        || (!confirm.baseline && !(turnTime(turn.create_time) >= confirm.clickedAt))
+        || activeBranch(snapshot)?.get(confirm.turn) !== turn || !Array.isArray(parts)
+        || await chatTurnDigest(parts.filter((part) => typeof part === "string").join("\n")) !== confirm.textDigest) {
         return { outcome: "pending", provider, conversation, confirmedTurn: null };
       }
-      confirmedTurn = matches[0].id;
+      confirmedTurn = turn.id;
       evidence = { ...confirm.evidence, current_node: snapshot.current_node ?? null, conversation_update_time: snapshot.update_time ?? null,
-        user_turn_status: matches[0].status ?? null, project: snapshot.gizmo_id ?? null };
+        user_turn_status: turn.status ?? null, project: snapshot.gizmo_id ?? null };
     }
     const fingerprint = await sha256(JSON.stringify([account, content(snapshot ?? info.session)]));
     const seenKey = `capture receipt ${key}`;
@@ -248,7 +265,7 @@ export class Capturer {
         }
       }
       const { version, version_name: revision } = this.chrome.runtime.getManifest();
-      const observation = confirm ? `${confirm.claim.by}:${confirm.claim.generation}` : `${await this.instance()}:${crypto.randomUUID()}`;
+      const observation = confirm ? submissionObservation(confirm.claim) : `${await this.instance()}:${crypto.randomUUID()}`;
       const confirmation = confirm && {
         request: crypto.randomUUID(), id: confirm.id, claim: confirm.claim,
         update: { outcome: "submitted", binding: confirm.binding, conversation, turn: confirmedTurn, evidence },

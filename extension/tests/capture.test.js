@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
+import { chatTurnDigest } from "../src/background/capture.js";
 import { start } from "../src/background/main.js";
 import { fakeChrome, json, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
 
 const CONVERSATION = {
   conversation_id: "c1", current_node: "n1", title: "Synthetic", mapping: {
-    n1: { id: "n1", message: { id: "m1", author: { role: "user" }, content: { parts: ["hello"] } } },
+    n1: { id: "n1", message: { id: "m1", author: { role: "user" }, create_time: 1_800_000_001, content: { parts: ["hello"] } } },
   },
 };
 const HELLO_PROOF = [["m1", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]];
@@ -56,14 +57,14 @@ function chatgptPage({ fileBytes = null } = {}) {
 
 const confirmation = {
   id: "send", claim: { by: "profile", generation: "run" },
-  binding: { scope: "workspace", document: "document", tab: 1 },
+  binding: { scope: "workspace", document: "document", tab: 1 }, textDigest: HELLO_PROOF[0][1], clickedAt: 1_800_000_000_000,
 };
 
 function actionChrome(host, page = chatgptPage().answer) {
   host.operations["internal chat report"] = ({ id, update }) => ({
     json: { action: { id, status: "submitted", receipt: update } },
   });
-  const chrome = fakeChrome({ operations: host.operations, pages: { 1: async (request) => {
+  const chrome = fakeChrome({ tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }], operations: host.operations, pages: { 1: async (request) => {
     const reply = await page(request);
     return { ...reply, info: { ...reply.info, scope: "workspace" } };
   } } });
@@ -180,7 +181,7 @@ describe("a capture", () => {
     const chrome = actionChrome(host);
     await chrome.storage.local.set({ instance: "profile" });
     const extension = start(chrome, { indexedDB: new IDBFactory() });
-    const result = await extension.capturer.capture(1, "chatgpt", { force: true, confirm: { ...confirmation, turn: "m1", text: "hello" } });
+    const result = await extension.capturer.capture(1, "chatgpt", { force: true, confirm: { ...confirmation, turn: "m1" } });
     expect(result).toMatchObject({ outcome: "refused", confirmedTurn: null });
     const [held] = await extension.outbox.refused();
     expect(JSON.parse(await extension.outbox.refusedText(held.key)).raw_provider_payload).toEqual(CONVERSATION);
@@ -507,10 +508,30 @@ it("confirms a submitted turn only from a stored provider snapshot", async () =>
   const chrome = actionChrome(host, page.answer);
   await chrome.storage.local.set({ instance: "profile" });
   const extension = start(chrome, { indexedDB: new IDBFactory() });
-  const capture = (turn, text) => extension.capturer.capture(1, "chatgpt", { force: true, confirm: { ...confirmation, turn, text } });
+  const capture = async (turn, text) => extension.capturer.capture(1, "chatgpt", { force: true,
+    confirm: { ...confirmation, turn, textDigest: await chatTurnDigest(text) } });
   expect(await capture("m1", "hello")).toMatchObject({ outcome: "stored", confirmedTurn: "m1", reported: true });
   expect(await capture("other", "hello")).toMatchObject({ confirmedTurn: null });
   expect(await capture("m1", "different")).toMatchObject({ confirmedTurn: null });
+});
+
+it.each(["old timestamp", "missing timestamp", "changed workspace"])("leaves the witnessed turn unknown with %s", async (condition) => {
+  const host = storingHost();
+  const snapshot = structuredClone(CONVERSATION);
+  const message = snapshot.mapping.n1.message;
+  if (condition === "old timestamp") message.create_time = 1_799_999_999;
+  if (condition === "missing timestamp") delete message.create_time;
+  const scope = condition === "changed workspace" ? "other" : "workspace";
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: () => ({ status: 200,
+    info: { id: "c1", scope }, body: new Blob([JSON.stringify(snapshot)]) }) } });
+  await chrome.storage.local.set({ instance: "profile" });
+  const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
+  const capture = capturer.capture(1, "chatgpt", { id: "c1", force: true, scope: "workspace",
+    confirm: { ...confirmation, newConversation: true, turn: "m1" } });
+  if (scope === "other") await expect(capture).rejects.toMatchObject({ code: "provider_scope_changed" });
+  else expect(await capture).toMatchObject({ outcome: "pending", confirmedTurn: null });
+  expect(host.stored).toEqual([]);
+  expect(chrome.calls.filter((call) => call.operation === "internal chat report")).toEqual([]);
 });
 
 describe("the background worker's own messages", () => {
@@ -632,7 +653,7 @@ it("keeps an accepted result when a later item loses its connection", async () =
   expect((await extension.outbox.oldest()).id).toBe("second");
 });
 
-it("confirms only a unique new user turn in the exact provider response that reached disk", async () => {
+it("confirms only the unambiguous witnessed turn on the captured active branch", async () => {
   const host = storingHost();
   const mapping = structuredClone(CONVERSATION.mapping);
   let current = "n1";
@@ -641,15 +662,18 @@ it("confirms only a unique new user turn in the exact provider response that rea
   await chrome.storage.local.set({ instance: "profile" });
   const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
   const baseline = await capturer.baseline(1, "c1");
-  const observe = () => capturer.capture(1, "chatgpt", { id: "c1", force: true, confirm: { ...confirmation, text: "hello", baseline } });
+  const observe = () => capturer.capture(1, "chatgpt", { id: "c1", force: true, confirm: { ...confirmation, turn: "a", baseline } });
   expect((await observe()).confirmedTurn).toBeNull();
-  for (const id of ["a", "b"]) mapping[id] = { message: { ...mapping.n1.message, id } };
+  mapping.a = { message: { ...mapping.n1.message, id: "a" } };
+  mapping.b = structuredClone(mapping.a);
   current = "a";
   expect((await observe()).confirmedTurn).toBeNull();
   expect(host.stored).toHaveLength(0);
   delete mapping.b;
   current = "n1";
   // The only fresh match is still on an inactive branch.
+  expect((await observe()).confirmedTurn).toBeNull();
+  current = undefined;
   expect((await observe()).confirmedTurn).toBeNull();
   current = "a";
   const accepted = await observe();
@@ -711,6 +735,64 @@ it("stops before composing when the ordinary provider baseline is temporarily un
   expect(chrome.calls).toHaveLength(0);
 });
 
+it("resumes a scoped provider read after a transient error without executing the document again", async () => {
+  const host = storingHost();
+  const indexedDB = new IDBFactory();
+  const witness = { conversation: "c1", turn: "m1", url: "https://chatgpt.com/c/c1", clickedAt: confirmation.clickedAt };
+  const reads = [];
+  const page = chatgptPage();
+  const chrome = actionChrome(host, (request) => {
+    reads.push(request);
+    return reads.length === 1 ? { status: 503, retry_after: "0" } : page.answer(request);
+  });
+  await chrome.storage.local.set({ instance: "profile" });
+  const scripts = [];
+  chrome.scripting.executeScript = async ({ func, args, target }) => {
+    scripts.push({ script: func.name, args, target });
+    return [{ documentId: "document", result: witness }];
+  };
+  const first = start(chrome, { indexedDB });
+  await first.outbox.trackSubmission({ ...confirmation, observation: "profile:run", conversation: "c1", expires: Date.now() + 60_000 });
+  await first.tick();
+  expect(host.stored).toEqual([]);
+  expect(await first.outbox.submissions()).toMatchObject([{ observation: "profile:run", witness }]);
+  const restarted = start(chrome, { indexedDB });
+  await restarted.tick();
+  await restarted.capturer.downloads();
+  await restarted.tick();
+  expect(scripts).toEqual([{ script: "observeInPage", args: ["send", "run"], target: { tabId: 1, documentIds: ["document"] } }]);
+  expect(chrome.created).toEqual([]);
+  expect(reads).toEqual(Array(2).fill({ type: "conversation", id: "c1", scope: "workspace" }));
+  expect(await restarted.outbox.submissions()).toEqual([]);
+  expect(host.stored).toHaveLength(1);
+  expect(chrome.calls.filter((call) => call.operation === "internal chat report").map((call) => call.arguments)).toMatchObject([
+    { id: "send", claim: confirmation.claim, update: { outcome: "submitted", turn: "m1", binding: confirmation.binding,
+      capture: { observation_id: "profile:run" } } },
+  ]);
+});
+
+it.each(["prepared document", "replacement document"])("records no submission from a %s after restart", async (document) => {
+  const host = storingHost();
+  const page = chatgptPage();
+  const chrome = actionChrome(host, page.answer);
+  await chrome.storage.local.set({ instance: "profile" });
+  const scripts = [];
+  chrome.scripting.executeScript = async ({ target, func }) => {
+    scripts.push({ script: func.name, target });
+    if (document === "prepared document") return [{ documentId: "document" }];
+    return [{ documentId: "replacement", result: { conversation: "c1", turn: "m1", clickedAt: confirmation.clickedAt } }];
+  };
+  const indexedDB = new IDBFactory();
+  const { outbox } = start(chrome, { indexedDB });
+  await outbox.trackSubmission({ ...confirmation, observation: "profile:run", conversation: "c1", expires: Date.now() + 60_000 });
+  await start(chrome, { indexedDB }).tick();
+  expect(scripts).toEqual([{ script: "observeInPage", target: { tabId: 1, documentIds: ["document"] } }]);
+  expect(page.asked).toEqual([]);
+  expect(host.stored).toEqual([]);
+  expect(chrome.created).toEqual([]);
+  expect(chrome.calls.filter((call) => call.operation === "internal chat report")).toEqual([]);
+});
+
 it.each(["capture", "internal chat report"])("finishes the same captured turn after losing the %s reply and restarting", async (lost) => {
   const host = storingHost();
   const chrome = actionChrome(host);
@@ -720,7 +802,7 @@ it.each(["capture", "internal chat report"])("finishes the same captured turn af
   host.operations[lost] = (...args) => { original(...args); return "drop"; };
   const first = start(chrome, { indexedDB });
   const result = await first.capturer.capture(1, "chatgpt", { id: "c1", force: true,
-    confirm: { ...confirmation, text: "hello", turn: "m1" } });
+    confirm: { ...confirmation, turn: "m1" } });
   expect(result.reported).toBeFalsy();
   await first.capturer.downloads();
   host.operations[lost] = original;
@@ -740,16 +822,17 @@ it.each(["capture", "internal chat report"])("finishes the same captured turn af
   expect(chrome.created).toHaveLength(0);
 });
 
-it("adds the confirmation index without retiring queued bytes or unfinished file receipts", async () => {
+it.each([3, 4])("upgrades version %s without retiring queued bytes or unfinished file receipts", async (version) => {
   const indexedDB = new IDBFactory();
   const original = new TextEncoder().encode('{"capture_id":"pending","original":true}').buffer;
-  const request = indexedDB.open("polylogue", 3);
+  const request = indexedDB.open("polylogue", version);
   request.onupgradeneeded = () => {
     const db = request.result;
     db.createObjectStore("outbox", { keyPath: "key", autoIncrement: true }).add({ id: "pending", bytes: original });
     db.createObjectStore("refused", { keyPath: "key", autoIncrement: true });
     const accepted = db.createObjectStore("accepted", { keyPath: "id" });
     accepted.createIndex("conversation", ["provider", "conversation"]);
+    if (version === 4) accepted.createIndex("confirmation", "confirmation.request");
     accepted.add({ id: "stored", provider: "chatgpt", conversation: "c1", files: [{ id: "unfinished" }] });
   };
   await new Promise((resolve, reject) => {
@@ -760,5 +843,6 @@ it("adds the confirmation index without retiring queued bytes or unfinished file
   expect(new Uint8Array((await outbox.oldest()).bytes)).toEqual(new Uint8Array(original));
   expect(await outbox.pending("chatgpt", "c1")).toMatchObject([{ id: "stored", files: [{ id: "unfinished" }] }]);
   expect(await outbox.confirmations()).toEqual([]);
+  expect(await outbox.submissions()).toEqual([]);
   expect(await outbox.refused()).toEqual([]);
 });
