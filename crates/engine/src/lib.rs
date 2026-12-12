@@ -371,6 +371,9 @@ pub struct CaptureTimes {
     /// archive; the others were proved by the hash of a whole stored blob.
     #[serde(default)]
     pub prefix_stored_bytes: u64,
+    /// Encoded segment bytes read to check the committed rollout blobs.
+    #[serde(default)]
+    pub prefix_encoded_bytes: u64,
     pub prefix_seconds: f64,
     /// From handing the capture to the pool to a worker starting it.
     pub worker_queue_seconds: f64,
@@ -387,6 +390,7 @@ impl CaptureTimes {
     fn add(&mut self, other: Self) {
         self.prefix_bytes += other.prefix_bytes;
         self.prefix_stored_bytes += other.prefix_stored_bytes;
+        self.prefix_encoded_bytes += other.prefix_encoded_bytes;
         self.prefix_seconds += other.prefix_seconds;
         self.worker_queue_seconds += other.worker_queue_seconds;
         self.worker_seconds += other.worker_seconds;

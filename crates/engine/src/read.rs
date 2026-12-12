@@ -7,10 +7,12 @@ mod growing;
 use crate::CaptureTimes;
 pub(crate) use growing::FrozenFile;
 use growing::GrowingFile;
-use polylogue_store::{FileFacts, source_read::FileSnapshot};
+use polylogue_store::blobs::{Blobs, ChainExtent, StoredChain};
+use polylogue_store::{FileFacts, StoreError, source_read::FileSnapshot};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Reads in 64 KiB parts, checking the thread's stop request and request
@@ -99,71 +101,132 @@ pub(crate) fn prefix_matches(
     result
 }
 
-/// Whether `file` begins with `chain`'s bytes and the archive still holds
-/// them. An extent the archive holds as one whole blob is proved by the
-/// hash of the file's bytes over it, which is that blob's name: nothing of
-/// it is read from the archive or decoded, and its segment file is only
-/// looked for. Any other extent is compared with its stored bytes.
-fn compare_stored(
-    file: &mut File,
-    chain: &polylogue_store::blobs::StoredChain,
-    blobs: &polylogue_store::blobs::Blobs,
+pub(crate) enum Prefix {
+    Matches {
+        after_newline: u64,
+    },
+    Shorter(u64),
+    Different,
+    /// An ordinary file can be stored whole again. Rollouts report the
+    /// archive failure instead of treating it as a different revision.
+    Unavailable(StoreError),
+}
+
+/// Compare from the start of a plain or decoded stream, leaving any suffix
+/// unread. Each complete blob is named by the hash of exactly these bytes.
+/// Only a slice needs the corresponding stored bytes, including when EOF
+/// reveals a shorter copy after we've already hashed part of a large blob.
+pub(crate) fn compare_stream(
+    source: &mut impl Read,
+    chain: &StoredChain,
+    blobs: &Arc<Blobs>,
     work: &mut CaptureTimes,
-) -> io::Result<bool> {
+    mut check_whole: impl FnMut(&ChainExtent) -> polylogue_store::Result<u64>,
+) -> io::Result<Prefix> {
     let extents = chain.extents().map_err(io::Error::other)?;
-    let ranges = chain.ranges(blobs);
-    file.rewind()?;
     let mut bytes = vec![0; 1 << 16];
     let mut at = 0;
-    let mut present = std::collections::HashSet::new();
-    for extent in extents {
+    let mut after_newline = 0;
+    for extent in &extents {
         if extent.offset != at {
-            // The stored bytes do not cover the prefix: nothing proves it.
-            return Ok(false);
+            return Ok(Prefix::Unavailable(StoreError::stored_data(
+                "stored extent gap",
+            )));
         }
-        // Bytes the archive lost cannot be gone on from: the file is then
-        // stored whole again.
-        if extent.blob.is_some()
-            && !present.contains(&extent.segment)
-            && !blobs
-                .root()
-                .join(&extent.segment)
-                .try_exists()
-                .unwrap_or(false)
-        {
-            return Ok(false);
-        }
-        present.insert(extent.segment.clone());
-        let mut hasher = extent.blob.is_some().then(blake3::Hasher::new);
-        let mut left = extent.length;
-        while left > 0 {
-            let size = left.min(bytes.len() as u64) as usize;
-            read_exact_checked(file, &mut bytes[..size])?;
-            work.prefix_bytes += size as u64;
+        let mut hash = blake3::Hasher::new();
+        let mut part = source.take(extent.length);
+        while part.limit() > 0 {
             polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
-            match &mut hasher {
-                Some(hasher) => {
-                    hasher.update(&bytes[..size]);
-                }
-                None => {
-                    work.prefix_stored_bytes += size as u64;
-                    let from = extent.offset + extent.length - left;
-                    let stored = ranges.read(from, from + size as u64);
-                    if !stored.is_ok_and(|stored| stored == bytes[..size]) {
-                        return Ok(false);
+            let n = match part.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            work.prefix_bytes += n as u64;
+            hash.update(&bytes[..n]);
+            if let Some(last) = bytes[..n].iter().rposition(|&byte| byte == b'\n') {
+                after_newline = at + last as u64 + 1;
+            }
+            at += n as u64;
+        }
+        polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
+        let held = at - extent.offset;
+        if held == 0 {
+            return Ok(Prefix::Shorter(at));
+        }
+        let expected = match extent.blob {
+            Some(blob) if held == extent.length => {
+                match check_whole(extent) {
+                    Ok(n) => work.prefix_encoded_bytes += n,
+                    Err(error) => {
+                        polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
+                        return Ok(Prefix::Unavailable(error));
                     }
                 }
+                blob.0
             }
-            left -= size as u64;
+            _ => {
+                let mut prior = chain
+                    .reader_from(Arc::clone(blobs), extent.offset)
+                    .map_err(io::Error::other)?
+                    .take(held);
+                let mut stored = blake3::Hasher::new();
+                let copied = io::copy(&mut prior, &mut stored);
+                work.prefix_stored_bytes += held - prior.limit();
+                polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
+                if let Err(error) = copied {
+                    return Ok(Prefix::Unavailable(error.into()));
+                }
+                if prior.limit() != 0 {
+                    return Ok(Prefix::Unavailable(StoreError::stored_data(
+                        "short stored extent",
+                    )));
+                }
+                *stored.finalize().as_bytes()
+            }
+        };
+        if *hash.finalize().as_bytes() != expected {
+            return Ok(Prefix::Different);
         }
-        if let (Some(hasher), Some(blob)) = (hasher, extent.blob)
-            && *hasher.finalize().as_bytes() != blob.0
-        {
-            return Ok(false);
+        if held < extent.length {
+            return Ok(Prefix::Shorter(at));
         }
-        at += extent.length;
     }
-    Ok(at == chain.length)
+    if at != chain.length {
+        return Ok(Prefix::Unavailable(StoreError::stored_data(
+            "incomplete stored chain",
+        )));
+    }
+    Ok(Prefix::Matches { after_newline })
+}
+
+fn compare_stored(
+    file: &mut File,
+    chain: &StoredChain,
+    blobs: &Arc<Blobs>,
+    work: &mut CaptureTimes,
+) -> io::Result<bool> {
+    file.rewind()?;
+    let mut lengths = std::collections::HashMap::new();
+    let present = |extent: &ChainExtent| {
+        if !lengths.contains_key(extent.segment()) {
+            let meta = blobs.root().join(extent.segment()).metadata()?;
+            if !meta.is_file() {
+                return Err(StoreError::stored_data("invalid blob segment"));
+            }
+            lengths.insert(extent.segment().to_owned(), meta.len());
+        }
+        if lengths[extent.segment()] < extent.stored_end() {
+            return Err(StoreError::stored_data("truncated blob segment"));
+        }
+        Ok(0)
+    };
+    match compare_stream(file, chain, blobs, work, present)? {
+        Prefix::Matches { .. } => Ok(true),
+        Prefix::Different | Prefix::Unavailable(_) => Ok(false),
+        Prefix::Shorter(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+    }
 }
 
 pub(crate) fn compare_prefix(
@@ -192,8 +255,8 @@ pub(crate) fn compare_prefix(
 pub(crate) fn stored_prefix_intact(
     path: &Path,
     expected: FileFacts,
-    chain: polylogue_store::blobs::StoredChain,
-    blobs: &std::sync::Arc<polylogue_store::blobs::Blobs>,
+    chain: StoredChain,
+    blobs: &Arc<Blobs>,
     staging: &Path,
     work: &mut CaptureTimes,
 ) -> io::Result<(bool, Option<FrozenFile>)> {
@@ -299,7 +362,7 @@ pub(crate) fn stored_tail_intact(
     }
 }
 
-fn changed(error: &io::Error) -> bool {
+pub(crate) fn changed(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|error| {
         matches!(
             error.downcast_ref::<polylogue_store::StoreError>(),
