@@ -28,6 +28,8 @@ pub enum Arrival {
     /// A spool Polylogue's own hook, process watcher or browser extension
     /// writes.
     Spool,
+    /// An in-process receiver admits original records directly to the archive.
+    Receiver,
 }
 
 /// What names an input, which decides whether a move, a recompression or a
@@ -580,10 +582,11 @@ impl OriginSpec {
     /// parser, or it keeps plain bytes until it has one. Row dumps are made
     /// from a live database, never imported.
     pub fn importable(&self) -> bool {
-        self.support == Support::Parsed
-            || (self.support == Support::NoParser && !self.capture.is_row_dump())
-            || (self.support == Support::Kept
-                && matches!(self.import.alone, StandaloneRule::Structure(_)))
+        self.arrival != Arrival::Receiver
+            && (self.support == Support::Parsed
+                || (self.support == Support::NoParser && !self.capture.is_row_dump())
+                || (self.support == Support::Kept
+                    && matches!(self.import.alone, StandaloneRule::Structure(_))))
     }
 
     /// Whether this origin claims a file found at one of its locations: a
@@ -758,7 +761,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         name: crate::assistant::ORIGIN,
         parts: parts!(crate::assistant::PART),
-        arrival: Arrival::Spool,
+        arrival: Arrival::Receiver,
         route: Route::Recorded,
         import: Import::NOT_IMPORTED,
         open: crate::assistant::open,

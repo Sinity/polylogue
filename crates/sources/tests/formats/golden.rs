@@ -32,10 +32,13 @@ pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::
     let input = source_bytes(dir)?;
     let head = polylogue_sources::document::Head::new(&input[..input.len().min(64)]);
     let recognized = (spec.recognize)(path, &head);
-    if spec.arrival == polylogue_sources::Arrival::Spool && spec.locations.is_empty() {
+    if spec.arrival == polylogue_sources::Arrival::Receiver {
         // An in-process receiver has no file discovery rule.
         if recognized {
-            return Err(format!("{origin} unexpectedly recognizes {}", path.display()));
+            return Err(format!(
+                "{origin} unexpectedly recognizes {}",
+                path.display()
+            ));
         }
     } else if !recognized {
         return Err(format!("{} does not recognize {}", origin, path.display()));
