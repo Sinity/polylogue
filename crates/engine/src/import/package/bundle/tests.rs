@@ -97,7 +97,7 @@ fn fragment_staging_keeps_conflicting_stated_fragments() {
     let mut kept = Vec::new();
     while let Some(item) = staged.next_item().unwrap() {
         let record: Record = serde_json::from_reader(item.reader).unwrap();
-        count(&mut counts, &record);
+        counts.count_record(&record).unwrap();
         kept.push(record);
     }
     assert_eq!(counts.messages, 1);
