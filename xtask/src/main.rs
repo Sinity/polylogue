@@ -429,7 +429,8 @@ fn parse(args: Vec<String>) -> Result<Cli, clap::Error> {
         return Cli::try_parse_from(args);
     }
     // What follows `--` passes to nextest as written.
-    let (mut cli, after) = devkit::cli::parse_with_pass_through::<Cli>(args, &["-p", "-E", "-F"])?;
+    let (mut cli, after) =
+        devkit::cli::parse_with_pass_through::<Cli>(args, &["-p", "-E", "-F", "-j"])?;
     if let (Cli::Test { selection, .. }, Some(after)) = (&mut cli, after) {
         selection.pass_through(after);
     }

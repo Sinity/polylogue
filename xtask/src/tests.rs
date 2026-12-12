@@ -207,6 +207,51 @@ fn a_changed_selection_intersects_the_named_packages() {
 }
 
 #[test]
+fn resource_limits_do_not_broaden_package_or_target_selection() {
+    let expected = owned(&[
+        "--locked",
+        "-p",
+        "polylogue-store",
+        "--features",
+        STORE_FEATURES,
+        "-E",
+        "(test(index_build))",
+        "--lib",
+        "--build-jobs",
+        "2",
+        "--test-threads",
+        "3",
+    ]);
+    for limits in [
+        vec!["--build-jobs", "2", "--test-threads", "3"],
+        vec!["--jobs=3", "--build-jobs=2"],
+        vec!["--build-jobs=2", "-j3"],
+    ] {
+        for before in [true, false] {
+            let scope = ["-p", "polylogue-store", "--lib", "-E", "test(index_build)"];
+            let args = if before {
+                [limits.as_slice(), &scope].concat()
+            } else {
+                [scope.as_slice(), &limits].concat()
+            };
+            assert_eq!(arguments(&args).unwrap().unwrap(), expected, "{args:?}");
+        }
+    }
+    let separated = arguments(&["--test-threads", "-2", "--", "-j4", "--lib"])
+        .unwrap()
+        .unwrap();
+    assert!(separated.ends_with(&owned(&[
+        "--tests",
+        "--test-threads",
+        "-2",
+        "--",
+        "-j4",
+        "--lib"
+    ])));
+    assert!(arguments(&["--build-jobs", "1", "--features", "other"]).is_err());
+}
+
+#[test]
 fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
     assert_eq!(
         arguments(&[
