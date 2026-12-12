@@ -418,7 +418,7 @@ impl SessionReading {
             };
         polylogue_store::read::limit::ReadLimit::set_stage("read composition");
         let mut composed = compose::compose(reader, &scope, options)?;
-        polylogue_store::read::limit::ReadLimit::set_stage("read start");
+        polylogue_store::read::limit::ReadLimit::set_stage("read message selection");
         let mut accepted = request.clone();
         let inherited_from = range::trim(reader, &mut accepted, operation, &scope, &mut composed)?;
         let mut accepted = bind::bind_seen(reader, accepted, operation, &composed)?;
@@ -440,7 +440,6 @@ impl SessionReading {
             options
         });
         let options = layout.as_ref().unwrap_or(options);
-        polylogue_store::read::limit::ReadLimit::set_stage("read runs");
         let mut runs = compose::runs(
             reader,
             &composed,
@@ -585,6 +584,7 @@ impl SessionReading {
         cache: &mut Option<lay_out::PreparedRecord>,
         originals: bool,
     ) -> Result<lay_out::LaidOut, Error> {
+        polylogue_store::read::limit::ReadLimit::set_stage("read page entries");
         let options = self.layout_options();
         let mut laid = lay_out::lay_out(
             reader,

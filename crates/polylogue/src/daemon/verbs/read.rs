@@ -204,9 +204,8 @@ pub(crate) fn page(mut request: ReadRequest, call: &Call<'_>) -> Result<Answer<R
         None
     };
     let reader = call.reader()?;
-    polylogue_store::read::limit::ReadLimit::set_stage("read context");
+    polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
     let context = call.context()?;
-    polylogue_store::read::limit::ReadLimit::set_stage("read selection");
     polylogue_reading::resolve_start(&reader, &context, &mut request)
         .map_err(|error| failure(error, &request))?;
     let services = &LineReads {
@@ -318,7 +317,7 @@ pub(crate) fn stream(
 ) -> Result<Answer<ReadFooter>, Failure> {
     crate::daemon::service::accepting(call.daemon)?;
     let reader = call.reader()?;
-    polylogue_store::read::limit::ReadLimit::set_stage("read selection");
+    polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
     polylogue_reading::resolve_start(&reader, context, &mut request)
         .map_err(|error| failure(error, &request))?;
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())

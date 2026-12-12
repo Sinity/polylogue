@@ -498,7 +498,6 @@ pub(super) fn lay_out(
     let ready_attachment = |at: &crate::AttachmentPlace| services.attachment_call(reader, at);
     let mut footer = ReadFooter::default();
     let mut captured = HashSet::new();
-    polylogue_store::read::limit::ReadLimit::set_stage("read page entries");
     for (slot, entry) in page.iter().enumerate() {
         still_wanted(reader)?;
         let inherited = composed.parts[entry.part].inherited;
