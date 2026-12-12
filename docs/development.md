@@ -194,6 +194,13 @@ resources and site-specific notifications.
 
 Use `focused` for a package's test suite as well as for specific tests. Where AgentCTL's environment helper is installed, focused jobs reuse the Nix shell across source edits and still run the shell hook for each job. The test runner puts fixtures under the job's `DEVKIT_SCRATCH` when set. Standalone runs prefer `/dev/shm` where available. Durability tests use the build target's `tmp` directory.
 
+A completed `focused` attempt returns its checkout, Git revision and tree,
+dirty state, arguments, test counts and run ID through
+`agentctl job result ID --job-id JOB --attempt N --json` under `value`.
+Match the job, attempt, source and selection before reusing the result.
+A launch or build failure can leave no report. Use the job outcome and log
+in that case and the run ID for individual test results.
+
 On Linux hosts with Bubblewrap, `focused --memory-fixtures` puts disposable
 test archives on a private 256 MiB tmpfs inside the job. This helps tests
 that construct many small archives, such as the arrival-order properties
