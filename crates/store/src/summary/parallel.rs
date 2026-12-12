@@ -34,7 +34,6 @@ type FoldResult = Result<Option<(SessionWrite, u64)>>;
 /// coordinator still joins the other computations before another pass starts.
 struct Running {
     fold: Fold,
-    id: String,
     result: Receiver<FoldResult>,
     rows: u64,
 }
@@ -50,7 +49,6 @@ impl FoldWorkers {
     fn lend(
         &self,
         fold: &Fold,
-        id: String,
         rows: u64,
         states: Option<Arc<Mutex<ordered::EndStates>>>,
     ) -> Option<Running> {
@@ -80,7 +78,6 @@ impl FoldWorkers {
         });
         (self.submit)(job).then(|| Running {
             fold: fold.clone(),
-            id,
             result,
             rows,
         })
@@ -91,9 +88,8 @@ impl FoldWorkers {
         &self,
         pass: &Pass<'_>,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+        write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
-        asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         whole: &mut FromStartCount,
         folds: impl Iterator<Item = Fold>,
         output: Vec<SessionWrite>,
@@ -102,13 +98,9 @@ impl FoldWorkers {
             pass,
             read,
             write,
-            stopping,
-            asked,
             whole,
             in_flight: VecDeque::new(),
-            waiting: Vec::new(),
             output,
-            row_budget: self.row_budget,
             rows: 0,
             done: 0,
         };
@@ -120,26 +112,16 @@ impl FoldWorkers {
             if round.rows + rows > self.row_budget {
                 round.drain()?;
             }
-            round.answer_waiting()?;
-            while !round.waiting.is_empty() {
-                round.collect()?;
-                round.answer_waiting()?;
-            }
             if rows > self.row_budget {
                 // A session that needs the whole allowance runs alone. Its
                 // output leaves before the next session starts.
                 round.fold_here(fold)?;
-                round.publish(false)?;
+                round.publish()?;
                 continue;
             }
             round.rows += rows;
             if round.in_flight.len() < self.slots
-                && let Some(job) = self.lend(
-                    &fold,
-                    session_id(read, fold.pk)?,
-                    rows,
-                    pass.end_states.clone(),
-                )
+                && let Some(job) = self.lend(&fold, rows, pass.end_states.clone())
             {
                 round.in_flight.push_back(job);
             } else {
@@ -155,21 +137,17 @@ impl FoldWorkers {
 struct Round<'a, 'catalog> {
     pass: &'a Pass<'catalog>,
     read: &'a Connection,
-    write: &'a mut dyn FnMut(Write) -> Result<Vec<bool>>,
-    stopping: &'a dyn Fn() -> bool,
-    asked: &'a dyn Fn() -> Vec<ask::SummaryRequest>,
+    write: &'a mut dyn FnMut(Write) -> Result<Applied>,
     whole: &'a mut FromStartCount,
     in_flight: VecDeque<Running>,
-    waiting: Vec<ask::SummaryRequest>,
     output: Vec<SessionWrite>,
-    row_budget: u64,
     rows: u64,
     done: u64,
 }
 
 impl Round<'_, '_> {
-    fn publish(&mut self, reader_waits: bool) -> Result<()> {
-        self.done += write_folds(self.write, &mut self.output, reader_waits)?;
+    fn publish(&mut self) -> Result<()> {
+        self.done += write_folds(self.write, &mut self.output)?;
         // Completed outputs have left; reserve only what is still running.
         self.rows = self.in_flight.iter().map(|job| job.rows).sum();
         Ok(())
@@ -177,47 +155,9 @@ impl Round<'_, '_> {
 
     fn drain(&mut self) -> Result<()> {
         while !self.in_flight.is_empty() {
-            self.answer_waiting()?;
             self.collect()?;
         }
-        self.answer_waiting()?;
-        self.publish(false)
-    }
-
-    fn answer_waiting(&mut self) -> Result<()> {
-        self.waiting.extend((self.asked)());
-        if self.waiting.is_empty() {
-            return Ok(());
-        }
-        let mut ready = Vec::new();
-        let busy_rows: u64 = self.in_flight.iter().map(|job| job.rows).sum();
-        for request in std::mem::take(&mut self.waiting) {
-            let id = request.session.to_string();
-            if self.in_flight.iter().any(|job| job.id == id) {
-                self.waiting.push(request);
-                continue;
-            }
-            if busy_rows > 0 {
-                let pk: Option<i64> = self.read.scalar_optional(
-                    "SELECT s.pk FROM session s JOIN summary_pending p ON p.session_pk = s.pk WHERE s.id = ?1",
-                    [&id],
-                )?;
-                if let Some(pk) = pk
-                    && estimate_rows(self.read, pk, self.row_budget - busy_rows)?
-                        > self.row_budget - busy_rows
-                {
-                    self.waiting.push(request);
-                    continue;
-                }
-            }
-            ready.push(request);
-        }
-        if !ready.is_empty() {
-            self.publish(true)?;
-            self.pass
-                .answer(self.read, self.write, self.stopping, ready)?;
-        }
-        Ok(())
+        self.publish()
     }
 
     fn collect(&mut self) -> Result<()> {

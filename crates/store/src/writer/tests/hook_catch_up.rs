@@ -71,7 +71,10 @@ fn background(w: &TestArchive, input: Batch) {
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 }
 
-fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<Vec<bool>> {
+fn write_summary(
+    sender: &WriterSender,
+    write: crate::summary::Write,
+) -> Result<crate::summary::Applied> {
     sender
         .index
         .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), false, reply))
@@ -85,7 +88,6 @@ fn summaries(w: &TestArchive, waiting: bool) -> u64 {
             &read,
             &mut |write| write_summary(&sender, write),
             &|| false,
-            &Vec::new,
             waiting,
         )
         .unwrap();
@@ -225,20 +227,10 @@ fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
     set_waiting_since(&w, i64::MAX);
     assert_eq!(summaries(&w, false), 0);
 
-    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
-    let (reply, received) = sync_channel(1);
-    crate::summary::Pass::for_archive(&w.archive)
-        .answer(
-            &read,
-            &mut |write| write_summary(&sender, write),
-            &|| false,
-            vec![crate::summary::ask::SummaryRequest {
-                session: sid("s"),
-                reply,
-            }],
-        )
-        .unwrap();
-    assert!(received.try_recv().unwrap().unwrap());
+    let reads = ReadPool::open(&w.archive).unwrap();
+    let read = reads.reader().unwrap();
+    assert!(read.item_index(&sid("s")).unwrap().is_some());
+    drop(read);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert_counts(&w, 4, 1);
     assert_eq!(sender.summaries_pending().unwrap(), 0);

@@ -1,10 +1,131 @@
 use super::*;
-use crate::fixture::writer::{WriterArchive, bash, event, message, sid};
-use crate::summary::{Pass, Write, ask, parallel::FoldWorkers};
+use crate::fixture::writer::{WriterArchive, bash, event, message, prose, sid};
+use crate::summary::{Applied, Pass, Write, parallel::FoldWorkers};
 use polylogue_model::{Block, Role};
-use std::cell::RefCell;
-use std::sync::mpsc::{channel, sync_channel};
 use std::time::Duration;
+
+#[test]
+fn pending_transcript_does_not_wait_for_an_unrelated_background_summary() {
+    use crate::read::limit::ReadLimit;
+    use std::time::Instant;
+
+    let mut fixture = WriterArchive::new();
+    fixture.write("settled", prose("settled", 0, 1, "settled"));
+    let sender = fixture.writer.sender();
+    let background = sender.pause_summary_for_test();
+    fixture.write_underived("background", prose("background", 0, 2, "background"));
+    background.wait().unwrap();
+    fixture.mid_parse = true;
+    fixture.write_underived("requested", prose("requested", 0, 3, "requested"));
+
+    let pool = fixture.reads().unwrap();
+    let read = |session| {
+        let limit = ReadLimit::new(Duration::from_secs(1), fixture.archive.stop().child());
+        let began = Instant::now();
+        let result = limit.scope(|| pool.reader()?.item_index(&sid(session)));
+        eprintln!(
+            "{session}: {:?}; {} SQLite steps; {:?}",
+            began.elapsed(),
+            limit.sqlite_steps(),
+            result
+                .as_ref()
+                .map(|items| items.as_ref().map(|index| index.entries.len())),
+        );
+        result
+    };
+    assert_eq!(read("settled").unwrap().unwrap().entries.len(), 2);
+    let index = read("requested").unwrap().unwrap();
+    assert_eq!(index.entries.len(), 2);
+    assert_eq!(
+        index.entries[0].key,
+        polylogue_model::read::EntryKey::header(
+            &polylogue_model::MessageId::parse("claude-code:requested-p0").unwrap()
+        )
+    );
+    background.release();
+    assert!(fixture.writer.flush().unwrap().errors.is_empty());
+}
+
+#[test]
+fn pending_transcript_still_observes_its_deadline_before_publication() {
+    use crate::read::limit::ReadLimit;
+
+    let mut fixture = WriterArchive::new();
+    let sender = fixture.writer.sender();
+    let requested = sender.pause_requested_summary_for_test();
+    fixture.mid_parse = true;
+    fixture.write_underived("session", prose("session", 0, 1, "current source"));
+    let pool = fixture.reads().unwrap();
+    let limit = ReadLimit::new(Duration::from_millis(500), fixture.archive.stop().child());
+    std::thread::scope(|scope| {
+        let requested = requested;
+        let reader = scope.spawn(|| limit.scope(|| pool.reader()?.item_index(&sid("session"))));
+        requested.wait().unwrap();
+        assert!(matches!(
+            reader.join().unwrap(),
+            Err(StoreError::ReadDeadlineExceeded)
+        ));
+        assert_eq!(limit.stage(), Some("waiting for transcript summary"));
+        requested.release();
+    });
+    let reader = pool.reader().unwrap();
+    let stored = reader.item_index(&sid("session")).unwrap().unwrap();
+    assert_eq!(stored.entries.len(), 2);
+}
+
+#[test]
+fn pending_transcript_wakes_when_its_request_is_dropped() {
+    use crate::cancellation::Cancellation;
+    use crate::read::limit::ReadLimit;
+    use crate::summary::ask::SummaryWorkerHandle;
+
+    let worker = SummaryWorkerHandle::default();
+    worker.serve(drop);
+    let stop = Cancellation::default();
+    let limit = ReadLimit::new(Duration::from_secs(1), stop.child());
+    assert!(matches!(
+        worker
+            .ask(sid("session"))
+            .unwrap()
+            .wait(Some(&limit), &stop),
+        Err(StoreError::WriterGone)
+    ));
+}
+
+#[test]
+fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle() {
+    let mut fixture = WriterArchive::new();
+    let background = fixture.writer.sender().pause_summary_for_test();
+    fixture.write_underived("session", prose("session", 0, 1, "one original"));
+    background.wait().unwrap();
+
+    let pool = fixture.reads().unwrap();
+    let read = || {
+        pool.reader()
+            .unwrap()
+            .item_index(&sid("session"))
+            .unwrap()
+            .unwrap()
+    };
+    let first = read();
+    assert_eq!(first.entries.len(), 2);
+
+    // Mark the same rows pending again, as an external summary input can.
+    // Its next pass is explicitly requested so the old write goes first.
+    let conn =
+        crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
+            .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute(
+        "INSERT INTO summary_pending(session_pk, from_order, waiting_since) VALUES (?1, X'', ?2)",
+        params![first.session_pk, i64::MAX],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    background.release();
+    assert_eq!(fixture.writer.summarize().unwrap(), 1);
+    assert_eq!(read().entries, first.entries);
+}
 
 #[test]
 fn only_changed_fold_inputs_publish_before_the_fold() {
@@ -47,7 +168,6 @@ fn only_changed_fold_inputs_publish_before_the_fold() {
                 send_step(&sender, write)
             },
             &|| false,
-            &Vec::new,
             true,
         )
         .unwrap();
@@ -66,103 +186,7 @@ fn only_changed_fold_inputs_publish_before_the_fold() {
     pause.release();
 }
 
-#[test]
-fn independent_folds_leave_the_coordinator_free_for_a_reader() {
-    let mut fixture = WriterArchive::new();
-    let pause = fixture.writer.sender().pause_summary_for_test();
-    for (n, name) in ["foreground", "older", "newer"].into_iter().enumerate() {
-        fixture.write_underived(
-            name,
-            vec![message(
-                "prompt",
-                name,
-                Role::User,
-                n as i64 + 1,
-                vec![Block::Text {
-                    text: format!("request in {name}"),
-                }],
-            )],
-        );
-        if n == 0 {
-            pause.wait().unwrap();
-        }
-    }
-    let archive = fixture.archive.clone();
-    let (release, held) = channel::<SummaryJob>();
-    let (received, answer) = sync_channel(1);
-    let foreground = RefCell::new(Some(ask::SummaryRequest {
-        session: sid("foreground"),
-        reply: received,
-    }));
-    let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let offers = Arc::clone(&submitted);
-    let workers = FoldWorkers {
-        slots: 2,
-        submit: Arc::new(move |job| {
-            let submitted = offers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if submitted < 2 {
-                release.send(job).is_ok()
-            } else {
-                false
-            }
-        }),
-        path: archive.index_db(),
-        archive: archive.clone(),
-        cache_mib: 1,
-        row_budget: 1_000,
-        stop: archive.stop().clone(),
-    };
-
-    std::thread::scope(|scope| {
-        let sender = fixture.writer.sender();
-        let pass = scope.spawn(move || {
-            let read = archive.open_index_read().unwrap();
-            Pass::for_archive(&archive)
-                .with_fold_workers(Some(workers))
-                .run(
-                    &read,
-                    &mut |step| send_step(&sender, step),
-                    &|| false,
-                    &|| {
-                        if submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
-                            foreground.take().into_iter().collect()
-                        } else {
-                            vec![]
-                        }
-                    },
-                    true,
-                )
-                .unwrap();
-        });
-        let timeout = Duration::from_secs(5);
-        let older = held.recv_timeout(timeout).unwrap();
-        let newer = held.recv_timeout(timeout).unwrap();
-        // Neither borrowed fold is free to run. A reader for a different
-        // session can already see that session's committed transcript.
-        assert!(answer.recv_timeout(timeout).unwrap().unwrap());
-        let pool = fixture.reads().unwrap();
-        let read = pool.reader().unwrap();
-        assert!(
-            read.item_state(&sid("foreground"))
-                .unwrap()
-                .unwrap()
-                .entries
-                > 0
-        );
-        scope.spawn(older).join().unwrap();
-        scope.spawn(newer).join().unwrap();
-        pass.join().unwrap();
-    });
-    pause.release();
-    assert!(fixture.writer.flush().unwrap().errors.is_empty());
-    let pool = fixture.reads().unwrap();
-    let read = pool.reader().unwrap();
-    for name in ["older", "newer"] {
-        assert!(read.item_state(&sid(name)).unwrap().unwrap().entries > 0);
-    }
-}
-
-fn send_step(sender: &WriterSender, write: Write) -> Result<Vec<bool>> {
+fn send_step(sender: &WriterSender, write: Write) -> Result<Applied> {
     sender
         .index
         .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), true, reply))
@@ -219,13 +243,7 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
     let read = archive.open_index_read().unwrap();
     let done = Pass::for_archive(&archive)
         .with_fold_workers(Some(workers))
-        .run(
-            &read,
-            &mut |step| send_step(&sender, step),
-            &|| false,
-            &Vec::new,
-            true,
-        )
+        .run(&read, &mut |step| send_step(&sender, step), &|| false, true)
         .unwrap();
     assert_eq!(done, 2);
     assert_eq!(offers.load(std::sync::atomic::Ordering::Relaxed), 1);

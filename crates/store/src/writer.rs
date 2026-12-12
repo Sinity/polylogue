@@ -140,7 +140,7 @@ enum IndexWriterMessage {
     SummaryWrite(
         Box<crate::summary::Write>,
         bool,
-        SyncSender<Result<Vec<bool>>>,
+        SyncSender<Result<crate::summary::Applied>>,
     ),
     /// Full-text entries a search thread wrote into its file, whose queue
     /// rows the writer settles; answered with the number settled.
@@ -1637,6 +1637,7 @@ impl IndexWriterThread {
             // A fold reads the unordered step's marks on another connection.
             // Its acknowledgement, like a reader's, needs the outer commit.
             for (write, waited_for, reply) in summary_writes.drain(..) {
+                let needs_commit = waited_for || write.precedes_folds();
                 let _doing = crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(
                     &self.index,
@@ -1646,13 +1647,13 @@ impl IndexWriterThread {
                 match &result {
                     Ok(applied) => {
                         if !write.precedes_folds() {
-                            for (row, applied) in write.session_rows().zip(applied) {
+                            for (row, applied) in write.session_rows().zip(&applied.accepted) {
                                 if *applied {
                                     self.foreground_summaries.remove(&row);
                                 }
                             }
                         }
-                        if applied.iter().any(|&applied| applied) {
+                        if applied.accepted.iter().any(|&applied| applied) {
                             self.after_commit(AfterCommit {
                                 content: true,
                                 wrote: record::Wrote::Summaries,
@@ -1662,21 +1663,38 @@ impl IndexWriterThread {
                     }
                     Err(error) => self.after_failed_unit(error),
                 }
-                if (waited_for || write.precedes_folds())
-                    && result.is_ok()
+                let cache_update = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|applied| applied.end_states(*write));
+                let end_states = Arc::clone(&self.summaries.end_states);
+                let publish_cache = move |lost: Option<&StoreError>| {
+                    if lost.is_none()
+                        && let Some(update) = cache_update
+                    {
+                        update(&mut end_states.locked());
+                    }
+                };
+                if result.is_ok()
                     && let Some(batch) = &mut self.batch
                 {
-                    batch.waited_for = true;
-                    batch.owed.push(Box::new(move |lost| {
-                        let result = match lost {
-                            Some(error) => Err(error.for_group_member()),
-                            None => result,
-                        };
-                        let _ = reply.send(result);
-                    }));
+                    if needs_commit {
+                        batch.waited_for = true;
+                        batch.owed.push(Box::new(move |lost| {
+                            publish_cache(lost);
+                            let result = match lost {
+                                Some(error) => Err(error.for_group_member()),
+                                None => result,
+                            };
+                            let _ = reply.send(result);
+                        }));
+                        continue;
+                    }
+                    batch.owed.push(Box::new(publish_cache));
                 } else {
-                    let _ = reply.send(result);
+                    publish_cache(None);
                 }
+                let _ = reply.send(result);
             }
             let search_waited = search_waited
                 || !search_fences.is_empty()
@@ -2205,11 +2223,6 @@ impl IndexWriterThread {
                     .errors
                     .push(polylogue_model::Failure::new("summary", &e));
                 let _ = reply.send(Ok(*report));
-            }
-            (Err(e), summary_thread::SummaryWaiter::Session(request)) => {
-                request.answer(Err(StoreError::Failed(polylogue_model::Failure::new(
-                    "summary", &e,
-                ))));
             }
             (Err(e), summary_thread::SummaryWaiter::Nobody) => {
                 self.report

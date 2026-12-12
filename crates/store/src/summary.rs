@@ -387,7 +387,6 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
         index,
         &mut |write| apply(index, &write, &versions),
         &|| false,
-        &Vec::new,
         true,
     )
 }
@@ -468,19 +467,12 @@ impl<'a> Pass<'a> {
         self
     }
 
-    /// Folds resume from, and leave, the end states `end_states` keeps for
-    /// the index `read` holds.
-    pub(crate) fn keeping_end_states(
+    pub(crate) fn with_end_states(
         mut self,
-        read: &Connection,
         end_states: std::sync::Arc<std::sync::Mutex<ordered::EndStates>>,
-    ) -> Result<Self> {
-        end_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .for_index(crate::meta_get(read, "index_instance")?);
+    ) -> Self {
         self.end_states = Some(end_states);
-        Ok(self)
+        self
     }
 
     /// Computes rounds of due sessions until none is left below the last
@@ -488,17 +480,15 @@ impl<'a> Pass<'a> {
     /// returns the sessions done. Sessions are taken newest activity first,
     /// once each, so one whose rows change while it is computed stays pending
     /// for the next pass instead of being retried here.
-    /// Sessions readers wait for (`asked`) are computed before the next
-    /// session of a round. Sessions whose background changes are still
+    /// Sessions whose background changes are still
     /// settling, or whose live chain is unfinished ([`settle`]), wait for
     /// [`QUIET_FOR`] unless `waiting` says to take them too (a caller
     /// that waits for every summary).
     pub(crate) fn run(
         &self,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+        write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
-        asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         waiting: bool,
     ) -> Result<u64> {
         let mut done = 0;
@@ -512,7 +502,7 @@ impl<'a> Pass<'a> {
             },
             whole: FromStartCount::default(),
         };
-        while let Some(n) = self.round(read, write, &mut progress, stopping, asked)? {
+        while let Some(n) = self.round(read, write, &mut progress, stopping)? {
             done += n;
         }
         let whole = progress.whole;
@@ -532,7 +522,7 @@ impl<'a> Pass<'a> {
     pub(crate) fn answer(
         &self,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+        write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
         asked: Vec<ask::SummaryRequest>,
     ) -> Result<()> {
@@ -548,6 +538,9 @@ impl<'a> Pass<'a> {
         }
         let mut first_error = None;
         for (session, requests) in sessions {
+            if !requests.iter().any(ask::SummaryRequest::is_waited_for) {
+                continue;
+            }
             let result: Result<bool> = (|| {
                 let pk: Option<i64> = read.scalar_optional(
                     "SELECT s.pk FROM session s JOIN summary_pending d ON d.session_pk=s.pk WHERE s.id=?1",
@@ -556,13 +549,9 @@ impl<'a> Pass<'a> {
                 if let Some(pk) = pk {
                     self.compute(
                         read,
-                        &mut |mut step| {
-                            step.reader_waits = true;
-                            write(step)
-                        },
+                        write,
                         vec![pk],
                         stopping,
-                        &Vec::new,
                         &mut FromStartCount::default(),
                     )?;
                 }
@@ -587,10 +576,9 @@ impl<'a> Pass<'a> {
     fn round(
         &self,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+        write: &mut dyn FnMut(Write) -> Result<Applied>,
         progress: &mut Progress,
         stopping: &dyn Fn() -> bool,
-        asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
     ) -> Result<Option<u64>> {
         // Newest activity first, so the sessions a person is working in now
         // are summarized before old ones a catch-up reached.
@@ -616,7 +604,7 @@ impl<'a> Pass<'a> {
         };
         progress.below = (at, last);
         let pending = page.into_iter().map(|(pk, _)| pk).collect();
-        self.compute(read, write, pending, stopping, asked, &mut progress.whole)
+        self.compute(read, write, pending, stopping, &mut progress.whole)
             .map(Some)
     }
 
@@ -624,10 +612,9 @@ impl<'a> Pass<'a> {
     fn compute(
         &self,
         read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+        write: &mut dyn FnMut(Write) -> Result<Applied>,
         pending: Vec<i64>,
         stopping: &dyn Fn() -> bool,
-        asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         whole: &mut FromStartCount,
     ) -> Result<u64> {
         // The unordered step: summaries that mark rows or have their own causes.
@@ -639,7 +626,6 @@ impl<'a> Pass<'a> {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
-            self.answer_asked(read, write, stopping, asked)?;
             let tx = self.snapshot(read)?;
             let snapshot = tx.as_deref().unwrap_or(read);
             let Some((token, pending)) = Token::read(snapshot, pk)? else {
@@ -769,6 +755,7 @@ impl<'a> Pass<'a> {
             taken.push(Fold {
                 pk,
                 token,
+                resume_at: token.summary,
                 stale,
                 marked: pending.from,
                 from,
@@ -782,49 +769,39 @@ impl<'a> Pass<'a> {
             let applied = write(Write {
                 sessions: first,
                 finish: false,
-                reader_waits: false,
             })?;
-            let mut applied = applied.into_iter();
-            taken.retain(|fold| !fold.needs_write || applied.next().expect("one answer per write"));
+            let mut accepted = applied.accepted.into_iter();
+            taken.retain_mut(|fold| {
+                if !fold.needs_write {
+                    return true;
+                }
+                // The fold must see exactly the unordered write it follows.
+                fold.token.summary = applied.commit;
+                accepted.next().expect("one answer per write")
+            });
         }
         let folds = taken.into_iter();
         if let Some(workers) = &self.fold_workers
             && folds.size_hint().1.is_some_and(|n| n > 1)
         {
-            return workers.finish(self, read, write, stopping, asked, whole, folds, second);
+            return workers.finish(self, read, write, stopping, whole, folds, second);
         }
         for fold in folds {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
-            self.answer_asked(read, write, stopping, asked)?;
             finish_fold(
                 fold.run(read, self.end_states.as_deref())?,
                 whole,
                 &mut second,
             );
         }
-        write_folds(write, &mut second, false)
+        write_folds(write, &mut second)
     }
 
     /// Each session is read in a pinned snapshot.
     fn snapshot<'c>(&self, read: &'c Connection) -> Result<Option<Transaction<'c>>> {
         Ok(Some(read.unchecked_transaction()?))
-    }
-
-    /// Computes the sessions readers wait for now, before going on.
-    fn answer_asked(
-        &self,
-        read: &Connection,
-        write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
-        stopping: &dyn Fn() -> bool,
-        asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
-    ) -> Result<()> {
-        let asked = asked();
-        if asked.is_empty() {
-            return Ok(());
-        }
-        self.answer(read, write, stopping, asked)
     }
 
     /// The summaries the session needs: every fold and what follows from
@@ -889,6 +866,8 @@ impl<'a> Pass<'a> {
 struct Fold {
     pk: i64,
     token: Token,
+    /// The published summary the fold started from, before its own row marks.
+    resume_at: Option<i64>,
     stale: Vec<usize>,
     marked: Key,
     from: Key,
@@ -909,6 +888,7 @@ impl Fold {
         let Self {
             pk,
             token,
+            resume_at,
             stale,
             marked,
             from,
@@ -943,7 +923,7 @@ impl Fold {
             conn: snapshot,
             end_states,
         }
-        .session_with_layout(pk, &from, Some((&lines_from, lines_moved)))?;
+        .session_with_layout(pk, &from, Some((&lines_from, lines_moved)), resume_at)?;
         crate::writer::folded(run.read);
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
@@ -979,7 +959,11 @@ impl Fold {
                 computed: stale,
                 output,
                 restart: None,
-                folded: Some((run.after, run.kept)),
+                folded: Some(Folded {
+                    after: run.after,
+                    kept: run.kept,
+                    end: run.end,
+                }),
             },
             from_start,
         )))
@@ -1015,9 +999,8 @@ fn finish_fold(
 }
 
 fn write_folds(
-    write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+    write: &mut dyn FnMut(Write) -> Result<Applied>,
     output: &mut Vec<SessionWrite>,
-    reader_waits: bool,
 ) -> Result<u64> {
     if output.is_empty() {
         return Ok(0);
@@ -1025,9 +1008,8 @@ fn write_folds(
     let applied = write(Write {
         sessions: std::mem::take(output),
         finish: true,
-        reader_waits,
     })?;
-    Ok(applied.into_iter().filter(|ok| *ok).count() as u64)
+    Ok(applied.accepted.into_iter().filter(|ok| *ok).count() as u64)
 }
 
 /// A session's ID, for what the worker says it is doing.
@@ -1065,12 +1047,14 @@ struct SummaryPending {
 
 /// What a session's summaries were computed from: the change counter of
 /// its own rows (`session.changed`; `None` once the session is gone) and the
-/// count of markings of it (`summary_due.marked`), which moves with every
-/// cause, including those outside its rows.
+/// count of markings of it (`summary_pending.marked`), which moves with
+/// every cause. The last summary commit distinguishes a new pending mark
+/// from an earlier one and fences overlapping unordered writes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Token {
     changed: Option<i64>,
     marked: i64,
+    summary: Option<i64>,
 }
 
 impl Token {
@@ -1095,11 +1079,21 @@ impl Token {
         let Some((marked, pending)) = pending else {
             return Ok(None);
         };
-        let changed = conn
-            .prepare_cached("SELECT commit_number FROM session WHERE pk = ?1")?
-            .query_row([pk], |r| r.get(0))
-            .optional()?;
-        Ok(Some((Self { changed, marked }, pending)))
+        let (changed, summary) = conn
+            .prepare_cached(
+                "SELECT commit_number, summary_commit_number FROM session WHERE pk = ?1",
+            )?
+            .query_row([pk], |r| Ok((Some(r.get(0)?), r.get(1)?)))
+            .optional()?
+            .unwrap_or_default();
+        Ok(Some((
+            Self {
+                changed,
+                marked,
+                summary,
+            },
+            pending,
+        )))
     }
 }
 
@@ -1109,7 +1103,6 @@ pub(crate) struct Write {
     sessions: Vec<SessionWrite>,
     /// The round's last step: an applied session's mark is cleared.
     finish: bool,
-    pub(crate) reader_waits: bool,
 }
 
 impl Write {
@@ -1134,28 +1127,63 @@ struct SessionWrite {
     /// An earlier row reached by the unordered step's marks.
     restart: Option<Key>,
     /// Where the folds started and the states they kept, when they ran.
-    folded: Option<(Key, Vec<ordered::ResumeState>)>,
+    folded: Option<Folded>,
+}
+
+struct Folded {
+    after: Key,
+    kept: Vec<ordered::ResumeState>,
+    end: Option<u64>,
+}
+
+pub(crate) struct Applied {
+    pub(crate) accepted: Vec<bool>,
+    commit: Option<i64>,
 }
 
 /// Applies one step in one transaction of `index`: each session's outputs
 /// and summary versions, only while its token is the one its inputs were
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
-pub(crate) fn apply(index: &Connection, write: &Write, versions: &Versions) -> Result<Vec<bool>> {
+pub(crate) fn apply(index: &Connection, write: &Write, versions: &Versions) -> Result<Applied> {
     let tx = crate::unit::Unit::begin(index)?;
-    let counter = crate::archive::bump_counter(&tx)?;
-    let applied = apply_in(&tx, write, counter, versions)?;
+    let applied = apply_in(&tx, write, versions)?;
     tx.commit()?;
     Ok(applied)
 }
 
-fn apply_in(
-    tx: &Connection,
-    write: &Write,
-    counter: i64,
-    versions: &Versions,
-) -> Result<Vec<bool>> {
+/// End states become eligible only when the writer commits these outputs.
+impl Applied {
+    pub(crate) fn end_states(
+        &self,
+        write: Write,
+    ) -> Option<impl FnOnce(&mut ordered::EndStates) + use<>> {
+        let states: Vec<_> = write
+            .sessions
+            .into_iter()
+            .zip(&self.accepted)
+            .filter_map(|(session, &accepted)| {
+                if !accepted {
+                    return None;
+                }
+                Some((session.pk, session.folded?.end?))
+            })
+            .collect();
+        let commit = self.commit?;
+        if states.is_empty() {
+            return None;
+        }
+        Some(move |cache: &mut ordered::EndStates| {
+            for (pk, candidate) in states {
+                cache.publish(pk, candidate, commit);
+            }
+        })
+    }
+}
+
+fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Applied> {
     let mut applied = Vec::with_capacity(write.sessions.len());
+    let mut commit = None;
     let mut state = tx.prepare_cached(
         "INSERT INTO summary_state(name, session_pk, version) VALUES (?1, ?2, ?3)
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version",
@@ -1171,6 +1199,10 @@ fn apply_in(
             applied.push(false);
             continue;
         }
+        let counter = match commit {
+            Some(counter) => counter,
+            None => *commit.insert(crate::archive::bump_counter(tx)?),
+        };
         apply_output(tx, session.pk, &session.output, counter)?;
         if let Some(restart) = &session.restart {
             // A retry still has to reach these rows once their marks are stored.
@@ -1179,19 +1211,19 @@ fn apply_in(
             )?
             .execute(params![session.pk, restart.0])?;
         }
-        if let Some((after, kept)) = &session.folded {
-            live::apply(tx, session.pk, after, &session.output.live, counter)?;
+        if let Some(folded) = &session.folded {
+            live::apply(tx, session.pk, &folded.after, &session.output.live, counter)?;
             if let Some(found) = &session.output.links {
-                links::apply(tx, session.pk, after, found)?;
+                links::apply(tx, session.pk, &folded.after, found)?;
             }
-            ordered::keep(tx, session.pk, after, kept)?;
+            ordered::keep(tx, session.pk, &folded.after, &folded.kept)?;
         }
         for &i in &session.computed {
             state.execute(params![name_of(i), session.pk, versions[name_of(i)]])?;
         }
-        if !session.computed.is_empty() {
-            // Its summaries reach the change feed; its own rows did not
-            // change.
+        if session.token.changed.is_some() {
+            // Fence both steps and distinguish a new pending cycle from one
+            // that completed. Its own rows did not change.
             tx.prepare_cached("UPDATE session SET summary_commit_number = ?2 WHERE pk = ?1")?
                 .execute(params![session.pk, counter])?;
         }
@@ -1201,7 +1233,10 @@ fn apply_in(
         }
         applied.push(true);
     }
-    Ok(applied)
+    Ok(Applied {
+        commit,
+        accepted: applied,
+    })
 }
 
 /// Writes one session's outputs.

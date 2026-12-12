@@ -1102,12 +1102,12 @@ pub fn page(
     require_page_delivery(&reading)?;
     let page = match route {
         Route::Session(scope) => {
-            let addressed = addressed_source(&scope);
-            let page = session::page(reader, services, request, operation, scope)?;
+            let (page, seen, addressed) =
+                session::page(reader, services, request, operation, scope)?;
             record_addressed_page(
                 reader, services, operation, request, &reading, addressed, history,
             )?;
-            page
+            (page, seen)
         }
         Route::Links(scope) => {
             let addressed = addressed_source(&scope);
@@ -1443,6 +1443,21 @@ pub fn stream(
         Route::Object(reference) => {
             return object::stream(reader, services, request, operation, reference, output);
         }
+        Route::Session(scope) => {
+            let (reading, _) = reading(request)?;
+            let session = session::SessionReading::open(reader, request, operation, scope, None)?;
+            return prepared(
+                reader,
+                services,
+                operation,
+                &reading,
+                |_, snapshot, _, _| {
+                    session::stream(
+                        reader, services, request, operation, session, snapshot, output,
+                    )
+                },
+            );
+        }
         route => route,
     };
     let query_route = matches!(&route, Route::Rows);
@@ -1455,9 +1470,7 @@ pub fn stream(
         |compiled, snapshot, header, near| {
             let record = query_route && executes_query(&reading, compiled);
             let execute = || match route {
-                Route::Session(scope) => session::stream(
-                    reader, services, request, operation, scope, snapshot, output,
-                ),
+                Route::Session(_) => unreachable!("session already prepared"),
                 Route::Links(scope) => links::stream(
                     reader, services, request, operation, scope, snapshot, output,
                 ),

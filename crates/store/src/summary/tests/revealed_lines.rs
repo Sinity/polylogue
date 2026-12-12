@@ -23,7 +23,6 @@ fn duplicate_write(
             folded: None,
         }],
         finish: false,
-        reader_waits: false,
     }
 }
 
@@ -43,7 +42,9 @@ fn hidden() -> (WriterArchive, Connection, i64, i64) {
     crate::summary::mark(&conn, session, &crate::summary::Key::start(), None).unwrap();
     let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
     assert_eq!(
-        crate::summary::apply(&conn, &hide, &super::super::builtin_versions()).unwrap(),
+        crate::summary::apply(&conn, &hide, &super::super::builtin_versions())
+            .unwrap()
+            .accepted,
         vec![true]
     );
     (world, conn, session, message)
@@ -162,12 +163,11 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
         &mut |write| {
             assert!(!write.finish);
             let applied = crate::summary::apply(&conn, &write, &super::super::builtin_versions())?;
-            assert_eq!(applied, [true]);
+            assert_eq!(applied.accepted, [true]);
             committed.set(true);
             Ok(applied)
         },
         &|| committed.get(),
-        &Vec::new,
         true,
     );
     assert!(matches!(result, Err(crate::StoreError::WriterGone)));
@@ -237,7 +237,9 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(
-            crate::summary::apply(&conn, &reveal, &super::super::builtin_versions()).unwrap(),
+            crate::summary::apply(&conn, &reveal, &super::super::builtin_versions())
+                .unwrap()
+                .accepted,
             vec![false]
         );
         let after: Vec<Vec<u8>> = conn
