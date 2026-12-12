@@ -1,7 +1,7 @@
 //! Acquisition of a pinned observation. Its only writes are archive facts.
 
 use crate::{CaptureTimes, EngineError, read};
-use polylogue_sources::{OriginSpec, Parse};
+use polylogue_sources::{Arrival, OriginSpec, Parse, Support};
 use polylogue_store::blobs::Blobs;
 use polylogue_store::source_read::{RawRange, RawStreamRole};
 use polylogue_store::staging::PreparedBody;
@@ -38,13 +38,19 @@ pub(crate) struct FileCapture {
 pub(crate) enum Framing {
     Ranges,
     Document,
-    Export,
+    Stream,
 }
 
 impl Framing {
     pub(crate) fn of(origin: &OriginSpec, path: &std::path::Path) -> Self {
         match (origin.open)(path) {
-            Some(Parse::Export(_)) => Self::Export,
+            Some(Parse::Export(_)) => Self::Stream,
+            // A received attachment needs one complete observation. A
+            // range continuation extends the revision, but leaves the
+            // original observation at its first committed prefix.
+            None if origin.arrival == Arrival::Spool && origin.support == Support::Kept => {
+                Self::Stream
+            }
             Some(parser) if parser.is_document() => Self::Document,
             _ => Self::Ranges,
         }
@@ -216,10 +222,10 @@ impl CapturedFile {
 }
 
 impl FileCapture {
-    /// Charge one range at a time. An export streams directly to staging.
+    /// Charge one range at a time. Streams go directly to staging.
     pub(crate) fn memory(&self) -> u64 {
         match self.framing {
-            Framing::Export => 0,
+            Framing::Stream => 0,
             Framing::Document => self.facts.size - self.stored,
             Framing::Ranges => self.chunk.min(self.facts.size - self.stored),
         }
@@ -235,7 +241,7 @@ impl FileCapture {
 
     pub(crate) fn holds_worker(&self) -> bool {
         match self.framing {
-            Framing::Export => true,
+            Framing::Stream => true,
             // A document is stored whole, in one part: a large one holds
             // its worker as long as a stream does.
             Framing::Document | Framing::Ranges => self.facts.size - self.stored > self.chunk,
@@ -280,7 +286,7 @@ impl FileCapture {
             archive.stop().check()?;
             let from = self.stored;
             let end = match self.framing {
-                Framing::Document | Framing::Export => total,
+                Framing::Document | Framing::Stream => total,
                 Framing::Ranges => total.min(from.saturating_add(self.chunk)),
             };
             let mut batch = crate::capture::batch(self.input.clone(), self.change.clone(), end);
@@ -288,14 +294,16 @@ impl FileCapture {
             if first {
                 batch.observation = Some(self.observation.clone());
             }
-            let (body, record) = if matches!(self.framing, Framing::Export) {
-                let mut file = match &self.frozen {
-                    Some(snapshot) => snapshot.open()?,
-                    None => read::open_source(&self.path)?,
+            let (body, observed) = if matches!(self.framing, Framing::Stream) {
+                let (mut file, observed) = match &self.frozen {
+                    Some(snapshot) => (snapshot.open()?, snapshot.observed.clone()),
+                    None => {
+                        let file = read::open_source(&self.path)?;
+                        let observed = read::file_snapshot(&file.metadata()?)?;
+                        read::check_source(&file, &self.path, self.facts)?;
+                        (file, observed)
+                    }
                 };
-                if self.frozen.is_none() {
-                    read::check_source(&file, &self.path, self.facts)?;
-                }
                 file.seek(SeekFrom::Start(from))?;
                 let prepared = time(TimedStage::Store, || {
                     archive.prepare_bytes((&mut file).take(end - from))
@@ -305,15 +313,12 @@ impl FileCapture {
                 }
                 if prepared.len() != end - from {
                     return Err(polylogue_store::StoreError::SourceChanged(
-                        "source ended during export capture",
+                        "source ended during streaming capture",
                     )
                     .into());
                 }
                 *read += prepared.len();
-                let record = self
-                    .context
-                    .finish(RawRange { start: from, end }, prepared.hash());
-                (PreparedBody::from(prepared), record)
+                (PreparedBody::from(prepared), observed)
             } else {
                 let started = std::time::Instant::now();
                 let (bytes, observed) =
@@ -342,17 +347,16 @@ impl FileCapture {
                             .map(PreparedBody::from)
                     }
                 })?;
-                let record = self.context.finish_file(
-                    RawRange { start: from, end },
-                    body.hash(),
-                    self.input.clone(),
-                    observed,
-                    RawStreamRole::ProviderBytes,
-                    RawRange { start, end: total },
-                );
-                (body, record)
+                (body, observed)
             };
-            batch.capture_read = Some(record);
+            batch.capture_read = Some(self.context.finish_file(
+                RawRange { start: from, end },
+                body.hash(),
+                self.input.clone(),
+                observed,
+                RawStreamRole::ProviderBytes,
+                RawRange { start, end: total },
+            ));
             if end == total {
                 batch.release = crate::pool::hold(hand, end - from);
             }

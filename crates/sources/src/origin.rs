@@ -958,6 +958,27 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
+        name: crate::browser_file::ORIGIN,
+        arrival: Arrival::Spool,
+        support: Support::Kept,
+        route: Route::Capture,
+        root: Root::STATE,
+        locations: &["polylogue/browser-capture/*/*.pfile"],
+        recognize: |path, head| {
+            path.extension().is_some_and(|e| e == "pfile")
+                && head
+                    .bytes
+                    .starts_with(polylogue_model::capture_log::FILE_MAGIC)
+        },
+        side_file: Some(|_| {
+            Some(SideFile::unlinked(
+                crate::browser_capture::ORIGIN,
+                SideKind::Attachment,
+            ))
+        }),
+        ..LIVE
+    },
+    OriginSpec {
         name: crate::pi::ORIGIN,
         parts: parts!(crate::pi::PART, crate::inline_bytes::PART),
         root: Root {

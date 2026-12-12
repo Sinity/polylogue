@@ -241,3 +241,38 @@ fn a_file_written_in_a_new_directory_before_notify_watches_it_is_reported() {
     assert!(reported.contains(&file), "{reported:?}");
     fault::clear();
 }
+
+#[test]
+fn browser_file_shares_capture_watch_but_is_only_a_side_file() {
+    use polylogue_sources::{browser_capture, browser_file};
+    let home = tempfile::tempdir().unwrap();
+    let mut config = crate::test_config();
+    config.home = home.path().to_path_buf();
+    config.tool_dirs.clear();
+    let spool = config.spool_dir(browser_capture::ORIGIN);
+    assert_eq!(spool, config.spool_dir(browser_file::ORIGIN));
+    let provider = spool.join("example");
+    fs::create_dir_all(&provider).unwrap();
+    let file = provider.join("outcome.pfile");
+    fs::write(&file, polylogue_model::capture_log::FILE_MAGIC).unwrap();
+    fs::write(
+        provider.join("partial.tmp"),
+        polylogue_model::capture_log::FILE_MAGIC,
+    )
+    .unwrap();
+    fs::write(provider.join("other.pfile"), b"{}").unwrap();
+    let found = crate::collect::discover(&config);
+    let files: Vec<_> = found
+        .iter()
+        .filter(|f| f.path.starts_with(&provider))
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, file);
+    assert_eq!(files[0].origin, browser_file::ORIGIN);
+    assert_eq!(files[0].kind, crate::collect::FileKind::Side);
+    let (changed, errors) = crate::collect::scan_paths(&config, &[file.clone()].into());
+    assert!(errors.is_empty());
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].path, file);
+    assert_eq!(changed[0].origin.name, browser_file::ORIGIN);
+}

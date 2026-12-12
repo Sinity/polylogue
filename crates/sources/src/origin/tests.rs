@@ -40,6 +40,7 @@ fn every_spool_lies_in_polylogue_s_state_directory() {
                 "browser-capture",
                 PathBuf::from("polylogue/browser-capture")
             ),
+            ("browser-file", PathBuf::from("polylogue/browser-capture")),
             ("ai-studio", PathBuf::from("polylogue/drive/ai-studio")),
             (
                 "ai-studio-drive-attachment",

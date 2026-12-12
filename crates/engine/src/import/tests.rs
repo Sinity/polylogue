@@ -885,6 +885,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
 }
 
 mod browser_files;
+mod browser_receipt;
 mod rebuilt;
 
 mod assets;
