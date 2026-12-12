@@ -552,7 +552,7 @@ pub enum ChatUpdate {
         binding: ChatBinding,
         conversation: String,
         turn: String,
-        capture: crate::capture_log::Receipt,
+        capture: Box<crate::capture_log::Receipt>,
         evidence: serde_json::Value,
     },
 }

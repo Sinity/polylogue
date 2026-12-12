@@ -91,7 +91,7 @@ fn submitted(conversation: &str) -> ChatUpdate {
         binding: binding(),
         conversation: conversation.into(),
         turn: "new-turn".into(),
-        capture: polylogue_model::capture_log::Receipt {
+        capture: Box::new(polylogue_model::capture_log::Receipt {
             provider: "chatgpt".into(),
             conversation: conversation.into(),
             input: polylogue_sources::browser_capture::capture_log_path("chatgpt", conversation),
@@ -99,7 +99,7 @@ fn submitted(conversation: &str) -> ChatUpdate {
             end: 1024,
             digest: "ab".repeat(32),
             observation_id: "profile:run".into(),
-        },
+        }),
         evidence: json!({"current_node": "new-turn"}),
     }
 }
