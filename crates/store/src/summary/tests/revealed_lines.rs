@@ -52,8 +52,8 @@ fn a_revealed_branch_is_inherited_before_the_summary_runs() {
     pause.wait().unwrap();
     assert_eq!(
         crate::summary::lines::counted::now()[2] - bodies_before,
-        1,
-        "withdrawal reveals one retained message with no newly composed body"
+        0,
+        "the withdrawal already recomposed the surviving statement"
     );
     let reader = pool.reader().unwrap();
     let (parts, parents, _) = reader.parent_parts(&sid("child")).unwrap();
@@ -73,6 +73,11 @@ fn a_revealed_branch_is_inherited_before_the_summary_runs() {
     assert_eq!(
         shown.entries,
         crate::summary::lines::computed_entries(reader.conn().unwrap(), shown.session_pk).unwrap()
+    );
+    assert_eq!(
+        crate::summary::lines::counted::now()[2] - bodies_before,
+        1,
+        "the independent reconstruction must actually read the surviving body"
     );
     assert_eq!(old.item_index(&sid("parent")).unwrap().unwrap(), hidden);
     pause.release();

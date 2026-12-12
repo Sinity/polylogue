@@ -1153,10 +1153,10 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
     assert_eq!(whole.read, 10_001);
-    // The lines start from the last message before the new one: two units
-    // placed, one message made from its blocks, its two lines written.
+    // Layout visits the previous unit and the append. It takes the new
+    // entries from composition and writes only the two new lines.
     let after = super::lines::counted::now();
-    assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 1, 2]);
+    assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 0, 2]);
     // An older fold mark must not widen the next transcript change.
     for n in 1..=3 {
         let before = super::lines::counted::now();
@@ -1165,7 +1165,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
             prose("s", 10_000 + n, 500_000 + i64::from(n), "a new prompt"),
         );
         let after = super::lines::counted::now();
-        assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 1, 2]);
+        assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 0, 2]);
     }
     pause.release();
     assert_eq!(appended.output.counts, whole.output.counts);

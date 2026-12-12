@@ -222,29 +222,31 @@ fn copied_parent_subsets_do_not_renumber_their_original_own_session() {
 #[test]
 fn metadata_order_has_an_id_tiebreak_and_never_reads_message_bodies() {
     let w = test_archive();
+    // A portable reading can declare the same order for distinct messages.
+    // Let the writer publish that tie and the corresponding transcript together.
+    let tied = |id| {
+        let mut record = row(20, message(id, "s"));
+        record.attributes.order = Some(20);
+        record
+    };
     write(
         &w,
         batch(
             "ties",
             Route::Live,
             0,
-            vec![
-                row(20, message("z", "s")),
-                row(20, message("a", "s")),
-                row(90, message("m", "s")),
-            ],
+            vec![tied("z"), tied("a"), row(90, message("m", "s"))],
             &["s"],
         ),
     );
-    let index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-    index
-        .execute(
-            "UPDATE message SET session_order=X'00' WHERE id IN ('claude-code:a', 'claude-code:z')",
-            [],
-        )
-        .unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
+    let equal: bool = reader.conn().unwrap().query_row(
+        "SELECT count(*)=2 AND count(DISTINCT session_order)=1 FROM message WHERE id IN ('claude-code:a', 'claude-code:z')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(equal);
     reader
         .conn()
         .unwrap()
