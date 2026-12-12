@@ -26,6 +26,7 @@ use crate::archive::Archive;
 use crate::source::ArchiveSchema;
 use crate::staging::PreparedBytes;
 use crate::staging::StoredInput;
+use crate::user_writes::{MailRequest, Taken};
 use crate::writer::capture::CaptureJob;
 use crate::{Batch, Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
@@ -180,6 +181,11 @@ type WriteOutcome = Result<Committed<crate::user_writes::WriteResult>>;
 /// A message on the authored writer's queue (user requests) or the query
 /// writer's queue (the rest).
 enum UserMsg {
+    Consume(
+        Box<UserRequest<MailRequest>>,
+        Option<Arc<ParentLifetime>>,
+        SyncSender<Result<Taken>>,
+    ),
     Request(
         Box<CheckedRequest<StepWrite>>,
         Option<polylogue_model::authored::LineStep>,
@@ -640,20 +646,59 @@ impl ArchiveSender {
         *self.0.followed.locked()
     }
 
-    /// The request accepted under `id`, and the delivery it recorded under
-    /// that ID (none when the request recorded something else), with every
-    /// event of it committed or still queued for the writer, in the stored
-    /// event order: what an act's reply is derived from.
+    /// Claim or settle under one authored write lock. No provisional
+    /// payload may escape through the reply.
+    pub fn consume(
+        &self,
+        request: UserRequest<MailRequest>,
+        parent: Option<Arc<ParentLifetime>>,
+    ) -> Result<Taken> {
+        let (reply, wait) = sync_channel(1);
+        self.send_user(
+            Queue::Authored,
+            UserMsg::Consume(Box::new(request), parent, reply),
+        )?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+
+    pub fn pending_mail(
+        &self,
+        resumes: bool,
+        sessions: Option<&[polylogue_model::SessionId]>,
+    ) -> Result<Vec<(String, String)>> {
+        crate::user_writes::pending(&self.authored_reads()?, resumes, sessions)
+    }
+
+    /// Rebuild the observer on startup from committed local anchors.
+    pub fn transcript_watches(&self) -> Result<Vec<crate::user_writes::TranscriptWatch>> {
+        let conn = self.authored_reads()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT d.recipient_id,d.id,e.channel,e.detail FROM authored.delivery_event e
+             JOIN authored.delivery d ON d.id=e.delivery
+             WHERE d.execution='live' AND d.recipient_kind='session' AND e.outcome='tracking'
+               AND e.channel IN ('hook','inbox')
+               AND EXISTS (SELECT 1 FROM authored.delivery_event claim WHERE claim.delivery=d.id
+                           AND claim.outcome='unknown' AND claim.channel=e.channel)
+               AND NOT EXISTS (SELECT 1 FROM authored.delivery_event newer WHERE newer.delivery=d.id
+                           AND newer.outcome='tracking' AND newer.commit_number>e.commit_number)
+               AND NOT EXISTS (SELECT 1 FROM authored.delivery_event done WHERE done.delivery=d.id
+                                AND done.outcome IN ('closed','in_conversation','not_sent'))
+             ORDER BY e.commit_number",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(crate::user_writes::TranscriptWatch {
+                    session: r.get(0)?,
+                    delivery: r.get(1)?,
+                    channel: r.get(2)?,
+                    anchor: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Acts and retries are described by the same committed evidence.
     pub fn accepted_delivery(&self, id: &str) -> Result<Option<AcceptedDelivery>> {
-        // Queued events first: one that commits meanwhile is then read
-        // committed, never missed.
-        let queued: Vec<UserRequest> = self
-            .pending_deliveries()
-            .into_iter()
-            .filter(
-                |r| matches!(&r.write, UserWrite::DeliveryEvent { delivery, .. } if delivery == id),
-            )
-            .collect();
         let conn = self.authored_reads()?;
         let Some(receipt) = crate::authored_records::stored_request(&conn, id)? else {
             return Ok(None);
@@ -668,43 +713,7 @@ impl ArchiveSender {
                 UserWrite::Deliver(_) | UserWrite::Delivered(_)
             ) {
             false => None,
-            true => {
-                let mut record = crate::authored_records::delivery_from(&conn, id)?;
-                for r in queued {
-                    let UserWrite::DeliveryEvent {
-                        outcome,
-                        channel,
-                        reason,
-                        detail,
-                        ..
-                    } = r.write
-                    else {
-                        continue;
-                    };
-                    if record.events.iter().any(|event| event.request == r.id) {
-                        continue;
-                    }
-                    let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms()).ok_or_else(
-                        || StoreError::Invalid(format!("event {} has no stored time", r.id)),
-                    )?;
-                    record
-                        .events
-                        .push(polylogue_model::authored::DeliveryEvent {
-                            request: r.id,
-                            at,
-                            facts: polylogue_model::authored::DeliveryFacts {
-                                outcome,
-                                channel,
-                                reason,
-                                detail,
-                            },
-                        });
-                }
-                record
-                    .events
-                    .sort_by(|a, b| (a.at, &a.request).cmp(&(b.at, &b.request)));
-                Some(record)
-            }
+            true => Some(crate::authored_records::delivery_from(&conn, id)?),
         };
         Ok(Some(AcceptedDelivery { request, delivery }))
     }
@@ -983,6 +992,12 @@ impl WriterThread {
                 break;
             };
             match message {
+                UserMsg::Consume(request, parent, reply) => {
+                    let result = self
+                        .check_user_parent(&request.id, parent.as_deref())
+                        .and_then(|()| self.consume(*request));
+                    let _ = reply.send(result);
+                }
                 UserMsg::Request(submission, step, reply) => {
                     let CheckedRequest {
                         request,
@@ -1079,6 +1094,64 @@ impl WriterThread {
             .push(polylogue_model::Failure::new(what, error));
     }
 
+    fn consume(&self, request: UserRequest<MailRequest>) -> Result<Taken> {
+        use crate::user_writes::Mailbox;
+        if matches!(
+            request.write.action,
+            Mailbox::Mail { .. } | Mailbox::Standing { .. }
+        ) && request.authorship.via != polylogue_model::authorship::Channel::Hook
+        {
+            return Err(StoreError::Invalid(
+                "only a hook may take mail or permission".into(),
+            ));
+        }
+        let tx = self.begin()?;
+        // The first event owns the hook invocation. A retry must not
+        // advance to a different permission or reveal an old body.
+        if crate::authored_records::stored_request(&tx, &request.id)?.is_some() {
+            return Err(StoreError::Conflict(request.id));
+        }
+        let taken = request.write.select(&tx)?;
+        let mut number = None;
+        let facts = request.write.facts();
+        for id in &taken.changed {
+            for fact in &facts {
+                let event = UserRequest {
+                    id: if number.is_some() {
+                        crate::user_writes::new_request_id()
+                    } else {
+                        request.id.clone()
+                    },
+                    machine: request.machine.clone(),
+                    authorship: request.authorship.clone(),
+                    at: request.at,
+                    write: UserWrite::delivery_event(id, fact.clone()),
+                };
+                number = Some(self.append_event(&tx, &event)?);
+            }
+        }
+        if let Some(number) = number {
+            crate::fault::check("write.before_publication", &request.id)?;
+            self.commit(tx, number, crate::completion::CommittedParts::AUTHORED)?;
+        }
+        Ok(taken)
+    }
+
+    // Each portable request captures the rows at its own logical position.
+    // Publish only the final position, after the entire transaction commits.
+    fn append_event(&self, tx: &rusqlite::Transaction<'_>, event: &UserRequest) -> Result<i64> {
+        crate::authored_records::lines::require_independent(tx, event)?;
+        let number = self.bump(tx)?;
+        crate::user_writes::apply_resolving(
+            tx,
+            tx,
+            event,
+            number,
+            crate::user_writes::Preparation::plain(None),
+        )?;
+        Ok(number)
+    }
+
     fn write_user(
         &self,
         index: &mut Option<saved::Source>,
@@ -1151,7 +1224,21 @@ impl WriterThread {
         if matches!(request.write, UserWrite::ResolveLine { .. }) {
             lines::require_clear(&tx, &request)?;
         }
-        let number = self.bump(&tx)?;
+        let previous = match &request.write {
+            UserWrite::Deliver(delivery) if delivery.channel.is_some() => {
+                match (&delivery.recipient_id, &delivery.control) {
+                    (
+                        Some(session),
+                        Some(polylogue_model::delivery::Control::Answer {
+                            request, standing, ..
+                        }),
+                    ) => crate::context::earlier_answer(&tx, session, request, *standing)?,
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let mut number = self.bump(&tx)?;
         if index.is_none() {
             *index = Some(saved::Source::open(&location)?);
         }
@@ -1173,6 +1260,19 @@ impl WriterThread {
                 }))
             },
         )?;
+        if let Some(winner) = previous {
+            // Never expose a losing standing answer, even briefly.
+            let mut refusal = request.clone();
+            refusal.id = crate::user_writes::new_request_id();
+            refusal.write = UserWrite::delivery_event(
+                &request.id,
+                polylogue_model::authored::DeliveryFacts::not_sent(
+                    polylogue_model::delivery::NotSentReason::AlreadyAnswered { delivery: winner },
+                    None,
+                ),
+            );
+            number = self.append_event(&tx, &refusal)?;
+        }
         selected.check(&location)?;
         if matches!(request.write, UserWrite::MarkSeen { .. }) && outcome.outcome.repeat {
             tx.rollback()?;

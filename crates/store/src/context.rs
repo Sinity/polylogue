@@ -30,11 +30,7 @@ fn message_text_parts(
     Ok(parts)
 }
 
-/// The deliveries this host may act on or put in a brief: those it accepted
-/// itself. Every read of deliveries that feeds an act (a claim, a standing
-/// answer, the sweep of ended sessions, a role's instances) or a brief (its
-/// notices) selects from this, never from the table, so a delivery a bundle
-/// restored is history and runs nowhere.
+/// Only deliveries accepted here may inform live control or a brief.
 const ACCEPTED_HERE: &str = "(SELECT * FROM authored.delivery WHERE execution = 'live')";
 
 /// `col` of the event that decides delivery `r`'s state
@@ -59,37 +55,33 @@ pub(crate) fn deciding_delivery_event(r: &str, col: &str) -> String {
     )
 }
 
-/// An act accepted on this host that is still waiting for its channel: a
-/// message or notice for a session's mailbox, or an answer given ahead.
-/// Only the reads that select live, unresolved deliveries make one, so a
-/// delivery a bundle restored (history) can never be handed to a channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingAct {
-    id: String,
-    text: String,
-}
-
-impl PendingAct {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// The text the channel hands over (for an answer, its JSON body).
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn into_parts(self) -> (String, String) {
-        (self.id, self.text)
-    }
-}
-
-/// An answer given ahead (`answer --standing`), accepted here and not yet
-/// taken: its delivery ID and its act.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StandingAnswer {
-    pub id: String,
-    pub control: polylogue_model::delivery::Control,
+/// The newest earlier answer to `request` of `session` (standing or
+/// not, as `standing` says) that still counts: one known not to have
+/// been sent does not.
+pub(crate) fn earlier_answer(
+    conn: &rusqlite::Connection,
+    session: &str,
+    request: &str,
+    standing: bool,
+) -> Result<Option<String>> {
+    let outcome = deciding_delivery_event("d", "outcome");
+    conn.scalar_optional(
+        &format!(
+            "SELECT d.id FROM {ACCEPTED_HERE} d
+                  WHERE d.recipient_id = ?1 AND d.event = 'control'
+                    AND json_extract(d.control, '$.act') = 'answer'
+                    AND json_extract(d.control, '$.request') = ?2
+                    AND json_extract(d.control, '$.standing') = ?3
+                    AND {outcome} IS NOT ?4
+                  ORDER BY d.commit_number DESC LIMIT 1"
+        ),
+        rusqlite::params![
+            session,
+            request,
+            standing,
+            polylogue_model::DeliveryOutcome::NotSent.as_str(),
+        ],
+    )
 }
 
 /// A session Polylogue started, from its first turn.
@@ -580,89 +572,6 @@ impl Reader<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Messages and notices to `session` that were accepted here and have
-    /// no outcome yet, oldest first, with their text: what its next
-    /// context-accepting hook event takes.
-    pub fn pending_hook_deliveries(&self, session: &str) -> Result<Vec<PendingAct>> {
-        self.pending_acts(
-            "WHERE d.recipient_id = ?1 AND d.event IN ('message', 'notice') AND d.sender <> 'act'
-                AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
-              ORDER BY d.at, d.id",
-            session,
-        )
-    }
-
-    /// Answers given ahead (`answer --standing`) to `session` that were
-    /// accepted here and not yet taken, oldest first.
-    pub fn standing_answers(&self, session: &str) -> Result<Vec<StandingAnswer>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT d.id, d.control FROM {ACCEPTED_HERE} d
-              WHERE d.recipient_id = ?1 AND d.event = 'control' AND d.sender = 'act'
-                AND json_extract(d.control, '$.standing')
-                AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
-              ORDER BY d.at, d.id"
-        ))?;
-        let rows = stmt.query_map([session], |r| <(String, String)>::try_from(r))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, control) = row?;
-            out.push(StandingAnswer {
-                id,
-                control: serde_json::from_str(&control)?,
-            });
-        }
-        Ok(out)
-    }
-
-    /// The newest earlier answer to `request` of `session` (standing or
-    /// not, as `standing` says) that still counts: one known not to have
-    /// been sent does not.
-    pub fn earlier_answer(
-        &self,
-        session: &str,
-        request: &str,
-        standing: bool,
-    ) -> Result<Option<String>> {
-        let outcome = deciding_delivery_event("d", "outcome");
-        self.conn()?.scalar_optional(
-            &format!(
-                "SELECT d.id FROM {ACCEPTED_HERE} d
-                  WHERE d.recipient_id = ?1 AND d.event = 'control'
-                    AND json_extract(d.control, '$.act') = 'answer'
-                    AND json_extract(d.control, '$.request') = ?2
-                    AND json_extract(d.control, '$.standing') = ?3
-                    AND {outcome} IS NOT ?4
-                  ORDER BY d.commit_number DESC LIMIT 1"
-            ),
-            rusqlite::params![
-                session,
-                request,
-                standing,
-                polylogue_model::DeliveryOutcome::NotSent.as_str(),
-            ],
-        )
-    }
-
-    /// Deliveries accepted here that `filter` selects, oldest first, with
-    /// their text.
-    fn pending_acts(&self, filter: &str, session: &str) -> Result<Vec<PendingAct>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT d.id, d.body FROM {ACCEPTED_HERE} d {filter}"
-        ))?;
-        let rows = stmt.query_map([session], |r| <(String, Vec<u8>)>::try_from(r))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, body) = row?;
-            out.push(PendingAct {
-                id,
-                text: crate::encoding::unpack_text(&body)?,
-            });
-        }
-        Ok(out)
-    }
-
     /// The sessions Polylogue started whose first turn (a `first_turn`
     /// delivery) refers to `reference`, such as `role:reviewer`, newest
     /// first.
@@ -682,21 +591,6 @@ impl Reader<'_> {
                     cwd: r.get(2)?,
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// The sessions with messages or notices accepted here that have no
-    /// outcome yet.
-    pub fn sessions_with_pending_hook_deliveries(&self) -> Result<Vec<String>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT DISTINCT d.recipient_id FROM {ACCEPTED_HERE} d
-              WHERE d.recipient_id IS NOT NULL AND d.event IN ('message', 'notice') AND d.sender <> 'act'
-                AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
-              ORDER BY d.recipient_id"
-        ))?;
-        Ok(stmt
-            .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 

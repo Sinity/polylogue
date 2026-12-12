@@ -128,6 +128,220 @@ pub fn new_request_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// Only the authored writer may turn one of these selections into payloads.
+/// `Begin` spends an external attempt, including one whose reply is lost.
+pub enum Mailbox {
+    Mail {
+        anchor: Option<String>,
+    },
+    Standing {
+        tool: String,
+        input: serde_json::Value,
+    },
+    Close {
+        expected: Vec<String>,
+        reason: polylogue_model::delivery::NotSentReason,
+    },
+    BeginInbox {
+        id: String,
+        anchor: Option<String>,
+    },
+    BeginResume {
+        id: String,
+    },
+    Transfer {
+        id: String,
+    },
+}
+
+pub struct MailRequest {
+    pub session: polylogue_model::SessionId,
+    pub action: Mailbox,
+}
+
+#[derive(Default)]
+pub struct Taken {
+    pub mail: Vec<(String, String)>,
+    pub permission: Option<(String, bool, Option<String>)>,
+    pub changed: Vec<String>,
+    pub still_pending: bool,
+}
+
+pub struct TranscriptWatch {
+    pub session: String,
+    pub delivery: String,
+    pub channel: String,
+    pub anchor: String,
+}
+
+// Only an explicit hook route can take mail. The first irreversible
+// attempt spends the delivery even if all it established was uncertainty.
+const AVAILABLE: &str = "d.execution='live' AND d.recipient_kind='session'
+    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                    AND e.outcome NOT IN ('used','routed'))";
+const QUEUED: &str = "d.channel='resume' AND d.event='message'
+    AND EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                AND e.outcome='routed' AND e.channel='resume')
+    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+                AND e.outcome='routed' AND e.channel='hook')";
+const MAIL: &str = "d.event IN ('message','notice') AND
+    (d.channel='hook' OR (d.channel='resume' AND EXISTS (
+        SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id
+        AND e.outcome='routed' AND e.channel='hook')))";
+
+/// Read only IDs for settlement. The writer rechecks eligibility under
+/// its write lock and never closes a newer admission.
+pub(crate) fn pending(
+    conn: &rusqlite::Connection,
+    resumes: bool,
+    sessions: Option<&[polylogue_model::SessionId]>,
+) -> Result<Vec<(String, String)>> {
+    let route = if resumes { QUEUED } else { MAIL };
+    let scope = if sessions.is_some() {
+        "d.recipient_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        "d.recipient_id IS NOT NULL AND ?1 IS NULL"
+    };
+    let names = sessions
+        .map(|ids| serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>()))
+        .transpose()?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT d.recipient_id,d.id FROM authored.delivery d WHERE {AVAILABLE} AND {route}
+         AND {scope} ORDER BY d.recipient_id,d.at,d.id"
+    ))?;
+    Ok(stmt
+        .query_map([names], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl MailRequest {
+    pub(crate) fn select(&self, conn: &rusqlite::Connection) -> Result<Taken> {
+        let session = self.session.to_string();
+        let mut taken = Taken::default();
+        match &self.action {
+            Mailbox::Standing { tool, input } => {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT d.id,d.control FROM authored.delivery d WHERE d.recipient_id=?1
+                     AND d.event='control' AND d.channel='hook' AND {AVAILABLE} ORDER BY d.at,d.id"
+                ))?;
+                let mut rows = stmt.query([&session])?;
+                while let Some(row) = rows.next()? {
+                    if let polylogue_model::delivery::Control::Answer {
+                        standing: true,
+                        approve,
+                        text,
+                        tool: Some(asked),
+                        input: value,
+                        ..
+                    } = serde_json::from_str(&row.get::<_, String>(1)?)?
+                        && asked == *tool
+                        && value == *input
+                    {
+                        let id: String = row.get(0)?;
+                        taken.changed.push(id.clone());
+                        taken.permission = Some((id, approve, text));
+                        break;
+                    }
+                }
+            }
+            Mailbox::Mail { .. } | Mailbox::Close { .. } => {
+                let expected = match &self.action {
+                    Mailbox::Close { expected, .. } => {
+                        Some(expected.iter().collect::<std::collections::BTreeSet<_>>())
+                    }
+                    _ => None,
+                };
+                let body = if expected.is_some() { "NULL" } else { "d.body" };
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT d.id,{body} FROM authored.delivery d WHERE d.recipient_id=?1 AND {AVAILABLE}
+                     AND {MAIL} ORDER BY d.at,d.id"
+                ))?;
+                let mut rows = stmt.query([&session])?;
+                while let Some(row) = rows.next()? {
+                    let id: String = row.get(0)?;
+                    if let Some(expected) = &expected {
+                        if !expected.contains(&id) {
+                            taken.still_pending = true;
+                            continue;
+                        }
+                    } else {
+                        taken.mail.push((
+                            id.clone(),
+                            crate::encoding::unpack_text(&row.get::<_, Vec<u8>>(1)?)?,
+                        ));
+                    }
+                    taken.changed.push(id);
+                }
+            }
+            Mailbox::BeginInbox { id, .. }
+            | Mailbox::BeginResume { id }
+            | Mailbox::Transfer { id } => {
+                let route = if matches!(self.action, Mailbox::BeginInbox { .. }) {
+                    "d.channel='inbox' AND d.event='message'"
+                } else {
+                    QUEUED
+                };
+                if !conn
+                    .prepare_cached(&format!(
+                        "SELECT 1 FROM authored.delivery d WHERE d.recipient_id=?1 AND d.id=?2
+                     AND {AVAILABLE} AND {route}"
+                    ))?
+                    .exists([&session, id])?
+                {
+                    return Err(StoreError::Conflict(id.clone()));
+                }
+                taken.changed.push(id.clone());
+            }
+        }
+        Ok(taken)
+    }
+
+    pub(crate) fn facts(&self) -> Vec<polylogue_model::authored::DeliveryFacts> {
+        use polylogue_model::{DeliveryOutcome, authored::DeliveryFacts, live::channel::Channel};
+        let (channel, detail, anchor) = match &self.action {
+            Mailbox::Close { reason, .. } => {
+                return vec![DeliveryFacts::not_sent(reason.clone(), None)];
+            }
+            Mailbox::Transfer { .. } => {
+                return vec![DeliveryFacts::new(
+                    DeliveryOutcome::Routed,
+                    Some(Channel::Hook),
+                    "unstarted resume transferred to the session hook",
+                )];
+            }
+            Mailbox::BeginResume { .. } => (Channel::Resume, "resume launch claimed", None),
+            Mailbox::BeginInbox { anchor, .. } => (
+                Channel::Inbox,
+                "inbox submission claimed, with no acknowledgement",
+                anchor.as_ref(),
+            ),
+            Mailbox::Mail { anchor } => (
+                Channel::Hook,
+                "claimed by the session's hook; its receipt has not arrived",
+                anchor.as_ref(),
+            ),
+            Mailbox::Standing { .. } => (
+                Channel::Hook,
+                "permission claimed by the session's hook",
+                None,
+            ),
+        };
+        let mut events = vec![DeliveryFacts::new(
+            DeliveryOutcome::Unknown,
+            Some(channel),
+            detail,
+        )];
+        if let Some(anchor) = anchor {
+            events.push(DeliveryFacts::new(
+                DeliveryOutcome::Tracking,
+                Some(channel),
+                anchor,
+            ));
+        }
+        events
+    }
+}
+
 /// These deliveries already carry their complete body. They need no authored
 /// snapshot, target selection or post-write readback to fix their effect.
 pub(crate) fn prepare_delivery(

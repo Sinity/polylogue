@@ -62,6 +62,12 @@ stored_names! {
         /// The recipient's later message or tool call referred to it. It
         /// says nothing about the hand-over.
         Used => "used",
+        /// A queued resume or its committed transfer to the hook.
+        Routed => "routed",
+        /// A native transcript observation opened before handoff.
+        Tracking => "tracking",
+        /// Observation ended without proof of inclusion.
+        Closed => "closed",
     }
 }
 
@@ -83,7 +89,7 @@ impl DeliveryOutcome {
             Self::Delivered => Some(3),
             Self::InConversation => Some(4),
             Self::Failed => Some(5),
-            Self::Used => None,
+            Self::Used | Self::Routed | Self::Tracking | Self::Closed => None,
         }
     }
 }
