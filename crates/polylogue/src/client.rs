@@ -50,32 +50,8 @@ impl Address {
     }
 }
 
-/// Runs `call` (a connection), waiting while the archive's daemon is still
-/// opening it, until `deadline_ms`.
-fn when_ready<T>(
-    daemon: &Address,
-    deadline_ms: Option<i64>,
-    hang_up: Option<&HangUp>,
-    mut call: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let mut told = false;
-    let until = deadline_ms
-        .map(|deadline_ms| Instant::now() + crate::daemon::execution::remaining(deadline_ms));
-    loop {
-        match call() {
-            Err(e) if is_down(&e) && daemon.archive.lock_held() => {
-                if !told {
-                    eprintln!("polylogue: waiting for the daemon to finish opening the archive");
-                    told = true;
-                }
-                wait_for_socket(daemon, until, hang_up)?;
-            }
-            other => return other,
-        }
-    }
-}
-
-/// Waits for a listening daemon or the end of the archive owner's startup.
+/// Connects to a listening daemon or waits for the end of the archive
+/// owner's startup.
 /// Startup notifications are registered before connecting. Where lock
 /// release has no notification, the address and lock are checked together
 /// at intervals. A caller that hangs up (`hang_up`) ends the wait with
@@ -85,7 +61,7 @@ pub(crate) fn wait_for_socket(
     daemon: &Address,
     until: Option<Instant>,
     hang_up: Option<&HangUp>,
-) -> io::Result<()> {
+) -> io::Result<UnixStream> {
     use crate::socket::Wake;
     let path = daemon.socket.as_path();
     if let Some(directory) = path.parent() {
@@ -107,7 +83,7 @@ pub(crate) fn wait_for_socket(
             return Err(withdrawn());
         }
         let last_error = match crate::socket::connect(path) {
-            Ok(_) => return Ok(()),
+            Ok(socket) => return Ok(socket),
             Err(error) if is_down(&error) && daemon.archive.lock_held() => error.kind(),
             Err(error) => return Err(error),
         };
@@ -340,9 +316,15 @@ impl<'a> Exchange<'a> {
     /// opening the archive within the budget.
     pub(crate) fn connect(&self, daemon: &Address) -> io::Result<UnixStream> {
         let deadline = self.budget.map(crate::daemon::execution::deadline);
-        when_ready(daemon, deadline, self.hang_up, || {
-            crate::socket::connect(&daemon.socket)
-        })
+        match crate::socket::connect(&daemon.socket) {
+            Err(error) if is_down(&error) && daemon.archive.lock_held() => {
+                eprintln!("polylogue: waiting for the daemon to finish opening the archive");
+                let until = deadline
+                    .map(|deadline| Instant::now() + crate::daemon::execution::remaining(deadline));
+                wait_for_socket(daemon, until, self.hang_up)
+            }
+            result => result,
+        }
     }
 
     /// [`Exchange::connect`], then the one answer; a deadline that passes,

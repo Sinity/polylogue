@@ -22,8 +22,8 @@ pub struct OpenCalls {
 
 #[derive(Default)]
 struct Process {
-    opened: bool,
-    files: BTreeMap<PathBuf, Cursor>,
+    primary: Cursor,
+    fallback: Cursor,
     calls: BTreeMap<String, OpenCall>,
 }
 
@@ -199,46 +199,25 @@ impl OpenCalls {
 impl Process {
     fn read(&mut self, directory: &Path, key: &ProcessKey) -> io::Result<bool> {
         let pid = key.pid();
-        let primary = spool::path(directory, key);
-        let mut paths = vec![primary.clone()];
-        // Include fallback `{pid}.ndjson` and any pre-upgrade `{pid}-{seg}.ndjson`
-        // files present during a live binary switch. When `key` carries a
-        // process start time, events from legacy files are accepted only when
-        // their recorded `harness_start` matches so PID reuse never leaks
-        // prior open calls.
-        let fallback = directory.join(format!("{pid}.ndjson"));
-        if fallback != primary && fallback.exists() {
-            paths.push(fallback);
-        }
-        if !self.opened {
-            match spool::legacy_segments(directory, pid) {
-                Ok(segments) => {
-                    for seg in segments {
-                        paths.push(spool::legacy_segment_path(directory, pid, seg));
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        } else {
-            for existing in self.files.keys() {
-                if !paths.contains(existing) {
-                    paths.push(existing.clone());
-                }
-            }
-        }
-
         let mut events = Vec::new();
-        for path in paths {
-            let is_primary = path == primary;
-            let required_start = if is_primary { None } else { key.start() };
-            let cursor = self.files.entry(path.clone()).or_default();
-            if !cursor.read(&path, pid, required_start, &mut events)? {
+        if !self
+            .primary
+            .read(&spool::path(directory, key), pid, None, &mut events)?
+        {
+            return Ok(false);
+        }
+        if let Some(start) = key.start() {
+            let fallback = spool::path(directory, &ProcessKey::Fallback(pid));
+            if (self.fallback.facts.is_some() || fallback.exists())
+                && !self
+                    .fallback
+                    .read(&fallback, pid, Some(start), &mut events)?
+            {
                 return Ok(false);
             }
         }
-        // Both installed hook versions can be in flight during a switch.
-        // Their original records carry the observation time across layouts.
+        // The process can write to either path if identity is temporarily
+        // unavailable. Apply newly read events in observation order.
         events.sort_by_key(|event| {
             event
                 .at_ns
@@ -253,7 +232,6 @@ impl Process {
         for event in events {
             self.observe(event);
         }
-        self.opened = true;
         Ok(true)
     }
 
