@@ -804,7 +804,10 @@ fn sparse_attachment_suppliers_keep_empty_and_conflicting_claims_through_transfe
     assert!(first.candidates.is_empty());
     assert_eq!(second.candidates[0].hash, hash);
     assert_eq!(second.candidates[1], missing);
-    assert_eq!(second.prior_exports, [second.namespace.clone()]);
+    assert_eq!(
+        second.prior_exports,
+        std::slice::from_ref(&second.namespace)
+    );
     assert_eq!(
         std::fs::read_dir(root.join("joined/blobs"))
             .unwrap()

@@ -999,7 +999,7 @@ fn a_held_import_allows_live_capture_and_retry_after_a_committed_group() {
             engine.run(tx.clone(), rx, &status, Lifetime::UntilStopped, || {})
         });
         let stop = StopLoop(tx.clone());
-        let importing = scope.spawn(&submit);
+        let importing = scope.spawn(submit);
         let resume = polylogue_store::fault::ReleaseOnDrop;
         wait_for_conversation(&home);
         std::fs::write(

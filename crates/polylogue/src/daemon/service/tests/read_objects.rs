@@ -122,7 +122,7 @@ fn assert_single_object_run(d: &Daemon, reference: &str, begin: &ReadHeader) {
     assert!(
         matches!(run.binding, RunBinding::OriginalObject { execution } if execution.reference.to_string() == reference)
     );
-    let outcome = reader.query_run_outcome(&id).unwrap().unwrap();
+    let outcome = reader.query_run_outcome(id).unwrap().unwrap();
     assert_eq!(outcome.outcome, RunOutcome::Ok);
     assert_eq!(outcome.count, Some(1));
     assert!(outcome.exact);

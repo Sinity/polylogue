@@ -1249,20 +1249,19 @@ fn execute_steps(
         if !matches!(outcome, Outcome::ErrorAfter { .. })
             && limit.is_none_or(|limit| limit.check().is_ok())
             && let Some(stream) = &mut stream
+            && let Err(failure) = stream.reports(selection, &mut reports, &mut envelope)
         {
-            if let Err(failure) = stream.reports(selection, &mut reports, &mut envelope) {
-                // A rejected read page was never displayed. Only committed
-                // effects need receipts in the final answer.
-                if access == ToolAccess::Read {
-                    return Err(failure);
-                }
-                // The step completed. Stop before the next one and return
-                // its undelivered receipts with the transport failure.
-                outcome = Outcome::ErrorAfter {
-                    value: (),
-                    error: failure.error,
-                };
+            // A rejected read page was never displayed. Only committed
+            // effects need receipts in the final answer.
+            if access == ToolAccess::Read {
+                return Err(failure);
             }
+            // The step completed. Stop before the next one and return
+            // its undelivered receipts with the transport failure.
+            outcome = Outcome::ErrorAfter {
+                value: (),
+                error: failure.error,
+            };
         }
     }
     Ok(Answer {
