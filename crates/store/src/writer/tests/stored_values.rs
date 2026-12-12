@@ -210,7 +210,8 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
         let (content, _) = crate::encoding::message_content(&mut message, &[far]).unwrap();
         let piece = crate::content::store_piece(&conn, &content, None).unwrap();
         conn.execute(
-            "UPDATE message SET content_group=?1,content_start=?2,content_length=?3",
+            "UPDATE message_parse SET content_group=?1,content_start=?2,content_length=?3
+             WHERE pk=(SELECT statement_pk FROM message WHERE id='claude-code:rs')",
             rusqlite::params![piece.group, piece.start, piece.length],
         )
         .unwrap();
@@ -266,7 +267,8 @@ fn session_events_read_while_the_record_holding_a_value_is_not_at_hand() {
         )
         .unwrap();
         conn.execute(
-            "UPDATE event SET content_group=?1,content_start=?2,content_length=?3,data_length=?4",
+            "UPDATE event_parse SET content_group=?1,content_start=?2,content_length=?3,data_length=?4
+             WHERE pk=(SELECT statement_pk FROM event)",
             rusqlite::params![piece.group, piece.start, piece.length, piece.data_length],
         )
         .unwrap();

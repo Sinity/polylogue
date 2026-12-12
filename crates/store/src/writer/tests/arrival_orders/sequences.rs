@@ -142,7 +142,8 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
             archive,
             "SELECT m.parent_id, i.route, i.id AS input
              FROM message m JOIN message_route r ON r.message_pk=m.pk
-             JOIN input_key i ON i.pk=r.input_pk
+             JOIN message_parse donor ON donor.pk=r.statement_pk
+             JOIN input_key i ON i.pk=donor.input_pk
              WHERE m.id='claude-code:s~t3' AND r.field_group='parent'",
         )
     };
@@ -208,9 +209,11 @@ fn a_late_ancestor_changes_the_credited_parent_of_an_existing_message() {
         query(
             &w,
             "SELECT m.parent_id, i.id AS content, p.route AS parent_route
-             FROM message m JOIN input_key i ON i.pk=m.input_pk
+             FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk
              JOIN message_route r ON r.message_pk=m.pk AND r.field_group='parent'
-             JOIN input_key p ON p.pk=r.input_pk WHERE m.id='claude-code:c~t2'",
+             JOIN message_parse donor ON donor.pk=r.statement_pk
+             JOIN input_key p ON p.pk=donor.input_pk WHERE m.id='claude-code:c~t2'",
         ),
         [json!({"parent_id":"claude-code:c~t1","content":"b","parent_route":"export"})]
     );
@@ -535,9 +538,9 @@ fn one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row() {
     assert_eq!(
         query(
             &w,
-            "SELECT e.position, (SELECT count(*) FROM event_other_parse) AS beside FROM event e"
+            "SELECT e.position, (SELECT count(*) FROM event_parse) AS statements FROM event e"
         ),
-        [json!({"position": 10, "beside": 1})]
+        [json!({"position": 10, "statements": 2})]
     );
 }
 
@@ -569,7 +572,10 @@ fn a_time_the_new_parse_dropped_does_not_order_its_later_messages() {
         &[vec![part(0, 0), part(0, 1), Op::Replace { input: 0 }]],
     );
     assert_eq!(
-        query(&w, "SELECT id, order_time FROM message ORDER BY id"),
+        query(
+            &w,
+            "SELECT m.id, chosen.order_time FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk ORDER BY m.id"
+        ),
         [
             json!({"id": "claude-code:s~t0", "order_time": null}),
             json!({"id": "claude-code:s~t1", "order_time": null}),
@@ -669,7 +675,8 @@ fn a_session_stated_after_its_message_counts_for_which_statement_is_shown() {
     assert_eq!(
         query(
             &w,
-            "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk"
+            "SELECT i.id AS input FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk"
         ),
         [json!({"input": "a"})]
     );
@@ -710,7 +717,8 @@ fn a_session_no_longer_stated_stops_counting_for_which_statement_is_shown() {
     assert_eq!(
         query(
             &w,
-            "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk"
+            "SELECT i.id AS input FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk"
         ),
         [json!({"input": "b"})]
     );
@@ -764,8 +772,8 @@ fn a_file_saved_back_to_earlier_contents_shows_them_whatever_it_states() {
     assert_eq!(
         query(
             &w,
-            "SELECT m.source_chain AS message, d.source_chain AS document
-             FROM message m, document d"
+            "SELECT chosen.chain AS message, d.source_chain AS document
+             FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk CROSS JOIN document d"
         ),
         [json!({"message": 1, "document": 1})]
     );
@@ -836,7 +844,7 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
     assert_eq!(
         query(
             &reference,
-            "SELECT id, source_chain FROM message ORDER BY id"
+            "SELECT m.id, chosen.chain AS source_chain FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk ORDER BY m.id"
         ),
         [
             json!({"id": "claude-code:s~t0", "source_chain": 1}),
@@ -2157,7 +2165,8 @@ fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
         assert_eq!(
             query(
                 w,
-                "SELECT k.id FROM message m JOIN input_key k ON k.pk=m.input_pk"
+                "SELECT k.id FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+                 JOIN input_key k ON k.pk=chosen.input_pk"
             ),
             vec![json!({"id":BlobHash::of(&bytes(expected, 0)).to_string()}); 2]
         );

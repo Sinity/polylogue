@@ -650,9 +650,8 @@ fn flushed(w: &TestArchive) {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 
-/// Every text is held by a block row or a statement kept apart from block
-/// rows, the counts of the latter are right, and every row names rows the
-/// index holds.
+/// Every text is held by a block or a retained statement, every statement
+/// hold is counted, and foreign keys between rows are satisfied.
 fn assert_custody(w: &TestArchive, when: &str) {
     assert_eq!(
         super::reparse::text_custody(w),
@@ -1032,8 +1031,8 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
         query(
             &w,
             "SELECT e.kind, e.position, e.after_message_id AS after,
-                    (SELECT p.position FROM event_parse p WHERE p.event_id = e.id) AS stated
-             FROM event e ORDER BY e.kind"
+                    p.position AS stated
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk ORDER BY e.kind"
         ),
         [
             json!({"kind": "kind-0", "position": 10, "after": "claude-code:s~t1", "stated": -1}),
@@ -1084,10 +1083,10 @@ fn a_time_taken_from_another_source_does_not_order_the_first_sources_later_messa
         assert_eq!(
             query(
                 &w,
-                "SELECT m.id, m.at, m.order_time,
+                "SELECT m.id, m.at, chosen.order_time,
                         (SELECT p.at FROM message_parse p JOIN input_key i ON i.pk = p.input_pk
-                         WHERE p.message_id = m.id AND i.id = 'a') AS stated
-                 FROM message m ORDER BY m.id"
+                         WHERE p.message_pk=m.pk AND i.id='a') AS stated
+                 FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk ORDER BY m.id"
             ),
             [
                 json!({"id": "claude-code:s~t0", "at": 1_000, "order_time": null, "stated": null}),

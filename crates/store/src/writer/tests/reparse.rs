@@ -275,7 +275,12 @@ fn natural_rows(w: &TestArchive) -> Json {
     for (name, sql) in [
         (
             "sources",
-            "SELECT m.id,i.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,(s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key i ON i.pk=s.input_pk ORDER BY m.id,i.id,s.chain",
+            "SELECT p.message_id,p.session_id,m.id AS member,i.id AS input,p.chain,p.source_start,
+                    p.source_start+p.source_length AS source_end,m.statement_pk IS p.pk AS shown,
+                    hex(p.hash) AS version
+             FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+             LEFT JOIN message m ON m.pk=p.message_pk
+             ORDER BY p.message_id,p.session_id,i.id,p.chain",
         ),
         (
             "order",
@@ -283,7 +288,14 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "events",
-            "SELECT e.id,s.id AS session,e.kind,e.at,i.id AS input,e.source_chain,e.source_start,e.source_start+e.source_length AS source_end,(SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data FROM event e LEFT JOIN session s ON s.pk=e.session_pk JOIN input_key i ON i.pk=e.input_pk ORDER BY e.id",
+            "SELECT e.id,s.id AS session,e.kind,e.at,i.id AS input,p.chain,p.event_id,p.session_id,
+                    p.source_start,p.source_start+p.source_length AS source_end,
+                    (SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),
+                                       p.content_start+p.content_length,p.data_length)
+                     FROM content_group g WHERE g.id=p.content_group) AS data
+             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+             LEFT JOIN session s ON s.pk=e.session_pk JOIN input_key i ON i.pk=p.input_pk
+             ORDER BY e.id",
         ),
         (
             "links",
@@ -291,7 +303,10 @@ fn natural_rows(w: &TestArchive) -> Json {
         ),
         (
             "event_sources",
-            "SELECT s.event_id AS id,i.id AS input,s.chain,hex(s.hash) AS hash FROM event_parse s JOIN input_key i ON i.pk=s.input_pk ORDER BY s.event_id,i.id,s.chain",
+            "SELECT p.event_id AS id,p.session_id,p.position,p.after_message_id,p.source_start,
+                    p.source_length,i.id AS input,p.chain,hex(p.hash) AS hash
+             FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
+             ORDER BY p.event_id,i.id,p.chain",
         ),
         (
             "link_sources",
@@ -1301,16 +1316,13 @@ pub(super) fn text_custody(w: &TestArchive) -> Json {
     let r = pool.reader().unwrap();
     json!(
         r.query(
-            // A text stays while a block row names it or a statement kept
-            // apart from block rows lists it, and its count is of the latter.
+            // A text stays while a displayed block names it or a retained
+            // statement lists it. Each statement owns one hold per text.
             "WITH owners AS (
                SELECT DISTINCT p.input_pk,p.chain,p.message_id,p.session_id,0 AS kind,k.value AS id
-               FROM message_other_parse p CROSS JOIN json_each(p.text_keys) k
+               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
                UNION ALL
-               SELECT DISTINCT p.input_pk,p.source_chain,p.id,'',1,k.value
-               FROM message p CROSS JOIN json_each(p.text_keys) k
-               UNION ALL
-               SELECT DISTINCT p.input_pk,p.chain,p.document_id,'',2,k.value
+               SELECT DISTINCT p.input_pk,p.chain,p.document_id,'',1,k.value
                FROM document_parse p CROSS JOIN json_each(p.text_keys) k
              ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
              SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)

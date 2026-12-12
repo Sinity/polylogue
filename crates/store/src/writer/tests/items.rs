@@ -258,7 +258,7 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,stated_id,session_order,in_progress ON message
+         statement_pk,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -314,7 +314,8 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM message WHERE source_chain=2",
+            "SELECT count(*) FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             WHERE chosen.chain=2",
             [],
             |r| r.get::<_, i64>(0)
         )
@@ -369,7 +370,9 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
         pool.reader()
             .unwrap()
             .query(
-                "SELECT input_pk,source_chain,stated_id,session_order,in_progress FROM message",
+                "SELECT i.id AS input,chosen.chain,chosen.message_id,chosen.session_id,m.session_order,m.in_progress
+                 FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=chosen.input_pk ORDER BY m.id",
                 &[],
             )
             .unwrap()
@@ -432,7 +435,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,stated_id,session_order,in_progress ON message
+         statement_pk,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();

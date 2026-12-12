@@ -39,11 +39,15 @@ fn an_event_kind_can_be_read_in_reverse_time_without_other_events() {
 fn unreadable_event_coordinates_are_stored_value_failures() {
     for (change, column, reason) in [
         (
-            "UPDATE event SET source_start=0,source_length=-1",
+            "UPDATE event_parse SET source_start=0,source_length=-1",
             5,
             Some("negative event source coordinate"),
         ),
-        ("UPDATE event SET source_start=-1,source_length=2", 3, None),
+        (
+            "UPDATE event_parse SET source_start=-1,source_length=2",
+            3,
+            None,
+        ),
     ] {
         // An event the writer stored with its byte range and the archive
         // extent its commit is read from; the change below corrupts it.

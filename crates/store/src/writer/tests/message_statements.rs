@@ -1,7 +1,5 @@
-//! A message is stored once (docs/architecture.md, stores): its row
-//! carries the statement it is shown from, a further statement of it has a
-//! row beside it, and `message_parse` reads every statement whichever of
-//! the two holds it.
+//! A message projection selects one retained statement. All statements
+//! record their original coordinates and their association to a projection.
 use super::*;
 use serde_json::json;
 
@@ -28,15 +26,24 @@ fn rows(w: &TestArchive, sql: &str) -> Vec<Json> {
 }
 
 const STATEMENTS: &str = "SELECT p.message_id AS message, i.id AS input, p.chain, p.source_start
-     FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY p.message_id, i.id";
+     FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY p.message_id,p.session_id,i.id,p.chain";
 const SHOWN: &str = "SELECT m.id, i.id AS input, s.id AS session,
         (SELECT group_concat(x.hash) FROM (SELECT hex(t.hash) AS hash FROM block b
              JOIN text t ON t.id=b.text_id WHERE b.message_pk=m.pk ORDER BY b.position) x) AS texts
-     FROM message m JOIN input_key i ON i.pk=m.input_pk JOIN session s ON s.pk=m.session_pk
+     FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk JOIN session s ON s.pk=m.session_pk
      ORDER BY m.id";
-const BESIDE: &str = "SELECT p.message_id AS message, i.id AS input,
-        (SELECT id FROM message WHERE pk=p.message_pk) AS beside
-     FROM message_other_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY p.message_id, i.id";
+const MEMBERSHIP: &str = "SELECT p.message_id AS message,i.id AS input,p.chain,
+        p.session_id AS stated_session,m.id AS member,m.statement_pk IS p.pk AS shown
+     FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+     LEFT JOIN message m ON m.pk=p.message_pk ORDER BY p.message_id,p.session_id,i.id,p.chain";
+
+fn unselected(w: &TestArchive) -> usize {
+    rows(w, MEMBERSHIP)
+        .iter()
+        .filter(|row| row["shown"] == 0)
+        .count()
+}
 
 fn texts(w: &TestArchive) -> Vec<String> {
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -50,7 +57,7 @@ fn texts(w: &TestArchive) -> Vec<String> {
 }
 
 #[test]
-fn a_message_one_chain_states_is_one_row() {
+fn each_displayed_message_selects_its_single_statement() {
     let w = test_archive();
     w.store_reading(
         stating(
@@ -62,7 +69,7 @@ fn a_message_one_chain_states_is_one_row() {
     )
     .unwrap();
     assert_eq!(texts(&w), ["first", "second"]);
-    assert_eq!(rows(&w, BESIDE), Vec::<Json>::new());
+    assert_eq!(unselected(&w), 0);
     assert_eq!(
         rows(&w, STATEMENTS),
         [
@@ -70,18 +77,24 @@ fn a_message_one_chain_states_is_one_row() {
             json!({"message": "claude-code:b", "input": "only", "chain": 1, "source_start": 20}),
         ]
     );
-    // The texts the row's block rows name are the statement's.
     assert_eq!(
         rows(
             &w,
-            "SELECT count(*) AS n FROM message_parse p WHERE p.text_keys = '{}'"
+            "SELECT p.message_id,
+                    json_extract(p.text_keys,'$.0') IS b.text_id AS shown_text,t.parse_holds
+             FROM message_parse p JOIN message m ON m.statement_pk=p.pk
+             JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id
+             ORDER BY p.message_id",
         ),
-        [json!({"n": 0})]
+        [
+            json!({"message_id":"claude-code:a","shown_text":1,"parse_holds":1}),
+            json!({"message_id":"claude-code:b","shown_text":1,"parse_holds":1}),
+        ]
     );
 }
 
 #[test]
-fn a_second_statement_of_a_message_is_beside_its_row_whichever_came_first() {
+fn both_statements_belong_to_the_message_whichever_came_first() {
     // The capture states the first message with another text and does not
     // state the second.
     let live = || {
@@ -109,21 +122,27 @@ fn a_second_statement_of_a_message_is_beside_its_row_whichever_came_first() {
         (
             texts(&w),
             rows(&w, SHOWN),
-            rows(&w, BESIDE),
+            rows(&w, MEMBERSHIP),
             rows(&w, STATEMENTS),
         )
     };
     let live_first = found([live(), capture()]);
     let capture_first = found([capture(), live()]);
     assert_eq!(live_first, capture_first);
-    let (texts, shown, beside, statements) = live_first;
-    assert_eq!(texts.len(), 2);
+    let (texts, shown, membership, statements) = live_first;
+    assert_eq!(texts, ["as the tool wrote it", "second"]);
     assert_eq!(shown.len(), 2);
-    // One of the two statements of `a` is on its row, the other beside it.
-    assert_eq!(beside.len(), 1);
-    assert_eq!(beside[0]["message"], "claude-code:a");
-    assert_eq!(beside[0]["beside"], "claude-code:a");
-    assert_ne!(beside[0]["input"], shown[0]["input"]);
+    assert_eq!(
+        membership,
+        [
+            json!({"message":"claude-code:a","input":"capture","chain":1,
+                   "stated_session":"claude-code:s","member":"claude-code:a","shown":0}),
+            json!({"message":"claude-code:a","input":"live","chain":1,
+                   "stated_session":"claude-code:s","member":"claude-code:a","shown":1}),
+            json!({"message":"claude-code:b","input":"live","chain":1,
+                   "stated_session":"claude-code:s","member":"claude-code:b","shown":1}),
+        ]
+    );
     assert_eq!(
         statements
             .iter()
@@ -138,12 +157,12 @@ fn a_second_statement_of_a_message_is_beside_its_row_whichever_came_first() {
 }
 
 /// Records every write to the message, block and tool call rows and to the
-/// statements beside messages in `row_write`, from now on.
+/// message statements in `row_write`, from now on.
 fn record_row_writes(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     let mut sql = String::from("CREATE TABLE row_write(what TEXT NOT NULL) STRICT;");
-    for table in ["message", "block", "tool_call", "message_other_parse"] {
+    for table in ["message", "block", "tool_call", "message_parse"] {
         for (event, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
             sql.push_str(&format!(
                 "CREATE TRIGGER row_write_{table}_{event} AFTER {event} ON {table} BEGIN
@@ -456,10 +475,12 @@ fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
     let provenance = |reader: &crate::Reader<'_>| {
         reader
             .query(
-                "SELECT i.id AS input,m.source_start,m.source_length,
-                (SELECT k.id FROM message_route r JOIN input_key k ON k.pk=r.input_pk
+                "SELECT i.id AS input,chosen.source_start,chosen.source_length,
+                (SELECT k.id FROM message_route r JOIN message_parse donor ON donor.pk=r.statement_pk
+                       JOIN input_key k ON k.pk=donor.input_pk
                  WHERE r.message_pk=m.pk AND r.field_group='model') AS model_source
-             FROM message m JOIN input_key i ON i.pk=m.input_pk WHERE m.id='chatgpt:shared'",
+             FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk WHERE m.id='chatgpt:shared'",
                 &[],
             )
             .unwrap()
@@ -584,11 +605,13 @@ fn late_parent_of_the_displayed_claim_resolves_in_its_own_conversation() {
         assert_eq!(
             reader
                 .query(
-                    "SELECT i.id AS content, m.source_start, m.source_length, m.stated_session,
-                    k.id AS model, m.parent_id, p.input_pk AS other_parent
-             FROM message m JOIN input_key i ON i.pk=m.input_pk
+                    "SELECT i.id AS content, chosen.source_start, chosen.source_length, chosen.session_id AS stated_session,
+                    k.id AS model, m.parent_id, p.statement_pk IS NOT NULL AS has_parent_donor
+             FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk
              JOIN message_route r ON r.message_pk=m.pk AND r.field_group='model'
-             JOIN input_key k ON k.pk=r.input_pk
+             JOIN message_parse donor ON donor.pk=r.statement_pk
+             JOIN input_key k ON k.pk=donor.input_pk
              LEFT JOIN message_route p ON p.message_pk=m.pk AND p.field_group='parent'
              WHERE m.id='chatgpt:shared'",
                     &[]
@@ -597,7 +620,7 @@ fn late_parent_of_the_displayed_claim_resolves_in_its_own_conversation() {
             [
                 json!({"content":"branch", "source_start":20, "source_length":5,
                 "stated_session":"chatgpt:branch", "model":"original",
-                "parent_id":resolved.then_some("chatgpt:parent"), "other_parent":null})
+                "parent_id":resolved.then_some("chatgpt:parent"), "has_parent_donor":0})
             ]
         );
     };
@@ -1095,14 +1118,14 @@ fn a_parse_replaced_by_the_same_statements_writes_no_message_row() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    let before = (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS));
+    let before = (rows(&w, SHOWN), rows(&w, MEMBERSHIP), rows(&w, STATEMENTS));
     let groups = rows(&w, "SELECT count(*) AS n FROM content_group");
     record_row_writes(&w);
 
     replace(&w, stating("chain", Route::Live, with_call()));
     assert_eq!(row_writes(&w), Vec::<String>::new());
     assert_eq!(
-        (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS)),
+        (rows(&w, SHOWN), rows(&w, MEMBERSHIP), rows(&w, STATEMENTS)),
         before
     );
     // The replacement's content was stored already: nothing is stored twice.
@@ -1161,7 +1184,7 @@ fn a_replaced_chain_keeps_only_the_messages_its_new_parse_states() {
             (json!("claude-code:shared"), json!("other")),
         ]
     );
-    assert_eq!(rows(&w, BESIDE), Vec::<Json>::new());
+    assert_eq!(unselected(&w), 0);
     // The message stated again unchanged was not written.
     let writes = row_writes(&w);
     let kept = format!("message {kept_row}");
@@ -1207,24 +1230,33 @@ fn a_content_named_message_a_rewrite_dropped_is_not_shown_whichever_chain_is_par
             w.writer.send(part).unwrap();
             assert!(w.writer.flush().unwrap().errors.is_empty());
         }
+        assert!(
+            rows(
+                &w,
+                "SELECT message_id FROM current_message_parse WHERE message_id='claude-code:s~user-00-0'"
+            )
+            .is_empty()
+        );
         (
             texts(&w),
             rows(&w, SHOWN),
-            rows(&w, BESIDE),
+            rows(&w, MEMBERSHIP),
             rows(&w, STATEMENTS),
         )
     };
     let in_order = found(false);
     assert_eq!(in_order, found(true));
-    let (texts, _, beside, statements) = in_order;
+    let (texts, _, membership, statements) = in_order;
     assert_eq!(texts, ["kept"]);
-    // The older chain's statements stay: the dropped message's beside no
-    // row, the kept message's beside the row the newer chain's is on.
     assert_eq!(
-        beside,
+        membership,
         [
-            json!({"message": "claude-code:kept", "input": "file", "beside": "claude-code:kept"}),
-            json!({"message": "claude-code:s~user-00-0", "input": "file", "beside": null}),
+            json!({"message":"claude-code:kept","input":"file","chain":1,
+                   "stated_session":"claude-code:s","member":"claude-code:kept","shown":0}),
+            json!({"message":"claude-code:kept","input":"file","chain":2,
+                   "stated_session":"claude-code:s","member":"claude-code:kept","shown":1}),
+            json!({"message":"claude-code:s~user-00-0","input":"file","chain":1,
+                   "stated_session":"claude-code:s","member":null,"shown":0}),
         ]
     );
     assert_eq!(statements.len(), 3);
@@ -1522,7 +1554,10 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     assert_eq!(
-        rows(&w, "SELECT source_start FROM event"),
+        rows(
+            &w,
+            "SELECT p.source_start FROM event e JOIN event_parse p ON p.pk=e.statement_pk"
+        ),
         [json!({"source_start":49})]
     );
 }
@@ -1586,7 +1621,7 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
             Some(&[b'c'; 100]),
         )
         .unwrap();
-        assert_eq!(rows(&w, BESIDE).len(), 1);
+        assert_eq!(unselected(&w), 1);
         w
     };
     let write = |w: &TestArchive, batches: &[Batch]| {
@@ -1613,18 +1648,14 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
             ),
             [json!({"parser_version":version})]
         );
-        assert_eq!(rows(w, BESIDE).len(), alternate_count);
+        assert_eq!(unselected(w), alternate_count);
         assert_eq!(
             rows(w, "SELECT count(*) AS n FROM event_parse"),
             [json!({"n":alternate_count})]
         );
         assert_eq!(
             rows(w, "SELECT parse_holds FROM text ORDER BY parse_holds"),
-            [
-                vec![json!({"parse_holds":0}); 2],
-                vec![json!({"parse_holds":1}); alternate_count],
-            ]
-            .concat()
+            vec![json!({"parse_holds":1}); 2 + alternate_count]
         );
         assert_eq!(
             super::reparse::text_custody(w),
@@ -1816,7 +1847,7 @@ fn an_identical_body_is_repriced_when_shown_again_before_the_summary_pass() {
 /// The best content source and the source which orders the messages can
 /// be different even when both state exactly the same complete bodies.
 #[test]
-fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_changes() {
+fn equal_content_changes_selection_without_losing_statement_membership() {
     let earlier = input_sorting_before("a", "z");
     let reading = |input: &str, names: [&str; 2]| {
         let mut read = stating(
@@ -1839,25 +1870,45 @@ fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_ch
         if reverse {
             sources.reverse();
         }
-        for source in sources {
+        for (n, source) in sources.into_iter().enumerate() {
             w.store_reading(source, Some(&SOURCE_RECORD)).unwrap();
             assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+            if reverse && n == 0 {
+                assert_eq!(
+                    rows(&w, MEMBERSHIP),
+                    [
+                        json!({"message":"claude-code:x","input":earlier,"chain":1,
+                               "stated_session":"claude-code:s","member":"claude-code:x","shown":1}),
+                        json!({"message":"claude-code:y","input":earlier,"chain":1,
+                               "stated_session":"claude-code:s","member":"claude-code:y","shown":1}),
+                    ]
+                );
+            }
         }
         assert_eq!(texts(&w), ["y", "x"]);
         assert_eq!(
             rows(
                 &w,
-                "SELECT m.id,i.id AS input,m.source_start,m.source_length,
-            o.source_start AS other_start,o.source_length AS other_length,t.parse_holds AS separate_holds
-            FROM message m JOIN input_key i ON i.pk=m.input_pk
-            JOIN message_other_parse o ON o.message_pk=m.pk
-            JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id ORDER BY m.id"
+                "SELECT m.id,i.id AS selected,chosen.source_start,chosen.source_length,
+                        j.id AS other,other.source_start AS other_start,
+                        other.source_length AS other_length,
+                        other.hash=chosen.hash AS equal_value,
+                        json_extract(other.text_keys,'$.0') IS b.text_id AS other_text,
+                        json_extract(chosen.text_keys,'$.0') IS b.text_id AS selected_text,
+                        t.parse_holds
+                 FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=chosen.input_pk
+                 JOIN message_parse other ON other.message_pk=m.pk AND other.pk<>chosen.pk
+                 JOIN input_key j ON j.pk=other.input_pk
+                 JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id ORDER BY m.id"
             ),
             [
-                json!({"id":"claude-code:x","input":"a","source_start":10,"source_length":3,
-                    "other_start":20,"other_length":5,"separate_holds":1}),
-                json!({"id":"claude-code:y","input":"a","source_start":20,"source_length":3,
-                    "other_start":10,"other_length":5,"separate_holds":1}),
+                json!({"id":"claude-code:x","selected":"a","source_start":10,"source_length":3,
+                       "other":earlier,"other_start":20,"other_length":5,"equal_value":1,
+                       "other_text":1,"selected_text":1,"parse_holds":2}),
+                json!({"id":"claude-code:y","selected":"a","source_start":20,"source_length":3,
+                       "other":earlier,"other_start":10,"other_length":5,"equal_value":1,
+                       "other_text":1,"selected_text":1,"parse_holds":2}),
             ]
         );
 
@@ -1883,7 +1934,7 @@ fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_ch
 
 #[cfg(feature = "faults")]
 #[test]
-fn a_failed_publication_restores_the_carrier_and_its_alternate_holds() {
+fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     use crate::fault::{self, Action};
     let w = test_archive();
     w.store_reading(stating("z", Route::Live, with_call()), Some(&SOURCE_RECORD))
@@ -1899,14 +1950,14 @@ fn a_failed_publication_restores_the_carrier_and_its_alternate_holds() {
     fault::clear();
     assert_eq!(report.errors.len(), 1);
     assert_eq!(rows(&w, SHOWN), before);
-    assert!(rows(&w, BESIDE).is_empty());
+    assert_eq!(unselected(&w), 0);
     assert_eq!(
         super::reparse::text_custody(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     w.writer.send(next).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    assert_eq!(rows(&w, BESIDE).len(), before.len());
+    assert_eq!(unselected(&w), before.len());
     assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
     assert_eq!(
         super::reparse::text_custody(&w),
@@ -1915,13 +1966,7 @@ fn a_failed_publication_restores_the_carrier_and_its_alternate_holds() {
 }
 
 /// Publish a cut with the same admission and composition as a writer batch.
-fn publish_statements(
-    w: &TestArchive,
-    whole: bool,
-    counter: i64,
-    parts: Vec<Batch>,
-    admitted: impl Fn(&ChangedNames, &Batch),
-) {
+fn publish_statements(w: &TestArchive, whole: bool, counter: i64, parts: Vec<Batch>) {
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
     crate::source::attach(
@@ -1941,7 +1986,6 @@ fn publish_statements(
     for part in parts {
         write_test_rows_as_a_unit(&tx, &part, &part.parse[0], 1, counter, Some(&mut pending))
             .unwrap();
-        admitted(&pending.names, &part);
     }
     pending
         .finish(
@@ -2022,7 +2066,7 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
                         .unwrap()
                 })
                 .collect();
-            publish_statements(w, whole, 100 + n as i64, parts, |_, _| {});
+            publish_statements(w, whole, 100 + n as i64, parts);
         }
         check(&incremental);
         if n == 1 {
@@ -2039,7 +2083,8 @@ fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_r
         assert_eq!(
             rows(
                 &incremental,
-                "SELECT DISTINCT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk"
+                "SELECT DISTINCT i.id FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk"
             ),
             [json!({"id":winner})]
         );
@@ -2076,15 +2121,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
                 .iter()
                 .map(|source| w.commit_source(source.clone(), &SOURCE_RECORD).unwrap())
                 .collect();
-            publish_statements(w, whole, counter, parts, |names, part| {
-                if part.input.id == "a-repeat" {
-                    let reply = id("reply").to_string();
-                    assert_eq!(names.repeats.contains_key(&reply), !whole);
-                    if !whole {
-                        assert!(!names.messages.contains_key(&reply));
-                    }
-                }
-            });
+            publish_statements(w, whole, counter, parts);
         }
     };
     let record = |input: &str, start, route, shown, field_groups| TraceStep::InputRecord {
@@ -2171,7 +2208,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
         vec![original(true), alternate(false)],
     );
 
-    // The repeat moves the carrier and its order vote before the edge
+    // The repeat changes the selected source and its order vote before the edge
     // arrives. The edge alone makes q the nearer parent at publication.
     publish(
         101,
@@ -2189,7 +2226,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
     for w in [&incremental, &reference] {
         replace(w, reading("a-repeat", Route::Live, vec![]));
     }
-    publish_statements(&reference, true, 102, vec![], |_, _| {});
+    publish_statements(&reference, true, 102, vec![]);
     check(
         ["marker", "p", "reply", "q"],
         "q",
@@ -2201,7 +2238,7 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
     for w in [&incremental, &reference] {
         replace(w, reading("ancestry", Route::Recorded, vec![]));
     }
-    publish_statements(&reference, true, 103, vec![], |_, _| {});
+    publish_statements(&reference, true, 103, vec![]);
     check(
         ["marker", "p", "reply", "q"],
         "p",

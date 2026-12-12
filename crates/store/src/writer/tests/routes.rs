@@ -77,14 +77,16 @@ fn routes(w: &TestArchive) -> (String, Vec<(String, String)>) {
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     let main = conn
         .query_row(
-            "SELECT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk",
+            "SELECT i.id FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key i ON i.pk=chosen.input_pk",
             [],
             |r| r.get(0),
         )
         .unwrap();
     let groups = conn
         .prepare(
-            "SELECT r.field_group,i.id FROM message_route r JOIN input_key i ON i.pk=r.input_pk
+            "SELECT r.field_group,i.id FROM message_route r JOIN message_parse donor ON donor.pk=r.statement_pk
+             JOIN input_key i ON i.pk=donor.input_pk
              ORDER BY r.field_group",
         )
         .unwrap()
@@ -244,14 +246,18 @@ fn composed_rows(w: &TestArchive) -> Vec<String> {
     crate::sql_functions::register(&conn).unwrap();
     let mut rows = Vec::new();
     for sql in [
-        "SELECT m.id,s.id,i.id,m.source_chain,m.stated_id,m.session_order,
+        "SELECT m.id,s.id,i.id,chosen.chain,chosen.message_id,chosen.session_id,m.session_order,
                 m.role,m.written_by,m.prompt_kind,m.model,m.at,hex(m.at_time),m.parent_id,m.in_progress,
                 m.input_tokens,m.output_tokens,m.stop_reason,m.attrs_json,m.words,m.cost_nusd
-         FROM message m JOIN session s ON s.pk=m.session_pk JOIN input_key i ON i.pk=m.input_pk",
-        "SELECT r.field_group,i.id,r.chain FROM message_route r JOIN input_key i ON i.pk=r.input_pk",
-        "SELECT b.position,b.kind,(SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),b.content_start,b.content_length) FROM content_group g WHERE g.id=b.content_group),t.id IS NOT NULL FROM block b LEFT JOIN text t ON t.id=b.text_id",
-        "SELECT i.id,s.chain,s.route,s.finish_state,hex(s.hash) FROM message_parse s
-         JOIN input_key i ON i.pk=s.input_pk",
+         FROM message m JOIN session s ON s.pk=m.session_pk JOIN message_parse chosen ON chosen.pk=m.statement_pk
+         JOIN input_key i ON i.pk=chosen.input_pk",
+        "SELECT m.id,r.field_group,i.id,donor.chain,donor.message_id,donor.session_id
+         FROM message m JOIN message_route r ON r.message_pk=m.pk JOIN message_parse donor ON donor.pk=r.statement_pk
+             JOIN input_key i ON i.pk=donor.input_pk",
+        "SELECT m.id,b.position,b.kind,(SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),b.content_start,b.content_length) FROM content_group g WHERE g.id=b.content_group),t.id IS NOT NULL FROM block b JOIN message m ON m.pk=b.message_pk LEFT JOIN text t ON t.id=b.text_id",
+        "SELECT i.id,s.chain,s.message_id,s.session_id,m.id,s.source_start,s.source_length,
+                s.route,s.finish_state,hex(s.hash) FROM message_parse s
+         JOIN input_key i ON i.pk=s.input_pk LEFT JOIN message m ON m.pk=s.message_pk",
     ] {
         let mut statement = conn.prepare(sql).unwrap();
         let columns = statement.column_count();

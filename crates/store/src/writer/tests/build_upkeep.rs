@@ -225,7 +225,7 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let found: Vec<(String, String, i64)> = index
         .prepare(
-            "SELECT m.id, s.id, 1 + (SELECT count(*) FROM message_other_parse c WHERE c.message_pk = m.pk)
+            "SELECT m.id, s.id, (SELECT count(*) FROM message_parse c WHERE c.message_pk = m.pk)
              FROM message m JOIN session s ON s.pk = m.session_pk ORDER BY m.id",
         )
         .unwrap()

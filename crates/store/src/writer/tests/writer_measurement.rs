@@ -251,9 +251,8 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     assert_eq!(settled, batches);
     if shared && inputs > 1 {
         assert!((WIDTH..=WIDTH * batches).contains(&composed));
-        // Exact repeats need at most one carrier per addition, even
-        // across commits. Different versions need another reduction
-        // and may require one parent membership lookup per message.
+        // Exact repeats previously read one statement per addition.
+        // Different versions include reduction and parent membership reads.
         let passes = if distinct { 2 } else { 0 };
         assert!(reads <= WIDTH * (inputs - 1 + passes * batches * inputs));
         assert!(events <= inputs * (1 + 2 * batches) + batches);
@@ -367,7 +366,7 @@ fn overlapping_writer_cost() {
         });
         let after = record();
         eprintln!(
-            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} full_records={} statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full={}",
+            "stride={stride:?} reverse={reverse} window={window} peak_bytes={peak} batches={} composed={} statement_reads={} sql_statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full_values={}",
             after.batches - before.batches,
             after.composed_messages - before.composed_messages,
             record::MESSAGE_READS.load(Relaxed) - reads,
@@ -398,11 +397,11 @@ fn overlapping_writer_cost() {
         );
         assert_eq!(
             conn.scalar::<u64>(
-                "SELECT count(*) FROM message_other_parse WHERE message_pk IS NOT NULL",
+                "SELECT count(*) FROM message_parse WHERE message_pk IS NOT NULL",
                 []
             )
             .unwrap(),
-            WIDTH * INPUTS - shown
+            WIDTH * INPUTS
         );
         assert_eq!(
             conn.scalar::<u64>(

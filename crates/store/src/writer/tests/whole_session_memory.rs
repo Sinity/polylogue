@@ -183,7 +183,11 @@ fn a_reparse_that_changes_session_kind_composes_events_a_page_at_a_time() {
         Json::from(1)
     );
     assert_eq!(
-        count(&w, "SELECT count(*) AS n FROM event_other_parse"),
+        count(
+            &w,
+            "SELECT count(*) AS n FROM event_parse p
+         WHERE NOT EXISTS(SELECT 1 FROM event e WHERE e.statement_pk=p.pk)"
+        ),
         Json::from(0)
     );
     // The composition holds each event's ID and the statements of one
