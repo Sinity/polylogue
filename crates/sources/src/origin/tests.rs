@@ -64,6 +64,17 @@ fn the_shell_assistant_receiver_owns_admission() {
 }
 
 #[test]
+fn browser_file_outcomes_are_versioned_without_a_row_parser() {
+    let origin = by_name("browser-file").unwrap();
+    assert_eq!(origin.support, Support::Kept);
+    assert_eq!(
+        origin.parse_version(),
+        format!("browser-file={}", crate::browser_file::PART.version)
+    );
+    assert!((origin.open)(Path::new("chatgpt/outcome.pfile")).is_none());
+}
+
+#[test]
 fn capture_only_database_reading_tracks_metadata_parser_and_shared_readers() {
     let origin = by_name("tool-database").unwrap();
     assert_eq!(origin.support, Support::NoParser);

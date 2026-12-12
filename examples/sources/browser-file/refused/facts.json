@@ -1,0 +1,24 @@
+{
+  "result": {
+    "receipt": {
+      "provider": "chatgpt",
+      "conversation": "fixture",
+      "input": "chatgpt/fixture-50343e7ded1c.json",
+      "start": 107,
+      "end": 957,
+      "digest": "ba5cf66c8a538fe604d7f71844159eb407fc06083d67793655ea983f635c867c",
+      "observation_id": "extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001"
+    },
+    "slot": {
+      "field": "/raw_provider_payload/mapping/upload/message/content/parts/1",
+      "occurrence": 0,
+      "descriptor": "25bc3bd155e200e627b390a5f9b0c5703cc47737abf7b8f026b83753db8cadbf"
+    },
+    "scope": "fixture-workspace",
+    "refusal": "scope_changed"
+  },
+  "body_offset": 722,
+  "body_length": 0,
+  "body_digest": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+  "attachment_hex": null
+}

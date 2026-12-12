@@ -4,8 +4,19 @@ use polylogue_model::capture_log::{
     FILE_MAGIC, FileResult, HEADER_LEN, Header, Receipt, Slot, Verifier,
 };
 use std::io::{self, BufReader, Read};
+use std::path::Path;
 
 pub const ORIGIN: &str = "browser-file";
+/// Version of the checked descriptor and body interpretation. The archive
+/// keeps this input whole, so the verifier runs when its evidence is read.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-file", 1);
+pub(crate) const LOCATIONS: &[&str] = &["polylogue/browser-capture/*/*.pfile"];
+
+pub(crate) fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "pfile")
+        && head.bytes.starts_with(FILE_MAGIC)
+}
 
 /// All outcomes for a spool-relative log share one indexed path prefix.
 pub fn stream_prefix(input: &str) -> String {

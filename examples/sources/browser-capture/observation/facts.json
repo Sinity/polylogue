@@ -1,0 +1,50 @@
+{
+  "sessions": [
+    {
+      "id": "chatgpt:fixture",
+      "kind": "main",
+      "title": "Attachment example",
+      "messages": [
+        {
+          "id": "chatgpt:message-upload",
+          "role": "user",
+          "at": "2026-01-01T00:00:00Z",
+          "parent": null,
+          "text": "Caption this image."
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "session": "chatgpt:fixture",
+      "kind": "conversation_settings",
+      "at": null
+    },
+    {
+      "session": "chatgpt:fixture",
+      "kind": "conversation_facts",
+      "at": null
+    },
+    {
+      "session": "chatgpt:fixture",
+      "kind": "active_leaf",
+      "at": null
+    },
+    {
+      "session": "chatgpt:fixture",
+      "kind": "browser_capture",
+      "at": "2026-01-01T00:00:01Z"
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "capture": 1,
+      "conversation": 1,
+      "multimodal_text": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

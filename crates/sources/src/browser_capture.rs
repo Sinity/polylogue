@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 5);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 6);
 
 mod files;
 
@@ -92,12 +92,11 @@ pub fn open(path: &Path) -> Option<Parse> {
         .then(|| Parse::CaptureLog(Box::new(Capture)))
 }
 
-static CAPTURE_FIELDS: Fields = Fields::new(
-    "capture",
-    &[
+const fn capture_rules(id: Rule) -> [(&'static str, Rule); 9] {
+    [
         (KIND_KEY, Rule::Read(T::String)),
         ("schema_version", Rule::Read(T::Number)),
-        ("capture_id", Rule::Read(T::String)),
+        ("capture_id", id),
         (
             "source",
             Rule::Excluded("names the capturing program, always the extension"),
@@ -113,8 +112,16 @@ static CAPTURE_FIELDS: Fields = Fields::new(
         ),
         ("raw_provider_payload", Rule::Read(T::Object)),
         ("session", Rule::Read(T::Object)),
-    ],
+    ]
+}
+static CAPTURE_FIELDS: Fields = Fields::new(
+    "capture",
+    &capture_rules(Rule::Excluded(
+        "historical extension key with no parsed representation",
+    )),
 );
+static OBSERVATION_FIELDS: Fields =
+    Fields::new("capture_v2", &capture_rules(Rule::Read(T::String)));
 
 static NATIVE_SESSION_FIELDS: Fields = Fields::new(
     "native_session",
@@ -289,6 +296,16 @@ impl DocumentParser for Capture {
                 &RecordOutcome::unreadable(format!("source {origin:?} is not an origin name")),
             );
         }
+        let observation = if capture["schema_version"] == 2 {
+            let Some(id) = capture.str("capture_id").filter(|id| !id.is_empty()) else {
+                return sink
+                    .records
+                    .record("capture", &RecordOutcome::unreadable("no observation ID"));
+            };
+            Some(id)
+        } else {
+            None
+        };
         sink.records.record("capture", &RecordOutcome::Used);
 
         let raw = capture
@@ -304,7 +321,15 @@ impl DocumentParser for Capture {
                 &["session"]
             },
         );
-        sink.records.fields("capture", &header, &CAPTURE_FIELDS);
+        sink.records.fields(
+            "capture",
+            &header,
+            if observation.is_some() {
+                &OBSERVATION_FIELDS
+            } else {
+                &CAPTURE_FIELDS
+            },
+        );
         if let Some(session) = capture.get("session") {
             let header = crate::fields::header(
                 session,
@@ -398,10 +423,6 @@ impl DocumentParser for Capture {
                 row.mode = Some(TEMPORARY_MODE.to_owned());
             }
         }
-        let observation = capture
-            .get("capture_id")
-            .and_then(Json::as_str)
-            .filter(|_| capture["schema_version"] == 2);
         if let Some(session) = session.filter(|_| !elsewhere) {
             let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
             let (at, time_accuracy) = crate::time::parts(

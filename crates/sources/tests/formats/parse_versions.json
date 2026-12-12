@@ -20,8 +20,12 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=5,chatgpt=6,claude-ai=3,codex-cloud=1,gemini-app=2,grok=2,inline-bytes=1",
-    "4249701c0bfbd4c253474ab21544d7436d80e76f66ec518d4cd7e4df3fcd456a"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=6,chatgpt=6,claude-ai=3,codex-cloud=1,gemini-app=2,grok=2,inline-bytes=1",
+    "761210c5e5ee7aca19c7d362513f455cb4d36ff5757ff957161b21347a570bca"
+  ],
+  "browser-file": [
+    "browser-file=1",
+    "e47b000227884399248c1094d9f467bbd83c0d3c0d47cd7ba555901613892dce"
   ],
   "chatgpt": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=6,chatgpt-export=2",
