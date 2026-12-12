@@ -1,6 +1,6 @@
 //! Writing message rows with their block and tool call rows: the one place
 //! they are inserted. A message goes in whole, with multi-row inserts and
-//! row IDs counted here, and nothing is read back for it.
+//! row IDs assigned here.
 //!
 //! Messages a parse step states that nothing else states go in as their own
 //! statements show them. A call among them is paired with its result here
@@ -301,6 +301,14 @@ pub(in crate::writer) fn write_messages(
         &call_rows,
     )?;
     if alone {
+        // These are the new direct projections assigned IDs in this batch.
+        // Associate each retained claim through the explicit selection key.
+        tx.prepare_cached(
+            "UPDATE message_parse AS p SET message_pk=m.pk FROM message m
+             WHERE m.pk>=?1 AND m.pk<=?2 AND p.pk=m.statement_pk",
+        )?
+        .execute(params![written[0], next_message])?;
+
         // Each inserted key already reaches its own summary position.
         // Only an older parent can move the starting point farther back.
         let ids: HashSet<_> = messages.iter().map(|m| m.id.as_str()).collect();
@@ -337,8 +345,8 @@ pub(in crate::writer) fn write_messages(
         }
         for (pk, event) in for_keys(
             tx,
-            "SELECT pk, coalesce(stated_id, id) FROM event
-             WHERE after_message_id IN (SELECT value FROM json_each(?1)) AND ?2",
+            "SELECT e.pk, p.event_id FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+             WHERE e.after_message_id IN (SELECT value FROM json_each(?1)) AND ?2",
             &ids.into_iter().collect::<Vec<_>>(),
             1,
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
