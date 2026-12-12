@@ -63,16 +63,6 @@ fn the_shell_assistant_receiver_owns_admission() {
 }
 
 #[test]
-fn only_session_tools_take_bare_ids() {
-    let bare: Vec<&str> = ORIGINS
-        .iter()
-        .filter(|o| o.bare_uuid_ids)
-        .map(|o| o.name)
-        .collect();
-    assert_eq!(bare, ["claude-code", "codex"]);
-}
-
-#[test]
 fn capture_only_database_reading_tracks_metadata_parser_and_shared_readers() {
     let origin = by_name("tool-database").unwrap();
     assert_eq!(origin.support, Support::NoParser);

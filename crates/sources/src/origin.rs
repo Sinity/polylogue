@@ -464,9 +464,6 @@ pub struct OriginSpec {
     /// line by line or whole; `None` when the path is not one this origin
     /// parses.
     pub open: fn(&Path) -> Option<Parse>,
-    /// Whether a bare UUID the operator pastes can name one of this
-    /// origin's sessions.
-    pub bare_uuid_ids: bool,
     /// When the tool runs under a subscription quota: the limits it always
     /// has, whether or not a response reported them (others come with the
     /// parses its parser stores).
@@ -723,7 +720,6 @@ const LIVE: OriginSpec = OriginSpec {
     recognize_lines: None,
     recognize_shape: false,
     open: opens_nothing,
-    bare_uuid_ids: false,
     quota: None,
     web: None,
     assets: None,
@@ -751,7 +747,6 @@ const CLAUDE_CODE: OriginSpec = OriginSpec {
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
     open: crate::claude_code::open,
-    bare_uuid_ids: true,
     quota: Some(crate::claude_code::QUOTA_LIMITS),
     ..LIVE
 };
@@ -819,7 +814,6 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::codex::LOCATIONS,
         recognize: crate::codex::recognize,
         open: crate::codex::open,
-        bare_uuid_ids: true,
         quota: Some(&[]),
         ..LIVE
     },
@@ -973,7 +967,6 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: &["sessions/**/*.jsonl"],
         recognize_lines: Some(crate::pi::recognize_lines),
         open: crate::pi::open,
-        bare_uuid_ids: true,
         import: Import {
             alone: StandaloneRule::Structure("Pi native session"),
             ..Import::LAYOUT
