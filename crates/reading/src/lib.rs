@@ -1103,7 +1103,9 @@ pub fn page(
     let page = match route {
         Route::Session(scope) => {
             let (page, seen, addressed) =
-                session::page(reader, services, request, operation, scope)?;
+                session::with_snapshot(reader, request, operation, scope, |request, scope| {
+                    session::page(reader, services, request, operation, scope)
+                })?;
             record_addressed_page(
                 reader, services, operation, request, &reading, addressed, history,
             )?;
@@ -1445,7 +1447,10 @@ pub fn stream(
         }
         Route::Session(scope) => {
             let (reading, _) = reading(request)?;
-            let session = session::SessionReading::open(reader, request, operation, scope, None)?;
+            let session =
+                session::with_snapshot(reader, request, operation, scope, |request, scope| {
+                    session::SessionReading::open(reader, request, operation, scope, None)
+                })?;
             return prepared(
                 reader,
                 services,

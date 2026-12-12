@@ -385,6 +385,36 @@ struct PositionedItem {
     item: ReadItem,
 }
 
+/// Retry before using a snapshot that had to be released for a summary.
+/// The cursor and the accepted start are checked again before reading from
+/// the new snapshot.
+pub(super) fn with_snapshot<T>(
+    reader: &Reader<'_>,
+    request: &ReadRequest,
+    operation: &crate::operation::Context,
+    scope: Scope,
+    mut read: impl FnMut(&ReadRequest, Scope) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut first_scope = Some(scope);
+    reader.with_transcript(
+        || {
+            if let Some(scope) = first_scope.take() {
+                return read(request, scope);
+            }
+            let mut request = request.clone();
+            super::resolve_start(reader, operation, &mut request)?;
+            super::validate_at(reader, &request)?;
+            let scope = self::scope(reader, &request.target)?
+                .ok_or_else(|| Error::not_found(&request.target))?;
+            read(&request, scope)
+        },
+        |error| match error {
+            Error::Store(error) => Some(error),
+            _ => None,
+        },
+    )
+}
+
 impl SessionReading {
     /// Compose, bind to the accepted start, choose the shown runs, and
     /// prepare the header and lead lines. `opened` is the verified cursor
@@ -393,7 +423,7 @@ impl SessionReading {
         reader: &Reader<'_>,
         request: &ReadRequest,
         operation: &crate::operation::Context,
-        mut resolved: Scope,
+        resolved: Scope,
         opened: Option<&PageCursor>,
     ) -> Result<Self, Error> {
         let options = &request.options;
@@ -405,12 +435,9 @@ impl SessionReading {
             return Err(Reason::PhysicalNeedsRoot {}.into());
         }
         polylogue_store::read::limit::ReadLimit::set_stage("read composition");
-        let (scope, addressed, mut composed) = loop {
-            let restarts = reader.restarts();
-            let addressed = super::addressed_source(&resolved);
-            let scope = match bind::session_read(request)
-                .filter(|bound| opened.is_some() && bound.logical)
-            {
+        let addressed = super::addressed_source(&resolved);
+        let scope =
+            match bind::session_read(request).filter(|bound| opened.is_some() && bound.logical) {
                 Some(bound) => Scope {
                     session: bound.session.clone(),
                     range: None,
@@ -422,20 +449,7 @@ impl SessionReading {
                     ..resolved
                 },
             };
-            let composed = match compose::compose(reader, &scope, options) {
-                Err(Error::Store(error)) => return Err(error.into()),
-                composed => composed,
-            };
-            if reader.restarts() == restarts {
-                break (scope, addressed, composed?);
-            }
-            // A pending summary releases the old snapshot. Resolve the
-            // original address and compose again before preparing the reply.
-            reader.check()?;
-            super::validate_at(reader, request)?;
-            resolved = self::scope(reader, &request.target)?
-                .ok_or_else(|| Error::not_found(&request.target))?;
-        };
+        let mut composed = compose::compose(reader, &scope, options)?;
         polylogue_store::read::limit::ReadLimit::set_stage("read message selection");
         let mut accepted = request.clone();
         let inherited_from = range::trim(reader, &mut accepted, operation, &scope, &mut composed)?;
