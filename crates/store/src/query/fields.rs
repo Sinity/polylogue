@@ -728,13 +728,50 @@ pub fn spawn_tree(s: &str) -> String {
 /// The priced responses of spawned sessions. A priced session with no spawn
 /// links has zero subagent cost; an unresolved or unpriced subtree stays unknown.
 fn subagent_cost(a: &Aliases) -> String {
-    let s = &a.s;
+    let own = crate::measure::cost_of(&format!("SELECT {}.pk", a.s));
+    subagent_cost_with_own(&a.s, &own)
+}
+
+fn subagent_cost_with_own(s: &str, own: &str) -> String {
     let tree = spawn_tree(s);
     let children = crate::measure::cost_of(&format!("SELECT pk FROM ({tree}) WHERE pk <> {s}.pk"));
-    let own = crate::measure::cost_of(&format!("SELECT {s}.pk"));
     format!(
         "(CASE WHEN EXISTS (SELECT 1 FROM session_link l WHERE l.parent_id = {s}.id AND l.kind='spawn')
           THEN {children} ELSE 0 * {own} END)"
+    )
+}
+
+/// Project the four response fields together when each can run to completion.
+/// The values fold counts all nonempty model names, including duplicates and
+/// abandoned branches. Check for empty names during the cost scan. Leave ties
+/// to the listing's GROUP BY, whose ordering does not specify a tie break.
+pub(crate) fn session_responses() -> String {
+    let model = rule(FieldId::SessionsModel)
+        .expr(&Aliases::plain(), 0)
+        .expect("the session model has a value expression");
+    format!(
+        "WITH totals AS (
+             SELECT sum({cost}) AS cost,
+                    count(*) FILTER (WHERE m.duplicate_of IS NULL AND {unknown}) AS missing,
+                    count(*) FILTER (WHERE m.model='') AS empty_names
+             FROM message m WHERE m.session_pk=(SELECT pk FROM session WHERE id=?1)
+         ), leaders AS MATERIALIZED (
+             SELECT value, count FROM session_field_count
+             WHERE session_pk=(SELECT pk FROM session WHERE id=?1)
+               AND field='model' AND count>0 ORDER BY count DESC LIMIT 2
+         )
+         SELECT CASE WHEN {current} AND totals.empty_names=0
+                          AND NOT (SELECT count(*)=2 AND min(count)=max(count) FROM leaders)
+                     THEN (SELECT value FROM leaders ORDER BY count DESC LIMIT 1)
+                     ELSE {model} END AS model,
+                totals.cost AS cost, {children} AS subagent_cost,
+                (totals.missing=0 AND NOT {boundaries}) AS cost_complete
+         FROM session s CROSS JOIN totals WHERE s.id=?1",
+        cost = session_sql::response_value("cost_nusd"),
+        unknown = session_sql::message_cost_unknown(),
+        current = session_sql::current("s", "values"),
+        children = subagent_cost_with_own("s", "totals.cost"),
+        boundaries = session_sql::session_boundaries_unknown("s.pk"),
     )
 }
 
