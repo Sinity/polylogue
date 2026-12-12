@@ -321,15 +321,20 @@ CREATE TABLE import_member (
   input             TEXT NOT NULL,
   member            TEXT NOT NULL,
   source_id         TEXT,
-  sidecar           TEXT
+  sidecar           TEXT,
+  revision          INTEGER,                 -- exact receiving revision when established
+  chain             INTEGER,
+  length            INTEGER,
+  body_hash         BLOB                     -- digest from the receipt, including zero decoded bytes
 ) STRICT;
 CREATE INDEX import_member_input ON import_member(input, import_id);
 CREATE INDEX import_member_asset ON import_member(import_id, source_id);
-CREATE INDEX import_member_sidecar ON import_member(input) WHERE sidecar IS NOT NULL;
+CREATE INDEX import_member_sidecar ON import_member(input, revision, sidecar) WHERE sidecar IS NOT NULL;
 
 -- One asset an import's sidecar describes.
 CREATE TABLE import_asset_metadata (
   input             TEXT NOT NULL,
+  revision          INTEGER NOT NULL,
   sidecar           TEXT NOT NULL,
   position          INTEGER NOT NULL,
   source_id         TEXT NOT NULL,
@@ -338,17 +343,17 @@ CREATE TABLE import_asset_metadata (
   size              TEXT,
   container         BLOB,                    -- exact source container claimed by an asset sidecar
   blob              BLOB,                    -- exact kept member body claimed by that sidecar
-  PRIMARY KEY (input, sidecar, position)
+  PRIMARY KEY (input, revision, sidecar, position)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX import_asset_metadata_id ON import_asset_metadata(input, sidecar, source_id);
+CREATE INDEX import_asset_metadata_id ON import_asset_metadata(input, revision, sidecar, source_id);
 CREATE INDEX import_asset_metadata_container ON import_asset_metadata(container, source_id) WHERE container IS NOT NULL;
 
 -- One sidecar of an import and the version it was read at.
 CREATE TABLE import_asset_sidecar (
   input             TEXT NOT NULL,
+  revision          INTEGER NOT NULL,
   sidecar           TEXT NOT NULL,
   version           INTEGER NOT NULL,
-  source_version    TEXT NOT NULL,
   error             TEXT,
-  PRIMARY KEY (input, sidecar)
+  PRIMARY KEY (input, revision, sidecar)
 ) STRICT, WITHOUT ROWID;

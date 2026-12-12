@@ -38,6 +38,7 @@ pub(crate) struct Pending {
     pub origin: &'static OriginSpec,
     version: String,
     hook: HookInterpretation,
+    pub(crate) sidecar: Option<polylogue_store::assets::Sidecar>,
     /// The recorded path selects the parser for the stored bytes.
     pub path: Option<PathBuf>,
     pub chain: i64,
@@ -73,15 +74,15 @@ impl Pending {
     /// The work for a pending chain, read `chunk` bytes at a part; `None`
     /// for an origin without a parse.
     pub(crate) fn of(pending: PendingChain, walked: bool, chunk: u64) -> Option<Self> {
-        let origin =
-            polylogue_sources::origin::by_name(&pending.format).filter(|o| has_parse(o))?;
+        let origin = polylogue_sources::origin::by_name(&pending.format)
+            .filter(|o| pending.sidecar.is_some() || has_parse(o))?;
         let parser = pending.path.as_ref().and_then(|path| (origin.open)(path));
         let from = if parser.as_ref().is_some_and(Parse::reads_in_order) {
             pending.parse_from
         } else {
             0
         };
-        let export = matches!(parser, Some(Parse::Export(_)));
+        let export = pending.sidecar.is_some() || matches!(parser, Some(Parse::Export(_)));
         let whole = parser.as_ref().is_some_and(Parse::is_document);
         let version = pending.hook.version(&origin.parse_version()).into_owned();
         let reparse = from == 0 && has_rows(&pending.state, &version);
@@ -91,6 +92,7 @@ impl Pending {
             origin,
             version,
             hook: pending.hook,
+            sidecar: pending.sidecar,
             reparse,
             // A document is read whole. A parse that keeps what its parts
             // made (an export its scan, a re-parse what it has staged)
@@ -131,6 +133,11 @@ impl Pending {
     }
 
     pub(crate) fn plan(&mut self, reader: &polylogue_store::Reader<'_>) -> Result<(), EngineError> {
+        if self.sidecar.is_some() {
+            // The receiving revision and role are immutable. The writer
+            // checks that receipt in the transaction publishing this parse.
+            return Ok(());
+        }
         self.checkpoint =
             Some(reader.parse_checkpoint(&self.input, self.chain, self.stored, &self.version)?);
         Ok(())
@@ -151,6 +158,9 @@ impl Pending {
         &mut self,
         reads: &polylogue_store::ReadPool,
     ) -> Result<bool, EngineError> {
+        if self.sidecar.is_some() {
+            return Ok(true);
+        }
         let reader = reads.reader()?;
         if self.checkpoint.is_none() {
             self.plan(&reader)?;
@@ -243,10 +253,12 @@ impl Pending {
         let lost = {
             let (parsed, input, chain) = (parsed.clone(), self.input.id.clone(), self.chain);
             let subject = self.subject().into_owned();
+            let sidecar = self.sidecar.clone();
             move |panic| {
                 let _ = parsed.send(Outcome::Lost {
                     input,
                     chain,
+                    sidecar,
                     subject,
                     panic,
                 });
@@ -278,6 +290,7 @@ pub(crate) enum Outcome {
     Lost {
         input: String,
         chain: i64,
+        sidecar: Option<polylogue_store::assets::Sidecar>,
         subject: String,
         panic: String,
     },
@@ -708,6 +721,24 @@ impl<'p> ChainParse<'p> {
 
     fn next_part(&mut self, context: &Context, hand: &Hand<'_>) -> Result<bool, Ended> {
         context.archive.stop().check()?;
+        if let Some(role) = &self.chain.sidecar {
+            let chain = &self.chain;
+            let (mut staged, committed) =
+                Replacement::of(&self.writer, chain.input.clone(), chain.chain, chain.stored)?;
+            let failure = staged.parse_sidecar(role.clone(), Arc::clone(&context.blobs))?;
+            self.reached.bytes_read = chain.stored;
+            self.write = Some(Write::Reparse {
+                staged: Box::new(staged),
+                committed,
+            });
+            if let Some(error) = failure {
+                return Err(Ended(End::Content {
+                    failure: ChainFailure::malformed(error),
+                    recorded: false,
+                }));
+            }
+            return Ok(false);
+        }
         if self.reading.is_none() {
             self.begin(context)?;
         }
@@ -874,7 +905,9 @@ impl<'p> ChainParse<'p> {
                 committed,
             }) if matches!(end, End::Done | End::Content { .. }) => {
                 let staged = time(TimedStage::Store, || {
-                    if let End::Content { failure, .. } = &end {
+                    if chain.sidecar.is_none()
+                        && let End::Content { failure, .. } = &end
+                    {
                         staged.push(failed(chain.version.clone(), reached.at, failure.clone()))?;
                     }
                     staged.end()
@@ -894,13 +927,14 @@ impl<'p> ChainParse<'p> {
         // The scheduler needs just the hand-over identity and result.
         chain.resume = None;
         chain.hook = HookInterpretation::Ordinary;
+        let diagnosis = chain.sidecar.is_none().then_some(writer);
         Parsed {
             chain,
             end,
             bytes_read: reached.bytes_read,
             messages: 0,
             answer,
-            diagnosis: Some(writer),
+            diagnosis,
         }
     }
 }

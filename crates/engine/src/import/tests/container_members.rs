@@ -443,3 +443,126 @@ fn a_package_refusal_rolls_back_its_members_while_another_path_commits() {
     assert_eq!(retry.imported.len(), 3);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 4);
 }
+
+#[test]
+fn sidecar_receipts_in_either_order_share_bytes_but_not_interpretations() {
+    use polylogue_store::assets::ImportAssetState;
+    const NAMES: &str = "conversation_asset_file_names.json";
+    const LIBRARY: &str = "library_files.json";
+    let body = br#"{"file-First.dat":"first.png"}"#;
+    for roles in [[NAMES, LIBRARY], [LIBRARY, NAMES]] {
+        let w = ClaudeHome::new();
+        let input = polylogue_model::BlobHash::of(body).to_string();
+        {
+            let (mut engine, _lock) = engine(&w, 1024);
+            engine.run_until_idle().unwrap();
+            for (index, member) in ["ordinary.dat", roles[0], roles[1], NAMES]
+                .into_iter()
+                .enumerate()
+            {
+                let namespace = format!("scope-{index}");
+                let staged = engine.archive.prepare_bytes(body.as_slice()).unwrap();
+                let batch = engine.file_import().import_batch(
+                    &w.dir.path().join(member),
+                    polylogue_sources::origin::by_name(KEPT).unwrap(),
+                    Some(polylogue_store::ImportMember {
+                        version: 1,
+                        import_id: namespace.clone(),
+                        member: member.into(),
+                        format: None,
+                        authorship: None,
+                        not_expanded: None,
+                    }),
+                    None,
+                    staged.hash(),
+                    staged.len(),
+                );
+                let mut admitted = engine
+                    .writer
+                    .archive()
+                    .admit_group(vec![PreparedBatch::new(batch, vec![staged])])
+                    .unwrap();
+                let stored = admitted.outcome.pop().unwrap().unwrap();
+                assert_eq!(stored.input, input);
+                engine.writer.followed(admitted.position, None).unwrap();
+                let role = (index != 0).then_some(member);
+                let state = |engine: &Engine| {
+                    engine
+                        .reads
+                        .reader()
+                        .unwrap()
+                        .import_asset_state(&stored, &namespace, member, role)
+                        .unwrap()
+                };
+                if index == 1 || index == 2 {
+                    assert!(matches!(state(&engine), ImportAssetState::Pending));
+                } else {
+                    assert!(matches!(state(&engine), ImportAssetState::Ready));
+                }
+                let report = engine.run_until_idle().unwrap();
+                if member == LIBRARY {
+                    assert!(
+                        matches!(state(&engine),ImportAssetState::Failed(error) if error.contains("asset sidecar"))
+                    );
+                } else {
+                    assert!(report.errors.is_empty(), "{report:?}");
+                    assert!(matches!(state(&engine), ImportAssetState::Ready));
+                }
+            }
+        }
+        for reset in [false, true] {
+            if reset {
+                polylogue_testkit::delete_index(&w.root);
+            }
+            let (mut engine, _lock) = engine(&w, 1024);
+            engine.run_until_idle().unwrap();
+            assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 1);
+            assert_eq!(w.count("SELECT count(*) AS n FROM import_member"), 4);
+            assert_eq!(w.count("SELECT count(*) AS n FROM import_asset_sidecar"), 2);
+            assert_eq!(
+                w.count("SELECT count(*) AS n FROM import_asset_sidecar WHERE sidecar='library_files.json' AND error IS NOT NULL"),
+                1
+            );
+            assert_eq!(
+                w.count("SELECT count(*) AS n FROM import_asset_metadata WHERE sidecar='conversation_asset_file_names.json' AND name='first.png'"),
+                1
+            );
+            assert_eq!(w.count("SELECT count(*) AS n FROM parse_state"), 0);
+        }
+    }
+}
+
+#[test]
+fn malformed_sidecar_after_a_valid_entry_never_publishes_the_prefix() {
+    let w = ClaudeHome::new();
+    let export = w.dir.path().join("export");
+    std::fs::create_dir(&export).unwrap();
+    std::fs::write(
+        export.join("conversations.json"),
+        br#"[{"id":"synthetic","current_node":"a","mapping":{"a":{"id":"a","parent":null,
+             "children":[],"message":{"id":"one","author":{"role":"user"},"metadata":{},
+             "content":{"content_type":"text","parts":["example"]}}}}}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        export.join("conversation_asset_file_names.json"),
+        br#"{"file-First.dat":"must-not-leak.png"} trailing"#,
+    )
+    .unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let report = engine.import(&[export]).unwrap();
+    assert!(matches!(
+        &report.readable,
+        Readable::Incomplete { pending, failed }
+            if pending.is_empty() && !failed.is_empty()
+    ));
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM import_asset_metadata"),
+        0
+    );
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM import_asset_sidecar WHERE error IS NOT NULL"),
+        1
+    );
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+}

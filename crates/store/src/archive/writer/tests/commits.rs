@@ -779,7 +779,7 @@ fn imported_on_two_archives() -> Vec<Vec<String>> {
 /// "Latest" is ordered by the observation ID, so a VACUUM, which may
 /// renumber rows, changes no answer.
 #[test]
-fn after_vacuum_the_known_inputs_and_the_import_cursor_read_the_same() {
+fn after_vacuum_the_known_inputs_and_the_import_members_read_the_same() {
     let w = crate::fixture::writer::WriterArchive::new();
     let (archive, writer) = (&w.archive, &w.writer);
     for (input, path) in [
@@ -797,8 +797,20 @@ fn after_vacuum_the_known_inputs_and_the_import_cursor_read_the_same() {
             input.len() as u64,
         );
     }
+    let mut item = super::imported(archive, b"exported\n");
+    item.batch_mut().observation.as_mut().unwrap().import = Some(crate::ImportMember {
+        version: 1,
+        import_id: "vacuum".into(),
+        member: "file-Example.dat".into(),
+        authorship: None,
+        not_expanded: None,
+        format: None,
+    });
     writer
-        .store_group(vec![super::imported(archive, b"exported\n")])
+        .store_group(vec![item])
+        .unwrap()
+        .pop()
+        .unwrap()
         .unwrap();
     let read = || {
         let pool = crate::ReadPool::open(archive).unwrap();
@@ -811,9 +823,12 @@ fn after_vacuum_the_known_inputs_and_the_import_cursor_read_the_same() {
             .collect();
         (
             known,
-            format!("{:?}", reader.unindexed_import_members().unwrap()),
+            reader.query("SELECT observation,import_id,input,member FROM import_member ORDER BY observation",&[]).unwrap(),
         )
     };
+    writer
+        .followed(writer.archive().committed_position(), None)
+        .unwrap();
     let before = read();
     crate::archive::open_write(&archive.paths.inputs_db(), crate::archive::cache::SETUP)
         .unwrap()
@@ -822,6 +837,7 @@ fn after_vacuum_the_known_inputs_and_the_import_cursor_read_the_same() {
     assert_eq!(read(), before);
     // Two locations and one import.
     assert_eq!(before.0.len(), 3);
+    assert_eq!(before.1.len(), 1);
 }
 
 /// An archive writer with nothing to do truncates its write-ahead log once.

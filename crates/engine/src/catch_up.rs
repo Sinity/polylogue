@@ -80,7 +80,6 @@ pub(crate) struct CatchUp {
     pub(crate) writer: WriterSender,
     pub(crate) reads: Arc<ReadPool>,
     pub(crate) wake: crossbeam_channel::Sender<()>,
-    blobs: Arc<polylogue_store::blobs::Blobs>,
     chunk: u64,
     ready: BTreeSet<Place>,
     inputs: HashMap<String, InputWork>,
@@ -88,10 +87,8 @@ pub(crate) struct CatchUp {
     walk: Walk,
     /// The inputs commit number whose inputs have all been looked at.
     looked_through: u64,
-    /// Import membership changed since the last asset refresh.
-    pub(crate) import_assets_pending: bool,
     /// Chains whose parse failed for a cause other than their bytes.
-    pub(crate) retries: Retries<(String, i64)>,
+    pub(crate) retries: Retries<(String, i64, Option<polylogue_store::assets::Sidecar>)>,
     results: (
         crossbeam_channel::Sender<Outcome>,
         crossbeam_channel::Receiver<Outcome>,
@@ -117,7 +114,6 @@ enum Walk {
 impl CatchUp {
     pub(crate) fn new(
         writer: WriterSender,
-        blobs: Arc<polylogue_store::blobs::Blobs>,
         read_memory: u64,
         chunk: u64,
         wake: crossbeam_channel::Sender<()>,
@@ -127,7 +123,6 @@ impl CatchUp {
         Ok(Self {
             reads: Arc::new(writer.read_pool(1, read_memory)?),
             writer,
-            blobs,
             chunk,
             wake,
             ready: BTreeSet::new(),
@@ -135,7 +130,6 @@ impl CatchUp {
             stopping: false,
             walk: Walk::Wanted(through),
             looked_through: 0,
-            import_assets_pending: false,
             retries: Retries::default(),
             results: crossbeam_channel::unbounded(),
         })
@@ -176,7 +170,7 @@ impl CatchUp {
 
     /// Reads now the chains that wait to be tried again.
     pub(crate) fn retry_now(&mut self) {
-        for (input, _) in self.retries.due(Instant::now() + RETRY_AFTER) {
+        for (input, ..) in self.retries.due(Instant::now() + RETRY_AFTER) {
             self.read_later(input, false);
         }
     }
@@ -242,13 +236,10 @@ impl CatchUp {
         if stopping {
             return Ok(());
         }
-        for (input, _) in self.retries.due(Instant::now()) {
+        for (input, ..) in self.retries.due(Instant::now()) {
             self.read_later(input, false);
         }
-        self.begin_walk(report)?;
-        if self.import_assets_pending && !matches!(self.walk, Walk::Wanted(_)) {
-            self.refresh_import_assets(report)?;
-        }
+        self.begin_walk()?;
         self.read_committed()?;
         self.read_set_aside()?;
         if !hold_walk {
@@ -274,16 +265,13 @@ impl CatchUp {
 
     /// Starts the walk once the index has taken in the commits through its
     /// cutoff: the order it walks in is the index's.
-    fn begin_walk(&mut self, report: &mut Report) -> Result<(), EngineError> {
+    fn begin_walk(&mut self) -> Result<(), EngineError> {
         let Walk::Wanted(through) = self.walk else {
             return Ok(());
         };
         if !self.writer.followed_position().index_covers(&through) {
             return Ok(());
         }
-        // Export associations come from stored observations and sidecars:
-        // the index has them before it parses a message that names one.
-        self.refresh_import_assets(report)?;
         let through = through.inputs;
         self.looked_through = self.looked_through.max(through);
         self.walk = Walk::Reading {
@@ -296,12 +284,6 @@ impl CatchUp {
             .unit(polylogue_store::activity::Unit::Files)
             .newest_first(),
         };
-        Ok(())
-    }
-
-    fn refresh_import_assets(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        crate::import::assets::refresh(&self.reads, &self.writer, &self.blobs, &mut report.errors)?;
-        self.import_assets_pending = false;
         Ok(())
     }
 
@@ -347,7 +329,7 @@ impl CatchUp {
             let now = Instant::now();
             let mut due = HashSet::new();
             for chain in pending {
-                let key = (chain.input.clone(), chain.chain);
+                let key = (chain.input.clone(), chain.chain, chain.sidecar.clone());
                 let waiting = self.retries.waits(&key, now);
                 due.insert(key);
                 let walked = self.inputs[&chain.input].after.expect("requested");
@@ -430,8 +412,10 @@ impl CatchUp {
                     }
                     continue;
                 }
-                if !self.retries.waits(&(chain.input.clone(), chain.chain), now)
-                    && let Some(mut chain) = Pending::of(chain, true, self.chunk)
+                if !self.retries.waits(
+                    &(chain.input.clone(), chain.chain, chain.sidecar.clone()),
+                    now,
+                ) && let Some(mut chain) = Pending::of(chain, true, self.chunk)
                 {
                     chain.plan(&reader)?;
                     plans
@@ -509,6 +493,7 @@ impl CatchUp {
                 Outcome::Lost {
                     input,
                     chain,
+                    sidecar,
                     subject,
                     panic,
                 } => {
@@ -516,7 +501,7 @@ impl CatchUp {
                         Failure::bug(subject, format!("ending its parse panicked: {panic}"));
                     report.errors.push(failure.clone());
                     self.retries.failed(
-                        (input.clone(), chain),
+                        (input.clone(), chain, sidecar),
                         failure,
                         Some(Instant::now() + RETRY_AFTER),
                     );
@@ -548,7 +533,7 @@ impl CatchUp {
                 Some(PublicationOutcome::RolledBack(failure)) => {
                     if !stopping {
                         self.retries.failed(
-                            (input.clone(), done.chain.chain),
+                            (input.clone(), done.chain.chain, done.chain.sidecar.clone()),
                             failure.clone().doing(&done.chain.subject()),
                             Some(Instant::now() + RETRY_AFTER),
                         );
@@ -566,7 +551,11 @@ impl CatchUp {
 
     fn ended(&mut self, input: &str, done: Parsed, stopping: bool, report: &mut Report) {
         report.messages_written += done.messages;
-        let failing = (input.to_owned(), done.chain.chain);
+        let failing = (
+            input.to_owned(),
+            done.chain.chain,
+            done.chain.sidecar.clone(),
+        );
         match done.end {
             End::Done => self.retries.ended(&failing),
             End::Stopped | End::Refused | End::Yielded => {

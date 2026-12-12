@@ -758,6 +758,7 @@ fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
             state,
             parse_from: 0,
             observed_at: Some(1),
+            sidecar: None,
             hook: Default::default(),
         };
         let task = super::Pending::of(pending, walked, 64)
@@ -859,12 +860,6 @@ fn evicted_names(force: bool) {
     use polylogue_store::fault::{self, Action};
     use polylogue_store::writer::PublicationOutcome;
     use std::time::Duration;
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
 
     let home = ClaudeHome::new();
     let prefix = claude_user("first", "evicted", "first");
@@ -881,7 +876,7 @@ fn evicted_names(force: bool) {
     let context = engine.worker_context();
     let hand = Hand::new(engine.pool.shared(), 0);
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
-    let release = Release;
+    let release = fault::ReleaseOnDrop;
     assert!(parse.part(&context, &hand));
     parse.set_aside(false);
     assert_eq!(parse.kept_aside(), 0);

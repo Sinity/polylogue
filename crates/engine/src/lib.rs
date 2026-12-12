@@ -852,13 +852,7 @@ impl Engine {
             },
             answer.clone(),
         );
-        let catch_up = catch_up::CatchUp::new(
-            writer.sender(),
-            Arc::clone(&blobs),
-            read_memory,
-            config.chunk,
-            answer,
-        )?;
+        let catch_up = catch_up::CatchUp::new(writer.sender(), read_memory, config.chunk, answer)?;
         pool.lend_to(&catch_up.writer);
         let reads = Arc::clone(&catch_up.reads);
         Ok(Self {

@@ -15,6 +15,7 @@ pub struct Replacement {
     /// replacement and learns which stored bytes it names without reading
     /// its parts back.
     facts: PartFacts,
+    sidecar: Option<crate::assets::ParsedSidecar>,
 }
 
 /// What the parts of a replacement say of it as a whole.
@@ -60,6 +61,7 @@ impl Replacement {
             target: None,
             checkpoint: None,
             facts: PartFacts::default(),
+            sidecar: None,
         })
     }
 
@@ -93,7 +95,46 @@ impl Replacement {
         self
     }
 
+    /// A sidecar occupies the same on-disk replacement and publication
+    /// fence as other whole parses, without changing the transcript state.
+    pub fn parse_sidecar(
+        &mut self,
+        role: crate::assets::Sidecar,
+        blobs: Arc<crate::blobs::Blobs>,
+    ) -> Result<Option<String>> {
+        if self.facts.parts != 0 || self.sidecar.is_some() || self.checkpoint.is_some() {
+            return Err(StoreError::invalid("a sidecar needs its own parse"));
+        }
+        let target = self
+            .target
+            .as_ref()
+            .or_internal("a sidecar needs a receiving input")?;
+        let archive = &target.writer.index.location;
+        let stored = archive.open_chain(&target.input.id, target.chain, target.length)?;
+        let file = self
+            .file
+            .as_mut()
+            .or_internal("a completed parse cannot be extended")?;
+        let parsed = role.parse(
+            &target.input.id,
+            target.length,
+            &stored,
+            blobs,
+            archive,
+            file,
+        )?;
+        self.facts.rows = parsed.rows;
+        let error = parsed.error.clone();
+        self.sidecar = Some(parsed);
+        Ok(error)
+    }
+
     pub fn push(&mut self, mut step: ParsePart) -> Result<()> {
+        if self.sidecar.is_some() {
+            return Err(StoreError::invalid(
+                "a sidecar cannot contain transcript rows",
+            ));
+        }
         if self.facts.failed {
             return Err(StoreError::invalid(
                 "a chain cannot continue past its failed part",
@@ -171,7 +212,7 @@ impl Replacement {
                 "a parse must name a valid input chain".into(),
             ));
         }
-        if self.facts.parts == 0 {
+        if self.facts.parts == 0 && self.sidecar.is_none() {
             return Err(StoreError::invalid("a chain replacement has no parse"));
         }
         self.facts.input_events.check(input)
@@ -337,6 +378,14 @@ impl IndexWriterThread {
                     .as_deref()
                     .unwrap_or_default(),
             )?;
+        }
+        if let Some(sidecar) = &replacement.sidecar {
+            return self.commit_parse_rows(
+                &[input.id.as_str()],
+                Some(&input.id),
+                super::Settling::default(),
+                |tx, _, _, _| sidecar.apply(tx, &input.id, chain, length, &replacement.path),
+            );
         }
         // Only export deliveries can already have been applied. A byte
         // replacement is read once, in the transaction that consumes it.

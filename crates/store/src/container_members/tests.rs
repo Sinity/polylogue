@@ -210,12 +210,19 @@ fn a_container_in_one_import_can_be_a_real_member_in_another() {
     let results = writer.store_group(group).unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     let pool = crate::ReadPool::open(&archive).unwrap();
-    let (members, _) = pool.reader().unwrap().unindexed_import_members().unwrap();
-    let mut names: Vec<_> = members
-        .into_iter()
-        .map(|member| member.membership.member)
-        .collect();
-    names.sort();
+    writer
+        .followed(writer.archive().committed_position(), None)
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let names = reader
+        .conn()
+        .unwrap()
+        .prepare("SELECT member FROM import_member ORDER BY member")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
     assert_eq!(names, ["file-Native.dat", "first.dat"]);
 }
 

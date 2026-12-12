@@ -49,7 +49,7 @@ pub use revisions::RevisionPoint;
 #[cfg(any(test, feature = "fixture"))]
 mod tool_outcomes;
 mod tool_pairs;
-pub use captured::{CapturedSession, StoredFile};
+pub use captured::CapturedSession;
 pub use pending_chains::{ChainCensus, FailedChain, OrderKey, Page, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
@@ -2042,28 +2042,15 @@ impl Reader<'_> {
             .read_range(store, start, end)
     }
 
-    fn current_attachment(&self, asset: &crate::assets::AssetMatch) -> Result<()> {
-        let current = if asset.size == 0 {
-            let latest = self
-                .conn()?
-                .maybe(&LatestRevisionOf::OF_INPUT, [&asset.input])?;
-            if !latest.is_some_and(|latest| latest.chain == asset.chain && latest.length == 0) {
-                return Err(polylogue_model::Reason::AttachmentChanged {
+    fn current_attachment(
+        &self,
+        asset: &crate::assets::AssetMatch,
+    ) -> Result<crate::assets::AssetSource> {
+        let current =
+            crate::assets::received_source(self.conn()?, &asset.input, &asset.observation)?
+                .ok_or_else(|| polylogue_model::Reason::AttachmentChanged {
                     input: asset.input.clone(),
-                }
-                .into());
-            }
-            crate::assets::empty::source(
-                self.conn()?,
-                &asset.input,
-                asset.chain,
-                None,
-                Some(&asset.source_version),
-            )?
-        } else {
-            self.asset_source(&asset.input)?
-        }
-        .ok_or_else(|| StoreError::NotFound("attachment input".into()))?;
+                })?;
         if current.chain != asset.chain
             || current.length != asset.size
             || current.version != asset.source_version
@@ -2073,7 +2060,7 @@ impl Reader<'_> {
                 "the attachment's stored bytes changed; select it again".into(),
             ));
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Use the byte catalog belonging to this reader's index snapshot.
@@ -2088,20 +2075,17 @@ impl Reader<'_> {
         asset: &crate::assets::AssetMatch,
         range: std::ops::Range<u64>,
     ) -> Result<Vec<u8>> {
-        self.current_attachment(asset)?;
         if range.start > range.end || range.end > asset.size {
             return Err(StoreError::stored_data(
                 "attachment range is outside the stored bytes",
             ));
         }
-        if asset.size == 0 {
-            let source = crate::assets::AssetSource {
-                chain: asset.chain,
-                length: 0,
-                version: asset.source_version.clone(),
-                blob: asset.blob,
-            };
-            return crate::assets::empty::read(self, &source);
+        if asset.body_offset.is_some() {
+            return crate::assets::browser_file::range(self, asset, range);
+        }
+        let source = self.current_attachment(asset)?;
+        if source.length == 0 {
+            return crate::assets::received::read(self, &source);
         }
         let store = self.blob_reader()?;
         self.stored_range(&asset.input, asset.chain, range.start, range.end, &store)
@@ -2112,6 +2096,9 @@ impl Reader<'_> {
         &self,
         asset: &crate::assets::AssetMatch,
     ) -> Result<crate::blobs::ChainReader> {
+        if asset.body_offset.is_some() {
+            return crate::assets::browser_file::open(self, asset);
+        }
         let chain = if asset.size == 0 {
             self.attachment_range(asset, 0..0)?;
             crate::blobs::StoredChain::default()
@@ -2147,7 +2134,19 @@ impl Reader<'_> {
                 "the stored attachment length differs",
             ));
         }
-        Ok(polylogue_model::BlobHash(*hasher.finalize().as_bytes()))
+        let hash = polylogue_model::BlobHash(*hasher.finalize().as_bytes());
+        if asset.blob.is_none() {
+            let expected: Option<Vec<u8>> = self.conn()?.scalar_optional(
+                "SELECT body_hash FROM import_member WHERE observation=?1 AND input=?2 AND body_hash IS NOT NULL",
+                params![asset.observation,asset.input],
+            )?;
+            if expected.is_some_and(|expected| expected != hash.0) {
+                return Err(StoreError::stored_data(
+                    "the received member digest differs",
+                ));
+            }
+        }
+        Ok(hash)
     }
 
     /// The latest committed chain, for callers comparing source bytes.
@@ -2241,23 +2240,4 @@ impl Reader<'_> {
     pub fn with_clock<T>(&self, clock: &query_language::time::Clock, f: impl FnOnce() -> T) -> T {
         self.calendar.with_clock(clock, f)
     }
-}
-
-/// The sessions whose authored titles changed after archive position
-/// `after`: a title written, revised or withdrawn changes how its session is
-/// shown, though no session row changed.
-pub(crate) fn retitled_sessions(
-    conn: &rusqlite::Connection,
-    after: i64,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut sessions = std::collections::BTreeSet::new();
-    for root in crate::annotations::changed_roots(conn, after)? {
-        sessions.extend(conn.values::<String>(
-            "SELECT DISTINCT pl_reference_session(l.ref) FROM authored.annotation a \
-             JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about' \
-             WHERE a.root = ?1 AND a.kind = 'title' AND l.ref >= 'session:' AND l.ref < 'session;'",
-            [&root],
-        )?);
-    }
-    Ok(sessions)
 }

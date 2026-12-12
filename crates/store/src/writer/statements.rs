@@ -663,15 +663,15 @@ mod tests {
         ),
         (
             "import_member",
-            "a member of an import, named by the import",
+            "a receiving observation, independent of the chain's transcript parse",
         ),
         (
             "import_asset_metadata",
-            "an import's asset metadata, named by the import",
+            "metadata of a receiving revision and sidecar role",
         ),
         (
             "import_asset_sidecar",
-            "an import's sidecar, named by the import",
+            "outcome of a receiving revision and sidecar role",
         ),
     ];
 

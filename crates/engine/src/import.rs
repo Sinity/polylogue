@@ -9,7 +9,6 @@ use polylogue_store::Change;
 use polylogue_store::staging::{PreparedBatch, StoredInput};
 use std::collections::HashSet;
 
-pub(crate) mod assets;
 mod authored;
 mod bundle;
 pub(crate) mod exports;
@@ -161,7 +160,6 @@ impl Engine {
                 Ok(admission.observe_for_reply(&engine.import_reads.reader()?)?)
             })?;
             self.flush(&mut progress)?;
-            self.refresh_import_assets(&mut progress)?;
             // The scheduler serves other inputs too. Attribute only failures
             // of this import to the caller.
             let own: HashSet<_> = admission
@@ -190,7 +188,6 @@ impl Engine {
 
     pub(crate) fn received_files(&mut self, group: ReceivedFiles) {
         self.bundles_to_restore |= group.retry_authored;
-        self.catch_up.import_assets_pending = true;
         self.catch_up.judge(group.inputs);
     }
 }
@@ -400,7 +397,7 @@ impl AcceptedImport {
                 let mut waits_for_assets = false;
                 if let Some(asset) = &member.asset {
                     match reader.import_asset_state(
-                        input,
+                        &member.stored,
                         &asset.import_id,
                         &asset.member,
                         asset.sidecar.as_deref(),
@@ -700,7 +697,8 @@ impl FileImport {
                 .as_ref()
                 .and_then(|observation| observation.import.as_ref())
                 .and_then(|membership| {
-                    let (_, sidecar) = assets::member_projection(origin.name, membership)?;
+                    let (_, sidecar) =
+                        polylogue_store::assets::member_projection(origin.name, membership)?;
                     Some(ImportAssetMember {
                         import_id: membership.import_id.clone(),
                         member: membership.member.clone(),

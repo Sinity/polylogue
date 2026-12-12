@@ -3,16 +3,6 @@ use crate::Engine;
 use polylogue_testkit::{ClaudeHome, claude_user};
 use std::time::{Duration, UNIX_EPOCH};
 
-#[cfg(feature = "faults")]
-struct Release;
-
-#[cfg(feature = "faults")]
-impl Drop for Release {
-    fn drop(&mut self) {
-        polylogue_store::fault::release();
-    }
-}
-
 impl Engine {
     /// Capture one change and let the index follow its archive commit
     /// before catch-up chooses among the pending chains.
@@ -61,11 +51,11 @@ fn a_capture_before_the_walk_opens_keeps_its_priority() {
     // Open the stored walk between the two startup captures' commits.
     engine.capture_line(&home, "startup-newer", "newer", 2);
     let mut report = Report::default();
-    engine.catch_up.begin_walk(&mut report).unwrap();
+    engine.catch_up.begin_walk().unwrap();
     engine.capture_line(&home, "startup-older", "older", 1);
 
     fault::arm("parse", "startup-older.jsonl", Action::Hold, 0, 1);
-    let release = Release;
+    let release = fault::ReleaseOnDrop;
     engine
         .catch_up
         .step(
@@ -113,7 +103,7 @@ fn rolled_back_prefix(fail_suffix: bool) {
         .input_id
         .clone();
     let mut report = Report::default();
-    engine.catch_up.begin_walk(&mut report).unwrap();
+    engine.catch_up.begin_walk().unwrap();
     if fail_suffix {
         fault::arm("parse", "rollback.jsonl", Action::Panic, 1, 1);
     }
@@ -125,7 +115,7 @@ fn rolled_back_prefix(fail_suffix: bool) {
     fault::clear();
     assert_eq!(
         engine.catch_up.retries.keys().cloned().collect::<Vec<_>>(),
-        [(input.clone(), 1)]
+        [(input.clone(), 1, None)]
     );
     assert!(engine.catch_up.wakes_at().is_some());
     assert_eq!(engine.pending(&input).unwrap().unwrap().from, 0);
@@ -154,9 +144,9 @@ fn publication_holds_input_without_holding_pool_and_coalesces_reconsideration() 
         .input_id
         .clone();
     let mut report = Report::default();
-    engine.catch_up.begin_walk(&mut report).unwrap();
+    engine.catch_up.begin_walk().unwrap();
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
-    let guard = Release;
+    let guard = fault::ReleaseOnDrop;
     engine
         .drive_catch_up(
             &mut report,
@@ -216,7 +206,7 @@ fn publication_delayed_failure_waits_for_the_admitted_prefix() {
     assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
     fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
     fault::arm("parse", "delayed.jsonl", Action::Panic, 1, 1);
-    let guard = Release;
+    let guard = fault::ReleaseOnDrop;
     let mut report = Report::default();
     engine
         .drive_catch_up(

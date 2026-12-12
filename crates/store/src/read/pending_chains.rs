@@ -51,6 +51,8 @@ pub struct PendingChain {
     pub observed_at: Option<i64>,
     /// Evidence-selected interpretation of an immutable historical hook input.
     pub hook: HookInterpretation,
+    /// An additional role declared by a receiving observation of these bytes.
+    pub sidecar: Option<crate::assets::Sidecar>,
 }
 
 /// Where a page of [`Reader::pending_chains`] ended: the last input it read.
@@ -402,12 +404,50 @@ impl Reader<'_> {
         let token = self.scope_token();
         let through = i64::try_from(through)
             .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
-        let chains = self
+        let mut chains = self
             .chain_rows(selected, through)?
             .into_iter()
             .map(|row| row.into_pending(versions))
             .filter_map(Result::transpose)
             .collect::<Result<Vec<_>>>()?;
+        // A later receipt can add a role to an input whose ordinary
+        // interpretation is already complete. Seek only this page of inputs.
+        let mut roles = self.conn()?.prepare_cached(
+            "SELECT m.input,m.revision,m.sidecar,m.chain,m.length,w.observed_at,w.format
+             FROM json_each(?1) ids CROSS JOIN import_member m ON m.input=ids.value
+             JOIN inputs.observation o ON o.id=m.observation
+             JOIN catch_up_order w ON w.input=m.input
+             WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL AND o.commit_number<=?2
+               AND NOT EXISTS(SELECT 1 FROM import_asset_sidecar s
+                  WHERE s.input=m.input AND s.revision=m.revision AND s.sidecar=m.sidecar AND s.version=?3)
+             GROUP BY m.input,m.revision,m.sidecar
+             ORDER BY w.observed_at DESC,m.input DESC,m.revision DESC,m.sidecar"
+        )?;
+        let mut rows = roles.query(params![
+            serde_json::to_string(selected)?,
+            through,
+            crate::assets::RULES
+        ])?;
+        while let Some(row) = rows.next()? {
+            token.check()?;
+            chains.push(PendingChain {
+                input: row.get(0)?,
+                current: true,
+                format: row.get(6)?,
+                path: None,
+                chain: row.get(3)?,
+                imported: true,
+                stored: row.get(4)?,
+                state: ChainState::Unparsed,
+                parse_from: 0,
+                observed_at: row.get(5)?,
+                hook: HookInterpretation::Ordinary,
+                sidecar: Some(crate::assets::Sidecar {
+                    revision: row.get(1)?,
+                    kind: row.get(2)?,
+                }),
+            });
+        }
         token.check()?;
         Ok(chains)
     }
@@ -709,6 +749,7 @@ impl ChainRow {
             parse_from,
             observed_at: self.observed_at,
             hook,
+            sidecar: None,
         }))
     }
 }

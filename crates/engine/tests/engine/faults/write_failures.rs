@@ -52,7 +52,7 @@ fn failed_write_child() {
 }
 
 #[allow(unsafe_code)]
-fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
+pub(super) fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
     let mut child = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([

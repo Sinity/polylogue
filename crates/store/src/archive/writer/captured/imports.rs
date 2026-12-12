@@ -49,10 +49,9 @@ pub(super) fn repeated(tx: &Connection, batch: &Batch) -> Result<bool> {
     let Some(details) = details(batch)? else {
         return Ok(false);
     };
-    let empty_read = batch
+    let source_read = batch
         .capture_read
         .as_ref()
-        .filter(|_| batch.length == 0)
         .map(|read| {
             serde_json::to_string(&serde_json::json!({
                 "version": read.version,
@@ -68,12 +67,13 @@ pub(super) fn repeated(tx: &Connection, batch: &Batch) -> Result<bool> {
     tx.scalar(
         "SELECT EXISTS(SELECT 1 FROM inputs.observation o
          WHERE o.input=?1 AND o.machine=?2 AND o.path_bytes=?3
-           AND o.kind='imported' AND o.length=?4 AND o.revision IS NOT NULL
+           AND o.kind='imported' AND o.length=?4
+           AND o.revision=(SELECT max(number) FROM inputs.revision WHERE input=?1)
            AND json_extract(o.details_json,'$.import_container')=json_extract(?5,'$.import_container')
            AND json_extract(o.details_json,'$.import') IS json_extract(?5,'$.import')
            AND json_extract(o.details_json,'$.import_format') IS json_extract(?5,'$.import_format')
            AND json_extract(o.details_json,'$.capture_read.route') IS NOT 'native_capture'
-           AND (?6 IS NULL OR (
+           AND (?6 IS NULL OR (?4>0 AND json_type(o.details_json,'$.capture_read') IS NULL) OR (
                 json_extract(o.details_json,'$.capture_read.version')=json_extract(?6,'$.version')
                 AND json_extract(o.details_json,'$.capture_read.route')=json_extract(?6,'$.route')
                 AND json_extract(o.details_json,'$.capture_read.source')=json_extract(?6,'$.source')
@@ -86,7 +86,7 @@ pub(super) fn repeated(tx: &Connection, batch: &Batch) -> Result<bool> {
             observation.path_bytes,
             batch.length as i64,
             details,
-            empty_read,
+            source_read,
         ],
     )
 }

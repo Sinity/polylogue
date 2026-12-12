@@ -109,7 +109,6 @@ impl NewIndex {
             let memory = engine.config.reader_memory_per_connection()?;
             let catch_up = CatchUp::new(
                 writer.sender(),
-                Arc::clone(&engine.blobs),
                 memory,
                 engine.config.chunk,
                 engine.catch_up.wake.clone(),
