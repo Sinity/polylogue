@@ -764,11 +764,14 @@ impl ParseFacts {
     }
 }
 
-const PUT_BESIDE: &str = "INSERT INTO message_other_parse(input_pk,chain,message_id,session_id,source_start,source_length,
+const INSERT_BESIDE: &str = "INSERT INTO message_other_parse(input_pk,chain,message_id,session_id,source_start,source_length,
              position,record_position,order_time,at,route,finish_state,id_kind,hash,response_key,
              content_name,content_group,content_start,content_length,text_keys,block_shape,message_pk,
              blocks_hash)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)";
+static REPLACE_BESIDE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{INSERT_BESIDE}
          ON CONFLICT(input_pk,chain,message_id,session_id) DO UPDATE SET
              source_start=excluded.source_start,source_length=excluded.source_length,
              position=excluded.position,record_position=excluded.record_position,
@@ -778,21 +781,25 @@ const PUT_BESIDE: &str = "INSERT INTO message_other_parse(input_pk,chain,message
              content_group=excluded.content_group,content_start=excluded.content_start,
              content_length=excluded.content_length,text_keys=excluded.text_keys,
              block_shape=excluded.block_shape,message_pk=excluded.message_pk,
-             blocks_hash=excluded.blocks_hash";
+             blocks_hash=excluded.blocks_hash"
+    )
+});
 
 /// Puts a statement beside the row `message_pk` of the message it states.
-pub(super) fn put_beside(
+fn put_beside(
     tx: &Connection,
     held: &MessageStatement,
     text_keys: &str,
     message_pk: Option<i64>,
+    holds: &mut parses::AlternateTextHolds,
 ) -> Result<()> {
     write_beside(
-        &mut tx.prepare_cached(PUT_BESIDE)?,
+        &mut tx.prepare_cached(INSERT_BESIDE)?,
         held,
         text_keys,
         message_pk,
-    )
+    )?;
+    holds.change("{}", text_keys)
 }
 
 fn write_beside(
@@ -829,11 +836,18 @@ fn write_beside(
     Ok(())
 }
 
-pub(super) fn take_from_beside(tx: &Connection, held: &MessageStatement) -> Result<()> {
-    tx.prepare_cached(
+fn take_from_beside(
+    tx: &Connection,
+    held: &MessageStatement,
+    holds: &mut parses::AlternateTextHolds,
+) -> Result<()> {
+    let removed = tx.prepare_cached(
         "DELETE FROM message_other_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3 AND session_id=?4",
     )?
     .execute(params![held.input_pk, held.chain, held.id, held.session])?;
+    if removed == 1 {
+        holds.change(held.text_keys.as_deref().expect("alternate keys"), "{}")?;
+    }
     Ok(())
 }
 
@@ -1027,7 +1041,9 @@ fn parent_facts(
 /// the row is left for composition to replace.
 fn withdraw(tx: &Connection, held: &MessageStatement, touched: &mut ChangedNames) -> Result<()> {
     touched.released_groups.insert(held.stored.group);
-    if let Some(keys) = &held.text_keys {
+    if held.row().is_some()
+        && let Some(keys) = &held.text_keys
+    {
         touched
             .released_texts
             .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
@@ -1040,7 +1056,7 @@ fn withdraw(tx: &Connection, held: &MessageStatement, touched: &mut ChangedNames
             .or_default()
             .withdrawn
             .push(held.key()),
-        _ => take_from_beside(tx, held)?,
+        _ => take_from_beside(tx, held, &mut touched.alternate_holds)?,
     }
     tx.prepare_cached(
         "DELETE FROM message_hook_field WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
@@ -2077,7 +2093,8 @@ pub(in crate::writer) fn write(
                 if own.stored.group != held.stored.group {
                     touched.released_groups.insert(own.stored.group);
                 }
-                if let Some(keys) = &own.text_keys
+                if own.row().is_some()
+                    && let Some(keys) = &own.text_keys
                     && own.text_keys != held.text_keys
                 {
                     touched
@@ -2097,17 +2114,23 @@ pub(in crate::writer) fn write(
                 } else if own.session != held.session {
                     // Other origins let a later statement change the session
                     // a chain names for this ID.
-                    take_from_beside(tx, own)?;
+                    take_from_beside(tx, own, &mut touched.alternate_holds)?;
                 }
-                put_beside(
-                    tx,
-                    &held,
-                    held.text_keys.as_deref().unwrap_or("{}"),
-                    match &own.kept {
-                        Kept::Beside(row) => *row,
+                let keys = held.text_keys.as_deref().unwrap_or("{}");
+                if let Kept::Beside(row) = own.kept
+                    && own.session == held.session
+                {
+                    write_beside(&mut tx.prepare_cached(&REPLACE_BESIDE)?, &held, keys, row)?;
+                    touched
+                        .alternate_holds
+                        .change(own.text_keys.as_deref().expect("alternate keys"), keys)?;
+                } else {
+                    let row = match own.kept {
+                        Kept::Beside(row) => row,
                         _ => None,
-                    },
-                )?;
+                    };
+                    put_beside(tx, &held, keys, row, &mut touched.alternate_holds)?;
+                }
                 touch(own, touched);
                 touch(&held, touched);
             }
@@ -2116,14 +2139,11 @@ pub(in crate::writer) fn write(
                     let beside = found.shown;
                     let insert = match &mut insert_beside {
                         Some(insert) => insert,
-                        None => insert_beside.insert(tx.prepare_cached(PUT_BESIDE)?),
+                        None => insert_beside.insert(tx.prepare_cached(INSERT_BESIDE)?),
                     };
-                    write_beside(
-                        insert,
-                        &held,
-                        held.text_keys.as_deref().unwrap_or("{}"),
-                        beside,
-                    )?;
+                    let keys = held.text_keys.as_deref().unwrap_or("{}");
+                    write_beside(insert, &held, keys, beside)?;
+                    touched.alternate_holds.change("{}", keys)?;
                     touch(&held, touched);
                     continue;
                 }
@@ -2582,7 +2602,13 @@ impl<'c> CompositionWork<'_, 'c> {
                 if withdrawn.contains(&key) {
                     departed.push(key);
                 } else {
-                    put_beside(tx, &other, &other.texts(tx)?, None)?;
+                    put_beside(
+                        tx,
+                        &other,
+                        &other.texts(tx)?,
+                        None,
+                        &mut self.alternate_holds,
+                    )?;
                     let message = self.shown_message(&other)?;
                     self.displaced.push(message);
                 }
@@ -2668,7 +2694,7 @@ impl<'c> CompositionWork<'_, 'c> {
             match &held.kept {
                 Kept::Beside(now) if *now == row => {}
                 Kept::Beside(_) => set_beside(tx, held, row)?,
-                _ => put_beside(tx, held, &keys[i], row)?,
+                _ => put_beside(tx, held, &keys[i], row, &mut self.alternate_holds)?,
             }
         }
         for row in rows.values() {
@@ -2980,7 +3006,7 @@ impl<'c> CompositionWork<'_, 'c> {
         };
         let moving = matches!(held.kept, Kept::Beside(_));
         if moving {
-            take_from_beside(tx, held)?;
+            take_from_beside(tx, held, &mut self.alternate_holds)?;
         }
         let Some(value) = value else {
             let pk = row.expect("retained message has a carrier").pk;

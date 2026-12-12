@@ -291,6 +291,7 @@ struct CompositionWork<'a, 'c> {
     events: BTreeSet<String>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
+    alternate_holds: parses::AlternateTextHolds,
     /// Messages to compose because a statement of theirs came off the row
     /// of another message, by shown ID.
     displaced: Vec<String>,
@@ -405,6 +406,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
             released_texts: BTreeSet::new(),
+            alternate_holds: parses::AlternateTextHolds::default(),
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
             headers: messages::MessageHeaders::default(),
@@ -434,6 +436,7 @@ impl<'c> CompositionWork<'_, 'c> {
             calls,
             unpaired,
             released_texts,
+            alternate_holds,
             released_groups,
             replaced: _,
             inserted: _,
@@ -441,7 +444,8 @@ impl<'c> CompositionWork<'_, 'c> {
             capture_counts_changed: _,
         } = touched;
         self.calls.extend(unpaired);
-        self.released_texts.extend(released_texts);
+        self.released_texts = released_texts;
+        self.alternate_holds = alternate_holds;
         // Sessions composed whole, by the names given when each was named
         // and by the sessions those names are shown as now: every message,
         // event and link stated under their names, and every row they show
@@ -540,7 +544,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.context.changes.whole_session(pk);
             }
         }
-        parses::remove_released_texts(self.tx(), &self.released_texts)?;
+        std::mem::take(&mut self.alternate_holds).apply(tx, &mut self.released_texts)?;
+        parses::remove_released_texts(tx, &self.released_texts)?;
         parses::remove_released_groups(self.tx(), &released_groups)?;
         Ok(())
     }

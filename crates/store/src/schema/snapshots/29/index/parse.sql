@@ -641,21 +641,6 @@ CREATE INDEX message_other_parse_source ON message_other_parse(input_pk, chain, 
 CREATE INDEX message_other_parse_group ON message_other_parse(content_group);
 CREATE INDEX message_other_parse_response ON message_other_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_other_parse_content_name ON message_other_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
-CREATE TRIGGER message_other_parse_text_added AFTER INSERT ON message_other_parse
-WHEN new.text_keys <> '{}' BEGIN
-  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (SELECT value FROM json_each(new.text_keys));
-END;
-CREATE TRIGGER message_other_parse_text_removed AFTER DELETE ON message_other_parse
-WHEN old.text_keys <> '{}' BEGIN
-  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (SELECT value FROM json_each(old.text_keys));
-END;
-CREATE TRIGGER message_other_parse_text_changed AFTER UPDATE OF text_keys ON message_other_parse
-WHEN old.text_keys <> new.text_keys BEGIN
-  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (
-    SELECT value FROM json_each(old.text_keys) EXCEPT SELECT value FROM json_each(new.text_keys));
-  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (
-    SELECT value FROM json_each(new.text_keys) EXCEPT SELECT value FROM json_each(old.text_keys));
-END;
 
 -- One route a field group of a message came from, where it is not the main route.
 CREATE TABLE message_route (

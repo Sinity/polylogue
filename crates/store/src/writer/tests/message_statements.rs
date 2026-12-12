@@ -1023,6 +1023,10 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         );
         read.parse[0].parse_version = format!("synthetic={offset}");
         if let Some(message) = read.parse[0].output.messages.first_mut() {
+            message
+                .message
+                .blocks
+                .push(message.message.blocks[0].clone());
             message.offset = offset;
             message.end = offset + 3;
             read.parse[0].output.events.push(
@@ -1100,13 +1104,106 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         ),
         [json!({"pieces":2})]
     );
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
     replace(&w, make("second", None, 0));
     replace(&w, make("third", None, 0));
-    assert_eq!(texts(&w), ["final"]);
+    assert_eq!(texts(&w), ["final\n\nfinal"]);
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
     assert_eq!(
         rows(&w, "SELECT source_start FROM event"),
         [json!({"source_start":49})]
     );
+}
+
+#[test]
+fn alternate_holds_follow_successful_units_and_live_appends() {
+    use crate::fault::{self, Action};
+
+    let w = test_archive();
+    let live = stating("live", Route::Live, vec![said("a", "shown", 1_000)]);
+    w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
+    let alternate = |input, text| {
+        let mut message = said("a", text, 1_000);
+        message.blocks.push(message.blocks[0].clone());
+        stating(input, Route::Capture, vec![message])
+    };
+    w.store_reading(alternate("rejected", "kept"), Some(&SOURCE_RECORD))
+        .unwrap();
+    let first = w
+        .commit_source(alternate("first", "shared"), &SOURCE_RECORD)
+        .unwrap();
+    let mut rejected = alternate("rejected", "rolled back");
+    rejected.change = Change::Reparse { chain: 1 };
+    rejected.observation = None;
+    rejected.parse[0].parse_version = "synthetic=2".into();
+    let last = w
+        .commit_source(alternate("last", "shared"), &SOURCE_RECORD)
+        .unwrap();
+    w.writer.flush_rows().unwrap();
+
+    let group = [first, rejected, last]
+        .into_iter()
+        .map(|batch| crate::staging::PreparedBatch {
+            batch,
+            files: Vec::new(),
+        })
+        .collect();
+    // The joined write rolls back. The writer retries each file inside
+    // one transaction, with the middle savepoint failing after its writes.
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    fault::arm("write.index_commit", "", Action::Fail, 1, 1);
+    let before = record().batches;
+    let mut answers = w.writer.store_group(group).unwrap().into_iter();
+    fault::clear();
+    answers.next().unwrap().unwrap();
+    let error = answers.next().unwrap().unwrap_err();
+    assert!(error.to_string().contains("write.index_commit"), "{error}");
+    answers.next().unwrap().unwrap();
+    assert!(answers.next().is_none());
+    assert_eq!(record().batches - before, 1);
+    let counts = |expected| {
+        assert_eq!(
+            super::reparse::text_custody(&w),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+        assert_eq!(
+            rows(&w, "SELECT parse_holds FROM text ORDER BY parse_holds"),
+            expected
+        );
+    };
+    counts(vec![
+        json!({"parse_holds":0}),
+        json!({"parse_holds":1}),
+        json!({"parse_holds":2}),
+    ]);
+    assert_eq!(texts(&w), ["shown"]);
+    replace(&w, stating("rejected", Route::Capture, Vec::new()));
+
+    let mut appended = batch(
+        "first",
+        Route::Capture,
+        100,
+        vec![row(110, said("a", "appended", 2_000))],
+        &["s"],
+    );
+    appended.parse[0].repeats_whole_conversations = true;
+    w.store_reading(appended, Some(&[b'a'; 100])).unwrap();
+    counts(vec![
+        json!({"parse_holds":0}),
+        json!({"parse_holds":1}),
+        json!({"parse_holds":1}),
+    ]);
+    replace(&w, stating("last", Route::Capture, Vec::new()));
+    counts(vec![json!({"parse_holds":0}), json!({"parse_holds":1})]);
+    replace(&w, stating("live", Route::Live, Vec::new()));
+    counts(vec![json!({"parse_holds":0})]);
+    assert_eq!(texts(&w), ["appended"]);
 }
 
 /// The packed message stays the same when the pricing catalog changes.

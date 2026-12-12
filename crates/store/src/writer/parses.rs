@@ -47,6 +47,7 @@ pub(crate) struct ChangedNames {
     /// Text rows a withdrawn statement listed; those nothing holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
+    pub(super) alternate_holds: AlternateTextHolds,
     /// Content groups a withdrawn or replaced statement named; those
     /// nothing names any more leave before the commit, once the session
     /// rows name the statements present.
@@ -86,6 +87,7 @@ impl ChangedNames {
         self.calls.extend(unit.calls);
         self.unpaired.extend(unit.unpaired);
         self.released_texts.extend(unit.released_texts);
+        self.alternate_holds.merge(unit.alternate_holds);
         self.released_groups.extend(unit.released_groups);
     }
 
@@ -99,6 +101,60 @@ impl ChangedNames {
         if self.whole.insert(stated.to_owned()) {
             let shown = super::identity::Identities::new(tx).session(stated)?;
             self.whole.insert(shown);
+        }
+        Ok(())
+    }
+}
+
+/// Changes in the number of alternate claims holding each text. Each
+/// claim holds a text once, regardless of the block positions that name it.
+#[derive(Debug, Default)]
+pub(super) struct AlternateTextHolds(BTreeMap<i64, i64>);
+
+impl AlternateTextHolds {
+    pub(super) fn change(&mut self, before: &str, after: &str) -> Result<()> {
+        if before == after {
+            return Ok(());
+        }
+        for (keys, delta) in [(before, -1), (after, 1)] {
+            if keys == "{}" {
+                continue;
+            }
+            let mut ids: Vec<_> = serde_json::from_str::<BTreeMap<usize, i64>>(keys)?
+                .into_values()
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                *self.0.entry(id).or_default() += delta;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, unit: Self) {
+        for (id, delta) in unit.0 {
+            *self.0.entry(id).or_default() += delta;
+        }
+    }
+
+    pub(super) fn apply(self, tx: &Connection, released: &mut BTreeSet<i64>) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut update =
+            tx.prepare_cached("UPDATE text SET parse_holds=parse_holds+?2 WHERE id=?1")?;
+        for (id, delta) in self.0 {
+            if delta != 0 && update.execute(params![id, delta])? != 1 {
+                return Err(StoreError::stored_data(
+                    "an alternate claim names a missing text",
+                ));
+            }
+            // A claim can introduce and then release a new text in one
+            // transaction, leaving a net change of zero and no owner.
+            if delta <= 0 {
+                released.insert(id);
+            }
         }
         Ok(())
     }

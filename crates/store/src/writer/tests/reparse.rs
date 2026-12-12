@@ -1304,19 +1304,21 @@ pub(super) fn text_custody(w: &TestArchive) -> Json {
             // A text stays while a block row names it or a statement kept
             // apart from block rows lists it, and its count is of the latter.
             "WITH owners AS (
-               SELECT DISTINCT p.input_pk,p.chain,p.message_id,0 AS document,k.value AS id
+               SELECT DISTINCT p.input_pk,p.chain,p.message_id,p.session_id,0 AS kind,k.value AS id
                FROM message_other_parse p CROSS JOIN json_each(p.text_keys) k
                UNION ALL
-               SELECT DISTINCT p.input_pk,p.source_chain,p.id,0,k.value
+               SELECT DISTINCT p.input_pk,p.source_chain,p.id,'',1,k.value
                FROM message p CROSS JOIN json_each(p.text_keys) k
                UNION ALL
-               SELECT DISTINCT p.input_pk,p.chain,p.document_id,1,k.value
+               SELECT DISTINCT p.input_pk,p.chain,p.document_id,'',2,k.value
                FROM document_parse p CROSS JOIN json_each(p.text_keys) k
              ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
              SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)
                          AND NOT EXISTS(SELECT 1 FROM block b WHERE b.text_id=t.id)) AS texts,
-                    (SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
-                         WHERE t.parse_holds IS NOT coalesce(held.n,0)) AS wrong_owner_counts",
+                    ((SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
+                         WHERE t.parse_holds IS NOT coalesce(held.n,0))
+                     + (SELECT count(*) FROM held WHERE NOT EXISTS(SELECT 1 FROM text WHERE id=held.id))
+                    ) AS wrong_owner_counts",
             &[]
         )
         .unwrap()
@@ -1379,6 +1381,10 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     assert_eq!(stored.chain, 2);
     assert!(w.writer.flush().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "s"), ["second"]);
+    assert_eq!(
+        text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
     // The file is saved back to its first bytes: a revision of chain 1, with
     // nothing to parse.
     let mut back = batch("file", Route::Live, 0, vec![], &["s"]);
@@ -1389,6 +1395,10 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.writer.summarize().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
+    assert_eq!(
+        text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
 }
 
 /// A file that states no session facts, a message, and an event about the
