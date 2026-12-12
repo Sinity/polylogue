@@ -22,7 +22,7 @@ export class PageError extends Error {
   }
 }
 
-function once(chrome, tabId, request) {
+function once(chrome, tabId, request, stream) {
   return new Promise((resolve, reject) => {
     const port = chrome.tabs.connect(tabId, { name: "polylogue" });
     let facts = null;
@@ -37,17 +37,24 @@ function once(chrome, tabId, request) {
       try { port.disconnect(); } catch { /* Peer already closed. */ }
       if (error) reject(error); else resolve(value);
     };
-    const onMessage = (message) => {
+    let busy = false;
+    const onMessage = async (message) => {
+      if (busy) return finish(new PageError("invalid_page_reply"));
+      busy = true;
       try {
         if (message?.type === "facts" && facts === null) {
           const { type: _type, has_body: present, ...rest } = message;
           if (typeof present !== "boolean" || !Number.isInteger(rest.status)) throw new PageError("invalid_page_reply");
           hasBody = present;
           facts = rest;
+          if (stream && hasBody) await stream.start(facts);
         } else if (message?.type === "chunk" && facts !== null && hasBody) {
-          chunk.push(decode(message.data));
+          if (typeof message.data !== "string" || message.data.length > 4 * Math.ceil(256 * 1024 / 3)) throw new PageError("invalid_page_reply");
+          const bytes = decode(message.data);
+          if (stream) await stream.write(bytes);
+          else chunk.push(bytes);
         } else if (message?.type === "end" && facts !== null) {
-          finish(null, { ...facts, body: hasBody ? new Blob(chunk) : null });
+          finish(null, { ...facts, body: hasBody ? (stream ? await stream.finish() : new Blob(chunk)) : null });
         } else if (message?.type === "failed") {
           const error = new PageError(message.error);
           error.until = message.until;
@@ -57,6 +64,8 @@ function once(chrome, tabId, request) {
         } else {
           finish(new PageError("invalid_page_reply"));
         }
+        busy = false;
+        if (stream && !settled) port.postMessage({ type: "next" });
       } catch (error) { finish(error); }
     };
     const onDisconnect = () => {
@@ -80,13 +89,13 @@ export async function addScripts(chrome, tab) {
 }
 
 /** Asks a tab's page script; adds the scripts once if the tab has none. */
-export async function askPage(chrome, tabId, request) {
+export async function askPage(chrome, tabId, request, stream = null) {
   try {
-    return await once(chrome, tabId, request);
+    return await once(chrome, tabId, request, stream);
   } catch (error) {
     if (error.code !== "no_page_script") throw error;
     await addScripts(chrome, await chrome.tabs.get(tabId));
-    return once(chrome, tabId, request);
+    return once(chrome, tabId, request, stream);
   }
 }
 

@@ -23,11 +23,12 @@ export function actionUrl(action) {
 }
 
 export class ChatActions {
-  constructor({ chrome, host, instance, capture, scheduler = new ProviderScheduler(), log = () => {} }) {
+  constructor({ chrome, host, instance, baseline, capture, scheduler = new ProviderScheduler(), log = () => {} }) {
     this.chrome = chrome;
     this.host = host;
     this.instance = instance;
     this.capture = capture;
+    this.baseline = baseline;
     this.scheduler = scheduler;
     this.log = log;
     this.running = null;
@@ -86,7 +87,8 @@ export class ChatActions {
       await this.inPage(tab.id, attachmentInPage, [action.id, runId, "begin"]);
       if (action.attachments?.length) await this.passFiles(action, runId, tab.id);
       await report({ outcome: "progress", phase: sending || preparedSend ? "sending" : "preparing" });
-      const result = await this.scheduler.run("chatgpt", () => { sending = action.submit; return this.inPage(tab.id, chatActionInPage, [action, runId]); }, { priority: -1, owner: tab.id, before: async () => {
+      const baseline = action.conversation ? await this.baseline(tab.id, action.conversation) : null;
+      const result = await this.scheduler.run("chatgpt", () => { sending = action.submit; return this.inPage(tab.id, chatActionInPage, [action, runId, baseline]); }, { priority: -1, owner: tab.id, before: async () => {
         if (claimLost) throw new Error("chat claim lost");
         preparedSend = action.submit;
         await report({ outcome: "progress", phase: preparedSend ? "sending" : "preparing" });
@@ -99,12 +101,22 @@ export class ChatActions {
         error.retryAfter = result?.retry_after;
         throw error;
       }
-      if (result.outcome === "submitted") {
-        const captured = await this.capture(tab.id, { turn: result.provider_turn_id, text: action.text });
-        if (!captured || captured.outcome !== "stored" || captured.conversation !== result.provider_conversation_id || !result.provider_turn_id || captured.confirmedTurn !== result.provider_turn_id) {
+      if (result.outcome === "clicked") {
+        const conversation = result.provider_conversation_id;
+        if (!conversation || (action.conversation && conversation !== action.conversation)
+          || (action.conversation && !baseline && !result.provider_turn_id)) throw new Error("unverified conversation after submit");
+        const captured = await this.capture(tab.id, { conversation, turn: result.provider_turn_id,
+          text: action.text, project: result.observed_project_ref, baseline });
+        if (!captured?.receipt || captured.outcome !== "stored" || captured.conversation !== conversation
+          || !captured.confirmedTurn || (result.provider_turn_id && captured.confirmedTurn !== result.provider_turn_id)) {
           throw new Error("the submitted turn is not stored by a capture yet");
         }
-      }
+        result.outcome = "submitted";
+        result.provider_turn_id = captured.confirmedTurn;
+        result.observed_project_ref = captured.evidence.project;
+        result.provider_evidence = { ...result.provider_evidence, ...captured.evidence,
+          receipt_source: "provider_api", baseline_complete: !action.conversation || Boolean(baseline), capture: captured.receipt };
+      } else if (result.outcome !== "drafted") throw new Error("unknown page result");
       await report({
         outcome: result.outcome,
         phase: result.outcome,

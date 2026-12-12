@@ -18,6 +18,7 @@ pub mod import_job;
 pub mod native;
 
 use polylogue_engine::Config;
+use polylogue_sources::browser_capture::capture_log_path;
 use std::fs;
 use std::path::PathBuf;
 
@@ -45,40 +46,6 @@ impl BrowserHost {
     pub fn capture_log(&self, provider: &str, conversation: &str) -> PathBuf {
         self.spool.join(capture_log_path(provider, conversation))
     }
-}
-
-/// A path segment from untrusted text: safe characters only, bounded.
-pub fn safe_token(s: &str) -> String {
-    let t: String = s
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let t = t.trim_matches(|c| c == '.' || c == '-');
-    if t.is_empty() {
-        "session".into()
-    } else {
-        t.chars().take(96).collect()
-    }
-}
-
-/// Where a provider conversation's capture log lives, relative to the
-/// spool. It keeps every distinct capture in order, including captures
-/// stored before the loop parsed them.
-pub fn capture_log_path(provider: &str, conversation: &str) -> String {
-    let hash = blake3::hash(format!("{provider}:{conversation}").as_bytes());
-    format!(
-        "{}/{}-{}.json",
-        safe_token(provider),
-        safe_token(conversation),
-        &hash.to_hex()[..12]
-    )
 }
 
 #[cfg(test)]

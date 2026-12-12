@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
 import { start } from "../src/background/main.js";
-import { Capturer, captureBody } from "../src/background/capture.js";
 import { fakeChrome, json, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
 
@@ -16,8 +15,8 @@ const HELLO_PROOF = [["m1", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e730
 function storingHost(files = []) {
   const stored = [];
   const operations = {
-    "internal capture-files": () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, files } }),
-    "internal stored-files": () => ({ json: { files: files.filter((f) => f.stored).map((f) => ({ id: f.file_id, ...f.stored })) } }),
+    inspect: ({ receipt }) => ({ json: { conversation: { provider: receipt.provider, id: receipt.conversation },
+      files: files.map((file, i) => ({ ...file, slot: { field: `/files/${i}` } })) } }),
     "capture": (body) => {
       const text = new TextDecoder().decode(body);
       const known = stored.includes(text);
@@ -25,8 +24,7 @@ function storingHost(files = []) {
       return { json: { new: !known } };
     },
     "internal conversations": () => ({ json: { daemon: "running", conversations: [{ id: "c1", state: "archived", messages: 1,
-      downloading: stored.length > 0 && JSON.parse(stored.at(-1)).session.attachments.some((a) => a.not_fetched === "downloading"),
-      files_missing: stored.length > 0 && JSON.parse(stored.at(-1)).session.attachments.some((a) => a.not_fetched),
+      downloading: false, files_missing: false,
     }] } }),
     "set": () => ({ json: { value: { type: "boolean", value: false } } }),
     "rows": () => ({ json: { reply: { rows: [] } } }),
@@ -120,88 +118,55 @@ describe("a capture", () => {
     expect(chrome.calls).toContainEqual(expect.objectContaining({ operation: "internal import claim" }));
   });
 
-  it("holds the provider's JSON whole, with the bytes of the files it names", async () => {
-    const body = await captureBody({
-      provider: "chatgpt", conversation: "c1", url: "https://chatgpt.com/c/c1",
-      raw: new Blob([JSON.stringify(CONVERSATION)]), reason: "changed", version: "1.0",
-      files: [{ id: "file-1", message: "m1", name: "a.png", media_type: "image/png", body: new Blob([new Uint8Array([1, 2, 3])]) },
-        { id: "file-2", message: "m1", error: "gone" },
-        { id: "file-3", message: "m1", blob: "ab".repeat(32), size: 12 }],
-      now: new Date("2026-10-26T00:00:00Z"),
-    });
-    const capture = JSON.parse(await body.text());
-    expect(capture.polylogue_capture_kind).toBe("browser_llm_session");
-    expect(capture.raw_provider_payload).toEqual(CONVERSATION);
-    expect(capture.provenance).toEqual({ captured_at: "2026-10-26T00:00:00.000Z", source_url: "https://chatgpt.com/c/c1", extension_version: "1.0", reason: "changed", capture_content: "provider" });
-    expect(capture.session).toMatchObject({ provider: "chatgpt", provider_session_id: "c1", session_kind: "standard" });
-    expect(capture.session.attachments[0]).toMatchObject({ provider_attachment_id: "file-1", message_provider_id: "m1", content_base64: "AQID" });
-    expect(capture.session.attachments[1]).toMatchObject({ provider_attachment_id: "file-2", not_fetched: "gone" });
-    expect(capture.session.attachments[2]).toMatchObject({ provider_attachment_id: "file-3", blob: "ab".repeat(32), size_bytes: 12 });
-    expect(capture.session.attachments[2].content_base64).toBeUndefined();
-  });
-
-  it("encodes an empty downloaded file as present bytes", async () => {
-    const body = await captureBody({
-      provider: "chatgpt", conversation: "c1", url: "https://chatgpt.com/c/c1", reason: "files", version: "1.0",
-      files: [{ id: "empty", message: "m1", body: new Blob([]) }],
-    });
-    const capture = JSON.parse(await body.text());
-    expect(capture.session.attachments[0].content_base64).toBe("");
-    expect(capture.session.attachments[0].not_fetched).toBeUndefined();
-  });
-
-  it("downloads and stores an empty file through the page port", async () => {
-    const host = storingHost([{ id: "empty", message: "m1", inline: false }]);
-    const page = chatgptPage({ fileBytes: new Uint8Array([]) });
+  it.each([0, 700001])("streams %i bytes to a separate result without changing the observation", async (size) => {
+    const bytes = Uint8Array.from({ length: size }, (_, i) => i % 251);
+    const host = storingHost([{ name: "result", message: "m1", id: "f", size }]);
+    const page = chatgptPage({ fileBytes: bytes });
     const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
     const extension = start(chrome, { indexedDB: new IDBFactory() });
-    expect((await extension.captureTab(1, "changed")).outcome).toBe("stored");
+    const capture = await extension.captureTab(1, "changed");
     await extension.capturer.downloads();
-    expect(host.stored).toHaveLength(2);
-    const file = JSON.parse(host.stored[1]).session.attachments[0];
-    expect(file.content_base64).toBe("");
-    expect(file.not_fetched).toBeUndefined();
-    expect(await extension.outbox.count()).toBe(0);
-  });
-
-  it("holds a file larger than one base64 part byte for byte", async () => {
-    const bytes = new Uint8Array(2 * 1024 * 1024 + 5).map((_, i) => (i * 31) % 251);
-    const body = await captureBody({
-      provider: "chatgpt", conversation: "c1", url: "https://chatgpt.com/c/c1", reason: "files", version: "1.0",
-      raw: new Blob([JSON.stringify(CONVERSATION)]),
-      files: [{ id: "big", message: "m1", body: new Blob([bytes]) }],
-    });
-    const capture = JSON.parse(await body.text());
-    expect(Buffer.from(capture.session.attachments[0].content_base64, "base64").equals(Buffer.from(bytes))).toBe(true);
-  });
-
-  it("is stored before its files download, then again with their bytes; an unchanged conversation is not stored again", async () => {
-    const host = storingHost([{ id: "file-1", message: "m1", file_id: "file-1", inline: false, stored: null }, { id: "inline", message: "m1", inline: true }]);
-    const page = chatgptPage({ fileBytes: new Uint8Array([9, 9]) });
-    const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-    const extension = start(chrome, { indexedDB: new IDBFactory() });
-
-    const first = await extension.captureTab(1, "changed");
-    expect(first.outcome).toBe("stored");
     expect(host.stored).toHaveLength(1);
-    const capture = JSON.parse(host.stored[0]);
-    expect(capture.session.attachments.map((a) => a.provider_attachment_id)).toEqual(["file-1"]);
-    expect(capture.session.attachments[0]).toMatchObject({ not_fetched: "downloading" });
+    const frame = JSON.parse(host.stored[0]);
+    expect(frame.raw_provider_payload).toEqual(CONVERSATION);
+    expect(frame.session.attachments).toBeUndefined();
+    expect(frame.capture_id).toBe(capture.receipt.observation_id);
+    expect(chrome.calls.find((call) => call.type === "inspect").receipt).toEqual(capture.receipt);
+    const [file] = chrome.calls.filter((call) => call.type === "file");
+    expect(file.result.receipt).toEqual(capture.receipt);
+    expect(file.bytes.equals(Buffer.from(bytes))).toBe(true);
+    expect(file.length).toBe(size);
+    expect(await extension.outbox.pending("chatgpt", "c1")).toEqual([]);
+    expect((await extension.captureTab(1, "sweep")).outcome).toBe("unchanged");
+    expect(host.stored).toHaveLength(1);
+  });
 
+  it("delivers identical fresh readings independently, retaining a refusal per exact slot", async () => {
+    const host = storingHost([{ message: "m1", id: "same" }, { message: "m1", id: "same" }]);
+    const page = chatgptPage();
+    const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    const first = await extension.captureTab(1, "changed");
+    const next = await extension.captureTab(1, "asked", true);
     await extension.capturer.downloads();
+    expect(first.receipt.observation_id).not.toBe(next.receipt.observation_id);
     expect(host.stored).toHaveLength(2);
-    const withFiles = JSON.parse(host.stored[1]);
-    expect(withFiles.provenance.reason).toBe("files");
-    expect(withFiles.raw_provider_payload).toEqual(capture.raw_provider_payload);
-    expect(withFiles.session.attachments[0].content_base64).toBe("CQk=");
-    expect(page.asked.filter((r) => r.type === "file")).toHaveLength(1);
-    expect(await extension.outbox.count()).toBe(0);
+    const results = chrome.calls.filter((call) => call.type === "file").map((call) => call.result);
+    for (const { receipt } of [first, next]) {
+      expect(results.filter((r) => r.receipt.observation_id === receipt.observation_id)
+        .map((r) => [r.slot.field, r.refusal])).toEqual([["/files/0", "gone"], ["/files/1", "gone"]]);
+    }
+  });
 
-    expect((await extension.captureTab(1, "changed")).outcome).toBe("unchanged");
-    expect(host.stored).toHaveLength(2);
-    const state = await extension.pageState(await chrome.tabs.get(1));
-    expect(state).toMatchObject({ provider: "chatgpt", conversation: "c1", state: "archived", messages: 1 });
-    expect(state.last.outcome).toBe("unchanged");
+  it("refuses confirmation when the exact item is rejected, preserving its original", async () => {
+    const host = storingHost();
+    host.operations.capture = () => ({ status: 400, json: { error: "bad_request", reason: { name: "capture_not_json" } } });
+    const chrome = fakeChrome({ operations: host.operations, pages: { 1: chatgptPage().answer } });
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    const result = await extension.capturer.capture(1, "chatgpt", { force: true, confirm: { turn: "m1", text: "hello" } });
+    expect(result).toMatchObject({ outcome: "refused", confirmedTurn: null });
+    const [held] = await extension.outbox.refused();
+    expect(JSON.parse(await extension.outbox.refusedText(held.key)).raw_provider_payload).toEqual(CONVERSATION);
   });
 
   it("is not stored, and does not count as seen, when the page answer holds no conversation", async () => {
@@ -229,194 +194,6 @@ describe("a capture", () => {
     expect(JSON.parse(host.stored[0]).raw_provider_payload).toEqual(CONVERSATION);
   });
 
-  it("keeps the conversation observation time when files finish later", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(new Date("2026-10-27T00:00:00Z"));
-      const host = storingHost([{ id: "file-1", message: "m1", inline: false }]);
-      const page = chatgptPage({ fileBytes: new Uint8Array([1]) });
-      let release;
-      const held = new Promise((resolve) => { release = resolve; });
-      const answer = (request) => request.type === "file" ? held.then(() => page.answer(request)) : page.answer(request);
-      const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-      const extension = start(chrome, { indexedDB: new IDBFactory() });
-      await extension.captureTab(1, "changed");
-      vi.setSystemTime(new Date("2026-10-28T00:00:00Z"));
-      release();
-      await extension.capturer.downloads();
-      expect(host.stored).toHaveLength(2);
-      expect(JSON.parse(host.stored[1]).provenance.captured_at).toBe("2026-10-27T00:00:00.000Z");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("names a file the archive holds by its hash instead of downloading it again", async () => {
-    const hash = "cd".repeat(32);
-    const host = storingHost([{ id: "file-1", message: "m1", file_id: "file-1", inline: false, stored: { blob: hash, size: 2 } }]);
-    const page = chatgptPage({ fileBytes: new Uint8Array([9, 9]) });
-    const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-    const extension = start(chrome, { indexedDB: new IDBFactory() });
-    expect((await extension.captureTab(1, "changed")).outcome).toBe("stored");
-    await extension.capturer.downloads();
-    expect(page.asked.filter((r) => r.type === "file")).toHaveLength(0);
-    expect(host.stored).toHaveLength(1);
-    expect(JSON.parse(host.stored[0]).session.attachments[0]).toMatchObject({ provider_attachment_id: "file-1", blob: hash, size_bytes: 2 });
-  });
-
-  it("downloads the files again after a restart cut their download off", async () => {
-    const host = storingHost([{ id: "file-1", message: "m1", file_id: "file-1", inline: false, stored: null }]);
-    let hang = true;
-    const page = chatgptPage({ fileBytes: new Uint8Array([9, 9]) });
-    const answer = (request) => (request.type === "file" && hang ? new Promise(() => {}) : page.answer(request));
-    const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-    const before = start(chrome, { indexedDB: new IDBFactory() });
-    expect((await before.captureTab(1, "changed")).outcome).toBe("stored");
-    expect(host.stored).toHaveLength(1);
-
-    const restarted = start(chrome, { indexedDB: new IDBFactory() });
-    const listFiles = host.operations["internal capture-files"];
-    host.operations["internal capture-files"] = () => ({ status: 503, json: { error: "temporarily_unavailable" } });
-    expect((await restarted.captureTab(1, "sweep")).outcome).toBe("unchanged");
-    expect(host.stored).toHaveLength(1);
-    expect(JSON.parse(host.stored[0]).session.attachments[0].not_fetched).toBe("downloading");
-    host.operations["internal capture-files"] = listFiles;
-    hang = false;
-    expect((await restarted.captureTab(1, "sweep")).outcome).toBe("unchanged");
-    await restarted.capturer.downloads();
-    expect(host.stored).toHaveLength(2);
-    expect(JSON.parse(host.stored[1]).session.attachments[0].content_base64).toBe("CQk=");
-    // Once they are in, an unchanged conversation is left alone again.
-    expect((await restarted.captureTab(1, "sweep")).outcome).toBe("unchanged");
-    await restarted.capturer.downloads();
-    expect(host.stored).toHaveLength(2);
-  });
-
-  it("keeps the newest conversation and its new files when it changes during a download", async () => {
-    const files = [{ id: "first", message: "m1", inline: false }];
-    const host = storingHost(files);
-    const original = chatgptPage();
-    let release;
-    let downloading;
-    const started = new Promise((resolve) => { downloading = resolve; });
-    const held = new Promise((resolve) => { release = resolve; });
-    let changed = false;
-    const asked = [];
-    const answer = async (request) => {
-      if (request.type === "file") {
-        asked.push(request.file.id);
-        if (request.file.id === "first") { downloading(); await held; }
-        return { status: 200, body: new Blob([request.file.id]) };
-      }
-      const reply = await original.answer(request);
-      if (changed && request.type === "conversation") {
-        reply.body = new Blob([JSON.stringify({ ...CONVERSATION, title: "Newest" })]);
-      }
-      return reply;
-    };
-    const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-    const extension = start(chrome, { indexedDB: new IDBFactory() });
-    await extension.captureTab(1, "changed");
-    await started;
-    changed = true;
-    files.push({ id: "second", message: "m1", inline: false });
-    const successor = extension.captureTab(1, "changed");
-    // The newer observation cancels the capture in flight before its
-    // provider request can acquire the shared lane. Release that lane first.
-    release();
-    await successor;
-    await extension.capturer.downloads();
-    const final = JSON.parse(host.stored.at(-1));
-    expect(final.raw_provider_payload.title).toBe("Newest");
-    expect(final.session.attachments.map((file) => file.content_base64))
-      .toEqual([btoa("first"), btoa("second")]);
-    expect(asked).toEqual(["first", "second"]);
-    expect(host.stored.map((body) => JSON.parse(body).raw_provider_payload.title))
-      .toEqual(["Synthetic", "Newest", "Newest"]);
-  });
-
-  /** A stored capture whose one file is being downloaded, held until `release`. */
-  async function downloadInProgress(conversation = (request, page) => page.answer(request)) {
-    const host = storingHost([{ id: "file-1", message: "m1", file_id: "file-1", inline: false, stored: null }]);
-    const page = chatgptPage({ fileBytes: new Uint8Array([9, 9]) });
-    let release;
-    let downloading;
-    const started = new Promise((resolve) => { downloading = resolve; });
-    const held = new Promise((resolve) => { release = resolve; });
-    const answer = async (request) => {
-      if (request.type === "file") { downloading(); await held; }
-      return request.type === "conversation" ? conversation(request, page) : page.answer(request);
-    };
-    const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-    const extension = start(chrome, { indexedDB: new IDBFactory() });
-    expect((await extension.captureTab(1, "changed")).outcome).toBe("stored");
-    await started;
-    return { host, chrome, extension, release, job: extension.capturer.downloading.get("chatgpt:c1") };
-  }
-
-  it("stores the downloaded files when a capture that overlaps the download finds the conversation unchanged", async () => {
-    const { host, extension, release, job } = await downloadInProgress();
-    const overlapping = extension.captureTab(1, "changed");
-    await until(() => job.capturesInFlight === 1, "the overlapping capture");
-    // The provider's lane is the download's until the file is in.
-    release();
-    expect((await overlapping).outcome).toBe("unchanged");
-    await extension.capturer.downloads();
-    expect(host.stored).toHaveLength(2);
-    expect(JSON.parse(host.stored[1]).provenance.reason).toBe("files");
-    expect(JSON.parse(host.stored[1]).session.attachments[0].content_base64).toBe("CQk=");
-  });
-
-  it("stores the downloaded files when a capture that overlaps the download fails", async () => {
-    let fail = false;
-    const { host, extension, release, job } = await downloadInProgress((request, page) => (
-      fail ? { status: 404, error: "conversation_gone" } : page.answer(request)));
-    fail = true;
-    const overlapping = extension.captureTab(1, "changed");
-    await until(() => job.capturesInFlight === 1, "the overlapping capture");
-    release();
-    expect(await overlapping).toBeNull();
-    await extension.capturer.downloads();
-    expect(host.stored).toHaveLength(2);
-    expect(JSON.parse(host.stored[1]).session.attachments[0].content_base64).toBe("CQk=");
-    const state = await extension.pageState(await extension.capturer.chrome.tabs.get(1));
-    expect(state.last).toMatchObject({ outcome: "failed", text: "conversation_gone" });
-  });
-
-  it("downloads, waits for the captures in flight, stores and ends, in that order", async () => {
-    const { host, extension, release, job } = await downloadInProgress();
-    const phases = [];
-    const enter = job.enter.bind(job);
-    job.enter = (phase) => { enter(phase); phases.push(phase); };
-    expect(job.phase).toBe("downloading");
-    const overlapping = extension.captureTab(1, "changed");
-    await until(() => job.capturesInFlight === 1, "the overlapping capture");
-    release();
-    await overlapping;
-    await extension.capturer.downloads();
-    expect(phases).toEqual(["waiting for captures", "storing", "ended"]);
-    expect(extension.capturer.downloading.size).toBe(0);
-    expect(host.stored).toHaveLength(2);
-  });
-
-  it("records the provider refusal when none of its files can be downloaded", async () => {
-    const host = storingHost([{ id: "file-1", message: "m1", file_id: "file-1", inline: false, stored: null }]);
-    const page = chatgptPage();
-    const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-    const extension = start(chrome, { indexedDB: new IDBFactory() });
-    expect((await extension.captureTab(1, "changed")).outcome).toBe("stored");
-    await extension.capturer.downloads();
-    expect(host.stored).toHaveLength(2);
-    expect(JSON.parse(host.stored[1]).session.attachments[0].not_fetched).toBe("gone");
-    const { problems } = await chrome.storage.session.get({ problems: [] });
-    expect(problems[0].text).toContain("could not be downloaded");
-    expect((await extension.captureTab(1, "sweep")).outcome).toBe("unchanged");
-    expect(page.asked.filter(({ type }) => type === "file")).toHaveLength(1);
-    await extension.captureTab(1, "asked", true);
-    await extension.capturer.downloads();
-    expect(page.asked.filter(({ type }) => type === "file")).toHaveLength(2);
-  });
-
   it("is not stored again over several cycles when the provider only reorders its JSON or adds null keys", async () => {
     const host = storingHost();
     let read = 0;
@@ -441,15 +218,15 @@ describe("a capture", () => {
 
   it("keeps raw bytes in the outbox when file discovery and delivery are offline", async () => {
     const host = storingHost();
-    host.operations["internal capture-files"] = () => ({ status: 503, json: { error: "offline" } });
+    host.operations["inspect"] = () => ({ status: 503, json: { error: "offline" } });
     host.operations["capture"] = () => ({ status: 503, json: { error: "offline" } });
     const page = chatgptPage();
     const indexedDB = new IDBFactory();
     const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
     const extension = start(chrome, { indexedDB });
     expect((await extension.captureTab(1, "changed")).outcome).toBe("waiting");
-    const [waiting] = await extension.outbox.all();
-    expect(JSON.parse(await waiting.body.text()).raw_provider_payload).toEqual(CONVERSATION);
+    const waiting = await extension.outbox.oldest();
+    expect(JSON.parse(new TextDecoder().decode(waiting.bytes)).raw_provider_payload).toEqual(CONVERSATION);
     expect(await new (extension.outbox.constructor)(indexedDB).count()).toBe(1);
   });
 
@@ -487,8 +264,8 @@ describe("a capture", () => {
     expect(shown.waiting).toBe(1);
     // The refusal reaches the operator through the popup's problems.
     expect(shown.problems.some((problem) => problem.text.startsWith("Could not store a chatgpt capture"))).toBe(true);
-    const [waiting] = await before.outbox.all();
-    const held = await waiting.body.text();
+    const waiting = await before.outbox.oldest();
+    const held = new TextDecoder().decode(waiting.bytes);
 
     // A new version of the extension starts over the same browser storage.
     refusing = false;
@@ -509,9 +286,11 @@ describe("a capture", () => {
       : store(body));
     const chrome = fakeChrome({ operations: host.operations, pages: {}, tabs: [] });
     const extension = start(chrome, { indexedDB: new IDBFactory() });
-    await extension.outbox.add({ provider: "chatgpt", conversation: "c1", body: new Blob(["unstorable"]) });
-    await extension.outbox.add({ provider: "chatgpt", conversation: "c2", body: new Blob(['{"later":true}']) });
-    expect(await extension.capturer.deliver()).toBe(true);
+    await extension.outbox.add({ provider: "chatgpt", conversation: "c1", id: "first", body: new Blob(["unstorable"]) });
+    await extension.outbox.add({ provider: "chatgpt", conversation: "c2", id: "second", body: new Blob(['{"capture_id":"second","session":{"provider":"chatgpt","provider_session_id":"c2"}}']) });
+    const delivered = await extension.capturer.deliver();
+    expect(delivered.get("first")).toEqual({ refused: true });
+    expect(delivered.get("second").receipt.observation_id).toBe("second");
     expect(host.stored).toHaveLength(1);
     expect(await extension.outbox.count()).toBe(0);
     const [refused] = await extension.outbox.refused();
@@ -599,87 +378,10 @@ describe("a capture", () => {
     });
     const extension = start(chrome, { indexedDB: new IDBFactory() });
     expect((await extension.captureTab(2, "changed")).outcome).toBe("stored");
-    expect(chrome.calls.some((c) => c.operation === "internal capture-files")).toBe(false);
     const capture = json(new TextEncoder().encode(host.stored[0]));
     expect(capture.raw_provider_payload).toBeUndefined();
     expect(capture.session.turns).toEqual(session.turns);
   });
-});
-
-it("finishes a pending capture when the daemon already has its file bytes", async () => {
-  const files = [{ id: "file-1", message: "m1", file_id: "file-1", inline: false, stored: null }];
-  const host = storingHost(files);
-  const page = chatgptPage();
-  const answer = (request) => request.type === "file" ? new Promise(() => {}) : page.answer(request);
-  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
-  const before = start(chrome, { indexedDB: new IDBFactory() });
-  expect((await before.captureTab(1, "changed")).outcome).toBe("stored");
-  expect(JSON.parse(host.stored[0]).session.attachments[0].not_fetched).toBe("downloading");
-
-  const hash = "cd".repeat(32);
-  files[0].stored = { blob: hash, size: 2 };
-  await chrome.storage.session.clear();
-  const restarted = start(chrome, { indexedDB: new IDBFactory() });
-  expect((await restarted.captureTab(1, "sweep")).outcome).toBe("stored");
-  expect(host.stored).toHaveLength(2);
-  expect(JSON.parse(host.stored[1]).session.attachments[0]).toMatchObject({ blob: hash, size_bytes: 2 });
-  expect(JSON.parse(host.stored[1]).session.attachments[0].not_fetched).toBeUndefined();
-  expect((await restarted.captureTab(1, "sweep")).outcome).toBe("unchanged");
-  expect(host.stored).toHaveLength(2);
-});
-
-it.each([false, true])("starts another download after the loop exits (storage error: %s)", async (failed) => {
-  const attempts = [];
-  const capturer = new Capturer({ chrome: {}, host: {}, outbox: {}, seen: {} });
-  const base = { conversation: "one", raw: new Blob(["first payload"]) };
-  const newer = { conversation: "one", raw: new Blob(["new payload"]) };
-  const file = { id: "file" };
-  capturer.fetchFiles = async () => ({ files: [{ ...file, body: new Blob(["bytes"]) }], stopped: null });
-  capturer.keep = async (value) => {
-    attempts.push(value.raw);
-    if (attempts.length === 1) {
-      await Promise.resolve();
-      queueMicrotask(() => queueMicrotask(() => capturer.download(1, "one", newer, [file], [file])));
-      if (failed) throw new Error("synthetic storage failure");
-    }
-    return true;
-  };
-  capturer.download(1, "one", base, [file], [file]);
-  const first = capturer.downloading.get("one");
-  await first.finished;
-  await capturer.downloads();
-  expect(attempts).toEqual([base.raw, newer.raw]);
-  expect(first.phase).toBe("ended");
-  expect(first.next).toBeNull();
-  expect(first.available.size).toBe(0);
-  expect(capturer.downloading.size).toBe(0);
-});
-
-it("keeps the next capture when the old page closes during a download", async () => {
-  const capturer = new Capturer({ chrome: {}, host: {}, outbox: {}, seen: {} });
-  const first = { conversation: "one", raw: new Blob(["first payload"]) };
-  const newer = { conversation: "one", raw: new Blob(["new payload"]) };
-  const file = { id: "file" };
-  let fail;
-  const blocked = new Promise((_, reject) => { fail = reject; });
-  let began;
-  const started = new Promise((resolve) => { began = resolve; });
-  let calls = 0;
-  capturer.fetchFiles = async () => {
-    calls += 1;
-    if (calls === 1) { began(); return blocked; }
-    return { files: [{ ...file, body: new Blob(["bytes"]) }], stopped: null };
-  };
-  const stored = [];
-  capturer.keep = async (base) => { stored.push(base.raw); return true; };
-  capturer.download(1, "one", first, [file], [file]);
-  await started;
-  capturer.download(2, "one", newer, [file], [file]);
-  fail(new Error("page closed"));
-  await capturer.downloads();
-  expect(stored).toEqual([newer.raw]);
-  expect(calls).toBe(2);
-  expect(capturer.downloading.size).toBe(0);
 });
 
 it("keeps unchanged conversation fingerprints across a browser restart", async () => {
@@ -724,7 +426,7 @@ it("an_unchanged_conversation_is_not_fetched_on_a_sweep, while an explicit captu
 it("retries attachment discovery when the provider and page still show the same conversation", async () => {
   const host = storingHost([]);
   let listings = 0;
-  host.operations["internal capture-files"] = () => {
+  host.operations["inspect"] = () => {
     if (++listings === 1) return { status: 503, json: { error: "temporarily_unavailable" } };
     return { json: { conversation: { provider: "chatgpt", id: "c1" }, files: [] } };
   };
@@ -734,11 +436,12 @@ it("retries attachment discovery when the provider and page still show the same 
   const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
   const extension = start(chrome, { indexedDB: new IDBFactory() });
   await extension.captureTab(1, "changed");
-  expect(JSON.parse(host.stored[0]).provenance.files_unlisted).toBe(true);
+  await extension.capturer.downloads();
+  expect(await extension.outbox.pending("chatgpt", "c1")).toHaveLength(1);
   await extension.captureTab(1, "sweep");
   await extension.captureTab(1, "sweep");
   expect(listings).toBe(2);
-  expect(JSON.parse(host.stored.at(-1)).provenance.files_unlisted).toBeUndefined();
+  expect(host.stored).toHaveLength(1);
 });
 
 it("downloads same-name files independently across turns and retries a timeout once", async () => {
@@ -759,9 +462,9 @@ it("downloads same-name files independently across turns and retries a timeout o
   const extension = start(chrome, { indexedDB: new IDBFactory() });
   await extension.captureTab(1, "changed");
   await extension.capturer.downloads();
-  const attachments = JSON.parse(host.stored.at(-1)).session.attachments;
-  expect(attachments.map((file) => [file.message_provider_id, file.url, atob(file.content_base64)]))
-    .toEqual(files.map((file) => [file.message, file.url, file.message + file.url]));
+  expect(host.stored).toHaveLength(1);
+  const results = chrome.calls.filter((call) => call.type === "file");
+  expect(results.map((call) => call.bytes.toString())).toEqual(files.map((file) => file.message + file.url));
   expect(downloads).toBe(4);
 });
 
@@ -866,4 +569,119 @@ describe("the background worker's own messages", () => {
     expect(shown.approvals.map((action) => action.id)).toEqual(["a1"]);
     expect(shown.version).toBe("9.9.9");
   });
+});
+
+it("recovers a synced file ACK after restart without fetching an expired URL again", async () => {
+  const host = storingHost([{ id: "f", message: "m1" }]);
+  let durable;
+  host.operations.file = (message) => {
+    durable = message;
+    return "drop";
+  };
+  host.operations.file_receipt = ({ id, result }) => ({
+    json: id === durable.id && result.receipt.digest === durable.result.receipt.digest
+      ? { digest: "cd".repeat(32), length: durable.bytes.length } : null,
+  });
+  const page = chatgptPage({ fileBytes: "body" });
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: page.answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+  const indexedDB = new IDBFactory();
+  const first = start(chrome, { indexedDB });
+  await first.captureTab(1, "changed");
+  await first.capturer.downloads();
+  expect(await first.outbox.pending("chatgpt", "c1")).toHaveLength(1);
+  const second = start(chrome, { indexedDB });
+  await second.captureTab(1, "sweep");
+  await second.capturer.downloads();
+  expect(host.stored).toHaveLength(1);
+  expect(page.asked.filter((request) => request.type === "file")).toHaveLength(1);
+  expect(await second.outbox.pending("chatgpt", "c1")).toHaveLength(0);
+});
+
+it("keeps an accepted result when a later item loses its connection", async () => {
+  const host = storingHost();
+  const store = host.operations.capture;
+  host.operations.capture = (bytes) => json(bytes).capture_id === "second" ? "drop" : store(bytes);
+  const chrome = fakeChrome({ operations: host.operations });
+  const extension = start(chrome, { indexedDB: new IDBFactory() });
+  for (const id of ["first", "second"]) {
+    const session = { provider: "chatgpt", provider_session_id: "c1" };
+    const body = new Blob([JSON.stringify({ capture_id: id, session })]);
+    await extension.outbox.add({ provider: "chatgpt", conversation: "c1", body, id });
+  }
+  const results = await extension.capturer.deliver();
+  expect(results.get("first").receipt.observation_id).toBe("first");
+  expect(results.has("second")).toBe(false);
+  expect((await extension.outbox.oldest()).id).toBe("second");
+});
+
+it("confirms only a unique new user turn in the exact provider response that reached disk", async () => {
+  const host = storingHost();
+  const mapping = structuredClone(CONVERSATION.mapping);
+  const page = () => ({ status: 200, info: { id: "c1" }, body: new Blob([JSON.stringify({ ...CONVERSATION, mapping })]) });
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: page } });
+  const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
+  const baseline = await capturer.baseline(1, "c1");
+  const observe = () => capturer.capture(1, "chatgpt", { id: "c1", force: true, confirm: { text: "hello", baseline } });
+  expect((await observe()).confirmedTurn).toBeNull();
+  for (const id of ["a", "b"]) mapping[id] = { message: { ...mapping.n1.message, id } };
+  expect((await observe()).confirmedTurn).toBeNull();
+  expect(host.stored).toHaveLength(0);
+  delete mapping.b;
+  const accepted = await observe();
+  expect(accepted.confirmedTurn).toBe("a");
+  expect(JSON.parse(host.stored[0]).capture_id).toBe(accepted.receipt.observation_id);
+});
+
+it("retains a pre-receipt outbox original exactly across the one-time upgrade", async () => {
+  const indexedDB = new IDBFactory();
+  const original = '{ "original": "before receipts" }';
+  const request = indexedDB.open("polylogue", 2);
+  request.onupgradeneeded = () => {
+    const store = request.result.createObjectStore("outbox", { keyPath: "key", autoIncrement: true });
+    store.add({ provider: "chatgpt", conversation: "c1", bytes: new TextEncoder().encode(original).buffer });
+  };
+  await new Promise((resolve, reject) => {
+    request.onsuccess = () => { request.result.close(); resolve(); };
+    request.onerror = () => reject(request.error);
+  });
+  const { outbox } = start(fakeChrome(), { indexedDB });
+  expect(await outbox.count()).toBe(0);
+  const [held] = await outbox.refused();
+  expect(held.error).toMatch(/Delivery unknown/);
+  expect(await outbox.refusedText(held.key)).toBe(original);
+});
+
+it("does not reuse an unfinished older A receipt after the provider changed to B and back", async () => {
+  const host = storingHost();
+  const list = host.operations.inspect;
+  let before;
+  host.operations.inspect = (request) => {
+    before ??= request.receipt.observation_id;
+    return before === request.receipt.observation_id ? "drop" : list(request);
+  };
+  let title = "A";
+  const answer = () => ({ status: 200, info: { id: "c1" }, body: new Blob([JSON.stringify({ ...CONVERSATION, title })]) });
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer } });
+  const { capturer, outbox } = start(chrome, { indexedDB: new IDBFactory() });
+  const capture = async () => {
+    const result = await capturer.capture(1, "chatgpt", { id: "c1" });
+    await capturer.downloads();
+    return result.receipt;
+  };
+  const a1 = await capture();
+  title = "B";
+  await capture();
+  title = "A";
+  const a2 = await capture();
+  expect(a2.observation_id).not.toBe(a1.observation_id);
+  expect(host.stored.map((text) => JSON.parse(text).raw_provider_payload.title)).toEqual(["A", "B", "A"]);
+  expect((await outbox.pending("chatgpt", "c1")).map((item) => item.receipt)).toEqual([a1]);
+});
+
+it("stops before composing when the ordinary provider baseline is temporarily unavailable", async () => {
+  const page = () => ({ status: 503, retry_after: "60" });
+  const chrome = fakeChrome({ pages: { 1: page } });
+  const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
+  await expect(capturer.baseline(1, "c1")).rejects.toMatchObject({ status: 503, retryAfter: "60" });
+  expect(chrome.calls).toHaveLength(0);
 });

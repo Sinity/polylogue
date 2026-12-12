@@ -54,12 +54,13 @@
 
   // The request headers carrying the page's sign-in: `{ headers }`, or
   // `{ failed }` with the failure record.
-  async function signIn() {
-    if (auth && auth.until > Date.now()) return { headers: auth.headers };
+  async function signIn(refresh = false) {
+    if (!refresh && auth && auth.until > Date.now()) return { headers: auth.headers };
     const response = await request("/api/auth/session", { credentials: "include", cache: "no-store" });
     if (response.status === 429 || response.status >= 500) return { failed: retryLater(response) };
     let session = response.ok ? await response.json().catch(() => null) : null;
-    if (!session?.accessToken) {
+    const refreshed = Boolean(session?.accessToken);
+    if (!refreshed) {
       try {
         const page = JSON.parse(document.getElementById("client-bootstrap")?.textContent || "null");
         const fromPage = page?.session || page;
@@ -77,12 +78,25 @@
     }
     const found = { Authorization: `Bearer ${token}` };
     if (session.account?.id) found["ChatGPT-Account-Id"] = session.account.id;
-    auth = { headers: found, scope: [session.user?.id, session.account?.id].filter(Boolean).join("/") || null, until: Date.now() + 60_000 };
+    // Startup data can still recover a conversation. It cannot establish
+    // that the same workspace remains selected for a later file request.
+    const scope = refreshed ? [session.user?.id, session.account?.id].filter(Boolean).join("/") || null : null;
+    auth = { headers: found, scope, until: Date.now() + 60_000 };
     return { headers: found };
   }
 
-  async function api(path, scope) {
-    const { headers, failed: unsigned } = await signIn();
+  async function checkScope(scope) {
+    const { failed } = await signIn(true);
+    if (failed || (auth?.scope ?? null) !== (scope ?? null)) {
+      const error = new Error(failed?.error || "provider_scope_changed");
+      error.status = failed?.status || 409;
+      error.retryAfter = failed?.retry_after;
+      throw error;
+    }
+  }
+
+  async function api(path, scope, refresh = false) {
+    const { headers, failed: unsigned } = await signIn(refresh);
     if (unsigned) return { failed: unsigned };
     if (scope && auth?.scope !== scope) return { failed: { status: 409, error: "provider_scope_changed" } };
     const response = await request(path, { credentials: "include", cache: "no-store", headers });
@@ -94,11 +108,11 @@
   async function fetchConversation(id, scope) {
     const current = id ? { id, temporary: false } : await currentConversation();
     if (!current.id) return { status: 404, error: "no_conversation_on_page" };
-    const { response, failed } = await api(`/backend-api/conversation/${encodeURIComponent(current.id)}`, scope);
+    const { response, failed } = await api(`/backend-api/conversation/${encodeURIComponent(current.id)}`, scope, true);
     if (failed) return failed;
     return {
       status: 200,
-      info: { id: current.id, temporary: current.temporary, url: current.temporary ? location.href : pageUrl(current.id) },
+      info: { id: current.id, scope: auth.scope, temporary: current.temporary, url: current.temporary ? location.href : pageUrl(current.id) },
       body: response,
     };
   }
@@ -153,8 +167,9 @@
     } else {
       return { status: 404, error: "no_download_for_file" };
     }
-    const { response, failed } = await api(path, scope);
+    const { response, failed } = await api(path, scope, true);
     if (failed) return failed;
+    if ((scope ?? null) !== auth.scope) return { status: 409, error: "provider_scope_changed" };
     const link = await response.json().catch(() => null);
     const href = link?.download_url || link?.url;
     if (typeof href !== "string") return { status: 404, error: "no_download_for_file" };
@@ -168,7 +183,7 @@
     if (!bytes.ok) return { status: bytes.status, error: `download_http_${bytes.status}` };
     return {
       status: 200,
-      info: { name: link.file_name || file.name || null, media_type: bytes.headers.get("content-type") },
+      info: { scope: auth.scope, name: link.file_name || file.name || null, media_type: bytes.headers.get("content-type") },
       body: bytes,
     };
   }
@@ -242,7 +257,7 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, generating,
+    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, generating,
     shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
   };
 })();

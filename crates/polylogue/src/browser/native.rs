@@ -4,7 +4,10 @@
 use super::BrowserHost;
 use base64::Engine as _;
 use command_surface::Answer;
-use polylogue_model::Reason;
+use polylogue_model::{
+    Reason,
+    capture_log::{FileResult, Receipt},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -16,6 +19,8 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 
 pub const CHROME_EXTENSION_ID: &str = "pcfmanpibdomhkfjiginenedmjjfgned";
 
+// The bound is on a single transport part including the base64 and JSON
+// envelope. A logical message and a streamed file can span any number.
 pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
     let mut len = [0u8; 4];
     match input.read_exact(&mut len) {
@@ -24,7 +29,14 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
         Err(e) => return Err(e),
     }
     // Memory follows the bytes that arrive, not the length the header claims.
-    let len = u64::from(u32::from_ne_bytes(len));
+    let len = u32::from_ne_bytes(len);
+    if len > (2 * CHUNK) as u32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized native part",
+        ));
+    }
+    let len = u64::from(len);
     let mut buf = Vec::new();
     input.take(len).read_to_end(&mut buf)?;
     if buf.len() as u64 != len {
@@ -99,7 +111,14 @@ fn read_message(input: &mut impl Read) -> Result<Option<Value>, crate::daemon::F
         let part = frame["data"]
             .as_str()
             .ok_or_else(|| invalid("part needs data"))?;
-        bytes.extend(B64.decode(part).map_err(invalid)?);
+        if part.len() > CHUNK.div_ceil(3) * 4 {
+            return Err(invalid("oversized part"));
+        }
+        let part = B64.decode(part).map_err(invalid)?;
+        if part.len() > CHUNK {
+            return Err(invalid("oversized part"));
+        }
+        bytes.extend(part);
         match frame["last"].as_bool() {
             Some(true) => break,
             Some(false) => {}
@@ -126,13 +145,89 @@ enum Message {
     Capture {
         capture: String,
     },
+    Inspect {
+        receipt: Receipt,
+    },
+    FileReceipt {
+        result: FileResult,
+        id: String,
+    },
+    File {
+        result: FileResult,
+        id: String,
+        length: Option<u64>,
+    },
     Spooled {
         provider: String,
         ids: Vec<String>,
     },
 }
 
-fn answer(host: &BrowserHost, mut message: Value) -> Result<Answer<Value>, crate::daemon::Failure> {
+// Only one file part may be in flight. The sender checks every accepted
+// offset, then supplies its own rolling SHA-256 over the ordered parts.
+// The persisted frame uses the archive's ordinary BLAKE3 body hash.
+fn receive(
+    host: &BrowserHost,
+    result: FileResult,
+    id: &str,
+    length: Option<u64>,
+    input: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<Answer<Value>, crate::daemon::Failure> {
+    use sha2::{Digest, Sha256};
+    let mut file = super::captures::Receiving::begin(host, result, id)?;
+    let mut chain = [0u8; 32];
+    loop {
+        write_frame(
+            out,
+            &json!({"type":"ready","version":2,"offset":file.offset}),
+        )
+        .map_err(crate::daemon::Failure::io)?;
+        let frame = read_frame(input)
+            .map_err(invalid)?
+            .ok_or_else(|| invalid("interrupted file transfer"))?;
+        version(&frame)?;
+        if frame["offset"].as_u64() != Some(file.offset) {
+            return Err(invalid("unexpected file offset"));
+        }
+        match frame["type"].as_str() {
+            Some("finish") => {
+                if length.is_some_and(|size| size != file.offset)
+                    || frame["checksum"] != B64.encode(chain)
+                {
+                    return Err(invalid("file length or checksum mismatch"));
+                }
+                return file.finish();
+            }
+            Some("data") => {
+                let data = frame["data"]
+                    .as_str()
+                    .filter(|s| s.len() <= CHUNK.div_ceil(3) * 4)
+                    .ok_or_else(|| invalid("invalid file part"))?;
+                let bytes = B64.decode(data).map_err(invalid)?;
+                if bytes.len() > CHUNK
+                    || length.is_some_and(|n| bytes.len() as u64 > n.saturating_sub(file.offset))
+                {
+                    return Err(invalid("oversized file part"));
+                }
+                chain = Sha256::new()
+                    .chain_update(chain)
+                    .chain_update(&bytes)
+                    .finalize()
+                    .into();
+                file.part(&bytes)?;
+            }
+            _ => return Err(invalid("invalid file transfer message")),
+        }
+    }
+}
+
+fn answer(
+    host: &BrowserHost,
+    mut message: Value,
+    input: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<Answer<Value>, crate::daemon::Failure> {
     if let Some(object) = message.as_object_mut() {
         object.remove("version");
     }
@@ -155,6 +250,9 @@ fn answer(host: &BrowserHost, mut message: Value) -> Result<Answer<Value>, crate
                 }
             })),
         Message::Capture { capture } => super::captures::store(host, capture.as_bytes()),
+        Message::Inspect { receipt } => super::captures::inspect(host, &receipt),
+        Message::FileReceipt { result, id } => super::captures::file_receipt(host, &result, &id),
+        Message::File { result, id, length } => receive(host, result, &id, length, input, out),
         Message::Spooled { provider, ids } => {
             let spooled: Vec<_> = ids
                 .iter()
@@ -174,7 +272,9 @@ pub fn serve(
     out: &mut impl Write,
 ) -> io::Result<()> {
     let answer = match read_message(input) {
-        Ok(Some(message)) => answer(&host, message).unwrap_or_else(|failure| failure.answer()),
+        Ok(Some(message)) => {
+            answer(&host, message, input, out).unwrap_or_else(|failure| failure.answer())
+        }
         Ok(None) => return Ok(()),
         Err(failure) => failure.answer(),
     };

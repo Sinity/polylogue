@@ -158,7 +158,7 @@ export class ImportJob {
               const captured = await this.capturer.capture(tab.id, job.provider, { id, reason: "import_job", before, scope: state.scope });
               const files = await captured.files;
               if (files?.stopped) throw files.stopped;
-              outcome = (captured.outcome === "waiting" && !files?.stored) || files?.failed ? "failed"
+              outcome = ["refused", "waiting"].includes(captured.outcome) || files?.failed ? "failed"
                 : captured.outcome === "unchanged" && !files?.stored ? "unchanged" : "captured";
             } catch (error) {
               if (error instanceof ClaimLost || error instanceof ProviderDeferred) throw error;

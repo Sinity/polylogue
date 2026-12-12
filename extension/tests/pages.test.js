@@ -138,13 +138,13 @@ describe("the ChatGPT page script", () => {
       ]),
     });
     const file = { id: "m1:sandbox:/mnt/data/report.md", message: "m1", name: "report.md", url: "sandbox:/mnt/data/report.md" };
-    const answer = await window.polylogueProvider.fetchFile(file, "c1");
+    const answer = await window.polylogueProvider.fetchFile(file, "c1", "acct");
     expect(answer.status).toBe(200);
-    expect(answer.info).toEqual({ name: "report.md", media_type: "text/markdown" });
+    expect(answer.info).toEqual({ scope: "acct", name: "report.md", media_type: "text/markdown" });
     expect(await answer.body.text()).toBe("# Report");
     expect(fetched.map((f) => f.href)).toContain(download);
     // A sandbox that expired answers with no download.
-    const gone = await window.polylogueProvider.fetchFile({ ...file, url: "sandbox:/mnt/data/old.zip" }, "c1");
+    const gone = await window.polylogueProvider.fetchFile({ ...file, url: "sandbox:/mnt/data/old.zip" }, "c1", "acct");
     expect(gone).toEqual({ status: 404, error: "chatgpt_http_404" });
   });
 
@@ -425,7 +425,7 @@ describe("the shared page script", () => {
     const stored = [];
     const chrome = fakeChrome({ tabs: [tab], operations: {
       capture: (bytes) => { stored.push(json(bytes)); return { json: { new: true } }; },
-      "internal capture-files": () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, files: [] } }),
+      inspect: () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, scope: "acct", files: [] } }),
       "internal conversations": () => ({ json: { daemon: "running", conversations: [{ id: "c1", state: "archived", messages: 2 }] } }),
     } });
     chrome.tabs.connect = () => {
@@ -574,7 +574,7 @@ describe("the in-page panel", () => {
   });
 });
 
-it.each(["message IDs", "search wrappers"])("confirms a new ChatGPT turn through the DOM with %s", async (layout) => {
+it.each(["message IDs", "search wrappers"])("identifies a new ChatGPT turn through the DOM with %s", async (layout) => {
   const prompt = (id) => layout === "message IDs"
     ? `<div data-message-author-role="user" data-message-id="${id}">Same text</div>`
     : `<div data-chatgpt-search-message-ids="${id}"><div data-user-message-bubble="true">Same text</div></div>`;
@@ -595,22 +595,10 @@ it.each(["message IDs", "search wrappers"])("confirms a new ChatGPT turn through
   try {
     const execute = window.eval(`(${chatActionInPage.toString()})`);
     const result = await execute({ provider: "chatgpt", conversation: "c1", text: "Same text", submit: true }, "run");
-    expect(result).toMatchObject({ ok: true, outcome: "submitted", provider_turn_id: "new",
-      provider_evidence: { receipt_source: "provider_dom", conversation_read_status: 404 } });
+    expect(result).toMatchObject({ ok: true, outcome: "clicked", provider_turn_id: "new" });
     expect(sends).toBe(1);
-    expect(fetched.map(({ href }) => href)).toEqual(Array(2).fill("https://chatgpt.com/backend-api/conversation/c1"));
+    expect(fetched).toHaveLength(0);
   } finally { window.close(); }
-});
-
-it("stops a MAIN-world action immediately on a retryable provider failure", async () => {
-  const { window, fetched } = page("https://chatgpt.com/c/c1", [], {
-    routes: { "https://chatgpt.com/backend-api/conversation/c1": [503, "", { "retry-after": "Thu, 01 Jan 2026 00:01:00 GMT" }] },
-  });
-  const execute = window.eval(`(${chatActionInPage.toString()})`);
-  const result = await execute({ provider: "chatgpt", conversation: "c1", text: "hello", model: "X", submit: true }, "run");
-  expect(result).toMatchObject({ ok: false, status: 503, retry_after: "Thu, 01 Jan 2026 00:01:00 GMT", submission_may_have_occurred: false });
-  expect(fetched).toHaveLength(1);
-  window.close();
 });
 
 it("refuses a requested effort on an account whose model switcher has no effort menu", async () => {
@@ -659,4 +647,44 @@ it("has a page script and host permission for every host of every provider it re
   const hosts = Object.values(PROVIDERS).flatMap((site) => site.hosts.map((host) => `https://${host}/*`));
   expect([...hosts].sort()).toEqual([...scripted].sort());
   expect([...hosts].sort()).toEqual([...manifest.host_permissions].sort());
+});
+
+it.each([false, true])("checks scope again before publishing a streamed body (changed %s)", async (changed) => {
+  const url = "https://chatgpt.com/c/c1";
+  const bytes = "streamed".repeat(40000);
+  let account = "acct";
+  const { window } = page(url, ["content/chatgpt.js", "content/page.js"], {
+    routes: {
+      "https://chatgpt.com/api/auth/session": () => [200, { accessToken: "synthetic", account: { id: account } }],
+      "https://chatgpt.com/backend-api/conversation/c1": [200, { conversation_id: "c1", mapping: {} }],
+      "https://chatgpt.com/backend-api/files/f/download": [200, { download_url: "https://files.example.test/item" }],
+      "https://files.example.test/item": () => {
+        if (changed) account = "another";
+        return [200, bytes];
+      },
+    },
+  });
+  const chrome = fakeChrome({ tabs: [{ id: 1, url }], operations: {
+    capture: () => ({ json: { new: true } }),
+    inspect: () => ({ json: { conversation: { provider: "chatgpt", id: "c1" }, scope: "acct",
+      files: [{ id: "f", file_id: "f", slot: { field: "/parts/0" }, size: bytes.length }] } }),
+  } });
+  chrome.tabs.connect = () => {
+    const [worker, content] = portPair("polylogue");
+    window.chrome.runtime.onConnect.fire(content);
+    return worker;
+  };
+  try {
+    const extension = start(chrome, { indexedDB: new IDBFactory() });
+    const capture = await extension.capturer.capture(1, "chatgpt", { id: "c1" });
+    expect(capture.outcome).toBe("stored");
+    await extension.capturer.downloads();
+    const files = chrome.calls.filter((call) => call.type === "file");
+    expect(files).toHaveLength(changed ? 0 : 1);
+    if (!changed) {
+      expect(files[0].result.scope).toBe("acct");
+      expect(files[0].bytes.toString()).toBe(bytes);
+    }
+    expect(await extension.outbox.pending("chatgpt", "c1")).toHaveLength(changed ? 1 : 0);
+  } finally { window.close(); }
 });

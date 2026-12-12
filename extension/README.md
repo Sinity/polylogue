@@ -17,17 +17,16 @@ token or pairing step.
   capture. The host appends it to the conversation's capture log in the spool,
   `$XDG_STATE_HOME/polylogue/browser-capture/<provider>/`, and answers only
   once the file is synced. The daemon reads the spool like any location.
-- Files the conversation names (uploads, generated images and files) are
-  downloaded through the page after the conversation is stored, one at a
-  time, and the conversation is then stored again with their bytes. A large
-  file can take minutes; the conversation does not wait for it. A file whose
-  bytes the archive already holds is named by its hash instead of being
-  downloaded again.
-- Until the host has answered, a capture waits in the extension's outbox, so
-  a stopped service worker, a browser restart or an extension update loses
-  nothing: on start, the extension sends what waits again. The host does not
-  append bytes the log already holds. The outbox is the only thing the
-  extension keeps; everything else lives in Polylogue.
+- The host inspects that exact reading and lists the files it names. Each
+  retrieval streams through the page to a separate immutable file beside the
+  log. Its descriptor names the source receipt, slot and observed scope.
+  A late download never restates the conversation. Verified file receipts
+  survive a lost reply and can be recovered without fetching the body again.
+- The extension commits the capture and its unique observation ID to IndexedDB
+  before delivery. It retries those exact bytes until acknowledged or refused.
+  Waiting originals survive restart, and the popup can export refused ones.
+  Drain earlier extension queues before updating. Any pending old entries
+  with unknown delivery remain available for export.
 - A page is announced only when the conversation's text on it changes, and a
   conversation whose content has not changed since its last capture is not
   captured again, across restarts too (the comparison ignores the order of

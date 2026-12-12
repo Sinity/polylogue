@@ -69,11 +69,10 @@ fn store_capture(host: &Arc<BrowserHost>, bytes: &[u8]) -> Answer {
         json!({"version":2,"type":"capture","capture":std::str::from_utf8(bytes).unwrap()}),
     )
 }
-fn capture_files(host: &Arc<BrowserHost>, bytes: &[u8]) -> Answer {
-    call(
+fn inspect(host: &Arc<BrowserHost>, receipt: &Value) -> Answer {
+    exchange(
         host,
-        "internal capture-files",
-        json!({"capture":std::str::from_utf8(bytes).unwrap()}),
+        json!({"version":2,"type":"inspect","receipt":receipt}),
     )
 }
 fn save_note(host: &Arc<BrowserHost>, bytes: &[u8]) -> Answer {
@@ -90,8 +89,9 @@ fn save_note(host: &Arc<BrowserHost>, bytes: &[u8]) -> Answer {
 
 fn capture(provider_session: &str, text: &str) -> Vec<u8> {
     json!({
+        "capture_id": format!("extension-01800000-0000-7000-8000-000000000000:{}",uuid::Uuid::now_v7()),
         "polylogue_capture_kind": "browser_llm_session",
-        "schema_version": 1,
+        "schema_version": 2,
         "provenance": {"captured_at": "2026-03-01T10:00:00Z", "source_url": format!("https://chatgpt.com/c/{provider_session}")},
         "session": {
             "provider": "chatgpt",
@@ -143,8 +143,11 @@ fn a_capture_is_stored_durably_and_archived_by_the_loop() {
     assert_eq!(a.status, 200, "{:?}", a.json());
     let stored = a.json();
     assert_eq!(stored["new"], true);
-    assert_eq!(stored["conversation"], "conv-1");
-    assert_eq!(stored["hash"], blake3::hash(&bytes).to_hex().as_str());
+    assert_eq!(stored["receipt"]["conversation"], "conv-1");
+    assert_eq!(
+        stored["receipt"]["digest"],
+        blake3::hash(&bytes).to_hex().as_str()
+    );
     let log = host.capture_log("chatgpt", "conv-1");
     let on_disk = std::fs::read(&log).unwrap();
     let body_start =
@@ -499,14 +502,20 @@ fn the_host_manifest_allows_only_the_named_extension() {
 }
 
 #[test]
-fn reading_a_captures_files_uses_the_capture_parser_without_writing_the_spool() {
-    let w = test_daemon::start("x");
-    let host = host(&w);
-    let answer = capture_files(&host, &capture("files-session", "hello"));
+fn inspection_is_pinned_to_synced_bytes_without_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_without_daemon(dir.path());
+    let mut receipt =
+        store_capture(&host, &capture("files-session", "first")).json()["receipt"].clone();
+    assert_eq!(
+        store_capture(&host, &capture("files-session", "later")).status,
+        200
+    );
+    let answer = inspect(&host, &receipt);
     assert_eq!(answer.status, 200, "{:?}", answer.json());
     assert_eq!(answer.json()["conversation"]["messages"], 1);
-    assert_eq!(std::fs::read_dir(&host.spool).unwrap().count(), 0);
-    assert_eq!(capture_files(&host, b"{}").status, 400);
+    receipt["start"] = json!(0);
+    assert_eq!(inspect(&host, &receipt).status, 400);
 }
 
 /// law: capture-holds-conversation
@@ -544,11 +553,10 @@ fn a_large_capture_is_accepted() {
     let host = host(&w);
     let bytes = capture("conv-large", &"a long conversation ".repeat(200_000));
     assert!(bytes.len() > 3 * 1024 * 1024);
-    let read = capture_files(&host, &bytes);
-    assert_eq!(read.status, 200, "{:?}", read.json());
     let sent = store_capture(&host, &bytes);
     assert_eq!(sent.status, 200, "{:?}", sent.json());
     assert_eq!(sent.json()["new"], true);
+    assert_eq!(inspect(&host, &sent.json()["receipt"]).status, 200);
 }
 
 /// A Grok capture whose question names one file, `raw-file`.
@@ -624,15 +632,9 @@ fn grok_file_blobs(
 fn grok_capture_with_fetched_file_bytes_reaches_an_archive_read() {
     let w = test_daemon::start("fixture");
     let host = host(&w);
-    let body = serde_json::to_vec(&grok_capture()).unwrap();
-    let read = capture_files(&host, &body);
-    assert_eq!(read.status, 200, "{:?}", read.json());
-    assert_eq!(read.json()["files"][0]["id"], "raw-file");
-    assert_eq!(read.json()["files"][0]["url"], "users/u/raw-file/content");
     let mut capture = grok_capture();
     capture["session"]["attachments"] = json!([{"provider_attachment_id":"raw-file", "message_provider_id":"raw-r1", "content_base64":B64.encode(b"fetched file bytes")}]);
-    let sent = store_capture(&host, &serde_json::to_vec(&capture).unwrap());
-    assert_eq!(sent.status, 200);
+    historical(&host, &capture);
     let hash = polylogue_model::BlobHash::of(b"fetched file bytes");
     assert_eq!(
         grok_file_blobs(&w, &host, "raw provider question"),
@@ -640,48 +642,58 @@ fn grok_capture_with_fetched_file_bytes_reaches_an_archive_read() {
     );
 }
 
-/// The extension downloads a file once: a later capture names the stored
-/// bytes by their hash, and the archive still links the file to them.
+fn historical(host: &BrowserHost, value: &Value) {
+    use polylogue_model::capture_log::{Header, MAGIC};
+    use std::io::Write as _;
+    let path = host.capture_log("grok", "grok-raw");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = serde_json::to_vec(value).unwrap();
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    if log.metadata().unwrap().len() == 0 {
+        log.write_all(MAGIC).unwrap();
+    }
+    log.write_all(&Header::of(&bytes).encode()).unwrap();
+    log.write_all(&bytes).unwrap();
+    log.sync_all().unwrap();
+}
+
 #[test]
-fn a_file_the_archive_holds_is_named_by_its_hash_instead_of_sent_again() {
+fn historical_captures_with_a_reused_hash_remain_readable() {
     let w = test_daemon::start("fixture");
     let host = host(&w);
     let mut first = grok_capture();
     first["session"]["attachments"] = json!([{"provider_attachment_id":"raw-file", "message_provider_id":"raw-r1", "content_base64":B64.encode(b"fetched file bytes")}]);
-    let sent = store_capture(&host, &serde_json::to_vec(&first).unwrap());
-    assert_eq!(sent.status, 200);
+    historical(&host, &first);
     let hash = polylogue_model::BlobHash::of(b"fetched file bytes");
     grok_file_blobs(&w, &host, "raw provider question");
 
     let mut later = grok_capture();
     later["raw_provider_payload"]["responses"]["responses"][0]["message"] =
         json!("raw provider question, edited");
-    let read = capture_files(&host, &serde_json::to_vec(&later).unwrap());
-    assert_eq!(read.status, 200, "{:?}", read.json());
-    assert_eq!(
-        call(
-            &host,
-            "internal stored-files",
-            json!({"provider":"grok","conversation":"grok-raw"})
-        )
-        .json()["files"][0],
-        json!({"id":"raw-file","blob": hash.to_string(), "size": 18})
-    );
     later["session"]["attachments"] = json!([{"provider_attachment_id":"raw-file", "message_provider_id":"raw-r1", "blob": hash.to_string(), "size_bytes": 18}]);
-    let sent = store_capture(&host, &serde_json::to_vec(&later).unwrap());
-    assert_eq!(sent.status, 200);
+    historical(&host, &later);
     assert_eq!(grok_file_blobs(&w, &host, "edited"), [Some(hash)]);
 }
 
 #[test]
-fn a_frame_claiming_more_than_arrives_fails_at_the_bytes_that_exist() {
-    // A header claiming 4 GiB followed by three bytes: the reader fails at
-    // the bytes that exist.
-    let mut input = u32::MAX.to_ne_bytes().to_vec();
-    input.extend_from_slice(b"{}x");
-    let error = read_frame(&mut input.as_slice()).unwrap_err();
+fn native_parts_check_the_transport_bound_before_reading_the_payload() {
+    let mut oversized = u32::MAX.to_ne_bytes().to_vec();
+    oversized.extend_from_slice(b"{}x");
+    let mut input = oversized.as_slice();
+    assert_eq!(
+        read_frame(&mut input).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(input, b"{}x");
+    let mut truncated = 40_u32.to_ne_bytes().to_vec();
+    truncated.extend_from_slice(b"{}x");
+    let error = read_frame(&mut truncated.as_slice()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
-    assert_eq!(error.to_string(), "frame ended after 3 of 4294967295 bytes");
+    assert_eq!(error.to_string(), "frame ended after 3 of 40 bytes");
     let mut whole = Vec::new();
     write_frame(
         &mut whole,
@@ -783,4 +795,112 @@ fn malformed_captures_and_spool_symlinks_are_refused() {
         "io"
     );
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+}
+
+fn file_exchange(host: &Arc<BrowserHost>, frames: &[Value]) -> Vec<Value> {
+    let mut request = Vec::new();
+    for frame in frames {
+        write_frame(&mut request, frame).unwrap();
+    }
+    let mut response = Vec::new();
+    serve(host.clone(), &mut request.as_slice(), &mut response).unwrap();
+    let mut response = response.as_slice();
+    let mut frames = Vec::new();
+    while let Some(frame) = read_frame(&mut response).unwrap() {
+        frames.push(frame);
+    }
+    frames
+}
+
+#[test]
+fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_without_daemon(dir.path());
+    let mut capture = grok_capture();
+    capture["capture_id"] = json!(
+        "extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001"
+    );
+    capture["schema_version"] = json!(2);
+    // capture_id is the first envelope field even with insertion-ordered JSON.
+    let mut envelope = json!({"capture_id":capture["capture_id"]});
+    envelope
+        .as_object_mut()
+        .unwrap()
+        .extend(capture.as_object().unwrap().clone());
+    let receipt =
+        store_capture(&host, &serde_json::to_vec(&envelope).unwrap()).json()["receipt"].clone();
+    let read = inspect(&host, &receipt).json();
+    let slot = &read["files"][0]["slot"];
+    assert_eq!(
+        slot["field"],
+        "/raw_provider_payload/responses/responses/0/fileAttachmentsMetadata/0"
+    );
+    let log = host.capture_log("grok", "grok-raw");
+    let before = std::fs::read(&log).unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    let result = json!({"receipt":receipt,"slot":slot,"scope":null,"refusal":null});
+    let mut frames = [
+        json!({"version":2,"type":"file","result":result,"id":id,"length":3}),
+        json!({"version":2,"type":"data","offset":0,"data":"AA=="}),
+        json!({"version":2,"type":"data","offset":1,"data":"/wE="}),
+        json!({"version":2,"type":"finish","offset":3,"checksum":"MJFrw5ice6xzYJqFw7/LSBEJq568nZ62i2amnmpiPK8="}),
+    ];
+    let count = || {
+        std::fs::read_dir(log.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "pfile"))
+            .count()
+    };
+    for cut in 1..frames.len() {
+        let reply = file_exchange(&host, &frames[..cut]);
+        assert_eq!(reply.last().unwrap()["answer"]["outcome"], "error");
+        assert_eq!(count(), 0);
+    }
+    for (i, key, value) in [
+        (2, "offset", json!(0)),
+        (0, "length", json!(4)),
+        (3, "checksum", json!("different")),
+    ] {
+        let mut invalid = frames.clone();
+        invalid[i][key] = value;
+        let reply = file_exchange(&host, &invalid);
+        assert_eq!(reply.last().unwrap()["answer"]["outcome"], "error");
+        assert_eq!(count(), 0);
+    }
+    let frames_out = file_exchange(&host, &frames);
+    assert_eq!(
+        frames_out
+            .iter()
+            .filter_map(|row| row["offset"].as_u64())
+            .collect::<Vec<_>>(),
+        [0, 1, 3]
+    );
+    let ack = &frames_out.last().unwrap()["answer"]["value"];
+    assert_eq!(ack["new"], true);
+    let path = host.spool.join(ack["input"].as_str().unwrap());
+    let bytes = std::fs::read(&path).unwrap();
+    let verified = polylogue_sources::browser_file::verify(bytes.as_slice()).unwrap();
+    assert_eq!(&bytes[verified.body_offset as usize..], &[0, 255, 1]);
+    let restarted = host_without_daemon(dir.path());
+    let held = exchange(
+        &restarted,
+        json!({"version":2,"type":"file_receipt","id":id,"result":result}),
+    )
+    .json();
+    assert_eq!(held["digest"], ack["digest"]);
+    assert_eq!(held["input"], ack["input"]);
+    assert_eq!(held["new"], false);
+    assert_eq!(
+        file_exchange(&restarted, &frames).last().unwrap()["answer"]["value"],
+        held
+    );
+    frames[0]["result"]["scope"] = json!("other");
+    assert_eq!(
+        file_exchange(&restarted, &frames).last().unwrap()["answer"]["outcome"],
+        "error"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(count(), 1);
+    assert_eq!(std::fs::read(&log).unwrap(), before);
 }

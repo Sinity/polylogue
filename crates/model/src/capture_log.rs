@@ -2,6 +2,50 @@
 //! let readers skip earlier captures without decoding them. A frame holds
 //! the submitted JSON bytes unchanged.
 
+/// A file result lives beside the log. Two checked frames follow the magic:
+/// a JSON descriptor, then the raw body (empty for a refusal).
+pub const FILE_MAGIC: &[u8] = b"POLYLOGUE-FILE/1\n";
+
+/// The half-open payload interval under the browser spool, before archive admission.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub provider: String,
+    pub conversation: String,
+    pub input: String,
+    pub start: u64,
+    pub end: u64,
+    pub digest: String,
+    pub observation_id: String,
+}
+
+/// A coordinate within the original response, independent of block layout.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub field: String,
+    pub occurrence: u64,
+    pub descriptor: String,
+}
+
+impl Slot {
+    pub fn descriptor(file: &crate::Attachment) -> String {
+        let bytes = serde_json::to_vec(file).expect("an attachment serializes");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+}
+
+/// What the producer retrieved at this slot. A provider locator alone
+/// makes no claim that the bytes existed at conversation capture time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileResult {
+    pub receipt: Receipt,
+    pub slot: Slot,
+    pub scope: Option<String>,
+    pub refusal: Option<String>,
+}
+
 pub const MAGIC: &[u8] = b"POLYLOGUE-CAPTURES/1\n";
 /// Zero-padded decimal digits of the frame length.
 const LENGTH_DIGITS: usize = 20;

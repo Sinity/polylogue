@@ -88,7 +88,7 @@ describe("a chat action queued with `polylogue start --in chatgpt`", () => {
 it("keeps an unconfirmed submitted turn open and never reports it submitted", async () => {
   const { actions, reports, chrome } = setup(() => {
     expect(reports.at(-1)).toMatchObject({ outcome: "progress", phase: "sending" });
-    return { ok: true, outcome: "submitted", provider_conversation_id: "c1", provider_turn_id: "m1" };
+    return { ok: true, outcome: "clicked", provider_conversation_id: "c1", provider_turn_id: "m1" };
   });
   ACTION.submit = true;
   actions.capture = async () => ({ outcome: "stored", conversation: "c1", confirmedTurn: null });
@@ -102,17 +102,17 @@ it("keeps an unconfirmed submitted turn open and never reports it submitted", as
 it("reports submitted only after its turn is captured", async () => {
   const { actions, reports, chrome } = setup(() => {
     expect(reports.at(-1)).toMatchObject({ outcome: "progress", phase: "sending" });
-    return { ok: true, outcome: "submitted", provider_conversation_id: "c1", provider_turn_id: "m1" };
+    return { ok: true, outcome: "clicked", provider_conversation_id: "c1", provider_turn_id: "m1" };
   });
   ACTION.submit = true;
   actions.capture = async (_tab, confirm) => {
-    expect(confirm).toEqual({ turn: "m1", text: ACTION.text });
+    expect(confirm).toMatchObject({ conversation: "c1", turn: "m1", text: ACTION.text });
     expect(reports.some((report) => report.outcome === "submitted")).toBe(false);
-    return { outcome: "stored", conversation: "c1", confirmedTurn: "m1" };
+    return { outcome: "stored", conversation: "c1", confirmedTurn: "m1", evidence: { project: null }, receipt: { observation_id: "accepted" } };
   };
   try { await actions.step(); }
   finally { ACTION.submit = false; delete globalThis.__polylogueChatAttachments; }
-  expect(reports.at(-1)).toMatchObject({ outcome: "submitted", receipt: { conversation: "c1", turn: "m1" } });
+  expect(reports.at(-1)).toMatchObject({ outcome: "submitted", receipt: { conversation: "c1", turn: "m1", evidence: { capture: { observation_id: "accepted" } } } });
   expect(chrome.tabs.list).toHaveLength(0);
 });
 

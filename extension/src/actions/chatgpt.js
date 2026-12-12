@@ -85,7 +85,7 @@ export function cancelChatActionInPage(actionId, runId) {
  * Drafts the action's turn in the composer, or sends it once, and answers
  * what the page showed: the conversation and the sent turn's ID.
  */
-export async function chatActionInPage(action, runId) {
+export async function chatActionInPage(action, runId, baseline) {
   // chrome.scripting serializes this function into the page, so every
   // helper lives inside it.
   const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -169,29 +169,6 @@ export async function chatActionInPage(action, runId) {
     const marker = parts.indexOf("c");
     return marker >= 0 ? parts[marker + 1] || null : null;
   };
-  const providerConversation = async (conversationId, allowUnavailable = false) => {
-    const response = await fetch(`/backend-api/conversation/${encodeURIComponent(conversationId)}`, {
-      credentials: "include",
-    });
-    if (allowUnavailable && [401, 403, 404].includes(response.status)) {
-      return { conversation: null, status: response.status };
-    }
-    if (!response.ok) {
-      const retryAfter = response.headers.get("Retry-After");
-      const error = new Error(`provider response http_${response.status}${retryAfter ? ` retry_after_${retryAfter}` : ""}`);
-      error.retryAfterSeconds = Number.parseInt(retryAfter || "", 10) || null;
-      error.status = response.status;
-      error.retryAfter = retryAfter;
-      throw error;
-    }
-    return { conversation: await response.json(), status: response.status };
-  };
-  const userMessages = (conversation) => Object.values(conversation?.mapping || {})
-    .map((node) => node?.message)
-    .filter((message) => message?.author?.role === "user");
-  const messageText = (message) => normalizedText(
-    (message?.content?.parts || []).filter((part) => typeof part === "string").join("\n"),
-  );
   // This function runs in the provider's page world, away from the capture
   // adapter. A current prompt has a bubble and one ID in its search wrapper.
   const domUserMessages = () => [...document.querySelectorAll(
@@ -222,18 +199,9 @@ export async function chatActionInPage(action, runId) {
       throw new Error("project mismatch before compose");
     }
 
-    let baselineUserIds = new Set();
-    let providerBaselineComplete = !reply;
-    if (reply) {
-      const baselineRead = await providerConversation(action.conversation, true);
-      const baseline = baselineRead.conversation;
-      providerBaselineComplete = Boolean(baseline);
-      baselineUserIds = baseline
-        ? new Set(userMessages(baseline).map((message) => message.id))
-        : new Set(domUserMessages().map((message) => message.id));
-      if (expectedProject && baseline && baseline.gizmo_id !== expectedProject) {
-        throw new Error("project mismatch in provider response");
-      }
+    const baselineUserIds = new Set(baseline?.ids || domUserMessages().map((message) => message.id));
+    if (expectedProject && baseline && baseline.project !== expectedProject) {
+      throw new Error("project mismatch in provider response");
     }
 
     await waitFor(() => document.querySelector("#prompt-textarea"), 30_000, "composer");
@@ -388,42 +356,24 @@ export async function chatActionInPage(action, runId) {
     submissionMayHaveOccurred = true;
     pointerClick(send);
     const conversationId = await waitFor(conversationIdFromLocation, 30_000, "conversation_navigation");
-    const receipt = await waitFor(async () => {
-      const providerRead = await providerConversation(conversationId, true);
-      const conversation = providerRead.conversation;
-      if (conversation && providerBaselineComplete) {
-        const submitted = userMessages(conversation)
-          .find((message) => !baselineUserIds.has(message.id) && messageText(message) === expectedText);
-        if (!submitted) return null;
-        return { conversation, submitted, source: "provider_api", readStatus: providerRead.status };
-      }
-      const submitted = domUserMessages()
-        .find((message) => !baselineUserIds.has(message.id) && message.text === expectedText);
-      if (!submitted) return null;
-      return { conversation: null, submitted, source: "provider_dom", readStatus: providerRead.status };
-    }, 30_000, "provider_turn_receipt");
-    if (expectedProject && receipt.conversation && receipt.conversation.gizmo_id !== expectedProject) {
-      throw new Error("project mismatch after submit");
-    }
+    // For an unavailable provider baseline require a newly shown turn.
+    // The worker still has to find it in an acknowledged provider response.
+    const hint = () => {
+      const fresh = domUserMessages().filter((message) => !baselineUserIds.has(message.id) && message.text === expectedText);
+      return fresh.length === 1 ? fresh[0].id : null;
+    };
+    const turn = reply && !baseline ? await waitFor(hint, 30_000, "provider_turn_receipt") : hint();
     return {
       ok: true,
-      outcome: "submitted",
+      outcome: "clicked",
       provider_conversation_id: conversationId,
       provider_conversation_url: location.href,
-      provider_turn_id: receipt.submitted.id,
+      provider_turn_id: turn,
       observed_surface: "Chat",
       observed_model: expectedModel,
       observed_effort: expectedEffort,
-      // Only a conversation the provider API returned says what project it is in.
-      observed_project_ref: receipt.conversation ? receipt.conversation.gizmo_id || null : null,
-      provider_evidence: {
-        receipt_source: receipt.source,
-        conversation_read_status: receipt.readStatus,
-        current_node: receipt.conversation?.current_node || null,
-        conversation_update_time: receipt.conversation?.update_time || null,
-        user_turn_status: receipt.submitted.status || null,
-        attachment_count: attachments.length,
-      },
+      observed_project_ref: expectedProject,
+      provider_evidence: { attachment_count: attachments.length },
     };
   } catch (error) {
     return {

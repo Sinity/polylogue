@@ -1,5 +1,9 @@
 use super::*;
 
+fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    super::append(path, bytes, "synthetic").map(|frame| frame.new)
+}
+
 fn frame(bytes: &[u8]) -> Vec<u8> {
     let mut frame = Header::of(bytes).encode();
     frame.extend(bytes);

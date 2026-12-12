@@ -16,8 +16,8 @@ describe("the native messaging host", () => {
 
   it("carries a daemon refusal's code and typed reason unchanged", async () => {
     const reason = { name: "capture_unreadable", fields: { problem: "no conversation" } };
-    const chrome = fakeChrome({ operations: { "internal capture-files": () => ({ status: 400, json: { error: "bad_request", message: "cannot read", reason } }) } });
-    const error = await new Host(chrome.runtime).call("internal capture-files", { capture: "{}" }).catch((e) => e);
+    const chrome = fakeChrome({ operations: { "internal conversations": () => ({ status: 400, json: { error: "bad_request", message: "cannot read", reason } }) } });
+    const error = await new Host(chrome.runtime).call("internal conversations", { provider: "chatgpt", ids: [] }).catch((e) => e);
     expect(error).toBeInstanceOf(HostError);
     expect([error.code, error.message, error.reason]).toEqual(["bad_request", "cannot read", reason]);
   });

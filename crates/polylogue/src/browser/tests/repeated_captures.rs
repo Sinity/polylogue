@@ -51,9 +51,9 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
         ["second current version"]
     );
     drop(pool);
-    // A new observation can revert to earlier content. Its `provenance` capture time makes
-    // it distinct from a resend of the older capture.
-    let mut reversion: Value = serde_json::from_slice(&first).unwrap();
+    // A fresh item can observe the original content again.
+    let mut reversion: Value =
+        serde_json::from_slice(&capture("rapid", "first earlier version")).unwrap();
     reversion["provenance"]["captured_at"] = json!("2026-03-01T11:00:00Z");
     let reversion = serde_json::to_vec(&reversion).unwrap();
     assert_eq!(store_capture(&host, &reversion).status, 200);
@@ -69,4 +69,29 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
         text(&reader.messages(&sid, false).unwrap()),
         ["first earlier version"]
     );
+}
+
+#[test]
+fn lost_ack_after_an_intervening_read_and_identical_reversion_returns_first_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_without_daemon(dir.path());
+    let a1 = capture("revert", "same");
+    let b = capture("revert", "changed");
+    let a2 = capture("revert", "same");
+    let first = store_capture(&host, &a1).json();
+    assert_eq!(store_capture(&host, &b).status, 200);
+    let third = store_capture(&host, &a2).json();
+    assert_eq!(third["new"], true);
+    assert!(
+        third["receipt"]["start"].as_u64().unwrap() > first["receipt"]["end"].as_u64().unwrap()
+    );
+    let path = host.capture_log("chatgpt", "revert");
+    let before = std::fs::read(&path).unwrap();
+    let after_restart = host_without_daemon(dir.path());
+    let retry = store_capture(&after_restart, &a1).json();
+    assert_eq!(retry["new"], false);
+    assert_eq!(retry["receipt"], first["receipt"]);
+    let conflict = String::from_utf8(a1).unwrap().replace("same", "changed");
+    assert_eq!(store_capture(&host, conflict.as_bytes()).status, 400);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

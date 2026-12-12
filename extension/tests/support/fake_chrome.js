@@ -62,11 +62,31 @@ export function portPair(name) {
 function hostPort(operations, calls) {
   const [extension, host] = portPair("host");
   const parts = [];
+  let transfer;
+  const chunks = [];
+  let offset = 0;
   host.onMessage.addListener(async (message) => {
     if (message.type === "part") {
       parts.push(decode(message.data));
       if (!message.last) return;
       message = JSON.parse(Buffer.concat(parts));
+    }
+    if (message.type === "file") {
+      transfer = message;
+      host.postMessage({ version: 2, type: "ready", offset });
+      return;
+    }
+    if (message.type === "data") {
+      const bytes = decode(message.data);
+      if (message.offset !== offset || bytes.length > 65536) throw new Error("wrong native part");
+      chunks.push(bytes);
+      offset += bytes.length;
+      host.postMessage({ version: 2, type: "ready", offset });
+      return;
+    }
+    if (message.type === "finish") {
+      if (message.offset !== offset || !message.checksum) throw new Error("wrong native finish");
+      message = { ...transfer, bytes: Buffer.concat(chunks) };
     }
     calls.push(message);
     const name = message.type === "call" ? message.operation : message.type;
@@ -75,9 +95,16 @@ function hostPort(operations, calls) {
     let result;
     if (operation) result = await operation(args, message);
     else if (name === "spooled") result = { json: { spooled: message.ids.map(() => false) } };
-    else if (name === "internal stored-files") result = { json: { files: [] } };
+    else if (name === "file_receipt") result = { answer: { outcome: "ok", value: null } };
+    else if (name === "file") result = { json: {} };
     else result = { status: 404, json: { error: "not_found" } };
     if (result === "drop") { host.disconnect(); return; }
+    if (name === "capture" && result.json?.new != null && !result.json.receipt) {
+      const { capture_id, session } = JSON.parse(message.capture);
+      if (session) result.json.receipt = { provider: session.provider, conversation: session.provider_session_id, observation_id: capture_id,
+        start: 107, end: 107 + args.length, digest: "ab".repeat(32), input: "synthetic.json" };
+    }
+    if (name === "file" && result.json) result.json = { length: offset, digest: "cd".repeat(32), ...result.json };
     const answer = result.answer || (result.status >= 400
       ? { outcome: "error", error: { code: result.json.error, message: result.json.message || result.json.error, reason: result.json.reason } }
       : { outcome: "ok", value: result.json ?? {} });
@@ -98,17 +125,24 @@ function hostPort(operations, calls) {
  */
 function pagePort(answer) {
   const [extension, page] = portPair("polylogue");
+  let next;
   page.onMessage.addListener(async (request) => {
+    if (request.type === "next") { next(); return; }
+    const send = (frame) => new Promise((resolve) => {
+      next = resolve;
+      page.postMessage(frame);
+      if (request.type !== "file") resolve();
+    });
     try {
       const { body = null, ...facts } = await answer(request);
-      page.postMessage({ type: "facts", ...facts, has_body: body !== null });
+      await send({ type: "facts", ...facts, has_body: body !== null });
       if (body) {
         const bytes = new Uint8Array(await body.arrayBuffer());
-        for (let at = 0; at < bytes.length; at += 1000) page.postMessage({ type: "chunk", data: encode(bytes.subarray(at, at + 1000)) });
+        for (let at = 0; at < bytes.length; at += 65536) await send({ type: "chunk", data: encode(bytes.subarray(at, at + 65536)) });
       }
       page.postMessage({ type: "end" });
     } catch (error) {
-      page.postMessage({ type: "failed", error: String(error.message || error) });
+      if (page.connected) page.postMessage({ type: "failed", error: String(error.message || error) });
     }
   });
   return extension;

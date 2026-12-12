@@ -28,18 +28,16 @@ function setup({
       const { ids } = body;
       return { json: { daemon: "running", conversations: ids.map((id) => ({ id, ...(held[id] || { messages: null }) })) } };
     },
-    "internal capture-files": ({ capture }) => ({ json: {
-      conversation: { provider: "chatgpt", id: JSON.parse(capture).session.provider_session_id }, files,
+    inspect: ({ receipt }) => ({ json: {
+      conversation: { provider: receipt.provider, id: receipt.conversation }, scope: files.length ? "example" : null,
+      files: files.map((file) => ({ ...file, slot: { field: file.id } })),
     } }),
-    "internal stored-files": () => ({ json: { files: [...archived.values()] } }),
-    "capture": (body) => {
-      const capture = json(body);
-      stored.push(capture);
-      for (const item of capture.session.attachments) {
-        if (!item.content_base64) continue;
-        const id = item.provider_attachment_id;
-        archived.set(id, { id, blob: "ab".repeat(32), size: Buffer.from(item.content_base64, "base64").length });
-      }
+    file: ({ result, bytes }) => {
+      archived.set(result.slot.field, { bytes, refusal: result.refusal });
+      return { json: {} };
+    },
+    capture: (body) => {
+      stored.push(json(body));
       return { json: { new: true } };
     },
   };
@@ -60,15 +58,15 @@ function setup({
       }
       if (request.type === "conversation") {
         if (conversation) return conversation(request.id);
-        return { status: 200, info: { id: request.id, url: `https://chatgpt.com/c/${request.id}` }, body: new Blob([JSON.stringify({ conversation_id: request.id })]) };
+        return { status: 200, info: { id: request.id, scope: files.length ? "example" : null, url: `https://chatgpt.com/c/${request.id}` }, body: new Blob([JSON.stringify({ conversation_id: request.id })]) };
       }
-      if (request.type === "file") return fetchFile(request.file.id);
+      if (request.type === "file") return { ...await fetchFile(request.file.id), info: { scope: "example" } };
       return { status: 400 };
     },
   };
   const chrome = fakeChrome({ operations, pages, tabs: [{ id: 7, url: "https://chatgpt.com/" }] });
   const host = new Host(chrome.runtime);
-  const capturer = new Capturer({ chrome, host, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
+  const capturer = new Capturer({ chrome, host, instance: async () => job.claimed_by, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
   const importJob = new ImportJob({ chrome, host, capturer, indexedDB: database, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
   return { importJob, reports, stored, lists, chrome, capturer, problems, database, archived };
 }
@@ -334,8 +332,8 @@ it("settles its own attachments, keeps the obtained bytes at sign-out and retrie
   release({ status: 403, error: "signed_out" });
   await running;
   expect(first.reports.at(-1).kind).toBe("paused");
-  expect(first.stored.at(-1).session.attachments.map((item) => [item.provider_attachment_id, Boolean(item.content_base64)]))
-    .toEqual([["first", true], ["second", false]]);
+  expect([...first.archived.keys()]).toEqual(["first"]);
+  expect(first.archived.get("first").bytes.toString()).toBe("bytes");
   const requested = [];
   const resumed = setup({
     job, files, database: first.database, archived: first.archived,
@@ -344,10 +342,8 @@ it("settles its own attachments, keeps the obtained bytes at sign-out and retrie
   });
   await resumed.importJob.step();
   expect(requested).toEqual(["second"]);
-  expect(resumed.stored.at(-1).session.attachments).toEqual([
-    expect.objectContaining({ provider_attachment_id: "first", blob: "ab".repeat(32) }),
-    expect.objectContaining({ provider_attachment_id: "second", content_base64: "Ynl0ZXM=" }),
-  ]);
+  expect(resumed.stored).toEqual([]);
+  expect(resumed.archived.get("second").bytes.toString()).toBe("bytes");
   expect(resumed.reports.at(-1)).toMatchObject({
     kind: "finished", counts: { listed: 1, captured: 1, unchanged: 0, failed: 0 },
   });
@@ -388,7 +384,7 @@ it("a conversation with a terminally unavailable file leaves a visible incomplet
     return id === "first" ? fileResponse() : { status: 404, error: "expired" };
   } });
   await run.importJob.step();
-  expect(run.stored.at(-1).session.attachments[1].not_fetched).toBe("expired");
+  expect(run.archived.get("second").refusal).toBe("expired");
   expect(run.reports.at(-1)).toMatchObject({
     kind: "incomplete", counts: { listed: 1, captured: 0, unchanged: 0, failed: 1 },
   });

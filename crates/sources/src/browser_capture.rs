@@ -1,6 +1,6 @@
 //! The browser extension's capture spool: one capture log per conversation
 //! (`$XDG_STATE_HOME/polylogue/browser-capture/<provider>/*.json`). Each distinct
-//! capture is parsed once. A file without the capture-log header is read as
+//! capture has its own byte range. A file without the log header is read as
 //! one capture.
 //!
 //! A capture carries the provider's own conversation JSON
@@ -9,14 +9,13 @@
 //! the same conversation in an export get the same IDs and unite. Where
 //! there is no provider JSON, the extension's own normalized turns are read
 //! instead, under the provider's origin.
-//! Attachment bytes the extension inlined are stored and linked to their
-//! attachment; a file whose bytes an earlier capture already stored is named
-//! by its blob hash instead.
+//! New observations emit the original slot coordinates for independent file
+//! outcomes. Historical inlined bytes and hash references remain readable.
 
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 5);
 
 mod files;
 
@@ -35,6 +34,40 @@ use std::path::Path;
 pub const ORIGIN: &str = "browser-capture";
 
 pub(crate) const LOCATIONS: &[&str] = &["polylogue/browser-capture/*/*.json"];
+
+/// A path segment from untrusted text: safe characters only, bounded.
+fn safe_token(s: &str) -> String {
+    let t: String = s
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let t = t.trim_matches(|c| c == '.' || c == '-');
+    if t.is_empty() {
+        "session".into()
+    } else {
+        t.chars().take(96).collect()
+    }
+}
+
+/// Where a provider conversation's capture log lives, relative to the
+/// spool. It keeps every distinct capture in order, including captures
+/// stored before the loop parsed them.
+pub fn capture_log_path(provider: &str, conversation: &str) -> String {
+    let hash = blake3::hash(format!("{provider}:{conversation}").as_bytes());
+    format!(
+        "{}/{}-{}.json",
+        safe_token(provider),
+        safe_token(conversation),
+        &hash.to_hex()[..12]
+    )
+}
 
 const KIND_KEY: &str = "polylogue_capture_kind";
 
@@ -64,10 +97,7 @@ static CAPTURE_FIELDS: Fields = Fields::new(
     &[
         (KIND_KEY, Rule::Read(T::String)),
         ("schema_version", Rule::Read(T::Number)),
-        (
-            "capture_id",
-            Rule::Excluded("the extension's own key; the provider IDs identify the conversation"),
-        ),
+        ("capture_id", Rule::Read(T::String)),
         (
             "source",
             Rule::Excluded("names the capturing program, always the extension"),
@@ -368,15 +398,30 @@ impl DocumentParser for Capture {
                 row.mode = Some(TEMPORARY_MODE.to_owned());
             }
         }
+        let observation = capture
+            .get("capture_id")
+            .and_then(Json::as_str)
+            .filter(|_| capture["schema_version"] == 2);
         if let Some(session) = session.filter(|_| !elsewhere) {
             let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
-            sink.out.push_event({ let (at,time_accuracy)=crate::time::parts(provenance.get("captured_at").and_then(time_of).map(crate::time::SourceTime::captured)); Event {
-                session: Some(session),
-                kind: "browser_capture".into(),
- at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,
-                after: None,
-                range: None,
-                data: serde_json::json!({
+            let (at, time_accuracy) = crate::time::parts(
+                provenance
+                    .get("captured_at")
+                    .and_then(time_of)
+                    .map(crate::time::SourceTime::captured),
+            );
+            let data = match observation {
+                Some(id) => serde_json::json!({
+                    "schema_version": 2,
+                    "observation_id": id,
+                    "provider": provider,
+                    "conversation": capture.pointer("/session/provider_session_id"),
+                    "digest": blake3::hash(bytes).to_hex().as_str(),
+                    "provenance": provenance,
+                    "provider_meta": capture.get("provider_meta"),
+                    "slots": files::manifest(&capture, &sink.out.messages[first_message..]),
+                }),
+                None => serde_json::json!({
                     "schema_version": capture.get("schema_version"),
                     "provenance": provenance,
                     "provider_meta": capture.get("provider_meta"),
@@ -385,9 +430,23 @@ impl DocumentParser for Capture {
                             "id": a.get("provider_attachment_id"), "not_fetched": a.get("not_fetched")
                         })).collect::<Vec<_>>(),
                 }),
-            } });
+            };
+            sink.out.push_event(Event {
+                session: Some(session),
+                kind: "browser_capture".into(),
+                at,
+                at_quality: time_accuracy.quality,
+                at_precision: time_accuracy.precision,
+                at_until: time_accuracy.until,
+                after: None,
+                range: None,
+                data,
+            });
         }
-        attach_files(&capture, origin, first_message, &mut sink);
+        // Only historical producers put attachment outcomes in the session.
+        if observation.is_none() {
+            attach_files(&capture, origin, first_message, &mut sink);
+        }
     }
 }
 

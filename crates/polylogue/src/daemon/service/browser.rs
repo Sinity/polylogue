@@ -498,42 +498,6 @@ browser!(
 );
 
 browser!(
-    StoredFiles,
-    protocol::StoredFiles,
-    protocol::StoredFilesAnswer,
-    print::json,
-    Policy::READ,
-    |a, call| {
-        let Some(session) =
-            polylogue_sources::browser_capture::session_for(&a.provider, &a.conversation)
-        else {
-            return Ok(Answer::ok(protocol::StoredFilesAnswer {
-                files: Vec::new(),
-                downloading: None,
-            }));
-        };
-        let reader = call.reader()?;
-        match reader.stored_files(&session) {
-            Ok(files) => match reader.downloading_files(&session) {
-                Ok(downloading) => Answer::ok(protocol::StoredFilesAnswer {
-                    files: files
-                        .into_iter()
-                        .map(|file| protocol::StoredFile {
-                            id: file.id,
-                            blob: file.blob,
-                            size: file.size,
-                        })
-                        .collect(),
-                    downloading: Some(downloading),
-                }),
-                Err(e) => store_error(&e),
-            },
-            Err(e) => store_error(&e),
-        }
-    }
-);
-
-browser!(
     ReaderUrl,
     protocol::ReaderUrl,
     protocol::ReaderAddress,
@@ -548,21 +512,6 @@ browser!(
         let url = crate::web::access::reader_url_in(&directory)
             .map_err(|_| Failure::refusal(polylogue_model::Reason::ReaderNotRunning {}))?;
         Answer::ok(protocol::ReaderAddress { url })
-    }
-);
-
-browser!(
-    CaptureFiles,
-    protocol::CaptureFiles,
-    serde_json::Value,
-    print::json,
-    Policy::READ,
-    |a, _call| {
-        polylogue_sources::browser_capture::files(a.capture.as_bytes())
-            .map(Answer::ok)
-            .map_err(|problem| {
-                Failure::refusal(polylogue_model::Reason::CaptureUnreadable { problem })
-            })?
     }
 );
 
