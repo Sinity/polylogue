@@ -251,15 +251,14 @@ pub(crate) fn start_replacement(
     chain: i64,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if !touched.replaced.contains_key(&(input_pk, chain)) {
-        // A chain that has stated nothing has no parse to replace: what
-        // its first parse states is appended.
-        if !super::statements::states_anything(tx, input_pk, chain)? {
-            return Ok(());
-        }
-        let prior = super::statements::ReplacedChain::start(tx, changes, input_pk, chain, touched)?;
-        touched.replaced.insert((input_pk, chain), prior);
+    // A chain that has stated nothing has no parse to replace: what its
+    // first parse states is appended.
+    if !touched.replaced.contains_key(&(input_pk, chain))
+        && !super::statements::states_anything(tx, input_pk, chain)?
+    {
+        return Ok(());
     }
+    super::statements::ReplacedChain::start(tx, changes, input_pk, chain, touched)?;
     for declared in super::statements::TABLES
         .iter()
         .filter(|declared| declared.replaced_whole)

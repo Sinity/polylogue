@@ -19,6 +19,7 @@ use crate::change_summary::ChangeSummary;
 use polylogue_model::{Session, SessionKind, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What the rows of one table of chain rows are.
@@ -409,12 +410,21 @@ impl ReplacedChain {
         input_pk: i64,
         chain: i64,
         touched: &mut ChangedNames,
-    ) -> Result<Self> {
+    ) -> Result<()> {
+        // Each reset inventories the rows it replaces, including claims
+        // and text written since an earlier reset in this unit. The final
+        // ownership comparison still starts from the first reset.
         let rows = Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
-        Ok(Self {
-            rows,
-            owners: Owners::read(tx, input_pk, chain)?,
-        })
+        match touched.replaced.entry((input_pk, chain)) {
+            Entry::Occupied(mut prior) => prior.get_mut().rows = rows,
+            Entry::Vacant(entry) => {
+                entry.insert(Self {
+                    rows,
+                    owners: Owners::read(tx, input_pk, chain)?,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn finish(

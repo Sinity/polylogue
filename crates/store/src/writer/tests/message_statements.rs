@@ -1122,6 +1122,175 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
 }
 
 #[test]
+fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
+    use crate::fault::{self, Action};
+    use crate::staging::PreparedBatch;
+
+    let alternate = |messages| {
+        let mut batch = stating("capture", Route::Capture, messages);
+        let output = &mut batch.parse[0].output;
+        output.events = output
+            .messages
+            .iter()
+            .map(|message| {
+                Event {
+                    session: Some(sid("s")),
+                    kind: "marker".into(),
+                    at: None,
+                    at_quality: polylogue_model::TimeQuality::Unknown,
+                    at_precision: None,
+                    at_until: None,
+                    after: Some(message.message.id.clone()),
+                    range: Some((message.offset + 1, message.offset + 2)),
+                    data: Json::Null,
+                }
+                .into()
+            })
+            .collect();
+        batch
+    };
+    let statement = |id, text| {
+        let mut message = said(id, text, 1_000);
+        message.blocks.push(message.blocks[0].clone());
+        message
+    };
+    let (first, last) = {
+        let mut first = alternate(vec![statement("a", "restated"), statement("b", "new")]);
+        let mut last = alternate(Vec::new());
+        for (batch, version) in [(&mut first, "synthetic=2"), (&mut last, "synthetic=3")] {
+            batch.change = Change::Reparse { chain: 1 };
+            batch.observation = None;
+            batch.parse[0].parse_version = version.into();
+        }
+        (first, last)
+    };
+    let setup = || {
+        let w = test_archive();
+        w.store_reading(
+            stating(
+                "live",
+                Route::Live,
+                vec![said("a", "first", 1_000), said("b", "second", 1_000)],
+            ),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        w.store_reading(
+            alternate(vec![statement("a", "restated")]),
+            Some(&[b'c'; 100]),
+        )
+        .unwrap();
+        assert_eq!(rows(&w, BESIDE).len(), 1);
+        w
+    };
+    let write = |w: &TestArchive, batches: &[Batch]| {
+        w.writer
+            .store_group(
+                batches
+                    .iter()
+                    .cloned()
+                    .map(|batch| PreparedBatch {
+                        batch,
+                        files: Vec::new(),
+                    })
+                    .collect(),
+            )
+            .unwrap()
+    };
+    let check = |w: &TestArchive, version, alternate_count| {
+        assert_eq!(texts(w), ["first", "second"]);
+        assert_eq!(
+            rows(
+                w,
+                "SELECT p.parser_version FROM parse_state p JOIN input_key i ON i.pk=p.input_pk
+                 WHERE i.id='capture'",
+            ),
+            [json!({"parser_version":version})]
+        );
+        assert_eq!(rows(w, BESIDE).len(), alternate_count);
+        assert_eq!(
+            rows(w, "SELECT count(*) AS n FROM event_parse"),
+            [json!({"n":alternate_count})]
+        );
+        assert_eq!(
+            rows(w, "SELECT parse_holds FROM text ORDER BY parse_holds"),
+            [
+                vec![json!({"parse_holds":0}); 2],
+                vec![json!({"parse_holds":1}); alternate_count],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            super::reparse::text_custody(w),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+        assert_eq!(
+            w.archive
+                .stored_chain("capture", 1, 100)
+                .unwrap()
+                .read_range(&w.archive.blobs().unwrap(), 0, 100)
+                .unwrap(),
+            [b'c'; 100]
+        );
+    };
+
+    let separate = setup();
+    for batch in [&first, &last] {
+        write(&separate, std::slice::from_ref(batch))
+            .pop()
+            .unwrap()
+            .unwrap();
+    }
+    check(&separate, "synthetic=3", 0);
+
+    let joined = setup();
+    let replacements = [first, last];
+    fault::arm("write.index_commit", "", Action::Record, 0, 2);
+    let answers = write(&joined, &replacements);
+    let units = fault::recorded("write.index_commit").len();
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.into_iter().all(|answer| answer.is_ok()));
+    assert_eq!(units, 1, "both resets were admitted in one unit");
+    check(&joined, "synthetic=3", 0);
+    assert_eq!(rows(&joined, STATEMENTS), rows(&separate, STATEMENTS));
+
+    let rolled_back = setup();
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let answers = write(&rolled_back, &replacements);
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.into_iter().all(|answer| {
+        answer
+            .unwrap_err()
+            .to_string()
+            .contains("write.batch_commit")
+    }));
+    check(&rolled_back, "synthetic=1", 1);
+
+    let retried = setup();
+    // Refuse the joined unit, then the second reset after it withdrew its
+    // alternates. Rolling back that savepoint must keep the first reset.
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    fault::arm("write.index_commit", "", Action::Fail, 1, 1);
+    let mut answers = write(&retried, &replacements).into_iter();
+    fault::clear();
+    answers.next().unwrap().unwrap();
+    assert!(
+        answers
+            .next()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("write.index_commit")
+    );
+    assert!(answers.next().is_none());
+    check(&retried, "synthetic=2", 2);
+    write(&retried, &replacements[1..]).pop().unwrap().unwrap();
+    check(&retried, "synthetic=3", 0);
+}
+
+#[test]
 fn alternate_holds_follow_successful_units_and_live_appends() {
     use crate::fault::{self, Action};
 
