@@ -222,9 +222,13 @@ fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
         format: Default::default(),
     };
     writeln!(stream, "{}", crate::test_daemon::request_line(&request)).unwrap();
-    eventually("the read took its reader", || {
-        runtime.daemon.reads.checked_out() == 1
-    });
+    assert!(
+        runtime
+            .daemon
+            .reads
+            .wait_for_checkouts(1..=1, Duration::from_secs(10)),
+        "the read took its reader"
+    );
     runtime.stop_accepting();
     // The peer stays connected, and the transport has not been asked to stop:
     // the stop alone ends the read, which answers that the daemon stops.
@@ -265,9 +269,13 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             format: Default::default(),
         };
         writeln!(connection, "{}", crate::test_daemon::request_line(&request)).unwrap();
-        eventually("the read took its reader", || {
-            runtime.daemon.reads.checked_out() == 1
-        });
+        assert!(
+            runtime
+                .daemon
+                .reads
+                .wait_for_checkouts(1..=1, Duration::from_secs(10)),
+            "the read took its reader"
+        );
         let pause = runtime
             .daemon
             .writer()
@@ -646,9 +654,10 @@ fn stalled_client_releases_reader_and_wal_stops_growing() {
     let daemon = daemon_with_a_large_session(1);
     let d = &daemon.daemon;
     let stalled = stalled_stream(d);
-    eventually("the stalled stream's reader is released", || {
-        d.reads.checked_out() == 0
-    });
+    assert!(
+        d.reads.wait_for_checkouts(..=0, Duration::from_secs(10)),
+        "the stalled stream's reader is released"
+    );
     // A write lands in both write-ahead logs while the client still has not
     // read; no reader pins an older snapshot, so both truncate to nothing.
     let mut writer = crate::socket::connect(&d.address().socket).unwrap();
@@ -936,9 +945,10 @@ fn a_follow_whose_client_hangs_up_ends_at_once_and_waits_without_a_reader() {
     assert_eq!(d.requests.running(), 1, "the follow is running");
     // Background workers take readers now and then; the waiting follow
     // holds none.
-    eventually("the waiting follow holds no reader", || {
-        d.reads.checked_out() == 0
-    });
+    assert!(
+        d.reads.wait_for_checkouts(..=0, Duration::from_secs(10)),
+        "the waiting follow holds no reader"
+    );
     drop(records);
     drop(stream);
     eventually("the follow ended when its client hung up", || {
