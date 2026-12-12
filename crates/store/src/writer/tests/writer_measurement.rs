@@ -69,13 +69,9 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
     let group = ["first", "second"]
         .into_iter()
         .map(|input| {
-            let mut batch = reading(input);
-            let (blob, file) = w.archive.prepare_blob(&SOURCE_RECORD).unwrap();
-            batch.new_blob = Some(blob);
-            crate::staging::PreparedBatch {
-                batch,
-                files: file.into_iter().collect(),
-            }
+            let batch = reading(input);
+            let file = w.archive.prepare_bytes(SOURCE_RECORD.as_slice()).unwrap();
+            crate::staging::PreparedBatch::new(batch, vec![file])
         })
         .collect();
     let before = record();
@@ -204,12 +200,8 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         );
         let mut bytes = part.clone();
         bytes.parse.clear();
-        let (blob, file) = w.archive.prepare_blob(&SOURCE_RECORD).unwrap();
-        bytes.new_blob = Some(blob);
-        originals.push(crate::staging::PreparedBatch {
-            batch: bytes,
-            files: file.into_iter().collect(),
-        });
+        let file = w.archive.prepare_bytes(SOURCE_RECORD.as_slice()).unwrap();
+        originals.push(crate::staging::PreparedBatch::new(bytes, vec![file]));
         part.change = Change::Reparse { chain: 1 };
         part.observation = None;
         parts.push(part);

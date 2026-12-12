@@ -1634,10 +1634,7 @@ fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
                 batches
                     .iter()
                     .cloned()
-                    .map(|batch| PreparedBatch {
-                        batch,
-                        files: Vec::new(),
-                    })
+                    .map(|batch| PreparedBatch::new(batch, Vec::new()))
                     .collect(),
             )
             .unwrap()
@@ -1759,10 +1756,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
 
     let group = [first, rejected, last]
         .into_iter()
-        .map(|batch| crate::staging::PreparedBatch {
-            batch,
-            files: Vec::new(),
-        })
+        .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
         .collect();
     // The joined write rolls back. The writer retries each file inside
     // one transaction, with the middle savepoint failing after its writes.

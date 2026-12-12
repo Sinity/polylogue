@@ -119,10 +119,7 @@ fn write_test_rows_as_a_unit(
 
 /// Wait for admission without forcing the outer transaction to commit.
 fn admit_unit(writer: &Writer, batch: Batch) -> Result<()> {
-    let item = crate::staging::PreparedBatch {
-        batch,
-        files: Vec::new(),
-    };
+    let item = crate::staging::PreparedBatch::new(batch, Vec::new());
     let answers = writer
         .enqueue_group(vec![item], Waits::Nobody)?
         .recv()
@@ -192,19 +189,16 @@ impl TestArchive {
     /// Capture explicit bytes and their parsed reading through the production group path.
     fn store_reading(
         &self,
-        mut batch: Batch,
+        batch: Batch,
         bytes: Option<&[u8]>,
     ) -> Result<crate::staging::StoredInput> {
-        let files = if let Some(bytes) = bytes {
-            assert!(batch.new_blob.is_none());
-            let (blob, file) = self.archive.prepare_blob(bytes)?;
-            batch.new_blob = Some(blob);
-            file.into_iter().collect()
-        } else {
-            Vec::new()
-        };
+        let files = bytes
+            .map(|b| self.archive.prepare_bytes(b))
+            .transpose()?
+            .into_iter()
+            .collect();
         self.writer
-            .store_group(vec![crate::staging::PreparedBatch { batch, files }])?
+            .store_group(vec![crate::staging::PreparedBatch::new(batch, files)])?
             .into_iter()
             .next()
             .expect("one source parse")
@@ -891,27 +885,22 @@ fn a_step_whose_counts_do_not_add_up_is_refused_alone() {
 fn revisions_extents_and_parse_state_follow_appends() {
     let w = test_archive();
     let mut b1 = batch("i", Route::Live, 0, vec![], &[]);
-    let (blob1, file1) = w.archive.prepare_blob(b"line one\n").unwrap();
-    b1.new_blob = Some(blob1);
+    let file1 = w.archive.prepare_bytes(b"line one\n".as_slice()).unwrap();
     b1.length = 9;
     b1.parse.first_mut().unwrap().parsed_upto = 9;
     let mut b2 = batch("i", Route::Live, 9, vec![], &[]);
-    let (blob2, file2) = w.archive.prepare_blob(b"line two\npartial").unwrap();
-    b2.new_blob = Some(blob2);
+    let file2 = w
+        .archive
+        .prepare_bytes(b"line two\npartial".as_slice())
+        .unwrap();
     b2.length = 25;
     b2.parse.first_mut().unwrap().parsed_upto = 18;
     b2.parse.first_mut().unwrap().at_end = false;
     let results = w
         .writer
         .store_group(vec![
-            crate::staging::PreparedBatch {
-                batch: b1,
-                files: file1.into_iter().collect(),
-            },
-            crate::staging::PreparedBatch {
-                batch: b2,
-                files: file2.into_iter().collect(),
-            },
+            crate::staging::PreparedBatch::new(b1, vec![file1]),
+            crate::staging::PreparedBatch::new(b2, vec![file2]),
         ])
         .unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -959,18 +948,20 @@ fn revisions_extents_and_parse_state_follow_appends() {
 fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
     let w = test_archive();
     let mut first = batch("i", Route::Live, 0, vec![], &[]);
-    let (first_blob, first_file) = w.archive.prepare_blob(b"line\npartial").unwrap();
-    first.new_blob = Some(first_blob);
+    let first_file = w
+        .archive
+        .prepare_bytes(b"line\npartial".as_slice())
+        .unwrap();
     first.length = 12;
     let parse = first.parse.first_mut().unwrap();
     parse.parsed_upto = 5;
     parse.at_end = true;
     let results = w
         .writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch: first,
-            files: first_file.into_iter().collect(),
-        }])
+        .store_group(vec![crate::staging::PreparedBatch::new(
+            first,
+            vec![first_file],
+        )])
         .unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     w.writer.flush().unwrap();
@@ -985,16 +976,15 @@ fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
     }
 
     let mut append = batch("i", Route::Live, 12, vec![], &[]);
-    let (append_blob, append_file) = w.archive.prepare_blob(b"rest").unwrap();
-    append.new_blob = Some(append_blob);
+    let append_file = w.archive.prepare_bytes(b"rest".as_slice()).unwrap();
     append.length = 16;
     append.parse.clear();
     let results = w
         .writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch: append,
-            files: append_file.into_iter().collect(),
-        }])
+        .store_group(vec![crate::staging::PreparedBatch::new(
+            append,
+            vec![append_file],
+        )])
         .unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     w.writer.flush().unwrap();
@@ -1801,7 +1791,7 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
         ("refused-group-input", "refused", "refused body", b'a'),
         ("accepted-group-input", "accepted", "accepted body", b'b'),
     ] {
-        let mut parse = batch(
+        let parse = batch(
             input,
             Route::Live,
             0,
@@ -1817,12 +1807,8 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
             )],
             &[session],
         );
-        let (blob, file) = w.archive.prepare_blob(&[byte; 100]).unwrap();
-        parse.new_blob = Some(blob);
-        group.push(crate::staging::PreparedBatch {
-            batch: parse,
-            files: file.into_iter().collect(),
-        });
+        let file = w.archive.prepare_bytes([byte; 100].as_slice()).unwrap();
+        group.push(crate::staging::PreparedBatch::new(parse, vec![file]));
     }
     crate::fault::arm(
         "write.input",
