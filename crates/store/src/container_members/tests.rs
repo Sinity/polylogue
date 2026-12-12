@@ -330,9 +330,9 @@ fn incompatible_formats_conflict_inside_one_package_and_after_commit() {
     for prepared in [vec![first(), competing()], vec![competing()]] {
         let outcomes = writer.store_group(prepared).unwrap();
         assert!(
-            outcomes
-                .iter()
-                .all(|outcome| matches!(outcome, Err(crate::StoreError::Conflict(_)))),
+            outcomes.iter().all(|outcome| outcome
+                .as_ref()
+                .is_err_and(|error| error.code() == polylogue_model::Code::Conflict)),
             "{outcomes:?}"
         );
         let accepted = writer.store_group(vec![first()]).unwrap();

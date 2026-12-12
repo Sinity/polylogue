@@ -378,6 +378,8 @@ fn equal_nested_positions_keep_separate_empty_receipts_across_mixed_retry_and_re
     let body = br#"{"conversation_id":"new","mapping":{},"current_node":null}"#;
     std::fs::write(&new, body).unwrap();
     let (mut engine, _lock) = engine(&w, 1024);
+    engine.config.clock =
+        polylogue_model::WallClock::fixed("2026-10-08T10:00:00Z".parse().unwrap());
     let report = engine.import(&[path, extra, new.clone()]).unwrap();
     assert!(report.work.errors.is_empty(), "{report:?}");
     assert!(report.refused.is_empty(), "{report:?}");
@@ -412,6 +414,19 @@ fn a_package_refusal_rolls_back_its_members_while_another_path_commits() {
     let report = engine.import(&[path.clone(), neighbor.clone()]).unwrap();
     assert_eq!(report.imported, [neighbor]);
     assert_eq!(report.work.errors.len(), 3, "{report:?}");
+    assert!(
+        report
+            .work
+            .errors
+            .iter()
+            .all(|error| error.code == polylogue_model::Code::Conflict)
+    );
+    assert_eq!(
+        w.count(&format!(
+            "SELECT count(*) AS n FROM inputs.blob WHERE hash=x'{hash}'"
+        )),
+        1
+    );
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.container"), 0);
