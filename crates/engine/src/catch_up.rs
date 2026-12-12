@@ -24,6 +24,7 @@ use crate::retry::Retries;
 use crate::run::Phases;
 use crate::{EngineError, Report, parser_versions};
 use polylogue_model::Failure;
+use polylogue_store::archive::writer::Position;
 use polylogue_store::read::OrderKey;
 use polylogue_store::{ReadPool, WriterSender};
 use std::cmp::Reverse;
@@ -89,8 +90,10 @@ pub(crate) struct CatchUp {
 }
 
 enum Walk {
-    /// Not begun, or asked for again.
-    Wanted,
+    /// Waiting for the index to reach the archive position when the walk was
+    /// requested. Later captures take the commit path even if they reach the
+    /// index before the walk starts.
+    Wanted(Position),
     Reading {
         /// Chains in existence at this inputs commit are the walk's.
         through: u64,
@@ -109,6 +112,7 @@ impl CatchUp {
         read_memory: u64,
         chunk: u64,
     ) -> Result<Self, EngineError> {
+        let through = writer.archive().committed_position();
         Ok(Self {
             reads: Arc::new(writer.read_pool(1, read_memory)?),
             writer,
@@ -118,7 +122,7 @@ impl CatchUp {
             in_flight: HashSet::new(),
             read_after: HashMap::new(),
             uncommitted: HashSet::new(),
-            walk: Walk::Wanted,
+            walk: Walk::Wanted(through),
             looked_through: 0,
             retries: Retries::default(),
             results: crossbeam_channel::unbounded(),
@@ -134,7 +138,7 @@ impl CatchUp {
     /// Walks every input again: chain states were changed outside the
     /// loop (`dev reparse`, a test's fixture).
     pub(crate) fn walk_again(&mut self) {
-        self.walk = Walk::Wanted;
+        self.walk = Walk::Wanted(self.writer.archive().committed_position());
     }
 
     /// Judges the chains of `inputs` at the next step, whatever the
@@ -173,7 +177,7 @@ impl CatchUp {
         self.ready.is_empty()
             && self.in_flight.is_empty()
             && self.read_after.is_empty()
-            && (matches!(self.walk, Walk::Wanted)
+            && (matches!(self.walk, Walk::Wanted(_))
                 || self.looked_through >= self.writer.archive().committed_position().inputs)
     }
 
@@ -194,7 +198,7 @@ impl CatchUp {
     /// may still be pending: not looked at yet, read as pending or being
     /// parsed.
     pub(crate) fn behind(&self, inputs: &HashSet<String>, position: u64) -> bool {
-        matches!(self.walk, Walk::Wanted)
+        matches!(self.walk, Walk::Wanted(_))
             || self.looked_through < position
             || inputs
                 .iter()
@@ -285,21 +289,19 @@ impl CatchUp {
         Ok(())
     }
 
-    /// Starts the walk once the index has taken in the archive's commits:
-    /// the order it walks in is the index's.
+    /// Starts the walk once the index has taken in the commits through its
+    /// cutoff: the order it walks in is the index's.
     fn begin_walk(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if !matches!(self.walk, Walk::Wanted) {
+        let Walk::Wanted(through) = self.walk else {
             return Ok(());
-        }
-        let committed = self.writer.archive().committed_position();
-        if !self.writer.followed_position().index_covers(&committed) {
+        };
+        if !self.writer.followed_position().index_covers(&through) {
             return Ok(());
         }
         // Export associations come from stored observations and sidecars:
         // the index has them before it parses a message that names one.
         crate::import::assets::refresh(&self.reads, &self.writer, &self.blobs, &mut report.errors)?;
-        let reader = self.reads.reader()?;
-        let through = reader.projected_archive_position()?.inputs;
+        let through = through.inputs;
         self.looked_through = self.looked_through.max(through);
         self.walk = Walk::Reading {
             through,
@@ -323,7 +325,7 @@ impl CatchUp {
     /// The inputs the archive committed since the last look, once the
     /// index has taken those commits in.
     fn read_committed(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if matches!(self.walk, Walk::Wanted) {
+        if matches!(self.walk, Walk::Wanted(_)) {
             return Ok(());
         }
         let committed = self.taken_in();
@@ -581,3 +583,6 @@ impl CatchUp {
         self.ready.insert(place(&chain), chain);
     }
 }
+
+#[cfg(all(test, feature = "faults"))]
+mod tests;
