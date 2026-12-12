@@ -140,9 +140,6 @@ fn count(w: &TestArchive, sql: &str) -> Json {
 fn replacing(w: &TestArchive, chain: i64, mut reading: Batch) -> isize {
     reading.change = Change::Reparse { chain };
     reading.observation = None;
-    for step in &mut reading.parse {
-        step.prepare();
-    }
     // The work an earlier write left the writer (its summaries' and search
     // entries' writes, which follow its commit) is done before the window,
     // and this replacement's is done inside it, so each window holds the

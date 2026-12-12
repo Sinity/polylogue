@@ -202,7 +202,6 @@ fn late_parse_cannot_move_reading_backward_after_live_append() {
         true,
     );
     stale_part.parse_version = origin.parse_version();
-    stale_part.prepare();
     let stale_batch = polylogue_store::Batch {
         input: input_key.clone(),
         change: polylogue_store::Change::Reparse { chain },

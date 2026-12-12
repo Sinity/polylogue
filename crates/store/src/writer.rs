@@ -50,7 +50,6 @@ pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
 mod log_copy;
-mod message_rows;
 pub(crate) mod parses;
 mod recompute;
 mod record;
@@ -58,8 +57,8 @@ pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub(crate) mod statements;
+pub(crate) use batch::{EventFacts, MessageFacts, PreparedPart};
 pub use chain::Replacement;
-pub use message_rows::MessageRows;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
@@ -67,12 +66,13 @@ pub(crate) use record::{content_decoded, folded, records_summary};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
-use crate::encoding::{PreparedDocument, PreparedMessage, block_text, unpack_block};
+use crate::encoding::{PreparedDocument, PreparedMessage, block_text};
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
     ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
     InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome, Receipt, WriteReport,
 };
+use capture::ParsedBatch;
 pub use capture::Waits;
 use search::*;
 
@@ -349,6 +349,32 @@ fn attach_archive(conn: &Connection, archive: &Archive) -> Result<()> {
             crate::source::ArchiveSchema::Authored,
         ],
     )
+}
+
+fn wait_for_commit(
+    commits: &crate::archive::writer::ArchiveCommitReader,
+    follow: &crate::completion::CommitSubscription,
+    stop: &crate::cancellation::Cancellation,
+    required: Position,
+) -> Result<()> {
+    if !commits.position().index_covers(&required) {
+        let wake = follow.wake_handle();
+        let _cancel = stop.on_cancel(move || {
+            let _ = wake.try_send(());
+        });
+        while !commits.position().index_covers(&required) {
+            stop.check()?;
+            if let Some(failure) = crate::storage_failure::recorded() {
+                return Err(StoreError::StorageFailed(failure));
+            }
+            if follow.recv_timeout(crate::archive::BUSY_TIMEOUT).is_err()
+                && !commits.position().index_covers(&required)
+            {
+                return Err(StoreError::WriterGone);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A read connection to the archive files the index follows.
@@ -2019,26 +2045,7 @@ impl IndexWriterThread {
     fn consult(&self, tx: &Connection, source: &Connection, schema: ArchiveSchema) -> Result<u64> {
         let head = crate::source::commit_number(source, schema)?;
         let required = Position::default().with(schema, head);
-        if !self.archive_commits.position().index_covers(&required) {
-            let wake = self.follow.wake_handle();
-            let _cancel = self.stop.on_cancel(move || {
-                let _ = wake.try_send(());
-            });
-            while !self.archive_commits.position().index_covers(&required) {
-                self.stop.check()?;
-                if let Some(failure) = crate::storage_failure::recorded() {
-                    return Err(StoreError::StorageFailed(failure));
-                }
-                if self
-                    .follow
-                    .recv_timeout(crate::archive::BUSY_TIMEOUT)
-                    .is_err()
-                    && !self.archive_commits.position().index_covers(&required)
-                {
-                    return Err(StoreError::WriterGone);
-                }
-            }
-        }
+        wait_for_commit(&self.archive_commits, &self.follow, &self.stop, required)?;
         crate::archive::commit_identity::advance(tx, source, schema, head)?;
         Ok(head)
     }
@@ -2416,7 +2423,7 @@ impl IndexWriterThread {
             let atomic = parsed.atomic;
             let held = parsed.held;
             let reply = std::mem::replace(&mut parsed.reply, capture::Reply::Nobody);
-            let inputs: Vec<String> = batches.iter().map(|b| b.input.id.clone()).collect();
+            let inputs: Vec<String> = batches.iter().map(|b| b.source.input.id.clone()).collect();
             // A part that stops before the end of its input's stored
             // bytes: the input's next part is parsed from the state this
             // one commits.
@@ -2509,7 +2516,7 @@ impl IndexWriterThread {
     /// committed (none for a batch whose steps were all applied before).
     fn write<'a>(
         &mut self,
-        batches: impl Iterator<Item = (&'a Batch, bool, Option<&'a ParseCheckpoint>)> + Clone,
+        batches: impl Iterator<Item = (&'a ParsedBatch, bool, Option<&'a ParseCheckpoint>)> + Clone,
         replay: bool,
     ) -> Result<Vec<Option<ParseCommitted>>> {
         let cancellable = replay && batches.clone().all(|(b, _, _)| cancellable_catch_up(b));
@@ -2529,31 +2536,37 @@ impl IndexWriterThread {
 
     fn write_uninterrupted<'a>(
         &mut self,
-        batches: impl Iterator<Item = (&'a Batch, bool, Option<&'a ParseCheckpoint>)> + Clone,
+        batches: impl Iterator<Item = (&'a ParsedBatch, bool, Option<&'a ParseCheckpoint>)> + Clone,
     ) -> Result<Vec<Option<ParseCommitted>>> {
         let settling = Settling::of(batches.clone().map(|(b, held, _)| (b, held)));
         let mut chains = Vec::new();
         for (b, _, checkpoint) in batches.clone() {
-            if crate::container_members::container_of(b).is_some() {
+            if crate::container_members::container_of(&b.source).is_some() {
                 return Err(StoreError::Invalid(
                     "a container member is stored with its container's group".into(),
                 ));
             }
-            crate::fault::check("write.input", &b.input.id)?;
-            if !matches!(b.change, Change::Reparse { .. })
-                || b.new_blob.is_some()
-                || b.observation.is_some()
+            crate::fault::check("write.input", &b.source.input.id)?;
+            if !matches!(b.source.change, Change::Reparse { .. })
+                || b.source.new_blob.is_some()
+                || b.source.observation.is_some()
             {
                 return Err(StoreError::internal(
                     "the index writer takes parsed rows of bytes the archive has committed",
                 ));
             }
-            if let (Some(checkpoint), Change::Reparse { chain }) = (checkpoint, &b.change) {
-                for step in &b.parse {
-                    checkpoint.check(self, &b.input, *chain, b.length, &step.parse_version)?;
+            if let (Some(checkpoint), Change::Reparse { chain }) = (checkpoint, &b.source.change) {
+                for step in &b.parts {
+                    checkpoint.check(
+                        self,
+                        &b.source.input,
+                        *chain,
+                        b.source.length,
+                        &step.parse_version,
+                    )?;
                 }
             }
-            chains.push(stored_parse_chain(&self.archive_reads, b)?);
+            chains.push(stored_parse_chain(&self.archive_reads, &b.source)?);
         }
         let indexed = batches
             .clone()
@@ -2562,12 +2575,12 @@ impl IndexWriterThread {
         let steps = indexed
             .iter()
             .zip(&chains)
-            .flat_map(|(b, chain)| b.parse.iter().map(move |step| (b, *chain, step)));
+            .flat_map(|(b, chain)| b.parts.iter().map(move |step| (b, *chain, step)));
         let mut has_step = false;
         let mut all_applied = true;
         for (b, chain, step) in steps {
             has_step = true;
-            if !self.export_applied(&b.input.id, chain, b.length, step)? {
+            if !self.export_applied(&b.source.input.id, chain, b.source.length, step)? {
                 all_applied = false;
                 break;
             }
@@ -2581,13 +2594,10 @@ impl IndexWriterThread {
             }
             return Ok(indexed.iter().map(|_| None).collect());
         }
-        let inputs: Vec<&str> = indexed.iter().map(|b| b.input.id.as_str()).collect();
+        let inputs: Vec<&str> = indexed.iter().map(|b| b.source.input.id.as_str()).collect();
         let mut reports = Vec::with_capacity(indexed.len());
-        let messages = self.commit_parse_rows(
-            &inputs,
-            None,
-            settling,
-            |tx, archive, changes, prices, touched| {
+        let messages =
+            self.commit_parse_rows(&inputs, None, settling, |tx, archive, changes, touched| {
                 for ((b, _, checkpoint), chain) in batches.zip(&chains) {
                     if let Some(checkpoint) = checkpoint {
                         checkpoint.check_source(archive)?;
@@ -2595,18 +2605,18 @@ impl IndexWriterThread {
                         // have replaced the checkpoint since preflight.
                         checkpoint.check_state(tx)?;
                     }
-                    changes.observed(activity_time(tx, archive, &b.input.id)?);
+                    changes.observed(activity_time(tx, archive, &b.source.input.id)?);
                     let mut report = None;
-                    for p in &b.parse {
+                    for p in &b.parts {
                         let source_commit = crate::source::parse_commit(
                             archive,
-                            &b.input.id,
+                            &b.source.input.id,
                             *chain,
                             p.parsed_upto,
                         )?;
                         let state = rows::write_append(
                             tx,
-                            b,
+                            &b.source,
                             p,
                             rows::AppendWrite {
                                 chain: *chain,
@@ -2614,14 +2624,13 @@ impl IndexWriterThread {
                                 inputs: archive,
                                 mode: rows::AppendMode::Step,
                                 changes,
-                                prices,
                             },
                             touched,
                         )?;
                         report = Some(ParseCommitted::of(
                             &state,
                             report.map_or(0, |r: ParseCommitted| r.messages)
-                                + p.output.messages.len() as u64,
+                                + p.rows.messages.len() as u64,
                         ));
                     }
                     if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
@@ -2630,8 +2639,7 @@ impl IndexWriterThread {
                     reports.push(report);
                 }
                 Ok(())
-            },
-        )?;
+            })?;
         if let Some(batch) = &mut self.batch {
             batch.after.parse_batches += indexed.len() as u64;
             batch.after.messages += messages;
@@ -2650,7 +2658,7 @@ impl IndexWriterThread {
         input: &str,
         chain: i64,
         length: u64,
-        step: &ParsePart,
+        step: &PreparedPart,
     ) -> Result<bool> {
         Ok(step.delivery.is_some()
             && crate::wire_shapes::admit(&self.index, input, chain, length, step)?.is_none())
@@ -2669,7 +2677,6 @@ impl IndexWriterThread {
             &Connection,
             &Connection,
             &crate::change_summary::ChangeSummary,
-            &crate::archive::Prices,
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<u64> {
@@ -2719,7 +2726,6 @@ impl IndexWriterThread {
             &Connection,
             &Connection,
             &crate::change_summary::ChangeSummary,
-            &crate::archive::Prices,
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<(u64, std::time::Duration)> {
@@ -2745,16 +2751,7 @@ impl IndexWriterThread {
             settling,
             ..Default::default()
         };
-        let parsed_rows = write(
-            &tx,
-            &archive,
-            &unit.changes,
-            &self.location.state.prices,
-            &mut unit.names,
-        );
-        meter.messages.inserted_messages = unit.names.inserted;
-        meter.messages.written_messages = unit.names.inserted;
-        parsed_rows?;
+        write(&tx, &archive, &unit.changes, &mut unit.names)?;
         archive.commit()?;
         unit.admit(&tx)?;
         crate::fault::check("write.index_commit", "")?;
@@ -2807,11 +2804,11 @@ pub(super) struct Settling {
 }
 
 impl Settling {
-    fn of<'a>(batches: impl Iterator<Item = (&'a Batch, bool)>) -> Self {
+    fn of<'a>(batches: impl Iterator<Item = (&'a ParsedBatch, bool)>) -> Self {
         let mut settling = Self::default();
         for (b, held) in batches {
             let complete = b
-                .parse
+                .parts
                 .last()
                 .is_none_or(|step| step.at_end || step.failure.is_some());
             let into = if held {
@@ -2821,19 +2818,19 @@ impl Settling {
             } else {
                 &mut settling.waiting
             };
-            for step in &b.parse {
-                into.extend(step.output.sessions.iter().map(|s| s.id.to_string()));
+            for step in &b.parts {
+                into.extend(step.rows.sessions.iter().map(|s| s.id.to_string()));
                 into.extend(
-                    step.output
+                    step.rows
                         .messages
                         .iter()
-                        .map(|row| row.session().to_string()),
+                        .map(|(row, _)| row.session().to_string()),
                 );
                 into.extend(
-                    step.output
+                    step.rows
                         .events
                         .iter()
-                        .filter_map(|row| row.event.session.as_ref())
+                        .filter_map(|(row, _)| row.session.as_ref())
                         .map(ToString::to_string),
                 );
             }
@@ -2906,23 +2903,23 @@ fn activity_time(index: &Connection, inputs: &Connection, input: &str) -> Result
 }
 
 /// The input bytes a batch was parsed from (or stored, when unparsed).
-fn input_bytes(b: &Batch) -> u64 {
-    match (b.parse.first(), b.parse.last()) {
+fn input_bytes(b: &ParsedBatch) -> u64 {
+    match (b.parts.first(), b.parts.last()) {
         (Some(first), Some(last)) => last.parsed_upto.saturating_sub(first.start),
-        _ => b.new_blob.as_ref().map_or(0, |p| p.size),
+        _ => b.source.new_blob.as_ref().map_or(0, |p| p.size),
     }
 }
 
-fn weight(b: &Batch) -> usize {
-    1 + b.parse.iter().map(part_weight).sum::<usize>()
+fn weight(b: &ParsedBatch) -> usize {
+    1 + b.parts.iter().map(part_weight).sum::<usize>()
 }
 
-fn part_weight(part: &ParsePart) -> usize {
-    part.output.messages.len()
-        + part.output.documents.len()
-        + part.output.events.len()
-        + part.output.links.len()
-        + part.output.copies.len()
+fn part_weight(part: &PreparedPart) -> usize {
+    part.rows.messages.len()
+        + part.rows.documents.len()
+        + part.rows.events.len()
+        + part.rows.links.len()
+        + part.rows.copies.len()
 }
 
 #[cfg(test)]
@@ -2940,48 +2937,8 @@ fn caught_up_input(batch: &Batch) -> bool {
 /// takes parses stored bytes ([`IndexWriterThread::write_uninterrupted`] refuses any
 /// other); failure records still commit so a stop never erases their
 /// diagnosis.
-fn cancellable_catch_up(batch: &Batch) -> bool {
-    batch.parse.iter().all(|step| step.failure.is_none())
-}
-
-/// Packs each step's rows, settles its attachment references and computes
-/// its message rows ([`message_rows`]) on the sending thread, before the writer takes the
-/// batches: references name only bytes the archive holds
-/// (`writer/attachments.rs`).
-fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<Option<Connection>> {
-    if batches.iter().all(|batch| batch.parse.is_empty()) {
-        return Ok(None);
-    }
-    for batch in batches.iter_mut() {
-        for step in &mut batch.parse {
-            step.prepare();
-            step.input_events().check(&batch.input.id)?;
-        }
-    }
-    let archive = open_archive_reads(&writer.location)?;
-    let pending: HashMap<_, _> = batches
-        .iter()
-        .flat_map(|batch| batch.new_blob.iter().chain(&batch.blobs))
-        .flat_map(crate::NewBlob::parts)
-        .map(|blob| (blob.hash, blob.size))
-        .collect();
-    for batch in batches.iter_mut() {
-        attachments::normalize(batch, &archive, &pending)?;
-    }
-    // The rows of each part's messages as their own statements show them
-    // are computed here, off the writer, which only inserts them.
-    crate::timing::time(crate::timing::TimedStage::Compose, || {
-        for batch in batches.iter_mut() {
-            if let Err(error) = message_rows::prepare(batch, &writer.location.state.prices) {
-                crate::log!(
-                    warning,
-                    "input {}: message rows left to the writer to compute: {error}",
-                    batch.input.id
-                );
-            }
-        }
-    });
-    Ok(Some(archive))
+fn cancellable_catch_up(batch: &ParsedBatch) -> bool {
+    batch.parts.iter().all(|step| step.failure.is_none())
 }
 
 /// How long what archive commits handed over waits for a batch whose

@@ -138,27 +138,14 @@ fn event_id(conn: &rusqlite::Connection) -> String {
         .unwrap()
 }
 
-/// The rows a primary producer takes from a prepared step are whole: what
-/// the index leaves in the stored bytes is still in them.
+/// The paired descriptors refer to the original record. The reader above
+/// proves that both values are restored from the archived bytes.
 #[test]
-fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
+fn prepared_bodies_hold_record_markers_for_message_and_event_values() {
     let w = test_archive();
     let mut batch = stored_batch(&w).into_batch();
-    let step = &mut batch.parse[0];
-    let history = step.output.events[0].event.data.clone();
-    step.prepare();
-    let output = step.complete_output().unwrap();
-    assert_eq!(
-        output.messages[0].message.blocks,
-        [Block::Thinking {
-            text: None,
-            signature: Some(SIGNATURE.into()),
-            redacted: true,
-        }]
-    );
-    assert_eq!(output.events[0].event.data, history);
-    // The prepared content holds the places instead.
-    let stored = step.prepared.message_value(0).unwrap();
+    let part = batch.parse.remove(0).prepare(|_| Ok(None)).unwrap();
+    let stored = part.rows.message_value(0).unwrap();
     let Block::Thinking {
         signature: Some(signature),
         ..
@@ -167,14 +154,10 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
         panic!("{:?}", stored.blocks);
     };
     assert!(crate::content::stored_at(signature).is_some());
-    assert!(
-        crate::content::stored_at(
-            step.prepared.event_data(0).unwrap()["replacement_history"]
-                .as_str()
-                .unwrap()
-        )
-        .is_some()
-    );
+    let packed = &part.rows.events[0].1;
+    let bytes = part.rows.content.read(packed.content).unwrap();
+    let data: Json = crate::encoding::read_json(&bytes[packed.fields_length as usize..]).unwrap();
+    assert!(crate::content::stored_at(data["replacement_history"].as_str().unwrap()).is_some());
 }
 
 /// A message whose value's record cannot be read still reads, with the

@@ -73,7 +73,6 @@ fn a_part_refused_at_the_daemons_start_leaves_nothing_failing() {
     let mut part =
         polylogue_store::ParsePart::new(step.output, step.counts, first.len() as u64..full, true);
     part.parse_version = origin.parse_version();
-    part.prepare();
     writer
         .send(polylogue_store::Batch {
             input: polylogue_store::InputKey {

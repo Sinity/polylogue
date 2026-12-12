@@ -77,83 +77,60 @@ fn version_hash_ignores_nested_json_member_order() {
         serde_json::to_vec(&second).unwrap(),
         "this probe must run with preserve_order; sorted maps cannot discriminate"
     );
-    let mut counts = Vec::new();
-    for prepared in [false, true] {
-        let w = test_archive();
-        for (input, rank, message) in [
-            ("first", Route::Live, first.clone()),
-            ("second", Route::Capture, second.clone()),
-        ] {
-            let mut b = batch(input, rank, 0, vec![row(1, message)], &["hash-order"]);
-            if prepared {
-                b.parse[0].prepare();
-            }
-            w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-        }
-        let report = w.writer.flush().unwrap();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        let pool = ReadPool::open(&w.archive).unwrap();
-        let reader = pool.reader().unwrap();
-        assert_eq!(
-            reader
-                .messages(&sid("hash-order"), false)
-                .unwrap()
-                .as_slice(),
-            std::slice::from_ref(&first)
-        );
-        let rows = reader
-            .query(
-                "SELECT count(*) AS sources, count(DISTINCT hash) AS n FROM message_parse",
-                &[],
-            )
-            .unwrap();
-        assert_eq!(rows[0]["sources"], 2, "both source associations survive");
-        let count = rows[0]["n"].as_u64().unwrap();
-        let hashes = reader
-            .query(
-                "SELECT hex(s.hash) AS hash FROM message_parse s ORDER BY input_pk",
-                &[],
-            )
-            .unwrap();
-        println!("prepared={prepared}: hashes={count}, {hashes:?}");
-        counts.push((prepared, count));
+    let w = test_archive();
+    for (input, rank, message) in [
+        ("first", Route::Live, first.clone()),
+        ("second", Route::Capture, second.clone()),
+    ] {
+        let b = batch(input, rank, 0, vec![row(1, message)], &["hash-order"]);
+        w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
     }
-    assert!(
-        counts.iter().all(|(_, count)| *count == 1),
-        "equal message values require one hash in both paths: {counts:?}"
+    let report = w.writer.flush().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .messages(&sid("hash-order"), false)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&first)
     );
+    let rows = reader
+        .query(
+            "SELECT count(*) AS sources, count(DISTINCT hash) AS n FROM message_parse",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows[0]["sources"], 2, "both source associations survive");
+    assert_eq!(rows[0]["n"], 1, "equal message values require one hash");
 }
 
 #[test]
 fn distinct_structured_values_remain_inspectable_versions() {
-    for prepared in [false, true] {
-        let first = structured_message(false);
-        let mut different = first.clone();
-        if let Some(Block::Other { data, .. }) = different.blocks.last_mut() {
-            data["array"].as_array_mut().unwrap().reverse();
-        }
-        assert_ne!(first, different);
-        let w = test_archive();
-        for (input, rank, message) in [
-            ("first", Route::Live, first.clone()),
-            ("different", Route::Capture, different.clone()),
-        ] {
-            let mut b = batch(input, rank, 0, vec![row(1, message)], &["hash-order"]);
-            if prepared {
-                b.parse[0].prepare();
-            }
-            w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
-        }
-        assert!(w.writer.flush().unwrap().errors.is_empty());
-        let pool = ReadPool::open(&w.archive).unwrap();
-        let reader = pool.reader().unwrap();
-        assert_eq!(
-            reader
-                .query("SELECT count(DISTINCT hash) AS n FROM message_parse", &[])
-                .unwrap()[0]["n"],
-            2
-        );
+    let first = structured_message(false);
+    let mut different = first.clone();
+    if let Some(Block::Other { data, .. }) = different.blocks.last_mut() {
+        data["array"].as_array_mut().unwrap().reverse();
     }
+    assert_ne!(first, different);
+    let w = test_archive();
+    for (input, rank, message) in [
+        ("first", Route::Live, first.clone()),
+        ("different", Route::Capture, different.clone()),
+    ] {
+        let b = batch(input, rank, 0, vec![row(1, message)], &["hash-order"]);
+        w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+    }
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .query("SELECT count(DISTINCT hash) AS n FROM message_parse", &[])
+            .unwrap()[0]["n"],
+        2
+    );
 }
 
 #[test]
@@ -177,14 +154,13 @@ fn identical_complete_observations_share_content_without_sharing_source_coordina
         "independent record",
         None,
     );
-    let mut second = batch(
+    let second = batch(
         "second",
         Route::Capture,
         0,
         vec![row(1, earlier), row(2, message)],
         &["hash-order"],
     );
-    second.parse[0].prepare();
     w.store_reading(second, Some(&SOURCE_RECORD)).unwrap();
     w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -240,7 +216,7 @@ fn replacing_a_parse_preserves_equal_values_and_updates_their_source_positions()
         &["hash-order"],
     );
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut after.parse[0]).unwrap();
+    replacement.push(after.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(after.input, stored.chain, after.length, replacement)
         .unwrap();

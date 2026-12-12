@@ -34,7 +34,6 @@ fn selected(message: &Message, ordinals: &[u64]) -> (Message, ShownBlocks) {
 fn projected_batch(input: &str, message: Message, block_selection: ShownBlocks) -> Batch {
     let mut batch = batch(input, Route::Live, 0, vec![row(0, message)], &["s"]);
     batch.parse[0].output.messages[0].attributes.block_selection = Some(block_selection);
-    batch.parse[0].prepare();
     batch
 }
 
@@ -268,7 +267,6 @@ fn sparse_parts_at_later_records_of_one_input_still_union() {
     );
     input.parse[0].output.messages[0].attributes.block_selection = Some(first.1);
     input.parse[0].output.messages[1].attributes.block_selection = Some(second.1);
-    input.parse[0].prepare();
     write(&w, input);
     assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
 }

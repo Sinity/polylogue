@@ -53,7 +53,7 @@ impl Settles {
         for n in 0..(count + 1) * files {
             let name = format!("text-{n}");
             w.store_reading(
-                doc_batch(&name, document(&name, &format!("walrus {n}"), 1), true),
+                doc_batch(&name, document(&name, &format!("walrus {n}"), 1)),
                 Some(&SOURCE_RECORD),
             )
             .unwrap();
@@ -496,7 +496,7 @@ fn a_removed_text_loses_its_entry_when_a_settle_is_answered_at_its_commit() {
 
 /// Prepares one catch-up group of one document input for the real writer.
 fn catch_up_group(w: &TestArchive, name: &str) -> Vec<crate::staging::PreparedBatch> {
-    let b = doc_batch(name, document(name, &format!("narwhal {name}"), 1), true);
+    let b = doc_batch(name, document(name, &format!("narwhal {name}"), 1));
     let bytes: Vec<u8> = name.bytes().cycle().take(100).collect();
     let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
 
@@ -551,7 +551,7 @@ fn a_settle_inside_an_open_batch_waits_for_commit_including_no_op() {
     let sender = w.writer.sender();
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
     w.store_reading(
-        doc_batch("seed", document("seed", "beluga", 1), true),
+        doc_batch("seed", document("seed", "beluga", 1)),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -654,7 +654,7 @@ fn a_rolled_back_batch_fails_owed_settles_including_no_op_and_leaves_pending() {
     let sender = w.writer.sender();
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
     w.store_reading(
-        doc_batch("seed-rb", document("seed-rb", "manatee", 1), true),
+        doc_batch("seed-rb", document("seed-rb", "manatee", 1)),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -726,7 +726,7 @@ fn a_fence_commits_an_open_batch_holding_its_settle_while_catch_up_runs() {
     let sender = w.writer.sender();
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
     w.store_reading(
-        doc_batch("fenced", document("fenced", "orca", 1), true),
+        doc_batch("fenced", document("fenced", "orca", 1)),
         Some(&SOURCE_RECORD),
     )
     .unwrap();
@@ -789,7 +789,7 @@ fn stopping_the_writer_answers_owed_settles_according_to_commit_without_deadlock
         let sender = w.writer.sender();
         fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
         w.store_reading(
-            doc_batch("stop-doc", document("stop-doc", "dugong", 1), true),
+            doc_batch("stop-doc", document("stop-doc", "dugong", 1)),
             Some(&SOURCE_RECORD),
         )
         .unwrap();

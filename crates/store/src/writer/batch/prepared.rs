@@ -1,65 +1,150 @@
 use super::*;
+use crate::encoding::PreparedEvent;
+use polylogue_model::{
+    Alias, BackgroundUpdate, CopyObservation, DocumentId, FinishState, IdKind, MessageAttributes,
+    MessageId, RepoLookup, Route,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// Packed rows stay with their original message and are committed together,
-/// before the parsed structured payloads are dropped.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Only the intact callback can become a prepared part. Its controls stay
+/// immutable through both the queue and the private replacement spool.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PreparedPart {
+    control: PartControl,
+    pub(crate) rows: PreparedRows,
+}
+
+impl std::ops::Deref for PreparedPart {
+    type Target = PartControl;
+    fn deref(&self) -> &PartControl {
+        &self.control
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PreparedRows {
-    pub(crate) messages: Vec<PreparedMessage>,
-    pub(in crate::writer) documents: Vec<PreparedDocument>,
-    pub(in crate::writer) texts: crate::text_rows::PreparedTexts,
-    pub(in crate::writer) events: Vec<crate::encoding::PreparedEvent>,
-    /// The groups holding the messages' and events' content.
-    pub(in crate::writer) content: crate::content::Groups,
-    pub(in crate::writer) released: bool,
+    pub sessions: Vec<Session>,
+    pub messages: Vec<(MessageFacts, PreparedMessage)>,
+    pub documents: Vec<(DocumentFacts, PreparedDocument)>,
+    pub events: Vec<(EventFacts, PreparedEvent)>,
+    pub links: Vec<Link>,
+    pub aliases: Vec<Alias>,
+    pub copies: Vec<CopyObservation>,
+    pub background: Vec<BackgroundUpdate>,
+    pub repo_lookups: Vec<RepoLookup>,
+    pub attachment_faults: BTreeMap<String, u64>,
+    // Already compressed. The spool writes each frame once, outside JSON.
+    #[serde(skip)]
+    pub texts: crate::text_rows::PreparedTexts,
+    #[serde(skip)]
+    pub content: crate::content::Groups,
 }
 
-impl PreparedRows {
-    /// Prepares message `index` again from `message`, in a group after the
-    /// step's others.
-    pub(in crate::writer) fn repack_message(
-        &mut self,
-        index: usize,
-        message: &mut Message,
-        stored: &[polylogue_model::StoredField],
-    ) -> Result<()> {
-        let mut packer = crate::content::Packer::continuing(std::mem::take(&mut self.content));
-        let prepared = PreparedMessage::new(message, stored, &mut packer);
-        self.content = packer.finish()?;
-        self.messages[index] = prepared?;
-        Ok(())
-    }
-
-    /// A prepared message's content read back, its texts still moved out.
-    pub(in crate::writer) fn message_value(&self, index: usize) -> Result<Message> {
-        let prepared = self
-            .messages
-            .get(index)
-            .ok_or_else(|| StoreError::Invalid("no such prepared message".into()))?;
-        let bytes = self.content.read(prepared.content)?;
-        Ok(crate::encoding::read_message_content(&bytes, true)?.0)
-    }
-
-    /// A prepared event's data.
-    pub(in crate::writer) fn event_data(&self, index: usize) -> Result<Json> {
-        let prepared = self
-            .events
-            .get(index)
-            .ok_or_else(|| StoreError::Invalid("no such prepared event".into()))?;
-        let bytes = self.content.read(prepared.content)?;
-        crate::encoding::read_json(&bytes[prepared.fields_length as usize..])
-    }
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct MessageFacts {
+    pub offset: u64,
+    pub end: u64,
+    pub id: MessageId,
+    pub session: SessionId,
+    pub parent: Option<MessageId>,
+    pub at: Option<Timestamp>,
+    pub response: Option<String>,
+    pub id_kind: IdKind,
+    pub content_name: Option<String>,
+    pub attributes: MessageAttributes,
+    page_text: bool,
+    native_finish: FinishState,
+    export_finish: FinishState,
 }
 
-impl PreparedRows {
-    pub(in crate::writer) fn validate(&self, output: &Output) -> Result<()> {
-        crate::writer::fragment::validate(output)?;
-        if !self.released {
-            return Err(StoreError::Invalid("parse rows were not prepared".into()));
+impl MessageFacts {
+    pub fn session(&self) -> &SessionId {
+        self.attributes.owner.as_ref().unwrap_or(&self.session)
+    }
+
+    pub fn route(&self, input: Route) -> Route {
+        if self.page_text {
+            Route::PageText
+        } else {
+            input
         }
-        for row in &output.messages {
-            if let Some(block_selection) = &row.attributes.block_selection {
-                block_selection.validate(row.message.blocks.len())?;
+    }
+
+    pub fn completion(&self, route: Route) -> FinishState {
+        match route {
+            Route::PageText | Route::Export => self.export_finish,
+            _ => self.native_finish,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct DocumentFacts {
+    pub id: DocumentId,
+    pub offset: u64,
+    pub end: u64,
+    pub source_time: Option<Timestamp>,
+    pub source_sequence: Option<u64>,
+    pub source_revision: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct EventFacts {
+    pub session: Option<SessionId>,
+    pub after: Option<MessageId>,
+    pub range: Option<(u64, u64)>,
+    pub kind: String,
+    pub at: Option<Timestamp>,
+    pub imported: Option<polylogue_model::bundle::ImportedEventIdentity>,
+    pub id: Option<String>,
+    pub record_identity: bool,
+}
+
+impl PreparedRows {
+    /// A sparse merge needs the actual selected blocks, including their
+    /// dictionary texts. Stored-field markers stay local to the supplier.
+    pub(in crate::writer) fn message_value(&self, index: usize) -> Result<Message> {
+        let (_, prepared) = &self.messages[index];
+        let bytes = self.content.read(prepared.content)?;
+        let mut message = crate::encoding::read_message_content(&bytes, true)?.0;
+        for (block, hash) in message.blocks.iter_mut().zip(&prepared.texts) {
+            if let Some(hash) = hash {
+                let entry = self
+                    .texts
+                    .get(hash)
+                    .ok_or_else(|| StoreError::internal("a prepared block has no text"))?;
+                let (start, length) = entry.text.place()?;
+                crate::encoding::restore_text(
+                    block,
+                    crate::content::text(&entry.group.body, start, length)?,
+                );
             }
+        }
+        Ok(message)
+    }
+}
+
+impl ParsePart {
+    pub(crate) fn prepare(
+        self,
+        mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
+    ) -> Result<PreparedPart> {
+        self.validate_export()?;
+        self.counts.check()?;
+        let Self { control, output } = self;
+        if control.failure.is_some() && (output != Output::default() || control.resume.is_some()) {
+            return Err(StoreError::internal(
+                "a failed parse cannot carry facts or a completion checkpoint",
+            ));
+        }
+        if !output.blobs.is_empty() {
+            return Err(StoreError::invalid(
+                "decoded bytes must be stored before their chain parse",
+            ));
+        }
+        crate::writer::fragment::validate(&output)?;
+        for row in &output.messages {
             if row
                 .attributes
                 .order
@@ -114,186 +199,121 @@ impl PreparedRows {
                 ));
             }
         }
-        if self.messages.len() != output.messages.len()
-            || self.documents.len() != output.documents.len()
-            || self
-                .documents
-                .iter()
-                .zip(&output.documents)
-                .any(|(p, r)| p.id != r.document.id || p.blocks.len() != r.document.blocks.len())
-            || self.events.len() != output.events.len()
-            || self.messages.iter().zip(&output.messages).any(|(p, r)| {
-                p.id != r.message.id
-                    || p.texts.len() != r.message.blocks.len()
-                    || p.pieces.len() != r.message.blocks.len()
-            })
-        {
-            return Err(StoreError::Invalid(
-                "prepared rows no longer match their parsed records".into(),
-            ));
-        }
-        for (prepared, row) in self.messages.iter().zip(&output.messages) {
-            match &row.attributes.block_selection {
-                Some(block_selection) if block_selection.source_version.0 != prepared.hash => {
-                    return Err(polylogue_model::bundle::BundleError::SourceVersionMismatch.into());
-                }
-                Some(block_selection) if block_selection != &prepared.selection() => {
-                    return Err(polylogue_model::bundle::BundleError::BlockSelectionConflict.into());
-                }
-                None if !prepared.has_all_blocks() => {
-                    return Err(polylogue_model::bundle::BundleError::InvalidBlockSelection.into());
-                }
-                _ => {}
-            }
-        }
-        super::super::hook_fields::validate(output, &self.messages)?;
-        Ok(())
-    }
-}
 
-impl ParsePart {
-    /// Packs complete rows off the writer thread. A second call keeps the
-    /// original hashes and payloads, which parsed values no longer contain.
-    pub fn prepare(&mut self) {
-        if self.prepared.released {
-            return;
-        }
-        let Ok(mut packer) = crate::encoding::RowPacker::new() else {
-            return;
-        };
-        // Messages and events lay their content into the step's groups in
-        // the order the step states them.
-        let mut content = crate::content::Packer::default();
-        let Ok(messages) = self
-            .output
-            .messages
-            .iter_mut()
-            .map(|r| {
-                let stored = &r.attributes.stored_fields;
-                match &r.attributes.block_selection {
-                    Some(block_selection) => PreparedMessage::projected(
-                        &mut r.message,
-                        block_selection,
-                        stored,
-                        &mut content,
-                    ),
-                    None => PreparedMessage::new(&mut r.message, stored, &mut content),
-                }
-            })
-            .collect::<Result<Vec<_>>>()
-        else {
-            return;
-        };
-        let Ok(documents) = self
-            .output
-            .documents
-            .iter()
-            .map(|r| packer.pack_document(&r.document))
-            .collect::<Result<Vec<_>>>()
-        else {
-            return;
-        };
-        let Ok(events) = self
-            .output
-            .events
-            .iter_mut()
-            .map(|row| {
-                crate::encoding::PreparedEvent::new(
-                    &mut row.event,
-                    &row.stored_fields,
-                    &mut content,
-                )
-            })
-            .collect::<Result<Vec<_>>>()
-        else {
-            return;
-        };
-        let Ok(content) = content.finish() else {
-            return;
-        };
-        let Ok(texts) = crate::text_rows::PreparedTexts::pack(
-            self.output
+        let texts = crate::text_rows::PreparedTexts::pack(
+            output
                 .messages
                 .iter()
-                .map(|r| r.message.blocks.as_slice())
-                .chain(
-                    self.output
-                        .documents
-                        .iter()
-                        .map(|r| r.document.blocks.as_slice()),
-                )
-                .flatten()
+                .flat_map(|r| &r.message.blocks)
+                .chain(output.documents.iter().flat_map(|r| &r.document.blocks))
                 .filter_map(block_text),
-        ) else {
-            return;
-        };
-        self.prepared = PreparedRows {
-            messages,
-            documents,
-            texts,
-            events,
-            content,
-            released: true,
-        };
-        for blocks in self
-            .output
-            .messages
-            .iter_mut()
-            .map(|r| r.message.blocks.as_mut_slice())
-            .chain(
-                self.output
-                    .documents
-                    .iter_mut()
-                    .map(|r| r.document.blocks.as_mut_slice()),
-            )
-        {
-            for block in blocks {
-                match block {
-                    Block::ToolCall { input, .. } => *input = Json::Null,
-                    Block::ToolResult { data, .. } => *data = None,
-                    Block::Other { data, .. } => *data = Json::Null,
-                    _ => {}
+        )?;
+        let mut content = crate::content::Packer::default();
+        let mut attachment_faults = BTreeMap::new();
+        let mut messages = Vec::with_capacity(output.messages.len());
+        for mut row in output.messages {
+            let content_name = crate::chain_names::unnumbered_message_id(&row).map(str::to_owned);
+            let stored = &row.attributes.stored_fields;
+            let packed = match &row.attributes.block_selection {
+                Some(selection) => PreparedMessage::projected_with_attachments(
+                    &mut row.message,
+                    selection,
+                    stored,
+                    &mut content,
+                    |blocks| attachments::resolve(blocks, &mut available, &mut attachment_faults),
+                )?,
+                None => {
+                    attachments::resolve(
+                        &mut row.message.blocks,
+                        &mut available,
+                        &mut attachment_faults,
+                    )?;
+                    PreparedMessage::new(&mut row.message, stored, &mut content)?
                 }
+            };
+            super::super::hook_fields::validate(&row, &packed)?;
+            let message = row.message;
+            messages.push((
+                MessageFacts {
+                    native_finish: FinishState::of(&message, Route::Live),
+                    export_finish: FinishState::of(&message, Route::Export),
+                    id: message.id,
+                    session: message.session,
+                    parent: message.parent,
+                    at: message.at,
+                    offset: row.offset,
+                    end: row.end,
+                    response: row.response,
+                    id_kind: row.id_kind,
+                    content_name,
+                    attributes: row.attributes,
+                    page_text: row.page_text,
+                },
+                packed,
+            ));
+        }
+        let mut documents = Vec::with_capacity(output.documents.len());
+        if !output.documents.is_empty() {
+            let mut packer = crate::encoding::RowPacker::new()?;
+            for row in output.documents {
+                let mut doc = row.document;
+                attachments::resolve(&mut doc.blocks, &mut available, &mut attachment_faults)?;
+                let packed = packer.pack_document(&doc)?;
+                documents.push((
+                    DocumentFacts {
+                        id: doc.id,
+                        source_time: doc.source_time,
+                        source_revision: doc.source_revision,
+                        source_sequence: doc.source_sequence,
+                        offset: row.offset,
+                        end: row.end,
+                    },
+                    packed,
+                ));
             }
         }
-        for row in &mut self.output.documents {
-            row.document.metadata = Json::Null;
+        let mut events = Vec::with_capacity(output.events.len());
+        for row in output.events {
+            let mut event = row.event;
+            let packed = PreparedEvent::new(&mut event, &row.stored_fields, &mut content)?;
+            events.push((
+                EventFacts {
+                    session: event.session,
+                    after: event.after,
+                    range: event.range,
+                    kind: event.kind,
+                    at: event.at,
+                    id: row.id,
+                    record_identity: row.record_identity,
+                    imported: row.imported,
+                },
+                packed,
+            ));
         }
-        // An event whose data holds a value left in the stored bytes keeps
-        // its data: the index has only the value's place, and a producer of
-        // complete rows needs the value ([`Self::complete_output`]).
-        for row in &mut self.output.events {
-            if row.stored_fields.is_empty() {
-                row.event.data = Json::Null;
-            }
-        }
+        Ok(PreparedPart {
+            control,
+            rows: PreparedRows {
+                sessions: output.sessions,
+                messages,
+                documents,
+                events,
+                links: output.links,
+                copies: output.copies,
+                aliases: output.aliases,
+                background: output.background,
+                repo_lookups: output.repo_lookups,
+                texts,
+                content: content.finish()?,
+                attachment_faults,
+            },
+        })
     }
 }
-impl ParsePart {
-    /// Takes the next part of a chain parsed whole into a sink (a
-    /// replacement or a rebuild worker): its values are complete and its
-    /// decoded bytes already stored; the chain's first part replaces the
-    /// earlier parse. Packs its rows.
-    pub(crate) fn start_chain_part(&mut self, first: bool) -> Result<()> {
-        if self.prepared != PreparedRows::default() {
-            return Err(StoreError::Invalid(
-                "a chain parse needs complete parsed values".into(),
-            ));
-        }
-        if !self.output.blobs.is_empty() {
-            return Err(StoreError::Invalid(
-                "decoded bytes must be stored before their chain parse".into(),
-            ));
-        }
-        self.counts.check()?;
-        self.reset = first;
-        self.prepare();
-        Ok(())
-    }
 
+impl PreparedPart {
     pub(in crate::writer) fn message_position(&self, index: usize) -> Result<Option<i64>> {
         let order =
-            match self.output.messages[index].attributes.order {
+            match self.rows.messages[index].0.attributes.order {
                 Some(order) => Some(order),
                 None => match self.order_from {
                     Some(from) => Some(from.checked_add(index as u64).ok_or_else(|| {
@@ -314,29 +334,6 @@ impl ParsePart {
     }
 }
 
-impl ParsePart {
-    /// Restores complete domain rows from the worker's codecs.
-    pub fn complete_output(&self) -> Result<Output> {
-        self.prepared.validate(&self.output)?;
-        let mut output = self.output.clone();
-        for (index, row) in output.messages.iter_mut().enumerate() {
-            let stored = self.prepared.message_value(index)?;
-            crate::writer::attachments::restore_values(&mut row.message.blocks, &stored.blocks)?;
-        }
-        for (row, prepared) in output.documents.iter_mut().zip(&self.prepared.documents) {
-            let mut blocks = std::mem::take(&mut row.document.blocks);
-            crate::writer::attachments::restore_packed(&mut blocks, prepared)?;
-            row.document = crate::encoding::unpack_json(&prepared.fields)?;
-            row.document.blocks = blocks;
-        }
-        for (index, row) in output.events.iter_mut().enumerate() {
-            if row.stored_fields.is_empty() {
-                row.event.data = self.prepared.event_data(index)?;
-            }
-        }
-        Ok(output)
-    }
-}
 /// Events about their input, not a session, among some parts' events. Such
 /// an event is its input's record: it has the record's byte range and
 /// follows no message.
@@ -368,16 +365,15 @@ impl InputEvents {
     }
 }
 
-impl ParsePart {
+impl PreparedPart {
     /// The events about their input that this part holds. An identity the
     /// source supplies is kept as given and is not counted.
     pub(crate) fn input_events(&self) -> InputEvents {
         let mut found = InputEvents::default();
-        for row in &self.output.events {
-            let event = &row.event;
-            if (event.session.is_some() && !row.record_identity)
-                || row.id.is_some()
-                || row.imported.is_some()
+        for (event, _) in &self.rows.events {
+            if (event.session.is_some() && !event.record_identity)
+                || event.id.is_some()
+                || event.imported.is_some()
             {
                 continue;
             }
@@ -391,15 +387,12 @@ impl ParsePart {
     /// Event identities are derived once from the complete parse. Portable
     /// imports keep the IDs they were given.
     pub fn event_identities(&self, input: &str, chain: i64) -> Result<Vec<String>> {
-        self.prepared.validate(&self.output)?;
         let mut occurrences = std::collections::BTreeMap::<(u64, u64), u64>::new();
-        self.output
+        self.rows
             .events
             .iter()
-            .zip(&self.prepared.events)
-            .map(|(row, packed)| {
-                let event = &row.event;
-                let occurrence = if event.session.is_none() || row.record_identity {
+            .map(|(event, packed)| {
+                let occurrence = if event.session.is_none() || event.record_identity {
                     let next = occurrences
                         .entry(event.range.unwrap_or_default())
                         .or_default();
@@ -413,10 +406,10 @@ impl ParsePart {
                 } else {
                     0
                 };
-                if let Some(id) = &row.id {
+                if let Some(id) = &event.id {
                     return Ok(id.clone());
                 }
-                if let Some(identity) = &row.imported {
+                if let Some(identity) = &event.imported {
                     return Ok(identity.id.clone());
                 }
                 super::super::parses::event_id(
@@ -425,7 +418,7 @@ impl ParsePart {
                     event,
                     &packed.content_id,
                     occurrence,
-                    row.record_identity,
+                    event.record_identity,
                 )
             })
             .collect()

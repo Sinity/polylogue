@@ -2,7 +2,7 @@
 
 use crate::{Result, StoreError};
 use polylogue_model::{
-    BlobHash, Block, Document, DocumentId, Event, Message, MessageId, StoredField, Timestamp,
+    BlobHash, Block, Document, DocumentId, Event, Message, StoredField, Timestamp,
     bundle::ShownBlocks,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -168,11 +168,8 @@ pub(crate) fn read_time(
 /// the piece, without encoding anything again.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedMessage {
-    pub(crate) id: MessageId,
     /// Only a partial source view needs explicit original block ordinals.
     sparse_blocks: Option<SparseBlocks>,
-    #[serde(with = "bytes_as_text")]
-    pub(crate) time: Vec<u8>,
     /// The message's content hash: its version.
     #[serde(with = "bytes_as_text")]
     pub(crate) hash: [u8; 32],
@@ -181,8 +178,6 @@ pub(crate) struct PreparedMessage {
     pub(crate) blocks_hash: Option<[u8; 32]>,
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
-    /// Block offsets in the packed piece, available without decoding it.
-    pub(crate) pieces: Vec<BlockPiece>,
     pub(crate) content: crate::content::PieceLocation,
 }
 
@@ -212,11 +207,24 @@ impl PreparedMessage {
         stored: &[polylogue_model::StoredField],
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
+        Self::projected_with_attachments(message, block_selection, stored, packer, |_| Ok(()))
+    }
+
+    /// The imported version authenticates the supplier's blocks. Local
+    /// availability affects the stored piece only after that proof.
+    pub(crate) fn projected_with_attachments(
+        message: &mut Message,
+        block_selection: &ShownBlocks,
+        stored: &[StoredField],
+        packer: &mut crate::content::Packer,
+        resolve: impl FnOnce(&mut [Block]) -> Result<()>,
+    ) -> Result<Self> {
         block_selection.validate(message.blocks.len())?;
         let complete = block_selection.block_count == message.blocks.len() as u64;
         if complete && message.content_hash()? != block_selection.source_version {
             return Err(polylogue_model::bundle::BundleError::SourceVersionMismatch.into());
         }
+        resolve(&mut message.blocks)?;
         let sparse = (!complete).then(|| SparseBlocks {
             count: block_selection.block_count,
             ordinals: block_selection.block_ordinals.clone(),
@@ -238,16 +246,13 @@ impl PreparedMessage {
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
         let blocks_hash = message.blocks_hash()?.map(|hash| hash.0);
-        let (bytes, pieces) = message_content(message, stored)?;
+        let bytes = message_content(message, stored)?;
         let content = packer.add(&bytes)?;
         Ok(Self {
-            id: message.id.clone(),
-            time: time_bytes(message.at, message.time_accuracy())?,
             hash: hash.0,
             blocks_hash,
             texts: text_hashes(&message.blocks),
             sparse_blocks,
-            pieces,
             content,
         })
     }
@@ -256,16 +261,12 @@ impl PreparedMessage {
         self.sparse_blocks.is_none()
     }
 
-    pub(crate) fn same_layout(&self, other: &Self) -> bool {
-        self.pieces.len() == other.pieces.len() && self.sparse_blocks == other.sparse_blocks
-    }
-
     pub(crate) fn block_index(&self, ordinal: u64) -> Option<usize> {
         match &self.sparse_blocks {
             Some(selection) => selection.ordinals.binary_search(&ordinal).ok(),
             None => usize::try_from(ordinal)
                 .ok()
-                .filter(|&n| n < self.pieces.len()),
+                .filter(|&n| n < self.texts.len()),
         }
     }
 
@@ -273,8 +274,8 @@ impl PreparedMessage {
         let (block_count, block_ordinals) = match &self.sparse_blocks {
             Some(selection) => (selection.count, selection.ordinals.clone()),
             None => (
-                self.pieces.len() as u64,
-                (0..self.pieces.len() as u64).collect(),
+                self.texts.len() as u64,
+                (0..self.texts.len() as u64).collect(),
             ),
         };
         ShownBlocks {
@@ -287,7 +288,7 @@ impl PreparedMessage {
     pub(crate) fn layout(&self) -> ParseLayout {
         match &self.sparse_blocks {
             Some(selection) => ParseLayout::Sparse(selection.count, selection.ordinals.clone()),
-            None => ParseLayout::Complete(self.pieces.len()),
+            None => ParseLayout::Complete(self.texts.len()),
         }
     }
 }
@@ -381,7 +382,7 @@ pub(crate) fn text_hashes(blocks: &[Block]) -> Vec<Option<[u8; 32]>> {
 pub(crate) fn message_content(
     message: &mut Message,
     stored: &[polylogue_model::StoredField],
-) -> Result<(Vec<u8>, Vec<BlockPiece>)> {
+) -> Result<Vec<u8>> {
     let blocks = std::mem::take(&mut message.blocks);
     let header = serde_json::to_vec(&*message);
     message.blocks = blocks;
@@ -407,19 +408,7 @@ pub(crate) fn message_content(
                 .unwrap_or_default(),
         );
     }
-    let (bytes, start) = crate::content::join_parts(&parts);
-    let mut at = start + parts[0].len();
-    let pieces = parts[1..]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[body, value]| {
-            let piece = BlockPiece::new(at, body.len(), value.len());
-            at += body.len() + value.len();
-            piece
-        })
-        .collect();
-    Ok((bytes, pieces))
+    Ok(crate::content::join_parts(&parts).0)
 }
 
 /// Where one block's piece lies in its message's content: its body, then

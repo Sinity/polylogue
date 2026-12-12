@@ -1,13 +1,17 @@
 //! One stored export cursor checks each callback before its parsed rows apply.
 use super::*;
 
-pub(crate) fn is_refusal(step: &ParsePart) -> bool {
+pub(crate) fn is_refusal(step: &PreparedPart) -> bool {
     step.failure
         .as_ref()
         .is_some_and(|failure| failure.kind == polylogue_model::ChainFailureKind::Refused)
 }
 
-pub(super) fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePart) -> Result<bool> {
+pub(super) fn accept(
+    previous: Option<&ChainParse>,
+    length: u64,
+    step: &PreparedPart,
+) -> Result<bool> {
     // A failure carries no records and moves no cursor, so it switches
     // neither an export parse nor a byte-range reading.
     if step.failure.is_some() && !is_refusal(step) {
@@ -21,7 +25,6 @@ pub(super) fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePar
         }
         return Ok(true);
     };
-    step.validate_export()?;
     match delivery.source {
         ExportDeliverySource::Item { end, .. } if end > length => {
             return Err(StoreError::internal(
@@ -45,11 +48,6 @@ pub(super) fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePar
         _ => {}
     }
     let refused = is_refusal(step);
-    if refused && (step.output != polylogue_model::Output::default() || step.resume.is_some()) {
-        return Err(StoreError::internal(
-            "an unreadable export header cannot carry facts or a completion checkpoint",
-        ));
-    }
     let previous = match previous {
         Some(old) if old.length < length && delivery.ordinal == 0 => None,
         Some(old) if old.length != length => {

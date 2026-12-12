@@ -38,7 +38,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
     assert_ne!(before, empty);
     let mut replacement = original.clone();
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut replacement.parse[0]).unwrap();
+    parse.push(replacement.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(replacement.input, stored.chain, replacement.length, parse)
         .unwrap();
@@ -51,7 +51,7 @@ fn chain_replacement_keeps_the_relationship_revision_but_retraction_changes_it()
     let mut removed = original;
     removed.parse[0].output.links.clear();
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut removed.parse[0]).unwrap();
+    parse.push(removed.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(removed.input, stored.chain, removed.length, parse)
         .unwrap();
@@ -126,7 +126,7 @@ fn replacing_a_non_copy_link_updates_both_ends_and_preserves_the_other_origin() 
         let mut part = batch.parse[0].clone();
         part.output.links = links;
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut part).unwrap();
+        replacement.push(part).unwrap();
         w.writer
             .replace_chain(batch.input.clone(), chain, batch.length, replacement)
             .unwrap();
@@ -257,7 +257,7 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
 
     source.parse[0].output.links.clear();
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut source.parse[0]).unwrap();
+    replacement.push(source.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(source.input, stored.chain, source.length, replacement)
         .unwrap();
@@ -381,7 +381,7 @@ fn relations_read_in_coordinate_order_whatever_was_stored_first() {
     );
     partial.parse[0].output.links.clear();
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut partial.parse[0]).unwrap();
+    parse.push(partial.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(partial.input, stored.chain, partial.length, parse)
         .unwrap();

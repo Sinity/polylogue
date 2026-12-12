@@ -99,7 +99,7 @@ fn unauthenticated_hook_field_stays_unknown() {
     let output = output();
     let message = output.messages[0].message.clone();
     let version = message.content_hash().unwrap();
-    let (input, chain, length, mut step) = capture(&mut w, "hook-input", output, true);
+    let (input, chain, length, step) = capture(&mut w, "hook-input", output, true);
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let expected = {
         let reader = pool.reader().unwrap();
@@ -124,7 +124,7 @@ fn unauthenticated_hook_field_stays_unknown() {
         injections
     };
     let mut replacement = crate::writer::Replacement::new().unwrap();
-    replacement.push(&mut step).unwrap();
+    replacement.push(step).unwrap();
     w.writer
         .replace_chain(input, chain, length, replacement)
         .unwrap();

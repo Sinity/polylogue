@@ -303,7 +303,7 @@ fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
     let mut step = ParsePart::new(output(records, stored), counts, 0..length, true);
     step.parse_version = "synthetic=1".into();
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut step).unwrap();
+    replacement.push(step).unwrap();
     w.writer
         .replace_chain(
             InputKey {

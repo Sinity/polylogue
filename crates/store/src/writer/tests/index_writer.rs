@@ -317,7 +317,7 @@ fn publication_lost_reply_and_equal_cursor_replacement_cannot_reapply_old_work()
     ));
     let old = checkpoint(&w, &reading);
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut reading.parse[0].clone()).unwrap();
+    replacement.push(reading.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(reading.input.clone(), 1, 100, replacement)
         .unwrap();

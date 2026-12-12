@@ -108,6 +108,26 @@ pub struct ContainerDirectory {
 /// One parse step's rows and where they sit in the input's chain.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParsePart {
+    control: PartControl,
+    pub(crate) output: Output,
+}
+
+impl std::ops::Deref for ParsePart {
+    type Target = PartControl;
+    fn deref(&self) -> &PartControl {
+        &self.control
+    }
+}
+
+impl std::ops::DerefMut for ParsePart {
+    fn deref_mut(&mut self) -> &mut PartControl {
+        &mut self.control
+    }
+}
+
+/// Parser controls are editable until the intact callback is consumed.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PartControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<polylogue_model::batch::ExportDelivery>,
     /// For an export's delivery, the newest activity time its whole scan
@@ -124,7 +144,6 @@ pub struct ParsePart {
     pub resume: Option<polylogue_model::chain::ParserState>,
     /// Replaces accounting from an earlier parse of this chain.
     pub reset: bool,
-    pub(crate) output: Output,
     /// Each record restates whole conversations: a later record's version
     /// of a message replaces an earlier one in the same chain.
     pub repeats_whole_conversations: bool,
@@ -141,20 +160,11 @@ pub struct ParsePart {
     /// parser version fail the chain. The step carries no rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<polylogue_model::ChainFailure>,
-    /// Packed message, text and event rows produced together on the parse pool.
-    /// Empty until [`Self::prepare`] runs; the writer refuses a step without them.
-    #[serde(skip)]
-    pub(crate) prepared: PreparedRows,
-    /// The rows its messages have when its statements alone show them
-    /// ([`super::message_rows`]), computed where the part was prepared; the
-    /// writer computes them for a part that has none.
-    #[serde(skip)]
-    pub message_rows: Option<std::sync::Arc<super::MessageRows>>,
 }
 
 mod export;
 mod prepared;
-pub(crate) use prepared::{InputEvents, PreparedRows};
+pub(crate) use prepared::{EventFacts, InputEvents, MessageFacts, PreparedPart};
 
 impl ParsePart {
     /// An unprepared parse over this byte range. A range beginning at zero
@@ -166,22 +176,27 @@ impl ParsePart {
         at_end: bool,
     ) -> Self {
         Self {
-            delivery: None,
-            export_newest_at: None,
-            order_from: None,
-            parse_version: String::new(),
-            resume: None,
-            reset: range.start == 0,
-            repeats_whole_conversations: false,
             output,
-            counts,
-            start: range.start,
-            parsed_upto: range.end,
-            at_end,
-            failure: None,
-            prepared: PreparedRows::default(),
-            message_rows: None,
+            control: PartControl {
+                delivery: None,
+                export_newest_at: None,
+                order_from: None,
+                parse_version: String::new(),
+                resume: None,
+                reset: range.start == 0,
+                repeats_whole_conversations: false,
+                counts,
+                start: range.start,
+                parsed_upto: range.end,
+                at_end,
+                failure: None,
+            },
         }
+    }
+
+    /// The original callback, before the writer takes ownership.
+    pub fn output(&self) -> &Output {
+        &self.output
     }
 
     /// The parser's failure at the start of `range`: no rows, and the chain

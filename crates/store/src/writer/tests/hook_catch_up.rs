@@ -352,12 +352,13 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     w.writer.finish_search().unwrap();
 
     let blocker = commit_hooks(&w, hooks("first-background", [0]));
-    let mut background = commit_hooks(&w, hooks("more-background", [1]));
+    let background = commit_hooks(&w, hooks("more-background", [1]));
     let mut live = hooks("mixed-live", [2]);
     live.input.route = Route::Recorded;
     live.parse[0].output.events[0].event.session = Some(sid("other"));
-    let mut live = commit_hooks(&w, live);
-    prepare_batches(&w.writer.sender.index, &mut [&mut background, &mut live]).unwrap();
+    let live = commit_hooks(&w, live);
+    let background = ParsedBatch::prepare(&sender, background, &[]).unwrap();
+    let live = ParsedBatch::prepare(&sender, live, &[]).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
     struct Release;

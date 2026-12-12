@@ -270,7 +270,7 @@ impl WriterThread {
                             .filter(|file| added.remove(&file.hash()))
                             .map(PreparedBytes::len)
                             .sum();
-                        work.batches += u64::from(item.batch().parse.is_empty());
+                        work.batches += u64::from(item.parts.is_empty());
                         outcome.push(Ok(stored));
                     }
                 }
@@ -446,6 +446,7 @@ fn store_item(
             b.observation = None;
         }
     }
+    let parsed = !item.parts.is_empty();
     let b = item.batch_mut();
     let latest = latest
         .map(|row| {
@@ -456,7 +457,7 @@ fn store_item(
                 })
         })
         .transpose()?;
-    let (chain, mut rows) = input_rows_at(tx, b, latest, agreement)?;
+    let (chain, mut rows) = input_rows_at(tx, b, parsed, latest, agreement)?;
     let chain = chain.or_invalid("stored bytes produced no chain")?;
     if let (Some(read), Some(blob)) = (&mut rows.capture_read, &mut b.new_blob) {
         read.chunks = std::mem::take(&mut blob.chunks);
@@ -535,6 +536,7 @@ pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64
 fn input_rows_at(
     tx: &Connection,
     b: &Batch,
+    parsed: bool,
     latest: Option<(i64, i64, i64, RevisionKind)>,
     agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, InputRows)> {
@@ -561,7 +563,7 @@ fn input_rows_at(
                         && capture_read.range.length().ok() == Some(blob.size)
                 })
             })
-            || !b.parse.is_empty()
+            || parsed
             || b.observation.is_none()
         {
             return Err(StoreError::Invalid(
@@ -589,7 +591,7 @@ fn input_rows_at(
         if b.continues
             || b.new_blob.is_some()
             || !b.blobs.is_empty()
-            || !b.parse.is_empty()
+            || parsed
             || b.observation.is_none()
         {
             return Err(StoreError::Invalid(

@@ -6,11 +6,47 @@ use crate::archive::writer::{Committed as ArchiveCommit, Handoff};
 use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
 use std::collections::BTreeMap;
 
+/// Prepared callbacks travel with the source batch (and its memory charge).
+pub(super) struct ParsedBatch {
+    pub source: Batch,
+    pub parts: Vec<PreparedPart>,
+}
+
+impl ParsedBatch {
+    pub(super) fn prepare(
+        writer: &WriterSender,
+        mut source: Batch,
+        decoded: &[PreparedBytes],
+    ) -> Result<Self> {
+        let mut snapshot = attachments::Snapshot::default();
+        snapshot.pending(decoded);
+        let parts = prepare_parts(writer, &mut source, &mut snapshot)?;
+        Ok(Self { source, parts })
+    }
+}
+
+fn prepare_parts(
+    writer: &WriterSender,
+    batch: &mut Batch,
+    snapshot: &mut attachments::Snapshot,
+) -> Result<Vec<PreparedPart>> {
+    std::mem::take(&mut batch.parse)
+        .into_iter()
+        .map(|part| {
+            let part = crate::timing::time(crate::timing::TimedStage::Store, || {
+                part.prepare(|hash| snapshot.available(Some(writer), hash))
+            })?;
+            part.input_events().check(&batch.input.id)?;
+            Ok(part)
+        })
+        .collect()
+}
+
 /// ParsedGroup rows of bytes the archive has committed, handed to the index
 /// writer together. An atomic group's rows commit together or not at all.
 /// A group with no rows waits for the index to take in its archive commit.
 pub(super) struct ParsedGroup {
-    pub batches: Vec<Batch>,
+    pub batches: Vec<ParsedBatch>,
     pub atomic: bool,
     /// Every batch only parses bytes stored before (no capture of new bytes
     /// or a new observation): its rows can be made again from stored bytes,
@@ -117,24 +153,26 @@ impl Batch {
 
 impl WriterSender {
     /// A failure after handover is reported at the next flush.
-    pub fn send(&self, mut batch: Batch) -> Result<()> {
+    pub fn send(&self, batch: Batch) -> Result<()> {
         if batch.new_blob.is_some() || !batch.blobs.is_empty() {
             return Err(StoreError::invalid("source bytes require a prepared batch"));
         }
-        prepare_batches(&self.index, &mut [&mut batch])?;
-        if !batch.replays_stored_bytes() {
+        let parsed = ParsedBatch::prepare(self, batch, &[])?;
+        if !parsed.source.replays_stored_bytes() {
+            let mut item = PreparedBatch::new(parsed.source, Vec::new());
+            item.parts = parsed.parts;
             return self.archive.admit(CaptureJob {
                 index: self.index.clone(),
                 atomic: false,
                 live: false,
-                replay: caught_up_input(&batch),
-                units: vec![vec![PreparedBatch::new(batch, Vec::new())]],
+                replay: caught_up_input(item.batch()),
+                units: vec![vec![item]],
                 reply: CaptureReply::Nobody(self.archive.report().clone()),
             });
         }
         self.index
             .send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: vec![batch],
+                batches: vec![parsed],
                 atomic: false,
                 replay: true,
                 held: true,
@@ -237,7 +275,7 @@ impl WriterSender {
     /// decoded by this parse need admission before its index unit.
     pub fn enqueue_parse(
         &self,
-        mut batch: Batch,
+        batch: Batch,
         decoded: Vec<PreparedBytes>,
         waits: Waits,
         checkpoint: ParseCheckpoint,
@@ -247,12 +285,12 @@ impl WriterSender {
                 "a continuation needs a parse of stored bytes",
             ));
         }
+        let parsed = ParsedBatch::prepare(self, batch, &decoded)?;
         self.archive.store_blobs(decoded)?;
-        prepare_batches(&self.index, &mut [&mut batch])?;
         let (reply, wait) = sync_channel(1);
         self.index
             .send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: vec![batch],
+                batches: vec![parsed],
                 atomic: true,
                 replay: true,
                 held: waits != Waits::Reader,
@@ -270,8 +308,12 @@ impl WriterSender {
         live: bool,
         waits: Waits,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
-        let mut batches: Vec<_> = group.iter_mut().map(PreparedBatch::batch_mut).collect();
-        let reads = prepare_batches(&self.index, &mut batches)?;
+        let mut snapshot = attachments::Snapshot::default();
+        snapshot.pending(group.iter().flat_map(PreparedBatch::files));
+        for item in &mut group {
+            item.parts = prepare_parts(self, item.batch_mut(), &mut snapshot)?;
+        }
+        drop(snapshot);
         let (reply, wait) = sync_channel(1);
         if group.is_empty() {
             let _ = reply.send(Vec::new());
@@ -284,10 +326,7 @@ impl WriterSender {
             .iter()
             .all(|item| item.files().is_empty() && item.batch().replays_stored_bytes())
         {
-            let conn = match reads {
-                Some(conn) => conn,
-                None => open_archive_reads(&self.index.location)?,
-            };
+            let conn = open_archive_reads(&self.index.location)?;
             read_replay_receipts(&conn, position.inputs, &group)?
         } else {
             None
@@ -365,11 +404,15 @@ impl CaptureJob {
         let mut positions = Vec::new();
         // Free the encodings and release each charge exactly once. Only a
         // successful batch with parse work transfers its charge to the index.
-        for (at, (item, receipt)) in units.into_iter().flatten().zip(&stored).enumerate() {
+        for (at, (mut item, receipt)) in units.into_iter().flatten().zip(&stored).enumerate() {
             if let Ok(receipt) = receipt
-                && !item.batch().parse.is_empty()
+                && !item.parts.is_empty()
             {
-                parsed.push(item.into_batch().into_parsed(receipt.chain));
+                let parts = std::mem::take(&mut item.parts);
+                parsed.push(ParsedBatch {
+                    source: item.into_batch().into_parsed(receipt.chain),
+                    parts,
+                });
                 positions.push(at);
             }
         }

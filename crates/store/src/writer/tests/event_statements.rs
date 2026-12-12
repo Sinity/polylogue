@@ -153,7 +153,7 @@ fn event_writes(w: &TestArchive) -> Vec<String> {
 /// Replaces the first chain of `read`'s input with its parse.
 fn replace(w: &TestArchive, mut read: Batch) {
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut read.parse[0]).unwrap();
+    parse.push(read.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(read.input, 1, read.length, parse)
         .unwrap();

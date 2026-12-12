@@ -93,11 +93,8 @@ fn filled() -> TestArchive {
     w.store_reading(detached, Some(&SOURCE_RECORD)).unwrap();
     for id in ["first-document", "second-document"] {
         let doc = super::documents::document(id, "this document has no session", 1);
-        w.store_reading(
-            super::documents::doc_batch(id, doc, true),
-            Some(&SOURCE_RECORD),
-        )
-        .unwrap();
+        w.store_reading(super::documents::doc_batch(id, doc), Some(&SOURCE_RECORD))
+            .unwrap();
     }
     settled(&w);
     w

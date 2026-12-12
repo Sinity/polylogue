@@ -534,14 +534,11 @@ impl Rows {
 }
 
 impl Write {
-    fn hand(&mut self, chain: &mut Pending, mut rows: Rows, charge: InFlight) -> Result<(), Ended> {
+    fn hand(&mut self, chain: &mut Pending, rows: Rows, charge: InFlight) -> Result<(), Ended> {
         match self {
             Self::Extend { writer, last } => {
                 if let Some(answer) = last.take() {
                     admitted(answer, chain)?;
-                }
-                for part in &mut rows.parts {
-                    time(TimedStage::Store, || part.prepare());
                 }
                 let mut batch = batch(chain);
                 batch.parse = rows.parts;
@@ -565,7 +562,7 @@ impl Write {
                 // itself needs a chain check and an index transaction.
                 staged.decoded(rows.files);
                 for part in rows.parts {
-                    time(TimedStage::Store, || staged.part(part))?;
+                    time(TimedStage::Store, || staged.push(part))?;
                 }
                 // The staged parts are on disk.
                 drop(charge);
@@ -899,7 +896,7 @@ impl<'p> ChainParse<'p> {
             }) if matches!(end, End::Done | End::Content { .. }) => {
                 let staged = time(TimedStage::Store, || {
                     if let End::Content { failure, .. } = &end {
-                        staged.part(failed(chain.version.clone(), reached.at, failure.clone()))?;
+                        staged.push(failed(chain.version.clone(), reached.at, failure.clone()))?;
                     }
                     staged.end()
                 });
@@ -1306,9 +1303,7 @@ fn record_failure(
     waits: Waits,
 ) -> polylogue_store::Result<Parts> {
     let mut batch = batch(chain);
-    let mut part = failed(chain.version.clone(), at, failure);
-    part.prepare();
-    batch.parse = vec![part];
+    batch.parse = vec![failed(chain.version.clone(), at, failure)];
     writer.enqueue_parse(batch, Vec::new(), waits, chain.checkpoint().clone())
 }
 
@@ -1322,7 +1317,7 @@ fn replace_with_failure(
     let (staged, committed) =
         Replacement::of(writer, chain.input.clone(), chain.chain, chain.stored)?;
     let mut staged = staged.continuing(chain.checkpoint().clone());
-    staged.part(failed(chain.version.clone(), 0, failure))?;
+    staged.push(failed(chain.version.clone(), 0, failure))?;
     staged.end()?;
     Ok(committed)
 }
@@ -1330,12 +1325,10 @@ fn replace_with_failure(
 /// The record of a parse that failed at `at`: no rows, and the chain's
 /// parse stays where it was.
 pub(crate) fn failed_part(origin: &OriginSpec, at: u64, failure: ChainFailure) -> ParsePart {
-    let mut part = failed(origin.parse_version(), at, failure);
-    part.prepare();
-    part
+    failed(origin.parse_version(), at, failure)
 }
 
-/// [`failed_part`] before its rows are packed, as a re-parse takes it.
+/// A failure without advancing the observed byte cursor.
 fn failed(version: String, at: u64, failure: ChainFailure) -> ParsePart {
     let mut part = ParsePart::failed(at..at, failure);
     part.reset = false;

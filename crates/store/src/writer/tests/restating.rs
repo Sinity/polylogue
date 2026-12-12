@@ -70,7 +70,7 @@ fn a_replaced_chain_recomputes_only_the_marks_its_changes_affect() {
     let marker = event("active_leaf", Some("claude-code:b"), 1);
     let replace = |batch: &Batch, chain| {
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut batch.parse[0].clone()).unwrap();
+        replacement.push(batch.parse[0].clone()).unwrap();
         w.writer
             .replace_chain(batch.input.clone(), chain, batch.length, replacement)
             .unwrap();
@@ -158,8 +158,8 @@ fn a_replaced_chain_recomputes_only_the_marks_its_changes_affect() {
 // A complete reparse orders its collected observations by their source records.
 fn replace_observations(w: &TestArchive, observations: &std::collections::BTreeMap<u64, Batch>) {
     let mut replacement = Replacement::new().unwrap();
-    for mut b in observations.values().cloned() {
-        replacement.push(&mut b.parse[0]).unwrap();
+    for b in observations.values() {
+        replacement.push(b.parse[0].clone()).unwrap();
     }
     w.writer
         .replace_chain(
@@ -499,7 +499,7 @@ fn a_replacement_dropped_without_its_end_changes_nothing() {
     };
     let (mut replacement, committed) = Replacement::of(&w.writer.sender(), input, 1, 300).unwrap();
     let mut b = restating("a", 0, &[("a", "A")]);
-    replacement.part(b.parse.remove(0)).unwrap();
+    replacement.push(b.parse.remove(0)).unwrap();
     drop(replacement);
     assert!(committed.recv().is_err());
     w.writer.flush().unwrap();

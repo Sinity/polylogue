@@ -890,20 +890,20 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
     let original_occurrence = at(&before, "").first.clone();
     let replacement = |tail_start, at_end| {
         let mut replacement = crate::writer::Replacement::new().unwrap();
-        let mut first = step(
+        let first = step(
             "v1",
             0..2,
             false,
             vec![root(), shape("/kept", "number", &["number"])],
         );
-        let mut tail = step(
+        let tail = step(
             "v1",
             tail_start..4,
             at_end,
             vec![root(), shape("/new", "boolean", &["boolean"])],
         );
-        replacement.push(&mut first).unwrap();
-        replacement.push(&mut tail).unwrap();
+        replacement.push(first).unwrap();
+        replacement.push(tail).unwrap();
         replacement
     };
     let sender = archive.writer.sender();

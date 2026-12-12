@@ -224,7 +224,7 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
                 });
         }
         let mut parse = Replacement::new().unwrap();
-        parse.push(&mut step).unwrap();
+        parse.push(step).unwrap();
         let before = record();
         w.writer
             .replace_chain(notices.input.clone(), stored.chain, notices.length, parse)

@@ -228,7 +228,7 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
         if retract {
             let mut replacement = Replacement::new().unwrap();
             replacement
-                .push(&mut ParsePart::new(
+                .push(ParsePart::new(
                     polylogue_model::Output::default(),
                     polylogue_model::RecordCounts::default(),
                     0..world.offset(),

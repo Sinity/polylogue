@@ -89,7 +89,7 @@ fn replace(fixture: &WriterArchive, input: &str, chain: i64, length: u64, counts
     let mut part = ParsePart::new(Output::default(), counts, 0..length, true);
     part.parse_version = "synthetic=1".into();
     let mut replacement = crate::writer::Replacement::new().unwrap();
-    replacement.push(&mut part).unwrap();
+    replacement.push(part).unwrap();
     fixture
         .writer
         .replace_chain(

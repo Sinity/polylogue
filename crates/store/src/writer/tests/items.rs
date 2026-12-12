@@ -138,7 +138,7 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].event.clone();
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut input.parse[0]).unwrap();
+        replacement.push(input.parse.remove(0)).unwrap();
         w.writer
             .replace_chain(input.input.clone(), 1, 100, replacement)
             .unwrap();
@@ -208,7 +208,7 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].event.clone();
         let mut replacement = Replacement::new().unwrap();
-        replacement.push(&mut input.parse[0]).unwrap();
+        replacement.push(input.parse.remove(0)).unwrap();
         w.writer
             .replace_chain(input.input, 1, 100, replacement)
             .unwrap();
@@ -387,7 +387,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     );
     main.parse[0].order_from = Some(1);
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut main.parse[0]).unwrap();
+    replacement.push(main.parse[0].clone()).unwrap();
     w.writer
         .replace_chain(main.input, 1, 100, replacement)
         .unwrap();

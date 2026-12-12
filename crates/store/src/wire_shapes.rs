@@ -3,8 +3,11 @@
 //! A parse's coverage and counts commit with its parsed rows. The saved
 //! cursor accepts each byte range once; a new parse version gets separate
 //! rows. Occurrences state order, identity and optional time.
+#[cfg(test)]
+use crate::ParsePart;
+use crate::writer::PreparedPart;
 use crate::{OptionExt as _, ResultExt as _};
-use crate::{ParsePart, Result, StoreError};
+use crate::{Result, StoreError};
 use polylogue_model::WireShape;
 use polylogue_model::batch::{ExportCursor, ExportDeliverySource, ReadRange};
 mod export;
@@ -290,7 +293,7 @@ pub(crate) fn admit(
     input: &str,
     chain: i64,
     length: u64,
-    step: &ParsePart,
+    step: &PreparedPart,
 ) -> Result<Option<Admitted>> {
     let stored = tx
         .prepare_cached(concat!(
@@ -322,7 +325,9 @@ pub(crate) fn admit(
 /// frontier is ignored as already counted (only the last range's hash is kept,
 /// so its bytes are not compared); a step that starts inside the frontier and
 /// extends past it, or repeats the last range with different bytes, fails.
-pub fn apply(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
+#[cfg(test)]
+fn apply(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()> {
+    let step = &step.clone().prepare(|_| Ok(None))?;
     if let Some(admitted) = admit(tx, source.input, source.chain, source.length, step)? {
         apply_admitted(tx, source, step, admitted, false)?;
     }
@@ -332,7 +337,7 @@ pub fn apply(tx: &Connection, source: Source<'_>, step: &ParsePart) -> Result<()
 pub(crate) fn apply_admitted(
     tx: &Connection,
     source: Source<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     Admitted { previous }: Admitted,
     replacement: bool,
 ) -> Result<()> {

@@ -99,7 +99,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                 _ => {
                     let mut b = b;
                     let mut replacement = Replacement::new().unwrap();
-                    replacement.push(&mut b.parse[0]).unwrap();
+                    replacement.push(b.parse.remove(0)).unwrap();
                     matches!(
                         sender.replace_chain(b.input, 1, b.length, replacement),
                         Err(StoreError::Stopped)

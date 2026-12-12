@@ -39,23 +39,20 @@ fn step_with_second_block(second: Block) -> ParsePart {
         end: 80,
         pointer: "/hookAdditionalContext/3".into(),
     }];
-    let mut step = ParsePart::new(output, RecordCounts::default(), 0..100, true);
-    step.prepare();
-    step
+    ParsePart::new(output, RecordCounts::default(), 0..100, true)
 }
 
 #[test]
 fn stated_hook_fields_bind_record_and_text_block() {
     let step = step();
-    step.prepared.validate(&step.output).unwrap();
-    let before = step.prepared.messages[0].hash;
-    let complete = step.complete_output().unwrap();
+    let prepared = step.clone().prepare(|_| Ok(None)).unwrap();
+    let (facts, packed) = &prepared.rows.messages[0];
     assert_eq!(
-        complete.messages[0].message.content_hash().unwrap().0,
-        before
+        packed.hash,
+        step.output.messages[0].message.content_hash().unwrap().0
     );
     assert_eq!(
-        complete.messages[0].attributes.hook_fields,
+        facts.attributes.hook_fields,
         step.output.messages[0].attributes.hook_fields
     );
     for case in 0..5 {
@@ -69,8 +66,7 @@ fn stated_hook_fields_bind_record_and_text_block() {
             _ => claim.pointer = "/content/0/text".into(),
         }
         let error = invalid
-            .prepared
-            .validate(&invalid.output)
+            .prepare(|_| Ok(None))
             .expect_err("an invalid stated field is refused")
             .to_string();
         let cause = [
@@ -92,8 +88,7 @@ fn a_stated_hook_field_must_name_a_text_block() {
         redacted: false,
     });
     let error = step
-        .prepared
-        .validate(&step.output)
+        .prepare(|_| Ok(None))
         .expect_err("a claim on a non-text block is refused")
         .to_string();
     assert_eq!(error, "stated hook field names a block that is not text");
@@ -138,15 +133,11 @@ fn sparse_hook_fields_keep_original_ordinals() {
         pointer: "/hookAdditionalContext/2".into(),
     }];
     let mut part = ParsePart::new(output, RecordCounts::default(), 0..100, true);
-    part.prepare();
-    part.prepared.validate(&part.output).unwrap();
-    assert_eq!(part.prepared.messages[0].hash, source_version.0);
+    let prepared = part.clone().prepare(|_| Ok(None)).unwrap();
+    assert_eq!(prepared.rows.messages[0].1.hash, source_version.0);
     part.output.messages[0].attributes.hook_fields[0].block = 0;
     assert_eq!(
-        part.prepared
-            .validate(&part.output)
-            .unwrap_err()
-            .to_string(),
+        part.prepare(|_| Ok(None)).unwrap_err().to_string(),
         "stated hook field names a block its message did not select"
     );
 }

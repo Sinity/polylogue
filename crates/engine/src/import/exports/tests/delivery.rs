@@ -66,8 +66,7 @@ fn collect(engine: &Engine, plan: &Stored) -> Vec<ParsePart> {
         &mut *parser(plan),
         &engine.blobs,
         |item| {
-            let (mut step, cursor) = item.into_parse(&plan.due)?;
-            step.prepare();
+            let (step, cursor) = item.into_parse(&plan.due)?;
             steps.push(step);
             Ok(cursor)
         },
@@ -105,13 +104,7 @@ fn delivery_order_keeps_nonmonotone_physical_item_ranges() {
                 assert!(value["mapping"].is_object());
                 assert_eq!((step.start, step.parsed_upto), (0, 0));
                 positions.push(start);
-                texts.extend(
-                    step.complete_output()
-                        .unwrap()
-                        .messages
-                        .iter()
-                        .map(|row| row.message.text()),
-                );
+                texts.extend(step.output().messages.iter().map(|row| row.message.text()));
                 items += 1;
             }
             ExportDeliverySource::Complete {
@@ -148,8 +141,7 @@ fn interrupted_delivery_delivers_the_same_sealed_prefix_again_from_archived_byte
         &mut *parser(&plan),
         &engine.blobs,
         |item| {
-            let (mut step, cursor) = item.into_parse(&plan.due)?;
-            step.prepare();
+            let (step, cursor) = item.into_parse(&plan.due)?;
             let delivery = step.delivery.unwrap();
             if matches!(delivery.source, ExportDeliverySource::Item { .. }) {
                 if !first_item {
@@ -335,7 +327,7 @@ fn forced_export_reread_corrects_the_clock_with_identical_callbacks() {
         |item| {
             let (mut step, cursor) = item.into_parse(due)?;
             step.export_newest_at = Some(500);
-            staged.part(step)?;
+            staged.push(step)?;
             Ok(cursor)
         },
     )
@@ -400,8 +392,7 @@ fn an_element_the_parser_cannot_read_does_not_refuse_its_siblings() {
     let texts: Vec<_> = steps
         .iter()
         .flat_map(|step| {
-            step.complete_output()
-                .unwrap()
+            step.output()
                 .messages
                 .iter()
                 .map(|row| row.message.text())
@@ -429,8 +420,8 @@ fn assert_refusal(step: &ParsePart) {
     assert_eq!((step.start, step.parsed_upto), (0, 0));
     assert!(!step.at_end);
     assert!(step.resume.is_none());
-    assert!(step.complete_output().unwrap().messages.is_empty());
-    assert!(step.complete_output().unwrap().sessions.is_empty());
+    assert!(step.output().messages.is_empty());
+    assert!(step.output().sessions.is_empty());
     assert_eq!(step.counts.records, 1);
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
 }
@@ -601,8 +592,7 @@ fn successful_short_scans_cannot_complete_even_after_a_full_rewound_pass() {
             &mut ShortSuccess { rewind },
             &engine.blobs,
             |item| {
-                let (mut step, cursor) = item.into_parse(&plan.due)?;
-                step.prepare();
+                let (step, cursor) = item.into_parse(&plan.due)?;
                 steps.push(step);
                 Ok(cursor)
             },
