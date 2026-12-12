@@ -86,6 +86,19 @@ fn positions(reader: &Reader<'_>, selection: &PreparedSelection<'_>) -> Vec<Orde
     out
 }
 
+fn poison_first_event(conn: &rusqlite::Connection) {
+    assert_eq!(
+        crate::content::poison_data(
+            conn,
+            "event_parse",
+            "pk = (SELECT statement_pk FROM event ORDER BY id LIMIT 1)",
+            [],
+        )
+        .unwrap(),
+        1,
+    );
+}
+
 #[test]
 fn row_continuation_resumes_at_its_start_key() {
     let fixture = with_events(
@@ -107,7 +120,7 @@ fn row_continuation_resumes_at_its_start_key() {
     drop(pool);
     // An earlier body that cannot decode is never read by a continuation.
     let conn = crate::archive::open_write(&fixture.archive.index_db(), 1).unwrap();
-    crate::content::poison_data(&conn, "event", "id=(SELECT min(id) FROM event)", []).unwrap();
+    poison_first_event(&conn);
     drop(conn);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -213,7 +226,7 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
             .collect()
     };
     let conn = crate::archive::open_write(&fixture.archive.index_db(), 1).unwrap();
-    crate::content::poison_data(&conn, "event", "id=(SELECT min(id) FROM event)", []).unwrap();
+    poison_first_event(&conn);
     drop(conn);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
