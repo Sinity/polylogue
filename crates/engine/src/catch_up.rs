@@ -256,7 +256,7 @@ impl CatchUp {
             self.read_later(input, false);
         }
         self.begin_walk(report)?;
-        if self.import_assets_pending && !matches!(self.walk, Walk::Wanted) {
+        if self.import_assets_pending && !matches!(self.walk, Walk::Wanted(_)) {
             self.refresh_import_assets(report)?;
         }
         self.read_set_aside(report)?;
