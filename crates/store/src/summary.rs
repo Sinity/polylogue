@@ -128,6 +128,11 @@ fn declared() -> impl Iterator<Item = (&'static str, Version)> {
         .chain(ROW_VALUES.iter().map(|row| (row.name, row.version)))
 }
 
+fn after_unordered(place: usize) -> bool {
+    ALL.get(place)
+        .is_some_and(|summary| matches!(summary.kind, Kind::AfterUnordered(_)))
+}
+
 fn name_of(place: usize) -> &'static str {
     declared().nth(place).expect("a declared place").0
 }
@@ -846,17 +851,17 @@ impl<'a> Pass<'a> {
         let moved = |i: usize| stored.get(name_of(i)) != self.versions.get(name_of(i));
         let folds_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Ordered) && moved(i));
         let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
+        // Row values participate too. A changed normalized command can
+        // invalidate an ordered checkpoint in the same upgrade as a
+        // change to the per-tool failure counts.
+        let mut changed = (0..ALL.len() + ROW_VALUES.len())
+            .filter(|&i| moved(i))
+            .peekable();
         let after_unordered_only = pending.from == Key::past_every_row()
             && !pending.lineage
             && !pending.repo_lookup
-            && ALL
-                .iter()
-                .enumerate()
-                .any(|(i, summary)| moved(i) && matches!(summary.kind, Kind::AfterUnordered(_)))
-            && (0..ALL.len())
-                .filter(|&i| moved(i))
-                .map(|i| ALL[i].kind)
-                .all(|kind| matches!(kind, Kind::AfterUnordered(_)));
+            && changed.peek().is_some()
+            && changed.all(after_unordered);
         let stale = (0..ALL.len() + ROW_VALUES.len())
             .filter(|&i| {
                 moved(i)
@@ -917,10 +922,7 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
-        if stale.iter().all(|&i| {
-            ALL.get(i)
-                .is_some_and(|s| matches!(s.kind, Kind::AfterUnordered(_)))
-        }) {
+        if stale.iter().copied().all(after_unordered) {
             let mut output = Output::default();
             compute_after_unordered(snapshot, pk, &stale, &mut output)?;
             return Ok(Some((
