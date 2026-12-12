@@ -43,10 +43,15 @@ pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
 /// Linux bounds a full Unix accept queue by the send timeout. Darwin
 /// also needs a nonblocking connect and a check of the pending error.
 pub(crate) fn connect_within(path: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, sockopt};
     let until = std::time::Instant::now()
         .checked_add(timeout)
         .ok_or(io::ErrorKind::InvalidInput)?;
+    connect_until(path, until)
+}
+
+pub(crate) fn connect_until(path: &Path, until: std::time::Instant) -> io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, sockopt};
+    remaining(until)?;
     with_short_path(path, |path| {
         #[cfg(target_os = "linux")]
         let fd = rustix::net::socket_with(

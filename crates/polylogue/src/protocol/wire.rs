@@ -4,8 +4,6 @@
 use command_surface::CallerEvidence;
 use polylogue_model::Reason;
 use serde::Serialize;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 /// A display belongs to one reply, even on a persistent connection that
 /// sends the same request twice. The reply id is the socket's SSE id.
@@ -93,139 +91,10 @@ pub fn revision() -> Option<&'static str> {
     option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable")
 }
 
-/// The socket compatibility identity of daemon operations, their envelopes
-/// and emitted events. Command-line-only schemas and schema annotations are
-/// outside this contract.
-pub fn identity() -> &'static str {
-    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    IDENTITY.get_or_init(|| {
-        fingerprint(
-            crate::commands::declarations().descriptions(),
-            schemars::schema_for!(OutgoingRequest<'static>).to_value(),
-            native_events(),
-            accepted_options(),
-        )
-    })
-}
-
-fn accepted_options() -> Vec<&'static str> {
-    let declarations = crate::commands::declarations();
-    command_surface::RequestOption::ALL
-        .into_iter()
-        .filter(|option| declarations.accepts(*option))
-        .map(command_surface::RequestOption::name)
-        .collect()
-}
-
-fn fingerprint(
-    descriptions: &[command_surface::OperationDescription],
-    request: Value,
-    events: Value,
-    options: Vec<&str>,
-) -> String {
-    let operations: BTreeMap<_, _> = descriptions
-        .iter()
-        .filter(|description| {
-            crate::commands::command(&description.spec.name)
-                .and_then(crate::commands::Command::operation)
-                .is_some()
-        })
-        .map(|description| {
-            let operation = json!({
-                "arguments": shape(description.input_schema.clone()),
-                "reply": shape(description.output_schema.clone()),
-                "event": description.event_schema.clone().map(shape),
-            });
-            (description.spec.name.as_str(), operation)
-        })
-        .collect();
-    let protocol = json!({
-        "request": shape(request),
-        "operations": operations,
-        "options": options,
-        "events": events,
-    });
-    canonical_json::canonical_hash("polylogue-socket", &protocol)
-        .expect("the socket schemas have a canonical representation")
-        .to_hex()[..16]
-        .to_owned()
-}
-
-/// The final answer and native frames that are sent before it.
-fn native_events() -> Value {
-    use super::{feed, stream};
-    use polylogue_model::read::{ReadBlobChunk, ReadFooter, ReadHeader, ReadRecord};
-    use schemars::schema_for;
-
-    json!({
-        "display": shape(schema_for!(Display).to_value()),
-        "final": {
-            "event": stream::ANSWER_EVENT,
-            "payload": shape(schema_for!(command_surface::Answer<Value>).to_value()),
-        },
-        "rows": {
-            "read": {
-                "begin": shape(schema_for!(ReadHeader).to_value()),
-                "record": shape(schema_for!(ReadRecord).to_value()),
-                "blob": shape(schema_for!(ReadBlobChunk).to_value()),
-                "complete": shape(schema_for!(ReadFooter).to_value()),
-            },
-            "follow": { "record": shape(schema_for!(crate::protocol::follow::Line).to_value()) },
-            "steps": shape(schema_for!(command_surface::Answer<crate::protocol::line::LineAnswer>).to_value()),
-        },
-        "dev feed": {
-            "begin": feed::BEGIN_EVENT,
-            "change": feed::CHANGE_EVENT,
-            "complete": feed::COMPLETE_EVENT,
-            "payload": shape(schema_for!(feed::Line).to_value()),
-        },
-    })
-}
-
-fn shape(mut schema: Value) -> Value {
-    remove_annotations(&mut schema);
-    schema
-}
-
-/// Follow only schema-bearing keywords. Names under `properties` or
-/// `$defs` are data, as are the values under `default`, `const` and `enum`.
-fn remove_annotations(schema: &mut Value) {
-    let Some(schema) = schema.as_object_mut() else {
-        return;
-    };
-    for annotation in ["description", "title", "examples", "$comment"] {
-        schema.remove(annotation);
-    }
-    for (keyword, value) in schema {
-        match keyword.as_str() {
-            "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas"
-            | "dependencies" => {
-                if let Some(members) = value.as_object_mut() {
-                    for schema in members.values_mut() {
-                        remove_annotations(schema);
-                    }
-                }
-            }
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if value.is_array() => {
-                for schema in value.as_array_mut().expect("a schema array") {
-                    remove_annotations(schema);
-                }
-            }
-            "items"
-            | "additionalItems"
-            | "contains"
-            | "unevaluatedItems"
-            | "propertyNames"
-            | "additionalProperties"
-            | "unevaluatedProperties"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
-            | "contentSchema" => remove_annotations(value),
-            _ => {}
-        }
-    }
+/// The fingerprint of daemon operations, socket envelopes and native events.
+/// The socket schema test checks this value against the current declarations.
+pub const fn identity() -> &'static str {
+    "52da070771e83cd1"
 }
 
 /// Reads one request line. The protocol is compared before the rest is

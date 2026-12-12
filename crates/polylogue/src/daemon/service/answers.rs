@@ -302,7 +302,7 @@ pub(crate) fn context(
     // selection changed under it, answers with nothing on every surface. A
     // store failure is reported, never read as an empty advisory.
     let silent = advisory_silence;
-    let (prepared, prepared_position, coverage) = match prepared {
+    let (mut prepared, prepared_position, coverage) = match prepared {
         Ok(prepared) => prepared,
         Err(answer)
             if is_advisory
@@ -336,6 +336,10 @@ pub(crate) fn context(
             _ => None,
         };
         return crate::daemon::execution::stopped_read(&error, "context", text, limit);
+    }
+    if for_hook {
+        // Seal the same text the hook will give the harness in the receipt.
+        prepared.text = polylogue_render::terminal::escape(&prepared.text);
     }
     let record = (for_hook && !prepared.empty).then(|| Delivery {
         recipient_kind: if ask.recipient().is_some() {

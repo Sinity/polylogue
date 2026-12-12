@@ -106,3 +106,56 @@ fn unknown_harness_exits_zero() {
     command.args(["internal", "hook", "Stop", "--harness", "no-such-harness"]);
     assert_quiet_success(&run(command));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hook_receipt_keeps_the_context_the_harness_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let _daemon = crate::cli::start_daemon(&env);
+    let mut command = env.command();
+    command.args(["internal", "hook", "SessionStart", "--harness", "codex"]);
+    let output = run_with_payload(
+        command,
+        serde_json::json!({
+            "session_id": "synthetic-hook",
+            "cwd": "/synthetic/c1\u{85}-bidi\u{202e}",
+            "source": "startup",
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let harness_output: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("invalid hook output: {error}: {output:?}"));
+    let context = harness_output["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains(r"Polylogue brief for /synthetic/c1\x85-bidi\u{202e} "));
+    let delivery = context
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("[polylogue brief delivery:"))
+        .and_then(|line| line.strip_suffix(": refs in entry map]"))
+        .expect("hook brief names its delivery");
+
+    // A synchronous authored write completes after the hook's queued receipt.
+    let barrier = env.operator_output(&["set", "drive.client_id", "synthetic-client"]);
+    assert!(barrier.status.success(), "{barrier:?}");
+    let reads =
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(env.archive()))
+            .unwrap();
+    let (record, body) = reads
+        .reader()
+        .unwrap()
+        .delivery(delivery)
+        .unwrap()
+        .expect("the hook receipt is committed");
+    assert_eq!(record.recipient_id.as_deref(), Some("codex:synthetic-hook"));
+    assert_eq!(record.events, ["delivered"]);
+    assert_eq!(body, context);
+}

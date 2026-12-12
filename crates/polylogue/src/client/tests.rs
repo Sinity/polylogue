@@ -50,6 +50,17 @@ fn a_finite_reply_is_one_answer_frame_kept_whole_across_split_reads() {
 }
 
 #[test]
+fn a_buffered_reply_cannot_outlive_the_call_deadline() {
+    let bytes = frames(&[], Some(&refusal()));
+    let expired = Instant::now();
+    let error = receive(&mut bytes.as_slice(), Some(expired), |_| {
+        panic!("no events")
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
 fn events_arrive_in_order_before_the_answer_that_ends_the_reply() {
     let bytes = frames(
         &[
