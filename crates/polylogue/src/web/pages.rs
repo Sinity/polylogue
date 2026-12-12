@@ -10,7 +10,7 @@ mod search;
 pub use cost::{DEFAULT_SCOPE, EXPENSIVE_FIELDS, MOST_EXPENSIVE, cost, cost_form, cost_queries};
 pub use day::{day, day_queries};
 pub use overview::{Listed, RECENT, RECENT_SESSIONS, RUNNING, WAITING, home};
-pub use search::{Paging, search};
+pub use search::search;
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -55,19 +55,6 @@ fn rows_or_none(data: &Value) -> String {
     results(data, false).unwrap_or_else(|| "<p>No rows.</p>".into())
 }
 
-/// The continuation of a section's rows, read on in the search page with
-/// the page size the section was listed with.
-fn next_results(query: &str, page_size: Option<u64>, data: &Value) -> String {
-    Paging::section(page_size)
-        .next(query, data)
-        .map(|href| {
-            format!(
-                "<nav class=\"paging\" aria-label=\"Result pages\"><a rel=\"next\" data-next href=\"{}\">Next</a></nav>",
-                esc(&href)
-            )
-        })
-        .unwrap_or_default()
-}
 /// A page for an error: a typed kind and a message, never a local path or
 /// a stack trace.
 pub fn error_page(kind: &str, message: &str) -> Page {

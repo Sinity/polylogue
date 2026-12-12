@@ -658,6 +658,10 @@ pub struct ReadFooter {
     pub follow: Option<ReadyCall>,
     /// Layout items emitted on this page. Selection counts belong in header figures.
     pub shown: u64,
+    /// The named message owning the start of a continued session page.
+    /// A fragment or a decoration can cite a different message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<MessageId>,
     /// For a session reading: the shown index entries before this page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<u64>,

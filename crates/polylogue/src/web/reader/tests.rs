@@ -1,4 +1,6 @@
 use super::*;
+use crate::protocol::line::Step;
+use polylogue_model::read::View;
 use tower::ServiceExt;
 
 /// An object URL already names the selection and its read step; a query
@@ -12,23 +14,24 @@ fn a_path_target_cannot_be_overridden_by_query_parameters() {
         token: "synthetic".into(),
         port: 8765,
     });
-    let response = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            super::super::router(web)
-                .oneshot(
-                    axum::http::Request::get("/s/test:session?target=another%20selection")
-                        .header(header::HOST, "127.0.0.1:8765")
-                        .header(header::AUTHORIZATION, "Bearer synthetic")
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
-        });
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let router = super::super::router(web);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        for query in [
+            "target=another%20selection",
+            "selection=sessions",
+            "references=session%3Aother",
+            "steps=brief",
+            "view=dialogue&view=raw",
+            "arguments=%7B%7D",
+            "operation=rows",
+            "fixed_run=another",
+            "request_id=a&request_id=b",
+            "cursor=one&cursor=two",
+        ] {
+            let (status, body) = get(&router, &format!("/s/claude-code:s1?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        }
+    });
 }
 
 #[test]
@@ -129,7 +132,7 @@ async fn get(router: &Router, path: &str) -> (StatusCode, String) {
 
 fn request_of_link(url: &str) -> RunnableRequest {
     let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(&url.parse().unwrap()).unwrap();
-    super::super::api::get_request(row(), &pairs).unwrap()
+    super::super::api::get_request(line_row(), &pairs).unwrap()
 }
 
 fn href(html: &str, label: &str) -> String {

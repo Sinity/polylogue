@@ -304,6 +304,12 @@ pub(super) fn page(
             previous,
             next,
             follow,
+            // Use the surviving indexed placement, including after a
+            // backward cut. Opening lines and events have no message anchor.
+            place: opened
+                .and(interval.first)
+                .and_then(entry_at)
+                .and_then(|entry| entry.entry.key.message().cloned()),
             position: Some(start),
             count: ValueState::known(shown.len()),
             ..ReadFooter::default()

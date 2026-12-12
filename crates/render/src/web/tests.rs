@@ -86,7 +86,19 @@ fn typed_page_shares_the_frame_and_says_what_is_missing() {
         json!({"selection":"session:test:session","view":"transcript","cursor":"old"}),
         "synthetic",
     );
-    let output = read(&page(), &table, &request, |_| Ok("/rows".into()))
+    let views = [View::Transcript, View::Dialogue].map(|view| {
+        (
+            view,
+            ReadyCall {
+                request: RunnableRequest::new(
+                    "read",
+                    json!({"selection":"session:test:session","view":view}),
+                    "view",
+                ),
+            },
+        )
+    });
+    let output = read(&page(), &table, &request, &views)
         .unwrap()
         .render(&maud::html! { "strip words" });
     assert!(output.contains("/assets/shell.js"));
@@ -109,7 +121,7 @@ fn a_page_over_current_data_shows_no_notice() {
     );
     let mut current = page();
     current.snapshot.missing.clear();
-    let output = read(&current, &read_table(), &request, |_| Ok("/rows".into()))
+    let output = read(&current, &read_table(), &request, &[])
         .unwrap()
         .render(&maud::html! { "strip words" });
     assert!(!output.contains("data-state=\"behind\""));
@@ -260,7 +272,7 @@ fn copied_current_invocation_preserves_controls_as_valid_json_escapes() {
         json!({"selection":"messages where text:'\u{9b}\u{202e}'","view":"transcript"}),
         "synthetic",
     );
-    let output = read(&page(), &table, &request, |_| Ok("/rows".into()))
+    let output = read(&page(), &table, &request, &[])
         .unwrap()
         .render(&maud::html! { "strip words" });
     assert!(!output.contains('\u{9b}'));
@@ -326,82 +338,35 @@ fn copied_current_invocation_preserves_controls_as_valid_json_escapes() {
     );
 }
 
-/// The view links of a page whose header is `target` of `kind`, read in `view`.
-fn offered_views(target: &str, kind: HeaderKind, view: View) -> Vec<String> {
-    let mut page = page();
-    page.document.header.target = target.into();
-    page.document.header.kind = kind;
-    page.document.header.view = view;
+#[test]
+fn the_switcher_encodes_only_the_supplied_ready_calls() {
     let request = RunnableRequest::new(
         "read",
-        json!({"selection": target, "view": view.name()}),
-        "synthetic",
+        json!({"selection": "session:test:session"}),
+        "original",
     );
-    let output = read(&page, &read_table(), &request, |view| {
-        Ok(format!("/view/{view}"))
-    })
-    .unwrap()
-    .render(&maud::html! {});
-    output
-        .split("href=\"/view/")
-        .skip(1)
-        .map(|rest| rest.split_once('"').unwrap().0.to_owned())
-        .collect()
-}
-
-#[test]
-fn the_view_switcher_offers_only_views_the_target_can_be_read_in() {
-    let record = || HeaderKind::Record {
-        record_type: "test".into(),
-    };
-    assert_eq!(
-        offered_views("session:test:session", record(), View::Transcript),
-        [
-            "transcript",
-            "dialogue",
-            "overview",
-            "context",
-            "tree",
-            "changes",
-            "live",
-            "raw"
-        ]
-    );
-    assert_eq!(
-        offered_views("message:test:session:message", record(), View::Transcript),
-        ["transcript", "dialogue", "context", "raw", "trace"]
-    );
-    assert_eq!(
-        offered_views(
-            "document:test:doc",
-            HeaderKind::Document {
-                purpose: ValueState::NotRecorded,
-                author: ValueState::NotRecorded,
+    let mut other = request.clone();
+    other.request_id = "different".into();
+    other.arguments["view"] = json!("dialogue");
+    let table = read_table();
+    let expected = reader_url(&table, &other).unwrap().replace('&', "&amp;");
+    let views = [
+        (
+            View::Transcript,
+            ReadyCall {
+                request: request.clone(),
             },
-            View::Transcript
         ),
-        ["transcript", "raw"]
+        (View::Dialogue, ReadyCall { request: other }),
+    ];
+    let output = read(&page(), &table, &request, &views)
+        .unwrap()
+        .render(&maud::html! {});
+    assert!(
+        output.contains(&format!("href=\"{expected}\">dialogue</a>")),
+        "{output}"
     );
-    assert_eq!(
-        offered_views(
-            &format!("query:{}", "a".repeat(64)),
-            HeaderKind::Query {
-                query: "sessions".into()
-            },
-            View::Dialogue
-        ),
-        ["transcript", "dialogue"]
-    );
-    // One view is no choice: the switcher is left out.
-    assert_eq!(
-        offered_views("annotation:n1@n1", record(), View::Transcript),
-        Vec::<String>::new()
-    );
-    // The view a page was read in stays offered, so the switcher marks it.
-    assert_eq!(
-        offered_views("annotation:n1@n1", record(), View::Overview),
-        ["transcript", "overview"]
-    );
+    assert!(!output.contains(">overview</a>"));
 }
 
 #[test]
@@ -411,7 +376,7 @@ fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
         json!({"selection": "messages where \"rate limit\"", "view": "transcript"}),
         "synthetic",
     );
-    let output = read(&page(), &read_table(), &request, |_| Ok("/rows".into()))
+    let output = read(&page(), &read_table(), &request, &[])
         .unwrap()
         .render(&maud::html! { "strip words" });
     assert!(
@@ -426,7 +391,7 @@ fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
     );
     let mut message = page();
     message.document.header.target = "message:test:session:message".into();
-    let output = read(&message, &read_table(), &request, |_| Ok("/rows".into()))
+    let output = read(&message, &read_table(), &request, &[])
         .unwrap()
         .render(&maud::html! { "strip words" });
     assert!(!output.contains("read-jumps"), "{output}");
@@ -450,7 +415,7 @@ fn a_reading_of_a_query_is_headed_by_the_question_as_asked() {
         json!({"selection": reference, "view": "transcript"}),
         "synthetic",
     );
-    let output = read(&page, &read_table(), &request, |_| Ok("/rows".into()))
+    let output = read(&page, &read_table(), &request, &[])
         .unwrap()
         .render(&maud::html! {});
     assert!(

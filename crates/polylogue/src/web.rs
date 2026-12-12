@@ -13,6 +13,7 @@ mod reader;
 pub(crate) mod tls;
 
 use crate::daemon::service::Daemon;
+use crate::protocol::line::Rows;
 use axum::Router;
 use axum::extract::{Extension, Form, Path as UrlPath, Query, Request as HttpRequest, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -20,6 +21,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response as HttpResponse};
 use axum::routing::get;
 use command_surface::Answer;
+use command_surface::RunnableRequest;
 use polylogue_model::LockExt as _;
 use serde::Deserialize;
 use serde_json::Value;
@@ -664,7 +666,7 @@ async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) ->
 }
 
 /// What one operation answered for a view, with the lines that repeat it.
-pub(crate) struct Asked {
+struct Asked {
     pub answer: Answer<Value>,
     /// The command line a person runs for the request, as the operation
     /// table writes it; empty for a request refused before it had a form.
@@ -673,18 +675,72 @@ pub(crate) struct Asked {
     pub tool_call: Option<String>,
 }
 
-/// Asks one read-only operation for a view the way `GET /api/v1/…` asks
-/// it: the request built from the same query values, with its policy,
-/// deadline, freshness and identity, answered by the executor every
-/// client's request takes. Leaving the page cancels it.
-pub(crate) async fn ask(
+/// The blocking task returns one answer directly. Only a built-in status
+/// read or a line proven finite by its operation enters here. Dropping the
+/// view cancels the same child request as a disconnected HTTP client.
+async fn finite(
     web: &Arc<Web>,
-    lifetime: &Lifetime,
-    row: &'static crate::commands::Command,
-    values: &[(String, String)],
-) -> Asked {
-    let request = match api::get_request(row, values) {
-        Ok(request) => request,
+    request: RunnableRequest,
+    caller: crate::operation::Caller,
+) -> Answer<Value> {
+    let mut cancel = polylogue_store::cancellation::CancelOnDrop::new(caller.stop.clone());
+    let daemon = Arc::clone(&web.daemon);
+    let answer = tokio::task::spawn_blocking(move || {
+        let (events, answer) = crate::daemon::handler::answer_collected(&daemon, &request, &caller);
+        if events.is_empty() {
+            answer
+        } else {
+            crate::daemon::Failure::internal("a finite view answered with a stream").answer()
+        }
+    })
+    .await;
+    cancel.disarm();
+    answer.unwrap_or_else(|_| {
+        crate::daemon::Failure::internal("the request ended without an answer").answer()
+    })
+}
+
+fn read_caller(web: &Web, lifetime: &Lifetime) -> crate::operation::Caller {
+    lifetime.caller(
+        &Default::default(),
+        lifetime.authorship(&web.daemon.callers, false),
+    )
+}
+
+enum ViewRequest {
+    Status,
+    Listing(Rows),
+}
+
+async fn ask(web: &Arc<Web>, lifetime: &Lifetime, view: ViewRequest) -> Asked {
+    let (row, arguments) = match view {
+        ViewRequest::Status => (
+            crate::daemon::handler::row_of::<crate::daemon::service::handlers::Status>()
+                .expect("status has a row"),
+            serde_json::to_value(crate::protocol::status::Arguments::default()),
+        ),
+        ViewRequest::Listing(rows) => {
+            if crate::daemon::service::line::streams(&rows) || rows.wait.is_some() {
+                return Asked {
+                    answer: crate::daemon::Failure::bad_request("a view requires a finite listing")
+                        .answer(),
+                    command: String::new(),
+                    tool_call: None,
+                };
+            }
+            (line_row(), serde_json::to_value(rows))
+        }
+    };
+    let request = RunnableRequest::new(
+        row.name,
+        arguments.expect("view arguments serialize"),
+        polylogue_store::user_writes::new_request_id(),
+    );
+    let (answer, mut request) = match api::read_request(row, request) {
+        Ok(request) => (
+            finite(web, request.clone(), read_caller(web, lifetime)).await,
+            request,
+        ),
         Err(failure) => {
             return Asked {
                 answer: Answer::error(failure),
@@ -693,27 +749,16 @@ pub(crate) async fn ask(
             };
         }
     };
-    let command = crate::protocol::person_line(&request);
-    let tool_call = polylogue_render::web::tool_call(crate::commands::declarations(), &request);
-    let caller = lifetime.caller(
-        &Default::default(),
-        lifetime.authorship(&web.daemon.callers, false),
-    );
-    let answer = match api::execute(web, request, caller).await {
-        api::HttpReply::Answer(answer) => browser_response(*answer, &web.daemon.archive.root),
-        api::HttpReply::Stream(_) => {
-            crate::daemon::Failure::internal("a view's request answered with a stream").answer()
-        }
-    };
+    let root = &web.daemon.archive.root;
+    access::scrub_value(&mut request.arguments, root);
     Asked {
-        answer,
-        command,
-        tool_call,
+        answer: browser_response(answer, root),
+        command: crate::protocol::person_line(&request),
+        tool_call: polylogue_render::web::tool_call(crate::commands::declarations(), &request),
     }
 }
 
 impl Asked {
-    /// The answer as a section of a view lists it.
     fn listed(&self) -> pages::Listed<'_> {
         pages::Listed {
             answer: &self.answer,
@@ -722,19 +767,18 @@ impl Asked {
     }
 }
 
-/// The row of the line: a selection and its steps.
-pub(crate) fn line_row() -> &'static crate::commands::Command {
+fn line_row() -> &'static crate::commands::Command {
     crate::daemon::handler::row_of::<crate::daemon::service::line::Line>()
         .expect("the line has a row")
 }
 
-/// The query values of a listing: a selection and, where given, its page size.
-fn listing(selection: &str, page_size: Option<u64>) -> Vec<(String, String)> {
-    let mut values = vec![("selection".to_owned(), selection.to_owned())];
-    if let Some(size) = page_size {
-        values.push(("page_size".to_owned(), size.to_string()));
-    }
-    values
+fn listing(selection: impl Into<String>, page_size: Option<u64>, fields: &[&str]) -> ViewRequest {
+    ViewRequest::Listing(Rows {
+        selection: Some(selection.into()),
+        page_size: page_size.and_then(std::num::NonZeroU64::new),
+        fields: fields.iter().map(|name| (*name).to_owned()).collect(),
+        ..Rows::default()
+    })
 }
 
 /// Archive paths never reach a browser, in values, failures or notes: the
@@ -763,9 +807,7 @@ pub(crate) async fn status_strip(web: &Arc<Web>, lifetime: &Lifetime) -> maud::M
 }
 
 async fn status(web: &Arc<Web>, lifetime: &Lifetime) -> Asked {
-    let row = crate::daemon::handler::row_of::<crate::daemon::service::handlers::Status>()
-        .expect("status has a row");
-    ask(web, lifetime, row, &[]).await
+    ask(web, lifetime, ViewRequest::Status).await
 }
 
 /// All answer details appear together before the view's content.
@@ -841,13 +883,12 @@ async fn home(
     Extension(lifetime): Extension<Lifetime>,
 ) -> HttpResponse {
     let page = Some(pages::RECENT_SESSIONS);
-    let queries = [pages::WAITING, pages::RUNNING, pages::RECENT].map(|query| listing(query, page));
-    let one = |values| ask(&web, &lifetime, line_row(), values);
+    let one = |query| ask(&web, &lifetime, listing(query, page, &[]));
     let (status, waiting, running, recent) = tokio::join!(
         status(&web, &lifetime),
-        one(&queries[0]),
-        one(&queries[1]),
-        one(&queries[2])
+        one(pages::WAITING),
+        one(pages::RUNNING),
+        one(pages::RECENT)
     );
     answer_page(
         &pages::status_strip(&status.answer),
@@ -891,25 +932,23 @@ async fn search(
     if query.trim().is_empty() {
         return Redirect::to("/").into_response();
     }
-    let mut values: Vec<(String, String)> = pairs
-        .iter()
-        .map(|(name, value)| {
-            let name = if name == "q" { "selection" } else { name };
-            (name.to_owned(), value.clone())
-        })
-        .collect();
+    let mut values = pairs;
+    for (name, _) in &mut values {
+        if name == "q" {
+            *name = "selection".into();
+        }
+    }
     // A search that names no columns asks for a row's message count beside
     // the unit's own columns; a unit without one leaves it out. It is
-    // worked out for the page's rows only. A page read from
-    // a cursor keeps the columns its listing was asked with, which its
-    // link carries: a view's section continues here with its own.
+    // worked out for the page's rows only. Explicit cursors keep the
+    // columns of the original listing.
     if !values
         .iter()
         .any(|(name, _)| name == "fields" || name == "cursor")
     {
         values.extend(SEARCH_FIELDS.map(|field| ("fields".to_owned(), field.to_owned())));
     }
-    reader::render(&web, &lifetime, &values).await
+    reader::render(&web, &lifetime, api::get_request(line_row(), &values)).await
 }
 
 /// Cost asks its three queries over one session scope together: usage,
@@ -926,20 +965,19 @@ async fn cost(
         p.q.trim()
     };
     let [usage, daily, expensive] = pages::cost_queries(scope);
-    let mut by_cost = listing(&expensive, Some(pages::MOST_EXPENSIVE));
-    by_cost.extend(
-        pages::EXPENSIVE_FIELDS
-            .iter()
-            .map(|field| ("fields".to_owned(), (*field).to_owned())),
-    );
-    let queries = [listing(&usage, None), listing(&daily, None), by_cost];
-    let one = |values| ask(&web, &lifetime, line_row(), values);
+    let one = |view| ask(&web, &lifetime, view);
     let (strip, usage, daily, expensive) = tokio::join!(
         status_strip(&web, &lifetime),
-        one(&queries[0]),
-        one(&queries[1]),
-        one(&queries[2])
+        one(listing(usage, None, &[])),
+        one(listing(daily, None, &[])),
+        one(listing(
+            expensive,
+            Some(pages::MOST_EXPENSIVE),
+            &pages::EXPENSIVE_FIELDS
+        ))
     );
+    let scope = access::scrub(scope, &web.daemon.archive.root);
+    let scope = scope.as_str();
     answer_page_keeping(
         &strip,
         &[(&usage.answer, &usage.command)],
@@ -967,14 +1005,14 @@ async fn day(
             "a day is written YYYY-MM-DD",
         );
     };
-    let queries = pages::day_queries(date).map(|query| listing(&query, None));
-    let one = |values| ask(&web, &lifetime, line_row(), values);
+    let [sessions, usage, month, years] = pages::day_queries(date);
+    let one = |query| ask(&web, &lifetime, listing(query, None, &[]));
     let (strip, sessions, usage, month, years) = tokio::join!(
         status_strip(&web, &lifetime),
-        one(&queries[0]),
-        one(&queries[1]),
-        one(&queries[2]),
-        one(&queries[3])
+        one(sessions),
+        one(usage),
+        one(month),
+        one(years)
     );
     let asked = [sessions, usage, month, years];
     let details = asked
@@ -982,7 +1020,7 @@ async fn day(
         .map(|asked| (&asked.answer, asked.command.as_str()))
         .collect::<Vec<_>>();
     answer_page(&strip, &details, || {
-        let replies = std::array::from_fn(|i| asked[i].answer.value().unwrap()["reply"].clone());
+        let replies = std::array::from_fn(|i| &asked[i].answer.value().unwrap()["reply"]);
         let commands = std::array::from_fn(|i| asked[i].command.as_str());
         pages::day(date, &replies, &commands).with_tool_call(asked[0].tool_call.clone())
     })
@@ -1081,10 +1119,10 @@ async fn auth_js() -> HttpResponse {
         .into_response()
 }
 
-/// An HTML failure page with the failure's shared HTTP status. The message
-/// was already scrubbed of archive paths by `view`.
-fn failed_with(strip: &maud::Markup, failure: &command_surface::Failure) -> HttpResponse {
-    let answer = Answer::<Value>::error(failure.clone());
+/// Admission failures also cross the browser boundary, including any
+/// request fields quoted in a diagnostic.
+fn failed_with(web: &Web, strip: &maud::Markup, failure: command_surface::Failure) -> HttpResponse {
+    let answer = browser_response(Answer::<Value>::error(failure), &web.daemon.archive.root);
     answer_page(strip, &[(&answer, "")], no_view)
 }
 

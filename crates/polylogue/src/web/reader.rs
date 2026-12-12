@@ -3,65 +3,70 @@
 //! answered as a typed line and rendered as HTML: a read page in the
 //! reader, any other line as its text in the frame.
 use super::*;
-use crate::daemon::service::line::Line;
-use crate::protocol::line::{LineAnswer, Rows, Step, StepAnswer, StepOutcome};
-use command_surface::{Failure, FailureKind, OperationDeclarations, RunnableRequest};
-use polylogue_model::read::View;
+use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
+use command_surface::{Failure, FailureKind};
 use serde::Deserialize;
-
-/// The row a reader route reads through.
-fn row() -> &'static crate::commands::Command {
-    crate::daemon::handler::row_of::<Line>().expect("the line has a row")
-}
 
 pub(super) async fn rows(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
     Query(parameters): Query<Vec<(String, String)>>,
 ) -> HttpResponse {
-    render(&web, &lifetime, &parameters).await
+    render(&web, &lifetime, api::get_request(line_row(), &parameters)).await
 }
 
-/// Answers the line `parameters` give and renders it.
 pub(super) async fn render(
     web: &Arc<Web>,
     lifetime: &Lifetime,
-    parameters: &[(String, String)],
+    request: Result<RunnableRequest, Failure>,
 ) -> HttpResponse {
-    let row = row();
-    let request = match super::api::get_request(row, parameters) {
+    let mut request = match request {
         Ok(request) => request,
-        Err(failure) => return failed_with(&status_strip(web, lifetime).await, &failure),
+        Err(failure) => return failed_with(web, &status_strip(web, lifetime).await, failure),
     };
-    let caller = lifetime.caller(
-        &Default::default(),
-        lifetime.authorship(&web.daemon.callers, false),
-    );
-    let (strip, reply) = tokio::join!(
-        status_strip(web, lifetime),
-        super::api::execute(web, request.clone(), caller)
-    );
-    let strip = &strip;
+    let caller = read_caller(web, lifetime);
+    let root = &web.daemon.archive.root;
+    // Keep the original for execution. The browser copy supplies all
+    // rendered text, form values and alternate calls.
+    let original = request.clone();
+    access::scrub_value(&mut request.arguments, root);
+    request.request_id = access::scrub(&request.request_id, root);
+    request.cursor = request.cursor.map(|cursor| access::scrub(&cursor, root));
+    let rows = match Rows::deserialize(&request.arguments) {
+        Ok(rows) => rows,
+        Err(error) => {
+            return failed_with(
+                web,
+                &status_strip(web, lifetime).await,
+                Failure::new(FailureKind::BadRequest, error.to_string()),
+            );
+        }
+    };
+    let execute = async {
+        if crate::daemon::service::line::streams(&rows) {
+            api::execute(web, original, caller).await
+        } else {
+            api::HttpReply::Answer(Box::new(finite(web, original, caller).await))
+        }
+    };
+    let (strip, reply) = tokio::join!(status_strip(web, lifetime), execute);
     let answer = match reply {
-        super::api::HttpReply::Answer(answer) => *answer,
-        super::api::HttpReply::Stream(response) => return response,
+        api::HttpReply::Answer(answer) => browser_response(*answer, root),
+        api::HttpReply::Stream(response) => return response,
     };
-    let declarations = crate::commands::declarations();
-    let mut answer = browser_response(answer, &web.daemon.archive.root);
     let line = match answer.value().map(LineAnswer::deserialize).transpose() {
         Ok(line) => line,
         Err(error) => {
             return failed_with(
-                strip,
-                &Failure::new(FailureKind::Internal, error.to_string()),
+                web,
+                &strip,
+                Failure::new(FailureKind::Internal, error.to_string()),
             );
         }
     };
+    let declarations = crate::commands::declarations();
     let cli = crate::protocol::person_line(&request);
-    // A failed view keeps what was asked in the query field.
-    let asked = polylogue_model::JsonExt::str(&request.arguments, "selection")
-        .unwrap_or_default()
-        .to_owned();
+    let asked = rows.selection.as_deref().unwrap_or_default();
     if let Some(LineAnswer::Steps(steps)) = &line
         && steps.steps.len() == 1
         && let StepOutcome::Done {
@@ -69,151 +74,52 @@ pub(super) async fn render(
             ..
         } = &steps.steps[0].outcome
     {
-        let rows: Rows = match Rows::deserialize(&request.arguments) {
-            Ok(rows) => rows,
-            Err(error) => {
-                return failed_with(
-                    strip,
-                    &Failure::new(FailureKind::Internal, error.to_string()),
-                );
-            }
-        };
-        // A page past the start names where it starts, so another view of
-        // the same reading opens at the same place.
-        let continued = request.cursor.is_some()
-            || matches!(rows.steps.as_slice(), [Step::Read(read)] if read.cursor.is_some());
-        let place = continued
-            .then(|| {
-                page.document
-                    .items
-                    .iter()
-                    .find_map(|item| item.source.message.as_ref())
-            })
-            .flatten()
-            .map(|message| polylogue_model::message_reference(&message.to_string()));
-        return match polylogue_render::web::read(page, declarations, &request, |view| {
-            view_url(declarations, &request, rows.clone(), view, place.as_deref())
-        }) {
+        let rendered = crate::daemon::verbs::read::views::calls(&web.daemon, page, &request, &rows)
+            .and_then(|views| polylogue_render::web::read(page, declarations, &request, &views));
+        return match rendered {
             Ok(mut page) => {
                 page.command = cli.clone();
-                answer_page_keeping(strip, &[(&answer, &cli)], &asked, "", || page)
+                answer_page_keeping(&strip, &[(&answer, &cli)], asked, "", || page)
             }
-            Err(failure) => {
-                answer.outcome = command_surface::Outcome::Error(failure);
-                answer_page_keeping(strip, &[(&answer, &cli)], &asked, "", no_view)
-            }
+            Err(failure) => failed_with(web, &strip, failure),
         };
     }
-    // The shared details block owns all diagnostics, including partial failures.
-    let text = line
-        .as_ref()
-        .map(|line| crate::cli::print::line(line, command_surface::TextStyle::Plain))
-        .unwrap_or_default();
-    // A listing is the search page's table, with its row links; any
-    // other line is its text.
-    // Its pages continue in the search page, which asks with the
-    // options a cursor is bound to (`why`, the chosen fields).
-    let listing = match (&line, Rows::deserialize(&request.arguments)) {
-        (Some(LineAnswer::Listing(_)), Ok(rows)) => rows.selection.map(|selection| {
-            let paging = pages::Paging {
-                why: rows.why,
-                page_size: rows.page_size.map(std::num::NonZeroU64::get),
-                fields: rows.fields.clone(),
-                cursor: request.cursor.clone(),
+    answer_page_keeping(&strip, &[(&answer, &cli)], asked, "", || {
+        if let (Some(LineAnswer::Listing(listing)), Some(value)) = (&line, answer.value()) {
+            let report = match listing.as_ref() {
+                crate::protocol::query::Answer::Rows(_) => String::new(),
+                measure => crate::cli::print::query(measure, command_surface::TextStyle::Plain),
             };
-            (selection, paging)
-        }),
-        _ => None,
-    };
-    answer_page_keeping(strip, &[(&answer, &cli)], &asked, "", || {
-        match (&listing, answer.value()) {
-            (Some((selection, paging)), Some(value)) => {
-                pages::search(selection, &value["reply"], paging, &text, &cli)
-                    .with_tool_call(polylogue_render::web::tool_call(declarations, &request))
-            }
-            _ => pages::layout(
-                "Polylogue",
-                &asked,
+            return pages::search(
+                asked,
+                &value["reply"],
+                listing.navigation(),
+                request.cursor.is_some(),
+                &report,
                 &cli,
-                &format!("<pre>{}</pre>", polylogue_render::html::escape(&text)),
-            ),
+            )
+            .with_tool_call(polylogue_render::web::tool_call(declarations, &request));
         }
+        let text = line
+            .as_ref()
+            .map(|line| crate::cli::print::line(line, command_surface::TextStyle::Plain))
+            .unwrap_or_default();
+        pages::layout(
+            "Polylogue",
+            asked,
+            &cli,
+            &format!("<pre>{}</pre>", polylogue_render::html::escape(&text)),
+        )
     })
 }
 
-/// Change only the read step, with a fresh identity and no continuation.
-/// `place` is the message a continued page starts at: a view that shows
-/// messages in order starts there (`--from`), and a view of the whole
-/// session (overview, tree, live) takes no range.
-fn view_url(
-    declarations: &OperationDeclarations,
-    request: &RunnableRequest,
-    mut rows: Rows,
-    view: View,
-    place: Option<&str>,
-) -> Result<String, Failure> {
-    let [Step::Read(read)] = rows.steps.as_mut_slice() else {
-        return Err(Failure::new(
-            FailureKind::Internal,
-            "a read page needs a read step",
-        ));
-    };
-    let enters_context = view == View::Context && read.options.view != View::Context;
-    read.options
-        .set_view(view)
-        .map_err(|error| Failure::new(FailureKind::BadRequest, error.to_string()))?;
-    if matches!(view, View::Overview | View::Tree | View::Live) {
-        read.options.from = None;
-        read.options.until = None;
-        read.options.first = None;
-        read.options.last = None;
-        read.options.around = None;
-    } else if let Some(place) = place {
-        read.options.from = Some(place.to_owned());
-    }
-    if enters_context {
-        // A neighborhood can include messages after the selected context anchor.
-        read.options.around = None;
-    }
-    read.cursor = None;
-    let arguments = serde_json::to_value(rows)
-        .map_err(|error| Failure::new(FailureKind::Internal, error.to_string()))?;
-    polylogue_render::ready::reader_url(
-        declarations,
-        &RunnableRequest {
-            arguments,
-            cursor: None,
-            request_id: polylogue_store::user_writes::new_request_id(),
-            ..request.clone()
-        },
-    )
-}
-
-/// The reader for one object: its reference as the selection, read with
-/// the options the URL gives.
 async fn object(
     web: &Arc<Web>,
     lifetime: &Lifetime,
     target: String,
     parameters: Vec<(String, String)>,
 ) -> HttpResponse {
-    if parameters
-        .iter()
-        .any(|(name, _)| matches!(name.as_str(), "target" | "selection" | "steps"))
-    {
-        return failed(
-            &status_strip(web, lifetime).await,
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "the object URL already supplies selection and its read step",
-        );
-    }
-    let mut line = vec![
-        ("selection".to_owned(), target),
-        ("steps".to_owned(), "read".to_owned()),
-    ];
-    line.extend(parameters);
-    render(web, lifetime, &line).await
+    render(web, lifetime, api::object_request(target, &parameters)).await
 }
 
 pub(super) async fn session(
@@ -267,7 +173,7 @@ pub(super) async fn annotation(
             &status_strip(&web, &lifetime).await,
             StatusCode::BAD_REQUEST,
             "bad_request",
-            &error.to_string(),
+            &access::scrub(&error.to_string(), &web.daemon.archive.root),
         ),
     }
 }

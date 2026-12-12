@@ -244,10 +244,12 @@ fn every_relationship_is_reachable_and_search_pages_keep_the_query() {
         .await;
         let next = link(&body, "Next").expect("search continuation");
         // The link carries the columns the search asked for.
-        assert!(
-            next.starts_with("/search?q=messages&fields=%2Bmessages&cursor="),
-            "{next}"
+        let continuation = linked_request(&next);
+        assert_eq!(
+            continuation.arguments,
+            serde_json::json!({"selection":"messages","fields":["+messages"]})
         );
+        assert!(continuation.cursor.is_some());
         assert!(!body.contains("more: --cursor"));
         let (status, _, body) = send(&r, authed(get(&next)).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");

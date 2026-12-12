@@ -69,10 +69,12 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
 
         let second = page(&r, &link(&first, "Next").unwrap()).await;
         assert_eq!(range(&second), format!("Rows {}–{}", size + 1, 2 * size));
+        let first_call = linked_request(&link(&second, "First").unwrap());
         assert_eq!(
-            link(&second, "First").as_deref(),
-            Some("/search?q=messages&fields=%2Bmessages")
+            first_call.arguments,
+            serde_json::json!({"selection":"messages","fields":["+messages"]})
         );
+        assert_eq!(first_call.cursor, None);
         // Back from the second page is the first page's rows and range.
         let start = page(&r, &link(&second, "Previous").unwrap()).await;
         assert_eq!(rows(&start), rows(&first));
@@ -111,10 +113,12 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
         let home = page(&r, "/").await;
         assert_eq!(rows(&home).len(), 30, "{home}");
         let next = link(&home, "Next").expect("Home continues");
-        assert!(
-            next.starts_with("/search?q=query%3Arecent&page_size=30&cursor="),
-            "{next}"
+        let request = linked_request(&next);
+        assert_eq!(
+            request.arguments,
+            serde_json::json!({"selection":"query:recent","page_size":30})
         );
+        assert!(request.cursor.is_some());
         let more = page(&r, &next).await;
         assert_eq!(rows(&more).len(), 11, "{more}");
         assert_eq!(range(&more), "Rows 31–41");
@@ -227,6 +231,15 @@ fn another_view_of_a_continued_page_starts_at_the_same_message() {
         let path =
             polylogue_render::ready::http_url(crate::commands::declarations(), &next.request)
                 .unwrap();
+        assert_eq!(
+            current
+                .document
+                .footer
+                .place
+                .as_ref()
+                .map(ToString::to_string),
+            Some(starts_at.clone())
+        );
         let body = page(&r, &path).await;
         let views = html_elements(&body, "<nav class=\"read-views\"", "</nav>")[0];
         let view = |name: &str| {
@@ -467,5 +480,102 @@ fn only_the_page_asked_for_is_where_sign_in_returns_to() {
         )
         .await;
         assert_eq!(headers.get(header::SET_COOKIE), None);
+    });
+}
+
+#[test]
+fn listing_links_execute_with_the_accepted_options_and_exact_identity() {
+    let r = reader_with(2);
+    rt().block_on(async {
+        let tail = "/rows?selection=messages&fields=id&page_size=1&request_id=web-listing&budget_tokens=null&deadline=null";
+        let first = page(&r, tail).await;
+        let next = link(&first, "Next").unwrap();
+        let accepted = linked_request(tail);
+        assert_eq!(linked_request(&link(&first, "Rerun").unwrap()), accepted);
+        let mut continued = linked_request(&next);
+        let cursor = continued.cursor.take().expect("signed cursor");
+        assert_eq!(continued, accepted);
+        let second = page(&r, &next).await;
+        assert_eq!(range(&second), "Rows 2–2");
+        assert_eq!(linked_request(&link(&second, "First").unwrap()), accepted);
+        let previous = link(&second, "Previous").unwrap();
+        let mut back = linked_request(&previous);
+        assert_ne!(back.cursor.take().unwrap(), cursor);
+        assert_eq!(back, accepted);
+        assert_eq!(rows(&page(&r, &previous).await), rows(&first));
+        let mut why = linked_request(&link(&second, "Explain from the first page").unwrap());
+        assert_eq!(why.arguments.as_object_mut().unwrap().remove("why"), Some(Value::Bool(true)));
+        assert_eq!(why, accepted);
+    });
+}
+
+#[test]
+fn projected_session_cell_does_not_replace_the_message_action() {
+    let r = reader();
+    rt().block_on(async {
+        let html = page(
+            &r,
+            "/rows?selection=messages%20%7C%20fields%20session%2C%20id",
+        )
+        .await;
+        let row = rows(&html)[0];
+        assert!(
+            row.contains(r#"data-reference="message:claude-code:u1""#),
+            "{row}"
+        );
+        let first_link = row
+            .split_once("href=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        assert_eq!(first_link, "/m/claude-code%3Au1");
+        assert_eq!(session_hrefs(row), ["/s/claude-code%3As1"]);
+        let grouped = page(&r, "/rows?selection=messages%20%7C%20group%20by%20session").await;
+        let group = rows(&grouped)[0];
+        assert_eq!(session_hrefs(group), ["/s/claude-code%3As1"]);
+        assert!(!group.contains("data-row"), "{group}");
+    });
+}
+
+#[test]
+fn alternate_views_use_the_named_place_even_when_the_payload_cites_another_message() {
+    use polylogue_model::read::View;
+    let r = reader();
+    rt().block_on(async {
+        let mut page = read_page(&r, "session:claude-code:s1", &[]).await;
+        let place = polylogue_model::MessageId::parse("claude-code:u1").unwrap();
+        page.document.footer.place = Some(place);
+        for item in &mut page.document.items {
+            item.source.message =
+                Some(polylogue_model::MessageId::parse("claude-code:quoted").unwrap());
+        }
+        let accepted = linked_request(
+            "/rows?selection=session%3Aclaude-code%3As1&steps=read&cursor=opaque&budget=128",
+        );
+        let rows = Rows::deserialize(&accepted.arguments).unwrap();
+        let calls =
+            crate::daemon::verbs::read::views::calls(&r.web.daemon, &page, &accepted, &rows)
+                .unwrap();
+        let dialogue = &calls
+            .iter()
+            .find(|(view, _)| *view == View::Dialogue)
+            .unwrap()
+            .1
+            .request;
+        assert_eq!(dialogue.arguments["selection"], "session:claude-code:s1");
+        let step = &dialogue.arguments["steps"][0];
+        assert_eq!(step["from"], "message:claude-code:u1");
+        assert!(step.get("cursor").is_none());
+        assert_eq!(step["budget"], 128);
+        assert!(dialogue.cursor.is_none());
+        let overview = &calls
+            .iter()
+            .find(|(view, _)| *view == View::Overview)
+            .unwrap()
+            .1
+            .request;
+        assert!(overview.arguments["steps"][0].get("from").is_none());
     });
 }

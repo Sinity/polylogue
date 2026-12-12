@@ -36,8 +36,6 @@ fn cell_url(reference: &str, value: &Value) -> Option<String> {
         "session" => format!("/s/{}", encoded(id)),
         "document" => format!("/d/{}", encoded(id)),
         "message" => format!("/m/{}", encoded(id)),
-        // A hit opens at its message, with the messages around it.
-        "hit" => format!("/m/{}?around=3", encoded(id)),
         "annotation" => format!("/a/{}", encoded(id)),
         kind => crate::html::reference_url(&format!("{kind}:{id}"))?,
     };
@@ -88,26 +86,38 @@ fn render_table(
                 .collect()
         })
         .collect();
-    // A session row is named by the short reference the reply gives for
-    // it, in the cell of its own reference; typed back, it selects the row.
+    // A short label describes the occurrence, never a different session
+    // projected into one of its cells.
     let mut cells = cells;
-    let own = data["columns"]
+    let references = data["references"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .position(|column| column["reference"].is_string())
-        .filter(|at| data["columns"][*at]["reference"] == "session");
-    if let (Some(own), Some(short)) = (own, data["short_references"].as_array()) {
-        for (row, short) in cells.iter_mut().zip(short) {
-            if let (Some(cell), Some(short)) = (row.get_mut(own), short.as_str()) {
-                *cell = short.to_owned();
+        .filter(|refs| refs.len() == rows.len());
+    if let (Some(references), Some(short)) = (references, data["short_references"].as_array()) {
+        for (n, label) in short.iter().enumerate().take(rows.len()) {
+            let Some(label) = label.as_str() else {
+                continue;
+            };
+            let Some(session) = session_id(&references[n]) else {
+                continue;
+            };
+            for (at, (name, _)) in described.iter().enumerate() {
+                if data["columns"][at]["reference"] == "session"
+                    && rows[n][name.as_str()] == session
+                {
+                    cells[n][at] = if format == Format::Terminal {
+                        crate::terminal::escape(label)
+                    } else {
+                        label.to_owned()
+                    };
+                }
             }
         }
     }
     if format == Format::Html {
         html(data, &columns, &cells, &rows, out)?;
     } else {
-        terminal(&columns, &cells, &rows, out, color)?;
+        let numbered = references.is_some_and(|refs| refs.iter().all(Value::is_string));
+        terminal(&columns, &cells, &rows, out, color, numbered)?;
     }
     footer(data, format, out, counted)
 }
@@ -195,6 +205,7 @@ fn terminal(
     rows: &[&Value],
     out: &mut dyn Write,
     color: bool,
+    numbered: bool,
 ) -> io::Result<()> {
     let columns: Vec<String> = columns.iter().map(|s| crate::terminal::escape(s)).collect();
     if cells.is_empty() {
@@ -223,14 +234,20 @@ fn terminal(
     };
     // Rows are numbered: `@N` names row N of this list in a later command.
     let num = cells.len().to_string().len() + 1;
-    writeln!(out, "{:num$}  {}", "", line(&columns))?;
+    if numbered {
+        write!(out, "{:num$}  ", "")?;
+    }
+    writeln!(out, "{}", line(&columns))?;
     let (open, close) = if color {
         ("\x1b[1m", "\x1b[0m")
     } else {
         ("", "")
     };
     for (n, (r, row)) in cells.iter().zip(rows).enumerate() {
-        writeln!(out, "{:<num$}  {}", format!("@{}", n + 1), line(r))?;
+        if numbered {
+            write!(out, "{:<num$}  ", format!("@{}", n + 1))?;
+        }
+        writeln!(out, "{}", line(r))?;
         if let Some(s) = marked(&row["snippet"], open, close, crate::terminal::escape) {
             writeln!(out, "    {s}")?;
         }
@@ -263,6 +280,33 @@ fn attached(row: &Value, out: &mut dyn Write, indent: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn session_id(reference: &Value) -> Option<String> {
+    match polylogue_model::Reference::parse(reference.as_str()?).ok()? {
+        polylogue_model::Reference::Session(session) => Some(session.to_string()),
+        _ => None,
+    }
+}
+
+/// Only the listing's native target can make a row keyboard-actionable.
+/// A projected cell can still link to an entirely different object.
+fn row_target(data: &Value, n: usize) -> Option<(&str, String)> {
+    let references = data["references"].as_array()?;
+    if references.len() != data["rows"].as_array()?.len() {
+        return None;
+    }
+    let reference = references.get(n)?.as_str()?;
+    let href = crate::html::reference_url(reference)?;
+    crate::html::safe_url(&href).then_some((reference, href))
+}
+
+fn open_row(out: &mut dyn Write, tag: &str, target: Option<&(&str, String)>) -> io::Result<()> {
+    write!(out, "<{tag} class=\"hit\" tabindex=\"-1\"")?;
+    if let Some((reference, _)) = target {
+        write!(out, " data-row data-reference=\"{}\"", escape(reference))?;
+    }
+    write!(out, ">")
+}
+
 fn html(
     data: &Value,
     columns: &[String],
@@ -277,7 +321,7 @@ fn html(
         .filter(|column| column["name"].is_string())
         .collect();
     if has_snippets(rows) {
-        return hits(columns, &descriptors, cells, rows, out);
+        return hits(data, columns, &descriptors, cells, rows, out);
     }
     writeln!(out, "<div class=\"table-scroll\"><table class=\"results\">")?;
     write!(out, "<thead><tr>")?;
@@ -285,16 +329,30 @@ fn html(
         write!(out, "<th{}>{}</th>", figure(descriptor), escape(column))?;
     }
     writeln!(out, "</tr></thead><tbody>")?;
-    for (r, row) in cells.iter().zip(rows) {
-        write!(out, "<tr class=\"hit\" tabindex=\"-1\">")?;
+    for (n, (r, row)) in cells.iter().zip(rows).enumerate() {
+        let target = row_target(data, n);
+        open_row(out, "tr", target.as_ref())?;
         for (i, v) in r.iter().enumerate() {
             let column = descriptors[i];
             let value = &row[columns[i].as_str()];
             write!(out, "<td{}>", figure(column))?;
-            match column["reference"]
+            let cell = column["reference"]
                 .as_str()
-                .and_then(|reference| cell_url(reference, value))
+                .and_then(|reference| cell_url(reference, value));
+            // The shell opens the first link. Keep the native action first,
+            // including when no displayed column contains that target.
+            if i == 0
+                && let Some((reference, href)) = &target
+                && cell.as_ref() != Some(href)
             {
+                write!(
+                    out,
+                    "<a data-open href=\"{}\" title=\"{}\">Open</a> ",
+                    escape(href),
+                    escape(reference)
+                )?;
+            }
+            match cell {
                 Some(href) => write!(
                     out,
                     "<a href=\"{}\"{}>{}</a>",
@@ -353,6 +411,7 @@ pub(crate) fn minute(time: &str) -> &str {
 /// (where the row has one), its other columns as one line of facts, and the
 /// matched passage, which opens at its message.
 fn hits(
+    data: &Value,
     columns: &[String],
     descriptors: &[&Value],
     cells: &[Vec<String>],
@@ -360,38 +419,35 @@ fn hits(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let named = |name: &str| columns.iter().position(|column| column == name);
-    // The row's own reference is the first column that holds one.
-    let own = descriptors
-        .iter()
-        .position(|column| column["reference"].is_string());
     let url = |at: usize, row: &Value| {
         descriptors[at]["reference"]
             .as_str()
             .and_then(|reference| cell_url(reference, &row[columns[at].as_str()]))
     };
-    let title = named("title").filter(|_| own.is_some());
+    let title = named("title");
     writeln!(out, "<ol class=\"hits\">")?;
-    for (r, row) in cells.iter().zip(rows) {
-        write!(
-            out,
-            "<li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\">"
-        )?;
-        if let (Some(title), Some(own)) = (title, own) {
-            // A row without a title is named by its reference.
-            let text = if row[columns[title].as_str()].is_null() {
-                &r[own]
-            } else {
-                &r[title]
-            };
-            match url(own, row) {
-                Some(href) => write!(
-                    out,
-                    "<a class=\"hit-title\" href=\"{}\">{}</a> ",
-                    escape(&href),
-                    escape(text)
-                )?,
-                None => write!(out, "<span class=\"hit-title\">{}</span> ", escape(text))?,
-            }
+    for (n, (r, row)) in cells.iter().zip(rows).enumerate() {
+        let target = row_target(data, n);
+        open_row(out, "li", target.as_ref())?;
+        write!(out, "<div class=\"hit-head\">")?;
+        let own = target.as_ref().and_then(|(_, href)| {
+            (0..columns.len()).find(|&at| url(at, row).as_ref() == Some(href))
+        });
+        let heading = title
+            .filter(|&at| !row[columns[at].as_str()].is_null())
+            .map(|at| r[at].as_str());
+        if let Some((reference, href)) = &target {
+            let text = heading
+                .or_else(|| own.map(|at| r[at].as_str()))
+                .unwrap_or(reference);
+            write!(
+                out,
+                "<a class=\"hit-title\" href=\"{}\">{}</a> ",
+                escape(href),
+                escape(text)
+            )?;
+        } else if let Some(text) = heading {
+            write!(out, "<span class=\"hit-title\">{}</span> ", escape(text))?;
         }
         write!(out, "<span class=\"hit-facts\">")?;
         // One time first, then the row's reference, then the rest. The
@@ -422,7 +478,7 @@ fn hits(
             first = false;
             let name = escape(&columns[at]);
             // The title already links the row's own page.
-            let link = url(at, row).filter(|_| Some(at) != own || title.is_none());
+            let link = url(at, row).filter(|_| Some(at) != own);
             match (descriptors[at]["kind"].as_str(), link) {
                 (_, Some(href)) => write!(
                     out,
@@ -460,20 +516,28 @@ fn hits(
         let snippet = &row["snippet"];
         if let Some(passage) = marked(snippet, "<mark>", "</mark>", escape) {
             write!(out, "<p class=\"passage\">")?;
-            match cell_url("hit", &snippet["message"]) {
+            let hit = data["hits"][n.to_string()]
+                .as_str()
+                .and_then(|source| polylogue_model::Reference::parse(source).ok())
+                .and_then(|source| match source {
+                    polylogue_model::Reference::Message(id) => Some(format!(
+                        "/m/{}?around=3",
+                        web_shell::encode_url_component(&id.to_string())
+                    )),
+                    _ => None,
+                })
+                .filter(|href| crate::html::safe_url(href));
+            match hit {
                 Some(href) => write!(out, "<a href=\"{}\">{passage}</a>", escape(&href))?,
                 None => write!(out, "{passage}")?,
             }
             // A hit in another session than the row's (a subagent or a
             // continuation the row folds in) says which, so the match is
             // found where the row's own session does not hold it.
-            let session = descriptors
-                .iter()
-                .position(|column| column["reference"] == "session")
-                .and_then(|at| row[columns[at].as_str()].as_str());
+            let session = session_id(&data["references"][n]);
             if let Some(other) = snippet["session"]
                 .as_str()
-                .filter(|other| session.is_some() && Some(*other) != session)
+                .filter(|other| session.is_some() && Some(*other) != session.as_deref())
             {
                 let name = escape(&format!("session:{other}"));
                 match cell_url("session", &snippet["session"]) {
@@ -562,8 +626,8 @@ fn count_line(data: &Value, things: &str) -> String {
     let first = data["offset"].as_u64().unwrap_or(0) + 1;
     let last = first - 1 + shown as u64;
     match count {
-        Some(count) if first > 1 => format!("{things} {first}–{last} of {count}"),
-        None if first > 1 => format!("{things} {first}–{last}; count deferred"),
+        Some(count) if first > 1 && shown > 0 => format!("{things} {first}–{last} of {count}"),
+        None if first > 1 && shown > 0 => format!("{things} {first}–{last}; count deferred"),
         Some(0) if !incomplete => format!("no {things}"),
         Some(count) if shown as u64 == count => format!("{count} {}", named(count)),
         Some(count) => format!("{shown} of {count} {things}"),

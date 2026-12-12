@@ -94,6 +94,12 @@ fn html_elements<'a>(html: &'a str, opening: &str, closing: &str) -> Vec<&'a str
         .collect()
 }
 
+fn linked_request(url: &str) -> RunnableRequest {
+    assert!(url.starts_with("/rows?"), "{url}");
+    let Query(pairs) = Query::<Vec<(String, String)>>::try_from_uri(&url.parse().unwrap()).unwrap();
+    api::get_request(line_row(), &pairs).unwrap()
+}
+
 fn session_hrefs(html: &str) -> Vec<&str> {
     html.split("href=\"")
         .skip(1)
@@ -537,20 +543,22 @@ fn search_renders_the_cli_answer_with_session_links() {
         // repeats the request; the reasons for the rows are one link away.
         // It adds the message count to the unit's own columns.
         assert_copy_command(&page, "polylogue --fields '+messages' -- parser");
-        assert!(
-            page.contains("<a href=\"/search?q=parser&amp;why=true&amp;fields=%2Bmessages\">Explain these rows</a>"),
-            "{page}"
+        let href = page
+            .split_once("\">Explain these rows</a>")
+            .unwrap()
+            .0
+            .rsplit_once("href=\"")
+            .unwrap()
+            .1
+            .replace("&amp;", "&");
+        let why = linked_request(&href);
+        assert_eq!(
+            why.arguments,
+            serde_json::json!({"selection":"parser", "why":true,"fields":["+messages"]})
         );
-        let req = authed(get(
-            "/search?q=parser&why=true&fields=%2Bmessages",
-        ))
-        .body(Body::empty())
-        .unwrap();
+        let req = authed(get(&href)).body(Body::empty()).unwrap();
         let (_, _, explained) = send(&r, req).await;
-        assert_copy_command(
-            &explained,
-            "polylogue --fields '+messages' --why -- parser",
-        );
+        assert_copy_command(&explained, "polylogue --fields '+messages' --why -- parser");
         assert!(!explained.contains("Explain these rows"), "{explained}");
         // A query error shows its message with the failure status.
         let req = authed(get("/search?q=repo%3A%28"))
