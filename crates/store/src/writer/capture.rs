@@ -286,7 +286,7 @@ impl WriterSender {
 
 /// A group handed to the capture thread, with who waits for it.
 pub(super) struct CaptureJob {
-    index: WriterQueue,
+    index: Arc<WriterQueue>,
     group: Vec<PreparedBatch>,
     atomic: bool,
     replay: bool,
