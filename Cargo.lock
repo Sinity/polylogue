@@ -2187,7 +2187,6 @@ dependencies = [
  "polylogue-model",
  "polylogue-render",
  "polylogue-store",
- "polylogue-testkit",
  "query-language",
  "serde",
  "serde_json",
@@ -2290,7 +2289,6 @@ version = "0.1.0"
 dependencies = [
  "polylogue-engine",
  "polylogue-model",
- "polylogue-sources",
  "polylogue-store",
  "serde_json",
  "tempfile",
