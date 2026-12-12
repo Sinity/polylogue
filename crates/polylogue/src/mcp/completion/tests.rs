@@ -47,6 +47,7 @@ fn completion_route_uses_full_query_cursor_and_preserves_the_suffix() {
             None,
             &CancellationToken::new(),
             None,
+            &Default::default(),
         ))
         .unwrap();
     assert!(!failed, "{direct}");
