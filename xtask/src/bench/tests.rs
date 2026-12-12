@@ -207,6 +207,13 @@ fn a_split_index_is_measured_and_copied_without_sharing_its_writes() {
 #[test]
 fn a_reindex_copies_only_the_record_and_other_non_index_files() {
     let dir = tempfile::tempdir().unwrap();
+    // A copy of a daemon-created archive on Btrfs should inherit the same
+    // setting on the database itself. Other hosts still check the contents.
+    let with_flag = std::process::Command::new("chattr")
+        .args(["+C", "--"])
+        .arg(dir.path())
+        .output()
+        .is_ok_and(|result| result.status.success());
     for name in ["archive.db", "index.db", "index.db-wal", "blobs"] {
         fs::write(dir.path().join(name), b"x").unwrap();
     }
@@ -236,6 +243,13 @@ fn a_reindex_copies_only_the_record_and_other_non_index_files() {
             .is_empty()
     );
     assert_eq!(fs::read(again.join("archive.db")).unwrap(), b"x");
+    assert_eq!(cold::no_cow_flag(&again.join("index.db")), None);
+    if with_flag && cold::no_cow_flag(&dir.path().join("archive.db")) == Some(true) {
+        assert_eq!(cold::no_cow_flag(&again.join("archive.db")), Some(true));
+        // Check a new index file as well as the copied database.
+        fs::write(again.join("index.db"), b"index").unwrap();
+        assert_eq!(cold::no_cow_flag(&again.join("index.db")), Some(true));
+    }
     assert!(cold::index_entry("index", "index") && !cold::index_entry("indexes", "index"));
 }
 
@@ -1170,7 +1184,10 @@ fn reads_under_load_report_percentiles_and_failures_by_class() {
                 "read",
                 2.0,
                 Some(4),
-                Some(json!({"error": {"code": "deadline"}})),
+                Some(json!({
+                    "error": {"code": "deadline"},
+                    "notes": ["stopped during read composition after 123 SQLite steps"]
+                })),
             ),
             timing("search", 0.2, Some(0), None),
         ],
@@ -1182,6 +1199,10 @@ fn reads_under_load_report_percentiles_and_failures_by_class() {
     assert_eq!(detail["failures"][0]["probe"], 3);
     assert_eq!(detail["failures"][0]["reason"]["error"]["code"], "deadline");
     assert_eq!(detail["failures"][0]["reason"]["exit_code"], 4);
+    assert_eq!(
+        detail["failures"][0]["reason"]["notes"][0],
+        "stopped during read composition after 123 SQLite steps"
+    );
     assert_eq!(
         cold::search_word("Fix the parser: offsets").as_deref(),
         Some("offsets")
