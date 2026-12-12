@@ -40,7 +40,7 @@ pub struct QueryBinding {
 #[derive(Clone)]
 enum Syntax {
     Shared(Arc<BoundQuery>),
-    Owned(Query),
+    Owned(Arc<Query>),
 }
 
 impl Syntax {
@@ -254,7 +254,7 @@ impl QueryBinding {
         typing: TypingAt<'_>,
         binder: &Binder<'_>,
     ) -> Result<Self, QueryError> {
-        Self::bind(Syntax::Owned(query), typing, binder)
+        Self::bind(Syntax::Owned(Arc::new(query)), typing, binder)
     }
 
     pub(crate) fn of_bound(
