@@ -157,6 +157,9 @@ pub(crate) struct Selection {
         allow_negative_numbers = true
     )]
     test_threads: Option<String>,
+    /// Run the rest of the selected tests after a failure.
+    #[arg(long)]
+    no_fail_fast: bool,
     #[command(flatten)]
     targets: Targets,
     /// Cargo's spelling of the default: every package's tests.
@@ -303,6 +306,9 @@ impl Selection {
             if let Some(value) = value {
                 arguments.extend([flag.to_owned(), value.clone()]);
             }
+        }
+        if self.no_fail_fast {
+            arguments.push("--no-fail-fast".into());
         }
         arguments.extend(rest);
         Ok(Some(arguments))

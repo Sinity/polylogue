@@ -182,6 +182,20 @@ fn resource_limits_do_not_broaden_package_or_target_selection() {
 }
 
 #[test]
+fn continuing_after_failures_preserves_the_selected_build() {
+    let scope = ["-p", "polylogue-store", "--lib", "-E", "test(rows)"];
+    let options = ["--build-jobs", "3", "--test-threads", "4", "--no-fail-fast"];
+    for args in [
+        [options.as_slice(), &scope].concat(),
+        [scope.as_slice(), &options].concat(),
+    ] {
+        let mut expected = arguments(&scope).unwrap().unwrap();
+        expected.extend(owned(&options));
+        assert_eq!(arguments(&args).unwrap().unwrap(), expected);
+    }
+}
+
+#[test]
 fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
     assert_eq!(
         arguments(&[
