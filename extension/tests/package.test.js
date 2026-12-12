@@ -10,18 +10,6 @@ import { browserVersion } from "../scripts/package.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sourceManifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
 const sourceVersion = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
-// Independent release oracle, separate from the production input declaration.
-const members = [
-  "manifest.json", "src/actions/chatgpt.js", "src/background.js",
-  "src/background/import_job.js", "src/background/base64.js", "src/background/capture.js",
-  "src/background/chat_actions.js", "src/background/download_job.js",
-  "src/background/host.js", "src/background/main.js", "src/background/notes.js",
-  "src/background/outbox.js", "src/background/provider.js", "src/background/providers.js",
-  "src/background/tabs.js",
-  "src/content/chatgpt.js", "src/content/claude.js", "src/content/gemini.js",
-  "src/content/grok.js", "src/content/page.js", "src/content/panel.js",
-  "src/capture_state.js", "src/popup.html", "src/popup.js", "src/wording.js",
-].sort();
 const hosts = ["https://chatgpt.com/*", "https://claude.ai/*", "https://grok.com/*", "https://gemini.google.com/*"];
 const tools = JSON.parse(execFileSync("python3", ["-c", "import json, shutil; print(json.dumps({name: shutil.which(name) for name in ['zip', 'python3']}))"], { encoding: "utf8" }));
 
@@ -39,11 +27,26 @@ function sourceHashes() {
   return hashes;
 }
 
-function inspect(archive) {
-  return JSON.parse(execFileSync(tools.python3, ["-c", `import hashlib, json, sys, zipfile
+function inspect(archive, out) {
+  const unpacked = mkdtempSync(join(out, "worker-"));
+  const actual = JSON.parse(execFileSync(tools.python3, ["-c", `import hashlib, json, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as archive:
+    archive.extractall(sys.argv[2])
     print(json.dumps({"members": sorted(archive.namelist()), "manifest": json.loads(archive.read("manifest.json")), "hashes": {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist() if name != "manifest.json"}}))
-`, archive], { encoding: "utf8" }));
+`, archive, unpacked], { encoding: "utf8" }));
+  // Use the browser's entry point and the archive's own module graph. A
+  // source-tree import can hide a missing transitive dependency in a release.
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { writeFileSync } from "node:fs";
+    writeFileSync("package.json", '{"type":"module"}');
+    const { fakeChrome } = await import(process.argv[1]);
+    globalThis.chrome = fakeChrome();
+    await import("./" + process.argv[2]);
+    const reply = await chrome.runtime.sendMessage({ type: "polylogue.settings", automatic: false });
+    if (reply?.automatic !== false) throw new Error("packaged worker did not answer");
+  `, new URL("./support/fake_chrome.js", import.meta.url).href, actual.manifest.background.service_worker],
+  { cwd: unpacked, stdio: "pipe" });
+  return actual;
 }
 
 function verify(out, version, rawVersion, before, revision = null) {
@@ -54,8 +57,9 @@ function verify(out, version, rawVersion, before, revision = null) {
     artifacts: { chrome: `polylogue-browser-capture-${version}-chrome.zip`, firefox: `polylogue-browser-capture-${version}-firefox.xpi` },
   });
   for (const browser of ["chrome", "firefox"]) {
-    const actual = inspect(join(out, summary.artifacts[browser]));
-    expect(actual.members).toEqual(members);
+    const actual = inspect(join(out, summary.artifacts[browser]), out);
+    const sources = Object.keys(before).filter((path) => path.startsWith("src/"));
+    expect(actual.members).toEqual(["manifest.json", ...sources].sort());
     expect(actual.manifest.host_permissions).toEqual(hosts);
     expect(actual.manifest.permissions).toEqual(["alarms", "nativeMessaging", "scripting", "storage", "tabs"]);
     const expected = structuredClone(sourceManifest);
