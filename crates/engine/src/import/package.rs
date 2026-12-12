@@ -446,7 +446,7 @@ fn expand(
     // The container's bytes: its own file when it was given directly, else
     // its prepared member bytes. Neither is stored.
     let mut descriptor = None;
-    let (mut file, hash, length): (Box<dyn ReadSeek>, _, _) = match body {
+    let (mut file, hash, length): (Box<dyn ReadSeek>, _, _) = match &body {
         Received::Prepared(bytes) => (
             Box::new(bytes.reader().map_err(std::io::Error::other)?),
             bytes.hash(),
@@ -455,9 +455,9 @@ fn expand(
         Received::Zip(_) => unreachable!("a ZIP attachment is never expanded"),
         Received::File(hash, facts) => {
             let file = SourceFile::open(&path)?;
-            unchanged(&file.0, facts, facts.size)?;
-            descriptor = Some((file.0.try_clone()?, facts));
-            (Box::new(file), hash, facts.size)
+            unchanged(&file.0, *facts, facts.size)?;
+            descriptor = Some((file.0.try_clone()?, *facts));
+            (Box::new(file), *hash, facts.size)
         }
     };
     if seen.ancestors.contains(&hash) {
@@ -488,18 +488,20 @@ fn expand(
             // A member that starts like a ZIP archive and cannot be read as
             // one (a damaged download kept in a Drive folder) is kept as its
             // bytes: its container was read without fault.
-            Err(error) if bytes.is_some() => {
+            Err(error) => {
+                let Received::Prepared(bytes) = body else {
+                    return Err(zip_error(error));
+                };
                 drop(file);
                 return sink(Walked::Member(Box::new(Member {
                     path,
-                    bytes: bytes.expect("checked"),
+                    bytes,
                     origin: polylogue_sources::origin::by_name(KEPT),
                     in_container,
                     refusal: None,
                     not_expanded: Some(format!("not a readable ZIP archive: {error}")),
                 })));
             }
-            Err(error) => return Err(zip_error(error)),
         };
         member_count = entries.len() as u64;
         let mut listed = Vec::new();
