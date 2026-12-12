@@ -34,22 +34,30 @@ fn seen_mark_written_only_when_it_advances() {
         .writer
         .archive()
         .submit(first_request.clone(), None)
-        .map(|committed| committed.outcome)
         .unwrap();
-    assert!(!receipt.outcome.repeat);
+    assert!(!receipt.outcome.outcome.repeat);
     assert!(
-        receipt.written.is_empty(),
+        receipt.outcome.written.is_empty(),
         "reading marks supply no undo targets"
     );
+    assert!(archive.writer.flush().unwrap().errors.is_empty());
     let after_first = pool.reader().unwrap().read_position().unwrap();
-    assert!(
-        archive
-            .writer
-            .archive()
-            .user(request("seen-same", mark.clone()))
-            .unwrap()
-            .repeat
+    assert_eq!(
+        after_first,
+        ReadPosition {
+            authored: mark.at.authored + 1,
+            ..mark.at.clone()
+        }
     );
+    let same = archive
+        .writer
+        .archive()
+        .submit(request("seen-same", mark.clone()), None)
+        .unwrap();
+    assert!(same.outcome.outcome.repeat);
+    assert_eq!(same.position, receipt.position);
+    assert!(same.outcome.written.is_empty());
+    assert!(archive.writer.flush().unwrap().errors.is_empty());
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), after_first);
     assert!(
         pool.reader()
@@ -97,7 +105,13 @@ fn seen_mark_written_only_when_it_advances() {
     drop(pool);
     archive.restart();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    assert!(archive.writer.archive().user(first_request).unwrap().repeat);
+    let replay = archive
+        .writer
+        .archive()
+        .submit(first_request, None)
+        .unwrap();
+    assert!(replay.outcome.outcome.repeat);
+    assert_eq!(replay.position, receipt.position);
     assert_eq!(
         pool.reader()
             .unwrap()

@@ -2064,7 +2064,10 @@ impl IndexWriterThread {
         }
         let _doing = crate::activity::doing("applying archive commits");
         let tx = crate::unit::Unit::begin(&self.index)?;
-        let before = tx.total_changes();
+        // Seals and follow cursors must commit even when the archive write
+        // (e.g. a seen mark) has no index projection. Only projection writes
+        // advance the content counter and wake content subscribers.
+        let mut content = false;
         let mut counter = None;
         // The commits being taken in, newest first: those after
         // `inputs_commit` through `below` are left, those after `below`
@@ -2076,6 +2079,7 @@ impl IndexWriterThread {
         let mut done = through >= followed.inputs;
         if through > kept.inputs {
             let after = below.saturating_sub(FOLLOW_STEP).max(kept.inputs);
+            let before = tx.total_changes();
             capture::take_in_inputs(&tx, after, below, through)?;
             crate::assets::take_in_members(&tx, after, below)?;
             let moved = capture::take_in_revisions(&tx, after, below)?;
@@ -2084,6 +2088,7 @@ impl IndexWriterThread {
                 recompute::recompose_inputs(&tx, number, &moved, self.location.price_catalog())?;
                 counter = Some(number);
             }
+            content = tx.total_changes() != before;
             if after > kept.inputs {
                 crate::meta_set(&tx, INPUTS_TAKING_IN, format!("{through} {after}"))?;
                 done = false;
@@ -2101,12 +2106,13 @@ impl IndexWriterThread {
                 |row| row.get(0),
             )?;
             if alternates {
+                let before = tx.total_changes();
                 crate::alternates::project(&tx)?;
+                content |= tx.total_changes() != before;
             }
             crate::meta_set(&tx, AUTHORED_COMMIT, followed.authored.to_string())?;
         }
-        let changed = tx.total_changes() != before;
-        if changed && counter.is_none() {
+        if content && counter.is_none() {
             bump_counter(&tx)?;
         }
         tx.commit()?;
@@ -2117,8 +2123,8 @@ impl IndexWriterThread {
             followed: done.then_some(followed),
             // Recomposed sessions wait for their summaries.
             derived_from: counter.is_some(),
-            content: changed,
-            units: u64::from(changed),
+            content,
+            units: 1,
             wrote: record::Wrote::ArchiveFollowed,
             ..AfterCommit::default()
         });

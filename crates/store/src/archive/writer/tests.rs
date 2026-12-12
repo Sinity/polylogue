@@ -1,5 +1,6 @@
 use super::*;
 use crate::blobs::Change;
+use crate::completion::CommittedParts;
 use crate::{Archive, Writer};
 use crate::{InputKey, Observation};
 use polylogue_model::Timestamp;
@@ -61,14 +62,26 @@ fn writer_restore_changes_the_snapshot_once() {
     let original = alternate();
     let destination = crate::fixture::writer::WriterArchive::new();
     let pool = crate::ReadPool::open(&destination.archive).unwrap();
+    let before = pool.reader().unwrap().read_position().unwrap();
+    let commits = destination.writer.completion_commits();
     destination
         .writer
         .archive()
         .restore_authored(original.clone())
         .unwrap();
     // The alternate's text reaches the index once the index writer follows.
-    destination.writer.flush_rows().unwrap();
+    assert!(destination.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(
+        commits.try_recv().unwrap(),
+        CommittedParts {
+            authored: true,
+            content: true,
+            query_records: false,
+        }
+    );
     let first = pool.reader().unwrap().read_position().unwrap();
+    assert_eq!(first.index, before.index + 1);
+    assert_eq!(first.authored, before.authored + 1);
     assert!(
         destination
             .writer
@@ -115,6 +128,8 @@ fn writer_restore_changes_the_snapshot_once() {
 #[test]
 fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
     let archive = crate::fixture::writer::WriterArchive::new();
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let before = pool.reader().unwrap().read_position().unwrap();
     let commits = archive.writer.completion_commits();
     let request = UserRequest {
         authorship: polylogue_model::authorship::Authorship {
@@ -130,9 +145,32 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
             machine: None,
         },
     };
-    archive.writer.archive().user(request.clone()).unwrap();
-    commits.try_recv().unwrap();
-    archive.writer.archive().user(request.clone()).unwrap();
+    let first = archive
+        .writer
+        .archive()
+        .submit(request.clone(), None)
+        .unwrap();
+    assert!(!first.outcome.outcome.repeat);
+    assert_eq!(commits.try_recv().unwrap(), CommittedParts::AUTHORED);
+    // Following a setting advances the durable archive cursor without
+    // publishing a second change to readers of index content.
+    assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
+    let reader = pool.reader().unwrap();
+    assert_eq!(reader.projected_archive_position().unwrap(), first.position);
+    assert_eq!(reader.read_position().unwrap().index, before.index);
+    drop(reader);
+    assert!(matches!(
+        commits.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let replay = archive
+        .writer
+        .archive()
+        .submit(request.clone(), None)
+        .unwrap();
+    assert!(replay.outcome.outcome.repeat);
+    assert_eq!(replay.position, first.position);
+    assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
     assert!(matches!(
         commits.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -145,6 +183,8 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
         archive.writer.archive().user(changed),
         Err(StoreError::Conflict(_))
     ));
+    assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(archive.writer.archive_position(), first.position);
     assert!(matches!(
         commits.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -357,3 +397,4 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
 
 mod commits;
 mod saved;
+mod text_links;
