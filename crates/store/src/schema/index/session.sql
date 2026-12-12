@@ -165,6 +165,7 @@ CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT N
 CREATE INDEX message_source ON message(input_pk, source_chain, source_start);
 CREATE INDEX message_content_group ON message(content_group);
 CREATE INDEX message_stated_id ON message(stated_id) WHERE stated_id IS NOT NULL;
+CREATE INDEX message_sparse ON message(coalesce(stated_id,id)) WHERE typeof(block_shape)='blob';
 CREATE INDEX message_stated_session ON message(stated_session) WHERE stated_session IS NOT NULL;
 CREATE INDEX message_response ON message(input_pk, source_chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_content_name ON message(input_pk, source_chain, content_name, source_start) WHERE content_name IS NOT NULL;
@@ -217,6 +218,7 @@ CREATE TABLE message_other_parse (
   PRIMARY KEY (input_pk, chain, message_id, session_id)
 ) STRICT;
 CREATE INDEX message_other_parse_id ON message_other_parse(message_id);
+CREATE INDEX message_other_parse_sparse ON message_other_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE INDEX message_other_parse_message ON message_other_parse(message_pk) WHERE message_pk IS NOT NULL;
 CREATE INDEX message_other_parse_session ON message_other_parse(session_id);
 CREATE INDEX message_other_parse_source ON message_other_parse(input_pk, chain, source_start);

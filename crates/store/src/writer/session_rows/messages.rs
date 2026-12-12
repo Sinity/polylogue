@@ -414,14 +414,21 @@ const OWN_BESIDE: &str = "o.input_pk=?2 AND o.chain=?3
 const FIRST_BESIDE: &str = "o.rowid IN (
     SELECT (SELECT p.rowid FROM message_other_parse p WHERE p.message_id=json_each.value LIMIT 1)
     FROM json_each(?1)) AND (o.input_pk<>?2 OR o.chain<>?3)";
+/// Both carriers and alternates can state a partial view. Detect the
+/// version's sparse statements after admission, even when the incoming
+/// piece was complete or reused content already in the batch.
+const SPARSE_NAMES: &str =
+    "SELECT coalesce(stated_id,id) FROM message WHERE typeof(block_shape)='blob'
+       AND coalesce(stated_id,id) IN (SELECT value FROM json_each(?1))
+     UNION
+     SELECT message_id FROM message_other_parse WHERE typeof(block_shape)='blob'
+       AND message_id IN (SELECT value FROM json_each(?1))";
 /// A version different from the carrier can already be stored beside it.
 /// Read only candidate locations, never other chains' placement or text.
 const HAS_ALTERNATES: &str = "SELECT 1 FROM message_other_parse WHERE message_id=?1 LIMIT 1";
 const OTHER_PIECES: &str = "SELECT content_group, content_start, content_length
     FROM message_other_parse WHERE message_id=?1 AND hash=?2
     AND typeof(block_shape)='integer' AND content_length=?3";
-const SPARSE_ALTERNATE: &str = "SELECT 1 FROM message_other_parse
-    WHERE message_id=?1 AND hash=?2 AND typeof(block_shape)='blob' LIMIT 1";
 /// Where a chain's messages of one session end.
 const SESSION_END: &str = "SELECT position,record_position,order_time FROM chain_session_end
      WHERE input_pk=?1 AND chain=?2 AND session_id=?3";
@@ -443,7 +450,7 @@ pub(crate) fn statement_reads() -> Vec<String> {
                 CHAIN_ORDER,
                 HAS_ALTERNATES,
                 OTHER_PIECES,
-                SPARSE_ALTERNATE,
+                SPARSE_NAMES,
                 STATED_CARRIER_KEYS,
                 STATED_ELSEWHERE_KEYS,
                 PARENT_CONSUMERS,
@@ -769,26 +776,18 @@ pub(crate) struct ChangedMessage {
     /// message's row: composition hands the row to another statement or
     /// removes it.
     pub(super) withdrawn: Vec<StatementKey>,
-    /// A partial view or new complete witness requires validation at admission.
-    sparse: bool,
-    /// When this batch supplied every alternate and tracked complete
-    /// versions alone, look them up without reading the alternates again.
+    /// When this batch supplied every alternate, its distinct complete
+    /// versions can be found without searching earlier inputs repeatedly.
     pieces: Option<BTreeMap<[u8; 32], ContentRange>>,
 }
 
 impl ChangedMessage {
-    fn complete_pieces(&self) -> Option<&BTreeMap<[u8; 32], ContentRange>> {
-        self.pieces.as_ref().filter(|_| !self.sparse)
-    }
-
     pub(in crate::writer) fn merge(&mut self, unit: Self) {
         if let Some(place) = unit.place {
             self.place = Some(self.place.map_or(place, |old| old.min(place)));
         }
         self.withdrawn.extend(unit.withdrawn);
-        if unit.sparse {
-            self.pieces = None;
-        } else if let Some(pieces) = unit.pieces {
+        if let Some(pieces) = unit.pieces {
             self.pieces.get_or_insert_default().extend(pieces);
         }
     }
@@ -798,7 +797,6 @@ impl ChangedMessage {
 fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
     let place = (held.stored.group, held.stored.start);
     let change = touched.messages.entry(held.id.clone()).or_default();
-    change.sparse |= !held.layout.is_complete();
     change.place = Some(change.place.map_or(place, |before| before.min(place)));
     touched.sessions.insert(held.session.clone());
 }
@@ -848,13 +846,16 @@ pub(in crate::writer) fn validate_sparse(
     earlier: Option<&ChangedNames>,
     touched: &ChangedNames,
 ) -> Result<()> {
+    if touched.messages.is_empty() {
+        return Ok(());
+    }
+    let names = serde_json::to_string(&touched.messages.keys().collect::<Vec<_>>())?;
+    let mut sparse = tx.prepare_cached(SPARSE_NAMES)?;
     let mut ids = Identities::new(tx);
     let mut reader = crate::content::Reader::with_group_cache();
-    for (id, change) in &touched.messages {
-        if !change.sparse {
-            continue;
-        }
-        for shown in BTreeSet::from([id.clone(), ids.message(id)?]) {
+    for id in sparse.query_map([names], |r| r.get::<_, String>(0))? {
+        let id = id?;
+        for shown in BTreeSet::from([ids.message(&id)?, id]) {
             let mut standing = Vec::new();
             for stated_id in ids.stated_messages(&shown)? {
                 let mut found = stated(tx, &stated_id)?;
@@ -1644,16 +1645,15 @@ pub(in crate::writer) fn read(
                 let earlier = chain
                     .earlier
                     .and_then(|names| names.messages.get(id))
-                    .and_then(ChangedMessage::complete_pieces);
+                    .and_then(|change| change.pieces.as_ref());
                 let change = touched.messages.entry(id.clone()).or_default();
-                if !change.sparse
-                    && (earlier.is_some()
-                        || (change.pieces.is_none()
-                            && tx.scalar_optional::<i64>(HAS_ALTERNATES, [id])?.is_none()))
+                if earlier.is_some()
+                    || (change.pieces.is_none()
+                        && tx.scalar_optional::<i64>(HAS_ALTERNATES, [id])?.is_none())
                 {
                     change.pieces.get_or_insert_default();
                 }
-                if let Some(pieces) = change.complete_pieces() {
+                if let Some(pieces) = &change.pieces {
                     let Some(&range) = pieces
                         .get(&incoming.hash)
                         .or_else(|| earlier?.get(&incoming.hash))
@@ -1943,23 +1943,12 @@ pub(in crate::writer) fn write(
         }
         if held.layout.is_complete() && (found.shown.is_some() || !found.statements.is_empty()) {
             let change = touched.messages.entry(id.clone()).or_default();
-            let known_alternates = change.complete_pieces().is_some()
+            if change.pieces.is_some()
                 || chain
                     .earlier
                     .and_then(|names| names.messages.get(id))
-                    .and_then(ChangedMessage::complete_pieces)
-                    .is_some();
-            if !change.sparse {
-                change.sparse = found
-                    .statements
-                    .iter()
-                    .any(|source| source.hash == held.hash && !source.layout.is_complete())
-                    || (!known_alternates
-                        && tx
-                            .scalar_optional::<i64>(SPARSE_ALTERNATE, params![id, held.hash])?
-                            .is_some());
-            }
-            if known_alternates && !change.sparse {
+                    .is_some_and(|change| change.pieces.is_some())
+            {
                 change
                     .pieces
                     .get_or_insert_default()
