@@ -441,8 +441,7 @@ fn deadline_ms(context: &RequestContext<RoleServer>) -> Option<i64> {
 /// rmcp hands the completed result to the transport separately. Bind its
 /// socket to that exact result, even if the peer reuses a JSON-RPC id.
 /// The transport removes the private tag before serialization.
-type Displays =
-    Arc<Mutex<std::collections::HashMap<rmcp::model::RequestId, (String, Arc<Connection>)>>>;
+type Displays = Arc<Mutex<std::collections::HashMap<rmcp::model::RequestId, Arc<Connection>>>>;
 const DISPLAY_TAG: &str = "polylogue/display";
 
 struct Server {
@@ -532,13 +531,14 @@ impl ServerHandler for Server {
             .is_some_and(|body| body["value"]["kind"] == "steps")
         {
             let mut displays = self.displays.locked();
-            if !context.ct.is_cancelled() {
-                let tag = uuid::Uuid::now_v7().to_string();
+            if !context.ct.is_cancelled()
+                && let Some(tag) = connection.reply_id()
+            {
                 result
                     .meta
                     .get_or_insert_default()
                     .insert(DISPLAY_TAG.into(), json!(tag));
-                displays.insert(context.id, (tag, connection));
+                displays.insert(context.id, connection);
             }
         }
         Ok(result.into())
@@ -629,11 +629,12 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
             if meta.is_empty() {
                 call.meta = None;
             }
-            self.displays
-                .locked()
-                .remove(&reply.id)
-                .filter(|(expected, _)| tag == *expected)
-                .map(|(_, connection)| connection)
+            let mut displays = self.displays.locked();
+            if displays.get(&reply.id).and_then(|c| c.reply_id()) == tag.as_str() {
+                displays.remove(&reply.id)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -783,8 +784,7 @@ pub(crate) fn serve_stdio(target: Target, relaunch: relaunch::Relaunch) -> io::R
         Target::Socket(path) => path.clone(),
     };
     if let Some(previous) = relaunch.previous.as_deref()
-        && previous != "1"
-        && previous != socket.as_os_str()
+        && (previous == "1" || previous != socket.as_os_str())
     {
         return Err(io::Error::other(
             "cannot continue the session on a different daemon socket",

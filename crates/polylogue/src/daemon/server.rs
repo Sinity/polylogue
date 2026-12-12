@@ -70,11 +70,12 @@ impl Sink for Connection<'_> {
 /// the connection can take its next request.
 struct Reply<'s> {
     spill: Option<Spill<Connection<'s>>>,
+    id: Option<&'s str>,
     sent: bool,
 }
 
 impl<'s> Reply<'s> {
-    fn new(stream: &'s mut UnixStream, staging: PathBuf) -> Self {
+    fn new(stream: &'s mut UnixStream, staging: PathBuf, id: Option<&'s str>) -> Self {
         Self {
             spill: Some(Spill::new(
                 Connection {
@@ -83,6 +84,7 @@ impl<'s> Reply<'s> {
                 },
                 staging,
             )),
+            id,
             sent: false,
         }
     }
@@ -94,7 +96,13 @@ fn answered() -> std::io::Error {
 
 impl Output for Reply<'_> {
     fn events(&mut self, frames: &[u8]) -> std::io::Result<()> {
-        self.spill.as_mut().ok_or_else(answered)?.write(frames)
+        let spill = self.spill.as_mut().ok_or_else(answered)?;
+        // SSE carries this id forward from the first event through the
+        // final answer, including when a pager displays an earlier step.
+        if let Some(id) = self.id.take() {
+            spill.write(format!("id: {id}\n").as_bytes())?;
+        }
+        spill.write(frames)
     }
 
     fn answer(
@@ -102,9 +110,12 @@ impl Output for Reply<'_> {
         answer: command_surface::Answer<serde_json::Value>,
         _: Option<command_surface::FailureKind>,
     ) -> std::io::Result<()> {
-        let mut spill = self.spill.take().ok_or_else(answered)?;
-        spill.write(&answer_frame(&answer)?)?;
-        spill.finish()?.set_waiting(true)?;
+        self.events(&answer_frame(&answer)?)?;
+        self.spill
+            .take()
+            .ok_or_else(answered)?
+            .finish()?
+            .set_waiting(true)?;
         self.sent = true;
         Ok(())
     }
@@ -390,7 +401,7 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
     };
     let mut out = stream;
     let mut requests = BufReader::new(read_half);
-    let mut progress = super::verbs::read::Progress::default();
+    let mut pending: Option<(String, super::verbs::read::Progress)> = None;
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
@@ -401,13 +412,16 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         // Only a complete acknowledgement on this same connection refers
         // to the preceding reply. Any new request replaces that reply.
         if buffer.ends_with(b"\n")
-            && let Ok(displayed) =
-                serde_json::from_slice::<crate::protocol::wire::Displayed>(&buffer)
+            && let Ok(display) = serde_json::from_slice::<crate::protocol::wire::Display>(&buffer)
         {
-            progress.acknowledge(d, displayed);
+            if let Some((id, progress)) = &mut pending
+                && *id == display.reply
+            {
+                progress.acknowledge(d, display.displayed);
+            }
             continue;
         }
-        progress = Default::default();
+        pending = None;
         // An undecodable line is a bad request; the connection stays open.
         let Ok(line) = std::str::from_utf8(&buffer) else {
             let answer = command_surface::Answer::error(crate::protocol::failure(
@@ -460,11 +474,14 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         };
         caller.outer_deadline = parent_deadline_ms
             .and_then(|deadline| Instant::now().checked_add(super::execution::remaining(deadline)));
-        let mut reply = Reply::new(&mut out, d.archive.staging_dir());
-        progress = super::handler::answer(d, &request, &caller, &mut reply);
+        let id = (request.operation == "rows" && caller.allows_read_effects)
+            .then(|| uuid::Uuid::now_v7().to_string());
+        let mut reply = Reply::new(&mut out, d.archive.staging_dir(), id.as_deref());
+        let progress = super::handler::answer(d, &request, &caller, &mut reply);
         if !reply.sent {
             return;
         }
+        pending = id.map(|id| (id, progress));
     }
 }
 

@@ -181,16 +181,29 @@ pub(crate) fn connection_deadline(
 #[derive(Default)]
 pub(crate) struct Connection {
     socket: OnceLock<UnixStream>,
+    /// The reply on this socket, shared by every step of a streamed line.
+    reply: OnceLock<String>,
     done: std::sync::atomic::AtomicBool,
     /// Signalled on hang-up, for a call still waiting for the daemon's socket.
     woken: OnceLock<(UnixStream, UnixStream)>,
 }
 
 impl Connection {
+    pub(crate) fn reply_id(&self) -> Option<&str> {
+        self.reply.get().map(String::as_str)
+    }
+
     /// An acknowledgement is best effort. Never retry a read or reconnect to
     /// acknowledge it: only the original connection owns its proposed marks.
     pub(crate) fn displayed(&self, display: crate::protocol::wire::Displayed) {
-        let mut line = serde_json::to_vec(&display).expect("display acknowledgement serializes");
+        let Some(reply) = self.reply.get() else {
+            return;
+        };
+        let mut line = serde_json::to_vec(&crate::protocol::wire::Display {
+            reply: reply.clone(),
+            displayed: display,
+        })
+        .expect("display acknowledgement serializes");
         line.push(b'\n');
         if let Some(mut socket) = self.socket.get()
             && let Err(error) = socket.write_all(&line)
@@ -299,7 +312,7 @@ impl<'a> Exchange<'a> {
         let mut socket = socket;
         socket.set_write_timeout(self.budget)?;
         socket.write_all(&line)?;
-        let reply = receive(&mut socket, until, event);
+        let reply = receive_reply(&mut socket, until, self.connection, event);
         // After the caller hangs up, the connection ends without its answer
         // because of the caller, not the daemon.
         let hung_up = self.connection.is_some_and(Connection::hung_up);
@@ -413,6 +426,15 @@ fn refuse_events(_: SseEvent) -> io::Result<bool> {
 pub(crate) fn receive(
     input: &mut impl DeadlineRead,
     until: Option<Instant>,
+    event: impl FnMut(SseEvent) -> io::Result<bool>,
+) -> io::Result<Option<Answer<Value>>> {
+    receive_reply(input, until, None, event)
+}
+
+fn receive_reply(
+    input: &mut impl DeadlineRead,
+    until: Option<Instant>,
+    connection: Option<&Connection>,
     mut event: impl FnMut(SseEvent) -> io::Result<bool>,
 ) -> io::Result<Option<Answer<Value>>> {
     let mut decoder = SseDecoder::new();
@@ -434,6 +456,9 @@ pub(crate) fn receive(
             .push(&bytes[..count])
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))?;
         for frame in frames {
+            if let (Some(connection), Some(id)) = (connection, &frame.id) {
+                connection.reply.get_or_init(|| id.clone());
+            }
             if frame.event == crate::protocol::stream::ANSWER_EVENT {
                 return serde_json::from_str(&frame.data)
                     .map(Some)

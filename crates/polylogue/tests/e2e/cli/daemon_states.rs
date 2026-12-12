@@ -535,7 +535,16 @@ fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
 }
 
 #[test]
+fn legacy_handoff_cannot_replay_into_an_unverified_archive() {
+    refuses_other_socket(std::path::Path::new("1"));
+}
+
+#[test]
 fn a_handoff_to_a_different_endpoint_stops_before_replay() {
+    refuses_other_socket(std::path::Path::new("/another/daemon.sock"));
+}
+
+fn refuses_other_socket(previous: &std::path::Path) {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::new(
         &dir.path().join("archive"),
@@ -545,7 +554,7 @@ fn a_handoff_to_a_different_endpoint_stops_before_replay() {
     let out = env
         .native_command()
         .arg("mcp")
-        .env("POLYLOGUE_MCP_RELAUNCHED", dir.path().join("other.sock"))
+        .env("POLYLOGUE_MCP_RELAUNCHED", previous)
         .env("POLYLOGUE_MCP_HANDOFF", "987")
         .stdin(Stdio::piped())
         .output()
@@ -697,7 +706,7 @@ fn a_relaunched_server_without_its_handed_over_session_exits() {
         .native_command()
         .arg("mcp")
         .env("POLYLOGUE_MCP_HANDOFF", "987")
-        .env("POLYLOGUE_MCP_RELAUNCHED", "1")
+        .env("POLYLOGUE_MCP_RELAUNCHED", env.socket())
         .stdin(Stdio::piped())
         .output()
         .unwrap();

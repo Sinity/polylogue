@@ -4,6 +4,13 @@ use polylogue_store::Archive;
 /// The final answer of the next reply on a connection: its frames, of which
 /// the `answer` frame is last.
 fn next_answer(input: &mut impl BufRead) -> command_surface::Answer<serde_json::Value> {
+    next_reply(input).0
+}
+
+fn next_reply(
+    input: &mut impl BufRead,
+) -> (command_surface::Answer<serde_json::Value>, Option<String>) {
+    let mut id = None;
     let mut event = String::new();
     let mut line = String::new();
     loop {
@@ -13,14 +20,16 @@ fn next_answer(input: &mut impl BufRead) -> command_surface::Answer<serde_json::
             "the reply ended before its answer"
         );
         let line = line.trim_end_matches('\n');
-        if let Some(name) = line.strip_prefix("event: ") {
+        if let Some(value) = line.strip_prefix("id: ") {
+            id = Some(value.to_owned());
+        } else if let Some(name) = line.strip_prefix("event: ") {
             event = name.to_owned();
         } else if let Some(data) = line.strip_prefix("data: ")
             && event == "answer"
         {
             let answer = serde_json::from_str(data).unwrap();
             line_end(input);
-            return answer;
+            return (answer, id);
         }
     }
 }
@@ -1098,7 +1107,9 @@ fn a_darwin_socket_reads_and_refuses_unattributed_writes() {
         };
         writeln!(stream, "{}", serde_json::to_string(&claimed).unwrap()).unwrap();
         let answer = next_answer(&mut input);
-        stream.write_all(b"\"displayed_answer\"\n").unwrap();
+        stream
+            .write_all(b"{\"displayed\":\"answer\",\"reply\":\"unverified\"}\n")
+            .unwrap();
         answer
     };
     let status = call("status", json!({}));
@@ -1203,32 +1214,44 @@ fn display_belongs_only_to_the_last_reply_on_its_connection() {
     };
     let mut first = connect();
     let mut other = connect();
-    let unread = |socket: &mut UnixStream| {
+    let page = |socket: &mut UnixStream| {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        socket.write_all(read.as_bytes()).unwrap();
+        let (answer, id) = next_reply(&mut BufReader::new(socket));
+        let page = crate::test_answers::read(answer);
         // The title can repeat the opening prompt even on an empty page.
-        let page = crate::test_answers::read(answer_of(socket, &read));
-        page.document.items.iter().any(|item| {
+        let unread = page.document.items.iter().any(|item| {
             matches!(
                 &item.kind, polylogue_model::read::ItemKind::Text { text }
                     if text == "socket display witness"
             )
-        })
+        });
+        (unread, id.unwrap())
     };
-    assert!(unread(&mut first));
+    let acknowledge = |socket: &mut UnixStream, id: &str, displayed| {
+        writeln!(socket, "{}", json!({"reply":id,"displayed":displayed})).unwrap();
+    };
+    let (unread, stale) = page(&mut first);
+    assert!(unread);
     d.assert_reads_released();
-    // A different client, or a delayed acknowledgement after the next
-    // request, cannot consume the unread page.
-    let ack = b"\"displayed_answer\"\n";
-    other.write_all(ack).unwrap();
-    assert!(answer_of(&mut other, &ping).value().is_some());
-    assert!(answer_of(&mut first, &ping).value().is_some());
-    first.write_all(ack).unwrap();
+    let (unread, current) = page(&mut other);
+    assert!(unread);
+    // Neither a different socket nor a second reply to the very same
+    // request on the first socket owns the display of the discarded page.
+    acknowledge(&mut other, &stale, json!("answer"));
+    let (unread, next) = page(&mut first);
+    assert!(unread);
+    assert_ne!(next, stale);
+    acknowledge(&mut first, &stale, json!("answer"));
+    acknowledge(&mut first, &stale, json!({"step":0}));
     assert!(answer_of(&mut first, &ping).value().is_some());
     assert_eq!(count(), 0);
-
-    assert!(unread(&mut other));
-    other.write_all(ack).unwrap();
-    other.write_all(ack).unwrap();
+    // A misplaced acknowledgement did not take away the current candidate.
+    acknowledge(&mut other, &current, json!({"step":0}));
+    acknowledge(&mut other, &current, json!("answer"));
     assert!(answer_of(&mut other, &ping).value().is_some());
     assert_eq!(count(), 1);
-    assert!(!unread(&mut first));
+    assert!(!page(&mut first).0);
 }
