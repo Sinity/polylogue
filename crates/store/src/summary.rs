@@ -12,8 +12,10 @@
 //! when its rows stop changing ([`settle`], [`QUIET_FOR`]) or when someone
 //! waits for it ([`ask`], a caller of [`Pass::run`] that takes every
 //! session). For each session the unordered summaries run first, in one
-//! step whose marked rows can move where the ordered summaries start; then
-//! the ordered summaries resume from the nearest saved state before the
+//! step whose marked rows can move where the ordered summaries start. Those
+//! rows are committed before the fold reads them. If the inputs are already
+//! right, versions and lineage can commit with the fold. The ordered
+//! summaries resume from the nearest saved state before the
 //! earliest change ([`ordered`]), followed by the session's own columns and
 //! its transcript lines ([`lines`]). The writer only applies the resulting
 //! [`Write`]s ([`apply`]), and only while the session's [`Token`] is the one
@@ -650,7 +652,7 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let doing = crate::activity::doing_on("summarizing", session_id(snapshot, pk)?);
-            let (stale, folds_moved, lines_moved) = self.stale(snapshot, pk, &pending)?;
+            let (mut stale, folds_moved, lines_moved) = self.stale(snapshot, pk, &pending)?;
             let mut output = Output::default();
             let mut computed = Vec::new();
             for &i in &stale {
@@ -677,6 +679,11 @@ impl<'a> Pass<'a> {
             } else {
                 pending.from.clone()
             };
+            // Normalized commands are part of the time fold's checkpoint.
+            // A rule change can reach a call anywhere in the session.
+            if !output.command_norm.is_empty() {
+                from = Key::start();
+            }
             if !from.is_start() && (!output.duplicates.is_empty() || !output.active_path.is_empty())
             {
                 let mut key = snapshot.prepare_cached(
@@ -734,6 +741,29 @@ impl<'a> Pass<'a> {
             let restart = (from < pending.from).then(|| from.clone());
             drop(tx);
             drop(doing);
+            // A version stamp or a lineage row is not an input to the fold.
+            // Publish them with its result when there is no earlier row
+            // write to make. Repricing still publishes changed prices and
+            // their version together, before the fold.
+            let needs_write = !output.duplicates.is_empty()
+                || !output.active_path.is_empty()
+                || output.active_path_elsewhere.is_some()
+                || !output.command_norm.is_empty()
+                || !output.cost.is_empty();
+            let lineage = if needs_write {
+                stale.retain(|i| !computed.contains(i));
+                first.push(SessionWrite {
+                    pk,
+                    token,
+                    computed,
+                    output,
+                    restart,
+                    folded: None,
+                });
+                None
+            } else {
+                output.lineage
+            };
             taken.push(Fold {
                 pk,
                 token,
@@ -741,28 +771,20 @@ impl<'a> Pass<'a> {
                 marked: pending.from,
                 from,
                 lines_moved,
-                applied: true,
-            });
-            first.push(SessionWrite {
-                pk,
-                token,
-                computed,
-                output,
-                restart,
-                folded: None,
+                lineage,
+                needs_write,
             });
         }
-        if first.iter().any(|s| !s.computed.is_empty()) {
+        if !first.is_empty() {
             let applied = write(Write {
                 sessions: first,
                 finish: false,
                 reader_waits: false,
             })?;
-            for (t, ok) in taken.iter_mut().zip(applied) {
-                t.applied = ok;
-            }
+            let mut applied = applied.into_iter();
+            taken.retain(|fold| !fold.needs_write || applied.next().expect("one answer per write"));
         }
-        let folds = taken.into_iter().filter(|fold| fold.applied);
+        let folds = taken.into_iter();
         if let Some(workers) = &self.fold_workers
             && folds.size_hint().1.is_some_and(|n| n > 1)
         {
@@ -859,7 +881,7 @@ impl<'a> Pass<'a> {
     }
 }
 
-/// The rows and versions to carry from the marks commit into a session fold.
+/// The cut and derivations to carry into a session fold.
 #[derive(Clone)]
 struct Fold {
     pk: i64,
@@ -868,7 +890,8 @@ struct Fold {
     marked: Key,
     from: Key,
     lines_moved: bool,
-    applied: bool,
+    lineage: Option<polylogue_model::read::SessionLineage>,
+    needs_write: bool,
 }
 
 impl Fold {
@@ -886,6 +909,7 @@ impl Fold {
             marked,
             from,
             lines_moved,
+            lineage,
             ..
         } = self;
         if Token::read(snapshot, pk)?.map(|(t, _)| t) != Some(token) {
@@ -893,10 +917,10 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
-        if stale
-            .iter()
-            .all(|&i| matches!(ALL[i].kind, Kind::AfterUnordered(_)))
-        {
+        if stale.iter().all(|&i| {
+            ALL.get(i)
+                .is_some_and(|s| matches!(s.kind, Kind::AfterUnordered(_)))
+        }) {
             let mut output = Output::default();
             compute_after_unordered(snapshot, pk, &stale, &mut output)?;
             return Ok(Some((
@@ -921,6 +945,7 @@ impl Fold {
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
+        output.lineage = lineage;
         compute_after_unordered(snapshot, pk, &stale, &mut output)?;
         for summary in ALL.iter() {
             if let Kind::AfterOrdered(compute) = summary.kind {
@@ -948,27 +973,12 @@ impl Fold {
             );
         }
         output.lines = Some(lines);
-        let computed = stale
-            .iter()
-            .copied()
-            .filter(|&i| {
-                ALL.get(i).is_some_and(|summary| {
-                    matches!(
-                        summary.kind,
-                        Kind::Ordered
-                            | Kind::AfterUnordered(_)
-                            | Kind::AfterOrdered(_)
-                            | Kind::Lines
-                    )
-                })
-            })
-            .collect();
         drop(tx);
         Ok(Some((
             SessionWrite {
                 pk,
                 token,
-                computed,
+                computed: stale,
                 output,
                 restart: None,
                 folded: Some((run.after, run.kept)),
