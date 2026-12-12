@@ -154,6 +154,7 @@ fn equivalent_claims_keep_both_parent_ranks_until_their_sources_withdraw() {
             &claims,
             None,
             |_| Ok(false),
+            |_, _| Ok(false),
             |_| Ok(false),
             |_, _| Ok(false),
             |_, _| Ok(Vec::new()),
