@@ -1507,7 +1507,7 @@ pub(crate) fn run(
     let mut git_lines = PendingLines::new("git", "git", std::sync::Arc::clone(&daemon.live_spool));
     let mut live_clock = LiveClock::default();
     let mut commit_watcher = CommitWatcher::default();
-    let commits = daemon.writer().completion_commits();
+    let commits = daemon.writer().content_and_authored_commits();
     let mut roots = Vec::new();
     let mut edited_files = Vec::new();
     let mut refreshed: Option<Instant> = None;
@@ -1516,12 +1516,13 @@ pub(crate) fn run(
         let now_ms = now.as_millisecond();
         // The archive's live sessions change only with a commit (or, for
         // a stale session, a day later): read them again after a commit.
-        let mut committed = false;
-        while commits.try_recv().is_ok() {
-            committed = true;
+        let mut changed = polylogue_store::completion::CommittedParts::default();
+        while let Ok(parts) = commits.try_recv() {
+            changed.merge(parts);
         }
         let due = live_clock.take_due(now_ms);
-        if committed || refreshed.is_none_or(|at| at.elapsed() >= REFRESH) {
+        let refresh_due = refreshed.is_none_or(|at| at.elapsed() >= REFRESH);
+        if changed.content || refresh_due {
             // Read one snapshot for all three watches. On failure keep
             // the previous sets so no root loses its Ended lines.
             if let Ok(reader) = daemon.reads.reader()
@@ -1532,6 +1533,8 @@ pub(crate) fn run(
                 live_clock.remember(&live.untils(now_ms));
             }
             refreshed = Some(Instant::now());
+        }
+        if changed.content || changed.authored || refresh_due {
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);
         }
         if !due.is_empty() {
