@@ -161,39 +161,43 @@ An upgrade is a version change in `status` and, when a release changed a parser 
 |---|---|---|
 | no storage change | restart, continue from committed state | down for the restart |
 | a parser's version | that origin's chains become pending and are parsed again, newest first, with live files still first | each chain's earlier parse serves until its new parse replaces it; replies and `status` say how many files are being read again |
-| an index table group's tables or what its rows mean | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
-| the index's `base` group | rebuilding the index: catch-up from an empty index | sessions appear newest first as their rows commit |
-| a table, index or nullable column added to an archive file | added in place at open; stored rows are untouched | down for the restart |
+| a dependent index group's tables or rules | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
+| the index's `base` or `parse` group | rebuilding the index: catch-up from an empty index | sessions appear newest first as their rows commit |
+| a supported archive format change | each file commits its declared schema and data changes with its format number at open | down for the restart |
 | an archive file newer than the binary, or in a layout the binary does not read | refused, exit 78, not restarted; the files are left as they were | down |
 | the disk failed a sync of an archive file (any time, not an upgrade) | exit 74, not restarted, refuses until the machine reboots ([Storage failure](operations.md#storage-failure)) | down |
 
-**Spools across a rollback.** Hooks and the browser host keep writing their spools while the daemon is replaced, and the spools are never deleted, so the build a deployment rolls back to reads what the newer build wrote. A spool line's shape is therefore part of the deployed format: the hook's line shapes are pinned by a fixture that the previous build's reader is checked against, and a change to them is checked against the deployed reader before it ships.
+**Rollback covers the writers and their data.** Before changing archive formats, verify an independent backup and rehearse opening a writable copy. Preserve a matched cut of the stopped archive and its serving build. A later file can fail after another file has committed its upgrade. Starting the old build against that partly upgraded archive is unsafe. Once the successor accepts writes, preserve and account for them before considering a return to the earlier cut.
+
+Hooks and the browser host can leave pending records while the daemon is replaced. Drain or preserve them with the producer identity and position they belong to. Check the applicable reader against those records. When changing their format, switch producers and consumers together and verify delivery through the new reader.
 
 ### Rebuilding the index
 
 Run `polylogue rebuild-index` with the daemon running to rebuild a usable index. It needs room for both file sets while the replacement is built. The installed index keeps serving while capture and authored writes continue. The command reports the input and authored positions included when the replacement is installed. A read that already opened the old index finishes on those files. Its cursor expires when used on the replacement. The old files are released after their readers finish. A stop before selection leaves the installed index serving at the next start and discards the unfinished replacement.
 
-If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` group the running version cannot read. The daemon walks the stored inputs newest first, whatever tool wrote them ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
+If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` or `parse` group differs from the running version. The daemon walks the stored inputs newest first, whatever tool wrote them ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
 
 ### Preparing an index for a newer release
 
-Run the new binary with `daemon --no-sources --until-idle` against an atomic archive snapshot while the current daemon serves. Use a copied index for a schema conversion or an empty index directory for a rebuild. The copy must keep the archive's identity and recorded inputs and authored state. A copied archive with independent changes cannot supply a prepared index.
+Run the new binary with `daemon --no-sources --until-idle` against a writable copy of an atomic archive snapshot while the current daemon serves. Use a copied index for a schema conversion or an empty index directory for a rebuild. The copy must keep the archive's identity and recorded inputs and authored state. Both the input and authored histories must already have commit identities in the serving archive before taking the snapshot. A copy that accepts independent input or authored writes cannot supply a prepared index.
 
 Stop the current daemon and place the closed index and its side files in one `generation-…` directory inside the serving archive's `index/` directory. A daemon with handoff support accepts `SIGUSR2` to finish admitted requests before stopping. Run the new daemon with `--prepared-index NAME`, where `NAME` is the directory name. The daemon checks the archive positions, table groups and search files, gives the index a fresh cursor identity, and uses the ordinary catch-up loop to take in archive commits that arrived after the snapshot. It syncs before selecting the index. Capture spools continue across the handoff.
 
-A failure before selection leaves the previous index selected. Once selection succeeds, later starts of the new release use that selection. A reader that already pinned the previous files keeps them until it finishes. New requests resume when the new daemon starts listening.
+A failure before selection leaves the previous index selected. It does not undo archive format changes. Once selection succeeds, later starts of the new release use that selection. A reader that already pinned the previous files keeps them until it finishes. New requests resume when the new daemon starts listening.
 
 **Unused index files.** Every `generation-…` directory in `index/` other than the selected one, and the files of an index that is no longer selected, are deleted by the serving loop, not while the daemon opens: from its first turn after it starts serving, and again after a rebuild or a prepared selection, each turn until no reader holds them. A generation placed in `index/` is therefore deleted by the next daemon that starts without `--prepared-index` naming it; one set aside for a rollback is moved out of `index/` before that start.
 
 ### Moving to a new layout
 
-When a release changes the archive's layout (which files exist and what their tables are), it does not convert an existing archive: the open path refuses a home in an earlier layout, unchanged. The move is fresh capture into a new home:
+Check the declared archive formats first. For example, the change from format 5 to 6 adds import lookup indexes and a view to inputs, and derives revision standing for authored records. Opening a supported archive applies these changes in place. Rebuilding a derived index does not perform an archive downgrade.
+
+If no declared transition covers the old layout, preserve the source and its reader. A move by fresh capture requires an inventory of the old archive, including historical material no longer present at source.
 
 1. Stop the old daemon. Keep its archive and the build that reads it available for validation and rollback.
-2. Inventory the files at their sources and in the old archive. Use the old build to write out whole originals whose only copy is in the old archive, in each tool's own layout ([capture](capture.md#earlier-stores)). Earlier versions of files still at source stay in the old archive unless the move calls for them. Write out any authored records that need to move as a bundle (`polylogue 'annotations' read --to DIR --format jsonl`, and the same for deliveries, saved results and alternates).
+2. Inventory source files and all retained revisions, authored records, attachments and paid outputs. Use the old reader to export whole originals in each tool's layout ([capture](capture.md#earlier-stores)) and export authored records with their identities and evidence. Keep the original archive available for anything without a lossless transfer.
 3. Start the new build on a new home. It captures every source root from the start, newest first.
 4. Import the written-out files and the bundles with `polylogue import`.
-5. Verify the new archive's source coverage, authored records and paid vectors against the inventory before switching readers.
+5. Compare actual readback, original bytes and revisions, source coverage, authored records and paid vectors with the inventory. Resolve any gaps and verify independent recovery before retiring the old archive.
 
 Previous query runs remain readable in the old archive. The new archive records every query run it executes.
 

@@ -2,7 +2,13 @@ use super::*;
 
 /// Compute the transcript without reusing any of its written units.
 pub(crate) fn computed_entries(conn: &Connection, session_pk: i64) -> Result<Vec<IndexEntry>> {
-    let lines = compute(conn, session_pk, &Key::start(), None)?;
+    let lines = compute(
+        conn,
+        session_pk,
+        &Key::start(),
+        None,
+        &mut Default::default(),
+    )?;
     let mut entries = Vec::new();
     let mut header = None;
     let mut message = conn.prepare_cached("SELECT id FROM message WHERE pk = ?1")?;

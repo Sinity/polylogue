@@ -2,8 +2,8 @@
 //! session's rows on its own read connection and computing its derived
 //! values there, and sends each step's values to the writer, which only
 //! applies them ([`crate::summary::apply`]). Parse batches and user writes
-//! are served while a derivation computes. A reader waiting for one due
-//! session's summary can use a separate worker ([`crate::summary::ask`]).
+//! are served while a derivation computes. An import receipt can request a
+//! session's summary from a separate worker ([`crate::summary::ask`]).
 //! Both use the same admission and fold and publish through the index writer.
 
 use super::*;
@@ -306,7 +306,7 @@ impl Worker {
             .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), waiting, reply))
     }
 
-    /// Computes the sessions readers wait for.
+    /// Computes the summaries import receipts wait for.
     fn answer(
         &mut self,
         asked: Vec<SummaryRequest>,

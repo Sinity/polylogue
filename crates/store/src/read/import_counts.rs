@@ -102,7 +102,7 @@ impl Reader<'_> {
         let files = self.index_files()?;
         self.restart()?;
         let mut derived = 0;
-        // Leave room between an import's sessions for an interactive read.
+        // Submit one session at a time so other receipts can make progress.
         for answer in sessions
             .into_iter()
             .filter_map(|session| files.summaries.ask(session))
@@ -112,7 +112,7 @@ impl Reader<'_> {
         Ok(derived)
     }
 
-    /// The import inputs with transcript summaries still pending in this read.
+    /// Inputs that state a transcript session whose figures are still pending.
     pub fn import_inputs_with_pending_summaries(
         &self,
         inputs: &[String],
