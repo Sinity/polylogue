@@ -461,7 +461,8 @@ fn page_slot_requests_continue_with_the_same_options_in_both_directions() {
     assert_eq!(first.document.footer.count, ValueState::known(3));
 
     let mut later = call.caller.clone();
-    later.accepted_at = Some("2026-10-08T10:00:00Z".parse().unwrap());
+    later.accepted_at =
+        Some(polylogue_model::Timestamp::parse_rfc3339("2026-10-08T10:00:00Z").unwrap());
     let second = crate::test_answers::read(ready_answer(d, &next.request, &later));
     assert_eq!(second.snapshot.ran_at, first.snapshot.ran_at);
     let previous = second

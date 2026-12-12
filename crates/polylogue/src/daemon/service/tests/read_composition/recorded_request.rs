@@ -69,7 +69,8 @@ fn context_request(target: &str) -> ReadRequest {
 }
 
 fn at_capture(request: ReadRequest) -> Call {
-    read_call(request).at("2026-10-07T10:00:00Z".parse().unwrap())
+    read_call(request)
+        .at(polylogue_model::Timestamp::parse_rfc3339("2026-10-07T10:00:00Z").unwrap())
 }
 
 fn read(d: &Daemon, target: &str) -> Vec<ReadItem> {

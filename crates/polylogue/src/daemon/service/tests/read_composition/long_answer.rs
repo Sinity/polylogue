@@ -553,7 +553,7 @@ fn raw_pages_with_large_session_instructions_match_the_stream() {
     .unwrap();
     let runtime = captured(&home, 64 << 20);
     let d = &runtime.daemon;
-    let at = "2026-03-01T11:00:00Z".parse().unwrap();
+    let at = polylogue_model::Timestamp::parse_rfc3339("2026-03-01T11:00:00Z").unwrap();
     let mut request = ReadRequest::new(
         "message:codex:synthetic-output",
         ReadOptions {

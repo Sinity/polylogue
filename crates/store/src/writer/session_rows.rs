@@ -34,6 +34,7 @@ pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,
 };
 pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messages};
+#[cfg(test)]
 pub(crate) use messages::statements_of as message_statements;
 pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(in crate::writer) use messages::{
