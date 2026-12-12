@@ -454,15 +454,22 @@ impl Reader<'_> {
         };
         let mut row = None;
         if fields == SESSION_RESPONSE_FIELDS {
-            // The direct selection above already checked source membership.
-            row = self
-                .query(
-                    &crate::query::fields::session_responses(),
-                    &[SqlValue::Text(session.to_string())],
-                )?
-                .pop();
-            if let Some(row) = &mut row {
-                crate::query::execute::present(prepared.program(), row)?;
+            // A stored ID can still be a stub. Let the selection program
+            // choose the row, just as it does for the individual fields.
+            let keys = self.query_keys(
+                prepared.program(),
+                crate::query::execute::QueryPopulation::Answer,
+            )?;
+            if let Some(&pk) = keys.first() {
+                row = self
+                    .query(
+                        &crate::query::fields::session_responses(),
+                        &[SqlValue::Int(pk)],
+                    )?
+                    .pop();
+                if let Some(row) = &mut row {
+                    crate::query::execute::present(prepared.program(), row)?;
+                }
             }
             prepared.scope.check()?;
         } else {

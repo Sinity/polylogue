@@ -1315,6 +1315,28 @@ fn session_response_fields_follow_the_snapshot_and_the_listing() {
 }
 
 #[test]
+fn session_response_fields_apply_the_same_stub_default_as_a_listing() {
+    use crate::fixture::writer::{event, sid};
+    let mut f = WriterArchive::new();
+    let mut output = polylogue_model::Output::default();
+    output.push_event(event("claude-code:stub", "hook_notification", 1, None));
+    f.write_output("events", "claude-code", "/p/events", output, 1);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let id = sid("stub");
+    assert!(reader.session(&id).unwrap().is_some());
+    let clock = options().clock;
+    for fields in [&["model"][..], SESSION_RESPONSE_FIELDS] {
+        assert!(
+            reader
+                .session_fields(&id, fields, &clock)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn unlimited_session_response_fields_share_the_message_scan() {
     use crate::fixture::writer::{message, sid};
     use crate::read::limit::ReadLimit;
