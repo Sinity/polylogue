@@ -52,8 +52,8 @@ description = "Run selected tests incrementally. Optional --cached, --target-dir
 exec = ["dev/focused"]
 arguments = "required"
 pool = "normal"
-environment = { CARGO_INCREMENTAL = "1" }
-result = "exit"
+environment = { CARGO_INCREMENTAL = "1", DEVKIT_RUN_RESULT = "json" }
+result = "json"
 timeout_seconds = 3600
 
 [operations.land_queue]
