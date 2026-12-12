@@ -31,7 +31,7 @@ timeout_seconds = 1800
 
 [operations.check]
 description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
-exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
+exec = ["dev/verify", "check"]
 pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
@@ -48,8 +48,8 @@ timeout_seconds = 1800
 cache = "none"
 
 [operations.focused]
-description = "Run selected tests incrementally. Optional --cached, --target-dir PATH or --memory-fixtures (Linux, 256 MiB of disposable fixtures), then -p, a test target and -E"
-exec = ["dev/focused"]
+description = "Run selected tests incrementally. Optional --cached, --target-dir PATH or --disk-fixtures (override private tmpfs), then -p, a test target and -E"
+exec = ["dev/verify", "test"]
 arguments = "required"
 pool = "normal"
 environment = { CARGO_INCREMENTAL = "1", DEVKIT_RUN_RESULT = "json" }

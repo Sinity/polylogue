@@ -521,6 +521,23 @@ fn every_client_answers_the_same_request_identically() {
             assert_eq!((&same, exit), (&cli, cli_exit));
             assert_eq!(stored(&request_id).as_ref(), Some(original));
         }
+        let session_read = *args == ["session:claude-code:s1", "read"];
+        if session_read && mcp.is_ok() {
+            // The MCP reply is visible before its display acknowledgement
+            // reaches the writer. Observe that write before taking the
+            // independent position for the next client.
+            let target = [polylogue_model::Reference::parse(args[0]).unwrap()];
+            let author = socket_author.author.to_string();
+            w.wait_for(|_| {
+                !w.daemon
+                    .reads
+                    .reader()
+                    .unwrap()
+                    .seen_marks(&author, &target)
+                    .unwrap()
+                    .is_empty()
+            });
+        }
         let http_position = read_position(&w);
         let http_id = if owned {
             let (refused, _) = http_answer(&web, c, &values, &request_id);
@@ -574,7 +591,7 @@ fn every_client_answers_the_same_request_identically() {
         assert_transport_authorship(&cli, name, &socket_author);
         assert_transport_authorship(&mcp, name, &socket_author);
         assert_transport_authorship(&http, name, &web_author);
-        if args.last() == Some(&"read") && args.first() == Some(&"session:claude-code:s1") {
+        if session_read {
             assert_read_page(&cli, &cli_position);
             assert_read_page(&mcp, &mcp_position);
             assert_read_page(&http, &http_position);

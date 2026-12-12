@@ -143,7 +143,7 @@ fn encoded_preparation_crash_child() {
 #[test]
 fn open_releases_encoded_preparations_after_process_death() {
     {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         // The child parks until it is killed; it dies with this test's
         // thread if the test ends first.
