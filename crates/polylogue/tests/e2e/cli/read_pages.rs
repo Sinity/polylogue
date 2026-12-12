@@ -146,7 +146,7 @@ fn printed_kept_read_resumes_the_same_ordinal_after_resave_and_restart() {
         );
         assert!(out.status.success(), "{out:?}");
     };
-    save("original#part%23", "messages | sort by id");
+    save("original|branch#part%23", "messages | sort by id");
     let read = |budget| {
         let out = cli(
             &env,

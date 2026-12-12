@@ -45,10 +45,11 @@ and locator normalization. In particular, a Polylogue `url:` retains the
 supplied link verbatim, and the tail of a Git `file:` reference keeps the
 commit and any line suffix spelling.
 
-A kept result's bare `.matches` suffix in a line selection asks for its match
-population. Inside a query, quote an opaque result ID when its characters
-would be read as syntax, as in `result:"worker#1.matches".matches`. The
-same ID in a stored address is `result:worker%231.matches`. A query invocation
+A saved row address such as `result:alpha|beta-1#0` keeps the pipe as part
+of the ID. A kept result's bare `.matches` suffix in a line selection asks
+for its match population. Inside a query, quote an opaque result ID when
+its characters would be read as syntax, as in `result:"worker#1.matches".matches`.
+The same ID in a stored address is `result:worker%231.matches`. A query invocation
 binds typed query arguments such as quoted text, lists and numbers. A stored
 `query:` address keeps its key and ordered parameter text under the escaping
 rules below.

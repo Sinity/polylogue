@@ -262,7 +262,9 @@ fn named(text: &str) -> Option<Reference> {
         return Some(Reference::Session(session));
     }
     parse_selection_reference(text).ok().filter(|reference| {
-        if matches!(reference, Reference::Result { .. }) {
+        if matches!(reference, Reference::Result { row: None, .. }) {
+            // A whole result can also be a query source. An exact row address
+            // already parsed above may contain query punctuation in its ID.
             return query_language::parse::sole_result_source(
                 text,
                 &polylogue_query::catalog::catalog(&[]),
@@ -273,7 +275,8 @@ fn named(text: &str) -> Option<Reference> {
             || matches!(reference, Reference::Span { container, .. } if matches!(container.as_ref(), Reference::ToolCall(..)))
             || matches!(
                 reference,
-                Reference::Cwd(_)
+                Reference::Result { row: Some(_), .. }
+                    | Reference::Cwd(_)
                     | Reference::Repo(_)
                     | Reference::File { .. }
                     | Reference::Page(_)
