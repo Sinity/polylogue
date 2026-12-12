@@ -40,6 +40,13 @@ struct RowStatements {
     similar: Option<Box<SimilarSearch>>,
 }
 
+/// The selection's population before ordering or fusion chooses its page.
+struct Population {
+    ctes: String,
+    from: String,
+    condition: String,
+}
+
 impl RowStatements {
     fn row_kind(&self, unit: Unit) -> RowKind {
         if self.shape == Shape::Matches {
@@ -374,7 +381,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         selection: &Selection,
         parts: &mut SelectionSql<'_>,
-    ) -> Result<Option<(String, String)>, QueryError> {
+    ) -> Result<Option<Population>, QueryError> {
         let rows_answer = parts.matched.is_none() && parts.measure.is_none();
         let similarity = match parts.similar.take().filter(|_| rows_answer) {
             Some((mut near, rows)) => {
@@ -384,15 +391,22 @@ impl<'a> Compiler<'a> {
             None => None,
         };
         let scope = &parts.scope;
-        let unfused = match (&similarity, &parts.ranking) {
-            (Some(similarity), _) => Some(Ranking::Similar(similarity.clone())),
-            (None, ranking) => ranking.clone(),
-        };
+        let unfused = similarity.clone().map(Ranking::Similar);
         let count_relation = rows_answer.then(|| {
-            (
-                self.from(scope, unfused.as_ref()),
-                and_all(&parts.where_sql),
-            )
+            let ctes = match &parts.ranking {
+                Some(Ranking::Text(text)) => {
+                    let leg = &text.leg;
+                    let mut ctes = self.ctes.clone();
+                    ctes.splice(leg.ctes.clone(), leg.matching.iter().cloned());
+                    super::search::with(&ctes)
+                }
+                _ => super::search::with(&self.ctes),
+            };
+            Population {
+                ctes,
+                from: self.from(scope, unfused.as_ref().or(parts.ranking.as_ref())),
+                condition: and_all(&parts.where_sql),
+            }
         });
         parts.ranking = match (parts.ranking.take(), similarity) {
             (Some(text), Some(similarity)) => Some(self.fuse_text_and_near(
@@ -420,7 +434,7 @@ impl<'a> Compiler<'a> {
         selection: &Selection,
         parts: &SelectionSql<'_>,
         ctes: &str,
-        count_relation: Option<(String, String)>,
+        count_relation: Option<Population>,
     ) -> Result<RowStatements, QueryError> {
         let scope = &parts.scope;
         let ranking = parts.ranking.as_ref();
@@ -455,20 +469,20 @@ impl<'a> Compiler<'a> {
             });
         }
         let similarity = ranking.and_then(Ranking::similarity);
-        let (count_from, count_where) = count_relation
+        let (count_ctes, count_from, count_where) = count_relation
             .as_ref()
-            .map(|(from, wh)| (from.as_str(), wh.as_str()))
-            .unwrap_or((&from, &wh));
+            .map(|population| (&*population.ctes, &*population.from, &*population.condition))
+            .unwrap_or((ctes, &from, &wh));
         // `similar:` orders and never filters: the count reads the selected
         // rows without their similarity, and the rows without a vector by
         // whether any of their texts has one, so it scores nothing.
         let count = Some(match ranking.and_then(Ranking::has_vector) {
             Some(has_vector) if count_relation.is_some() => format!(
-                "{ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {} WHERE {count_where}",
+                "{count_ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {} WHERE {count_where}",
                 self.from(scope, None)
             ),
             _ => format!(
-                "{ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
+                "{count_ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
                 similarity.map_or_else(
                     || "0".to_owned(),
                     |near| format!("count(*) FILTER (WHERE ({near}) IS NULL)"),
@@ -476,7 +490,7 @@ impl<'a> Compiler<'a> {
             ),
         });
         let members = Some(format!(
-            "{ctes}SELECT {pk} AS _pk,{} AS _near FROM {count_from} WHERE {count_where}",
+            "{count_ctes}SELECT {pk} AS _pk,{} AS _near FROM {count_from} WHERE {count_where}",
             similarity.unwrap_or("1")
         ));
         let (hidden, mut keys) = self.selection_order(&order, ranking);

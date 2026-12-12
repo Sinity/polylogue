@@ -229,6 +229,69 @@ fn result(rows: &[Value]) -> Vec<(String, f64)> {
         .collect()
 }
 
+#[test]
+fn ranked_message_count_keeps_visible_messages_once_across_pages() {
+    let mut repeated = said(
+        "test:visible",
+        "test:strong",
+        Role::User,
+        Some(1),
+        "needle needle",
+    );
+    repeated.blocks.push(Block::Text {
+        text: "another needle".into(),
+    });
+    let mut harness = said(
+        "test:visible",
+        "test:harness",
+        Role::User,
+        Some(4),
+        "needle",
+    );
+    harness.prompt_kind = Some(PromptKind::Harness);
+    let fixture = archive_of(vec![
+        (
+            "test:visible",
+            vec![
+                repeated,
+                said(
+                    "test:visible",
+                    "test:weak",
+                    Role::User,
+                    Some(2),
+                    "a longer report about the needle here",
+                ),
+                said(
+                    "test:visible",
+                    "test:assistant",
+                    Role::Assistant,
+                    Some(3),
+                    "needle",
+                ),
+                harness,
+            ],
+        ),
+        (
+            "test:hidden",
+            vec![said(
+                "test:hidden",
+                "test:hidden-hit",
+                Role::User,
+                Some(5),
+                "needle",
+            )],
+        ),
+    ]);
+    fixture.note("hidden", None, None, "session:test:hidden");
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(1);
+    let program = crate::query::compile(r#"messages where "needle" role:user"#, &options).unwrap();
+    assert_eq!(ids(&pages(&reader, &program)), ["test:strong", "test:weak"]);
+    assert_eq!(reader.query_count(&program).unwrap(), Some((2, 0)));
+}
+
 pub(super) fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {
     let steps = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&steps);

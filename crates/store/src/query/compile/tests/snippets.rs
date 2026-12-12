@@ -128,12 +128,6 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
         "by_index SQL leaked unbounded why-clause CTE: {}",
         search.by_index
     );
-    assert_eq!(
-        keyed.count.matches("_sessions AS MATERIALIZED").count(),
-        1,
-        "count SQL leaked why-clause CTE: {}",
-        keyed.count
-    );
     assert!(
         !keyed.rows.starts_with("WITH "),
         "hydration SQL must not materialize search CTEs: {}",
@@ -145,6 +139,7 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     let rows = reader.query_rows(&program).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], "claude-code:snippets");
+    assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
     // Empty-result explanation query for the clause remains executable.
     let empty = compile("alpha nonexistentwordxyz", &opts(&[])).unwrap();
     let params = crate::selection::values(&empty.params);

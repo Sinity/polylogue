@@ -328,9 +328,40 @@ impl<'a> Compiler<'a> {
         let scoped_ctes = scoped
             .then(|| hits(Some(candidates.as_str())).map(|scoped| scoped.ctes))
             .flatten();
+        let start = self.ctes.len();
+        let mut leg = ranking::FullTextPart {
+            index: snippet_index.unwrap_or(polylogue_query::search::SnippetIndex::Prose),
+            expression: match_text,
+            parameter: param,
+            name: cte,
+            ctes: start..start,
+            matching: vec![],
+            scoped: scoped_ctes,
+        };
+        self.ctes.push(leg.indexed(None));
+        self.ctes.extend(hits_relation.ctes);
+        if top.is_some() {
+            leg.matching.push(format!(
+                "{} AS ({})",
+                leg.name,
+                crate::search::matching_texts(leg.index, &leg.parameter),
+            ));
+            leg.matching.extend(hits_relation.matching);
+        }
         let alternate = if let Some(languages) = alternate_languages {
-            let alternates = format!("{cte}_alternates");
-            self.ctes.push(format!("{alternates} AS MATERIALIZED (SELECT vt.alternate,vt.position,bm25(alternate_fts) AS rank FROM alternate_fts JOIN alternate_text vt ON vt.rowid=alternate_fts.rowid WHERE alternate_fts MATCH {param})"));
+            let alternates = format!("{}_alternates", leg.name);
+            let hits = |rank| {
+                format!(
+                    "{alternates} AS MATERIALIZED (SELECT vt.alternate,vt.position{rank} \
+                 FROM alternate_fts JOIN alternate_text vt ON vt.rowid=alternate_fts.rowid \
+                 WHERE alternate_fts MATCH {})",
+                    leg.parameter
+                )
+            };
+            self.ctes.push(hits(",bm25(alternate_fts) AS rank"));
+            if top.is_some() {
+                leg.matching.push(hits(""));
+            }
             let mut language = Vec::new();
             for lang in languages {
                 language.push(self.text_param(lang));
@@ -352,22 +383,8 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let start = self.ctes.len();
-        let leg = ranking::FullTextPart {
-            index: snippet_index.unwrap_or(polylogue_query::search::SnippetIndex::Prose),
-            expression: match_text,
-            parameter: param,
-            name: cte,
-            ctes: start..start,
-            scoped: scoped_ctes,
-        };
-        self.ctes.push(leg.indexed(None));
-        self.ctes.extend(hits_relation.ctes);
         if let Some(top) = top {
-            let leg = ranking::FullTextPart {
-                ctes: start..self.ctes.len(),
-                ..leg
-            };
+            leg.ctes.end = self.ctes.len();
             *top.ranking.borrow_mut() = Some(ranking::TextRank {
                 expression: match &alternate {
                     Some((_, rank)) => format!(
@@ -377,7 +394,8 @@ impl<'a> Compiler<'a> {
                     None => hits_relation.rank,
                 },
                 source: hits_relation.source,
-                leg: plans.then_some(leg),
+                leg,
+                plans,
             });
         }
         Ok(match alternate {
