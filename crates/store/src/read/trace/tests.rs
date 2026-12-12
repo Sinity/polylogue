@@ -78,7 +78,7 @@ fn trace_maps_a_record_across_every_stored_extent() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(&card.chain[1],TraceStep::InputRecord{input,chain:1,start:1,end:3,route:Route::Live,shown:true} if input=="input-trace")
+        matches!(&card.chain[1],TraceStep::InputRecord{input,chain:1,start:1,end:3,route:Route::Live,shown:true,..} if input=="input-trace")
     );
     let extents: Vec<_> = card
         .chain
@@ -317,6 +317,11 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
             source_end: 1,
             route: Route::Live,
             shown: true,
+            stated_message: MessageId::parse("claude-code:trace~answer").unwrap(),
+            stated_session: SessionId::parse("claude-code:trace").unwrap(),
+            renamed: false,
+            sparse: false,
+            field_groups: Json(vec![]),
         },
         TraceSource {
             input: "input-copy".into(),
@@ -325,6 +330,11 @@ fn trace_reads_the_statements_of_its_message_and_no_other() {
             source_end: 1,
             route: Route::Copy,
             shown: false,
+            stated_message: MessageId::parse("claude-code:copy~answer").unwrap(),
+            stated_session: SessionId::parse("claude-code:copy").unwrap(),
+            renamed: false,
+            sparse: false,
+            field_groups: Json(vec![]),
         },
     ];
     let measure = || {

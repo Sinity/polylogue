@@ -252,7 +252,9 @@ $ polylogue 'file:crates/store/src/writer.rs#L120' read --view trace
 $ polylogue 'span:message:codex:019d0f2a:m42#c=120-380' read --view trace
 ```
 
-Record traces show the stored input chain and record byte range, every overlapping byte extent with its BLAKE3 address and offsets, and the current reader checkpoint (version, status and parsed position). The shown source route is identified separately from other recorded routes. Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates; span coordinates continue to address the parsed text. Quote origins, paste origins and file-line lineage are not built yet and are named in the trace card. A file-line trace returns `not_built`.
+Record traces show the stored input chain and record byte range, every overlapping byte extent with its BLAKE3 address and offsets, and the current reader checkpoint (version, status and parsed position). The shown source carries the message and supplies its present field groups unless the trace credits them to another statement. A contributing statement lists the borrowed groups by name, such as `model` or `usage`. Additional statements carry no recorded field credit, and an absent field has no supplier. For multiple statements or a renamed record, the trace gives the message and session as stated in the input. This distinguishes conversations even within one export chain. A sparse message can recover blocks from several statements. Its trace lists the record routes and field credits and identifies the gap in per-block attribution.
+
+Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. Quote origins, paste origins and file-line lineage are not built yet and are named in the trace card. A file-line trace returns `not_built`.
 
 Matching input bytes identify other stored chains where the recorded prefix
 agreement reaches the cited range. The match describes the bytes at those
