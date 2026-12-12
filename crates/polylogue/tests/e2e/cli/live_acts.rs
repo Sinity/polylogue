@@ -251,6 +251,19 @@ printf '%s\n' '{"type":"result"}'
     );
 }
 
+fn permission_host(row: &Value, ordinal: usize) -> &str {
+    let (host, number) = row["request"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("request:gemini-cli:morrow#")
+        .unwrap()
+        .rsplit_once('.')
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(host).is_ok(), "{row}");
+    assert_eq!(number, ordinal.to_string());
+    host
+}
+
 #[test]
 fn an_answer_without_a_matching_option_reports_cancellation() {
     let root = tempfile::tempdir().unwrap();
@@ -300,7 +313,7 @@ done
         step(&json(&out))[0].clone()
     };
     let row = answer();
-    assert_eq!(row["request"], "request:gemini-cli:morrow#7");
+    permission_host(&row, 1);
     assert_eq!(row["channel"], "protocol");
     assert_eq!(row["outcome"], "cancelled");
     assert_eq!(row["cancellation"], json!({"options": ["reject_once"]}));
@@ -406,7 +419,7 @@ while IFS= read -r line; do
             case "$line" in *'finish the fixture'*) exit 0 ;; esac
             printf '%s\n' "$line" >> prompts.jsonl
             n=$((n+1)); prompt=$id
-            printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"morrow","options":[{"optionId":"yes","kind":"allow_once"}]}}\n' "$n" ;;
+            printf '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"morrow","options":[{"optionId":"yes","kind":"allow_once"}]}}\n' ;;
         *'"optionId":"yes"'*)
             if [ "$n" -eq 1 ]; then
                 IFS= read -r release < release-first-prompt || exit 4
@@ -469,9 +482,10 @@ done
         assert_eq!(row["outcome"], "not_sent", "{row}");
         row["reason"].clone()
     };
+    // The agent reuses ID 7 each turn. The host occurrence survives the
+    // reconnect and distinguishes each of these accepted answers.
+    let host = std::cell::OnceCell::new();
     let release_prompt = |n| {
-        // The host records "blocked" before forwarding the request to the
-        // daemon. After reattachment, wait for the protocol request itself.
         wait_for("the permission request to reach the daemon", || {
             let out = env.operator_output(&["--json", "--dry-run", exact, "answer", "allow"]);
             assert!(out.status.success(), "{out:?}");
@@ -482,11 +496,8 @@ done
         let result = env.operator_output(&["--json", exact, "answer", "allow"]);
         assert_eq!(result.status.code(), Some(0), "{result:?}");
         let answer = json(&result);
-        assert_eq!(
-            step(&answer)[0]["request"],
-            format!("request:gemini-cli:morrow#{n}"),
-            "{answer}"
-        );
+        let incarnation = permission_host(&step(&answer)[0], n);
+        assert_eq!(host.get_or_init(|| incarnation.to_owned()), incarnation);
     };
     let log = root.path().join("prompts.jsonl");
     let prompt_count = || std::fs::read_to_string(&log).unwrap().lines().count();

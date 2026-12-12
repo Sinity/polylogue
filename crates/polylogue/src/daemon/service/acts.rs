@@ -684,7 +684,10 @@ fn protocol_send(
     let check = before_submit
         .as_ref()
         .map(|check| check as &crate::hosting::BeforeSend<'_>);
-    let facts = match d.acts.host_send(session, pack, Some(delivery), check) {
+    let facts = match d
+        .acts
+        .host_send(session, pack, delivery, hosted_before.zip(check))
+    {
         Ok(true) => DeliveryFacts::new(
             DeliveryOutcome::Delivered,
             channel,
@@ -1044,12 +1047,12 @@ fn started_user_message(message: &Value, thread: &str, delivery: &str) -> bool {
 }
 
 /// Settles what the hosted sessions connected again at start can tell:
-/// prompts their relays still run are recorded `delivered`; a session whose
+/// prompts their hosts still run are recorded `delivered`; a session whose
 /// start was never accepted (the daemon stopped between creating it and
 /// recording its first turn) is ended; a first turn accepted but never
 /// given to the harness is recorded `not_sent` and its session ended. A
-/// first turn the relay was given with no outcome recorded stays `unknown`:
-/// the relay cannot say whether the harness took it, and only the
+/// first turn the host was given with no outcome recorded stays `unknown`:
+/// the host cannot say whether the harness took it, and only the
 /// session's transcript can.
 pub(super) fn recover_host_submissions(d: &Daemon) {
     let invocation = d.invocation(&polylogue_reading::operation::Context::worker_authorship(
@@ -1079,6 +1082,11 @@ fn settle_start(
 ) -> Result<(), Failure> {
     let session = &reattached.session;
     let Some(accepted) = d.writer().archive().accepted_delivery(start)? else {
+        if reattached.submitted.is_some_and(|count| count > 0) {
+            return Err(Failure::internal(format!(
+                "the host for {session} has submitted work without a matching start"
+            )));
+        }
         d.acts.abandon_host(session);
         polylogue_store::log!(
             warning,
@@ -1129,12 +1137,13 @@ fn recover_host_submission(
         return Ok(());
     };
     if prepared.prepared.sender == DeliverySender::Act
+        && prepared.prepared.channel == Some(Channel::Protocol)
         && matches!(
             prepared.prepared.event,
             DeliveryEvent::Message | DeliveryEvent::FirstTurn
         )
         && prepared.prepared.recipient_id.as_deref() == Some(session.to_string().as_str())
-        // The relay's record is the acknowledgement an unconfirmed
+        // The host's record is the acknowledgement an unconfirmed
         // submission lacked.
         && matches!(
             prepared.outcome(),
@@ -1147,7 +1156,7 @@ fn recover_host_submission(
             delivery,
             DeliveryFacts::new(
                 DeliveryOutcome::Delivered,
-                prepared.prepared.channel.or(Some(Channel::Protocol)),
+                Some(Channel::Protocol),
                 "the reattached host identified the accepted delivery",
             ),
         )?;
@@ -2089,18 +2098,13 @@ pub(crate) fn answer(
     // A hosted session's requests come to Polylogue's connection; an
     // observed one's from its permission hook, into its live facts.
     let (reference, tool, input, shown) = if chosen == Channel::Protocol {
-        let Some(request) = d.acts.host_request(session) else {
+        let Some(request) = d.acts.host_request(session).map_err(Failure::io)? else {
             return Ok(error(
                 polylogue_model::Code::Refused,
                 "the hosted session has no pending request to answer",
             ));
         };
-        (
-            format!("request:{session}#{}", request.id),
-            None,
-            Value::Null,
-            Some(request),
-        )
+        (request.reference(session), None, Value::Null, Some(request))
     } else {
         let Some(pending) = reach.facts.pending_request else {
             return Ok(error(
@@ -2115,9 +2119,9 @@ pub(crate) fn answer(
             None,
         )
     };
-    let starter = (chosen == Channel::Protocol)
-        .then(|| d.acts.host_starter(session))
-        .flatten();
+    let starter = shown
+        .as_ref()
+        .and_then(|question| d.acts.host_starter(session, question));
     if approve && !may_allow(&invocation.authorship.author, starter.as_ref()) {
         return Err(Failure::refusal(Reason::AllowNeedsOperator {
             session: session.to_string(),
@@ -2162,6 +2166,8 @@ pub(crate) fn answer(
             }),
         }),
     )?;
+    // Admission is recorded. Never hold the mailbox lock over native I/O.
+    drop(_claims);
     let waiting = if let Some(winner) = earlier {
         record_outcome(
             d,
@@ -2326,6 +2332,16 @@ pub(crate) fn interrupt(
     request_id: &str,
     session: &SessionId,
 ) -> Result<Answer<InterruptReply>, Failure> {
+    interrupt_turn(d, invocation, request_id, session, None)
+}
+
+fn interrupt_turn(
+    d: &Daemon,
+    invocation: &Invocation,
+    request_id: &str,
+    session: &SessionId,
+    source: Option<Result<String, SendFailure>>,
+) -> Result<Answer<InterruptReply>, Failure> {
     let _act = d.acts.act_lock(request_id);
     if let Some(record) = accepted_act(d, invocation, request_id)? {
         if record.prepared.event != DeliveryEvent::Control
@@ -2369,7 +2385,10 @@ pub(crate) fn interrupt(
     )?;
     let channel = Some(Channel::Protocol);
     let facts = match chosen {
-        Ok(_) => match d.acts.host_interrupt(session) {
+        Ok(_) => match source
+            .transpose()
+            .and_then(|bound| d.acts.host_interrupt(session, bound))
+        {
             Ok(()) => DeliveryFacts::new(
                 DeliveryOutcome::Delivered,
                 channel,
@@ -2431,24 +2450,8 @@ pub(crate) fn run_reports(
     reports: std::sync::mpsc::Receiver<crate::live_acts::Report>,
 ) {
     use crate::live_acts::Report;
-    let mut queue_lines = crate::live_events::PendingLines::new(
-        "registry",
-        "acts",
-        std::sync::Arc::clone(&daemon.live_spool),
-    );
     while let Ok(report) = reports.recv() {
         match report {
-            Report::Queued { session, queued } => {
-                let line = crate::live_events::line(
-                    "registry",
-                    "HostedQueued",
-                    &session,
-                    daemon.clock.now(),
-                    json!({"queued": queued}),
-                );
-                let boot = crate::live_events::boot_id().unwrap_or_else(|| "unknown".into());
-                let _ = queue_lines.append(&daemon.acts.spool, &boot, &[line]);
-            }
             Report::Sent { delivery, sent } => record_sent(&daemon, &delivery, sent),
             Report::Failed { delivery, detail } => {
                 let invocation = daemon.invocation(
@@ -2832,6 +2835,7 @@ fn start_session(
                 d.captures_sources.then_some(d.acts.spool.as_path()),
                 &invocation.authorship.author,
                 new.request_id,
+                d.acts.reports.clone(),
             )
             .map_err(failed)?;
             (Created::Stdio(created), session)
@@ -3498,6 +3502,9 @@ pub(crate) fn resume_in(
     // A request ID already used must have started this same continuation,
     // which it repeats without reading the source again (its brief may have
     // grown, or its directory gone, since).
+    let mut source_turn = Err(SendFailure::NotSent(
+        "no turn was bound for this continuation".into(),
+    ));
     let (first, at, repeated) = match accepted_act(d, invocation, c.request_id)? {
         Some(act) => {
             let record = &act.prepared;
@@ -3524,6 +3531,9 @@ pub(crate) fn resume_in(
         }
         None => {
             refuse_wake(invocation)?;
+            if c.stop_source {
+                source_turn = d.acts.source_turn(c.source);
+            }
             let briefing = briefing(d, invocation, c)?;
             let Some(cwd) = briefing.cwd else {
                 return Ok(error(
@@ -3567,7 +3577,10 @@ pub(crate) fn resume_in(
             ),
         ))
     } else {
-        Some(interrupt(d, invocation, &stop, c.source).unwrap_or_else(Failure::answer))
+        Some(
+            interrupt_turn(d, invocation, &stop, c.source, Some(source_turn))
+                .unwrap_or_else(Failure::answer),
+        )
     };
     let missing = unconfirmed(&first);
     Ok(confirmed_or_degraded(
