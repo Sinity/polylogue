@@ -87,7 +87,7 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
                     turns: vec![parent("t3", Some(3_000), 1, true, None, true, 1)],
                     documents: vec![doc(0, 2_000)],
                     outcomes: vec![Outcome {
-                        name: "t0",
+                        name: "t0".into(),
                         native_call: true,
                         failed: false,
                         result_at: None,
