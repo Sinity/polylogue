@@ -1,6 +1,7 @@
 //! OS signals and service supervision around the daemon runtime.
-use super::{server::Server, service::Runtime};
+use super::{phase::Phase, server::Server, service::Runtime};
 use crate::config::{EnvSnapshot, Error};
+use polylogue_model::LockExt as _;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 use std::{
@@ -204,9 +205,7 @@ struct StageInProgress {
 #[derive(Clone)]
 pub(crate) struct Progress(
     Arc<watch::Sender<Option<Arc<StageInProgress>>>>,
-    /// Where each step is also published as the daemon's phase
-    /// ([`super::phase`]), once the daemon knows its socket.
-    Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
 );
 impl Default for Progress {
     fn default() -> Self {
@@ -214,20 +213,32 @@ impl Default for Progress {
     }
 }
 impl Progress {
-    /// Publishes each later step, and [`Self::publish`]ed phases, at `path`.
-    pub(crate) fn publish_at(&self, path: std::path::PathBuf) {
-        let _ = self.1.set(path);
+    /// Bind only the owned part of startup to this run's report.
+    pub(super) fn reporting(&self, path: std::path::PathBuf) -> Self {
+        Self(self.0.clone(), Arc::new(std::sync::Mutex::new(Some(path))))
     }
 
-    /// Publishes `phase`; a phase that cannot be published is logged, and
-    /// clients then report the daemon as they find it.
-    pub(crate) fn publish(&self, phase: super::phase::Phase, step: Option<&str>) {
-        if let Some(path) = self.1.get()
-            && let Err(error) = super::phase::publish(path, phase, step, None, None)
+    pub(super) fn publish(&self, phase: Phase) {
+        if let Some(path) = self.1.locked().as_ref()
+            && let Err(error) = super::phase::publish(path, phase)
         {
             polylogue_store::log!(
                 warning,
                 "publish the daemon's phase at {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    /// Serialize with in-flight updates, then revoke every progress clone.
+    pub(super) fn close(&self, outcome: Option<Phase>) {
+        let path = self.1.locked().take();
+        if let (Some(path), Some(phase)) = (path, outcome)
+            && let Err(error) = super::phase::publish(&path, phase)
+        {
+            polylogue_store::log!(
+                error,
+                "record the daemon's outcome at {}: {error}",
                 path.display()
             );
         }
@@ -279,13 +290,10 @@ impl StageTracker {
         self.progress
             .0
             .send_replace(Some(Arc::clone(&step.published)));
-        self.progress.publish(
-            match self.phase {
-                LifecycleStage::Opening => super::phase::Phase::Opening,
-                LifecycleStage::Stopping => super::phase::Phase::Stopping,
-            },
-            Some(what),
-        );
+        self.progress.publish(match self.phase {
+            LifecycleStage::Opening => Phase::Opening { step: what.into() },
+            LifecycleStage::Stopping => Phase::Stopping { step: what.into() },
+        });
         self.current = Some(step);
     }
     /// Ends the step in progress; its stage logs its time.
@@ -830,7 +838,7 @@ async fn probe(daemon: &crate::client::Address, budget: Duration) -> bool {
             budget: Some(budget),
             ..crate::client::Exchange::new(&request)
         }
-        .call_ready(&daemon)
+        .call(&daemon.socket)
         .is_ok_and(|answer| !answer.is_error())
     })
     .await
@@ -842,6 +850,8 @@ fn drain(mut app: StartedServers, handoff: bool) -> io::Result<()> {
     let mut steps = app.runtime.progress.steps(LifecycleStage::Stopping);
     steps.next("refusing new requests");
     if handoff {
+        app.runtime.daemon.requests.refuse();
+        app.socket.request_stop();
         steps.next("finishing admitted requests for the next index");
         app.runtime.finish_requests();
     }

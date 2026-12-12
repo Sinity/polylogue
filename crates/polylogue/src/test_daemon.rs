@@ -546,6 +546,7 @@ pub(crate) fn read_call(request: polylogue_reading::ReadRequest) -> Call {
 /// operation directly: the daemon's own caller with `authorship`, no
 /// deadline, and events kept in memory.
 pub(crate) struct CallParts {
+    permit: crate::daemon::service::RunningRequest,
     caller: crate::operation::Caller,
     invocation: polylogue_reading::operation::Invocation,
     limit: polylogue_store::read::limit::ReadLimit,
@@ -581,6 +582,7 @@ impl CallParts {
         let request =
             command_surface::RunnableRequest::new("rows", serde_json::json!({}), request_id);
         Self {
+            permit: daemon.requests.enter().unwrap(),
             invocation: caller.invocation(daemon, &request),
             limit: polylogue_store::read::limit::ReadLimit::without_deadline(caller.stop.clone()),
             caller,
@@ -604,6 +606,7 @@ impl CallParts {
         daemon: &'a crate::daemon::service::Daemon,
     ) -> crate::daemon::handler::Call<'a> {
         crate::daemon::handler::Call {
+            permit: &self.permit,
             daemon,
             caller: &self.caller,
             invocation: &self.invocation,

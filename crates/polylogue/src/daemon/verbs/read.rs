@@ -307,11 +307,25 @@ pub(crate) fn page(
 /// reply can consume a candidate, once. Closing it drops everything left.
 #[derive(Default)]
 pub(crate) struct Progress {
+    permit: Option<crate::daemon::service::RunningRequest>,
     candidates: Vec<(usize, polylogue_model::user::UserRequest)>,
     emitted: usize,
 }
 
 impl Progress {
+    /// Output has finished, so no reader or foreground turn is needed.
+    /// Keep admission until the last proposed display is acknowledged or
+    /// the connection abandons this reply.
+    pub(in crate::daemon) fn hold_for_display(
+        &mut self,
+        permit: crate::daemon::service::RunningRequest,
+    ) {
+        if !self.candidates.is_empty() {
+            permit.foreground(false);
+            self.permit = Some(permit);
+        }
+    }
+
     /// All candidates prepared so far belong to reports the stream accepted.
     pub(crate) fn reports_emitted(&mut self) {
         self.emitted = self.candidates.len();
@@ -345,6 +359,9 @@ impl Progress {
                 Err(error) => polylogue_store::log!(error, "seen marks: {error}"),
             }
         }
+        if self.candidates.is_empty() {
+            self.permit.take();
+        }
     }
 }
 
@@ -355,7 +372,6 @@ pub(crate) fn stream(
     context: &Arc<Context>,
     output: &mut dyn std::io::Write,
 ) -> Result<Answer<ReadFooter>, Failure> {
-    crate::daemon::service::accepting(call.daemon)?;
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
     polylogue_reading::resolve_start(&reader, context, &mut request)

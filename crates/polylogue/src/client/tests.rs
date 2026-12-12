@@ -211,3 +211,45 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
         io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn a_trickling_request_reader_cannot_renew_the_send_budget() {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let until = Instant::now() + Duration::from_millis(120);
+    let reader = std::thread::spawn(move || {
+        let mut bytes = [0; 8192];
+        while let Ok(n) = peer.read(&mut bytes) {
+            if n == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let error = crate::socket::send_until(&client, &vec![1; 8 << 20], until).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(Instant::now() < until + Duration::from_secs(2));
+    drop(client);
+    reader.join().unwrap();
+}
+
+#[test]
+fn an_expired_parent_prevents_sending_even_to_a_ready_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.sock");
+    let listener = crate::socket::bind(&path).unwrap();
+    let request = command_surface::RunnableRequest::new("status", serde_json::json!({}), "expired");
+    let exchange = Exchange {
+        parent_deadline_ms: Some(0),
+        budget: Some(Duration::from_secs(30)),
+        ..Exchange::new(&request)
+    };
+    assert_eq!(
+        exchange.call(&path).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}

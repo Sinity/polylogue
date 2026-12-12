@@ -96,7 +96,7 @@ fn refused(home: &ClaudeHome, startup: &crate::config::Startup, problem: &str) {
         lifetime: polylogue_engine::Lifetime::UntilIdle,
     };
     let Err(crate::daemon::server::ServeFailure::Start(error)) =
-        crate::daemon::server::serve(startup, run)
+        crate::daemon::server::serve(startup, run).result
     else {
         panic!("the daemon started with a refused sinex.toml");
     };

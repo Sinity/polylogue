@@ -8,9 +8,10 @@ mod wait;
 
 use crate::daemon::Failure;
 pub(crate) use answers::*;
-pub(crate) use start::start_with_prepared_index;
+pub(crate) use start::start_owned;
 pub use start::{ModeRefused, Runtime, start};
 pub use state::Daemon;
+pub(super) use state::{Requests, check};
 pub(crate) use state::{RunningRequest, STOP_WAIT};
 pub(crate) use status::headline;
 #[cfg(test)]

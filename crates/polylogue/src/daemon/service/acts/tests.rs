@@ -2970,3 +2970,76 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
     assert_eq!(refused.outcome, ActOutcome::NotSent);
     assert_eq!(events, ["not_sent"]);
 }
+
+#[test]
+fn report_cutoff_drains_accepted_outcomes_and_fences_old_callbacks() {
+    use crate::live_acts::Report;
+    let mut d = test_daemon::start_with_clock("report cutoff", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "first", "first");
+    prepared(&d, "late", "late");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    let mut ids = claim_ids(&d);
+    ids.sort();
+    assert_eq!(ids, ["first", "late"]);
+    let reports = d.daemon.acts.reports.clone();
+    let sent = |delivery: &str| Report::Sent {
+        delivery: delivery.into(),
+        sent: Ok(()),
+    };
+    assert!(reports.send(sent("first")));
+    d.daemon.acts.stop_reports();
+    assert!(!reports.send(sent("late")));
+    let invocation = invocation(&d);
+    assert!(outcome_event(&d.daemon, &invocation, "late", in_conversation()).is_err());
+    d.restart();
+    assert_eq!(outcomes(&d, "first"), ["unknown", "delivered"]);
+    assert!(!reports.send(sent("late")));
+    assert_eq!(outcomes(&d, "late"), ["unknown"]);
+    assert!(d.daemon.acts.reports.send(sent("late")));
+    d.restart();
+    assert_eq!(outcomes(&d, "late"), ["unknown", "delivered"]);
+}
+
+#[test]
+fn a_resume_child_survives_shutdown_without_keeping_its_run_or_starting_queued_work() {
+    let mut d = test_daemon::start("surviving native child");
+    let work = tempfile::tempdir().unwrap();
+    let old = std::sync::Arc::downgrade(&d.daemon);
+    queue_behind_a_run(&d, work.path());
+    d.restart();
+    std::fs::write(work.path().join("go"), "").unwrap();
+    until(&d, || work.path().join("ended-a").exists());
+    assert!(old.upgrade().is_none());
+    assert!(!work.path().join("resumed-b").exists());
+    assert_eq!(outcomes(&d, "message-a"), ["delivered"]);
+    assert!(outcomes(&d, "message-b").is_empty());
+}
+
+#[test]
+fn a_sync_failure_in_a_report_accepted_at_stop_overrides_clean_exit() {
+    use crate::live_acts::Report;
+    use polylogue_store::fault::{self, Action};
+    let mut d = test_daemon::start("final sync");
+    prepared(&d, "at-stop", "final report");
+    let reports = d.daemon.acts.reports.clone();
+    let once = std::sync::Once::new();
+    let _notify = d.daemon.archive.stop().on_cancel(move || {
+        once.call_once(|| {
+            fault::arm("write.archive_sync", "", Action::Fail, 0, 1);
+            assert!(reports.send(Report::Sent {
+                delivery: "at-stop".into(),
+                sent: Ok(())
+            }));
+        })
+    });
+    let _ = d.stop();
+    fault::clear();
+    let failure = polylogue_store::storage_failure::recorded().expect("failed final sync");
+    assert!(failure.path.ends_with("archive/authored.db-wal"));
+    let (outcome, phase) = crate::daemon::server::classify(Ok(None), Some(failure));
+    assert_eq!(outcome.exit, 74);
+    assert!(matches!(
+        phase,
+        crate::daemon::phase::Phase::StoppedForStorage { .. }
+    ));
+}

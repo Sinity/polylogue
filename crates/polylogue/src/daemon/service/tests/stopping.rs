@@ -851,3 +851,41 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
     runtime.shutdown().unwrap();
     fault::clear();
 }
+
+#[test]
+fn parked_requests_remain_admitted_and_regain_priority_after_unwind() {
+    let requests = super::Requests::default();
+    let follow = requests.enter().unwrap();
+    follow.foreground(true);
+    let write = requests.enter().unwrap();
+    write.foreground(true);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        follow.waiting(|| {
+            assert!(requests.has_foreground());
+            drop(write);
+            let _turn = requests.background().unwrap();
+            assert_eq!(requests.running(), 1);
+            let deadline = requests.refuse();
+            assert!(requests.enter().is_err());
+            assert_eq!(requests.refuse(), deadline);
+            panic!("interrupted follow");
+        });
+    }));
+    assert_eq!(
+        unwound.unwrap_err().downcast_ref::<&str>(),
+        Some(&"interrupted follow")
+    );
+    assert!(requests.has_foreground());
+    drop(follow);
+    assert_eq!(requests.wait(), 0);
+    assert!(!requests.has_foreground());
+}
+
+#[test]
+fn yielding_a_stream_releases_the_reader_outside_the_gate() {
+    let requests = super::Requests::default();
+    let foreground = requests.enter().unwrap();
+    foreground.foreground(true);
+    requests.idle_releasing(|| drop(foreground)).unwrap();
+    assert_eq!(requests.running(), 0);
+}

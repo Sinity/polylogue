@@ -201,21 +201,26 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             log.find(line)
                 .unwrap_or_else(|| panic!("missing {line:?} in {log}"))
         };
-        let watcher = position("stopping: storage watcher took ");
-        let archive = position("stopping: closing readers and releasing the archive lock took ");
+        let writer = position("stopping: writer drain took ");
+        let readers = position("stopping: closing readers took ");
         let resources = position("stopping: releasing daemon resources took ");
         let stopped = position("stopped in ");
         assert!(
-            watcher < archive && archive < resources && resources < stopped,
+            writer < readers && readers < resources && resources < stopped,
             "{log}"
         );
-        assert!(log.rfind("stopping: started").unwrap() < watcher, "{log}");
+        assert!(log.rfind("stopping: started").unwrap() < writer, "{log}");
         polylogue_store::log!(
             info,
             "{signal:?} shutdown_seconds={:.6}",
             stopping.elapsed().as_secs_f64()
         );
         let (archive, lock) = polylogue_store::Archive::open_or_create(&root).unwrap();
+        assert_eq!(
+            super::super::storage_stop::previous(&super::super::phase::path(&daemon.socket))
+                .unwrap(),
+            Some(crate::protocol::status::RunEnd::Clean)
+        );
         let reads = polylogue_store::ReadPool::open(&archive).unwrap();
         let reader = reads.reader().unwrap();
         assert_eq!(
@@ -349,7 +354,6 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         opening,
         [
             "checking archive startup settings",
-            "locking the archive",
             "clearing scratch",
             // inputs.db, authored.db, queries.db and vectors.db
             "opening and checking an archive file",
@@ -392,16 +396,16 @@ fn finishing_a_step_only_clears_its_own_progress() {
     let progress = Progress::default();
     let mut watched = progress.subscribe();
     let mut first = progress.steps(LifecycleStage::Stopping);
-    first.next("storage watcher");
+    first.next("writer drain");
     let step = watched.borrow_and_update().clone().unwrap();
     assert!(slow_stage(&step, step.since + REPORT_EVERY, &[]).is_some());
     first.finish();
     assert!(watched.has_changed().unwrap());
     assert!(watched.borrow_and_update().is_none());
 
-    first.next("storage watcher");
+    first.next("writer drain");
     let mut second = progress.steps(LifecycleStage::Stopping);
-    second.next("storage watcher");
+    second.next("writer drain");
     let later = watched.borrow_and_update().clone().unwrap();
     drop(first);
     assert!(!watched.has_changed().unwrap());
@@ -741,6 +745,7 @@ fn isolated_signal_child() {
             lifetime: polylogue_engine::Lifetime::UntilStopped,
         },
     )
+    .result
     .unwrap();
 }
 
@@ -809,4 +814,19 @@ fn handoff_finishes_an_admitted_reader_before_releasing_the_archive() {
     drop((reader, admitted));
     stopping.join().unwrap().unwrap();
     assert!(!daemon.archive.paths().lock_held());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchdog_cannot_block_on_a_saturated_accept_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = daemon_address(&dir.path().join("archive"));
+    std::fs::create_dir_all(address.socket.parent().unwrap()).unwrap();
+    let listener = crate::socket::bind(&address.socket).unwrap();
+    rustix::net::listen(&listener, 1).unwrap();
+    let _first = crate::socket::connect(&address.socket).unwrap();
+    let _second = crate::socket::connect(&address.socket).unwrap();
+    let started = Instant::now();
+    assert!(!probe_now(&address, Duration::from_millis(100)));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

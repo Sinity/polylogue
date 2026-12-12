@@ -414,11 +414,8 @@ pub(crate) fn delivery_event(
         ),
     };
     let id = request.id.clone();
-    match d.writer().archive().accept_delivery(request) {
-        Ok(written) => {
-            d.acts.watch_delivery(&id, written);
-            Answer::ok(serde_json::json!({ "id": id, "queued": true }))
-        }
+    match d.acts.queue_delivery(d.writer().archive(), &id, request) {
+        Ok(()) => Answer::ok(serde_json::json!({ "id": id, "queued": true })),
         Err(error) => store_error(&error),
     }
 }

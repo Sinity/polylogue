@@ -104,9 +104,6 @@ pub(crate) struct Range {
 }
 
 pub(crate) fn read(range: Range, d: &Daemon) -> Answer<BytePage> {
-    if let Err(failure) = super::service::accepting(d) {
-        return failure.answer();
-    }
     let Range {
         message,
         block,

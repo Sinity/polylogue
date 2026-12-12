@@ -574,7 +574,7 @@ fn compose(
             }
             version
         },
-        previous_run: crate::daemon::phase::previous_run(),
+        previous_run: d.previous_run.clone(),
         prices,
         figures_from,
         changes,

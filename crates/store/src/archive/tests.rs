@@ -720,3 +720,20 @@ fn index_readers_are_read_only() {
     );
     assert!(reader.query("DELETE FROM meta RETURNING key", &[]).is_err());
 }
+
+#[test]
+fn failed_database_open_keeps_exclusive_ownership_until_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut lock = Archive::begin_open(root, polylogue_model::Catalog::builtin_shared()).unwrap();
+    let scratch = crate::paths::HomePaths::of(root).scratch_dir();
+    fs::write(&scratch, b"obstruct scratch setup").unwrap();
+    assert!(lock.open(None, |_| {}).is_err());
+    fs::remove_file(&scratch).unwrap();
+    assert!(matches!(
+        Archive::open_or_create(root),
+        Err(StoreError::Locked { .. })
+    ));
+    drop(lock);
+    Archive::open_or_create(root).unwrap();
+}

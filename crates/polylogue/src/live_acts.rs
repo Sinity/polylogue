@@ -467,8 +467,36 @@ pub(crate) enum Report {
             >,
         >,
     },
-    /// The daemon stops.
-    Stop,
+}
+
+/// One revocable sender per run. Callback clones never own a sender
+/// themselves. Taking it closes admission and leaves the receiver every
+/// accepted report, in order, before disconnect.
+#[derive(Clone)]
+pub(crate) struct Reports(Arc<std::sync::RwLock<Option<std::sync::mpsc::Sender<Report>>>>);
+
+impl Reports {
+    pub(crate) fn send(&self, report: Report) -> bool {
+        self.with_sender(|sender| sender.send(report).is_ok())
+            .unwrap_or(false)
+    }
+
+    /// A resume may own a launch or a mailbox handoff, never a child's
+    /// lifetime. Closing waits only for these short decisions.
+    pub(crate) fn while_open<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        self.with_sender(|_| work())
+    }
+
+    fn with_sender<T>(
+        &self,
+        work: impl FnOnce(&std::sync::mpsc::Sender<Report>) -> T,
+    ) -> Option<T> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(work)
+    }
 }
 
 /// One hosted session's connection. Each session has its own lock, so an
@@ -560,7 +588,7 @@ pub(crate) struct LiveActs {
     inbox_seen_wait: Mutex<std::time::Duration>,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
-    reports: std::sync::mpsc::Sender<Report>,
+    pub(crate) reports: Reports,
     pub(crate) delivery_write_failures: AtomicU64,
     pub(crate) mailbox_failures: AtomicU64,
     pub(crate) host_reattachment_failures: AtomicU64,
@@ -593,7 +621,7 @@ impl LiveActs {
             permission_hook: OnceLock::new(),
             codex: codex_socket,
             codex_reach: crate::live_events::CodexReach::default(),
-            reports,
+            reports: Reports(Arc::new(std::sync::RwLock::new(Some(reports)))),
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
             host_reattachment_failures: AtomicU64::new(0),
@@ -654,13 +682,16 @@ impl LiveActs {
         }
     }
 
-    fn report(&self, report: Report) -> bool {
-        self.reports.send(report).is_ok()
-    }
-
-    /// Ends the acts worker.
+    /// Disconnect this run's callbacks before dropping control connections.
+    /// Native hosts and their reattachment records belong to the next run.
     pub(crate) fn stop_reports(&self) {
-        let _ = self.report(Report::Stop);
+        self.reports
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let detached = std::mem::take(&mut *self.hosted.locked());
+        drop(detached);
     }
 
     pub(crate) fn mail(&self) -> &Path {
@@ -810,28 +841,30 @@ impl LiveActs {
                 });
             }));
         }
-        self.hosted
-            .locked()
-            .insert(session.to_string(), Arc::new(Mutex::new(hosted)));
+        let handle = Arc::new(Mutex::new(hosted));
+        self.reports
+            .while_open(|| self.hosted.locked().insert(session.to_string(), handle));
     }
 
-    pub(crate) fn watch_delivery(
+    /// Admit the write and its completion together. A late hook receipt
+    /// cannot claim to have queued a result past this generation's cutoff.
+    pub(crate) fn queue_delivery(
         &self,
+        writer: &polylogue_store::archive::writer::ArchiveSender,
         id: &str,
-        written: std::sync::mpsc::Receiver<
-            polylogue_store::Result<
-                polylogue_store::archive::writer::Committed<
-                    polylogue_store::user_writes::WriteResult,
-                >,
-            >,
-        >,
-    ) {
-        if !self.report(Report::DeliveryWrite {
-            id: id.into(),
-            written,
-        }) {
-            self.delivery_write_failed(id, "the acts worker stopped");
-        }
+        request: polylogue_model::user::UserRequest,
+    ) -> polylogue_store::Result<()> {
+        self.reports
+            .with_sender(|sender| {
+                let written = writer.accept_delivery(request)?;
+                sender
+                    .send(Report::DeliveryWrite {
+                        id: id.into(),
+                        written,
+                    })
+                    .map_err(|_| polylogue_store::StoreError::WriterGone)
+            })
+            .unwrap_or(Err(polylogue_store::StoreError::Stopped))
     }
 
     pub(crate) fn delivery_write_failed(&self, id: &str, error: impl std::fmt::Display) {
@@ -1033,28 +1066,26 @@ impl LiveActs {
         &self,
         run: ResumeRun,
     ) -> Result<Option<std::sync::mpsc::Receiver<Result<(), String>>>, String> {
-        {
-            let mut resuming = self.resuming.locked();
-            let key = run.session.to_string();
-            if let Some(queue) = resuming.get_mut(&key) {
-                queue.push_back(run);
-                return Ok(None);
-            }
-            resuming.insert(key, VecDeque::new());
-        }
-        let delivery = run.delivery.clone();
-        let session = run.session.clone();
-        let (started, wait) = std::sync::mpsc::channel();
-        if !self.report(Report::Resume(run, started)) {
-            // Nothing runs: the messages go back to the mailbox, where they
-            // are handled like any other.
-            self.claims().release(&delivery);
-            while let Some(queued) = self.resume_finished(&session) {
-                self.claims().release(&queued.delivery);
-            }
-            return Err("the daemon's resume worker is unavailable".into());
-        }
-        Ok(Some(wait))
+        self.reports
+            .with_sender(|sender| {
+                let mut resuming = self.resuming.locked();
+                let key = run.session.to_string();
+                if let Some(queue) = resuming.get_mut(&key) {
+                    queue.push_back(run);
+                    return Ok(None);
+                }
+                let (started, wait) = std::sync::mpsc::channel();
+                if let Err(error) = sender.send(Report::Resume(run, started)) {
+                    drop(resuming);
+                    if let Report::Resume(run, _) = error.0 {
+                        self.claims().release(&run.delivery);
+                    }
+                    return Err("the daemon's resume worker is unavailable".into());
+                }
+                resuming.insert(key, VecDeque::new());
+                Ok(Some(wait))
+            })
+            .unwrap_or_else(|| Err("the daemon's resume worker is unavailable".into()))
     }
 
     /// Whether a delivery waits behind its session's running resume.

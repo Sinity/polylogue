@@ -1,13 +1,13 @@
 use super::*;
 use polylogue_model::Reason;
 
-fn record(phase: Phase, process: ProcessIdentity, failure: Option<&str>) -> Record {
-    Record {
-        phase,
-        step: Some("opening the readers".into()),
-        process,
-        failure: failure.map(str::to_owned),
-        end: None,
+fn record(phase: Phase, process: ProcessIdentity) -> Record {
+    Record { phase, process }
+}
+
+fn opening() -> Phase {
+    Phase::Opening {
+        step: "opening the readers".into(),
     }
 }
 
@@ -33,14 +33,22 @@ fn a_down_socket_is_reported_by_the_phase_its_running_daemon_published() {
             socket: socket.display().to_string()
         }
     );
-    write(&socket, &record(Phase::Opening, this_process(), None));
+    write(&socket, &record(opening(), this_process()));
     assert_eq!(
         not_running(&socket),
         Reason::DaemonOpening {
             step: "opening the readers".into()
         }
     );
-    write(&socket, &record(Phase::Stopping, this_process(), None));
+    write(
+        &socket,
+        &record(
+            Phase::Stopping {
+                step: "opening the readers".into(),
+            },
+            this_process(),
+        ),
+    );
     assert_eq!(
         not_running(&socket),
         Reason::DaemonStopping {
@@ -52,7 +60,7 @@ fn a_down_socket_is_reported_by_the_phase_its_running_daemon_published() {
         start: this_process().start + 1,
         ..this_process()
     };
-    write(&socket, &record(Phase::Opening, gone.clone(), None));
+    write(&socket, &record(opening(), gone.clone()));
     assert_eq!(
         not_running(&socket),
         Reason::DaemonNotRunning {
@@ -62,9 +70,10 @@ fn a_down_socket_is_reported_by_the_phase_its_running_daemon_published() {
     write(
         &socket,
         &record(
-            Phase::StoppedForStorage,
+            Phase::StoppedForStorage {
+                failure: "errno 5 syncing authored.db-wal".into(),
+            },
             gone,
-            Some("errno 5 syncing authored.db-wal"),
         ),
     );
     assert_eq!(
@@ -79,7 +88,12 @@ fn a_down_socket_is_reported_by_the_phase_its_running_daemon_published() {
     };
     write(
         &socket,
-        &record(Phase::StoppedForStorage, earlier_boot, Some("errno 5")),
+        &record(
+            Phase::StoppedForStorage {
+                failure: "errno 5".into(),
+            },
+            earlier_boot,
+        ),
     );
     assert_eq!(
         not_running(&socket),
@@ -93,59 +107,35 @@ fn a_down_socket_is_reported_by_the_phase_its_running_daemon_published() {
 fn a_published_phase_is_read_back_whole() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    publish(
-        &path(&socket),
-        Phase::Opening,
-        Some("starting the writers"),
-        None,
-        None,
-    )
-    .unwrap();
+    publish(&path(&socket), opening()).unwrap();
     let read = current(&path(&socket)).unwrap().unwrap();
-    assert_eq!(read.phase, Phase::Opening);
-    assert_eq!(read.step.as_deref(), Some("starting the writers"));
+    assert_eq!(read.phase, opening());
     assert_eq!(read.process, this_process());
 }
 
-/// The next start reads how the previous run ended from what it last
-/// published: its recorded end, a storage failure, or, for a run that
-/// claimed a phase and recorded no end, `unknown`; nothing when nothing was
-/// published (operations.md, how each run ended).
 #[test]
-fn the_previous_run_ended_as_its_last_record_says() {
+fn stale_stage_cannot_replace_a_terminal_report_or_the_next_run() {
+    use crate::daemon::{lifecycle::Progress, storage_stop::previous};
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("daemon.sock");
-    assert_eq!(ended(&path(&socket)), None);
-    let gone = ProcessIdentity {
-        start: this_process().start + 1,
-        ..this_process()
-    };
-    write(&socket, &record(Phase::Serving, gone.clone(), None));
-    assert_eq!(ended(&path(&socket)), Some(RunEnd::Unknown));
-    write(
-        &socket,
-        &record(
-            Phase::StoppedForStorage,
-            gone.clone(),
-            Some("disk sync failed"),
-        ),
-    );
-    assert_eq!(
-        ended(&path(&socket)),
-        Some(RunEnd::Failed {
-            kind: "io".into(),
-            message: "disk sync failed".into()
-        })
-    );
-    let refused = RunEnd::Refused {
+    let path = dir.path().join("phase");
+    assert_eq!(previous(&path).unwrap(), None);
+    let first = Progress::default().reporting(path.clone());
+    let late = first.clone();
+    first.publish(Phase::Serving);
+    assert_eq!(previous(&path).unwrap(), Some(RunEnd::Unknown));
+    first.close(Some(Phase::Ended { end: RunEnd::Clean }));
+    late.publish(opening());
+    assert_eq!(previous(&path).unwrap(), Some(RunEnd::Clean));
+    let next = Progress::default().reporting(path.clone());
+    next.publish(Phase::Serving);
+    late.close(Some(Phase::StoppedForStorage {
+        failure: "stale".into(),
+    }));
+    late.publish(opening());
+    assert_eq!(current(&path).unwrap().unwrap().phase, Phase::Serving);
+    let end = RunEnd::Refused {
         reason: "authored.db is format 4".into(),
     };
-    write(
-        &socket,
-        &Record {
-            end: Some(refused.clone()),
-            ..record(Phase::Ended, gone, None)
-        },
-    );
-    assert_eq!(ended(&path(&socket)), Some(refused));
+    next.close(Some(Phase::Ended { end: end.clone() }));
+    assert_eq!(previous(&path).unwrap(), Some(end));
 }

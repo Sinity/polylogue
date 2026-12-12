@@ -40,12 +40,13 @@ pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
     with_short_path(path, |path| UnixStream::connect(path))
 }
 
-/// Connects within `timeout`. A Unix connect to a listener whose accept
-/// queue is full waits up to the socket's send timeout, unbounded by
-/// default, so the timeout is set before connecting; it stays the stream's
-/// send timeout.
+/// Linux bounds a full Unix accept queue by the send timeout. Darwin
+/// also needs a nonblocking connect and a check of the pending error.
 pub(crate) fn connect_within(path: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, sockopt};
+    let until = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or(io::ErrorKind::InvalidInput)?;
     with_short_path(path, |path| {
         #[cfg(target_os = "linux")]
         let fd = rustix::net::socket_with(
@@ -61,20 +62,79 @@ pub(crate) fn connect_within(path: &Path, timeout: std::time::Duration) -> io::R
             sockopt::set_socket_nosigpipe(&fd, true)?;
             fd
         };
-        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(timeout))?;
-        match rustix::net::connect(&fd, &SocketAddrUnix::new(path)?) {
-            Ok(()) => Ok(UnixStream::from(fd)),
-            Err(rustix::io::Errno::AGAIN) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "{} accepted no connection within {} ms",
-                    path.display(),
-                    timeout.as_millis()
-                ),
-            )),
-            Err(error) => Err(error.into()),
+        let socket = UnixStream::from(fd);
+        #[cfg(target_os = "macos")]
+        socket.set_nonblocking(true)?;
+        let timeout = remaining(until)?;
+        sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(timeout))?;
+        match rustix::net::connect(&socket, &SocketAddrUnix::new(path)?) {
+            Ok(()) => {}
+            #[cfg(target_os = "macos")]
+            Err(rustix::io::Errno::INPROGRESS) => {
+                wait_writable(&socket, until)?;
+                if let Some(error) = socket.take_error()? {
+                    return Err(error);
+                }
+            }
+            Err(rustix::io::Errno::AGAIN) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{} accepted no connection within {} ms",
+                        path.display(),
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            Err(error) => return Err(error.into()),
         }
+        #[cfg(target_os = "macos")]
+        socket.set_nonblocking(false)?;
+        Ok(socket)
     })
+}
+
+fn remaining(until: std::time::Instant) -> io::Result<std::time::Duration> {
+    until
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+fn wait_writable(socket: &UnixStream, until: std::time::Instant) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    loop {
+        let timeout = Timespec::try_from(remaining(until)?).map_err(io::Error::other)?;
+        match poll(&mut [PollFd::new(socket, PollFlags::OUT)], Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// A trickling peer must not renew the budget on each short write. Use
+/// per-send flags so a concurrent reader on a duplicate stays blocking.
+pub(crate) fn send_until(
+    socket: &UnixStream,
+    mut bytes: &[u8],
+    until: std::time::Instant,
+) -> io::Result<()> {
+    use rustix::net::{SendFlags, send};
+    let flags = SendFlags::DONTWAIT;
+    #[cfg(target_os = "linux")]
+    let flags = flags | SendFlags::NOSIGNAL;
+    while !bytes.is_empty() {
+        remaining(until)?;
+        match send(socket, bytes, flags) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::AGAIN) => wait_writable(socket, until)?,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Publishes a managed MCP address after the archive's own listener is ready.

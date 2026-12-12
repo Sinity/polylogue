@@ -2,8 +2,7 @@
 use crate::daemon::Failure;
 use polylogue_engine::{LoopMsg, SharedLoopStatus};
 use polylogue_model::LockExt as _;
-use polylogue_store::{Archive, ReadPool, WriterSender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use polylogue_store::{Archive, ReadPool, StoreError, WriterSender, read::limit::ReadLimit};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -12,6 +11,7 @@ pub struct Daemon {
     pub(crate) clock: polylogue_model::WallClock,
     pub(crate) config: Arc<crate::config::Config>,
     pub archive: Archive,
+    pub(super) previous_run: Option<crate::protocol::status::RunEnd>,
     pub reads: ReadPool,
     /// The requests being answered, which a stop waits for.
     pub(crate) requests: Requests,
@@ -44,7 +44,6 @@ pub struct Daemon {
     /// Why the web reader is not serving yet while it waits for its
     /// address, for `status`.
     pub(crate) web_waiting: Mutex<Option<String>>,
-    pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
 }
 
 impl Daemon {
@@ -61,76 +60,199 @@ impl Daemon {
 /// (docs/operations.md).
 pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How many requests are being answered. Stopping refuses new ones and
-/// waits for these until [`STOP_WAIT`] after the refusal.
+/// Admission, foreground priority and shutdown observe one transition.
+#[derive(Clone, Default)]
+pub(crate) struct Requests(Arc<Gate>);
+
 #[derive(Default)]
-pub(crate) struct Requests {
-    running: Mutex<usize>,
-    stopping: AtomicBool,
-    /// When running requests stop being waited for: set by the first refusal.
-    stop_deadline: std::sync::OnceLock<Instant>,
-    ended: std::sync::Condvar,
+struct Gate {
+    state: Mutex<Activity>,
+    changed: std::sync::Condvar,
 }
 
-/// One request counted as running until dropped.
-pub(crate) struct RunningRequest<'a>(&'a Requests);
+#[derive(Default)]
+struct Activity {
+    admitted: usize,
+    foreground: usize,
+    background: bool,
+    closing: Option<Instant>,
+}
+
+pub(crate) struct RunningRequest {
+    requests: Requests,
+    foreground: std::cell::Cell<bool>,
+}
+
+impl RunningRequest {
+    pub(in crate::daemon) fn foreground(&self, active: bool) {
+        if self.foreground.replace(active) == active {
+            return;
+        }
+        let gate = &self.requests.0;
+        let mut state = gate.state.locked();
+        if active {
+            state.foreground += 1;
+        } else {
+            state.foreground -= 1;
+            gate.changed.notify_all();
+        }
+    }
+
+    /// Keep the admission across a reader-free wait, including unwind.
+    pub(in crate::daemon) fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a RunningRequest);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.foreground(true);
+            }
+        }
+        let _restore = self.foreground.get().then(|| {
+            self.foreground(false);
+            Restore(self)
+        });
+        wait()
+    }
+}
+
+impl Drop for RunningRequest {
+    fn drop(&mut self) {
+        let gate = &self.requests.0;
+        let mut state = gate.state.locked();
+        state.admitted -= 1;
+        state.foreground -= usize::from(self.foreground.get());
+        gate.changed.notify_all();
+    }
+}
+
+pub(in crate::daemon) struct BackgroundTurn<'a>(&'a Gate);
+
+impl Drop for BackgroundTurn<'_> {
+    fn drop(&mut self) {
+        self.0.state.locked().background = false;
+        self.0.changed.notify_all();
+    }
+}
 
 impl Requests {
-    /// Counts a request in, or refuses it while the daemon stops.
-    pub(crate) fn enter(&self) -> Result<RunningRequest<'_>, Failure> {
-        let mut running = self.running.locked();
-        if self.stopping.load(Ordering::Acquire) {
+    pub(crate) fn enter(&self) -> Result<RunningRequest, Failure> {
+        let mut state = self.0.state.locked();
+        if state.closing.is_some() {
             return Err(super::shutting_down());
         }
-        *running += 1;
-        Ok(RunningRequest(self))
+        state.admitted += 1;
+        Ok(RunningRequest {
+            requests: self.clone(),
+            foreground: Default::default(),
+        })
     }
 
-    /// Refuses requests from now on, and starts the stop's one deadline.
-    pub(crate) fn refuse(&self) {
-        let _running = self.running.locked();
-        self.stop_deadline
-            .get_or_init(|| Instant::now() + STOP_WAIT);
-        self.stopping.store(true, Ordering::Release);
+    /// No cancellation while holding the gate. Registered wakers re-enter it.
+    pub(crate) fn refuse(&self) -> Instant {
+        *self
+            .0
+            .state
+            .locked()
+            .closing
+            .get_or_insert_with(|| Instant::now() + STOP_WAIT)
     }
 
-    /// When a stop stops waiting for running requests; none before a stop.
     pub(crate) fn stop_deadline(&self) -> Option<Instant> {
-        self.stop_deadline.get().copied()
+        self.0.state.locked().closing
     }
 
-    /// How many requests are being answered now.
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
-        *self.running.locked()
+        self.0.state.locked().admitted
     }
 
-    /// Waits until the stop's deadline for running requests to end; how
-    /// many did not.
     pub(crate) fn wait(&self) -> usize {
-        let until = self.stop_deadline().unwrap_or_else(Instant::now);
-        let mut running = self.running.locked();
-        while *running > 0 {
+        let mut state = self.0.state.locked();
+        let until = state.closing.unwrap_or_else(Instant::now);
+        while state.admitted > 0 {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            running = polylogue_model::unpoisoned(self.ended.wait_timeout(running, left)).0;
+            state = polylogue_model::unpoisoned(self.0.changed.wait_timeout(state, left)).0;
         }
-        *running
+        state.admitted
+    }
+
+    /// Waits on this thread until `ready` holds, then runs `claim` under the
+    /// same lock. A cancellation wakes the wait and the request's deadline
+    /// bounds it; activity changes notify it. Nothing polls.
+    fn wait_idle(
+        &self,
+        ready: impl Fn(&Activity) -> bool,
+        before_waiting: impl FnOnce(),
+        claim: impl FnOnce(&mut Activity),
+    ) -> Result<(), StoreError> {
+        let limit = ReadLimit::current();
+        let _wake = limit.as_ref().map(|limit| {
+            let shared = Arc::clone(&self.0);
+            limit.cancellation.on_cancel(move || {
+                let _held = shared.state.locked();
+                shared.changed.notify_all();
+            })
+        });
+        let mut state = self.0.state.locked();
+        let mut before_waiting = Some(before_waiting);
+        while !ready(&state) {
+            if let Some(release) = before_waiting.take() {
+                drop(state);
+                release();
+                state = self.0.state.locked();
+                continue;
+            }
+            check()?;
+            state = match limit.as_ref().and_then(ReadLimit::remaining) {
+                Some(left) => {
+                    polylogue_model::unpoisoned(self.0.changed.wait_timeout(state, left)).0
+                }
+                None => polylogue_model::unpoisoned(self.0.changed.wait(state)),
+            };
+        }
+        check()?;
+        claim(&mut state);
+        Ok(())
+    }
+
+    pub(in crate::daemon) fn background(&self) -> Result<BackgroundTurn<'_>, StoreError> {
+        // Test and claim under the same lock: two waiters cannot both enter.
+        self.wait_idle(
+            |s| !s.background && s.foreground == 0,
+            || (),
+            |s| s.background = true,
+        )?;
+        Ok(BackgroundTurn(&self.0))
+    }
+
+    pub(in crate::daemon) fn has_foreground(&self) -> bool {
+        self.0.state.locked().foreground != 0
+    }
+
+    pub(in crate::daemon) fn idle(&self) -> Result<(), StoreError> {
+        self.idle_releasing(|| ())
+    }
+
+    /// Waits like [`Requests::idle`]; when it has to wait, `release` runs
+    /// first, so a streaming read gives up its read transaction for the wait.
+    pub(in crate::daemon) fn idle_releasing(
+        &self,
+        release: impl FnOnce(),
+    ) -> Result<(), StoreError> {
+        self.wait_idle(|s| s.foreground == 0, release, |_| ())
     }
 }
 
-impl Drop for RunningRequest<'_> {
-    fn drop(&mut self) {
-        *self.0.running.locked() -= 1;
-        self.0.ended.notify_all();
-    }
+/// The current request's cancellation and deadline.
+pub(in crate::daemon) fn check() -> Result<(), StoreError> {
+    ReadLimit::current().map_or(Ok(()), |limit| limit.check())
 }
 
 impl Daemon {
     pub(crate) fn is_stopping(&self) -> bool {
-        self.requests.stopping.load(Ordering::Acquire)
+        self.requests.stop_deadline().is_some()
     }
 
     pub(crate) fn invocation(
@@ -240,10 +362,5 @@ impl Daemon {
             archive: self.archive.paths().clone(),
             socket: self.config.paths.socket(&self.archive.root),
         }
-    }
-
-    /// Holds idle-priority jobs back while an ordinary request runs.
-    pub(in crate::daemon) fn foreground(&self) -> crate::daemon::idle::Foreground<'_> {
-        self.idle_gate.foreground()
     }
 }

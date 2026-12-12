@@ -118,6 +118,7 @@ impl Policy {
 
 /// What an operation works with beside its typed arguments.
 pub(crate) struct Call<'a> {
+    pub permit: &'a super::service::RunningRequest,
     pub daemon: &'a Daemon,
     pub caller: &'a Caller,
     /// The request as accepted, with its clock and authorship.
@@ -170,9 +171,7 @@ impl Call<'_> {
     /// work, so idle-priority work (verification, schema inference) runs
     /// while a quiet follow waits for its next commit.
     pub fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
-        let _aside =
-            (self.lane != ConnectionClass::Background).then(|| self.daemon.idle_gate.set_aside());
-        wait()
+        self.permit.waiting(wait)
     }
 
     /// Records the query this request runs, for a deadline refusal to narrow.
@@ -403,6 +402,7 @@ pub(crate) fn policy(
 
 /// A request accepted by its transport, before its operation decodes it.
 pub(crate) struct AcceptedRequest<'a> {
+    permit: &'a super::service::RunningRequest,
     daemon: &'a Daemon,
     row: &'static Command,
     request: &'a RunnableRequest,
@@ -443,13 +443,23 @@ pub(crate) fn answer(
     let progress = RefCell::default();
     let qualified = qualified(request, caller);
     let request = qualified.as_ref().unwrap_or(request);
-    let (answer, inside) = match accept(daemon, request) {
-        Ok((row, operation, _running)) => {
+    let permit = match daemon.requests.enter() {
+        Ok(permit) => permit,
+        Err(failure) => {
+            if let Err(error) = output.answer(failure.answer(), None) {
+                log_unsent(request, &error);
+            }
+            return Default::default();
+        }
+    };
+    let (answer, inside) = match accept(request) {
+        Ok((row, operation)) => {
             let events = Transport {
                 output: RefCell::new(&mut *output),
                 written: Cell::new(false),
             };
             let accepted = AcceptedRequest {
+                permit: &permit,
                 daemon,
                 row,
                 request,
@@ -470,6 +480,7 @@ pub(crate) fn answer(
     if !carries_value {
         progress.retain_emitted();
     }
+    progress.hold_for_display(permit);
     progress
 }
 
@@ -492,18 +503,7 @@ fn log_unsent(request: &RunnableRequest, error: &std::io::Error) {
 
 /// The row a request names, once its envelope is checked, while the daemon
 /// counts it as running.
-fn accept<'d>(
-    daemon: &'d Daemon,
-    request: &RunnableRequest,
-) -> Result<
-    (
-        &'static Command,
-        &'static dyn Row,
-        super::service::RunningRequest<'d>,
-    ),
-    Failure,
-> {
-    let running = daemon.requests.enter()?;
+fn accept(request: &RunnableRequest) -> Result<(&'static Command, &'static dyn Row), Failure> {
     let row = crate::commands::command(&request.operation)
         .ok_or_else(|| Failure::bad_request(format!("unknown operation {}", request.operation)))?;
     let crate::commands::CommandRunner::Daemon(operation) = row.run else {
@@ -513,7 +513,7 @@ fn accept<'d>(
         )));
     };
     check_envelope(row, request)?;
-    Ok((row, operation, running))
+    Ok((row, operation))
 }
 
 /// What the shared request format promises before an operation decodes its
@@ -576,6 +576,7 @@ fn respond<O: Operation>(
     events: &dyn Events,
 ) -> Answer<O::Reply> {
     let AcceptedRequest {
+        permit,
         daemon,
         row,
         request,
@@ -611,6 +612,7 @@ fn respond<O: Operation>(
     };
     let query = RefCell::new(None);
     let call = Call {
+        permit,
         daemon,
         caller,
         invocation: &invocation,
@@ -626,7 +628,7 @@ fn respond<O: Operation>(
         output: &guarded,
         query: &query,
     };
-    let _foreground = (policy.lane != ConnectionClass::Background).then(|| daemon.foreground());
+    permit.foreground(policy.lane != ConnectionClass::Background);
     let _doing = polylogue_store::activity::doing_on("answering a request", row.name);
     let mut answer = within_limit(
         &limit,

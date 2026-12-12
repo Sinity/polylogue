@@ -13,7 +13,7 @@ pub(super) fn run(
 ) -> Answer<polylogue_store::verify::Verification> {
     let _turn = {
         let _waiting = polylogue_store::activity::doing("waiting to check the archive");
-        match d.idle_gate.background() {
+        match d.requests.background() {
             Ok(turn) => turn,
             Err(e) => return store_error(&e),
         }
@@ -22,7 +22,7 @@ pub(super) fn run(
         Ok(blobs) => Arc::new(blobs),
         Err(e) => return store_error(&e),
     };
-    let mut pace = |release: &dyn Fn()| d.idle_gate.idle_releasing(release);
+    let mut pace = |release: &dyn Fn()| d.requests.idle_releasing(release);
     let found = match manifest {
         None => polylogue_store::verify::verify(&d.reads, &blobs, None, &mut pace),
         Some(path) => {
@@ -60,12 +60,12 @@ pub(super) fn run(
 pub(super) fn run_index(d: &Daemon) -> Answer<polylogue_store::verify::Verification> {
     let _turn = {
         let _waiting = polylogue_store::activity::doing("waiting to check the index");
-        match d.idle_gate.background() {
+        match d.requests.background() {
             Ok(turn) => turn,
             Err(e) => return store_error(&e),
         }
     };
-    let mut pace = |release: &dyn Fn()| d.idle_gate.idle_releasing(release);
+    let mut pace = |release: &dyn Fn()| d.requests.idle_releasing(release);
     answer(polylogue_store::verify::verify_index(&d.reads, &mut pace))
 }
 

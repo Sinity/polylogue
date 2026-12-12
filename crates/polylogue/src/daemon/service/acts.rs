@@ -175,8 +175,8 @@ fn outcome_event(
     facts: DeliveryFacts,
 ) -> Result<(), Failure> {
     let request = outcome_request(invocation, delivery, facts);
-    let written = d.writer().archive().accept_delivery(request)?;
-    d.acts.watch_delivery(delivery, written);
+    d.acts
+        .queue_delivery(d.writer().archive(), delivery, request)?;
     Ok(())
 }
 
@@ -1198,7 +1198,7 @@ fn record_sent(d: &Daemon, delivery: &str, sent: Result<(), SendFailure>) {
             format!("submission could not be confirmed: {reason}"),
         ),
     };
-    if let Err(error) = outcome_event(d, &invocation, delivery, facts) {
+    if let Err(error) = record_outcome(d, &invocation, delivery, facts) {
         d.acts.delivery_write_failed(delivery, &error.message);
     }
 }
@@ -1565,9 +1565,21 @@ fn resume_send(
                 Ok(Some(started)) => match started.recv() {
                     Ok(Ok(())) => return Ok(Waiting::Nowhere),
                     Ok(Err(message)) => NotSentReason::Failed { message },
-                    Err(error) => NotSentReason::Failed {
-                        message: format!("the resume worker stopped: {error}"),
-                    },
+                    Err(error) => {
+                        record_outcome(
+                            d,
+                            invocation,
+                            delivery,
+                            DeliveryFacts::new(
+                                DeliveryOutcome::Unknown,
+                                Some(Channel::Resume),
+                                format!(
+                                    "the resume worker stopped before confirming launch: {error}"
+                                ),
+                            ),
+                        )?;
+                        return Ok(Waiting::Nowhere);
+                    }
                 },
                 Err(message) => NotSentReason::Failed { message },
             }
@@ -2442,7 +2454,7 @@ pub(crate) fn run_reports(
                 let invocation = daemon.invocation(
                     &polylogue_reading::operation::Context::worker_authorship("hosted"),
                 );
-                if let Err(error) = outcome_event(
+                if let Err(error) = record_outcome(
                     &daemon,
                     &invocation,
                     &delivery,
@@ -2461,7 +2473,6 @@ pub(crate) fn run_reports(
                 Ok(Err(error)) => daemon.acts.delivery_write_failed(&id, error),
                 Err(error) => daemon.acts.delivery_write_failed(&id, error),
             },
-            Report::Stop => return,
         }
     }
 }
@@ -2473,14 +2484,53 @@ fn resume_session(
     started: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     let session = run.session.clone();
-    let daemon_for_runs = std::sync::Arc::clone(daemon);
+    let owner = std::sync::Arc::downgrade(daemon);
     let spawned = polylogue_model::spawn_named("polylogue-resume", move || {
-        let daemon = daemon_for_runs;
         let session = run.session.clone();
         let mut next = Some(run);
         let mut started = Some(started);
         while let Some(run) = next.take() {
-            resume_once(&daemon, &run, started.take());
+            let Some(daemon) = owner.upgrade() else {
+                return;
+            };
+            let Some(child) = daemon
+                .acts
+                .reports
+                .while_open(|| resume_once(&daemon, &run, started.take()))
+            else {
+                return;
+            };
+            // Reap the native child even after a restart. It retains no
+            // daemon, control socket, writer or ability to launch a successor.
+            drop(daemon);
+            let failure = child.and_then(resume_failure);
+            let Some(daemon) = owner.upgrade() else {
+                return;
+            };
+            if let Some(detail) = failure {
+                let invocation = daemon.invocation(
+                    &polylogue_reading::operation::Context::worker_authorship("resume"),
+                );
+                if daemon
+                    .acts
+                    .reports
+                    .while_open(|| {
+                        if let Err(error) = record_outcome(
+                            &daemon,
+                            &invocation,
+                            &run.delivery,
+                            DeliveryFacts::new(DeliveryOutcome::Failed, None, detail),
+                        ) {
+                            daemon
+                                .acts
+                                .delivery_write_failed(&run.delivery, &error.message);
+                        }
+                    })
+                    .is_none()
+                {
+                    return;
+                }
+            }
             let ended_at = daemon.clock.now_ms();
             // A queued message stays queued until its session's live state
             // has settled after the run that just ended: it is resumed if
@@ -2497,7 +2547,14 @@ fn resume_session(
                     next = Some(queued);
                     break;
                 }
-                if let Err(error) = daemon.acts.hand_to_hook(&queued.delivery, &session) {
+                let Some(handed) = daemon
+                    .acts
+                    .reports
+                    .while_open(|| daemon.acts.hand_to_hook(&queued.delivery, &session))
+                else {
+                    return;
+                };
+                if let Err(error) = handed {
                     polylogue_store::log!(warning, "session mailbox update failed: {error}");
                 }
             }
@@ -2508,7 +2565,7 @@ fn resume_session(
             &polylogue_reading::operation::Context::worker_authorship("resume"),
         );
         while let Some(queued) = daemon.acts.resume_finished(&session) {
-            if let Err(write_error) = outcome_event(
+            if let Err(write_error) = record_outcome(
                 daemon,
                 &invocation,
                 &queued.delivery,
@@ -2623,12 +2680,12 @@ fn resume_once(
     d: &Daemon,
     run: &ResumeRun,
     started: Option<std::sync::mpsc::Sender<Result<(), String>>>,
-) {
+) -> Option<std::process::Child> {
     let invocation = d.invocation(&polylogue_reading::operation::Context::worker_authorship(
         "resume",
     ));
     let record = |facts: DeliveryFacts| {
-        if let Err(error) = outcome_event(d, &invocation, &run.delivery, facts) {
+        if let Err(error) = record_outcome(d, &invocation, &run.delivery, facts) {
             d.acts.delivery_write_failed(&run.delivery, &error.message);
         }
     };
@@ -2640,7 +2697,7 @@ fn resume_once(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn();
-    let mut child = match child {
+    let child = match child {
         Ok(child) => child,
         Err(error) => {
             let problem = format!("{} in {}: {error}", run.argv[0], run.cwd.display());
@@ -2652,7 +2709,7 @@ fn resume_once(
                     resume,
                 ));
             }
-            return;
+            return None;
         }
     };
     // Committed before the sender hears `started`, so a repeat of its
@@ -2672,19 +2729,15 @@ fn resume_once(
     if let Some(started) = started {
         let _ = started.send(Ok(()));
     }
+    Some(child)
+}
+
+fn resume_failure(mut child: std::process::Child) -> Option<String> {
     let stderr = crate::hosting::stderr_tail(child.stderr.take().expect("piped stderr"));
     match child.wait() {
-        Ok(status) if status.success() => {}
-        Ok(status) => record(DeliveryFacts::new(
-            DeliveryOutcome::Failed,
-            None,
-            crate::hosting::exit_reason(status, stderr),
-        )),
-        Err(e) => record(DeliveryFacts::new(
-            DeliveryOutcome::Failed,
-            None,
-            e.to_string(),
-        )),
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(crate::hosting::exit_reason(status, stderr)),
+        Err(error) => Some(error.to_string()),
     }
 }
 

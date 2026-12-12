@@ -153,24 +153,21 @@ struct Clients {
 const HANG_UP_MARGIN: Duration = Duration::from_millis(500);
 
 impl Clients {
-    /// Stops new input, lets complete requests answer for `responses`, then
-    /// hangs up the rest, which cancels their reads, and waits for them
-    /// until `budget` has passed since the start. Returns how many
-    /// connections were still open then; their threads end on their own.
-    fn drain(&self, responses: Duration, budget: Duration) -> usize {
-        let start = Instant::now();
+    /// After handoff or cancellation, wake idle readers and give blocked
+    /// replies the remaining window before hanging up unresponsive peers.
+    fn drain(&self, deadline: Instant) -> usize {
         // Stop receiving new input while complete queued requests can still
         // receive their refusal and an accepted write can send its stored result.
         for (_, stream) in self.open.locked().iter() {
             let _ = stream.shutdown(Shutdown::Read);
         }
-        let open = self.wait_closed(self.open.locked(), start + responses);
+        let open = self.wait_closed(self.open.locked(), deadline - HANG_UP_MARGIN);
         // Unresponsive peers cannot hold shutdown past the response window:
         // the hang-up ends blocked sends and cancels their reads.
         for (_, stream) in open.iter() {
             let _ = stream.shutdown(Shutdown::Both);
         }
-        self.wait_closed(open, start + budget).len()
+        self.wait_closed(open, deadline).len()
     }
 
     fn wait_closed<'a>(
@@ -416,6 +413,9 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         {
             if let Some((id, progress)) = &mut pending
                 && *id == display.reply
+                && d.requests
+                    .stop_deadline()
+                    .is_none_or(|deadline| Instant::now() < deadline)
             {
                 progress.acknowledge(d, display.displayed);
             }
@@ -530,49 +530,170 @@ impl std::fmt::Display for ServeFailure {
     }
 }
 
-/// Serves the archive until a signal or, for a run until idle, until the
-/// loop has no work; then returns what the loop did in a run until idle.
-/// Each transport is dropped before the application workers and archive lock.
-pub fn serve(
+type Served = Result<Option<polylogue_engine::RunSummary>, ServeFailure>;
+
+pub(crate) struct Outcome {
+    pub result: Served,
+    pub exit: u8,
+}
+
+/// The same decision supplies the diagnostic, process exit and owned
+/// terminal report. A failed final sync overrides even an orderly stop.
+pub(crate) fn classify(
+    result: Served,
+    storage: Option<polylogue_store::storage_failure::StorageFailure>,
+) -> (Outcome, super::phase::Phase) {
+    use super::phase::Phase;
+    use crate::protocol::status::RunEnd;
+    use polylogue_store::StoreError;
+    if let Some(failure) = storage {
+        let message = failure.to_string();
+        return (
+            Outcome {
+                result: Err(ServeFailure::Run(std::io::Error::other(message.clone()))),
+                exit: crate::EXIT_STORAGE_FAILED,
+            },
+            Phase::StoppedForStorage { failure: message },
+        );
+    }
+    let (exit, end) = match &result {
+        Ok(summary) => (
+            u8::from(summary.as_ref().is_some_and(|s| !s.work.errors.is_empty())),
+            RunEnd::Clean,
+        ),
+        Err(failed) => {
+            let inner = failed.error().get_ref();
+            let store = inner.and_then(|inner| inner.downcast_ref::<StoreError>());
+            let message = failed.to_string();
+            if inner.is_some_and(|e| e.is::<super::service::ModeRefused>())
+                || matches!(
+                    store,
+                    Some(
+                        StoreError::NewerSchema { .. }
+                            | StoreError::OtherFormat { .. }
+                            | StoreError::SchemaDiffers { .. }
+                            | StoreError::ConversionRefused { .. }
+                            | StoreError::OtherArchive { .. }
+                            | StoreError::EarlierLayout { .. }
+                    )
+                )
+            {
+                (
+                    crate::EXIT_SCHEMA_REFUSED,
+                    RunEnd::Refused { reason: message },
+                )
+            } else {
+                let kind = store.map_or(command_surface::FailureKind::Io, |s| {
+                    crate::protocol::store_failure(s).kind
+                });
+                let exit = if inner.is_some_and(|e| e.is::<super::storage_stop::StorageStopped>()) {
+                    crate::EXIT_STORAGE_FAILED
+                } else if matches!(failed, ServeFailure::Run(_))
+                    || matches!(store, Some(StoreError::Locked { .. }))
+                    || inner.is_some_and(|e| e.is::<super::state_lock::StateInUse>())
+                {
+                    1
+                } else {
+                    kind.exit_code()
+                };
+                (
+                    exit,
+                    RunEnd::Failed {
+                        kind: kind.name().into(),
+                        message,
+                    },
+                )
+            }
+        }
+    };
+    (Outcome { result, exit }, Phase::Ended { end })
+}
+
+/// The source spool has independent ownership. Both locks outlive the
+/// supervisor's transports and application workers. Release the archive last.
+struct RunOwner {
+    progress: super::lifecycle::Progress,
+    previous: Option<crate::protocol::status::RunEnd>,
+    _sources: Option<super::state_lock::StateLock>,
+    archive: polylogue_store::ArchiveLock,
+}
+
+impl Drop for RunOwner {
+    fn drop(&mut self) {
+        // Also revoke callbacks on unwind, leaving the incomplete run unknown.
+        self.progress.close(None);
+    }
+}
+
+impl RunOwner {
+    fn finish(self, result: Served) -> Outcome {
+        let (outcome, phase) = classify(result, polylogue_store::storage_failure::recorded());
+        self.progress.close(Some(phase));
+        outcome
+    }
+
+    fn acquire(
+        startup: &crate::config::Startup,
+        captures: bool,
+        progress: &super::lifecycle::Progress,
+    ) -> std::io::Result<Self> {
+        let root = &startup.config.archive;
+        let archive = polylogue_store::Archive::begin_open(root, startup.config.price_catalog())
+            .map_err(std::io::Error::other)?;
+        let sources = captures
+            .then(|| super::state_lock::take(&startup.engine.state_dir(), root))
+            .transpose()?;
+        let path = super::phase::path(&startup.config.paths.socket(root));
+        let previous = super::storage_stop::previous(&path).map_err(std::io::Error::other)?;
+        Ok(Self {
+            progress: progress.reporting(path),
+            previous,
+            _sources: sources,
+            archive,
+        })
+    }
+}
+
+pub(crate) fn serve(startup: &crate::config::Startup, run: DaemonRun) -> Outcome {
+    let prepare = || {
+        if let Some(refused) = &startup.mode_refusal {
+            return Err(std::io::Error::other(refused.clone()));
+        }
+        raise_open_file_limit();
+        let supervisor = super::lifecycle::Supervisor::start(&startup.lifecycle)?;
+        let owner = RunOwner::acquire(startup, run.captures, supervisor.progress())?;
+        Ok((supervisor, owner))
+    };
+    let (supervisor, mut owner) = match prepare() {
+        Ok(ready) => ready,
+        Err(error) => return classify(Err(ServeFailure::Start(error)), None).0,
+    };
+    let result = serve_owned(startup, run, supervisor, &mut owner);
+    owner.finish(result)
+}
+
+fn serve_owned(
     startup: &crate::config::Startup,
     run: DaemonRun,
-) -> Result<Option<polylogue_engine::RunSummary>, ServeFailure> {
-    // A `sinex.toml` that cannot be read or asks for primary mode refuses
-    // the start before anything opens the archive.
-    if let Some(refused) = &startup.mode_refusal {
-        return Err(ServeFailure::Start(std::io::Error::other(refused.clone())));
-    }
-    raise_open_file_limit();
+    supervisor: super::lifecycle::Supervisor,
+    owner: &mut RunOwner,
+) -> Served {
     let root = &startup.config.archive;
-    // Checked before anything is published: the failure is the daemon's
-    // published phase, which an opening step would replace.
-    if let Some(stopped) = super::storage_stop::this_boot(&startup.config.paths, root) {
-        return Err(ServeFailure::Start(std::io::Error::other(stopped)));
-    }
-    let phase = super::phase::path(&startup.config.paths.socket(root));
-    super::phase::remember_previous_run(&phase);
-    let supervisor =
-        super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
-    supervisor.progress().publish_at(phase);
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
-    // Held until the daemon has stopped: the spools belong to one archive.
-    let _state = run
-        .captures
-        .then(|| super::state_lock::take(&engine.state_dir(), root))
-        .transpose()
-        .map_err(ServeFailure::Start)?;
-    let runtime = service::start_with_prepared_index(
+    let runtime = service::start_owned(
         Arc::clone(&startup.config),
         engine,
         run.lifetime,
-        supervisor.progress(),
+        &owner.progress,
+        &mut owner.archive,
+        owner.previous.take(),
         run.prepared_index.as_deref().map(std::ffi::OsStr::new),
     )
     .map_err(ServeFailure::Start)?;
     let idle = runtime.idle();
-    let mut steps = supervisor
-        .progress()
+    let mut steps = owner
+        .progress
         .steps(super::lifecycle::LifecycleStage::Opening);
     steps.next("binding the socket");
     let server = Server::start(Arc::clone(&runtime.daemon)).map_err(ServeFailure::Start)?;
@@ -594,9 +715,7 @@ pub fn serve(
     steps.next("starting the web reader");
     let web = crate::web::start(Arc::clone(&runtime.daemon));
     drop(steps);
-    supervisor
-        .progress()
-        .publish(super::phase::Phase::Serving, None);
+    owner.progress.publish(super::phase::Phase::Serving);
     supervisor
         .run(runtime, server, web)
         .map_err(ServeFailure::Run)?;
@@ -750,14 +869,15 @@ fn listen(
     // The drain ends by the stop's one deadline, which the wait for running
     // requests shares (docs/operations.md); a listener stopped without the
     // daemon stopping gets the same length from now.
-    let budget = shared
-        .daemon
-        .requests
-        .stop_deadline()
-        .map_or(super::service::STOP_WAIT, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
-    let left = clients.drain(budget.saturating_sub(HANG_UP_MARGIN), budget);
+    let requests = &shared.daemon.requests;
+    let deadline = requests.stop_deadline();
+    if deadline.is_some() && !shared.daemon.archive.stop().is_cancelled() {
+        // On handoff the listener is already gone. Leave established
+        // streams duplex until admitted replies and display receipts finish.
+        requests.wait();
+    }
+    let left =
+        clients.drain(deadline.unwrap_or_else(|| Instant::now() + super::service::STOP_WAIT));
     if left > 0 {
         polylogue_store::log!(
             warning,

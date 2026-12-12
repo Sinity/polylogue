@@ -11,6 +11,7 @@ pub fn default_read_deadline() -> Duration {
     Duration::from_millis(DEFAULT_READ_DEADLINE_MS)
 }
 
+#[cfg(test)]
 pub fn deadline(duration: Duration) -> i64 {
     jiff::Timestamp::now()
         .as_millisecond()

@@ -194,6 +194,9 @@ impl Prices {
 /// Held by the daemon for as long as it runs. Only the holder writes.
 #[derive(Debug)]
 pub struct ArchiveLock {
+    /// Taken exactly once, even on failed database initialization. The
+    /// owner retains its lock through diagnosis and outcome publication.
+    opening: Option<Archive>,
     state: std::sync::Arc<OpenState>,
     stop: crate::cancellation::Cancellation,
 }
@@ -343,10 +346,31 @@ impl Archive {
         catalog: std::sync::Arc<polylogue_model::Catalog>,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock, Option<index_build::PreparedReplacement>)> {
-        let archive = Self::with_catalog(crate::paths::HomePaths::of(root), catalog);
         step("locking the archive");
+        let mut lock = Self::begin_open(root, catalog)?;
+        let (archive, prepared) = lock.open(prepared, step)?;
+        Ok((archive, lock, prepared))
+    }
+
+    /// Claims the archive without touching its scratch space or databases.
+    pub fn begin_open(root: &Path, catalog: Arc<polylogue_model::Catalog>) -> Result<ArchiveLock> {
+        let archive = Self::with_catalog(crate::paths::HomePaths::of(root), catalog);
         metadata::check_layout(&archive.paths)?;
-        let lock = archive.lock()?;
+        archive.lock()
+    }
+}
+
+impl ArchiveLock {
+    /// Opens only the archive bound to this lock. Keep the lock through
+    /// writer shutdown, including when startup itself fails.
+    pub fn open(
+        &mut self,
+        prepared: Option<&std::ffi::OsStr>,
+        mut step: impl FnMut(&'static str),
+    ) -> Result<(Archive, Option<index_build::PreparedReplacement>)> {
+        let archive = self.opening.take().ok_or_else(|| {
+            StoreError::stored_data("this archive owner already attempted to open")
+        })?;
         metadata::check_layout(&archive.paths)?;
         step("clearing scratch");
         clear_directory(&archive.paths.scratch_dir())?;
@@ -412,9 +436,11 @@ impl Archive {
             index_build::prepare(&archive, &mut step)?;
             None
         };
-        Ok((archive, lock, replacement))
+        Ok((archive, replacement))
     }
+}
 
+impl Archive {
     /// The archive's recorded mode, read without opening or creating a database.
     pub fn recorded_mode(root: &Path) -> Result<Option<Mode>> {
         Ok(metadata::read(&crate::paths::HomePaths::of(root))?.map(|json| json.mode))
@@ -450,6 +476,7 @@ impl Archive {
         file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
         *self.state.owner.locked() = Some(Arc::new(file));
         Ok(ArchiveLock {
+            opening: Some(self.clone()),
             state: std::sync::Arc::clone(&self.state),
             stop: self.stop.clone(),
         })
