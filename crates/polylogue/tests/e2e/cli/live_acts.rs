@@ -213,15 +213,15 @@ printf '%s\n' '{"type":"result"}'
     assert_eq!(started.status.code(), Some(0), "{started:?}");
     let started = json(&started);
     let hosted = started["session"].as_str().unwrap();
-    // While anything the daemon stored is not read yet, a session with no
-    // live events is unsettled, not ended: it may be a session whose events
-    // are among what is unread, and a send reports it `session_unsettled`
-    // instead of skipping it. The start stored the new session's events, so
-    // the send waits until the daemon has read them and caught up.
+    // HostedStatus can put the session in the running list before the
+    // process watcher records its harness. While that new input is unread,
+    // even s1 is unsettled. Wait for the indexed process event too.
+    let process_started = format!("events where session:{hosted} kind:process_started");
     wait_status(&env, |status| {
         status["running"]["sessions"]
             .as_array()
             .is_some_and(|sessions| sessions.iter().any(|session| session["session"] == hosted))
+            && query_rows(&env, &["--json", &process_started])["count"] == 1
     });
     let out = printed_cli(
         &env,
