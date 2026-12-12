@@ -74,8 +74,8 @@ fn grouped_piece(
     ))
 }
 
-/// Every row of every table, sorted, with local version keys named by their
-/// content hashes. The full payload and every reference remain compared.
+/// Every row of every table, sorted, with local keys resolved to semantic
+/// identities. The full payload and every reference remain compared.
 /// Wire-shape records are compared by what it says and the chain it cites, not
 /// by the byte ranges it was read in or the revisions it took them at
 /// ([`READ_RANGES`]). A status count no chain has reads as absent.
@@ -91,9 +91,8 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
         0
     );
     let tables: Vec<String> = conn
-        // The field shapes are views over each parse's packed row, and the
-        // message and event statements views over the rows that hold them.
-        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND (name LIKE 'field_shape%' OR name IN ('event_parse', 'message_parse')))) AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        // The field shapes are views over each parse's packed row.
+        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND name LIKE 'field_shape%')) AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -206,8 +205,8 @@ const WRITE_COUNTER_VALUES: &[(&str, &str)] = &[
     ("session", "summary_changed"),
     ("session_first_prompt", "changed"),
 ];
-/// Values that follow the order of writes rather than what was written: a
-/// block's row key, assigned as blocks are inserted, and the state of a
+/// Values that follow the order of writes: local row keys whose references
+/// are resolved by [`natural_key`], and the state of a
 /// session's transcript lines, whose rewrite counter moves each time its
 /// lines are rewritten and which readers compare only with its own earlier
 /// value (docs/transcripts.md); the lines themselves are compared. A line's
@@ -218,8 +217,10 @@ const WRITE_ORDER: &[(&str, &str)] = &[
     ("block", "pk"),
     ("session", "pk"),
     ("message", "pk"),
+    ("message_parse", "pk"),
     ("tool_call", "pk"),
     ("event", "pk"),
+    ("event_parse", "pk"),
     ("link", "pk"),
     ("document", "pk"),
     ("text", "id"),
@@ -235,8 +236,16 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
             "(SELECT x.id FROM session x WHERE x.pk=t.session_pk)".to_owned()
         }
         "message_pk" => "(SELECT x.id FROM message x WHERE x.pk=t.message_pk)".to_owned(),
+        "statement_pk" if matches!(table, "message" | "message_route") =>
+            "(SELECT json_array(i.id, p.chain, p.message_id, p.session_id)
+              FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+              WHERE p.pk=t.statement_pk)".to_owned(),
+        "statement_pk" if table == "event" =>
+            "(SELECT json_array(i.id, p.chain, p.event_id)
+              FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
+              WHERE p.pk=t.statement_pk)".to_owned(),
         "text_id" => "(SELECT hex(x.hash) FROM text x WHERE x.id=t.text_id)".to_owned(),
-        "text_keys" if matches!(table, "message" | "message_other_parse" | "message_parse" | "document_parse") =>
+        "text_keys" if matches!(table, "message_parse" | "document_parse") =>
             "(SELECT json_group_object(k.key, hex(x.hash) ORDER BY CAST(k.key AS INTEGER))
               FROM json_each(t.text_keys) k LEFT JOIN text x ON x.id=k.value)".to_owned(),
         "input_pk" => "(SELECT x.id FROM input_key x WHERE x.pk=t.input_pk)".to_owned(),
@@ -301,6 +310,15 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
         + &assistant("a1", "same", "edited answer")
         + &unnamed("same", "only in b");
     let path = w.file("same.jsonl");
+    let metadata_path = w.file("metadata.jsonl");
+    // The finished answer in the latest chain supplies the blocks. A
+    // streaming copy with the same blocks supplies the model and usage.
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&assistant("a1", "same", "edited answer")).unwrap();
+    metadata["message"]["stop_reason"] = serde_json::Value::Null;
+    metadata["message"]["model"] = serde_json::json!("fixture-model");
+    metadata["message"]["usage"] = serde_json::json!({"input_tokens": 7});
+    let metadata = format!("{metadata}\n");
     // A browser capture log whose captures hold different turns.
     let log = w
         .config(64 << 20)
@@ -321,16 +339,69 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
             fs::write(&log, captured).unwrap();
             assert!(engine.run_until_idle().unwrap().errors.is_empty());
         }
+        fs::write(&metadata_path, &metadata).unwrap();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
     }
     assert_eq!(
         w.count("SELECT count(*) AS n FROM (SELECT DISTINCT input, chain FROM inputs.revision)"),
-        4
+        5
     );
+    let input_at = |path: &std::path::Path| {
+        let rows =
+            w.read(|reader| {
+                reader.query(
+                "SELECT DISTINCT input FROM inputs.observation WHERE path_bytes=CAST(?1 AS BLOB)",
+                &[polylogue_store::SqlValue::Text(path.to_str().unwrap().to_owned())],
+            )
+            });
+        assert_eq!(rows.len(), 1);
+        rows[0]["input"].as_str().unwrap().to_owned()
+    };
+    let transcript = input_at(&path);
+    let metadata_input = input_at(&metadata_path);
     let history = || {
+        let routes = w.read(|reader| {
+            reader.query(
+                "SELECT 'selected' AS field_group,i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='claude-code:a1'
+                 UNION ALL
+                 SELECT r.field_group,i.id,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_route r ON r.message_pk=m.pk
+                 JOIN message_parse p ON p.pk=r.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='claude-code:a1'
+                 ORDER BY field_group",
+                &[],
+            )
+        });
+        let source = |field_group, input: &str, chain| {
+            serde_json::json!({"field_group": field_group, "input": input, "chain": chain,
+                "message_id": "claude-code:a1", "session_id": "claude-code:same"})
+        };
+        assert_eq!(
+            routes,
+            [
+                source("model", &metadata_input, 1),
+                source("selected", &transcript, 2),
+                source("usage", &metadata_input, 1),
+            ]
+        );
+        assert_eq!(
+            w.count(
+                "SELECT count(*) AS n FROM message m JOIN message_parse p ON p.message_pk=m.pk
+                 JOIN json_each(p.text_keys) k JOIN text t ON t.id=k.value
+                 WHERE m.id='claude-code:a1' AND k.key='0'"
+            ),
+            3,
+            "the selected, older and donor statements each retain their text"
+        );
         let mut all = dump(&w);
         [
+            "event",
             "event_parse",
+            "message",
             "message_parse",
+            "message_route",
             "parse_state",
             "session_parse",
             "field_shape",
@@ -359,7 +430,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     drop(engine);
     drop(lock);
     let saved = (a.len() + b.len()) as u64;
-    let independent = (captured_a.len() + captured_b.len()) as u64;
+    let independent = (captured_a.len() + captured_b.len() + metadata.len()) as u64;
     assert_eq!(pass.bytes_read, saved + independent);
     // All the indexed appearances, including older-only messages and shape
     // records, still belong to their original chains.

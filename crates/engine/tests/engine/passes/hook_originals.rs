@@ -255,7 +255,10 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         assert_eq!(event.data["repo_state"]["branch"], "topic");
     }
     assert_eq!(
-        home.count("SELECT count(*) AS n FROM event_other_parse WHERE kind='hook_pre_tool_use'"),
+        home.count(
+            "SELECT count(*) AS n FROM event_parse p WHERE p.kind='hook_pre_tool_use'
+             AND NOT EXISTS (SELECT 1 FROM event e WHERE e.statement_pk=p.pk)"
+        ),
         2
     );
     assert_eq!(home.count("SELECT sum(p.unreadable) AS n FROM parse_state p JOIN input_key k ON k.pk=p.input_pk WHERE k.origin='hook-spool'"), 2);
@@ -490,7 +493,8 @@ fn historical_hook_compaction_preserves_occurrences_and_unreplaced_carrier_recor
         );
         assert_eq!(
             home.count(
-                "SELECT count(*) AS n FROM event_other_parse WHERE kind='hook_post_tool_use'"
+                "SELECT count(*) AS n FROM event_parse p WHERE p.kind='hook_post_tool_use'
+                 AND NOT EXISTS (SELECT 1 FROM event e WHERE e.statement_pk=p.pk)"
             ),
             1
         );

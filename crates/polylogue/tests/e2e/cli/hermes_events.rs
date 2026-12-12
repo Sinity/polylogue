@@ -212,11 +212,22 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
                 .unwrap();
         let reader = pool.reader().unwrap();
         let stored = reader
-            .query("SELECT (SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data FROM event e", &[])
+            .query(
+                "SELECT e.id,i.id AS input,p.chain AS source_chain,p.source_start,
+                        p.source_start+p.source_length AS source_end,
+                        pl_text_at(pl_group_body(g.body,g.at,g.length),p.content_start+p.content_length,p.data_length) AS data
+                 FROM event e JOIN event_parse p ON p.pk=e.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk JOIN content_group g ON g.id=p.content_group",
+                &[],
+            )
             .unwrap();
+        assert_eq!(stored.len(), 1);
+        for field in ["id", "input", "source_chain", "source_start", "source_end"] {
+            assert_eq!(stored[0][field], row[field], "{field}");
+        }
         let data: serde_json::Value =
             serde_json::from_str(stored[0]["data"].as_str().unwrap()).unwrap();
-        assert_eq!(data["data"]["credential"], credential);
+        assert_eq!(data, row["data"]);
         first
     };
     std::fs::remove_file(&source).unwrap();

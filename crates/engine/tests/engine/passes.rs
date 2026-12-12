@@ -799,7 +799,8 @@ fn equal_timestamps_order_by_input_and_position_through_a_rebuild() {
         let rows = r
             .query(
                 &format!(
-                    "SELECT i.id FROM message m JOIN input_key i ON i.pk = m.input_pk
+                    "SELECT i.id FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                     JOIN input_key i ON i.pk=p.input_pk
                      WHERE m.id LIKE '%:{native}'"
                 ),
                 &[],

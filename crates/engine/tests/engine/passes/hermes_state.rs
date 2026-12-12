@@ -255,7 +255,8 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
         let marks = reader
             .query(
                 "SELECT r.origin,m.duplicate_reason,m.on_active_path FROM message m
-                 JOIN input_key r ON r.pk=m.input_pk JOIN session s ON s.pk=m.session_pk
+                 JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key r ON r.pk=p.input_pk JOIN session s ON s.pk=m.session_pk
                  WHERE s.id='hermes:sample@profile-research' ORDER BY m.id",
                 &[],
             )

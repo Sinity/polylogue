@@ -147,7 +147,13 @@ fn source_scoped_assets_survive_provider_removal_and_rebuild_without_changing_me
             resolution.source.blob, None,
             "source Attachment must remain unchanged"
         );
-        let hash=reader.query("SELECT hex(m.version_hash) AS hash FROM message m WHERE m.id='chatgpt:asset-message'",&[]).unwrap();
+        let hash = reader
+            .query(
+                "SELECT hex(p.hash) AS hash FROM message m
+                 JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id='chatgpt:asset-message'",
+                &[],
+            )
+            .unwrap();
         if let Some(previous) = &previous {
             assert_eq!(previous, &hash);
         } else {
@@ -285,7 +291,8 @@ fn chatgpt_attachment_uses_only_compatible_current_export_sources() {
     assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(
         w.count(&format!(
-            "SELECT count(*) AS n FROM message m JOIN input_key i ON i.pk=m.input_pk
+            "SELECT count(*) AS n FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+             JOIN input_key i ON i.pk=p.input_pk
              WHERE m.id='chatgpt:asset-message' AND i.id='{chosen_input}'"
         )),
         1,

@@ -232,9 +232,13 @@ fn chatgpt_shared_messages_keep_owner_copy_membership_and_source_across_exports(
                 );
                 assert_eq!(w.count("SELECT count(*) AS n FROM shared_prefix_message WHERE child_id='chatgpt:child' AND parent_id='chatgpt:branch'"), 3);
                 let shown = reader.query(
-                    "SELECT stated_session,on_active_path FROM message WHERE id='chatgpt:answer'", &[],
+                    "SELECT s.session_id AS stated_session,m.on_active_path
+                     FROM message m JOIN message_parse s ON s.pk=m.statement_pk WHERE m.id='chatgpt:answer'", &[],
                 ).unwrap();
-                assert_ne!(shown[0]["stated_session"], "chatgpt:original");
+                assert!(matches!(
+                    shown[0]["stated_session"].as_str(),
+                    Some("chatgpt:branch" | "chatgpt:child")
+                ));
                 assert_eq!(shown[0]["on_active_path"].as_i64(), Some(0));
                 assert!(texts(w, "chatgpt:original").contains(&"Current answer".to_owned()));
             }
@@ -291,26 +295,40 @@ fn chatgpt_shared_messages_recompose_after_an_equal_replacement() {
             assert!(e.import(&[path]).unwrap().work.errors.is_empty());
         }
     }
-    // The predecessor put the row in the content winner's conversation.
-    // Its source statement was already there in full, so a reread can be
-    // identical even though the composed owner must change.
+    let id = MessageId::parse("chatgpt:shared").unwrap();
+    let owner = || w.read(|reader| reader.message_session(&id)).unwrap();
+    let selected = || {
+        w.read(|reader| {
+            reader.query(
+                "SELECT i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='chatgpt:shared'",
+                &[],
+            )
+        })
+    };
+    assert_eq!(owner(), SessionId::parse("chatgpt:original").unwrap());
+    let before = selected();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0]["session_id"], "chatgpt:branch");
+    // Force the displayed row into the content winner's conversation,
+    // leaving its membership and selected source statements intact.
     {
         let db = rusqlite::Connection::open(w.index_db()).unwrap();
         assert_eq!(
             db.execute(
-                "UPDATE message SET
-                     session_pk=(SELECT pk FROM session WHERE id=message.stated_session),
-                     stated_session=NULL
-                 WHERE id='chatgpt:shared' AND stated_session='chatgpt:branch'",
+                "UPDATE message SET session_pk=s.pk
+                 FROM message_parse p JOIN session s ON s.id=p.session_id
+                 WHERE message.id='chatgpt:shared' AND p.pk=message.statement_pk
+                   AND p.session_id='chatgpt:branch'",
                 [],
             )
             .unwrap(),
             1,
         );
     }
-    let id = MessageId::parse("chatgpt:shared").unwrap();
-    let owner = || w.read(|reader| reader.message_session(&id)).unwrap();
     assert_eq!(owner(), SessionId::parse("chatgpt:branch").unwrap());
+    assert_eq!(selected(), before);
     {
         let (mut e, _lock) = engine(&w, 16);
         assert_eq!(
@@ -322,6 +340,7 @@ fn chatgpt_shared_messages_recompose_after_an_equal_replacement() {
         assert!(e.run_until_idle().unwrap().errors.is_empty());
     }
     assert_eq!(owner(), SessionId::parse("chatgpt:original").unwrap());
+    assert_eq!(selected(), before);
     assert_eq!(texts(&w, "chatgpt:original"), ["New", "Original"]);
 }
 
@@ -383,8 +402,7 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
         let locations = r
             .query(
                 "SELECT s.source_start,s.source_start+s.source_length AS source_end,s.position AS source_order
-                 FROM message m JOIN message_parse s ON s.message_id=coalesce(m.stated_id,m.id)
-                 AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
+                 FROM message m JOIN message_parse s ON s.pk=m.statement_pk ORDER BY s.position",
                 &[],
             )
             .unwrap();
@@ -878,6 +896,7 @@ fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
                               "message": message("late", "user", 20, text("Later"))}}}
     ]))
     .unwrap();
+    let fuller_input = polylogue_model::BlobHash::of(&fuller).to_string();
     let cut_input = polylogue_model::BlobHash::of(&cut).to_string();
     let check = |w: &ClaudeHome, case: &str| {
         let reads = w.reads();
@@ -908,12 +927,38 @@ fn a_cut_down_newer_chatgpt_export_keeps_the_fuller_exports_path() {
         );
         let shown = reader
             .query(
-                "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
-                 WHERE m.id = 'chatgpt:answer'",
+                "SELECT i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk WHERE m.id='chatgpt:answer'",
                 &[],
             )
             .unwrap();
-        assert_eq!(shown, [json!({"input": cut_input})], "{case}");
+        assert_eq!(
+            shown,
+            [
+                json!({"input": cut_input, "chain": 1, "message_id": "chatgpt:answer",
+                    "session_id": "chatgpt:run"})
+            ],
+            "{case}"
+        );
+        let donors = reader
+            .query(
+                "SELECT r.field_group,i.id AS input,p.chain,p.message_id,p.session_id
+                 FROM message m JOIN message_route r ON r.message_pk=m.pk
+                 JOIN message_parse p ON p.pk=r.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk
+                 WHERE m.id='chatgpt:answer' ORDER BY r.field_group",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            donors,
+            [
+                json!({"field_group": "parent", "input": fuller_input, "chain": 1,
+                    "message_id": "chatgpt:answer", "session_id": "chatgpt:run"})
+            ],
+            "{case}"
+        );
     };
     for cut_first in [false, true] {
         let w = ClaudeHome::new();
@@ -974,7 +1019,9 @@ fn newer_export_case(export: fn(&str) -> Vec<u8>, file: &str, answer: &str) {
             .reader()
             .unwrap()
             .query(
-                "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk
+                "SELECT i.id AS input FROM message m
+                 JOIN message_parse p ON p.pk=m.statement_pk
+                 JOIN input_key i ON i.pk=p.input_pk
                  WHERE m.id = ?1",
                 &[polylogue_store::SqlValue::Text(answer.into())],
             )
