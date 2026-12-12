@@ -270,29 +270,8 @@ pub(super) fn finish(
 ) -> Result<std::collections::BTreeSet<String>> {
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
-    for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
-        let messages = super::session_rows::withdraw_unrestated_messages(
-            tx,
-            input_pk,
-            chain,
-            &restated,
-            &mut touched,
-        )?;
-        let events = super::session_rows::withdraw_unrestated_events(
-            tx,
-            input_pk,
-            chain,
-            &restated,
-            &mut touched,
-        )?;
-        parses::finish_replacement(
-            tx,
-            changes,
-            (input_pk, chain),
-            restated,
-            messages || events,
-            &mut touched,
-        )?;
+    for (source, restated) in std::mem::take(&mut touched.replaced) {
+        parses::finish_replacement(tx, changes, source, restated, &mut touched)?;
     }
     if touched.capture_counts_changed {
         crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;

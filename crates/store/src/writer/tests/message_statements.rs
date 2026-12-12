@@ -251,6 +251,187 @@ fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
     assert_eq!(provenance(&before), [branch_credit]);
 }
 
+#[test]
+fn late_parent_of_the_displayed_claim_resolves_in_its_own_conversation() {
+    let session = |id: &str| SessionId::parse(&format!("chatgpt:{id}")).unwrap();
+    let shared = MessageId::parse("chatgpt:shared").unwrap();
+    let parent = MessageId::parse("chatgpt:parent").unwrap();
+    let reading = |owner: bool, start: u64, with_parent: bool| {
+        let name = if owner { "original" } else { "branch" };
+        let route = if owner { Route::Capture } else { Route::Live };
+        let mut source = batch(name, route, start, Vec::new(), &[]);
+        source.input.format = "chatgpt".into();
+        let output = &mut source.parse[0].output;
+        let mut facts = Session::new(session(name), SessionKind::Main);
+        facts.started = Timestamp::from_unix_ms(if owner { 0 } else { 3_000 });
+        facts.started_quality = polylogue_model::TimeQuality::Intrinsic;
+        output.sessions.push(facts);
+        if start == 0 {
+            let mut message = said("shared", "same words", 1_000);
+            message.session = session(name);
+            message.id = shared.clone();
+            message.parent = (!owner).then(|| parent.clone());
+            message.model = owner.then(|| "original-model".to_owned());
+            let mut record = row(if owner { 45 } else { 20 }, message);
+            record.end = record.offset + 5;
+            output.messages.push(record);
+        }
+        if with_parent {
+            let mut message = said("parent", "earlier", 500);
+            message.session = session("branch");
+            message.id = parent.clone();
+            output.messages.push(row(110, message));
+        }
+        source
+    };
+    let check = |reader: &crate::Reader<'_>, resolved: bool| {
+        let messages = reader.messages(&session("original"), false).unwrap();
+        let [message] = messages.as_slice() else {
+            panic!("expected the shared message")
+        };
+        assert_eq!(message.id, shared);
+        assert_eq!(message.text(), "same words");
+        assert_eq!(message.model.as_deref(), Some("original-model"));
+        assert_eq!(message.parent, resolved.then(|| parent.clone()));
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT i.id AS content, m.source_start, m.source_length, m.stated_session,
+                    k.id AS model, m.parent_id, p.input_pk AS other_parent
+             FROM message m JOIN input_key i ON i.pk=m.input_pk
+             JOIN message_route r ON r.message_pk=m.pk AND r.field_group='model'
+             JOIN input_key k ON k.pk=r.input_pk
+             LEFT JOIN message_route p ON p.message_pk=m.pk AND p.field_group='parent'
+             WHERE m.id='chatgpt:shared'",
+                    &[]
+                )
+                .unwrap(),
+            [
+                json!({"content":"branch", "source_start":20, "source_length":5,
+                "stated_session":"chatgpt:branch", "model":"original",
+                "parent_id":resolved.then_some("chatgpt:parent"), "other_parent":null})
+            ]
+        );
+    };
+    for parent_first in [true, false] {
+        let w = test_archive();
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let publish = |batch| {
+            w.store_reading(batch, Some(&SOURCE_RECORD)).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        };
+        publish(reading(false, 0, false));
+        if !parent_first {
+            publish(reading(true, 0, false));
+            check(&pool.reader().unwrap(), false);
+        }
+        publish(reading(false, 100, true));
+        if parent_first {
+            publish(reading(true, 0, false));
+        }
+        let pinned = pool.reader().unwrap();
+        check(&pinned, true);
+        let reparse = |with_parent| {
+            let mut branch = reading(false, 0, with_parent);
+            branch.length = 200;
+            branch.parse[0].parsed_upto = 200;
+            replace(&w, branch);
+        };
+        reparse(false);
+        check(&pool.reader().unwrap(), false);
+        check(&pinned, true);
+        reparse(true);
+        check(&pool.reader().unwrap(), true);
+
+        // An earlier intrinsic start makes both conversations eligible.
+        // Without a unique owner the content route supplies placement.
+        let mut correction = reading(false, 200, false);
+        correction.parse[0].output.sessions[0].started = Timestamp::from_unix_ms(0);
+        publish(correction);
+        assert_eq!(
+            pool.reader().unwrap().message_session(&shared).unwrap(),
+            Some(session("branch"))
+        );
+        // A source recording the copy last gives ownership back to the
+        // original conversation, without restating either message.
+        let mut copy = reading(false, 300, false);
+        copy.parse[0]
+            .output
+            .prefix_members
+            .push(polylogue_model::PrefixMember {
+                parent: session("original"),
+                child: session("branch"),
+                message: shared.clone(),
+                source: None,
+                position: [310, 0],
+            });
+        publish(copy);
+        check(&pool.reader().unwrap(), true);
+        check(&pinned, true);
+    }
+}
+
+#[test]
+fn a_joint_export_withdraws_each_conversation_claim_independently() {
+    let session = |name: &str| SessionId::parse(&format!("chatgpt:{name}")).unwrap();
+    let shared = MessageId::parse("chatgpt:shared").unwrap();
+    let reading = |keep: Option<&str>| {
+        let mut source = batch("both", Route::Live, 0, Vec::new(), &[]);
+        source.input.format = "chatgpt".into();
+        let output = &mut source.parse[0].output;
+        for (name, start, offset) in [("original", 0, 20), ("branch", 3_000, 45)] {
+            let mut header = Session::new(session(name), SessionKind::Main);
+            header.started = Timestamp::from_unix_ms(start);
+            header.started_quality = polylogue_model::TimeQuality::Intrinsic;
+            output.sessions.push(header);
+            if keep.is_none_or(|kept| kept == name) {
+                let mut message = said("shared", name, 1_000);
+                message.id = shared.clone();
+                message.session = session(name);
+                let mut claim = row(offset, message);
+                claim.end = offset + 5;
+                output.messages.push(claim);
+            }
+        }
+        source
+    };
+    let w = test_archive();
+    w.store_reading(reading(None), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let claims = "SELECT session_id,source_start,source_length FROM message_parse
+        WHERE message_id='chatgpt:shared' ORDER BY source_start";
+    for (name, offset) in [("branch", 45), ("original", 20)] {
+        let both = pool.reader().unwrap();
+        let sources = [
+            json!({"session_id":"chatgpt:original","source_start":20,"source_length":5}),
+            json!({"session_id":"chatgpt:branch","source_start":45,"source_length":5}),
+        ];
+        assert_eq!(both.query(claims, &[]).unwrap(), sources);
+        let before = crate::writer::record::record();
+        replace(&w, reading(Some(name)));
+        let after = crate::writer::record::record();
+        assert_eq!(
+            after.sessions_composed_whole,
+            before.sessions_composed_whole
+        );
+        assert_eq!(after.composed_messages - before.composed_messages, 1);
+        let one = pool.reader().unwrap();
+        assert_eq!(one.message_session(&shared).unwrap(), Some(session(name)));
+        assert_eq!(one.messages(&session(name), false).unwrap()[0].text(), name);
+        assert_eq!(
+            one.query(claims, &[]).unwrap(),
+            [json!({
+                "session_id":format!("chatgpt:{name}"), "source_start":offset,"source_length":5
+            })]
+        );
+        assert_eq!(both.query(claims, &[]).unwrap(), sources);
+        replace(&w, reading(None));
+        assert_eq!(pool.reader().unwrap().query(claims, &[]).unwrap(), sources);
+    }
+}
+
 fn with_call() -> Vec<Message> {
     let mut call = call_message("call", "c1");
     call.at = Timestamp::from_unix_ms(2_000);
@@ -488,6 +669,90 @@ fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states()
         .unwrap();
     assert_eq!(composed() - before_composed, 2);
     assert_eq!((rows(&w, SHOWN), rows(&w, STATEMENTS)), before);
+}
+
+#[test]
+fn overlapping_routes_reduce_only_the_id_whose_votes_or_content_changed() {
+    let w = test_archive();
+    let claim = |id: &str, text: &str, at| {
+        let mut message = said(id, text, at);
+        message.parent = match id {
+            "b" => Some(MessageId::parse("claude-code:a").unwrap()),
+            "c" => Some(MessageId::parse("claude-code:b").unwrap()),
+            _ => None,
+        };
+        message
+    };
+    let live = |text| {
+        stating(
+            "live",
+            Route::Live,
+            vec![
+                claim("a", "first", 1_000),
+                claim("b", text, 2_000),
+                claim("c", "last", 3_000),
+            ],
+        )
+    };
+    w.store_reading(live("middle"), Some(&SOURCE_RECORD))
+        .unwrap();
+    // Distinct versions of three IDs. No statement changes membership
+    // or contributes a new parent, including the second route to each ID.
+    for (start, id, at) in [(0, "a", 1_000), (100, "b", 2_000), (200, "c", 3_000)] {
+        let before = crate::writer::record::record();
+        let capture = batch(
+            "capture",
+            Route::Capture,
+            start,
+            vec![row(start + 10, claim(id, "other version", at))],
+            &["s"],
+        );
+        w.store_reading(capture, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let after = crate::writer::record::record();
+        assert_eq!(after.messages - before.messages, 1);
+        assert_eq!(after.composed_messages - before.composed_messages, 1);
+        assert_eq!(
+            after.sessions_composed_whole,
+            before.sessions_composed_whole
+        );
+    }
+    let before = crate::writer::record::record();
+    replace(&w, live("corrected"));
+    let after = crate::writer::record::record();
+    assert_eq!(after.messages - before.messages, 1);
+    assert_eq!(after.composed_messages - before.composed_messages, 1);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    assert_eq!(texts(&w), ["first", "corrected", "last"]);
+    assert_eq!(rows(&w, STATEMENTS).len(), 6);
+
+    // Withdrawing the third claim from capture leaves the same edge on
+    // the live route. The competing versions of a and b stay untouched.
+    let mut capture = batch(
+        "capture",
+        Route::Capture,
+        0,
+        vec![
+            row(10, claim("a", "other version", 1_000)),
+            row(110, claim("b", "other version", 2_000)),
+        ],
+        &["s"],
+    );
+    capture.length = 300;
+    capture.parse[0].parsed_upto = 300;
+    let before = crate::writer::record::record();
+    replace(&w, capture);
+    let after = crate::writer::record::record();
+    assert_eq!(after.composed_messages - before.composed_messages, 1);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    assert_eq!(rows(&w, STATEMENTS).len(), 5);
+    assert_eq!(texts(&w), ["first", "corrected", "last"]);
 }
 
 #[test]

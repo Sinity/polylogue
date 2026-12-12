@@ -20,8 +20,8 @@ pub(crate) struct ChangedNames {
     pub sessions: BTreeSet<String>,
     /// Sessions to compose whole, by the names statements give them and by
     /// the sessions those names were shown as when each was named
-    /// ([`ChangedNames::compose_whole`]): every change that is not an
-    /// append to the end of a chain names the sessions it reaches here.
+    /// ([`ChangedNames::compose_whole`]). Used when a change can affect
+    /// every claim in the session, such as a new alias.
     pub whole: BTreeSet<String>,
     /// Sessions a chain began to state before any message of theirs, as
     /// stated.
@@ -29,13 +29,13 @@ pub(crate) struct ChangedNames {
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Sessions whose stated message membership or ancestry has changed.
-    pub message_facts: BTreeSet<String>,
+    pub message_facts: BTreeMap<String, super::session_rows::MessageScope>,
     /// Events whose statements changed, by stated event ID.
     pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
     /// Chains whose parse is being replaced, with what each has stated
     /// again since: when the transaction's rows are finished, the
     /// statements a chain made before and has not made again are withdrawn.
-    pub replaced: BTreeMap<(i64, i64), super::session_rows::Restated>,
+    pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
@@ -155,9 +155,7 @@ pub(super) fn position(value: u64) -> Result<i64> {
 /// replaced whole are removed ([`super::statements::TABLES`]). Its message
 /// and event statements stay where they are: the steps that follow compare
 /// what they state with them, and those not stated again are withdrawn
-/// when the transaction's rows are finished. A replacement that then
-/// states anything else than the parse before it composes every session
-/// either names whole ([`finish_replacement`]).
+/// when the transaction's rows are finished ([`finish_replacement`]).
 pub(crate) fn start_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
@@ -165,7 +163,6 @@ pub(crate) fn start_replacement(
     chain: i64,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let scope = super::statements::Scope::ReplacedChain(input_pk, chain);
     if let std::collections::btree_map::Entry::Vacant(first) =
         touched.replaced.entry((input_pk, chain))
     {
@@ -174,13 +171,9 @@ pub(crate) fn start_replacement(
         if !super::statements::states_anything(tx, input_pk, chain)? {
             return Ok(());
         }
-        let named = super::statements::Named::read(tx, changes, scope)?;
-        touched.capture_counts_changed |= named.has_capture_counts();
-        first.insert(super::session_rows::Restated {
-            named,
-            stated: super::statements::stated_outside_rows(tx, input_pk, chain)?,
-            ..Default::default()
-        });
+        let prior = super::statements::ReplacedChain::start(tx, changes, input_pk, chain)?;
+        touched.capture_counts_changed |= prior.named.has_capture_counts();
+        first.insert(prior);
     }
     for declared in super::statements::TABLES
         .iter()
@@ -191,37 +184,26 @@ pub(crate) fn start_replacement(
     Ok(())
 }
 
-/// Ends the replacement of a chain's parse, once its withdrawn statements
-/// are known. Changed session facts may affect every statement that uses
-/// them. If those facts stand, the changed rows of unshared sessions
-/// suffice, with their folds still restarted from the first row.
-pub(crate) fn finish_replacement(
+/// A replacement adds only withdrawals to the normal row changes. Facts
+/// outside those rows can change the interpretation of either population,
+/// including sessions and names the new parse no longer mentions.
+pub(super) fn finish_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
     (input_pk, chain): (i64, i64),
-    restated: super::session_rows::Restated,
-    differ: bool,
+    prior: super::statements::ReplacedChain,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let other_changes =
-        super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated;
-    if other_changes {
-        restated.named.changed(tx, touched)?;
+    super::session_rows::withdraw_unrestated_messages(tx, input_pk, chain, &prior.rows, touched)?;
+    super::session_rows::withdraw_unrestated_events(tx, input_pk, chain, &prior.rows, touched)?;
+    if super::statements::stated_outside_rows(tx, input_pk, chain)? != prior.outside_rows {
+        prior.named.changed(tx, touched)?;
         super::statements::Named::read(
             tx,
             changes,
             super::statements::Scope::ReplacedChain(input_pk, chain),
         )?
         .changed(tx, touched)?;
-    } else if differ {
-        let after = super::statements::Named::read(
-            tx,
-            changes,
-            super::statements::Scope::ReplacedChain(input_pk, chain),
-        )?;
-        restated
-            .named
-            .changed_rows(after, tx, changes, input_pk, chain, touched)?;
     }
     Ok(())
 }
@@ -294,6 +276,23 @@ pub(crate) fn write(
         tx.prepare_cached("INSERT INTO shared_prefix_message(input_pk,chain,parent_id,child_id,message_id,source_input,source_chain,source_version,position,record_position,commit_number) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT DO UPDATE SET commit_number=coalesce(max(shared_prefix_message.commit_number,excluded.commit_number),shared_prefix_message.commit_number,excluded.commit_number)")?
             .execute(params![chain.input_pk,chain.chain,parent,child,member.message.to_string(),source.input,source.chain,source.parse_version,member.position[0].to_string(),member.position[1].to_string(),chain.committed])?;
         write_prefix_copy(tx, chain, &parent, &child, true, touched)?;
+        // A membership observation can arrive after both conversations.
+        // Replacement already compares the entire prefix, including losses.
+        if member.message.origin().as_str() == "chatgpt"
+            && !touched
+                .replaced
+                .contains_key(&(chain.input_pk, chain.chain))
+        {
+            let id = member.message.to_string();
+            if !touched.messages.contains_key(&id)
+                && tx.exists(
+                    "SELECT EXISTS(SELECT 1 FROM message_other_parse WHERE message_id=?1)",
+                    [&id],
+                )?
+            {
+                touched.messages.entry(id).or_default();
+            }
+        }
     }
     if batch
         .input
@@ -409,6 +408,12 @@ fn write_prefix_copy(
     Ok(())
 }
 
+pub(super) fn intrinsic_start(session: &Session) -> Option<Timestamp> {
+    session
+        .started
+        .filter(|_| session.started_quality == polylogue_model::TimeQuality::Intrinsic)
+}
+
 fn write_sessions(
     tx: &Connection,
     chain: &Chain<'_>,
@@ -459,18 +464,15 @@ fn write_sessions(
                 }
             }
         }
-        // Whether the chain states the session, and with which kind,
-        // decides whether its messages' statements come from a main session
-        // and whether the session was explicitly recorded. A session the
-        // index knows already, stated by the chain for the first time or
-        // with another kind, is composed whole; a session new with this
-        // step has only what the step appends, and a parse being replaced
-        // is compared whole when it ends ([`finish_replacement`]).
-        let kind_before = stored
-            .as_ref()
-            .map(|stored| super::session_rows::name(&stored.kind));
+        // The reducer reads session presence and kind for route precedence,
+        // and a ChatGPT conversation's intrinsic start for shared ownership.
+        // A later header can change those facts without stating a message.
         if !replacing
-            && kind_before.as_deref() != Some(super::session_rows::name(&merged.kind).as_str())
+            && stored.as_ref().is_none_or(|old| {
+                old.kind != merged.kind
+                    || (id.starts_with("chatgpt:")
+                        && intrinsic_start(old) != intrinsic_start(&merged))
+            })
             && tx.exists(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
                 [super::identity::Identities::new(tx).session(&id)?],

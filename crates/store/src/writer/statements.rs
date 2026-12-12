@@ -1,18 +1,15 @@
-//! What a chain can state, by the table that holds its statements, and what
-//! is composed again when the statements of an input or of a chain change
-//! other than by an append.
+//! What a chain can state and the names and keys affected by replacing
+//! a parse or changing which of an input's chains is most recent.
 //!
 //! Every table that holds rows of a chain is declared here once
 //! ([`TABLES`]): what its rows are, which columns name the input, the
 //! chain and the sessions a row is about, and whether a replaced parse's
-//! rows are removed. A change that is not an append to the end of a chain
-//! (its parse replaced by one that states something else, or which of an
-//! input's chains is the most recent changed) goes through [`Named`].
-//! Its stored statement names supply the composition scope alongside the
-//! new statements and the affected dependencies. An unchanged statement
-//! does not itself require recomposition ([`stated_outside_rows`]).
-//! The readers that ask which sessions an input
-//! states read the same declaration ([`sessions_of_selected_inputs`]). A
+//! rows are removed. A [`ReplacedChain`] keeps the previous message and
+//! event keys for withdrawal. The writer handles changes to these rows
+//! as they arrive, just as for an append. For changes outside the rows,
+//! including input recency, [`Named`] supplies the wider scope.
+//! Readers asking which sessions an input states use the same declaration
+//! ([`sessions_of_selected_inputs`]). A
 //! test reads the schema and fails for a table that refers to an input or
 //! to a declared table and is not declared.
 
@@ -20,8 +17,8 @@ use super::parses::{ChangedNames, touch_copy};
 use crate::Result;
 use crate::change_summary::ChangeSummary;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeSet;
+use rusqlite::{Connection, params};
+use std::collections::{BTreeSet, HashMap};
 
 /// What the rows of one table of chain rows are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,12 +141,17 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.alias"),
         true,
     ),
-    shown_rows("message", StatementKind::Message, &[ON_ROW], None),
+    shown_rows(
+        "message",
+        StatementKind::Message,
+        &[ON_ROW],
+        Some("coalesce(t.stated_id,t.id)"),
+    ),
     statements(
         "message_other_parse",
         StatementKind::Message,
         &["t.session_id"],
-        None,
+        Some("t.message_id"),
         false,
     ),
     shown_rows(
@@ -328,6 +330,16 @@ impl ChainTable {
         }
     }
 
+    fn row_keys(&self, scope: Scope) -> String {
+        format!(
+            "SELECT {}, {} FROM {} t WHERE {}",
+            self.item.expect("a message or event ID"),
+            self.sessions[0],
+            self.table,
+            self.in_scope(scope)
+        )
+    }
+
     fn read(&self, tx: &Connection, scope: Scope, columns: &str) -> Result<Vec<(Value, Value)>> {
         let (input_pk, chain) = scope.key();
         Ok(tx
@@ -361,6 +373,99 @@ fn text(value: Value) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn replacement_reads(kind: StatementKind) -> impl Iterator<Item = String> {
+    TABLES
+        .iter()
+        .filter(move |table| table.kind == kind)
+        .map(|table| table.row_keys(Scope::ReplacedChain(1, 1)))
+}
+
+/// ChatGPT exports and capture streams can state one native node in
+/// several conversations in the same chain.
+pub(in crate::writer) fn statement_session<'a>(id: &str, session: &'a str) -> &'a str {
+    if id.starts_with("chatgpt:") {
+        session
+    } else {
+        ""
+    }
+}
+
+/// A replacement keeps the old names for changes outside messages and
+/// events, and the keys needed to recognize withdrawals within them.
+#[derive(Debug)]
+pub(crate) struct ReplacedChain {
+    pub named: Named,
+    pub outside_rows: [u8; 32],
+    pub(super) rows: Restated,
+}
+
+impl ReplacedChain {
+    pub(super) fn start(
+        tx: &Connection,
+        changes: &ChangeSummary,
+        input_pk: i64,
+        chain: i64,
+    ) -> Result<Self> {
+        let mut rows = Restated::default();
+        let named = Named::collect(
+            tx,
+            changes,
+            Scope::ReplacedChain(input_pk, chain),
+            Some(&mut rows),
+        )?;
+        Ok(Self {
+            named,
+            outside_rows: stated_outside_rows(tx, input_pk, chain)?,
+            rows,
+        })
+    }
+}
+
+/// An old key starts absent from the incoming parse. Its first occurrence
+/// sets the flag, even for unchanged bytes. Later parts merge against that
+/// occurrence. Only keys still absent after the last part are withdrawn.
+#[derive(Debug, Default)]
+pub(super) struct Restated {
+    pub messages: HashMap<(String, String), bool>,
+    pub events: HashMap<String, bool>,
+}
+
+impl Restated {
+    /// Use the same source and session columns as the other chain reads.
+    /// Stream keys directly into the inventory, without reading row bodies.
+    fn remember(
+        &mut self,
+        tx: &Connection,
+        scope: Scope,
+        declared: &ChainTable,
+        named: &mut Named,
+    ) -> Result<()> {
+        let (input, chain) = scope.key();
+        let mut query = tx.prepare_cached(&declared.row_keys(scope))?;
+        let mut rows = query.query(params![input, chain])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let session: Option<String> = row.get(1)?;
+            if declared.kind == StatementKind::Message {
+                let session = session
+                    .ok_or_else(|| crate::StoreError::stored(1, "missing message session"))?;
+                let key = statement_session(&id, &session).to_owned();
+                self.messages.insert((id, key), false);
+                named.sessions.insert(session);
+            } else {
+                if let Some(session) = session {
+                    named.sessions.insert(session);
+                } else {
+                    named.input_events.insert(id.clone());
+                }
+                self.events.insert(id, false);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What the statements in a scope name: the sessions to compose whole and
 /// what they state outside sessions, read before the statements change.
 #[derive(Debug, Default)]
@@ -390,9 +495,24 @@ impl Named {
     /// sessions a copied prefix names as children are recorded in
     /// `changes` as they stand, before the statements change.
     pub(crate) fn read(tx: &Connection, changes: &ChangeSummary, scope: Scope) -> Result<Self> {
+        Self::collect(tx, changes, scope, None)
+    }
+
+    fn collect(
+        tx: &Connection,
+        changes: &ChangeSummary,
+        scope: Scope,
+        mut prior: Option<&mut Restated>,
+    ) -> Result<Self> {
         let mut named = Self::default();
         let (input_pk, chain) = scope.key();
         for declared in TABLES {
+            if matches!(declared.kind, StatementKind::Message | StatementKind::Event)
+                && let Some(prior) = &mut prior
+            {
+                prior.remember(tx, scope, declared, &mut named)?;
+                continue;
+            }
             for session in declared.sessions {
                 for (session, _) in declared.read(tx, scope, &format!("{session}, NULL"))? {
                     named.sessions.extend(text(session));
@@ -479,57 +599,7 @@ impl Named {
         for session in &self.sessions {
             touched.compose_whole(tx, session)?;
         }
-        self.changed_items(tx, touched)
-    }
 
-    /// The replacement changed message or event statements, with the
-    /// other statements exactly equal. The writer has already named the
-    /// changed items. An unshared session has no alternate statement whose
-    /// choice might depend on another message, and no name to redistribute.
-    /// Its folds still restart at the first row.
-    pub(crate) fn changed_rows(
-        mut self,
-        after: Self,
-        tx: &Connection,
-        changes: &ChangeSummary,
-        input_pk: i64,
-        chain: i64,
-        touched: &mut ChangedNames,
-    ) -> Result<()> {
-        self.sessions.extend(after.sessions);
-        for session in &self.sessions {
-            if touched.whole.contains(session) {
-                continue;
-            }
-            let unshared: Option<i64> = tx
-                .prepare_cached(
-                    "SELECT s.pk FROM session s WHERE s.id=?1
-                       AND NOT EXISTS (SELECT 1 FROM session_alias WHERE session_id=?1)
-                       AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias=?1)
-                       AND NOT EXISTS (SELECT 1 FROM session_parse WHERE session_id=?1
-                                       AND (input_pk<>?2 OR chain<>?3))
-                       AND NOT EXISTS (SELECT 1 FROM message WHERE stated_session=?1)
-                       AND NOT EXISTS (SELECT 1 FROM message WHERE session_pk=s.pk AND stated_id IS NOT NULL)
-                       AND NOT EXISTS (SELECT 1 FROM message_other_parse WHERE session_id=?1
-                                       AND (input_pk<>?2 OR chain<>?3))
-                       AND NOT EXISTS (SELECT 1 FROM session_link WHERE parent_id=?1)
-                       AND NOT EXISTS (SELECT 1 FROM session_link WHERE child_id=?1)
-                       AND NOT EXISTS (SELECT 1 FROM shared_prefix WHERE parent_id=?1)
-                       AND NOT EXISTS (SELECT 1 FROM shared_prefix WHERE child_id=?1)",
-                )?
-                .query_row(params![session, input_pk, chain], |row| row.get(0))
-                .optional()?;
-            if let Some(pk) = unshared {
-                changes.whole_session(pk);
-                touched.sessions.insert(session.clone());
-            } else {
-                touched.compose_whole(tx, session)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn changed_items(self, tx: &Connection, touched: &mut ChangedNames) -> Result<()> {
         for copy in &self.copies {
             touch_copy(tx, copy, touched)?;
         }

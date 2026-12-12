@@ -387,16 +387,20 @@ store's module documentation, not of this page.
   transaction; a chain that grows commits record by record, each record whole
   and together with the length it advances. A session is never shown half
   through one parse and half through its replacement.
-- **Replacement follows the changed statements.** The writer compares
-  messages and events against the same chain's saved statements before
-  looking at competing claims. When the other statements agree and one
-  chain supplies the session's facts, a session with no aliases, links or
-  competing message claims recomposes only its changed messages and
-  events. Its summary folds still restart at the first row.
-  Changes to capture counts invalidate capture diagnostics on their own.
-  Consecutive ready replacements can share the existing index batch so
-  shared sessions are composed once at its end. Each replacement owns a
-  unit inside the batch and its reply waits for the outer commit.
+- **Appends and replacements follow the same dependencies.** A replacement
+  compares messages and events against the chain's own saved statements
+  and withdraws keys missing after its last part. A changed claim reaches
+  its own key and the facts it added or removed. A newly resolvable parent
+  can affect a message shown in another session, even when the claim that
+  names the parent supplies the displayed content. A changed ancestry edge
+  can also decide between competing parents in the same session. Sharing
+  a session alone does not require composing it again. Ordered summaries
+  resume from before the earliest affected row. Changes to capture counts
+  invalidate capture diagnostics on their own.
+  A change to wider facts such as session aliases can require composing
+  whole sessions and restarting their summaries. Consecutive ready
+  replacements share that work at the end of the index batch. Each owns
+  a unit inside the batch and its reply waits for the outer commit.
 
 ### Parsers
 

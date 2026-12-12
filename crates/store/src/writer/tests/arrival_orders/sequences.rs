@@ -1728,13 +1728,9 @@ fn fifty_chains(w: &TestArchive) -> Vec<String> {
     names
 }
 
-/// Fifty chains state one session, and each is parsed again to other
-/// statements as a unit of its own inside one batch: every unit names the
-/// session for whole composition and composes only its own four messages,
-/// and the session is composed once when the batch ends. Its two hundred
-/// messages are composed a small number of times, not once for each chain.
+/// Sharing a session alone creates no dependency between disjoint claims.
 #[test]
-fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
+fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     let w = test_archive();
     let names = fifty_chains(&w);
     let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
@@ -1761,16 +1757,21 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
             Some(&mut whole),
         )
         .unwrap();
-        assert!(!whole.is_empty(), "the unit named its session");
     }
-    assert!(whole.len() <= 2, "one session under its names: {whole:?}");
-    let at_the_end =
-        crate::writer::rows::compose_whole(&tx, whole, 1_050, polylogue_model::Catalog::builtin())
-            .unwrap();
+    assert!(whole.is_empty(), "{whole:?}");
+    let mut at_the_end = crate::writer::record::MessageWork::default();
+    crate::writer::rows::compose_whole(
+        &tx,
+        whole,
+        1_050,
+        polylogue_model::Catalog::builtin(),
+        &mut at_the_end,
+    )
+    .unwrap();
     assert_eq!(
-        (in_units, at_the_end),
-        (200, 200),
-        "each unit composes its four messages, and the batch's end the session once"
+        (in_units, at_the_end.composed_messages),
+        (200, 0),
+        "each unit composes its four messages once"
     );
     assert_eq!(
         tx.query_row("SELECT count(*) FROM message WHERE words = 3", [], |row| {
@@ -1780,15 +1781,54 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
         200,
         "every message shows its new statement"
     );
-    let from: Vec<u8> = tx
-        .query_row("SELECT from_order FROM summary_pending", [], |row| {
+    let pending = |tx: &rusqlite::Transaction<'_>| {
+        let from: Vec<u8> = tx
+            .query_row("SELECT from_order FROM summary_pending", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        crate::summary::Key(from).message_id().unwrap().to_owned()
+    };
+    let first: String = tx
+        .query_row(
+            "SELECT id FROM message ORDER BY session_order,id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending(&tx), first);
+    tx.commit().unwrap();
+    w.writer.summarize().unwrap();
+
+    let tx = index
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut edit = four_messages(&names[0], "as parsed again");
+    edit.change = Change::Reparse { chain: 1 };
+    edit.parse[0].output.messages[2].message.blocks = vec![Block::Text {
+        text: "corrected".into(),
+    }];
+    let mut whole = BTreeSet::new();
+    assert_eq!(
+        super::super::write_test_rows_as_a_unit(
+            &tx,
+            &edit,
+            &edit.parse[0],
+            1,
+            1_051,
+            Some(&mut whole),
+        )
+        .unwrap(),
+        1
+    );
+    assert!(whole.is_empty());
+    assert_eq!(pending(&tx), "claude-code:s~i00-2");
+    let corrected: i64 = tx
+        .query_row("SELECT count(*) FROM message WHERE words=1", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert!(
-        from.is_empty(),
-        "the session is summarized again from its first row"
-    );
+    assert_eq!(corrected, 1);
 }
 
 #[cfg(feature = "faults")]
@@ -1804,6 +1844,12 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
     w.writer.summarize().unwrap();
     let send = |input, content| {
         let mut batch = four_messages(input, content);
+        // A change of session kind affects the precedence of every
+        // claim from this chain. Exercise genuine deferred work, even
+        // in the batch that loses its outer commit.
+        if input != "gate" {
+            batch.parse[0].output.sessions[0].kind = SessionKind::Compaction;
+        }
         let mut parse = Replacement::new().unwrap();
         parse.push(&mut batch.parse[0]).unwrap();
         let (reply, ready) = std::sync::mpsc::sync_channel(1);

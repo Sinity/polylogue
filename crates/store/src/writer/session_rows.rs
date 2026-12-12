@@ -12,6 +12,9 @@
 //! names the message it follows by ID.
 use super::identity::Identities;
 use super::parses::{self, ChangedNames};
+use super::statements::{Restated, statement_session};
+#[cfg(test)]
+use super::statements::{StatementKind, replacement_reads};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
@@ -31,7 +34,7 @@ pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,
 };
 pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messages};
-pub(crate) use messages::{ChangedMessage, MessageStatement, Restated};
+pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(crate) use messages::{one as message_statement, statements_of as message_statements};
 pub(in crate::writer) use messages::{
     read as read_messages_of_step, withdraw_unrestated as withdraw_unrestated_messages,
@@ -60,6 +63,16 @@ pub(crate) const SESSION_STATED_WITH_A_TRANSCRIPT: &str =
          OR EXISTS(SELECT 1 FROM message WHERE stated_session=?1)
          OR EXISTS(SELECT 1 FROM session s JOIN message m ON m.session_pk=s.pk
                    WHERE s.id=?1 AND m.stated_session IS NULL)";
+
+/// Which messages can read a changed fact, in increasing order of scope.
+/// A claim in another session can lend a parent only if it resolves there.
+/// Comparing several parents within one session also reads raw ancestry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MessageScope {
+    Membership,
+    Ancestry,
+    Whole,
+}
 
 /// What composition writes with.
 pub(crate) struct Context<'a> {
@@ -465,24 +478,23 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         let tx = self.tx();
-        // A newly stated ancestor or a changed raw edge can change which
-        // claim supplies another message's parent. The affected session
-        // must hold an alternate claim: either it lends a parent to
-        // another session, or it offers competing parents of its own.
-        // Seek those claims by their stated session. This also reaches
-        // parents that were unresolved and lost the earlier composition.
-        let mut facts = BTreeSet::new();
-        for stated in message_facts {
+        // Resolve old and new source names together at the accepted cut.
+        // Whole composition also visits every row previously shown there.
+        let mut scopes = BTreeMap::new();
+        for (stated, scope) in message_facts {
             let shown = self.ids.session(&stated)?;
-            if !whole_sessions.contains(&shown) && !waiting(&shown) {
-                facts.insert(shown);
+            if !waiting(&shown) {
+                let work = scopes.entry(shown).or_insert(scope);
+                *work = (*work).max(scope);
             }
         }
-        for shown in facts {
-            self.name_stated_messages(&shown, true, &mut message_ids)?;
+        for session in &whole_sessions {
+            scopes.insert(session.clone(), MessageScope::Whole);
+        }
+        for (session, scope) in scopes {
+            self.name_stated_messages(&session, scope, &mut message_ids)?;
         }
         for session in &whole_sessions {
-            self.name_stated_messages(session, false, &mut message_ids)?;
             if let Some(pk) = self.session_pk(session)? {
                 messages::visit_shown_carriers(tx, pk, |shown, id, stated| {
                     let owner = self.ids.session(stated.unwrap_or(session))?;
@@ -556,13 +568,13 @@ impl<'c> CompositionWork<'_, 'c> {
     fn name_stated_messages(
         &mut self,
         session: &str,
-        alternates_only: bool,
+        scope: MessageScope,
         messages: &mut BTreeMap<String, WithContentPlace<()>>,
     ) -> Result<()> {
         let stated = self.ids.stated(session)?;
         let renamed = stated.iter().any(|name| name != session);
         for name in stated {
-            messages::visit_stated_keys(self.context.tx, &name, alternates_only, |id, place| {
+            messages::visit_stated_keys(self.context.tx, &name, session, scope, |id, place| {
                 if renamed {
                     let shown = self.ids.named_in(session, id)?;
                     messages.entry(shown).or_default().record(place);
