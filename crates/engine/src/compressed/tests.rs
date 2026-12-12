@@ -12,8 +12,14 @@ pub(super) fn rollout(session_id: &str) -> String {
 /// bytes are not stored.
 fn recorded_container(w: &ClaudeHome, encoded: &[u8]) -> bool {
     w.count(&format!(
-        "SELECT count(*) AS n FROM inputs.container WHERE hash = x'{}' AND format = 'zstd'",
-        blake3::hash(encoded).to_hex()
+        "SELECT count(*) AS n FROM inputs.container c
+         JOIN inputs.container_member m ON m.container=c.hash
+         JOIN inputs.observation o ON o.input=m.input AND o.commit_number=m.commit_number
+         WHERE c.hash=x'{}' AND c.format='zstd' AND c.length={} AND c.member_count=1
+           AND m.commit_number=c.commit_number AND m.position=0 AND m.kind='file' AND m.stored_length=c.length
+           AND o.file_length=c.length AND o.length=m.length",
+        blake3::hash(encoded).to_hex(),
+        encoded.len()
     )) == 1
 }
 
@@ -60,9 +66,11 @@ fn moved_and_reencoded_rollouts_share_one_input() {
     assert!(p.errors.is_empty(), "{p:?}");
     assert!(recorded_container(&w, &encoded));
     let encoded2 = zstd::stream::encode_all(bytes.as_bytes(), 9).unwrap();
+    assert_ne!(encoded, encoded2);
     std::fs::write(&archive, &encoded2).unwrap();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
+    assert!(recorded_container(&w, &encoded2));
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:same-native@test-machine'"),
         1
@@ -154,13 +162,11 @@ fn stale_alias_keeps_old_revision_and_the_input() {
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let copy = archived.join("rollout-stale.jsonl.zst");
-    std::fs::write(
-        &copy,
-        zstd::stream::encode_all(original.as_bytes(), 1).unwrap(),
-    )
-    .unwrap();
+    let encoded = zstd::stream::encode_all(original.as_bytes(), 1).unwrap();
+    std::fs::write(&copy, &encoded).unwrap();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
+    assert!(recorded_container(&w, &encoded));
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),
         2
@@ -168,16 +174,14 @@ fn stale_alias_keeps_old_revision_and_the_input() {
     let rows=e.reads.reader().unwrap().query("SELECT revision,length FROM inputs.observation WHERE input='codex:rollout:alias-native@test-machine' ORDER BY id DESC LIMIT 1",&[]).unwrap();
     assert_eq!(rows[0]["revision"], 1);
     assert_eq!(rows[0]["length"], original.len() as u64);
-    std::fs::write(
-        &copy,
-        zstd::stream::encode_all(original.as_bytes(), 9).unwrap(),
-    )
-    .unwrap();
+    let reencoded = zstd::stream::encode_all(original.as_bytes(), 9).unwrap();
+    std::fs::write(&copy, &reencoded).unwrap();
     drop(e);
     drop(lock);
     let (mut e, _lock) = engine(&w, 64);
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
+    assert!(recorded_container(&w, &reencoded));
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE input='codex:rollout:alias-native@test-machine'"),
         2
@@ -257,6 +261,182 @@ fn frames(parts: &[&[u8]]) -> Vec<u8> {
         .iter()
         .flat_map(|part| zstd::stream::encode_all(*part, 3).unwrap())
         .collect()
+}
+
+#[test]
+fn a_zstd_append_records_the_whole_container_only_after_the_last_frame_decodes() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-growing.jsonl.zst");
+    let head = rollout("growing");
+    let tail = answer("second", "appended frame");
+    let first = frames(&[head.as_bytes()]);
+    let last = frames(&[tail.as_bytes()]);
+    let whole = [first.as_slice(), &last].concat();
+    let input = "codex:rollout:growing@test-machine";
+    let observations = || {
+        w.count("SELECT count(*) AS n FROM inputs.observation WHERE input='codex:rollout:growing@test-machine' AND kind<>'deleted'")
+    };
+    {
+        std::fs::write(&path, &first).unwrap();
+        let (mut e, _lock) = engine(&w, 64);
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        assert!(recorded_container(&w, &first));
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let (partial, end) = last.split_at(last.len() - 1);
+        file.write_all(partial).unwrap();
+        let refused = e.run_until_idle().unwrap();
+        assert_eq!(refused.errors.len(), 1, "{refused:?}");
+        assert_eq!(captured(&e, input), head.as_bytes());
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.container"), 1);
+        assert_eq!(observations(), 1);
+
+        file.write_all(end).unwrap();
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(pass.bytes_stored, tail.len() as u64);
+        assert!(recorded_container(&w, &whole));
+        assert_eq!(
+            w.count(&format!(
+                "SELECT count(*) AS n FROM inputs.observation WHERE input='{input}'
+                 AND kind='appended' AND revision=2 AND length={}",
+                head.len() + tail.len()
+            )),
+            1
+        );
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        assert_eq!(observations(), 2);
+    }
+    std::fs::remove_file(&path).unwrap();
+    polylogue_testkit::delete_index(&w.root);
+    let (mut e, _lock) = engine(&w, 64);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(captured(&e, input), (head + &tail).as_bytes());
+    assert_eq!(
+        texts(&e, "codex:growing"),
+        ["independent payload", "appended frame"]
+    );
+    assert!(recorded_container(&w, &first));
+    assert!(recorded_container(&w, &whole));
+    assert_eq!(observations(), 2);
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_zstd_append_and_its_observation_survive_interruption_together() {
+    use polylogue_store::fault::{self, Action};
+
+    for (point, committed) in [
+        ("write.archive_commit", false),
+        ("capture.after_commit", true),
+    ] {
+        let w = ClaudeHome::new();
+        let dir = w.home.join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-interrupted.jsonl.zst");
+        let head = rollout("interrupted");
+        let tail = answer("next", "after restart");
+        let first = frames(&[head.as_bytes()]);
+        let last = frames(&[tail.as_bytes()]);
+        let whole = [first.as_slice(), &last].concat();
+        std::fs::write(&path, &first).unwrap();
+        {
+            let (mut e, _lock) = engine(&w, 64);
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&last)
+                .unwrap();
+            // Stop at the worker's answer, before the capture loop can retry.
+            let found = collect::FoundFile {
+                path: path.clone(),
+                origin: polylogue_sources::origin::by_name("codex-compressed").unwrap(),
+            };
+            let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+            let RolloutStep::Capture(work) = e.capture.rollout_step(&found, facts).unwrap() else {
+                panic!("append was missed");
+            };
+            fault::arm(point, "", Action::Fail, 0, 1);
+            let mut result = work.run(&e.worker_context());
+            result.answered();
+            fault::clear();
+            assert!(result.outcome.is_err(), "{point}");
+            assert_eq!(
+                w.count("SELECT count(*) AS n FROM inputs.revision"),
+                1 + i64::from(committed)
+            );
+            assert_eq!(
+                w.count("SELECT count(*) AS n FROM inputs.container"),
+                1 + i64::from(committed)
+            );
+            assert_eq!(recorded_container(&w, &whole), committed);
+        }
+        let (mut e, _lock) = engine(&w, 64);
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{point}: {pass:?}");
+        assert_eq!(pass.inputs_changed, u64::from(!committed));
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 2);
+        assert!(recorded_container(&w, &whole));
+        assert_eq!(
+            texts(&e, "codex:interrupted"),
+            ["independent payload", "after restart"]
+        );
+    }
+}
+
+#[test]
+fn distinct_zstd_copies_found_together_keep_their_own_file_facts() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("rollout-a.jsonl.zst");
+    let b = dir.join("rollout-b.jsonl.zst");
+    let head = rollout("copies");
+    let first = frames(&[head.as_bytes()]);
+    let second = frames(&[head.as_bytes(), b""]);
+    std::fs::write(&a, &first).unwrap();
+    std::fs::write(&b, &second).unwrap();
+    {
+        let (mut e, _lock) = engine(&w, 64);
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        assert!(recorded_container(&w, &first));
+        assert!(recorded_container(&w, &second));
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 1);
+        let tail = frames(&[answer("next", "new bytes").as_bytes()]);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&b)
+            .unwrap()
+            .write_all(&tail)
+            .unwrap();
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        assert!(recorded_container(&w, &[second, tail].concat()));
+    }
+    let (mut e, _lock) = engine(&w, 64);
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    assert_eq!(pass.inputs_changed, 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 3);
+    for path in [&a, &b] {
+        let known = e
+            .reads
+            .reader()
+            .unwrap()
+            .known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            known.facts,
+            Some(FileFacts::of(&std::fs::metadata(path).unwrap()))
+        );
+    }
 }
 
 #[test]
@@ -522,11 +702,8 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
     assert_eq!(pass.messages_written, 2);
     // The comparison saw the terminating newline, so the local-file
     // scan needs no lookback. Parsing reads just the appended records.
-    assert_eq!(
-        e.blobs.bytes_read() - before,
-        (first.len() + appended.len()) as u64
-    );
-    assert_eq!(pass.file_capture.prefix_stored_bytes, first.len() as u64);
+    assert_eq!(e.blobs.bytes_read() - before, appended.len() as u64);
+    assert_eq!(pass.file_capture.prefix_stored_bytes, 0);
     assert_eq!(pass.file_capture.prefix_bytes, first.len() as u64);
     assert!(
         (first.len() as u64..=(first.len() + 2 * appended.len()) as u64).contains(&pass.bytes_read),
@@ -550,6 +727,114 @@ fn an_append_to_a_stored_rollout_checks_its_prefix_and_parses_only_new_bytes() {
     assert_eq!(texts(&e, session).len(), 403);
     assert_eq!(texts(&e, session), texts(&once, session));
     assert_eq!(w.export(session), whole.export(session));
+}
+
+/// Each append is a separate blob, even when the source switches to
+/// concatenated zstd frames. Only parsing the suffix needs archive bytes.
+#[test]
+fn plain_and_compressed_appends_prove_every_prior_rollout_extent() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions/2026/10/17");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-live.jsonl");
+    let mut whole = rollout("live") + &answer("large", &"a".repeat(150_000));
+    std::fs::write(&path, &whole).unwrap();
+    let (mut e, _lock) = engine(&w, 1 << 20);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    for i in 0..3 {
+        let suffix = answer(&format!("next-{i}"), &format!("answer {i}"));
+        if i < 2 {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(suffix.as_bytes())
+                .unwrap();
+        } else {
+            let (head, tail) = whole.as_bytes().split_at(70_000);
+            std::fs::write(
+                path.with_extension("jsonl.zst"),
+                frames(&[head, tail, suffix.as_bytes()]),
+            )
+            .unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        let before = e.blobs.bytes_read();
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(pass.file_capture.prefix_bytes, whole.len() as u64);
+        assert_eq!(pass.file_capture.prefix_stored_bytes, 0);
+        assert!(pass.file_capture.prefix_encoded_bytes > 0);
+        assert_eq!(pass.bytes_stored, suffix.len() as u64);
+        assert_eq!(e.blobs.bytes_read() - before, suffix.len() as u64);
+        whole.push_str(&suffix);
+    }
+    assert_eq!(
+        captured(&e, "codex:rollout:live@test-machine"),
+        whole.as_bytes()
+    );
+}
+
+#[test]
+fn an_unavailable_blob_cannot_confirm_a_rollout() {
+    enum Damage {
+        Missing,
+        Truncated,
+        Corrupt,
+        CorruptPartial,
+    }
+    for damage in [
+        Damage::Missing,
+        Damage::Truncated,
+        Damage::Corrupt,
+        Damage::CorruptPartial,
+    ] {
+        let w = ClaudeHome::new();
+        let dir = w.home.join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-unavailable.jsonl");
+        let head = rollout("unavailable");
+        let first = head.clone() + &answer("a", "first");
+        std::fs::write(&path, &first).unwrap();
+        let (mut e, _lock) = engine(&w, 1 << 20);
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+        let blob = e
+            .blobs
+            .extent(&hashed_blobs::Hash(
+                *blake3::hash(first.as_bytes()).as_bytes(),
+            ))
+            .unwrap();
+        let segment = e.blobs.root().join(&blob.segment);
+        let held = w.root.join("aside");
+        std::fs::rename(&segment, &held).unwrap();
+        let mut bytes = std::fs::read(&held).unwrap();
+        let end = blob.end() as usize;
+        match damage {
+            Damage::Missing => (),
+            Damage::Truncated => std::fs::write(&segment, &bytes[..end - 1]).unwrap(),
+            Damage::Corrupt | Damage::CorruptPartial => {
+                bytes[end - 1] ^= 1;
+                std::fs::write(&segment, bytes).unwrap();
+            }
+        }
+        if matches!(damage, Damage::CorruptPartial) {
+            std::fs::write(&path, &head).unwrap();
+        } else {
+            std::fs::write(&path, first.clone() + &answer("b", "later")).unwrap();
+        }
+        let pass = e.run_until_idle().unwrap();
+        std::fs::rename(&held, &segment).unwrap();
+        assert_eq!(pass.errors.len(), 1, "{pass:?}");
+        assert_eq!(pass.bytes_stored, 0);
+        assert_eq!(
+            captured(&e, "codex:rollout:unavailable@test-machine"),
+            first.as_bytes()
+        );
+        assert_eq!(
+            w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='back'"),
+            0
+        );
+    }
 }
 
 /// A stored rollout changed before its old end and then grown is not taken
@@ -686,14 +971,16 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
     let w = ClaudeHome::new();
     let (mut e, _lock, parts) = stored_then_grown(&w, "shorter-native");
     let stale = format!("{}{}", parts[0], parts[1]);
+    let encoded = frames(&[stale.as_bytes()]);
     std::fs::write(
         w.home
             .join(".codex/archived_sessions/rollout-stale.jsonl.zst"),
-        zstd::stream::encode_all(stale.as_bytes(), 1).unwrap(),
+        &encoded,
     )
     .unwrap();
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
+    assert!(recorded_container(&w, &encoded));
     let input = "codex:rollout:shorter-native@test-machine";
     assert_eq!(
         w.count(&format!(
@@ -746,6 +1033,50 @@ fn a_shorter_compressed_copy_is_seen_back_and_starts_no_chain() {
         session_texts(&e, "shorter-native"),
         ["independent payload", "second turn", "third turn"]
     );
+}
+
+/// EOF in a later buffer has to prove the earlier buffers in that
+/// unfinished extent too. The preceding complete extent needs no read.
+#[test]
+fn a_short_rollout_checks_only_the_partial_blob_and_detects_an_early_edit() {
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-cut.jsonl");
+    let first = rollout("cut");
+    std::fs::write(&path, &first).unwrap();
+    let (mut e, _lock) = engine(&w, 1 << 20);
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    let part = answer("part", &"a".repeat(150_000));
+    let whole = first.clone() + &part + &answer("last", "last answer");
+    std::fs::write(&path, &whole).unwrap();
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
+    let copy = dir.join("rollout-short.jsonl.zst");
+    let mut short = first.clone() + &part;
+    let input = "codex:rollout:cut@test-machine";
+    for edited in [false, true] {
+        if edited {
+            short.replace_range(first.len() + 500..first.len() + 501, "b");
+        }
+        std::fs::write(
+            &copy,
+            zstd::stream::encode_all(short.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        let before = e.blobs.bytes_read();
+        let pass = e.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+        assert_eq!(pass.file_capture.prefix_bytes, short.len() as u64);
+        assert_eq!(pass.file_capture.prefix_stored_bytes, part.len() as u64);
+        if edited {
+            assert_eq!(pass.bytes_stored, short.len() as u64);
+            assert_eq!(captured(&e, input), short.as_bytes());
+        } else {
+            assert_eq!(pass.bytes_stored, 0);
+            assert_eq!(e.blobs.bytes_read() - before, part.len() as u64);
+            assert_eq!(captured(&e, input), whole.as_bytes());
+        }
+    }
 }
 
 /// A shorter copy that differs from the stored chain in one byte inside the

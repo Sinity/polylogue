@@ -85,20 +85,6 @@ pub(crate) fn decoded(
     }
 }
 
-/// Reads until `buffer` is full or the stream ends; how many bytes it read.
-fn read_up_to(stream: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut held = 0;
-    while held < buffer.len() {
-        match stream.read(&mut buffer[held..]) {
-            Ok(0) => break,
-            Ok(n) => held += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(held)
-}
-
 fn matching_revision(
     reader: &polylogue_store::Reader<'_>,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
@@ -220,7 +206,7 @@ impl CapturedRollout {
 }
 
 impl RolloutCapture {
-    /// Prepares the rollout's bytes (and a compressed file's own bytes) and
+    /// Prepares the rollout's bytes and any container observation and
     /// hands them to the writer as one group. Runs on a parse worker, which
     /// goes on to other work while the writer stores them.
     pub(crate) fn run(self, context: &crate::pool::Context) -> CapturedRollout {
@@ -296,7 +282,7 @@ impl RolloutCapture {
                 (source, frozen.observed.clone())
             }
             None => {
-                let source = std::fs::File::open(path)?;
+                let source = read::open_source(path)?;
                 let metadata = source.metadata()?;
                 if FileFacts::of(&metadata) != facts {
                     return Ok(None);
@@ -326,30 +312,41 @@ impl RolloutCapture {
         let mut shorter = None;
         let mut record_start = 0;
         if let Some(chain) = &chain {
-            let compared =
-                compare_rollout_prefix(chain.reader(Arc::clone(blobs)), &mut stream, path, work)?;
-            chain.release();
-            if let RolloutPrefix::Matches { after_newline } = compared {
-                record_start = after_newline;
-                same = stream.fill_buf()?.is_empty();
-                appended = !same;
-            } else {
-                if let RolloutPrefix::Shorter(length) = compared {
-                    shorter = (length > 0).then_some(length);
+            let compared = {
+                let _doing = polylogue_store::activity::doing_on(
+                    "comparing a source prefix",
+                    path.display().to_string(),
+                );
+                let started = Instant::now();
+                let result =
+                    read::compare_stream(&mut stream, chain, blobs, work, blobs.check_encoded());
+                work.prefix_seconds += started.elapsed().as_secs_f64();
+                chain.release();
+                result?
+            };
+            match compared {
+                read::Prefix::Matches { after_newline } => {
+                    record_start = after_newline;
+                    same = stream.fill_buf()?.is_empty();
+                    appended = !same;
                 }
-                // A copy ending where a stored revision ends is that
-                // revision seen again; one ending between revisions is the
-                // chain seen back holding a prefix.
-                let reads = serving.writer().read_pool(1, serving.read_memory)?;
-                historical = matching_revision(&reads.reader()?, blobs, id, &source, compressed)?;
-                if historical.is_some() {
-                    shorter = None;
+                read::Prefix::Unavailable(error) => return Err(error.into()),
+                read::Prefix::Shorter(_) | read::Prefix::Different => {
+                    // An exact historical revision takes precedence over a
+                    // prefix ending between revisions.
+                    let reads = serving.writer().read_pool(1, serving.read_memory)?;
+                    historical =
+                        matching_revision(&reads.reader()?, blobs, id, &source, compressed)?;
+                    if historical.is_none()
+                        && let read::Prefix::Shorter(length) = compared
+                    {
+                        shorter = (length > 0).then_some(length);
+                    }
+                    stream = decoded(&source, compressed)?;
                 }
-                stream = decoded(&source, compressed)?;
             }
         }
-        // Equal decoded content still has a body that was read. Keep its
-        // encoding through the immutable Accepted/Unresolved outcome.
+        // An equal or historical read still records its decoded body.
         // A shorter copy stores no bytes: the chain holds them already.
         let prepared = match shorter {
             Some(_) => None,
@@ -360,10 +357,12 @@ impl RolloutCapture {
             })?),
         };
         if frozen.is_none()
-            && (FileFacts::of(&source.metadata()?) != facts
-                || std::fs::metadata(path).map(|m| FileFacts::of(&m))? != facts)
+            && let Err(error) = read::check_source(&source, path, facts)
         {
-            return Ok(None);
+            if read::changed(&error) {
+                return Ok(None);
+            }
+            return Err(error.into());
         }
         let length = if let Some(held) = shorter {
             held
@@ -494,53 +493,6 @@ impl RolloutCapture {
             },
         )))
     }
-}
-
-enum RolloutPrefix {
-    Matches { after_newline: u64 },
-    Shorter(u64),
-    Different,
-}
-
-/// Compare through the latest stored prefix, or the end of a shorter copy.
-fn compare_rollout_prefix(
-    mut stored: impl Read,
-    source: &mut impl Read,
-    path: &std::path::Path,
-    work: &mut crate::CaptureTimes,
-) -> std::io::Result<RolloutPrefix> {
-    let _doing = polylogue_store::activity::doing_on(
-        "comparing a source prefix",
-        path.display().to_string(),
-    );
-    let started = std::time::Instant::now();
-    let mut left = [0; 65536];
-    let mut right = [0; 65536];
-    let mut compared = 0;
-    let mut after_newline = 0;
-    let result = (|| {
-        loop {
-            let n = stored.read(&mut left)?;
-            if n == 0 {
-                return Ok(RolloutPrefix::Matches { after_newline });
-            }
-            let held = read_up_to(source, &mut right[..n])?;
-            work.prefix_bytes += held as u64;
-            work.prefix_stored_bytes += held as u64;
-            if left[..held] != right[..held] {
-                return Ok(RolloutPrefix::Different);
-            }
-            if let Some(last) = left[..held].iter().rposition(|&byte| byte == b'\n') {
-                after_newline = compared + last as u64 + 1;
-            }
-            compared += held as u64;
-            if held < n {
-                return Ok(RolloutPrefix::Shorter(compared));
-            }
-        }
-    })();
-    work.prefix_seconds += started.elapsed().as_secs_f64();
-    result
 }
 
 impl Capture {

@@ -93,6 +93,16 @@ impl Queued {
         }
     }
 
+    fn key(&self) -> CaptureKey {
+        CaptureKey {
+            input: self.input().to_owned(),
+            rollout_path: match self {
+                Self::File(_) => None,
+                Self::Rollout(rollout) => Some(rollout.path.clone()),
+            },
+        }
+    }
+
     /// How the capture shares the workers.
     fn kind(&self) -> Kind {
         match self {
@@ -146,6 +156,58 @@ impl Queued {
             },
         }
     }
+}
+
+/// Rollouts can share an input across physical copies. Each copy has its
+/// own bytes and observation, even when its decoded records agree.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CaptureKey {
+    input: String,
+    rollout_path: Option<PathBuf>,
+}
+
+struct Waiting {
+    capture: Queued,
+    recheck: bool,
+}
+
+#[derive(Default)]
+struct WaitingCaptures {
+    by_key: HashMap<CaptureKey, Waiting>,
+    /// Order within each class is discovery order. The queues only order
+    /// work; the plans and changes seen while waiting live in `by_key`.
+    changed: VecDeque<CaptureKey>,
+    new: VecDeque<CaptureKey>,
+}
+
+impl WaitingCaptures {
+    fn push(&mut self, key: CaptureKey, capture: Queued, ahead: bool) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.by_key.entry(key) {
+            Entry::Occupied(mut waiting) => {
+                waiting.get_mut().recheck = true;
+                false
+            }
+            Entry::Vacant(waiting) => {
+                let order = if ahead {
+                    &mut self.changed
+                } else {
+                    &mut self.new
+                };
+                order.push_back(waiting.key().clone());
+                waiting.insert(Waiting {
+                    capture,
+                    recheck: false,
+                });
+                true
+            }
+        }
+    }
+}
+
+pub(crate) struct RunningCapture {
+    path: PathBuf,
+    recheck: bool,
 }
 
 /// A rollout's capture as the pool's work: one part, which cannot be
@@ -278,14 +340,10 @@ pub(crate) struct Capture {
     dispatched: u64,
     /// The roots the last look at each found unreadable.
     pub(crate) unreadable: BTreeSet<PathBuf>,
-    /// Inputs found changed while their capture was queued or storing:
-    /// their paths are looked at again when it ends.
-    seen_meanwhile: HashSet<String>,
     /// Captures of files that changed, ahead of those of files never read.
-    changed_files: VecDeque<Queued>,
-    new_files: VecDeque<Queued>,
+    waiting: WaitingCaptures,
     /// Inputs a capture is in flight for, one at a time each.
-    pub(crate) in_flight: HashMap<String, PathBuf>,
+    pub(crate) in_flight: HashMap<String, RunningCapture>,
     captured: (
         crossbeam_channel::Sender<Captured>,
         crossbeam_channel::Receiver<Captured>,
@@ -325,10 +383,8 @@ impl Capture {
             last_walk: None,
             found: VecDeque::new(),
             walked: None,
-            changed_files: VecDeque::new(),
-            new_files: VecDeque::new(),
+            waiting: WaitingCaptures::default(),
             in_flight: HashMap::new(),
-            seen_meanwhile: HashSet::new(),
             unreadable: BTreeSet::new(),
             dispatched: 0,
             captured: crossbeam_channel::unbounded(),
@@ -430,8 +486,7 @@ impl Capture {
             && self.changed.is_empty()
             && self.found.is_empty()
             && self.walked.is_none()
-            && self.changed_files.is_empty()
-            && self.new_files.is_empty()
+            && self.waiting.by_key.is_empty()
             && self.in_flight.is_empty()
             && !self.captures.pending()
             && !self.watcher.as_ref().is_some_and(watch::Roots::has_changes)
@@ -869,19 +924,16 @@ impl Capture {
     }
 
     fn queue(&mut self, capture: Queued, ahead: bool, report: &mut Report) {
-        // One input is captured by one request at a time: a provider-named
-        // input found at two paths keeps the first.
-        let queued =
-            |queue: &VecDeque<Queued>| queue.iter().any(|queued| queued.input() == capture.input());
-        if queued(&self.changed_files) || queued(&self.new_files) {
-            self.seen_meanwhile.insert(capture.input().to_owned());
-            return;
-        }
-        report.inputs_changed += 1;
-        if ahead {
-            self.changed_files.push_back(capture);
-        } else {
-            self.new_files.push_back(capture);
+        let key = capture.key();
+        if let Some(running) = self.in_flight.get_mut(&key.input)
+            && key
+                .rollout_path
+                .as_ref()
+                .is_none_or(|path| *path == running.path)
+        {
+            running.recheck = true;
+        } else if self.waiting.push(key, capture, ahead) {
+            report.inputs_changed += 1;
         }
     }
 
@@ -919,10 +971,10 @@ impl Capture {
                 .insert(file.path.clone(), Location::new(id, file.origin));
         }
         let known = &self.locations[&file.path];
-        if self.in_flight.contains_key(&known.input_id) {
+        if let Some(running) = self.in_flight.get_mut(&known.input_id) {
             // What the archive holds of it is about to change: it is
             // compared with that once its capture has ended.
-            self.seen_meanwhile.insert(known.input_id.clone());
+            running.recheck = true;
             return Ok(None);
         }
         // Bytes the archive holds are catch-up's to parse.
@@ -1195,32 +1247,51 @@ impl Capture {
     /// goes before everything, those of files never read in the order
     /// they were found ([`Rank`]).
     fn dispatch(&mut self, pool: &Pool) -> Result<(), EngineError> {
+        let captured = self.captured.0.clone();
+        self.dispatch_with(
+            |kind, rank| pool.has_room(kind, rank),
+            |capture, rank| pool.submit(capture.task(rank, captured.clone())),
+        )
+    }
+
+    fn dispatch_with(
+        &mut self,
+        mut has_room: impl FnMut(Kind, Rank) -> Result<bool, EngineError>,
+        mut submit: impl FnMut(Queued, Rank),
+    ) -> Result<(), EngineError> {
         for changed in [true, false] {
             let queue = if changed {
-                &mut self.changed_files
+                &mut self.waiting.changed
             } else {
-                &mut self.new_files
+                &mut self.waiting.new
             };
             // The queue is in the order of storing, and the pool ranks a
             // capture by when it was handed over: none is handed over past
             // one the pool does not let in now.
             while let Some(at) = queue
                 .iter()
-                .position(|queued| !self.in_flight.contains_key(queued.input()))
+                .position(|key| !self.in_flight.contains_key(&key.input))
             {
                 let rank = if changed {
                     Rank::Changed
                 } else {
                     Rank::New(self.dispatched)
                 };
-                if !pool.has_room(queue[at].kind(), rank)? {
+                if !has_room(self.waiting.by_key[&queue[at]].capture.kind(), rank)? {
                     break;
                 }
-                let capture = queue.remove(at).expect("a queued capture");
-                let (input, path) = (capture.input().to_owned(), capture.path().to_path_buf());
-                pool.submit(capture.task(rank, self.captured.0.clone()));
+                let key = queue.remove(at).expect("a queued capture");
+                let Waiting { capture, recheck } =
+                    self.waiting.by_key.remove(&key).expect("a queued capture");
+                self.in_flight.insert(
+                    key.input,
+                    RunningCapture {
+                        path: capture.path().to_path_buf(),
+                        recheck,
+                    },
+                );
                 self.dispatched += 1;
-                self.in_flight.insert(input, path);
+                submit(capture, rank);
             }
         }
         Ok(())
@@ -1229,8 +1300,10 @@ impl Capture {
     /// The capture of `input` ended: its path is looked at again when it
     /// was found changed meanwhile.
     pub(crate) fn ended(&mut self, input: &str) {
-        if let Some(path) = self.in_flight.remove(input)
-            && self.seen_meanwhile.remove(input)
+        if let Some(RunningCapture {
+            path,
+            recheck: true,
+        }) = self.in_flight.remove(input)
         {
             self.changed.insert(path);
         }
@@ -1239,7 +1312,7 @@ impl Capture {
     /// Queues a capture a test compared itself.
     #[cfg(test)]
     pub(crate) fn queue_file(&mut self, file: FileCapture) {
-        self.new_files.push_back(Queued::File(Box::new(file)));
+        self.queue(Queued::File(Box::new(file)), false, &mut Report::default());
     }
 
     /// A file's capture ended: the location takes what the writer

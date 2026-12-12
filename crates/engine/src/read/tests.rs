@@ -537,7 +537,8 @@ fn a_prefix_ending_inside_a_blob_needs_every_selected_byte() {
     assert!(!compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
     changed[130_000] = b'a';
     std::fs::write(&path, &changed).unwrap();
-    let segment = &prefix.extents().unwrap()[0].segment;
+    let extents = prefix.extents().unwrap();
+    let segment = extents[0].segment();
     std::fs::rename(engine.blobs.root().join(segment), home.root.join("aside")).unwrap();
     assert!(!compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
 }

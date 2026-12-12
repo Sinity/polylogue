@@ -1,5 +1,7 @@
 use super::*;
 
+mod scheduling;
+
 /// A location found and never read (no facts observed, no failed read,
 /// nothing stored) is read in its turn with the other new files; one read,
 /// refused or stored before is a known location whose change goes ahead.
@@ -165,10 +167,13 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
         };
         let mut captured = crate::file_capture::FileWork::new(file).finish(None);
         captured.result = Err(std::io::Error::new(kind, "a read that failed").into());
-        engine
-            .capture
-            .in_flight
-            .insert(captured.file.input.id.clone(), path);
+        engine.capture.in_flight.insert(
+            captured.file.input.id.clone(),
+            RunningCapture {
+                path,
+                recheck: false,
+            },
+        );
         engine.capture.stored_file(captured, &mut report);
     }
     assert_eq!(report.errors.len(), 2);
@@ -252,10 +257,13 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
     };
     let captured = crate::file_capture::FileWork::new(file)
         .finish(Some(crate::pool::Cut::Panicked("a defect".into())));
-    engine
-        .capture
-        .in_flight
-        .insert(captured.file.input.id.clone(), path.clone());
+    engine.capture.in_flight.insert(
+        captured.file.input.id.clone(),
+        RunningCapture {
+            path: path.clone(),
+            recheck: false,
+        },
+    );
     let mut report = Report::default();
     engine.capture.stored_file(captured, &mut report);
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);

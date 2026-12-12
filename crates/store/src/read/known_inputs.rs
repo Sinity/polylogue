@@ -14,6 +14,7 @@ struct SourceRevision {
     mtime_ns: Option<i64>,
     ctime_ns: Option<i64>,
     commit_number: i64,
+    observation: Option<usize>,
 }
 
 /// At startup read each table in storage order. Joining by path would
@@ -70,6 +71,7 @@ fn sources(
                 mtime_ns: row.get(4)?,
                 ctime_ns: row.get(5)?,
                 commit_number: row.get(6)?,
+                observation: None,
             });
         }
     }
@@ -78,8 +80,6 @@ fn sources(
 
 row! {
     struct Observation {
-        path_bytes: Vec<u8>,
-        input: String,
         deleted: bool,
         commit_number: i64,
         device: Option<i64>,
@@ -90,12 +90,18 @@ row! {
     }
 }
 
+struct SeenAt {
+    input: String,
+    position: usize,
+    observation: Observation,
+}
+
 impl Observation {
     fn facts(&self, revision: Option<&SourceRevision>) -> Option<FileFacts> {
         if self.deleted {
             return None;
         }
-        // An append at the same location records only the revision.
+        // A plain append at the same location records only the revision.
         let (size, mtime, ctime) = match revision {
             Some(r) if r.commit_number > self.commit_number => {
                 (Some(r.length), r.mtime_ns, r.ctime_ns)
@@ -142,48 +148,85 @@ impl Reader<'_> {
         include_imported: bool,
     ) -> Result<Vec<KnownInput>> {
         let conn = self.conn()?;
-        let inputs = sources(conn, machine, path, include_imported)?;
+        let mut inputs = sources(conn, machine, path, include_imported)?;
 
-        // For the whole machine, unary + keeps SQLite off the path index.
-        // Read newest first so only the first eligible row per path is kept.
+        // Scan the table forward at startup so storage readahead can follow
+        // the records. Unary + keeps SQLite off the path index for that scan.
         let args = params![machine, path];
         let (location, args) = match path {
-            Some(_) => ("machine = ?1 AND path_bytes = ?2", args),
+            // Other paths of these same inputs can own the latest revision.
+            Some(_) => (
+                "+machine = ?1 AND input IN (SELECT input FROM inputs.observation
+                         WHERE machine = ?1 AND path_bytes = ?2)",
+                args,
+            ),
             None => ("+machine = ?1", &args[..1]),
         };
         let mut observations = conn.prepare_cached(&format!(
-            "SELECT path_bytes, input, kind = 'deleted' AS deleted, commit_number,
+            "SELECT kind = 'deleted' AS deleted, commit_number,
                     file_device AS device, file_inode AS inode, file_length AS size,
-                    file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns
-             FROM inputs.observation WHERE {location} ORDER BY id DESC"
+                    file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns, input, path_bytes
+             FROM inputs.observation WHERE {location} ORDER BY id"
         ))?;
         let mut rows = observations.query(args)?;
-        let mut paths = HashMap::new();
+        let mut paths: HashMap<Vec<u8>, SeenAt> = HashMap::new();
+        let mut position = 0;
         while let Some(row) = rows.next()? {
-            // Check the borrowed path before decoding a superseded observation.
-            let path = row
-                .get_ref(0)?
+            position += 1;
+            let input = row
+                .get_ref("input")?
+                .as_str()
+                .map_err(|_| StoreError::stored_data("invalid observation input"))?;
+            let Some(source) = inputs.get_mut(input) else {
+                continue;
+            };
+            // The latest observation at or before the revision owns its
+            // facts, even if a subsequent observation reused that path.
+            if let Some(revision) = &mut source.revision
+                && row.get::<_, i64>("commit_number")? <= revision.commit_number
+            {
+                revision.observation = Some(position);
+            }
+            let observed = row
+                .get_ref("path_bytes")?
                 .as_blob()
-                .map_err(|_| StoreError::stored(0, "invalid observation path"))?;
-            if paths.contains_key(path) {
+                .map_err(|_| StoreError::stored_data("invalid observation path"))?;
+            if path.is_some_and(|requested| requested != observed) {
                 continue;
             }
-            let o = Observation::from_row(row)?;
-            if let Some(source) = inputs.get(&o.input) {
-                let facts = o.facts(source.revision.as_ref());
-                paths.insert(o.path_bytes, (o.input, source, facts));
+            let observation = Observation::from_row(row)?;
+            if let Some(previous) = paths.get_mut(observed) {
+                if previous.input != input {
+                    previous.input = input.to_owned();
+                }
+                previous.position = position;
+                previous.observation = observation;
+            } else {
+                paths.insert(
+                    observed.to_vec(),
+                    SeenAt {
+                        input: input.to_owned(),
+                        position,
+                        observation,
+                    },
+                );
             }
         }
         let mut out: Vec<_> = paths
             .into_iter()
-            .map(|(path_bytes, (input_id, source, facts))| KnownInput {
-                path: String::from_utf8_lossy(&path_bytes).into_owned(),
-                path_bytes,
-                input_id,
-                format: source.origin.clone(),
-                facts,
-                chain: source.revision.as_ref().map(|r| r.chain),
-                stored: source.revision.as_ref().map_or(0, |r| r.length as u64),
+            .map(|(path_bytes, seen)| {
+                let source = &inputs[&seen.input];
+                let revision = source.revision.as_ref();
+                let owner = revision.filter(|r| r.observation == Some(seen.position));
+                KnownInput {
+                    path: String::from_utf8_lossy(&path_bytes).into_owned(),
+                    path_bytes,
+                    input_id: seen.input,
+                    format: source.origin.clone(),
+                    facts: seen.observation.facts(owner),
+                    chain: revision.map(|r| r.chain),
+                    stored: revision.map_or(0, |r| r.length as u64),
+                }
             })
             .collect();
         // Keep the same byte-path order for every read.

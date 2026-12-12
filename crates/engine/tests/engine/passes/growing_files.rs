@@ -26,6 +26,7 @@ fn an_append_proves_its_stored_prefix_without_reading_the_archive() {
             report.file_capture.prefix_stored_bytes, 0,
             "append {n} read stored bytes back"
         );
+        assert_eq!(report.file_capture.prefix_encoded_bytes, 0);
         assert_eq!(report.bytes_stored, line.len() as u64);
         stored += line.len() as u64;
     }
