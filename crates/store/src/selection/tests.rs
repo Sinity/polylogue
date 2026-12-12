@@ -1195,3 +1195,192 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
         assert_eq!(binding.query_options.references, Some(references));
     }
 }
+
+/// An unlimited reading must show exactly the listing's fields, even when
+/// the completion counts still describe a previous version of the session.
+#[test]
+fn session_response_fields_follow_the_snapshot_and_the_listing() {
+    use crate::fixture::writer::{event, link, message, sid};
+    use polylogue_model::LinkKind;
+    use serde_json::json;
+
+    let response = |session: &str, n: i64, model: &str| {
+        let mut m = message(&format!("m{n}"), session, Role::Assistant, n, vec![]);
+        m.model = Some(model.into());
+        m.usage.input = Some(3);
+        m.usage.output = Some(5);
+        m
+    };
+    let check = |f: &WriterArchive, session: &str| {
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let id = sid(session);
+        let clock = options().clock;
+        let grouped = reader
+            .session_fields(&id, SESSION_RESPONSE_FIELDS, &clock)
+            .unwrap();
+        let separate: Vec<_> = SESSION_RESPONSE_FIELDS
+            .iter()
+            .flat_map(|name| reader.session_fields(&id, &[*name], &clock).unwrap())
+            .collect();
+        assert_eq!(grouped, separate);
+        assert_eq!(grouped.len(), 4);
+        grouped
+            .into_iter()
+            .map(|field| field.value)
+            .collect::<Vec<_>>()
+    };
+    const PRICED: &str = "claude-3-haiku-20240307";
+    let mut f = WriterArchive::new();
+    f.write("parent", vec![response("parent", 1, PRICED)]);
+    let priced = check(&f, "parent");
+    assert_eq!(priced[0], PRICED);
+    assert_eq!(priced[1].as_f64(), Some(0.000007));
+    assert_eq!(priced[2].as_f64(), Some(0.0));
+    assert_eq!(priced[3], true);
+
+    let pause = f.writer.sender().pause_summary_for_test();
+    f.write_underived(
+        "parent",
+        vec![
+            response("parent", 2, "other"),
+            response("parent", 3, "other"),
+        ],
+    );
+    pause.wait().unwrap();
+    assert_eq!(
+        f.rows("SELECT count(*) AS n FROM summary_pending"),
+        [json!({"n":1})]
+    );
+    let pending = check(&f, "parent");
+    assert_eq!(pending[0], "other");
+    assert_eq!(pending[1], priced[1]);
+    assert_eq!(pending[3], false);
+    pause.release();
+    f.writer.summarize().unwrap();
+    assert_eq!(check(&f, "parent"), pending);
+    // A settled row with an obsolete summary version is equally unusable.
+    let index =
+        crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    index.execute_batch(
+        "UPDATE summary_state SET version='0' WHERE name='values';
+         UPDATE session_field_count SET count=99 WHERE field='model' AND value='claude-3-haiku-20240307';"
+    ).unwrap();
+    drop(index);
+    assert_eq!(check(&f, "parent"), pending);
+
+    f.links.push(link(
+        LinkKind::Spawn,
+        "claude-code:parent",
+        "claude-code:child",
+    ));
+    f.write("child", vec![response("child", 1, PRICED)]);
+    assert_eq!(check(&f, "parent")[2], priced[1]);
+
+    f.write(
+        "tie",
+        vec![response("tie", 1, "a"), response("tie", 2, "b")],
+    );
+    check(&f, "tie");
+    f.write(
+        "empty",
+        vec![
+            response("empty", 1, ""),
+            response("empty", 2, ""),
+            response("empty", 3, "other"),
+        ],
+    );
+    assert_eq!(
+        check(&f, "empty"),
+        [json!(""), Value::Null, Value::Null, json!(false)]
+    );
+    let mut unknown = response("unknown", 1, PRICED);
+    unknown.production.response_boundary_unknown = Some(true);
+    f.write("unknown", vec![unknown]);
+    assert_eq!(
+        check(&f, "unknown"),
+        [json!(PRICED), Value::Null, Value::Null, json!(false)]
+    );
+    f.events.push(event(
+        "claude-code:boundary",
+        "response_boundaries_unknown",
+        1,
+        None,
+    ));
+    f.write("boundary", vec![]);
+    assert_eq!(
+        check(&f, "boundary"),
+        [Value::Null, Value::Null, Value::Null, json!(false)]
+    );
+}
+
+#[test]
+fn session_response_fields_apply_the_same_stub_default_as_a_listing() {
+    use crate::fixture::writer::{event, sid};
+    let mut f = WriterArchive::new();
+    let mut output = polylogue_model::Output::default();
+    output.push_event(event("claude-code:stub", "hook_notification", 1, None));
+    f.write_output("events", "claude-code", "/p/events", output, 1);
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let id = sid("stub");
+    assert!(reader.session(&id).unwrap().is_some());
+    let clock = options().clock;
+    for fields in [&["model"][..], SESSION_RESPONSE_FIELDS] {
+        assert!(
+            reader
+                .session_fields(&id, fields, &clock)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn unlimited_session_response_fields_share_the_message_scan() {
+    use crate::fixture::writer::{message, sid};
+    use crate::read::limit::ReadLimit;
+    use std::time::Instant;
+
+    let mut f = WriterArchive::new();
+    f.write(
+        "long",
+        (1..=4096)
+            .map(|n| {
+                let mut m = message(&format!("m{n}"), "long", Role::Assistant, n, vec![]);
+                m.model = Some("claude-3-haiku-20240307".into());
+                m.usage.input = Some(3);
+                m.usage.output = Some(5);
+                m
+            })
+            .collect(),
+    );
+    let pool = f.reads().unwrap();
+    let clock = options().clock;
+    let id = sid("long");
+    let limit = ReadLimit::without_deadline(Default::default());
+    limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let measured = |grouped: bool| {
+            let start = limit.sqlite_steps();
+            let began = Instant::now();
+            let values = if grouped {
+                reader.session_fields(&id, SESSION_RESPONSE_FIELDS, &clock).unwrap()
+            } else {
+                SESSION_RESPONSE_FIELDS.iter().flat_map(|name| {
+                    reader.session_fields(&id, &[*name], &clock).unwrap()
+                }).collect()
+            };
+            (values, limit.sqlite_steps() - start, began.elapsed())
+        };
+        // Warm both statement sets before comparing the same pinned rows.
+        measured(false);
+        measured(true);
+        let (listing, separate, before) = measured(false);
+        let (header, together, after) = measured(true);
+        assert_eq!(header, listing);
+        assert_eq!(header.len(), 4);
+        eprintln!("4096 responses: separate {separate} steps in {before:?}, together {together} steps in {after:?}");
+        assert!(together * 3 < separate * 2, "{together} vs {separate} steps");
+    });
+}
