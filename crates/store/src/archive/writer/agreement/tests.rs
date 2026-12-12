@@ -6,20 +6,29 @@ fn common(a: &[u8], b: &[u8]) -> u64 {
     a.iter().zip(b).take_while(|(x, y)| x == y).count() as u64
 }
 
+fn lengths(versions: &[Vec<u8>]) -> BTreeMap<i64, u64> {
+    versions
+        .iter()
+        .enumerate()
+        .map(|(n, bytes)| (n as i64 + 1, bytes.len() as u64))
+        .collect()
+}
+
+fn compare(new: &[u8], earlier: &[u8], from: u64) -> Result<u64> {
+    first_difference(&new[from as usize..], &earlier[from as usize..], from)
+}
+
 /// Stores `versions` as the chains of one input in order, each recorded as
 /// the writer records it, and returns the recorded chains.
 fn record(versions: &[Vec<u8>]) -> Chains {
     let mut chains = Chains::default();
+    let lengths = lengths(versions);
     for (n, bytes) in versions.iter().enumerate() {
         let number = n as i64 + 1;
         let latest = chains.0.keys().next_back().copied();
         let agreement = chains
-            .agreement(latest, |other, from| {
-                first_difference(
-                    bytes.as_slice(),
-                    versions[other as usize - 1].as_slice(),
-                    from,
-                )
+            .agreement(latest, bytes.len() as u64, &lengths, |other, from| {
+                compare(bytes, &versions[other as usize - 1], from)
             })
             .unwrap();
         chains.0.insert(number, agreement);
@@ -67,22 +76,24 @@ proptest! {
         let chains = record(&versions);
         let exact = !stored_as_a_prefix(&versions);
         for a in 1..=versions.len() as i64 {
+            let bounds = chains.known_from([a]);
             for b in 1..=versions.len() as i64 {
                 if a == b {
                     continue;
                 }
                 let truth = common(&versions[a as usize - 1], &versions[b as usize - 1]);
-                let known = chains.known(a, b).unwrap_or(0);
+                let known = bounds.get(&b).copied().unwrap_or(0);
                 prop_assert!(known <= truth, "{a} {b}: {known} > {truth}");
                 if exact {
                     prop_assert_eq!(known, truth, "{} {}", a, b);
                 }
             }
-            let recorded = chains.0[&a];
-            if let Some(like) = recorded.begins_like {
-                let truth = common(&versions[a as usize - 1], &versions[like as usize - 1]);
-                prop_assert_eq!(recorded.agrees_to, truth);
-            }
+            let (agrees_to, parent) = (1..a)
+                .map(|b| (common(&versions[a as usize - 1], &versions[b as usize - 1]), b))
+                .max().unwrap_or_default();
+            prop_assert_eq!(chains.0[&a], Agreement {
+                begins_like: (agrees_to > 0).then_some(parent), agrees_to,
+            });
         }
     }
 }
@@ -112,7 +123,7 @@ fn a_new_chain_begins_like_the_earlier_chain_it_shares_most_with() {
             agrees_to: 13
         }
     );
-    assert_eq!(chains.known(2, 3), Some(7));
+    assert_eq!(chains.known_from([2]).get(&3), Some(&7));
 }
 
 #[test]
@@ -134,13 +145,12 @@ fn an_earlier_chain_that_grew_after_its_comparison_still_wins_when_it_shares_mor
     );
     let earlier = [first, second];
     let agreement = chains
-        .agreement(Some(2), |other, from| {
-            first_difference(
-                third.as_slice(),
-                earlier[other as usize - 1].as_slice(),
-                from,
-            )
-        })
+        .agreement(
+            Some(2),
+            third.len() as u64,
+            &lengths(&earlier),
+            |other, from| compare(&third, &earlier[other as usize - 1], from),
+        )
         .unwrap();
     assert_eq!(
         agreement,
@@ -164,12 +174,8 @@ fn the_latest_chain_wins_an_equal_agreement() {
         },
     );
     let agreement = chains
-        .agreement(Some(2), |other, from| {
-            first_difference(
-                b"header|six".as_slice(),
-                earlier[other as usize - 1].as_slice(),
-                from,
-            )
+        .agreement(Some(2), 10, &lengths(&earlier), |other, from| {
+            compare(b"header|six", &earlier[other as usize - 1], from)
         })
         .unwrap();
     assert_eq!(
@@ -179,4 +185,102 @@ fn the_latest_chain_wins_an_equal_agreement() {
             agrees_to: 7
         }
     );
+}
+
+#[test]
+fn length_bounds_can_decide_a_tie_without_reading_the_other_chains() {
+    let chains = record(&[
+        b"header|one".to_vec(),
+        b"head".to_vec(),
+        b"header|".to_vec(),
+    ]);
+    let agreement = chains
+        .agreement(
+            Some(1),
+            10,
+            &BTreeMap::from([(1, 10), (2, 4), (3, 7)]),
+            |chain, from| {
+                assert_eq!(chain, 1);
+                compare(b"header|six", b"header|one", from)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        agreement,
+        Agreement {
+            begins_like: Some(3),
+            agrees_to: 7
+        }
+    );
+}
+
+#[test]
+fn a_trace_uses_the_strongest_path_from_any_read_chain() {
+    let link = |parent, length| Agreement {
+        begins_like: Some(parent),
+        agrees_to: length,
+    };
+    let chains = Chains(BTreeMap::from([
+        (1, Agreement::NONE),
+        (2, link(1, 9)),
+        (3, link(1, 6)),
+        (4, link(2, 8)),
+        (5, link(2, 12)),
+        (6, link(3, 10)),
+        (7, link(3, 13)),
+        (8, Agreement::NONE),
+    ]));
+    assert_eq!(
+        chains.known_from([4, 6]),
+        BTreeMap::from([
+            (1, 8),
+            (2, 8),
+            (3, 10),
+            (4, u64::MAX),
+            (5, 8),
+            (6, u64::MAX),
+            (7, 10),
+        ])
+    );
+}
+
+#[test]
+fn structurally_invalid_recorded_bounds_are_not_used_to_skip_bytes() {
+    let earlier = [b"header|one".to_vec(), b"other".to_vec()];
+    let new = b"header|two";
+    let back_edge = Agreement {
+        begins_like: Some(2),
+        agrees_to: 1,
+    };
+    // One edge exceeds a chain's length, or the two edges form a cycle.
+    for (first_edge, second_prefix) in [(Agreement::NONE, 6), (back_edge, 1)] {
+        let chains = Chains(BTreeMap::from([
+            (1, first_edge),
+            (
+                2,
+                Agreement {
+                    begins_like: Some(1),
+                    agrees_to: second_prefix,
+                },
+            ),
+        ]));
+        let agreement = chains
+            .agreement(
+                Some(2),
+                new.len() as u64,
+                &lengths(&earlier),
+                |chain, from| {
+                    assert_eq!(from, 0);
+                    compare(new, &earlier[chain as usize - 1], from)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            agreement,
+            Agreement {
+                begins_like: Some(1),
+                agrees_to: 7
+            }
+        );
+    }
 }

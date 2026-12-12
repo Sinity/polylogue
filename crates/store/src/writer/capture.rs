@@ -9,7 +9,7 @@
 //! merged group that fails is stored again group by group, so one bad group
 //! costs only itself.
 use super::*;
-use crate::archive::writer::agreement::Agreement;
+use crate::archive::writer::agreement::{self, Agreement};
 use crate::archive::writer::{ArchiveSender, Committed as ArchiveCommit, Group, Outcome, Position};
 use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
 use std::collections::BTreeMap;
@@ -752,32 +752,51 @@ impl CaptureWriter {
                 .map(|row| row.map(|(chain, length)| (chain, length.max(0) as u64)))
                 .collect::<rusqlite::Result<_>>()?;
             let catalog = self.location.paths.inputs_db();
-            let new_bytes = || -> Result<Box<dyn std::io::Read>> {
+            let new_bytes = |mut skip: u64| -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
                 for part in new_blob.parts().filter(|part| part.size > 0) {
-                    let blob: Box<dyn std::io::Read> = match encodings.get(&part.hash) {
+                    if skip >= part.size {
+                        skip -= part.size;
+                        continue;
+                    }
+                    let mut blob: Box<dyn std::io::Read> = match encodings.get(&part.hash) {
                         Some(encoding) => Box::new(encoding.reader()?),
                         None => Box::new(store.read(&hashed_blobs::Hash(part.hash.0))?),
                     };
+                    if skip > 0 {
+                        let skipped =
+                            std::io::copy(&mut blob.by_ref().take(skip), &mut std::io::sink())?;
+                        if skipped != skip {
+                            return Err(StoreError::stored_data("prepared byte range missing"));
+                        }
+                        skip = 0;
+                    }
                     reader = Box::new(reader.chain(blob));
                 }
                 Ok(reader)
             };
-            let recorded = crate::archive::writer::agreement::recorded(conn, input)?;
+            let recorded = agreement::recorded(conn, input)?;
             // Earlier bytes that cannot be read are known to agree on nothing:
             // no agreement is the lower bound that is always true.
-            let compared = recorded.agreement(Some(latest), |chain, from| {
-                let length = lengths.get(&chain).copied().unwrap_or(0);
-                let stored =
-                    crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, 0..length)?;
-                let found = crate::archive::writer::agreement::first_difference(
-                    new_bytes()?,
-                    stored.reader(Arc::clone(store)),
-                    from,
-                );
-                stored.release();
-                found
-            });
+            let compared =
+                recorded.agreement(Some(latest), new_blob.size, &lengths, |chain, from| {
+                    let end = new_blob.size.min(lengths[&chain]);
+                    let new = new_bytes(from)?.take(end - from);
+                    let stored = crate::blobs::StoredChain::load_on(
+                        conn,
+                        &catalog,
+                        input,
+                        chain,
+                        from..end,
+                    )?;
+                    let found = agreement::first_difference(
+                        new,
+                        stored.reader_from(Arc::clone(store), from)?,
+                        from,
+                    );
+                    stored.release();
+                    found
+                });
             agreements[position] = Some(match compared {
                 Ok(agreement) => agreement,
                 Err(StoreError::Stopped) => return Err(StoreError::Stopped),
