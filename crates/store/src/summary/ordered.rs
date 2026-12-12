@@ -67,47 +67,42 @@ const END_STATES_BYTES: usize = 256 << 20;
 /// resumes from before that call, and reads again only the rows since.
 #[derive(Default)]
 pub(crate) struct EndStates {
-    instance: Option<String>,
-    states: std::collections::HashMap<i64, Vec<ResumeState>>,
+    states: std::collections::HashMap<i64, (EndStateVersion, Vec<ResumeState>)>,
+    next_candidate: u64,
     order: std::collections::VecDeque<i64>,
     bytes: usize,
 }
 
-impl EndStates {
-    /// Forgets every state when the index is another one: session keys of
-    /// a rebuilt index name other sessions.
-    pub(crate) fn for_index(&mut self, instance: Option<String>) {
-        if self.instance != instance {
-            *self = Self {
-                instance,
-                ..Self::default()
-            };
-        }
-    }
+#[derive(PartialEq, Eq)]
+enum EndStateVersion {
+    Candidate(u64),
+    Published(i64),
+}
 
-    /// The session's latest state before `from`.
-    fn before(&self, session_pk: i64, from: &Key) -> Option<&ResumeState> {
-        self.states
-            .get(&session_pk)?
+impl EndStates {
+    /// Reads only an end state from the publication this snapshot sees.
+    fn before(&self, session_pk: i64, commit: Option<i64>, from: &Key) -> Option<&ResumeState> {
+        let (published, states) = self.states.get(&session_pk)?;
+        if !commit.is_some_and(|commit| *published == EndStateVersion::Published(commit)) {
+            return None;
+        }
+        states
             .iter()
             .filter(|state| state.after < *from)
             .max_by(|a, b| a.after.cmp(&b.after))
     }
 
-    /// Forgets the session's states after `after`: a run that began there
-    /// and read no row found the rows they were folded over gone.
-    fn forget_after(&mut self, session_pk: i64, after: &Key) {
-        if let Some(states) = self.states.get_mut(&session_pk) {
-            let before: usize = states.iter().map(|s| s.state.len()).sum();
-            states.retain(|state| state.after <= *after);
-            self.bytes -= before - states.iter().map(|s| s.state.len()).sum::<usize>();
-        }
-    }
-
-    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) {
+    /// Candidates share the cache bound with published states. A concurrent
+    /// fold may replace or evict one before its write commits.
+    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) -> u64 {
+        self.next_candidate += 1;
+        let candidate = self.next_candidate;
         let size = |states: &[ResumeState]| states.iter().map(|s| s.state.len()).sum::<usize>();
         self.bytes += size(&states);
-        if let Some(old) = self.states.insert(session_pk, states) {
+        if let Some((_, old)) = self
+            .states
+            .insert(session_pk, (EndStateVersion::Candidate(candidate), states))
+        {
             self.bytes -= size(&old);
         } else {
             self.order.push_back(session_pk);
@@ -116,9 +111,18 @@ impl EndStates {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(old) = self.states.remove(&oldest) {
+            if let Some((_, old)) = self.states.remove(&oldest) {
                 self.bytes -= size(&old);
             }
+        }
+        candidate
+    }
+
+    pub(super) fn publish(&mut self, session_pk: i64, candidate: u64, commit: i64) {
+        if let Some((version, _)) = self.states.get_mut(&session_pk)
+            && *version == EndStateVersion::Candidate(candidate)
+        {
+            *version = EndStateVersion::Published(commit);
         }
     }
 }
@@ -480,6 +484,7 @@ pub(crate) struct OrderedSummaryRun {
     pub after: Key,
     pub output: super::Output,
     pub kept: Vec<ResumeState>,
+    pub(super) end: Option<u64>,
     /// The rows it read.
     pub read: u64,
     /// Where it started.
@@ -491,8 +496,7 @@ pub(crate) struct OrderedSummaryRun {
 /// The driver: folds a session's rows on a connection that holds them.
 pub(crate) struct OrderedSummaryDriver<'c> {
     pub conn: &'c Connection,
-    /// The summary thread's end states, which a run resumes from and
-    /// leaves its own in; none outside the summary thread.
+    /// End states that the index writer has published.
     pub end_states: Option<&'c std::sync::Mutex<EndStates>>,
 }
 
@@ -501,7 +505,7 @@ impl OrderedSummaryDriver<'_> {
     /// before `from` (from its first row when `from` is the start).
     #[cfg(test)]
     pub(crate) fn session(&self, session_pk: i64, from: &Key) -> Result<OrderedSummaryRun> {
-        self.session_with_layout(session_pk, from, None)
+        self.session_with_layout(session_pk, from, None, None)
     }
 
     pub(super) fn session_with_layout(
@@ -509,13 +513,20 @@ impl OrderedSummaryDriver<'_> {
         session_pk: i64,
         from: &Key,
         lines_from: Option<(&Key, bool)>,
+        resume_at: Option<i64>,
     ) -> Result<OrderedSummaryRun> {
-        match self.run_ordered_summaries(session_pk, from, lines_from, true)? {
+        match self.run_ordered_summaries(session_pk, from, lines_from, resume_at, true)? {
             Ok(folded) => Ok(folded),
             // A fold could not go on from a stored state: from the start,
             // keeping no state until the end, so nothing settles early.
             Err(run_ordered_summaries) => {
-                match self.run_ordered_summaries(session_pk, &Key::start(), lines_from, false)? {
+                match self.run_ordered_summaries(
+                    session_pk,
+                    &Key::start(),
+                    lines_from,
+                    resume_at,
+                    false,
+                )? {
                     Ok(folded) => Ok(OrderedSummaryRun {
                         began: RunStart::First(RecomputeCause::Restart(run_ordered_summaries)),
                         ..folded
@@ -535,6 +546,7 @@ impl OrderedSummaryDriver<'_> {
         session_pk: i64,
         from: &Key,
         lines_from: Option<(&Key, bool)>,
+        resume_at: Option<i64>,
         sparse: bool,
     ) -> Result<std::result::Result<OrderedSummaryRun, &'static str>> {
         let resumed: Option<(Key, u64, Vec<u8>)> = if from.is_start() {
@@ -557,7 +569,7 @@ impl OrderedSummaryDriver<'_> {
                 let end_states = end_states
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match end_states.before(session_pk, from) {
+                match end_states.before(session_pk, resume_at, from) {
                     Some(end)
                         if resumed
                             .as_ref()
@@ -661,35 +673,30 @@ impl OrderedSummaryDriver<'_> {
             }
             last = Some(row.key().clone());
         }
+        let mut end = None;
         if let Some(last) = last {
             let state = rest(&mut states)?;
-            if let Some(end_states) = self.end_states {
-                end_states
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .put(
-                        session_pk,
-                        open.into_iter()
-                            .chain([ResumeState {
-                                after: last.clone(),
-                                rows,
-                                state: state.clone(),
-                            }])
-                            .collect(),
-                    );
-            }
             if state.len() <= END_STATE_LIMIT && kept.last().is_none_or(|k| k.after != last) {
                 kept.push(ResumeState {
-                    after: last,
+                    after: last.clone(),
                     rows,
                     state: crate::encoding::pack_bytes(&state)?,
                 });
             }
-        } else if let Some(end_states) = self.end_states {
-            end_states
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_after(session_pk, &after);
+            if let Some(end_states) = self.end_states {
+                end = Some(
+                    polylogue_model::LockExt::locked(end_states).put(
+                        session_pk,
+                        open.into_iter()
+                            .chain([ResumeState {
+                                after: last,
+                                rows,
+                                state,
+                            }])
+                            .collect(),
+                    ),
+                );
+            }
         }
         states.each(&mut End {
             cx: &cx,
@@ -700,6 +707,7 @@ impl OrderedSummaryDriver<'_> {
             after,
             output,
             kept,
+            end,
             read,
             began,
             rows,

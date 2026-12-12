@@ -101,10 +101,9 @@ pub(crate) fn line_version(conn: &Connection, session_pk: i64) -> Result<Option<
         .transpose()
 }
 
-/// How many times one reader waits for summaries before it reads the lines
-/// as stored: a session written to faster than its summary is computed
-/// does not hold a read without a deadline forever.
-const SUMMARY_WAITS: u64 = 8;
+/// A session that keeps changing during its summary must eventually yield
+/// even a read with no deadline.
+const SUMMARY_WAITS: usize = 8;
 
 /// The stored entries of a session from `from` on.
 pub(crate) fn stored_entries(
@@ -549,12 +548,12 @@ impl Reader<'_> {
         }))
     }
 
-    /// Waits for the summary of a session that is pending: the summary worker
-    /// for the reader's index is asked for it, this reader's read ends, and the
-    /// next access starts a read that sees what the summary wrote. Without
-    /// a worker (no writer in this process), the lines are read as stored. The wait ends with the reader's limit.
-    fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
-        while self.restarts() < SUMMARY_WAITS {
+    /// Releases the read snapshot before waiting for a pending summary. The
+    /// next snapshot must also see the session as current. A standalone
+    /// reader without a writer reads the materialized lines as stored.
+    pub(crate) fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
+        let mut waits = 0;
+        loop {
             let Some(crate::row::SessionPk(session_pk)) = self.session_pk(session)? else {
                 return Ok(None);
             };
@@ -567,18 +566,26 @@ impl Reader<'_> {
             if !pending {
                 return Ok(Some(session_pk));
             }
+            if waits == SUMMARY_WAITS {
+                return Err(StoreError::ReferenceUnavailable {
+                    reference: format!("session:{session}"),
+                    reason: "its transcript kept changing during the read".into(),
+                });
+            }
             let files = self.index_files()?;
             let Some(answer) = files.summaries.ask(session.clone()) else {
                 return Ok(Some(session_pk));
             };
             let index = files.identity;
             self.restart()?;
-            if !answer.wait(self.limit(), self.archive().stop())? && self.index_identity()? == index
-            {
-                break;
-            }
+            crate::read::limit::ReadLimit::during_stage("waiting for transcript summary", || {
+                match answer.wait(self.limit(), self.archive().stop()) {
+                    Err(StoreError::WriterGone) if self.index_identity()? != index => Ok(()),
+                    answer => answer.map(|_| ()),
+                }
+            })?;
+            waits += 1;
         }
-        Ok(self.session_pk(session)?.map(|pk| pk.0))
     }
 
     /// Entries in `from..until`, forward from `from` or backward from

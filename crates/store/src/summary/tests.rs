@@ -72,7 +72,6 @@ fn rename_command_and_fold(interrupt: bool) {
             }
         },
         &|| false,
-        &Vec::new,
         true,
     );
     assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));

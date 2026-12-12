@@ -5,8 +5,8 @@
 use crate::Result;
 use crate::StoreError;
 use polylogue_model::{LockExt, SessionId};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, Weak};
 
 /// A session a reader waits for, and where the worker answers: `true` once
 /// it computed the session's summaries (applied, or refused because its
@@ -14,12 +14,29 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 /// due where the worker reads or the worker cannot compute now.
 pub(crate) struct SummaryRequest {
     pub session: SessionId,
-    pub reply: SyncSender<Result<bool>>,
+    reply: Option<SyncSender<Result<bool>>>,
+    waiter: Weak<()>,
 }
 
 impl SummaryRequest {
-    pub(crate) fn answer(self, answer: Result<bool>) {
-        let _ = self.reply.send(answer);
+    pub(crate) fn is_waited_for(&self) -> bool {
+        self.waiter.strong_count() != 0
+    }
+
+    pub(crate) fn answer(mut self, answer: Result<bool>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.try_send(answer);
+        }
+    }
+}
+
+impl Drop for SummaryRequest {
+    fn drop(&mut self) {
+        // Cancellation listeners hold reply senders too, so dropping this
+        // request alone would leave an undated read waiting.
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.try_send(Err(StoreError::WriterGone));
+        }
     }
 }
 
@@ -35,6 +52,7 @@ pub(crate) struct SummaryWorkerHandle {
 pub(crate) struct Answer {
     reply: SyncSender<Result<bool>>,
     answer: Receiver<Result<bool>>,
+    waiter: Arc<()>,
 }
 
 impl SummaryWorkerHandle {
@@ -60,11 +78,17 @@ impl SummaryWorkerHandle {
         let worker = self.worker.locked();
         let (_, send) = worker.as_ref()?;
         let (reply, answer) = sync_channel(1);
+        let waiter = Arc::new(());
         send(SummaryRequest {
             session,
-            reply: reply.clone(),
+            reply: Some(reply.clone()),
+            waiter: Arc::downgrade(&waiter),
         });
-        Some(Answer { reply, answer })
+        Some(Answer {
+            reply,
+            answer,
+            waiter,
+        })
     }
 }
 
@@ -76,28 +100,34 @@ impl Answer {
         limit: Option<&crate::read::limit::ReadLimit>,
         stop: &crate::cancellation::Cancellation,
     ) -> Result<bool> {
+        let Self {
+            reply,
+            answer,
+            waiter: _waiter,
+        } = self;
         let wake = |reply: SyncSender<Result<bool>>| {
             move || {
                 let _ = reply.try_send(Err(StoreError::Stopped));
             }
         };
-        let _stop = stop.on_cancel(wake(self.reply.clone()));
-        let _cancel = limit.map(|limit| limit.cancellation.on_cancel(wake(self.reply.clone())));
-        drop(self.reply);
+        let _stop = stop.on_cancel(wake(reply.clone()));
+        let _cancel = limit.map(|limit| limit.cancellation.on_cancel(wake(reply.clone())));
+        drop(reply);
         let answer = loop {
             match limit.and_then(crate::read::limit::ReadLimit::remaining) {
-                Some(left) => match self.answer.recv_timeout(left) {
+                Some(left) => match answer.recv_timeout(left) {
                     Ok(answer) => break answer,
                     // Past the deadline the check refuses the read.
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         limit.map_or(Ok(()), crate::read::limit::ReadLimit::check)?;
                     }
-                    // The worker ended without answering: the lines as stored.
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(StoreError::WriterGone);
+                    }
                 },
-                None => match self.answer.recv() {
+                None => match answer.recv() {
                     Ok(answer) => break answer,
-                    Err(_) => return Ok(false),
+                    Err(_) => break Err(StoreError::WriterGone),
                 },
             }
         };

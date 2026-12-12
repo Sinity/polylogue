@@ -250,7 +250,6 @@ fn background_counts_read_committed_branch_marks() {
                     .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), false, reply))
             },
             &|| false,
-            &Vec::new,
             false,
         )
         .unwrap();

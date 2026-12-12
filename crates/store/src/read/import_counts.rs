@@ -74,7 +74,7 @@ impl Reader<'_> {
         })
     }
 
-    /// Asks the ordinary summary worker for the sessions this import read.
+    /// Asks for summaries for the sessions this import read.
     /// The reader's next access starts a fresh read after those answers.
     pub fn summarize_import(&self, inputs: &[String]) -> Result<u64> {
         let sessions = self
@@ -87,12 +87,12 @@ impl Reader<'_> {
         }
         let files = self.index_files()?;
         self.restart()?;
-        let answers = sessions
+        let mut derived = 0;
+        // Leave room between an import's sessions for an interactive read.
+        for answer in sessions
             .into_iter()
             .filter_map(|session| files.summaries.ask(session))
-            .collect::<Vec<_>>();
-        let mut derived = 0;
-        for answer in answers {
+        {
             derived += u64::from(answer.wait(self.limit(), self.archive().stop())?);
         }
         Ok(derived)

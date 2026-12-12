@@ -369,6 +369,7 @@ pub(super) struct SessionReading {
     /// its message, else the accepted request.
     continuation: ReadRequest,
     scope: Scope,
+    addressed: Reference,
     composed: ComposedSession,
     runs: compose::Runs,
     header: ReadHeader,
@@ -388,11 +389,11 @@ impl SessionReading {
     /// Compose, bind to the accepted start, choose the shown runs, and
     /// prepare the header and lead lines. `opened` is the verified cursor
     /// of a continuation page.
-    fn open(
+    pub(super) fn open(
         reader: &Reader<'_>,
         request: &ReadRequest,
         operation: &crate::operation::Context,
-        scope: Scope,
+        mut resolved: Scope,
         opened: Option<&PageCursor>,
     ) -> Result<Self, Error> {
         let options = &request.options;
@@ -403,8 +404,13 @@ impl SessionReading {
         if options.physical && !request.target.starts_with("root:") && !bound_physical {
             return Err(Reason::PhysicalNeedsRoot {}.into());
         }
-        let scope =
-            match bind::session_read(request).filter(|bound| opened.is_some() && bound.logical) {
+        polylogue_store::read::limit::ReadLimit::set_stage("read composition");
+        let (scope, addressed, mut composed) = loop {
+            let restarts = reader.restarts();
+            let addressed = super::addressed_source(&resolved);
+            let scope = match bind::session_read(request)
+                .filter(|bound| opened.is_some() && bound.logical)
+            {
                 Some(bound) => Scope {
                     session: bound.session.clone(),
                     range: None,
@@ -412,12 +418,24 @@ impl SessionReading {
                     selected: None,
                 },
                 None => Scope {
-                    logical: scope.logical && !options.physical,
-                    ..scope
+                    logical: resolved.logical && !options.physical,
+                    ..resolved
                 },
             };
-        polylogue_store::read::limit::ReadLimit::set_stage("read composition");
-        let mut composed = compose::compose(reader, &scope, options)?;
+            let composed = match compose::compose(reader, &scope, options) {
+                Err(Error::Store(error)) => return Err(error.into()),
+                composed => composed,
+            };
+            if reader.restarts() == restarts {
+                break (scope, addressed, composed?);
+            }
+            // A pending summary releases the old snapshot. Resolve the
+            // original address and compose again before preparing the reply.
+            reader.check()?;
+            super::validate_at(reader, request)?;
+            resolved = self::scope(reader, &request.target)?
+                .ok_or_else(|| Error::not_found(&request.target))?;
+        };
         polylogue_store::read::limit::ReadLimit::set_stage("read message selection");
         let mut accepted = request.clone();
         let inherited_from = range::trim(reader, &mut accepted, operation, &scope, &mut composed)?;
@@ -547,6 +565,7 @@ impl SessionReading {
             request: accepted,
             layout,
             scope,
+            addressed,
             composed,
             runs,
             header,
@@ -686,7 +705,7 @@ pub(super) fn page(
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
-) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
+) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>, Reference), Error> {
     let (_, limits, digest) = super::page_terms(request);
     let key = super::cursor_seal(reader)?;
     let opened = request
@@ -714,13 +733,13 @@ pub(super) fn page(
             room,
         )?;
         if request.options.view != View::Raw {
-            return Ok(result);
+            return Ok((result.0, result.1, reading.addressed));
         }
         let bytes = polylogue_render::json_bytes(&result.0)
             .map_err(Error::internal)?
             .len();
         if bytes <= bound {
-            return Ok(result);
+            return Ok((result.0, result.1, reading.addressed));
         }
         // The ready calls depend on the chosen cut. Give their actual
         // encoded size, the snapshot and JSON structure room before
@@ -740,11 +759,10 @@ pub(super) fn stream(
     services: &impl ReadServices,
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
-    scope: Scope,
+    mut reading: SessionReading,
     snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
-    let mut reading = SessionReading::open(reader, request, operation, scope, None)?;
     let attribution = reading.runs.request.take();
     let shown = reading.shown(reader)?;
     let check = || still_wanted(reader);

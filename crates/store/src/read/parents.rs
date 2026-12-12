@@ -245,10 +245,24 @@ impl<'a> Reader<'a> {
         &self,
         id: &SessionId,
     ) -> Result<(Vec<polylogue_model::read::CompositionPart>, Parents, bool)> {
-        let Some(pk) = self.session_pk(id)? else {
-            return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
+        let (pk, keys, issues, unstored) = loop {
+            let restarts = self.restarts();
+            let Some(pk) = self.session_pk(id)? else {
+                return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
+            };
+            let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, false)?;
+            let mut seen = std::collections::HashSet::new();
+            // A parent with no published lines still has inherited history.
+            // Find its session in the raw keys before looking up line spans.
+            for key in &keys {
+                if seen.insert(&key.session) {
+                    self.summarized(&key.session)?;
+                }
+            }
+            if self.restarts() == restarts {
+                break (pk, keys, issues, unstored);
+            }
         };
-        let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, false)?;
         let parents = Parents { issues };
         if keys.is_empty() {
             return Ok((Vec::new(), parents, unstored));
