@@ -3,7 +3,7 @@
 //! request's read limit records as its `count` stage, the timings the
 //! daemon reports for a request.
 
-use crate::program;
+use super::program;
 use polylogue_store::ConnectionClass;
 use polylogue_store::cancellation::Cancellation;
 use polylogue_store::read::limit::ReadLimit;

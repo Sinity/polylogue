@@ -521,7 +521,6 @@ fn a_later_record_of_the_same_chain_can_supply_a_newer_document_time() {
 /// The search worker can hold a prepared batch while ordinary summaries
 /// and more parsed rows commit. An explicit finish takes the already
 /// committed range, publishes its change, and leaves later text to catch-up.
-#[cfg(feature = "faults")]
 #[test]
 fn search_completion_leaves_later_rows_to_upkeep() {
     use crate::fault::{self, Action};
@@ -617,7 +616,6 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     fault::clear();
 }
 
-#[cfg(feature = "faults")]
 fn search_matches(reader: &crate::Reader<'_>, word: &str) -> u64 {
     let terms = crate::search::matching_texts(crate::search::SnippetIndex::Prose, "?1");
     reader
@@ -629,10 +627,8 @@ fn search_matches(reader: &crate::Reader<'_>, word: &str) -> u64 {
         .unwrap()
 }
 
-#[cfg(feature = "faults")]
 struct ReleaseSearch;
 
-#[cfg(feature = "faults")]
 impl Drop for ReleaseSearch {
     fn drop(&mut self) {
         crate::fault::release();
@@ -641,7 +637,6 @@ impl Drop for ReleaseSearch {
 
 /// If search stops after the FTS commit and before retiring pending work,
 /// the same generation has work to resume when opened again.
-#[cfg(feature = "faults")]
 #[test]
 fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
     use crate::fault::{self, Action};
@@ -705,7 +700,6 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 /// A later commit may remove text after a completion request prepared it.
 /// The earlier request can finish without restoring the superseded match or
 /// waiting for unrelated text that arrived in the later transaction.
-#[cfg(feature = "faults")]
 #[test]
 fn search_completion_does_not_resurrect_a_superseded_entry() {
     for pause in ["search.read_queue", "search.before_apply"] {
@@ -713,7 +707,6 @@ fn search_completion_does_not_resurrect_a_superseded_entry() {
     }
 }
 
-#[cfg(feature = "faults")]
 fn superseded_search_entry(pause: &str) {
     use crate::fault::{self, Action};
 

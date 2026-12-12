@@ -2,7 +2,7 @@
 //! `query:NAME` for `a OR b`, narrowed by `c`, is `(a OR b) AND c`
 //! (docs/saved-queries.md, saved definitions; docs/query.md, grammar).
 
-use crate::{rows, submit};
+use super::{rows, submit};
 use polylogue_model::user::{Save, UserWrite};
 use polylogue_store::WriterSender;
 use polylogue_testkit::ClaudeHome;

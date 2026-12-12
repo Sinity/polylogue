@@ -1,7 +1,7 @@
 //! Each query field reads its own value: selected as a column over Morrow,
 //! next to fields whose values differ from it on the same rows.
 
-use crate::{program, rows, submit};
+use super::{program, rows, submit};
 use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender};
 use polylogue_query::ast::Unit;

@@ -69,7 +69,7 @@ fn a_temporary_repository_has_exact_roots_remote_and_path() {
     // changing the environment of other tests in this process.
     if std::env::var_os("POLYLOGUE_REPO_TEST").is_none() {
         let home = tempfile::tempdir().unwrap();
-        let output = polylogue_testkit::die_with_parent(
+        let output = polylogue_sandbox::die_with_parent(
             Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

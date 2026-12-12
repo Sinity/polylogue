@@ -147,7 +147,7 @@ fn open_releases_encoded_preparations_after_process_death() {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         // The child parks until it is killed; it dies with this test's
         // thread if the test ends first.
-        polylogue_testkit::die_with_parent(&mut command)
+        polylogue_sandbox::die_with_parent(&mut command)
             .args([
                 "--exact",
                 "writer::capture::tests::encoded_preparation_crash_child",
@@ -417,7 +417,6 @@ fn replay_validation_does_not_walk_a_growing_current_revision_history() {
     );
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
     let dir = tempfile::tempdir().unwrap();

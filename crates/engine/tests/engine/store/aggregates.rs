@@ -4,7 +4,7 @@
 //! unknown, and `pending_<field>` counts the sessions whose summary is not
 //! computed yet.
 
-use crate::rows;
+use super::rows;
 use polylogue_testkit::{Morrow, MorrowSet};
 use serde_json::json;
 

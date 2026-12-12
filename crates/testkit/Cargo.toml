@@ -1,31 +1,21 @@
 [package]
 name = "polylogue-testkit"
-description = "Test archives built through the real import path, and the sandbox every spawned daemon runs in"
+description = "Test archives built through the real import path"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-default = ["archives"]
-# Test archives built through the engine and the store. xtask turns it off:
-# it starts daemons in the sandbox and builds no archive itself.
-archives = ["dep:polylogue-engine", "dep:polylogue-model", "dep:polylogue-sources", "dep:polylogue-store", "dep:serde_json"]
-
-# Tests depend on the testkit, so it enables the test support of what it
-# builds on; a test that selects one package then builds these packages as
-# the workspace's test build does, and xtask's build shares those units.
+# Tests build the same archive fixtures and enable the same test support
+# whether selected alone or as part of the workspace.
 [dependencies]
-polylogue-engine = { workspace = true, features = ["faults", "fixture"], optional = true }
-polylogue-model = { workspace = true, features = ["fixture"], optional = true }
-polylogue-sources = { workspace = true, optional = true }
-polylogue-store = { workspace = true, features = ["faults", "fixture"], optional = true }
-serde_json = { workspace = true, optional = true }
+polylogue-engine = { workspace = true, features = ["faults", "fixture"] }
+polylogue-model = { workspace = true, features = ["fixture"] }
+polylogue-sources.workspace = true
+polylogue-store = { workspace = true, features = ["faults", "fixture"] }
+serde_json.workspace = true
 tempfile.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
 
 [lints]
 workspace = true

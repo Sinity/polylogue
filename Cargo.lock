@@ -2057,6 +2057,7 @@ dependencies = [
  "polylogue-query",
  "polylogue-reading",
  "polylogue-render",
+ "polylogue-sandbox",
  "polylogue-sources",
  "polylogue-store",
  "polylogue-testkit",
@@ -2107,6 +2108,8 @@ dependencies = [
  "mimalloc",
  "notify",
  "polylogue-model",
+ "polylogue-query",
+ "polylogue-sandbox",
  "polylogue-sources",
  "polylogue-store",
  "polylogue-testkit",
@@ -2214,6 +2217,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "polylogue-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "workspace-hack",
+]
+
+[[package]]
 name = "polylogue-sources"
 version = "0.1.0"
 dependencies = [
@@ -2250,11 +2262,10 @@ dependencies = [
  "hex",
  "jiff",
  "libc",
- "polylogue-engine",
  "polylogue-model",
  "polylogue-query",
+ "polylogue-sandbox",
  "polylogue-sources",
- "polylogue-testkit",
  "proptest",
  "query-language",
  "quick_cache",
@@ -2277,7 +2288,6 @@ dependencies = [
 name = "polylogue-testkit"
 version = "0.1.0"
 dependencies = [
- "libc",
  "polylogue-engine",
  "polylogue-model",
  "polylogue-sources",
@@ -4262,7 +4272,7 @@ dependencies = [
  "devkit",
  "libc",
  "notify",
- "polylogue-testkit",
+ "polylogue-sandbox",
  "serde_json",
  "tempfile",
  "workspace-hack",

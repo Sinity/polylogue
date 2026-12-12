@@ -12,7 +12,7 @@ pub struct Blobs {
     root: PathBuf,
     catalog: PathBuf,
     connection: Mutex<Option<Connection>>,
-    #[cfg(feature = "fixture")]
+    #[cfg(any(test, feature = "fixture"))]
     bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -31,23 +31,23 @@ impl Blobs {
             root,
             catalog,
             connection: Mutex::new(None),
-            #[cfg(feature = "fixture")]
+            #[cfg(any(test, feature = "fixture"))]
             bytes_read: Default::default(),
         }
     }
 
     /// Decoded segment bytes delivered by this catalog's readers in a fixture.
-    #[cfg(feature = "fixture")]
+    #[cfg(any(test, feature = "fixture"))]
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn count_bytes(&self, reader: hashed_blobs::BlobReader) -> super::BlobReader {
-        #[cfg(feature = "fixture")]
+        #[cfg(any(test, feature = "fixture"))]
         {
             super::BlobReader::new(reader, self.bytes_read.clone())
         }
-        #[cfg(not(feature = "fixture"))]
+        #[cfg(not(any(test, feature = "fixture")))]
         {
             reader
         }

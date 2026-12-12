@@ -2,7 +2,7 @@
 //! history, kept results, measures, `why` explanations and the answer
 //! document, over the small archives of
 //! `polylogue_store::fixture::query_archives`. What query texts mean is
-//! tested in the store (`crates/store/tests/store/language`).
+//! tested in `crates/engine/tests/engine/store/language`.
 
 use super::*;
 use polylogue_model::{Block, LinkKind, Message, Role, Session, SessionKind, ToolAction};

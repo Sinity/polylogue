@@ -1,7 +1,7 @@
 /// Every subprocess receives a synthetic deployment and a small explicit
 /// environment, including indirect children such as the Python client.
 pub(crate) struct Fixture {
-    sandbox: polylogue_testkit::Sandbox,
+    sandbox: polylogue_sandbox::Sandbox,
     archive: std::path::PathBuf,
     /// `XDG_RUNTIME_DIR` for every process, in place of the sandbox's.
     runtime: Option<std::path::PathBuf>,
@@ -62,7 +62,7 @@ impl Fixture {
         let root = config.parent().expect("fixture configuration has a parent");
         assert!(archive.is_absolute() && home.is_absolute() && config.is_absolute());
         Self {
-            sandbox: polylogue_testkit::Sandbox::with_home(root, home, config).unwrap(),
+            sandbox: polylogue_sandbox::Sandbox::with_home(root, home, config).unwrap(),
             archive: archive.into(),
             runtime: None,
             state: None,
@@ -94,7 +94,7 @@ impl Fixture {
     pub(crate) fn archive(&self) -> &std::path::Path {
         &self.archive
     }
-    pub(crate) fn sandbox(&self) -> &polylogue_testkit::Sandbox {
+    pub(crate) fn sandbox(&self) -> &polylogue_sandbox::Sandbox {
         &self.sandbox
     }
     /// Where the archive's daemon answers: `daemon.sock` in its runtime

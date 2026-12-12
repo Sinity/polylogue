@@ -2,7 +2,7 @@
 //! over Morrow, read the way the daemon reads it: the facet rows of the
 //! measured query, then the weights from the selected and global sessions.
 
-use crate::{program, session_list};
+use super::{program, session_list};
 use polylogue_store::measure::{Paging, Selection, facets};
 use polylogue_store::query::execute::{QueryPopulation, prepare_measure};
 use polylogue_testkit::{Morrow, MorrowSet};

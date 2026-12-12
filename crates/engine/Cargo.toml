@@ -39,12 +39,14 @@ faults = ["polylogue-store/faults"]
 fixture = []
 
 [dev-dependencies]
+polylogue-query = { workspace = true, features = ["fixture"] }
 uuid.workspace = true
 jiff.workspace = true
 mimalloc.workspace = true
 polylogue-store = { workspace = true, features = ["fixture"] }
 proptest.workspace = true
 shuttle.workspace = true
+polylogue-sandbox.workspace = true
 polylogue-testkit.workspace = true
 rusqlite.workspace = true
 

@@ -1,9 +1,9 @@
-//! Test-only fault injection. With the `faults` feature a test arms a point
-//! to fail, panic, stop the process or hold the thread; without it every
-//! check compiles to nothing, and no shipped build enables the feature.
+//! Store unit tests can arm a point to fail, panic, stop the process or
+//! hold the thread. The `faults` feature exposes the same support to other
+//! crates' tests. In shipped builds every check compiles to nothing.
 
 /// Points checked by the store, engine and application.
-#[cfg(feature = "faults")]
+#[cfg(any(test, feature = "faults"))]
 pub const DECLARED_POINTS: &[&str] = &[
     "assets.install",
     "bytes.rows",
@@ -83,7 +83,7 @@ pub enum Action {
     Record,
 }
 
-#[cfg(feature = "faults")]
+#[cfg(any(test, feature = "faults"))]
 mod armed {
     use super::Action;
     use polylogue_model::LockExt;
@@ -221,7 +221,7 @@ mod armed {
     }
 }
 
-#[cfg(feature = "faults")]
+#[cfg(any(test, feature = "faults"))]
 pub use armed::{arm, clear, held, recorded, release, wait_held, wait_held_within, wait_recorded};
 
 /// Reaching `point` for `subject` (a path, a table): fails, panics, stops the
@@ -229,7 +229,7 @@ pub use armed::{arm, clear, held, recorded, release, wait_held, wait_held_within
 /// once the test releases or continues it), otherwise nothing.
 #[inline]
 pub fn check(point: &str, subject: &str) -> crate::Result<()> {
-    #[cfg(feature = "faults")]
+    #[cfg(any(test, feature = "faults"))]
     {
         assert!(
             DECLARED_POINTS.contains(&point),
@@ -260,7 +260,7 @@ pub fn check(point: &str, subject: &str) -> crate::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "faults")]
+#[cfg(any(test, feature = "faults"))]
 #[allow(unsafe_code)]
 fn stop_process() {
     // SIGSTOP has no memory preconditions. The test parent owns this process

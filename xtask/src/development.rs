@@ -3,7 +3,7 @@
 mod watch;
 
 use devkit::process::{Process, development_lock};
-use polylogue_testkit::Sandbox;
+use polylogue_sandbox::Sandbox;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -266,7 +266,7 @@ fn start(sandbox: &Sandbox, binary: &Path) -> Result<(Process, PathBuf), String>
         .arg("daemon")
         .stdin(Stdio::null())
         .stderr(writer);
-    polylogue_testkit::die_with_parent(&mut command);
+    polylogue_sandbox::die_with_parent(&mut command);
     let mut daemon = Process::start(&mut command)?;
     // The daemon holds the only write end; its exit ends the lines below.
     drop(command);

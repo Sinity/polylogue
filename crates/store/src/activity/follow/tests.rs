@@ -184,7 +184,7 @@ fn failure_lines_carry_error_priority() {
         );
         return;
     }
-    let output = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+    let output = polylogue_sandbox::die_with_parent(&mut std::process::Command::new(
         std::env::current_exe().unwrap(),
     ))
     .args([

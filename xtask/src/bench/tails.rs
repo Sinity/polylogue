@@ -28,7 +28,7 @@ impl Drop for Daemon {
 struct Reader {
     binary: PathBuf,
     archive: PathBuf,
-    sandbox: polylogue_testkit::Sandbox,
+    sandbox: polylogue_sandbox::Sandbox,
 }
 
 impl Reader {
@@ -43,7 +43,7 @@ impl Reader {
 
     fn start(&self) -> Result<Daemon, String> {
         let mut daemon = Daemon(
-            polylogue_testkit::spawn_daemon(self.command().arg("daemon").stderr(Stdio::piped()))
+            polylogue_sandbox::spawn_daemon(self.command().arg("daemon").stderr(Stdio::piped()))
                 .map_err(|e| e.to_string())?,
         );
         let mut line = String::new();
@@ -197,7 +197,7 @@ pub(super) fn run(
     if scratch.exists() {
         fs::remove_dir_all(&scratch).map_err(|e| e.to_string())?;
     }
-    let sandbox = polylogue_testkit::Sandbox::new(&scratch).map_err(|e| e.to_string())?;
+    let sandbox = polylogue_sandbox::Sandbox::new(&scratch).map_err(|e| e.to_string())?;
     sandbox.create_directories().map_err(|e| e.to_string())?;
     let reader = Reader {
         binary,
