@@ -492,11 +492,15 @@ impl SessionReading {
         } else {
             0
         };
+        // The pager hashes each item's source, including opening lines. Cite the
+        // bound context message from the first page, even when the header names
+        // the session or root that selected it.
+        let continuation = bound.unwrap_or_else(|| accepted.clone());
         let mut lead = lay_out::lead_items(
             &composed,
             &runs,
             options,
-            &request.target,
+            &continuation.target,
             &read_session,
             inherited_messages,
             if options.annotations() {
@@ -529,7 +533,7 @@ impl SessionReading {
         }
         let omission = if let Some(omission) = omission {
             let item = ReadItem {
-                source: Source::record(&request.target),
+                source: Source::record(&continuation.target),
                 kind: ItemKind::Omission {
                     count: ValueState::known(omission.count),
                     unit: "message".into(),
@@ -566,7 +570,7 @@ impl SessionReading {
             .transpose()?
             .flatten();
         Ok(Self {
-            continuation: bound.unwrap_or_else(|| accepted.clone()),
+            continuation,
             request: accepted,
             layout,
             scope,

@@ -38,11 +38,23 @@ pub fn stopped_read<T>(
     text: Option<&str>,
     limit: &ReadLimit,
 ) -> Answer<T> {
+    let (failure, notes) = describe_stop(crate::protocol::store_failure(error), stage, text, limit);
+    let mut answer = Answer::error(failure);
+    answer.envelope.notes = notes;
+    answer
+}
+
+/// A failed step needs the same guidance without replacing the line's receipts.
+pub(crate) fn describe_stop(
+    mut failure: command_surface::Failure,
+    stage: &str,
+    text: Option<&str>,
+    limit: &ReadLimit,
+) -> (command_surface::Failure, Vec<String>) {
     let context = stage == "context";
     let stage = limit
         .stage()
         .map_or_else(|| stage.to_owned(), str::to_owned);
-    let mut failure = crate::protocol::store_failure(error);
     let query = (!context && matches!(stage.as_str(), "page" | "similarity"))
         .then(|| text.and_then(narrower))
         .flatten();
@@ -66,14 +78,7 @@ pub fn stopped_read<T>(
             .into_iter()
             .map(|(stage, spent)| format!("{stage} took {:.1} ms", spent.as_secs_f64() * 1000.0)),
     );
-    command_surface::Answer {
-        outcome: command_surface::Outcome::Error(failure),
-        envelope: command_surface::Envelope {
-            notes,
-            next: vec![],
-            ..Default::default()
-        },
-    }
+    (failure, notes)
 }
 
 /// The costliest statements a read record lists, and how much of each

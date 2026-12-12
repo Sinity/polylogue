@@ -160,6 +160,25 @@ fn read_after_a_write_times_out_and_the_line_keeps_the_write_result() {
             panic!("expected the read timeout: {:?}", read.outcome);
         };
         assert_eq!(error.code.as_deref(), Some(Code::DeadlineExceeded.as_str()));
+        assert_eq!(answer.exit_code(), 7);
+        assert_eq!(answer.failure(), Some(error));
+        let text = crate::cli::print::failure(&answer, false);
+        assert_eq!(
+            text.lines()
+                .find_map(|line| line.strip_prefix("polylogue: hint: ")),
+            Some("rerun with `--deadline none`, or narrow to one session")
+        );
+        if follow {
+            assert_eq!(
+                text.lines()
+                    .find_map(|line| line.strip_prefix("polylogue: complete without a deadline: ")),
+                Some(concat!(
+                    "polylogue --request-id note-before-follow --deadline none -- ",
+                    "session:claude-code:7f3a2c10-0001-4000-8000-000000000001 ",
+                    "note 'Check date parsing.' read --follow"
+                ))
+            );
+        }
         let reader = daemon.reads.reader().unwrap();
         let saved = reader.user_request(&write_id).unwrap().unwrap();
         let UserWrite::AssertQuery { annotation, .. } = saved.write else {

@@ -1230,15 +1230,26 @@ fn execute_steps(
                 StepOutcome::Done { reply, undo }
             }
             Err(failure) => {
-                // The line ends in the failure, and its answer still carries
-                // the reports of the steps that completed before it.
+                let error = if access == ToolAccess::Read
+                    && failure.code() == Code::DeadlineExceeded.as_str()
+                {
+                    let (error, notes) = crate::daemon::execution::describe_stop(
+                        failure.error,
+                        verb,
+                        call.query.borrow().as_deref(),
+                        call.limit,
+                    );
+                    envelope.notes.extend(notes);
+                    error
+                } else {
+                    failure.error
+                };
+                // Keep the same failure on the step and the line, beside earlier reports.
                 outcome = Outcome::ErrorAfter {
                     value: (),
-                    error: failure.error.clone(),
+                    error: error.clone(),
                 };
-                StepOutcome::Failed {
-                    error: failure.error,
-                }
+                StepOutcome::Failed { error }
             }
         };
         reports.push(StepReport {

@@ -220,9 +220,9 @@ fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
     let w = test_daemon::start("the walrus migration");
     let archive = HomePaths::of(&w.daemon.archive.root);
 
-    let status: serde_json::Value =
-        serde_json::from_str(&call(&archive, "status", args(json!({}))).unwrap()).unwrap();
-    assert_eq!(status["store"]["messages"], 1);
+    let status = structured_call_as(&archive, "status", args(json!({})), "status-check");
+    assert!(!status.is_error(), "{status:?}");
+    assert_eq!(status.value().unwrap()["store"]["messages"], 1);
 
     // Every option of `read` reaches the daemon.
     let text = call(
@@ -349,9 +349,17 @@ fn stdio_answers_initialize_tools_calls_and_errors() {
     assert_eq!(reply(json!(2))["result"]["tools"], json!(tools()));
     let result = &reply(json!(3))["result"];
     assert_eq!(result["isError"], false);
-    let status: Value =
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let status = &result["structuredContent"]["value"];
     assert_eq!(status["store"]["messages"], 1);
+    // The readable status also includes the fixture's missing source notice.
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let (rendered, notes) = text.split_once('\n').unwrap();
+    assert_eq!(&serde_json::from_str::<Value>(rendered).unwrap(), status);
+    assert_eq!(status["sources"]["drive_authorization_needed"], true);
+    assert!(
+        notes.contains("note: AI Studio through Drive is not authorized"),
+        "{notes}"
+    );
     assert_eq!(reply(json!(4))["result"]["isError"], true);
     assert_eq!(reply(json!(5))["error"]["code"], -32601);
     assert_eq!(reply(json!(6))["error"]["code"], -32602);

@@ -351,7 +351,7 @@ fn a_native_selection_note_is_readable_by_cli_after_daemon_restart() {
 
 /// Web chats driven as a person drives them: `send`, `answer`, `start --in`
 /// and `import PROVIDER` on the command line against a running daemon, and
-/// the popup's Allow through the shared operation.
+/// the popup's Deny through the shared operation.
 #[test]
 fn web_chat_acts_run_through_the_command_line_and_the_popup() {
     use serde_json::{Value, json};
@@ -389,7 +389,16 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
         "a turn the operator approves",
     ]);
     assert!(found(&held, "status", "awaiting_approval"), "{held}");
-    let allowed = json_of(&["session:chatgpt:conv-1", "answer", "allow"]);
+    let answer = ["--json", "session:chatgpt:conv-1", "answer", "allow"];
+    let unattended = environment.command().args(answer).output().unwrap();
+    assert!(!unattended.status.success(), "{unattended:?}");
+    let refusal: Value = serde_json::from_slice(&unattended.stdout).unwrap();
+    assert_eq!(refusal["error"]["code"], "refused", "{refusal}");
+
+    // The refused answer leaves the original turn available to the operator.
+    let approved = environment.operator_output(&answer);
+    assert!(approved.status.success(), "{approved:?}");
+    let allowed: Value = serde_json::from_slice(&approved.stdout).unwrap();
     assert!(found(&allowed, "status", "queued"), "{allowed}");
 
     let draft = json_of(&[

@@ -1206,7 +1206,7 @@ fn two_session_cli() -> (tempfile::TempDir, crate::Fixture, Daemon) {
 #[test]
 fn verb_alone_refused_off_terminal_with_lines() {
     let (_dir, env, _daemon) = two_session_cli();
-    let output = cli(&env, &["--json", "read"]);
+    let output = cli(&env, &["--json", "--request-id", "choose", "read"]);
     let answer: command_surface::Answer<serde_json::Value> =
         serde_json::from_slice(&output.stdout).unwrap();
     let failure = answer
@@ -1219,13 +1219,23 @@ fn verb_alone_refused_off_terminal_with_lines() {
     assert_eq!(
         candidates,
         [
+            "polylogue --request-id choose --json -- session:claude-code:s1 read",
+            "polylogue --request-id choose --json -- session:claude-code:s2 read",
             "polylogue SESSION read",
-            "polylogue latest read",
-            "polylogue session:claude-code:s1 read",
-            "polylogue session:claude-code:s2 read"
+            "polylogue latest read"
         ]
     );
-    let output = cli(&env, &["--json", "sessions | sort by id", "pick", "read"]);
+    let output = cli(
+        &env,
+        &[
+            "--json",
+            "--request-id",
+            "pick-row",
+            "sessions | sort by id",
+            "pick",
+            "read",
+        ],
+    );
     let answer: command_surface::Answer<serde_json::Value> =
         serde_json::from_slice(&output.stdout).unwrap();
     let failure = answer.failure().expect("a picker needs a terminal");
@@ -1233,9 +1243,16 @@ fn verb_alone_refused_off_terminal_with_lines() {
     assert_eq!(
         failure.candidates(),
         [
-            "polylogue session:claude-code:s1 read",
-            "polylogue session:claude-code:s2 read"
+            "polylogue --request-id pick-row --json -- session:claude-code:s1 read",
+            "polylogue --request-id pick-row --json -- session:claude-code:s2 read"
         ]
+    );
+    let proposed: Vec<_> = failure.candidates()[1].split_whitespace().skip(1).collect();
+    let read = cli(&env, &proposed);
+    assert!(read.status.success(), "{read:?}");
+    assert_eq!(
+        json(&read)["reply"]["resolved"]["first"][0],
+        "session:claude-code:s2"
     );
 }
 
