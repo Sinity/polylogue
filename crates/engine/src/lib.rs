@@ -238,13 +238,23 @@ pub struct Config {
 }
 
 impl Config {
+    // A worker can hold one parse chain and one client chain. The loop
+    // needs one extra reader, without a chain reservation.
+    const CHAIN_BYTES_PER_WORKER: u64 = 2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
+    const MIN_READER_BYTES: u64 = 3 * 1024;
+
     /// Apply one process budget while preserving smaller explicit working budgets.
     pub fn with_memory_budget(mut self, budget: polylogue_store::archive::MemoryBudget) -> Self {
         self.memory_budget = budget;
-        self.workers = self
-            .workers
-            .min(budget.worker_count(self.workers, self.workers));
         self.reader_memory_bytes = self.reader_memory_bytes.min(budget.readers());
+        let slots = self
+            .reader_memory_bytes
+            .saturating_sub(Self::MIN_READER_BYTES)
+            / (Self::CHAIN_BYTES_PER_WORKER + Self::MIN_READER_BYTES);
+        // Keep zero workers and an undersized single slot as explicit
+        // configuration errors in reader_memory_per_connection.
+        let slots = usize::try_from(slots).unwrap_or(usize::MAX).max(1);
+        self.workers = self.workers.min(budget.worker_count(slots, self.workers));
         self.bytes_in_flight = self.bytes_in_flight.min(budget.in_flight());
         self.chunk = self.chunk.min(16 << 20);
         self
@@ -266,10 +276,10 @@ impl Config {
         let workers = u64::try_from(self.workers).map_err(|_| overflow())?;
         let slots = workers.checked_add(1).ok_or_else(overflow)?;
         let chains = workers
-            .checked_mul(2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024)
+            .checked_mul(Self::CHAIN_BYTES_PER_WORKER)
             .ok_or_else(overflow)?;
         let bytes = self.reader_memory_bytes.saturating_sub(chains) / slots;
-        if bytes < 3 * 1024 {
+        if bytes < Self::MIN_READER_BYTES {
             return Err(polylogue_model::Reason::BadConfiguration {
                 problem: "the reader memory budget needs at least 3 KiB per connection".into(),
             }
