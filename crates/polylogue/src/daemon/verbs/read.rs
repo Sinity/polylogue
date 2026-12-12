@@ -118,6 +118,9 @@ const BYTES_PER_TOKEN: u64 = 3;
 
 /// The text a read selects.
 pub(crate) fn target(selection: &Selection) -> Result<String, Failure> {
+    if let Some([reference]) = selection.resolved.as_deref() {
+        return Ok(reference.selection_text());
+    }
     // The fixed empty population supplies membership; its question still
     // supplies the reading's unit and recorded query identity.
     if selection.resolved.as_ref().is_some_and(Vec::is_empty)

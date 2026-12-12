@@ -216,6 +216,76 @@ fn bare_result_matches_and_quoted_literal_ids_select_the_same_kept_population() 
 }
 
 #[test]
+fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
+    use crate::{test_answers, test_daemon::Call};
+    let d = test_daemon::start_with_sources_and_workers(
+        &"First original message with enough text to page. ".repeat(32),
+        &|home| {
+            std::fs::write(
+                home.join(".claude/projects/-p/s2.jsonl"),
+                polylogue_testkit::claude_user("u2", "s2", "Second original message"),
+            )
+            .unwrap();
+        },
+        1,
+        1,
+    );
+    let mut keep = save(
+        "kept#literal%23",
+        Some("kept-name"),
+        "messages | sort by id",
+    );
+    keep.arguments["all"] = json!(true);
+    let kept = report(keep.answer(&d.daemon)).saved_rows;
+    let read = |selection: &str, budget| {
+        Call::new(
+            "rows",
+            json!({"selection":selection,"steps":[{"verb":"read","view":"dialogue","budget":budget}]}),
+        )
+        .answer(&d.daemon)
+    };
+    let whole = test_answers::read(read(&kept.result, 4_000));
+    let items = serde_json::to_string(&whole.document.items).unwrap();
+    assert!(items.contains("First original message"), "{items}");
+    assert!(items.contains("Second original message"), "{items}");
+    let row = format!("{}#1", kept.result);
+    let one = test_answers::read(read(&row, 4_000));
+    let items = serde_json::to_string(&one.document.items).unwrap();
+    assert!(items.contains("Second original message"), "{items}");
+    assert!(!items.contains("First original message"), "{items}");
+    let listing = test_answers::ok(query(&d, &row));
+    assert_eq!(listing["references"], json!(["message:claude-code:u2"]));
+
+    let named = test_answers::read(read("result:kept-name", 1));
+    assert_eq!(named.snapshot.query, whole.snapshot.query);
+    let mut next = named.document.footer.next.unwrap().request;
+    assert_eq!(next.arguments["references"], json!([kept.result]));
+    next.arguments["steps"][0]["budget"] = json!(4_000);
+    let old_query = test_answers::read(read("result:kept-name | limit 2", 1));
+    let old_query_next = old_query.document.footer.next.unwrap().request;
+
+    report(
+        save(
+            "replacement",
+            Some("kept-name"),
+            "messages | sort by id desc | limit 1",
+        )
+        .answer(&d.daemon),
+    );
+    let current = test_answers::read(read("result:kept-name", 4_000));
+    assert_ne!(current.snapshot.query, whole.snapshot.query);
+    let stale = test_answers::refusal(Call::from_request(&old_query_next).answer(&d.daemon));
+    assert_eq!(stale.code.as_deref(), Some("stale_cursor"));
+    let resumed = test_answers::read(Call::from_request(&next).answer(&d.daemon));
+    assert_eq!(resumed.snapshot.query, whole.snapshot.query);
+    let items = serde_json::to_string(&resumed.document.items).unwrap();
+    assert!(items.contains("First original message"), "{items}");
+    assert!(items.contains("Second original message"), "{items}");
+    let previous = resumed.document.footer.previous.unwrap().request;
+    assert_eq!(previous.arguments["references"], json!([kept.result]));
+}
+
+#[test]
 fn accepting_caller_is_preserved_on_retry_and_another_actor_cannot_reuse_the_id() {
     use polylogue_model::{
         Author,

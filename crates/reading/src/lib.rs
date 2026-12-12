@@ -468,15 +468,8 @@ fn prepared<T>(
                 )?;
                 (ReadSelection::Fixed(&fixed), None)
             }
-            references => {
-                let direct;
-                let target = if let Some([reference]) = references {
-                    direct = reference.to_string();
-                    &direct
-                } else {
-                    &reading.target
-                };
-                query = reader.prepare_selection(target, &compile.options)?;
+            _ => {
+                query = reader.prepare_selection(&reading.target, &compile.options)?;
                 let similarity = query.ranking(reader, Some(compile.near))?;
                 (
                     ReadSelection::Query {
@@ -1193,6 +1186,39 @@ fn rows_page(
     mut footer: ReadFooter,
 ) -> Result<ReadPage, Error> {
     let key = cursor_seal(reader)?;
+    let query = match selected {
+        rows::Rows::Selection(selection) | rows::Rows::SavedQuery(selection, _) => {
+            selection.question()
+        }
+        rows::Rows::Object(..) => None,
+    };
+    let kept = query.and_then(|plan| match &plan.expanded_query().query().source {
+        query_language::ast::Source::Result { reference, .. } => Some((plan.query_id(), reference)),
+        _ => None,
+    });
+    // A named result may move. Ready calls for a direct address carry the
+    // immutable result ID accepted by this read, including the row ordinal.
+    let exact = match (kept, request.references.as_deref()) {
+        (Some((_, reference)), Some([polylogue_model::Reference::Result { row, .. }])) => {
+            let reference = polylogue_model::Reference::Result {
+                id: reference
+                    .strip_prefix("result:")
+                    .unwrap_or(reference)
+                    .to_owned(),
+                row: *row,
+            };
+            let mut exact = request.clone();
+            exact.target = reference.selection_text();
+            exact.references = Some(vec![reference]);
+            Some(exact)
+        }
+        _ => None,
+    };
+    let next_request = exact.as_ref().unwrap_or(request);
+    let digest = exact.as_ref().map_or_else(
+        || reading.digest.clone(),
+        |exact| options_digest(&(&reading.options, reading.format, &exact.references)),
+    );
     let target = if reading
         .references
         .as_ref()
@@ -1200,17 +1226,24 @@ fn rows_page(
     {
         &snapshot.query
     } else {
-        &reading.target
+        &next_request.target
+    };
+    let versions = if let Some((query_id, _)) = kept {
+        polylogue_model::BlobHash::of(
+            &serde_json::to_vec(&(versions, query_id)).map_err(Error::internal)?,
+        )
+    } else {
+        versions
     };
     let opened = request
         .cursor
         .as_deref()
         .map(|text| {
             let opened = PageCursor::open(text, &key).map_err(cursor_failure)?;
-            opened
-                .check(target, &reading.digest)
-                .map_err(cursor_failure)?;
-            if (matches!(selected, rows::Rows::Object(..)) || selected.history().is_some())
+            opened.check(target, &digest).map_err(cursor_failure)?;
+            if (kept.is_some()
+                || matches!(selected, rows::Rows::Object(..))
+                || selected.history().is_some())
                 && opened.rewritten(&versions)
             {
                 return Err(Error::stale_cursor(
@@ -1340,7 +1373,7 @@ fn rows_page(
         let cursor = PageCursor {
             session_read: None,
             target: target.clone(),
-            digest: reading.digest.clone(),
+            digest: digest.clone(),
             alternates: reading.alternates.clone(),
             versions,
             position: PagePosition::Record {
@@ -1350,8 +1383,13 @@ fn rows_page(
             },
             direction,
         };
-        next_call(services, request, cursor.seal(&key), deadline(operation))
-            .map_err(|e| PageError::Serialization(e.to_string()))
+        next_call(
+            services,
+            next_request,
+            cursor.seal(&key),
+            deadline(operation),
+        )
+        .map_err(|e| PageError::Serialization(e.to_string()))
     };
     let mut document = pager
         .finish_with(|position| {
