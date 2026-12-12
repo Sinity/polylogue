@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::bundle::ShownBlocks;
-use polylogue_model::read::EntryKind::{Call, Header, Other, Result as Output, Text};
+use polylogue_model::read::EntryKind::{Attachment, Call, Header, Other, Result as Output, Text};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 mod order;
 
@@ -364,6 +364,15 @@ fn sparse_unsigned_ordinals_are_not_renumbered_by_attachment_or_tool_reads() {
     assert_eq!(
         reader.tool_outcomes(&message.id).unwrap()[0].0 as u64,
         ordinals[1]
+    );
+    super::items::assert_entry_kinds(
+        &w,
+        "s",
+        &[
+            (None, Header),
+            (Some(ordinals[0]), Attachment),
+            (Some(ordinals[1]), Call),
+        ],
     );
 }
 

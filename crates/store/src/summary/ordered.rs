@@ -975,8 +975,7 @@ impl<'c> Rows<'c> {
     fn blocks(conn: &Connection, m: &mut MessageRow, layout: bool) -> Result<()> {
         static WITH_LAYOUT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
-                "SELECT b.pk, b.kind, b.text_id IS NOT NULL,
-                    coalesce(CAST(b.source_position AS INTEGER), b.position), {}
+                "SELECT b.pk, b.kind, b.text_id IS NOT NULL, b.position, b.source_position, {}
              FROM block b {} WHERE b.message_pk = ?1 ORDER BY b.position",
                 crate::ordered_blocks::COLUMNS,
                 crate::ordered_blocks::TEXT_JOIN,

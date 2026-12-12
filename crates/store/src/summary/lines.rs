@@ -46,7 +46,7 @@ pub(crate) use tests::{compute, computed_entries};
 /// Its key in `summary_state`.
 pub(crate) const NAME: &str = "transcript_lines";
 /// Bumped when the rules change; every session's lines are written again.
-pub(crate) const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 2;
 
 row! {
     /// A session's line counters and totals, stored as the `state` of its
@@ -611,21 +611,31 @@ impl MessageFields {
 }
 
 pub(super) struct BlockFields {
-    ordinal: i64,
+    ordinal: u64,
     piece: ContentPiece,
     text: Option<ContentRange>,
 }
 
 impl BlockFields {
     pub(super) fn read(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        let ordinal = match row.get::<_, Option<String>>(at + 1)? {
+            Some(source) => crate::encoding::source_ordinal(&source).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    at + 1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+            None => row.get(at)?,
+        };
         Ok(Self {
-            ordinal: row.get(at)?,
-            piece: ContentPiece::of(row, at + 1)?,
-            text: match row.get(at + 5)? {
+            ordinal,
+            piece: ContentPiece::of(row, at + 2)?,
+            text: match row.get(at + 6)? {
                 Some(group) => Some(ContentRange {
                     group,
-                    start: row.get(at + 6)?,
-                    length: row.get(at + 7)?,
+                    start: row.get(at + 7)?,
+                    length: row.get(at + 8)?,
                 }),
                 None => None,
             },
@@ -1365,7 +1375,7 @@ fn message_body(
             crate::encoding::restore_text(&mut body, reader.text(conn, text)?);
         }
         blocks.push(body);
-        ordinals.push(u64::try_from(block.ordinal).map_err(StoreError::stored_data)?);
+        ordinals.push(block.ordinal);
     }
     reader.release_large_group();
     let token = |n: Option<i64>| {
