@@ -93,6 +93,13 @@ fn known_inputs_choose_the_latest_usable_observation() {
         5,
     ));
     fixture.store_step(rollout(
+        &manual,
+        Change::Unchanged,
+        observed("m", "/synthetic/import-only", 302, Some((5, 6, 5, 7, 8))),
+        b"",
+        5,
+    ));
+    fixture.store_step(rollout(
         "watched",
         Change::Unchanged,
         observed("m", "/home/op/renamed.jsonl", 40, Some((9, 10, 20, 11, 12))),
@@ -162,6 +169,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
         ("watched".into(), Some(1), 20)
     );
     let all = reader.known_inputs("m").unwrap();
+    assert_eq!(all.len(), 3);
     let imported = all
         .iter()
         .find(|k| k.path == "/home/op/session.jsonl")
@@ -362,7 +370,13 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let known = reader.known_watched_inputs("m").unwrap();
-    assert_eq!(known.len(), 2);
+    assert_eq!(
+        known
+            .iter()
+            .map(|i| i.path_bytes.as_slice())
+            .collect::<Vec<_>>(),
+        [old.as_slice(), new.as_slice()]
+    );
     let appended = crate::FileFacts {
         device: 1,
         inode: 2,
@@ -377,6 +391,83 @@ fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
         assert_eq!(
             reader.known_watched_input_at("m", path).unwrap().as_ref(),
             Some(input)
+        );
+    }
+}
+
+#[test]
+fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
+    let fixture = WriterArchive::new();
+    let alias = "/synthetic/archived/rollout.jsonl.zst";
+    let live = "/synthetic/sessions/rollout.jsonl";
+    fixture.store_step(rollout(
+        "rollout",
+        Change::First,
+        observed("m", live, 6, Some((1, 2, 3, 10, 11))),
+        b"one",
+        3,
+    ));
+    fixture.store_step(rollout(
+        "rollout",
+        Change::Unchanged,
+        observed("m", alias, 5, Some((1, 3, 31, 12, 13))),
+        b"",
+        3,
+    ));
+    fixture.store_step(rollout(
+        "rollout",
+        Change::Rewritten,
+        observed("m", live, 4, Some((1, 4, 6, 14, 15))),
+        b"second",
+        6,
+    ));
+    {
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let positions = reader.known_watched_inputs("m").unwrap();
+        assert_eq!(positions.len(), 2);
+        for position in &positions {
+            assert_eq!((position.chain, position.stored), (Some(2), 6));
+            assert_eq!(
+                reader
+                    .known_watched_input_at("m", &position.path_bytes)
+                    .unwrap()
+                    .as_ref(),
+                Some(position)
+            );
+        }
+        assert_eq!(positions[0].path, alias);
+        assert_eq!(positions[0].facts.unwrap().inode, 3);
+        assert_eq!(positions[0].facts.unwrap().mtime_ns, 12);
+        assert_eq!(positions[0].facts.unwrap().size, 31);
+        assert_eq!(positions[1].path, live);
+        assert_eq!(positions[1].facts.unwrap().inode, 4);
+        assert_eq!(positions[1].facts.unwrap().size, 6);
+    }
+    // A revision may advance without recording either file time.
+    fixture.store_step(rollout(
+        "rollout",
+        Change::Appended { from: 6 },
+        None,
+        b"!",
+        7,
+    ));
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let positions = reader.known_watched_inputs("m").unwrap();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].path, alias);
+    assert_eq!(positions[0].facts.unwrap().size, 31);
+    assert_eq!(positions[1].path, live);
+    assert_eq!(positions[1].facts, None);
+    for position in &positions {
+        assert_eq!((position.chain, position.stored), (Some(2), 7));
+        assert_eq!(
+            reader
+                .known_watched_input_at("m", &position.path_bytes)
+                .unwrap()
+                .as_ref(),
+            Some(position)
         );
     }
 }
