@@ -15,6 +15,8 @@ use polylogue_model::{Reason, Reference};
 use polylogue_reading::{Error, ReadRequest, operation::Context};
 use std::sync::Arc;
 
+pub(crate) mod views;
+
 pub(crate) struct Read;
 impl Verb for Read {
     type Step = ReadStep;
