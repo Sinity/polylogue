@@ -285,6 +285,130 @@ fn a_grouped_row_count_reads_the_selected_relation_once() {
     );
 }
 
+#[test]
+fn counts_by_tool_skip_unmarked_message_pages() {
+    let session = "claude-code:batch";
+    // The production metadata makes each message occupy its own page.
+    let messages = (0..128)
+        .map(|i| {
+            let id = format!("claude-code:call-{i}");
+            let mut message = message_in(
+                session,
+                &id,
+                Role::Assistant,
+                i,
+                vec![shell_block(&id, "date")],
+            );
+            message.production.phase = Some("x".repeat(2048));
+            message
+        })
+        .collect();
+    let fixture = written(vec![(session_of(session), messages)]);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let program = c("tool_calls | group by tool | count");
+    reader.take_page_reads().unwrap();
+    let mut answer = reader.query_rows(&program).unwrap();
+    let pages = reader.take_page_reads().unwrap();
+    for row in &mut answer {
+        crate::query::execute::present(&program, row).unwrap();
+    }
+    assert_eq!(answer, [json!({"tool":"Bash","count":128})]);
+    assert!(pages < 64, "read {pages} pages for 128 unmarked calls");
+}
+
+#[test]
+fn call_counts_keep_visible_messages_unnamed_tools_and_script_children() {
+    use crate::fixture::writer::event;
+    use polylogue_model::ToolAction;
+
+    let mut fixture = WriterArchive::new();
+    let branch = "claude-code:branch";
+    let script = "claude-code:script";
+    let hidden = "claude-code:hidden";
+    let call = |session, id, blocks| message_in(session, id, Role::Assistant, 1000, blocks);
+    let mut wrapper = shell_block("wrapper", "run");
+    let mut child = shell_block("child", "echo ok");
+    let mut unnamed = shell_block("unnamed", "echo more");
+    if let Block::ToolCall { action, .. } = &mut wrapper {
+        *action = ToolAction::Code;
+    }
+    if let Block::ToolCall { run_by_script, .. } = &mut child {
+        *run_by_script = true;
+    }
+    if let Block::ToolCall { tool, .. } = &mut unnamed {
+        *tool = None;
+    }
+    fixture.write_sessions_with_events([
+        (
+            session_of(branch),
+            vec![
+                call(branch, "claude-code:on", vec![shell_block("on", "date")]),
+                call(
+                    branch,
+                    "claude-code:off",
+                    vec![shell_block("a", "ls"), shell_block("b", "pwd")],
+                ),
+            ],
+            vec![event(branch, "active_leaf", 2000, Some("claude-code:on"))],
+        ),
+        (
+            session_of(script),
+            vec![call(
+                script,
+                "claude-code:run",
+                vec![wrapper, child, unnamed],
+            )],
+            vec![],
+        ),
+        (
+            session_of(hidden),
+            vec![call(
+                hidden,
+                "claude-code:secret",
+                vec![shell_block("private", "date")],
+            )],
+            vec![],
+        ),
+    ]);
+    fixture.note("hidden", None, None, "session:claude-code:hidden");
+    let shown = [
+        json!({"tool":"Bash", "count":2}),
+        json!({"tool":null, "count":1}),
+    ];
+    for query in [
+        "tool_calls | group by tool | count",
+        "tool_calls | sort by at desc | fields tool | group by tool | agg count()",
+        "tool_calls where tool:* | group by tool | count",
+    ] {
+        assert_eq!(rows(&fixture, query), shown, "{query}");
+    }
+    assert_eq!(rows(&fixture, "tool_calls | count"), [json!({"count":3})]);
+    assert_eq!(
+        rows(&fixture, "tool_calls where action:* | count"),
+        [json!({"count":4})]
+    );
+    assert_eq!(
+        rows(&fixture, "tool_calls where hidden:* | count"),
+        [json!({"count":4})]
+    );
+    assert_eq!(
+        rows(&fixture, "tool_calls | limit 1 | count"),
+        [json!({"count":1})]
+    );
+
+    // A duplicate can appear before summaries have caught up. The message
+    // marks in the reader's snapshot decide visibility immediately.
+    fixture.writer.stop();
+    let writer = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
+    writer
+        .execute_batch(
+            "UPDATE message SET duplicate_of='claude-code:run' WHERE id='claude-code:on'",
+        )
+        .unwrap();
+    assert_eq!(rows(&fixture, "tool_calls | count"), [json!({"count":2})]);
+}
+
 /// A count of failed calls narrowed by session conditions reads the tool
 /// failures summary for current sessions and the calls of pending ones, in
 /// every spelling, and answers what the calls themselves answer.
