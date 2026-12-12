@@ -366,7 +366,14 @@ impl Reader<'_> {
             }
         };
         if matches!(access, Access::Once | Access::Page(Paging::Responses)) {
-            scope.members = Members::Query(&sql, &program.params);
+            // The compiler shares one binding vector across membership,
+            // ranking and projection. Only the slots named by this statement
+            // belong before the measure's own time and origin parameters.
+            let n = conn
+                .prepare(&sql)
+                .map_err(StoreError::from)?
+                .parameter_count();
+            scope.members = Members::Query(&sql, &program.params[..n]);
             return run(&scope);
         }
         let params = crate::selection::values(&program.params);

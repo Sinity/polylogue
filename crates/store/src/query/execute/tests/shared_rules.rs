@@ -259,8 +259,9 @@ fn path_under_agrees_in_every_read() {
             .map(|root| serde_json::json!({"repo_root":root}))
     );
     use crate::measure::{Access, Grain, Page, Paging};
-    let program =
-        crate::query::compile("sessions | measure facets:repositories", &options()).unwrap();
+    let mut opts = options();
+    opts.fields.clear();
+    let program = crate::query::compile("sessions | measure facets:repositories", &opts).unwrap();
     let page = Page::default();
     let counts: Vec<(String, i64)> = r
         .with_measure(
