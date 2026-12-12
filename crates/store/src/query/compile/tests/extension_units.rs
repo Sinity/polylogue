@@ -54,13 +54,29 @@ fn claim_job(by: &str) -> UserWrite {
     }
 }
 
-fn report_job(job: &str, by: &str, kind: &str, position: &str, captured: u64) -> UserWrite {
+fn claim_generation(f: &WriterArchive, id: &str) -> String {
+    f.reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .current_import_job(id)
+        .unwrap()
+        .unwrap()
+        .events
+        .pop()
+        .unwrap()
+        .request
+}
+
+fn report_job(job: &str, by: &str, kind: &str, generation: &str, captured: u64) -> UserWrite {
     UserWrite::ImportJobReport {
         job: job.into(),
         by: by.into(),
         report: ImportJobReport {
             kind: kind.into(),
-            position: Some(position.into()),
+            generation: generation.into(),
+            scope: None,
+            historical_position: None,
             counts: ImportJobCounts {
                 listed: captured + 2,
                 captured,
@@ -78,10 +94,17 @@ fn import_jobs_unit_lists_provider_imports() {
     // Finished.
     at(&mut f, 950_000, job("job-finished", "chatgpt"));
     at(&mut f, 940_000, claim_job("ext-1"));
+    let finished = claim_generation(&f, "job-finished");
+    // The later commit wins even if the wall clock moves backwards.
+    at(
+        &mut f,
+        920_000,
+        report_job("job-finished", "ext-1", "verified", &finished, 0),
+    );
     at(
         &mut f,
         930_000,
-        report_job("job-finished", "ext-1", "finished", "3:0", 40),
+        report_job("job-finished", "ext-1", "finished", &finished, 40),
     );
     // Claimed long ago and quiet since: the claim has expired.
     at(&mut f, 900_000, job("job-quiet", "claude-ai"));
@@ -89,16 +112,17 @@ fn import_jobs_unit_lists_provider_imports() {
     // Claimed and renewed by reports within each claim's lifetime.
     at(&mut f, 750_000, job("job-running", "grok"));
     at(&mut f, 700_000, claim_job("ext-3"));
-    for (before, position) in [
-        (560_000, "0:10"),
-        (400_000, "0:20"),
-        (240_000, "0:24"),
-        (80_000, "0:28"),
-    ] {
+    let running = claim_generation(&f, "job-running");
+    at(
+        &mut f,
+        690_000,
+        report_job("job-running", "ext-3", "verified", &running, 0),
+    );
+    for before in [560_000, 400_000, 240_000, 80_000] {
         at(
             &mut f,
             before,
-            report_job("job-running", "ext-3", "progress", position, 26),
+            report_job("job-running", "ext-3", "progress", &running, 26),
         );
     }
     let columns = [
@@ -107,7 +131,6 @@ fn import_jobs_unit_lists_provider_imports() {
         "state",
         "listed",
         "captured",
-        "position",
         "claimed_by",
     ];
     assert_eq!(
@@ -119,7 +142,6 @@ fn import_jobs_unit_lists_provider_imports() {
                 json!("running"),
                 json!(28),
                 json!(26),
-                json!("0:28"),
                 json!("ext-3")
             ],
             vec![
@@ -128,7 +150,6 @@ fn import_jobs_unit_lists_provider_imports() {
                 json!("waiting"),
                 json!(0),
                 json!(0),
-                Value::Null,
                 Value::Null
             ],
             vec![
@@ -137,7 +158,6 @@ fn import_jobs_unit_lists_provider_imports() {
                 json!("finished"),
                 json!(42),
                 json!(40),
-                json!("3:0"),
                 Value::Null
             ],
         ]

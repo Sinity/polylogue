@@ -448,14 +448,40 @@ pub struct ImportJobCounts {
     pub failed: u64,
 }
 
-/// What the extension instance holding a job reports.
+/// Only the browser holding a new claim receives its generation and the
+/// result of the first accepted listing. A profile is not a provider identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ImportClaim {
+    pub generation: String,
+    pub binding: ImportBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportBinding {
+    Unbound,
+    Provider {
+        scope: String,
+    },
+    Local {
+        by: String,
+    },
+    /// Work predating scope evidence cannot be attributed retrospectively.
+    Unknown,
+}
+
+/// An authored report. Preserve accepted request hashes, including any
+/// historical cursor. Live requests must name a generation and omit it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImportJobReport {
-    /// `progress`, `paused`, `finished`, `incomplete` or `failed`.
+    /// `verified`, `progress`, `paused`, `finished`, `incomplete` or `failed`.
     pub kind: String,
-    /// Where in the provider's conversation list to continue.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<String>,
+    pub scope: Option<String>,
+    #[serde(rename = "position", default, skip_serializing_if = "Option::is_none")]
+    pub historical_position: Option<String>,
     pub counts: ImportJobCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -697,7 +723,7 @@ impl ImportJobStatus {
 /// each report leaves; `progress` renews the claim.
 pub fn import_job_report_status(kind: &str) -> Option<ImportJobStatus> {
     Some(match kind {
-        "progress" => ImportJobStatus::Running,
+        "verified" | "progress" => ImportJobStatus::Running,
         "paused" => ImportJobStatus::Paused,
         "finished" => ImportJobStatus::Finished,
         "incomplete" => ImportJobStatus::Incomplete,
@@ -723,11 +749,11 @@ impl ImportJob {
         import_job_status(&self.events, now)
     }
 
-    /// The totals and position reported together in the latest event.
-    pub fn progress(&self) -> (ImportJobCounts, Option<&str>) {
+    /// The totals in the latest event.
+    pub fn progress(&self) -> ImportJobCounts {
         self.events
             .last()
-            .map(|event| (event.counts, event.position.as_deref()))
+            .map(|event| event.counts)
             .unwrap_or_default()
     }
 }
@@ -737,7 +763,7 @@ impl ImportJob {
 pub fn import_job_status(events: &[ImportJobEvent], now: i64) -> (ImportJobStatus, Option<&str>) {
     for event in events.iter().rev() {
         match event.kind.as_str() {
-            "claimed" | "progress" => {
+            "claimed" | "verified" | "progress" => {
                 let holder = event
                     .by
                     .as_deref()

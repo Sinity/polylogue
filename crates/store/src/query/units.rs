@@ -543,8 +543,9 @@ fn current_alternate(a: &Aliases) -> String {
 /// over its events in order. A job always has its `started` event.
 pub(crate) fn import_job_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
-         FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)"
+        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {order}) \
+         FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)",
+        order = crate::chat_actions::event_order!("{r}.execution", "{r}_ev", ""),
     ));
     if part == "state" {
         format!("coalesce({fold},'waiting')")
@@ -583,8 +584,7 @@ pub(crate) fn chat_action_state(a: &Aliases, now: i64) -> String {
 pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
     chat_action_part(a, now, "claimed_by")
 }
-pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
-pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
+
 /// The files a chat action sends, in the order the extension sends them.
 pub(crate) const CHAT_ACTION_ATTACHMENTS: &str = "(SELECT json_group_array(json_object('name',{r}_at.name,'media_type',{r}_at.media_type,'size',{r}_at.size)) FROM (SELECT name,media_type,size FROM authored.chat_action_attachment WHERE action={r}.id ORDER BY id) {r}_at)";
 pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
@@ -606,11 +606,15 @@ macro_rules! import_job_count {
         concat!(
             "(SELECT {r}_ev.",
             $column,
-            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)"
+            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY ",
+            crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
+            " LIMIT 1)"
         )
     };
 }
 pub(crate) use import_job_count;
+pub(crate) const IMPORT_JOB_UPDATED: &str =
+    concat!("coalesce(", import_job_count!("at"), ",{r}.created_at)");
 
 /// One row per turn: along the active path (or file
 /// order when it is unknown), a turn starts at a human prompt that does not

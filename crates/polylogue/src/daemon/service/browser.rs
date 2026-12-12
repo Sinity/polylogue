@@ -122,11 +122,16 @@ fn import_job_then_view(
     invocation: &Invocation,
     write: UserWrite,
 ) -> Answer<protocol::ImportJobAnswer> {
-    let outcome = match apply(d, invocation, write, None) {
+    let generation =
+        matches!(write, UserWrite::ImportJobClaim { .. }).then(user_writes::new_request_id);
+    let outcome = match apply(d, invocation, write, generation.as_deref()) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ImportJobAnswer::Current(
-                protocol::ImportJobCurrent { job: None },
+                protocol::ImportJobCurrent {
+                    job: None,
+                    claim: None,
+                },
             ));
         }
         Err(failure) => return failure.answer(),
@@ -135,10 +140,18 @@ fn import_job_then_view(
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
     };
+    let claim = match generation
+        .map(|id| reader.import_claim(&outcome.id, &id))
+        .transpose()
+    {
+        Ok(claim) => claim,
+        Err(e) => return refused(&e).answer(),
+    };
     match reader.current_import_job(&outcome.id) {
         Ok(Some(job)) => Answer::ok(protocol::ImportJobAnswer::Current(
             protocol::ImportJobCurrent {
                 job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
+                claim,
             },
         )),
         Ok(None) => browser_refusal(actions::ChatActionRefusal(
@@ -290,6 +303,7 @@ fn import_job_answer(
 ) -> protocol::ImportJobAnswer {
     protocol::ImportJobAnswer::Current(protocol::ImportJobCurrent {
         job: Some(Box::new(import_job::view(job, now))),
+        claim: None,
     })
 }
 
@@ -449,7 +463,14 @@ browser!(
             UserWrite::ImportJobReport {
                 job: a.id,
                 by: a.by,
-                report: a.report,
+                report: polylogue_model::user::ImportJobReport {
+                    generation: a.report.generation,
+                    kind: a.report.kind,
+                    scope: a.report.scope,
+                    counts: a.report.counts,
+                    detail: a.report.detail,
+                    historical_position: None,
+                },
             },
         )
     }

@@ -77,7 +77,18 @@ pub struct ImportJobReport {
     /// The extension instance holding the job's claim
     pub by: String,
     /// Its progress or outcome
-    pub report: polylogue_model::user::ImportJobReport,
+    pub report: ImportReport,
+}
+
+/// A report from the current claim. Traversal stays in the browser.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportReport {
+    pub generation: String,
+    pub kind: String,
+    pub scope: Option<String>,
+    pub counts: polylogue_model::user::ImportJobCounts,
+    pub detail: Option<String>,
 }
 
 /// Asks what the archive holds of some of a web chat's conversations (the
@@ -131,6 +142,9 @@ pub enum ChatAnswer {
 #[serde(deny_unknown_fields)]
 pub struct ImportJobCurrent {
     pub job: Option<Box<JobSummary>>,
+    /// Only returned to the extension taking this claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim: Option<polylogue_model::user::ImportClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

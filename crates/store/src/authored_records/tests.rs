@@ -50,12 +50,14 @@ fn authored_rows(conn: &Connection) -> Vec<(String, Vec<String>)> {
 fn accepted() -> Vec<PreparedRequest> {
     use polylogue_model::user::{Delivery, ImportJobCounts, ImportJobReport, NewImportJob};
     let mut conn = test_db::archive();
-    let report = |captured: u64, position: &str| UserWrite::ImportJobReport {
+    let report = |captured: u64, kind: &str| UserWrite::ImportJobReport {
         job: "job".into(),
         by: "extension".into(),
         report: ImportJobReport {
-            kind: "progress".into(),
-            position: Some(position.into()),
+            kind: kind.into(),
+            generation: "request-02".into(),
+            scope: Some("workspace-a".into()),
+            historical_position: None,
             counts: ImportJobCounts {
                 listed: 10,
                 captured,
@@ -75,8 +77,8 @@ fn accepted() -> Vec<PreparedRequest> {
             by: "extension".into(),
             deferred: Vec::new(),
         },
-        report(3, "page-1"),
-        report(7, "page-2"),
+        report(3, "verified"),
+        report(7, "progress"),
         UserWrite::Deliver(Delivery {
             recipient_kind: "session".into(),
             recipient_id: Some("claude-code:recipient".into()),
@@ -190,4 +192,28 @@ fn same_id_with_other_content_is_a_reported_conflict() {
     drop(tx);
     let tx = conn.transaction().unwrap();
     assert!(restore(&tx, &records[0], 3).unwrap().repeat);
+}
+
+#[test]
+fn historical_import_receipt_preserves_the_original_request_and_cursor() {
+    let mut records = accepted();
+    let old = &mut records[3];
+    let mut json = serde_json::to_value(&old.request).unwrap();
+    let report = &mut json["write"]["report"];
+    report.as_object_mut().unwrap().remove("generation");
+    report.as_object_mut().unwrap().remove("scope");
+    report["position"] = "0:28".into();
+    old.request = serde_json::from_value(json.clone()).unwrap();
+    let change = &mut old.effect.import_jobs[0];
+    change.job.events.last_mut().unwrap().position = Some("0:28".into());
+    change.added_events[0].position = Some("0:28".into());
+    let conn = restored(&[old]);
+    let receipt = stored_request(&conn, &old.request.id).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(receipt.request).unwrap(), json);
+    assert_eq!(
+        receipt.effect.import_jobs[0].added_events[0]
+            .position
+            .as_deref(),
+        Some("0:28")
+    );
 }

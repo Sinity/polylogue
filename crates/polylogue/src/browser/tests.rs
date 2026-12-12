@@ -442,12 +442,24 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     };
     let job = claim("ext-1");
     assert_eq!(job["job"]["id"], id.as_str());
-    assert_eq!(job["job"]["position"], Value::Null);
+    let first = &job["claim"]["generation"];
+    assert!(first.is_string());
+    assert_eq!(job["claim"]["binding"]["kind"], "unbound");
+    let verified = |generation: &Value, scope: &str| {
+        json!({
+            "generation": generation, "kind": "verified", "scope": scope,
+            "counts": {"listed": 28, "captured": 0, "unchanged": 0, "failed": 0}
+        })
+    };
+    assert_eq!(
+        import_job_report(&host, &id, "ext-1", verified(first, "workspace-a")).status,
+        200
+    );
 
     // The extension captures what the provider listed and reports.
     let bytes = capture("listed-1", "an older conversation");
     assert_eq!(store_capture(&host, &bytes).status, 200);
-    let progress = json!({"kind": "progress", "position": "0:28",
+    let progress = json!({"kind": "progress", "generation": first, "scope": "workspace-a",
         "counts": {"listed": 28, "captured": 1, "unchanged": 27, "failed": 0}});
     assert_eq!(
         import_job_report(&host, &id, "ext-1", progress.clone()).status,
@@ -455,24 +467,45 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     );
     assert_eq!(import_job_report(&host, &id, "ext-2", progress).status, 409);
 
-    // A restarted extension instance claims its job again and continues
-    // from the reported position.
+    // A restarted worker must verify even if it has all the listed IDs.
     let job = claim("ext-1");
     assert_eq!(job["job"]["id"], id.as_str());
-    assert_eq!(job["job"]["position"], "0:28");
+    assert!(job["job"].get("position").is_none());
+    assert_eq!(
+        job["claim"]["binding"],
+        json!({"kind":"provider","scope":"workspace-a"})
+    );
+    let next = &job["claim"]["generation"];
+    assert_ne!(next, first);
     assert_eq!(job["job"]["captured"], 1);
     // Another instance has nothing to take.
     assert_eq!(claim("ext-2")["job"], Value::Null);
 
-    let finished = json!({"kind": "finished", "position": "3:0",
+    let finished = json!({"kind": "finished", "generation": next, "scope": "workspace-a",
         "counts": {"listed": 40, "captured": 2, "unchanged": 38, "failed": 0}});
+    assert_eq!(
+        import_job_report(&host, &id, "ext-1", verified(first, "workspace-a")).status,
+        409
+    );
+    assert_eq!(
+        import_job_report(&host, &id, "ext-1", verified(next, "workspace-b")).status,
+        409
+    );
+    assert_eq!(
+        import_job_report(&host, &id, "ext-1", finished.clone()).status,
+        409
+    );
+    assert_eq!(
+        import_job_report(&host, &id, "ext-1", verified(next, "workspace-a")).status,
+        200
+    );
     let done = import_job_report(&host, &id, "ext-1", finished);
     assert_eq!(done.json()["job"]["status"], "finished");
     let listed = call(&host, "rows", json!({"selection":"import_jobs"})).json();
     assert_eq!(listed["reply"]["rows"][0]["id"], id.as_str());
     assert_eq!(listed["reply"]["rows"][0]["state"], "finished");
     assert_eq!(listed["reply"]["rows"][0]["listed"], 40);
-    assert_eq!(listed["reply"]["rows"][0]["position"], "3:0");
+    assert!(listed["reply"]["rows"][0].get("position").is_none());
     assert_eq!(listed["reply"]["rows"][0]["claimed_by"], Value::Null);
     // The conversation it captured is archived like any other capture.
     until(

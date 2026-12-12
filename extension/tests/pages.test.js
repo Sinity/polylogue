@@ -88,6 +88,19 @@ describe("the ChatGPT page script", () => {
     expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-1", temporary: true });
   });
 
+  it("observes a fresh workspace even on consecutive empty lists", async () => {
+    let account = "workspace-a";
+    const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
+      routes: {
+        [chatgptSession[0]]: () => [200, { accessToken: "token", account: { id: account } }],
+        "https://chatgpt.com/backend-api/conversations?": [200, { items: [] }],
+      },
+    });
+    expect((await window.polylogueProvider.list(null)).info.scope).toBe("workspace-a");
+    account = "workspace-b";
+    expect((await window.polylogueProvider.list(null)).info.scope).toBe("workspace-b");
+  });
+
   it("pages through the four partitions of the conversation list", async () => {
     const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
       routes: Object.fromEntries([chatgptSession,

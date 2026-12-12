@@ -35,3 +35,17 @@ fn a_start_names_a_provider_with_a_conversation_list_and_an_optional_date() {
         ChatActionRefusal(polylogue_model::Code::SinceIsADateOrTime)
     );
 }
+
+#[test]
+fn live_reports_require_a_generation_and_refuse_provider_cursors() {
+    use crate::protocol::browser::ImportJobReport;
+    let mut request = serde_json::json!({
+        "id": "job", "by": "extension",
+        "report": {"kind": "progress", "counts": {"listed": 1, "captured": 0, "unchanged": 0, "failed": 0}}
+    });
+    assert!(serde_json::from_value::<ImportJobReport>(request.clone()).is_err());
+    request["report"]["generation"] = "claim".into();
+    serde_json::from_value::<ImportJobReport>(request.clone()).unwrap();
+    request["report"]["position"] = "page-2".into();
+    assert!(serde_json::from_value::<ImportJobReport>(request).is_err());
+}

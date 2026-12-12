@@ -722,7 +722,6 @@ macro_rules! polylogue_unit_declarations {
                     ("captured", Number, T(import_job_count!("captured"))),
                     ("unchanged", Number, T(import_job_count!("unchanged"))),
                     ("failed", Number, T(import_job_count!("failed"))),
-                    ("position", Text, T(IMPORT_JOB_POSITION)),
                     ("detail", Text, T(import_job_count!("detail"))),
                     ("created_at", Time, T("{r}.created_at")),
                     ("updated_at", Time, T(IMPORT_JOB_UPDATED)),

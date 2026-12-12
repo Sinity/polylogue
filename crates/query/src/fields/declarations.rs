@@ -210,8 +210,6 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql(super::units::import_job_count!("unchanged")),
             ImportJobsFailed = f(ImportJobs,"failed",Number,"conversations that could not be captured")
                 => Rule::NONE.sql(super::units::import_job_count!("failed")),
-            ImportJobsPosition = f(ImportJobs,"position",Match,"where in the provider's list the next claim continues")
-                => Rule::NONE.sql(super::units::IMPORT_JOB_POSITION),
             ImportJobsDetail = f(ImportJobs,"detail",Substring,"the latest event's detail")
                 => Rule::NONE.sql(super::units::import_job_count!("detail")),
             ImportJobsCreatedAt = f(ImportJobs,"created_at",Time,"when the job was started")

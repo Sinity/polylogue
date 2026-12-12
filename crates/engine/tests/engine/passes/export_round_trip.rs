@@ -392,21 +392,26 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         by: "extension-1".into(),
         deferred: Vec::new(),
     });
-    write(UserWrite::ImportJobReport {
-        job,
-        by: "extension-1".into(),
-        report: ImportJobReport {
-            kind: "finished".into(),
-            position: None,
-            counts: ImportJobCounts {
-                listed: 2,
-                captured: 1,
-                unchanged: 1,
-                failed: 0,
+    let generation = format!("0199d8a0-0000-7000-8000-{:012}", n.get());
+    for kind in ["verified", "finished"] {
+        write(UserWrite::ImportJobReport {
+            job: job.clone(),
+            by: "extension-1".into(),
+            report: ImportJobReport {
+                kind: kind.into(),
+                generation: generation.clone(),
+                scope: Some("workspace-a".into()),
+                historical_position: None,
+                counts: ImportJobCounts {
+                    listed: 2,
+                    captured: 1,
+                    unchanged: 1,
+                    failed: 0,
+                },
+                detail: None,
             },
-            detail: None,
-        },
-    });
+        });
+    }
     write_note(
         AnnotationKind::Note,
         Author::Operator,

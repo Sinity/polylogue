@@ -4,18 +4,17 @@
 //! every change ([`crate::user_writes`]), so two extension instances never
 //! run the same job.
 //!
-//! The extension holds a job by a claim that expires, reports where in the
-//! provider's conversation list it got to with running totals, and reports
-//! the end. A restarted extension claims its job again and continues from
-//! the reported position.
+//! Each claim starts a generation. The first verified list response binds
+//! the job to the provider scope recorded in that authored request. Only
+//! the browser keeps traversal state.
 
 use crate::row::{Rows as _, row};
 use crate::{Reader, Result, StoreError};
 use rusqlite::{Connection, params};
 
 use polylogue_model::user::{
-    ImportJob, ImportJobCounts, ImportJobEvent, ImportJobReport, ImportJobStatus, NewImportJob,
-    import_job_report_status,
+    ImportBinding, ImportClaim, ImportJob, ImportJobCounts, ImportJobEvent, ImportJobReport,
+    ImportJobStatus, NewImportJob, UserWrite, import_job_report_status,
 };
 
 row! {
@@ -56,10 +55,10 @@ row! {
         request: String,
     }
     statements {
-        const OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
-            FROM authored.import_job_event WHERE job = ?1 ORDER BY at, request";
-        const LATEST_OF_JOB = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
-            FROM authored.import_job_event WHERE job = ?1 ORDER BY at DESC, request DESC LIMIT 1";
+        const OF_JOB = concat!("SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
+            FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::chat_actions::event_order!("?2", "ev", ""));
+        const LATEST_OF_JOB = concat!("SELECT at, kind, by, NULL AS provider_position, listed, captured, unchanged, failed, detail, request
+            FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::chat_actions::event_order!("?2", "ev", " DESC"), " LIMIT 1");
 
     }
 }
@@ -79,6 +78,17 @@ impl Reader<'_> {
 
     pub fn import_job(&self, id: &str) -> Result<Option<ImportJob>> {
         read(self.conn()?, id)
+    }
+
+    /// Return only the claim just granted, never a successor's authority.
+    pub fn import_claim(&self, id: &str, generation: &str) -> Result<ImportClaim> {
+        let conn = self.conn()?;
+        let job = read(conn, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+        check_generation(&job, generation)?;
+        Ok(ImportClaim {
+            generation: generation.into(),
+            binding: binding(conn, &job)?,
+        })
     }
 
     pub fn current_import_job(&self, id: &str) -> Result<Option<ImportJob>> {
@@ -104,7 +114,7 @@ fn read_events(
         return Ok(None);
     };
     let events = conn
-        .all(event_rows, [id])?
+        .all(event_rows, [id, row.execution.as_str()])?
         .into_iter()
         .map(|event| ImportJobEvent {
             request: event.request,
@@ -138,8 +148,7 @@ fn refused(code: &'static str) -> StoreError {
 }
 
 /// Starts a job, or finds the provider's job that has not ended: one runs
-/// per provider at a time. Finding a paused job resumes it from its saved
-/// position and totals.
+/// per provider at a time. Resuming preserves the job's binding and totals.
 pub(crate) fn start(
     tx: &Connection,
     new: &NewImportJob,
@@ -159,13 +168,13 @@ pub(crate) fn start(
         match status {
             status if status.ended() => {}
             ImportJobStatus::Paused => {
-                let (counts, position) = job.progress();
+                let counts = job.progress();
                 let event = ImportJobEvent {
                     request: request.into(),
                     at,
                     kind: "resumed".into(),
                     by: None,
-                    position: position.map(str::to_owned),
+                    position: None,
                     counts,
                     detail: None,
                 };
@@ -219,24 +228,72 @@ pub(crate) fn claim(
             continue;
         }
         match job.status(at) {
-            (ImportJobStatus::Running, Some(holder)) if holder == by => return Ok(id),
+            (ImportJobStatus::Running, Some(holder)) if holder == by => {
+                next = Some(job);
+                break;
+            }
             (ImportJobStatus::Waiting, _) if next.is_none() => next = Some(job),
             _ => {}
         }
     }
     let job = next.ok_or_else(|| StoreError::NotFound("a waiting import job".into()))?;
-    let (counts, position) = job.progress();
+    let counts = job.progress();
     let event = ImportJobEvent {
         request: request.into(),
         at,
         kind: "claimed".into(),
         by: Some(by.to_owned()),
-        position: position.map(str::to_owned),
+        position: None,
         counts,
         detail: None,
     };
     insert_event(tx, &job.id, &event, seq)?;
     Ok(job.id)
+}
+
+/// A new claim (even from the same profile) invalidates earlier reports.
+/// Return whether this generation has already verified a provider page.
+fn check_generation(job: &ImportJob, generation: &str) -> Result<bool> {
+    let mut verified = false;
+    for event in job.events.iter().rev() {
+        match event.kind.as_str() {
+            "verified" => verified = true,
+            "claimed" if event.request == generation && !generation.is_empty() => {
+                return Ok(verified);
+            }
+            "claimed" => break,
+            _ => {}
+        }
+    }
+    Err(refused("not_the_claimant"))
+}
+
+fn binding(conn: &Connection, job: &ImportJob) -> Result<ImportBinding> {
+    let Some(first) = job.events.iter().find(|event| event.kind == "verified") else {
+        // A previously accepted traversal without a comparable first page
+        // cannot be retroactively assigned to the current browser.
+        return Ok(
+            if job
+                .events
+                .iter()
+                .any(|e| e.position.is_some() || e.counts != ImportJobCounts::default())
+            {
+                ImportBinding::Unknown
+            } else {
+                ImportBinding::Unbound
+            },
+        );
+    };
+    let Some(UserWrite::ImportJobReport { by, report, .. }) =
+        crate::authored_records::stored_request(conn, &first.request)?
+            .map(|receipt| receipt.request.write)
+    else {
+        return Err(StoreError::stored_data("missing import scope receipt"));
+    };
+    Ok(match report.scope {
+        Some(scope) => ImportBinding::Provider { scope },
+        None => ImportBinding::Local { by },
+    })
 }
 
 /// A report from the extension instance holding the claim.
@@ -249,11 +306,11 @@ pub(crate) fn report(
     seq: i64,
     request: &str,
 ) -> Result<()> {
-    let job = current(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
+    let job = read(tx, id)?.ok_or_else(|| refused("unknown_import_job"))?;
     if job.execution != polylogue_model::authored::RunsHere::Live {
         return Err(refused("unknown_import_job"));
     }
-    if import_job_report_status(&report.kind).is_none() {
+    if report.historical_position.is_some() || import_job_report_status(&report.kind).is_none() {
         return Err(refused("unknown_report"));
     }
     let (status, holder) = job.status(at);
@@ -263,12 +320,32 @@ pub(crate) fn report(
     if holder != Some(by) {
         return Err(refused("not_the_claimant"));
     }
+    let verified = check_generation(&job, &report.generation)?;
+    if report.kind == "verified" || verified {
+        let matches = match binding(tx, &job)? {
+            ImportBinding::Unbound => report
+                .scope
+                .as_ref()
+                .is_none_or(|scope| !scope.trim().is_empty()),
+            ImportBinding::Provider { scope } => report.scope.as_ref() == Some(&scope),
+            ImportBinding::Local { by: owner } => owner == by && report.scope.is_none(),
+            ImportBinding::Unknown => false,
+        };
+        if !matches {
+            return Err(refused("scope_changed"));
+        }
+    } else if report.kind == "finished" || report.scope.is_some() || report.counts != job.progress()
+    {
+        // Renewals and reports of refusal before verification must leave
+        // the previous census intact, even after checkpoint loss.
+        return Err(refused("scope_changed"));
+    }
     let event = ImportJobEvent {
         request: request.into(),
         at,
         kind: report.kind.clone(),
         by: Some(by.to_owned()),
-        position: report.position.clone(),
+        position: None,
         counts: report.counts,
         detail: report.detail.clone(),
     };
@@ -284,13 +361,13 @@ pub(crate) fn cancel(tx: &Connection, id: &str, at: i64, seq: i64, request: &str
     if job.status(at).0.ended() {
         return Err(refused("job_ended"));
     }
-    let (counts, position) = job.progress();
+    let counts = job.progress();
     let event = ImportJobEvent {
         request: request.into(),
         at,
         kind: "cancelled".into(),
         by: Some("operator".into()),
-        position: position.map(str::to_owned),
+        position: None,
         counts,
         detail: None,
     };
