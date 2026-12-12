@@ -42,7 +42,7 @@ Use `cargo xtask check` locally to reproduce a hosted failure. It runs formattin
 
 Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip, Node and mold. Hosted builds link with mold and use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
 
-Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
+Hosted jobs can reuse master's saved build for unchanged packages. On a master push, `lint` records the checkout commit and saves the cache only after the test build and pruning both succeed. Pruning checks the artifacts used by Clippy, tests and xtask before removing unused ones. A job that cannot compare its checkout with the recorded commit discards the restored target and keeps its Cargo dependency caches. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
 
 ## Landing
 

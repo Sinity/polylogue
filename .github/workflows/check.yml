@@ -85,7 +85,8 @@ jobs:
         with:
           fetch-depth: 2
           ref: ${{ inputs.rev || '' }}
-      - uses: ./.github/actions/rust
+      - id: rust
+        uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || '' }}
       - run: cargo xtask fast
@@ -100,27 +101,25 @@ jobs:
             base=FETCH_HEAD
           fi
           cargo xtask schema-history --base "$base"
-      # Only this job saves master's build, so it also builds every test
-      # binary the other jobs build; with Clippy's results that is all of it.
-      # A lint failure still leaves a valid build, which is saved too.
-      - name: Build every test binary for master's saved build
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+      # Pruning checks Clippy, test and xtask artifacts against this checkout.
+      # An earlier lint failure can still yield a complete build, but a failed
+      # preparation can leave a mix of artifacts from this and the restored commit.
+      - name: Prepare master's saved build
+        id: prepare-build
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.rust.outcome == 'success' }}
+        shell: bash
         run: |
           cargo xtask test --no-run
+          cargo xtask prune-build
           git rev-parse HEAD > target/source-commit
-      # Cargo never removes an artifact it no longer uses, so each saved
-      # build would keep every earlier one's copies.
-      - name: Remove what master's build no longer uses
-        if: ${{ !cancelled() && github.event_name == 'push' }}
-        run: cargo xtask prune-build
-      - if: ${{ !cancelled() && github.event_name == 'push' }}
+      - if: ${{ !cancelled() && steps.prepare-build.outcome == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: check-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          key: check-v2-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
 
   test-build:
     needs: verified
