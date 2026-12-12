@@ -1015,64 +1015,77 @@ fn wanted_pages_sections_and_refusals() {
     );
 }
 
-/// Two requests make one new page at once: the second was prepared when no
-/// page had the name, so it carries a page record with the defaults and a
-/// slot on the page it believes it makes. Written after the first, it
-/// places on the page that exists and leaves that page's record alone.
+/// Two requests saw an absent name. The first commits a customized
+/// header after the other line selected its row but before its append.
 #[test]
 fn two_requests_making_one_page_place_on_the_page_that_exists() {
-    use polylogue_model::annotation::values::{Brief, Layout, Page, Slot, SlotMode};
-    use polylogue_model::page::{OrderKey, SlotBody, page_statement, slot_statement, write_id};
+    use polylogue_model::authored::LineStep;
+    use polylogue_model::page::{Append, Destination, Display, Items};
+    use polylogue_model::user::{StepWrite, UserWrite};
     let pages = Pages::start();
-    pages.write(
-        "first",
-        "page:foo",
-        json!({"verb": "note", "text": "Set by the first writer", "as": "page", "layout": "board", "brief": "full"}),
-    );
-    // What the placing verb submits when its reader finds no page `foo`.
-    let made = write_id("second", 1, 2);
-    let request = polylogue_model::user::UserWrite::Assert {
-        annotations: vec![
-            page_statement(
-                "foo",
-                &Page {
-                    title: "foo".into(),
-                    layout: Layout::Linear,
-                    template: None,
-                    params: None,
-                    brief: Brief::Contents,
-                },
-            ),
-            slot_statement(
-                &made,
-                Slot {
-                    parent: None,
-                    position: OrderKey::parse("V").unwrap(),
-                    mode: SlotMode::Current,
-                    form: None,
-                    heading: None,
-                    query: None,
-                    caption: None,
-                    x: None,
-                    y: None,
-                    w: None,
-                    h: None,
-                },
-                SlotBody::for_reference(&polylogue_model::Reference::parse(MESSAGE).unwrap()),
-            ),
-        ],
-    };
     let daemon = &pages.daemon.daemon;
     let invocation = daemon.invocation(&polylogue_model::authorship::Authorship {
         author: polylogue_model::Author::Operator,
         via: polylogue_model::authorship::Channel::Cli,
     });
+    let step = LineStep {
+        line: "second".into(),
+        ordinal: 1,
+    };
+    let target = polylogue_model::Reference::parse(MESSAGE).unwrap();
     crate::test_answers::ok(crate::daemon::service::write(
         daemon,
         &invocation,
-        "second".into(),
-        request,
+        step.line.clone(),
+        UserWrite::ResolveLine {
+            request: json!({"operation":"rows", "arguments":{"selection":MESSAGE,
+                "steps":[{"verb":"save","name":"page:foo"}]}}),
+            resolved: Some(vec![target.clone()]),
+            retained: None,
+        },
     ));
+    let append = || polylogue_store::writer::CheckedRequest {
+        request: invocation.request(
+            step.request_id(),
+            StepWrite::Append(Append {
+                destination: Destination::Ensure("foo".into()),
+                section: None,
+                items: Items::Rows(vec![(target.clone(), None)], Display::default()),
+            }),
+        ),
+        scope: None,
+        preparation: None,
+        parent: None,
+    };
+    let pending = append();
+    pages.write(
+        "first",
+        "page:foo",
+        json!({"verb": "note", "text": "Set by the first writer", "as": "page", "layout": "board", "brief": "full"}),
+    );
+    let writer = daemon.writer();
+    let accepted = writer
+        .archive()
+        .submit_step(pending, step.clone())
+        .unwrap()
+        .outcome;
+    assert!(!accepted.outcome.repeat);
+    let retry = writer
+        .archive()
+        .submit_step(append(), step.clone())
+        .unwrap()
+        .outcome;
+    assert!(retry.outcome.repeat);
+    assert_eq!(accepted.written, retry.written);
+    assert_eq!(
+        accepted.written,
+        [polylogue_model::Reference::parse("annotation:second-1.2@second-1.2").unwrap()]
+    );
+    let receipts = recorded(&pages);
+    let child = &receipts["second-1"];
+    assert_eq!(child.request.authorship, invocation.authorship);
+    assert_eq!(child.effect.annotations.len(), 1);
+    assert_eq!(child.effect.annotations[0].id, "second-1.2");
 
     // One page has the name, and it says what its writer said.
     let listed = pages.rows("pages", "pages | fields name,title,layout,brief,slots,root");
@@ -1094,14 +1107,16 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
     assert_eq!(shown(&document), [format!("excerpt {MESSAGE}")]);
     assert_eq!(
         document["items"][0]["kind"]["slot"]["slot"],
-        "annotation:second.2"
+        "annotation:second-1.2"
     );
     assert_eq!(
         pages.rows(
             "placed",
             "links where role:slot_of | fields record,target,page"
         ),
-        [json!({"record": "annotation:second.2@second.2", "target": "page:foo", "page": "foo"})]
+        [
+            json!({"record": "annotation:second-1.2@second-1.2", "target": "page:foo", "page": "foo"})
+        ]
     );
     assert_eq!(
         pages.rows("stored", "annotations where kind:slot | fields about"),

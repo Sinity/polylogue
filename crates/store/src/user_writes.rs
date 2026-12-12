@@ -11,7 +11,7 @@
 
 mod save;
 use crate::{Result, StoreError};
-use rusqlite::params;
+use polylogue_model::authored::{AuthoredEffect, PreparedRequest};
 
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 
@@ -114,12 +114,14 @@ impl PreparationContext {
 
 pub(crate) struct Preparation<'a> {
     pub context: Option<&'a PreparationContext>,
+    pub reused_page: Option<&'a str>,
     pub provisional: Option<&'a mut crate::selection::ProvisionalQueries>,
 }
 impl<'a> Preparation<'a> {
     pub(crate) fn plain(context: Option<&'a PreparationContext>) -> Self {
         Self {
             context,
+            reused_page: None,
             provisional: None,
         }
     }
@@ -129,6 +131,7 @@ impl<'a> Preparation<'a> {
     ) -> Self {
         Self {
             context,
+            reused_page: None,
             provisional: Some(provisional),
         }
     }
@@ -238,18 +241,6 @@ pub(crate) fn apply_resolving(
             already: Vec::new(),
         });
     }
-    let hash = crate::authored_records::request_hash(r)?;
-    tx.execute(
-        "INSERT INTO authored.request(id, content_hash, created_at, request, commit_number)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            r.id,
-            &hash[..],
-            r.at.unix_ms(),
-            crate::encoding::pack_text(&serde_json::to_string(r)?)?,
-            seq
-        ],
-    )?;
     let at = r.at.unix_ms();
     let mode = polylogue_model::settings::SettingMode::Standalone;
     let hash = |reference: &polylogue_model::Reference| match reference {
@@ -273,6 +264,9 @@ pub(crate) fn apply_resolving(
     let quote = |reference: &polylogue_model::Reference| {
         crate::reference::link_quote(original, tx, reference)
     };
+    let reused_page = preparation.reused_page;
+    let trial = preparation.provisional.is_some();
+    let mut effect = AuthoredEffect::default();
     let mut saved = crate::annotations::SavedPreparation::new(original, tx, r, preparation);
     let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| saved.resolve(input);
     let context = crate::annotations::WriteContext {
@@ -281,6 +275,8 @@ pub(crate) fn apply_resolving(
         hash: &hash,
         quote: &quote,
         mode,
+        facts: &mut effect.annotations,
+        reused_page,
     };
     let mut save_outcomes = None;
     let outcome = match &r.write {
@@ -310,7 +306,9 @@ pub(crate) fn apply_resolving(
         }
 
         UserWrite::Save(selected) => {
-            save_outcomes = Some(save::apply(tx, selected, context, &mut resolve_saved)?);
+            let (report, kept) = save::apply(tx, selected, context, &mut resolve_saved, trial)?;
+            save_outcomes = Some(report);
+            effect.saved_rows.push(kept);
             Ok(UserOutcome {
                 id: r.id.clone(),
                 repeat: false,
@@ -562,40 +560,35 @@ pub(crate) fn apply_resolving(
             crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
         }
     }?;
-    let effect = if matches!(r.write, UserWrite::ResolveLine { .. })
-        || matches!(&r.write,UserWrite::AssertQuery {resolved,..} if resolved.is_empty())
-    {
-        polylogue_model::authored::AuthoredEffect::default()
-    } else {
-        crate::authored_records::capture(tx, r, seq)?
-    };
-    let accepted = save_outcomes.as_ref().map(|outcomes| {
-        let mut accepted = r.clone();
-        if let UserWrite::Save(save) = &mut accepted.write {
-            save.outcomes = Some(outcomes.clone());
-        }
-        accepted
-    });
-    let accepted = accepted.as_ref().unwrap_or(r);
-    tx.execute(
-        "UPDATE authored.request SET outcome=?2,effect=?3,request=?4 WHERE id=?1",
-        params![
-            r.id,
-            crate::authored_records::pack(&outcome)?,
-            crate::authored_records::pack(&effect)?,
-            crate::authored_records::pack(accepted)?,
-        ],
-    )?;
-    Ok(WriteResult {
+    // Portable receipts have always ordered the facts by ID. Per-part
+    // outcomes above use placement order, including skipped positions.
+    effect.annotations.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if !matches!(
+        r.write,
+        UserWrite::ResolveLine { .. }
+            | UserWrite::Assert { .. }
+            | UserWrite::AssertQuery { .. }
+            | UserWrite::Save(_)
+            | UserWrite::ReviseAnnotations { .. }
+            | UserWrite::WithdrawAnnotations { .. }
+            | UserWrite::SetSetting { .. }
+            | UserWrite::MarkSeen { .. }
+    ) {
+        effect = crate::authored_records::capture(tx, r, seq)?;
+    }
+    let mut accepted = r.clone();
+    if let UserWrite::Save(save) = &mut accepted.write {
+        save.outcomes = save_outcomes;
+    }
+    let prepared = PreparedRequest {
+        request: accepted,
         outcome,
-        save: save_outcomes,
-        already: WriteResult::already(accepted, &effect),
-        written: if matches!(r.write, UserWrite::MarkSeen { .. }) {
-            Vec::new()
-        } else {
-            WriteResult::references(&effect)
-        },
-    })
+        effect,
+    };
+    if !trial {
+        crate::authored_records::insert_request(tx, &prepared, seq)?;
+    }
+    WriteResult::recorded(&prepared, prepared.outcome.clone())
 }
 
 #[cfg(test)]

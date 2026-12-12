@@ -4,7 +4,7 @@ use crate::row::decode_name;
 use crate::row::{Rows as _, row};
 use polylogue_model::Timestamp;
 use polylogue_model::authored::*;
-use polylogue_model::user::{ChatAction, ImportJob, UserWrite};
+use polylogue_model::user::{ChatAction, ImportJob};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -13,25 +13,12 @@ row! {
         id: String,
     }
     statements {
-        const ANNOTATIONS_AT = "SELECT id FROM authored.annotation WHERE commit_number=?1 ORDER BY id";
         const DELIVERIES_AT = "SELECT id FROM authored.delivery WHERE commit_number=?1
             UNION SELECT delivery FROM authored.delivery_event WHERE commit_number=?1 ORDER BY 1";
         const CHATS_AT = "SELECT id FROM authored.chat_action WHERE commit_number=?1
             UNION SELECT action FROM authored.chat_action_event WHERE commit_number=?1 ORDER BY 1";
         const IMPORT_JOBS_AT = "SELECT id FROM authored.import_job WHERE commit_number=?1
             UNION SELECT job FROM authored.import_job_event WHERE commit_number=?1 ORDER BY 1";
-    }
-}
-
-row! {
-    struct SavedRowsRow {
-        name: Option<String>,
-        query: String,
-        ran_at: i64,
-        read_position: String,
-    }
-    statements {
-        const OF_ID = "SELECT name,query,ran_at,read_position FROM authored.saved_result WHERE id=?1";
     }
 }
 
@@ -113,17 +100,6 @@ fn time(at: i64) -> Result<Timestamp> {
 }
 /// The saved result a Save request wrote, carrying the reply body the
 /// request holds: the stored rows are that body taken apart.
-fn saved_result(conn: &Connection, id: &str, rows_json: &str) -> Result<SavedResult> {
-    let row = conn.one(&SavedRowsRow::OF_ID, [id])?;
-    Ok(SavedResult {
-        id: id.into(),
-        name: row.name,
-        query: row.query,
-        ran_at: time(row.ran_at)?,
-        read_position: row.read_position,
-        rows_json: rows_json.to_owned(),
-    })
-}
 fn delivery_events(
     conn: &Connection,
     id: &str,
@@ -209,15 +185,6 @@ pub(crate) fn capture(
     counter: i64,
 ) -> Result<AuthoredEffect> {
     let mut effect = AuthoredEffect::default();
-    for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::ANNOTATIONS_AT, [counter])? {
-        let row = crate::annotations::get(conn, &id)?.ok_or_else(|| StoreError::NotFound(id))?;
-        effect.annotations.push(row.fact);
-    }
-    if let UserWrite::Save(save) = &request.write {
-        effect
-            .saved_rows
-            .push(saved_result(conn, &request.id, &save.rows_json)?);
-    }
     let mut delivery_ids: BTreeSet<String> = conn
         .all(&AuthoredIdRow::DELIVERIES_AT, [counter])?
         .into_iter()
@@ -273,7 +240,7 @@ pub(crate) fn insert_saved_result(
     conn: &Connection,
     value: &SavedResult,
     counter: i64,
-) -> Result<()> {
+) -> Result<u64> {
     let decoded = crate::selection::decode_saved_result_body(&value.id, &value.rows_json)?;
     let source = &decoded.source;
     conn.execute(
@@ -315,7 +282,7 @@ pub(crate) fn insert_saved_result(
             ])?;
         }
     }
-    Ok(())
+    Ok(decoded.rows.len() as u64)
 }
 pub(crate) fn insert_delivery(
     conn: &Connection,
@@ -519,7 +486,6 @@ pub(super) fn apply(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<AuthoredIdRow>();
-    check.row::<SavedRowsRow>();
     check.row::<DeliveryEventRow>();
     check.row::<DeliveryRow>();
     check.row::<EventRequestRow>();

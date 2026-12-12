@@ -3,7 +3,7 @@ use super::Daemon;
 use crate::brief::{self, BriefRequest};
 use crate::daemon::Failure;
 use command_surface::{Answer, Outcome};
-use polylogue_model::user::{Delivery, UserWrite};
+use polylogue_model::user::{Delivery, StepWrite, UserWrite};
 use polylogue_model::{Cause, Code};
 use polylogue_reading::operation::{Context, Invocation};
 use polylogue_store::{StoreError, archive::writer::Committed, user_writes};
@@ -454,12 +454,12 @@ pub(crate) fn submit_result(
     w: UserWrite,
     selected_scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
-    submit_authored(d, invocation, request_id, w, selected_scope, None)
+    submit_authored(d, invocation, request_id, w.into(), selected_scope, None)
 }
 
 pub(crate) fn submit_step_result(
     call: &crate::daemon::handler::Call<'_>,
-    write: UserWrite,
+    write: impl Into<StepWrite>,
     scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
     let Some(line) = call.accepted_line else {
@@ -470,7 +470,7 @@ pub(crate) fn submit_step_result(
             call.daemon,
             call.invocation,
             call.request_id.into(),
-            write,
+            write.into(),
             scope,
             Some(step),
         ),
@@ -482,7 +482,7 @@ fn submit_authored(
     d: &Daemon,
     invocation: &Invocation,
     request_id: String,
-    w: UserWrite,
+    w: StepWrite,
     selected_scope: Option<polylogue_store::ReadScopeToken>,
     step: Option<polylogue_model::authored::LineStep>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
@@ -504,7 +504,15 @@ fn submit_authored(
     };
     let committed = match step {
         Some(step) => writes.archive().submit_step(submission, step),
-        None => writes.archive().submit(submission, None),
+        None => writes.archive().submit(
+            submission.map_write(|write| {
+                let StepWrite::Ready(write) = write else {
+                    unreachable!("independent writes are concrete")
+                };
+                write
+            }),
+            None,
+        ),
     };
     match committed {
         Ok(committed) => Answer::ok(committed),

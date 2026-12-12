@@ -1,10 +1,12 @@
 //! One accepted invocation, extended with its evaluation context when needed.
 use crate::Error;
+#[cfg(test)]
+use polylogue_model::user::UserWrite;
 use polylogue_model::{
     Timestamp,
     authorship::{Authorship, Channel},
     context::{RunContext, SinexContext},
-    user::{UserRequest, UserWrite},
+    user::UserRequest,
 };
 use query_language::time::{Clock, DaySetting};
 use std::collections::BTreeMap;
@@ -148,7 +150,7 @@ impl Invocation {
             authorship.clone(),
         )
     }
-    pub fn request(&self, id: String, write: UserWrite) -> UserRequest {
+    pub fn request<W>(&self, id: String, write: W) -> UserRequest<W> {
         UserRequest {
             id,
             machine: self.machine.clone(),

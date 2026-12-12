@@ -7,6 +7,144 @@ use crate::{Reference, RevisionReference};
 pub use authored::{OrderKey, write_id};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A Page append crosses the writer queue only. The accepted line keeps
+/// the command and its child records the concrete assertions.
+pub struct Append {
+    pub destination: Destination,
+    pub section: Option<String>,
+    pub items: Items,
+}
+
+pub enum Destination {
+    Existing(String),
+    Ensure(String),
+}
+
+pub enum Items {
+    Heading(Heading),
+    Note(NewAnnotation),
+    Rows(Vec<(Reference, Option<values::SlotForm>)>, Display),
+    Live(String, Option<values::SlotForm>, Display),
+}
+
+#[derive(Default)]
+pub struct Display {
+    pub fixed: bool,
+    pub x: Option<i64>,
+    pub y: Option<i64>,
+    pub w: Option<i64>,
+    pub h: Option<i64>,
+}
+
+pub fn default_page(name: &str) -> NewAnnotation {
+    page_statement(
+        name,
+        &Page {
+            title: name.into(),
+            layout: values::Layout::Linear,
+            template: None,
+            params: None,
+            brief: values::Brief::Contents,
+        },
+    )
+}
+
+impl Display {
+    pub fn slot(
+        &self,
+        page: &str,
+        parent: Option<&str>,
+        position: OrderKey,
+        form: Option<values::SlotForm>,
+        body: SlotBody<'_>,
+    ) -> NewAnnotation {
+        slot_statement(
+            page,
+            Slot {
+                parent: parent.map(slot_reference),
+                position,
+                mode: if self.fixed {
+                    values::SlotMode::Fixed
+                } else {
+                    values::SlotMode::Current
+                },
+                form,
+                heading: None,
+                query: None,
+                caption: None,
+                x: self.x.map(Into::into),
+                y: self.y.map(Into::into),
+                w: self.w.map(Into::into),
+                h: self.h.map(Into::into),
+            },
+            body,
+        )
+    }
+}
+
+impl Items {
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Heading(_) | Self::Live(..) => 1,
+            Self::Note(_) => 2,
+            Self::Rows(rows, _) => rows.len(),
+        }
+    }
+
+    /// Materialize the bodies with the writer's positions, or an archived
+    /// child's exact positions when checking historical intent.
+    pub fn statements(
+        self,
+        page: &str,
+        parent: Option<&str>,
+        first_id: &str,
+        mut position: impl FnMut() -> OrderKey,
+    ) -> Vec<NewAnnotation> {
+        match self {
+            Self::Heading(heading) => vec![Display::default().slot(
+                page,
+                parent,
+                position(),
+                None,
+                SlotBody::Heading(&heading),
+            )],
+            Self::Live(question, form, display) => {
+                vec![display.slot(page, parent, position(), form, SlotBody::Live(&question))]
+            }
+            Self::Rows(rows, display) => rows
+                .into_iter()
+                .map(|(target, form)| {
+                    display.slot(
+                        page,
+                        parent,
+                        position(),
+                        form,
+                        SlotBody::for_reference(&target),
+                    )
+                })
+                .collect(),
+            Self::Note(mut note) => {
+                for role in [LinkRole::About, LinkRole::Scope] {
+                    note.links.push(NewAnnotationLink {
+                        role,
+                        reference: page_reference(page),
+                    });
+                }
+                vec![
+                    note,
+                    Display::default().slot(
+                        page,
+                        parent,
+                        position(),
+                        None,
+                        SlotBody::for_reference(&slot_reference(first_id)),
+                    ),
+                ]
+            }
+        }
+    }
+}
+
 /// A stored slot with its checked value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlacedSlot {

@@ -28,7 +28,7 @@ use crate::source::ArchiveSchema;
 use crate::staging::StoredInput;
 use crate::{Batch, Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
-use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
+use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
 use rusqlite::{Connection, OptionalExtension as _};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -171,8 +171,8 @@ pub enum Outcome {
 }
 
 /// A user request and what the writer checks before committing it.
-pub struct CheckedRequest {
-    pub request: UserRequest,
+pub struct CheckedRequest<W = UserWrite> {
+    pub request: UserRequest<W>,
     /// The pinned read that selected the request.
     pub scope: Option<crate::ReadScopeToken>,
     /// Trusted catalog context.
@@ -181,10 +181,21 @@ pub struct CheckedRequest {
     pub parent: Option<Arc<ParentLifetime>>,
 }
 
-impl From<UserRequest> for CheckedRequest {
+impl<W> CheckedRequest<W> {
+    pub fn map_write<T>(self, f: impl FnOnce(W) -> T) -> CheckedRequest<T> {
+        CheckedRequest {
+            request: self.request.map_write(f),
+            scope: self.scope,
+            preparation: self.preparation,
+            parent: self.parent,
+        }
+    }
+}
+
+impl<W: From<UserWrite>> From<UserRequest> for CheckedRequest<W> {
     fn from(request: UserRequest) -> Self {
         Self {
-            request,
+            request: request.map_write(Into::into),
             scope: None,
             preparation: None,
             parent: None,
@@ -198,7 +209,7 @@ type WriteOutcome = Result<Committed<crate::user_writes::WriteResult>>;
 /// writer's queue (the rest).
 enum UserMsg {
     Request(
-        Box<CheckedRequest>,
+        Box<CheckedRequest<StepWrite>>,
         Option<polylogue_model::authored::LineStep>,
         SyncSender<WriteOutcome>,
     ),
@@ -524,13 +535,13 @@ impl ArchiveSender {
         submission: impl Into<CheckedRequest>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
-        self.submit_user(submission.into(), None, limit)
+        self.submit_user(submission.into().map_write(StepWrite::Ready), None, limit)
     }
 
     /// Commits a line step and its exact receipt association together.
     pub fn submit_step(
         &self,
-        submission: CheckedRequest,
+        submission: CheckedRequest<StepWrite>,
         step: polylogue_model::authored::LineStep,
     ) -> WriteOutcome {
         self.submit_user(submission, Some(step), None)
@@ -538,7 +549,7 @@ impl ArchiveSender {
 
     fn submit_user(
         &self,
-        submission: CheckedRequest,
+        submission: CheckedRequest<StepWrite>,
         step: Option<polylogue_model::authored::LineStep>,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> WriteOutcome {
@@ -559,16 +570,23 @@ impl ArchiveSender {
     /// full queue hands the complete submission back as [`SubmitOutcome::Full`].
     pub fn try_submit(&self, submission: impl Into<CheckedRequest>) -> Result<SubmitOutcome> {
         let (reply, wait) = sync_channel(1);
-        match self
-            .0
-            .users
-            .try_push(UserMsg::Request(Box::new(submission.into()), None, reply))
-        {
+        match self.0.users.try_push(UserMsg::Request(
+            Box::new(submission.into().map_write(StepWrite::Ready)),
+            None,
+            reply,
+        )) {
             Ok(()) => {
                 self.wake(Queue::Authored);
                 Ok(SubmitOutcome::Committing(wait))
             }
-            Err(Some(UserMsg::Request(submission, _, _))) => Ok(SubmitOutcome::Full(submission)),
+            Err(Some(UserMsg::Request(submission, _, _))) => Ok(SubmitOutcome::Full(Box::new(
+                submission.map_write(|write| {
+                    let StepWrite::Ready(write) = write else {
+                        unreachable!("try_submit queued a concrete request")
+                    };
+                    write
+                }),
+            ))),
             Err(_) => Err(StoreError::WriterGone),
         }
     }
@@ -592,7 +610,11 @@ impl ArchiveSender {
         let mut pending = self.0.pending.locked();
         self.0
             .users
-            .push_unbounded(UserMsg::Request(Box::new(submission), None, reply))
+            .push_unbounded(UserMsg::Request(
+                Box::new(submission.map_write(StepWrite::Ready)),
+                None,
+                reply,
+            ))
             .map_err(|_| StoreError::WriterGone)?;
         pending.push(request);
         drop(pending);
@@ -1010,8 +1032,11 @@ impl WriterThread {
                         preparation,
                         parent,
                     } = *submission;
+                    let id = request.id.clone();
+                    let delivery =
+                        matches!(&request.write, StepWrite::Ready(write) if is_delivery(write));
                     let result = self
-                        .check_user_parent(&request.id, parent.as_deref())
+                        .check_user_parent(&id, parent.as_deref())
                         .and_then(|()| {
                             if index.is_none() {
                                 index = Some(self.index_reads()?);
@@ -1019,15 +1044,15 @@ impl WriterThread {
                             let (index, _) = index.as_ref().expect("opened index reads");
                             self.write_user(
                                 index,
-                                &request,
+                                request,
                                 scope.as_ref(),
                                 preparation.as_ref(),
                                 step.as_ref(),
                             )
                         });
-                    if is_delivery(&request.write) {
+                    if delivery {
                         let mut pending = self.shared.pending.locked();
-                        if let Some(at) = pending.iter().position(|known| known.id == request.id) {
+                        if let Some(at) = pending.iter().position(|known| known.id == id) {
                             pending.remove(at);
                         }
                     }
@@ -1038,7 +1063,7 @@ impl WriterThread {
                             .locked()
                             .errors
                             .push(polylogue_model::Failure::new(
-                                format_args!("user request {}", request.id),
+                                format_args!("user request {}", id),
                                 &error,
                             ));
                     }
@@ -1119,7 +1144,7 @@ impl WriterThread {
     fn write_user(
         &mut self,
         index: &Connection,
-        request: &UserRequest,
+        request: UserRequest<StepWrite>,
         scope: Option<&crate::ReadScopeToken>,
         preparation: Option<&crate::user_writes::PreparationContext>,
         step: Option<&polylogue_model::authored::LineStep>,
@@ -1130,7 +1155,10 @@ impl WriterThread {
         scoped::require_current(&location, scope)?;
         if let Some(step) = step {
             if step.request_id() != request.id
-                || matches!(request.write, UserWrite::ResolveLine { .. })
+                || matches!(
+                    request.write,
+                    StepWrite::Ready(UserWrite::ResolveLine { .. })
+                )
             {
                 return Err(StoreError::Conflict(request.id.clone()));
             }
@@ -1141,12 +1169,46 @@ impl WriterThread {
                 Step::Historical(_) => return Err(StoreError::Conflict(request.id.clone())),
                 Step::Missing => {}
             }
-        } else {
-            lines::require_independent(&self.conn, request)?;
         }
-        let prepared_scope = self.preflight_saved(index, request, preparation, scope)?;
+        let UserRequest {
+            id,
+            machine,
+            authorship,
+            at,
+            write,
+        } = request;
+        let concrete = |write| UserRequest {
+            id,
+            machine,
+            authorship,
+            at,
+            write,
+        };
+        let (request, tx, prepared_scope, reused_page) = match write {
+            StepWrite::Ready(write) => {
+                let request = concrete(write);
+                if step.is_none() {
+                    lines::require_independent(&self.conn, &request)?;
+                }
+                let selected = self.preflight_saved(index, &request, preparation, scope)?;
+                (request, self.begin()?, selected, None)
+            }
+            StepWrite::Append(append) => {
+                let step = step.ok_or_else(|| {
+                    StoreError::internal("a Page append requires its accepted line")
+                })?;
+                let tx = self.begin()?;
+                let (annotations, reused) =
+                    crate::annotations::pages::append(&tx, &step.request_id(), append)?;
+                (
+                    concrete(UserWrite::Assert { annotations }),
+                    tx,
+                    None,
+                    reused,
+                )
+            }
+        };
         let scope = scope.or(prepared_scope.as_ref());
-        let tx = self.begin()?;
         scoped::require_current(&location, scope)?;
         let previous: Option<i64> = tx
             .query_row(
@@ -1159,7 +1221,7 @@ impl WriterThread {
             Some(number) => number,
             None => {
                 if matches!(request.write, UserWrite::ResolveLine { .. }) {
-                    lines::require_clear(&tx, request)?;
+                    lines::require_clear(&tx, &request)?;
                 }
                 self.bump(&tx)?
             }
@@ -1172,9 +1234,12 @@ impl WriterThread {
             crate::user_writes::apply_resolving(
                 &tx,
                 &source_snapshot,
-                request,
+                &request,
                 number,
-                crate::user_writes::Preparation::plain(preparation),
+                crate::user_writes::Preparation {
+                    reused_page: reused_page.as_deref(),
+                    ..crate::user_writes::Preparation::plain(preparation)
+                },
             )?
         };
         scoped::require_current(&location, scope)?;

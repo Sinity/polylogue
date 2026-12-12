@@ -314,7 +314,11 @@ pub(crate) fn already_restored(conn: &Connection, prepared: &PreparedRequest) ->
     })
 }
 
-fn insert_request(conn: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
+pub(crate) fn insert_request(
+    conn: &Connection,
+    prepared: &PreparedRequest,
+    counter: i64,
+) -> Result<()> {
     conn.execute("INSERT INTO authored.request(id,content_hash,created_at,request,outcome,effect,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![prepared.request.id,&request_hash(&prepared.request)?[..],prepared.request.at.unix_ms(),pack(&prepared.request)?,pack(&prepared.outcome)?,pack(&prepared.effect)?,counter])?;
     Ok(())
 }

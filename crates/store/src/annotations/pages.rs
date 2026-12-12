@@ -50,6 +50,16 @@ fn ambiguous(reference: &RevisionReference, roots: Vec<String>) -> StoreError {
     }
 }
 
+fn current_named(conn: &Connection, name: &str) -> Result<Vec<String>> {
+    texts(
+        conn,
+        "SELECT DISTINCT a.root FROM authored.annotation a
+         JOIN authored.annotation_current c ON c.id=a.id AND c.state='current'
+         WHERE a.kind='page' AND a.key=?1 ORDER BY a.root",
+        name,
+    )
+}
+
 /// The page `reference` names, by root or by name. A name resolves to the
 /// one current page that carries it, else to the one page that carried it
 /// in an earlier revision; a name no page carried names a wanted page.
@@ -58,21 +68,11 @@ pub(crate) fn lookup(
     reference: &RevisionReference,
 ) -> Result<Option<StoredPage>> {
     let asked = &reference.root;
-    let is_root: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?1 AND kind='page')",
-        )?
-        .query_row([asked], |row| row.get(0))?;
+    let is_root = is_page_root(conn, asked)?;
     let root = if is_root {
         asked.clone()
     } else {
-        let mut named = texts(
-            conn,
-            "SELECT DISTINCT a.root FROM authored.annotation a
-             JOIN authored.annotation_current c ON c.id=a.id AND c.state='current'
-             WHERE a.kind='page' AND a.key=?1 ORDER BY a.root",
-            asked,
-        )?;
+        let mut named = current_named(conn, asked)?;
         if named.is_empty() {
             named = texts(
                 conn,
@@ -173,125 +173,161 @@ fn no_page(reference: &Reference) -> StoreError {
     .into()
 }
 
-/// The pages the records of one request are placed on, decided while the
-/// request is planned, inside its transaction.
-///
-/// A request may write a page record and, after it, records that name that
-/// record by its planned ID: slots placed on the page, a note about it.
-/// Such a record makes the page when no page has the name. When one has
-/// (another request made it first), the record is not written, so the page
-/// that exists keeps its title and layout, and the later records name that
-/// page's root instead. A slot therefore always links to a page's root: one
-/// already stored, or one this request starts.
-pub(crate) struct PlannedPages {
-    ids: Vec<String>,
-    /// Per statement: a page record that later statements are placed on.
-    makes: Vec<bool>,
-    /// The planned ID of each page record placed so far, with its root.
-    roots: std::collections::BTreeMap<String, String>,
-}
-
-impl PlannedPages {
-    pub(crate) fn new(request: &str, statements: &[&NewAnnotation]) -> Self {
-        let count = statements.len();
-        let ids: Vec<String> = (1..=count)
-            .map(|n| authored::write_id(request, n, count))
-            .collect();
-        let makes = statements
-            .iter()
-            .enumerate()
-            .map(|(index, statement)| {
-                let own = polylogue_model::page::page_reference(&ids[index]);
-                statement.kind == AnnotationKind::Page
-                    && !statement
-                        .links
-                        .iter()
-                        .any(|link| link.role == LinkRole::Revises)
-                    && statements[index + 1..]
-                        .iter()
-                        .any(|later| later.links.iter().any(|link| link.reference == own))
-            })
-            .collect();
-        Self {
-            ids,
-            makes,
-            roots: Default::default(),
+/// A concrete Page child retains the default header's ordinal even if
+/// another writer claimed its name first. Only its new facts are effects.
+pub(crate) fn append(
+    conn: &Connection,
+    request: &str,
+    append: polylogue_model::page::Append,
+) -> Result<(Vec<NewAnnotation>, Option<String>)> {
+    use polylogue_model::annotation::values::Heading;
+    use polylogue_model::page::{
+        Destination, Display, PlacedSlot, SlotBody, default_page, headings_titled, order_suffix,
+        page_reference, position_at_end, write_id,
+    };
+    let (asked, ensure) = match append.destination {
+        Destination::Existing(root) => (root, false),
+        Destination::Ensure(name) => (name, true),
+    };
+    let reference = RevisionReference {
+        root: asked.clone(),
+        revision: None,
+    };
+    let root = if ensure {
+        // Earlier names and withdrawn records hold no name. An Ensure
+        // selects only a current claimant, never a historical alias.
+        let mut roots = current_named(conn, &asked)?;
+        match roots.len() {
+            0 => None,
+            1 => roots.pop(),
+            _ => return Err(ambiguous(&reference, roots)),
         }
-    }
-
-    /// Before statement `index` is planned: its links to a page record of
-    /// this request name that page's root, and its `slot_of` link must name
-    /// a page's root. Says whether the statement makes a page only when no
-    /// page has its name.
-    pub(crate) fn before(
-        &self,
-        conn: &Connection,
-        index: usize,
-        statement: &mut NewAnnotation,
-    ) -> Result<bool> {
-        for link in &mut statement.links {
-            let Reference::Page(RevisionReference {
+    } else {
+        Some(asked.clone())
+    };
+    let found = if let Some(root) = root {
+        // An incomplete restored family must not fall through to a
+        // different Page that happens to have its root as a name.
+        if !is_page_root(conn, &root)? {
+            return Err(no_page(&page_reference(&root)));
+        }
+        lookup(
+            conn,
+            &RevisionReference {
                 root,
                 revision: None,
-            }) = &link.reference
-            else {
-                continue;
-            };
-            if let Some(actual) = self.roots.get(root) {
-                link.reference = polylogue_model::page::page_reference(actual);
-            }
+            },
+        )?
+    } else {
+        None
+    };
+    let mut existing = Vec::new();
+    let mut reused = None;
+    if let Some(page) = &found {
+        let current = page.current.as_ref().ok_or_else(|| StoreError::Selection {
+            code: polylogue_model::Code::Refused,
+            message: format!(
+                "{} is withdrawn and takes no writes",
+                page_reference(&page.root)
+            ),
+        })?;
+        if ensure {
+            reused = Some(current.fact.id.clone());
         }
-        for link in &statement.links {
-            if link.role != LinkRole::SlotOf {
-                continue;
-            }
-            let on_a_page = match &link.reference {
-                Reference::Page(RevisionReference {
-                    root,
-                    revision: None,
-                }) => self.roots.values().any(|made| made == root) || is_page_root(conn, root)?,
-                _ => false,
-            };
-            if !on_a_page {
-                return Err(no_page(&link.reference));
-            }
-        }
-        Ok(self.makes[index])
+        existing = slots(conn, &page.root)?
+            .into_iter()
+            .filter_map(|slot| PlacedSlot::new(slot).ok())
+            .collect();
     }
+    let mut parent = None;
+    let mut heading = None;
+    if let Some(title) = append.section {
+        match headings_titled(&existing, &title).as_slice() {
+            [] => {
+                heading = Some(Heading {
+                    text: title,
+                    level: 2,
+                })
+            }
+            [slot] => parent = Some(slot.root().to_owned()),
+            matches => {
+                return Err(StoreError::Ambiguous {
+                    reference: format!("section {title:?} of {}", page_reference(&asked)),
+                    candidates: matches
+                        .iter()
+                        .map(|slot| slot.reference().to_string())
+                        .collect(),
+                });
+            }
+        }
+    }
+    if append.items.count() == 0 {
+        return Err(polylogue_model::Reason::NoStatements {}.into());
+    }
+    let total = usize::from(ensure) + usize::from(heading.is_some()) + append.items.count();
+    let mut statements = Vec::with_capacity(total);
+    if ensure {
+        statements.push(default_page(&asked));
+    }
+    let root = found.map_or_else(|| write_id(request, 1, total), |page| page.root);
+    let suffix = order_suffix(request);
+    if let Some(heading) = heading {
+        statements.push(Display::default().slot(
+            &root,
+            None,
+            position_at_end(&existing, None, None, suffix),
+            None,
+            SlotBody::Heading(&heading),
+        ));
+        parent = Some(write_id(request, statements.len(), total));
+    }
+    let mut last = None;
+    let own = append.items.statements(
+        &root,
+        parent.as_deref(),
+        &write_id(request, statements.len() + 1, total),
+        || {
+            // Only the first position needs to consult the existing siblings.
+            let siblings = if last.is_none() {
+                existing.as_slice()
+            } else {
+                &[]
+            };
+            let next = position_at_end(siblings, parent.as_deref(), last.as_ref(), suffix);
+            last = Some(next.clone());
+            next
+        },
+    );
+    statements.extend(own);
+    Ok((statements, reused))
+}
 
-    /// After statement `index` is planned: a page record's root is the
-    /// family it starts or revises, or the page that already has its name.
-    pub(crate) fn after(
-        &mut self,
-        index: usize,
-        statement: &NewAnnotation,
-        placed: &authored::Placed,
-    ) -> Result<()> {
-        if statement.kind != AnnotationKind::Page {
-            return Ok(());
-        }
-        let roots: BTreeSet<&str> = match placed {
-            authored::Placed::Written { revision, .. } => [revision.root.as_str()].into(),
-            authored::Placed::Already { heads } => {
-                heads.iter().map(|head| head.root.as_str()).collect()
-            }
+/// An earlier Page edition in this transaction identifies its actual
+/// family. A pre-existing edition ID is never a substitute for a root.
+pub(super) fn bind_links(
+    conn: &Connection,
+    statement: &mut NewAnnotation,
+    counter: i64,
+) -> Result<()> {
+    use rusqlite::OptionalExtension as _;
+    for link in &mut statement.links {
+        let Reference::Page(RevisionReference {
+            root,
+            revision: None,
+        }) = &mut link.reference
+        else {
+            continue;
         };
-        match roots.into_iter().collect::<Vec<_>>().as_slice() {
-            [root] => {
-                self.roots
-                    .insert(self.ids[index].clone(), (*root).to_owned());
-                Ok(())
-            }
-            // Several pages carry the name: neither is chosen.
-            roots => Err(StoreError::Ambiguous {
-                reference: format!("page:{}", statement.key.as_deref().unwrap_or_default()),
-                candidates: roots
-                    .iter()
-                    .map(|root| polylogue_model::page::page_reference(root).to_string())
-                    .collect(),
-            }),
+        let actual: Option<String> = conn.prepare_cached(
+            "SELECT root FROM authored.annotation WHERE id=?1 AND kind='page' AND (root=id OR commit_number=?2)",
+        )?.query_row(params![root.as_str(), counter], |row| row.get(0)).optional()?;
+        match actual {
+            Some(actual) => *root = actual,
+            None if link.role == LinkRole::SlotOf => return Err(no_page(&link.reference)),
+            None => {}
         }
     }
+    Ok(())
 }
 
 /// A record restored from a bundle or the stream was accepted where it was

@@ -364,12 +364,36 @@ impl AssertQueryOutcome {
 /// One user write with the request that carries it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct UserRequest {
+pub struct UserRequest<W = UserWrite> {
     pub id: String,
     pub machine: String,
     pub authorship: Authorship,
     pub at: Timestamp,
-    pub write: UserWrite,
+    pub write: W,
+}
+
+/// In-flight commands. Only the resolved UserWrite is serializable.
+pub enum StepWrite {
+    Ready(UserWrite),
+    Append(crate::page::Append),
+}
+
+impl From<UserWrite> for StepWrite {
+    fn from(write: UserWrite) -> Self {
+        Self::Ready(write)
+    }
+}
+
+impl<W> UserRequest<W> {
+    pub fn map_write<T>(self, f: impl FnOnce(W) -> T) -> UserRequest<T> {
+        UserRequest {
+            id: self.id,
+            machine: self.machine,
+            authorship: self.authorship,
+            at: self.at,
+            write: f(self.write),
+        }
+    }
 }
 
 /// A new chat action, as the writer stores it.

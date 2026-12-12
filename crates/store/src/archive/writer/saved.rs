@@ -12,7 +12,12 @@ impl WriterThread {
         scope: Option<&crate::ReadScopeToken>,
     ) -> Result<Option<crate::ReadScopeToken>> {
         let needed = match &request.write {
-            UserWrite::ReviseAnnotations { .. } => true,
+            UserWrite::ReviseAnnotations { bases, .. } => match bases.first() {
+                Some(base) => self.conn.prepare_cached(
+                    "SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?2 AND kind='saved_query'"
+                )?.exists(rusqlite::params![base.revision, base.root])?,
+                None => false,
+            },
             UserWrite::Save(save) => save.name.is_some(),
             UserWrite::Assert { annotations } => annotations
                 .iter()
@@ -40,14 +45,16 @@ impl WriterThread {
             rusqlite::Transaction::new_unchecked(index, rusqlite::TransactionBehavior::Deferred)?;
         // A savepoint on this writer's own connection, always rolled back,
         // before the real write of the same request on this thread.
+        let next = i64::try_from(self.position()?.authored)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| StoreError::internal("authored position overflow"))?;
         let prepared = crate::authored_records::trial(&self.conn, |authored| {
             crate::user_writes::apply_resolving(
                 authored,
                 &source_snapshot,
                 request,
-                // Copied and pending baseline records use zero. Keep the
-                // proposal separate when capturing its private effects.
-                1,
+                next,
                 crate::user_writes::Preparation::preflight(preparation, &mut provisional),
             )?;
             super::query_objects::PreparedObjects::validate(authored, selected, provisional)

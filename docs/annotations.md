@@ -181,12 +181,10 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
 1. **Idempotency.** The same request ID with the same content hash returns the original reply (`repeat: true`); with other content it is refused as `conflict`. The CLI makes a fresh request ID per invocation; an MCP or HTTP call without one gets an ID derived from its author, tool, operation and arguments, so a re-issued call never writes twice ([agents.md](agents.md#retries-never-write-twice)).
 2. **Author**, computed as [authorship](#authorship) describes.
 3. **Resolution.** References resolve; the selection was resolved once for the whole line ([interfaces.md](interfaces.md#steps)).
-   Page placement, edits and withdrawals refine that selection against one read
-   before writing. Retrying a committed step on the same authenticated line
-   uses the original write and receipt, even if a page name now resolves to
-   another record.
-4. **Validation:** the kind's shape, cardinality, the rubric's allowance, a stale base.
-5. **Insert** with `commit_number`. A step over many rows writes one annotation per row in one request, numbered `<request>.1`, `<request>.2`, …; a large write commits in steps under one request ID so the single writer never stalls live capture.
+   Edits carry exact bases. A Page append carries an existing root or a name
+   to create if absent. The writer resolves the section and order in the transaction.
+4. **Validation and insertion.** The writer checks each statement's shape, cardinality, rubric and bases against the actual preceding facts. It records the resulting family, revision links and text witnesses before resolving the next statement. A reused tag or Page consumes its numbered position without creating a revision.
+5. **Commit.** One step commits its numbered revisions (`<request>.1`, `<request>.2`, …), current states and receipt together. A refusal rolls them all back. Only writes defining a saved query require validation before the query writer stores its immutable objects. The authored writer releases the trial transaction before waiting for those objects and revalidates against the acknowledged definitions before commit.
 6. **Reply** with the committed references, the count, the recorded author and channel, and **the undo line**: a declared `withdraw` command over the exact created revisions, passed on standard input for a bulk write. Existing annotations reused by the write get no new undo; a retry retains the original undo. Refusals carry their kind: `conflict`, `ambiguous` and `needs_all` as codes, and as typed reasons ([interfaces.md](interfaces.md#exit-codes)) `bad_value` with the kind and the shape it broke, `not_allowed_by_rubric` with the field and the part refused (the value, an abstention, a confidence or a rationale), `single_valued_bulk` with the kind and the row count, and `slot_taken` with the holders.
 
 Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the saved result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.

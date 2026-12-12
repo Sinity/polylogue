@@ -92,8 +92,10 @@ pub(super) fn apply(
     save: &polylogue_model::user::Save,
     context: WriteContext<'_>,
     resolve: &mut SavedResolver<'_>,
-) -> Result<SaveReport> {
+    trial: bool,
+) -> Result<(SaveReport, polylogue_model::authored::SavedResult)> {
     let request = context.request;
+    let counter = context.counter;
     if save.name.is_none() && save.watch.is_some() {
         return Err(Reason::WatchNeedsName {}.into());
     }
@@ -106,9 +108,6 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
-    let rows = crate::selection::decode_saved_result_body(&request.id, &save.rows_json)?
-        .rows
-        .len() as u64;
     let mut statements = Vec::new();
     let mut saved_part = None;
     let mut watch_part = None;
@@ -253,31 +252,38 @@ pub(super) fn apply(
             part.new_rule = !parts[index].repeat;
         }
     }
-    crate::authored_records::insert_saved_result(
-        conn,
-        &polylogue_model::authored::SavedResult {
-            id: request.id.clone(),
-            name: save.name.clone(),
-            query: save.query.clone(),
-            ran_at: request.at,
-            read_position: save.read_position.clone(),
-            rows_json: save.rows_json.clone(),
+    let kept = polylogue_model::authored::SavedResult {
+        id: request.id.clone(),
+        name: save.name.clone(),
+        query: save.query.clone(),
+        ran_at: polylogue_model::Timestamp::from_unix_ms(request.at.unix_ms())
+            .expect("a stored millisecond timestamp remains representable"),
+        read_position: save.read_position.clone(),
+        rows_json: save.rows_json.clone(),
+    };
+    let rows = if trial {
+        crate::selection::decode_saved_result_body(&kept.id, &kept.rows_json)?
+            .rows
+            .len() as u64
+    } else {
+        crate::authored_records::insert_saved_result(conn, &kept, counter)?
+    };
+    Ok((
+        SaveReport {
+            request: request.id.clone(),
+            saved: saved_part,
+            saved_rows: SavedResultSummary {
+                result: polylogue_model::Reference::Result {
+                    id: request.id.clone(),
+                    row: None,
+                }
+                .to_string(),
+                rows,
+                at: request.at,
+            },
+            watch: watch_part,
+            repeat: false,
         },
-        context.counter,
-    )?;
-    Ok(SaveReport {
-        request: request.id.clone(),
-        saved: saved_part,
-        saved_rows: SavedResultSummary {
-            result: polylogue_model::Reference::Result {
-                id: request.id.clone(),
-                row: None,
-            }
-            .to_string(),
-            rows,
-            at: request.at,
-        },
-        watch: watch_part,
-        repeat: false,
-    })
+        kept,
+    ))
 }
