@@ -6,7 +6,21 @@ use std::time::{Duration, Instant};
 #[test]
 fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
     let limit = ReadLimit::without_deadline(Default::default());
+    let stages = [
+        "read resolve",
+        "read composition",
+        "read message selection",
+        "read header",
+        "read page entries",
+        "read coverage",
+        "read connection checkout",
+        "opening read snapshot",
+        "query history acknowledgement",
+    ];
     limit.scope(|| {
+        for stage in stages {
+            ReadLimit::set_stage(stage);
+        }
         ReadLimit::set_stage("query preparation");
         ReadLimit::during_stage("query start acknowledgement", || Ok::<_, ()>(())).unwrap();
         assert_eq!(limit.stage(), Some("query preparation"));
@@ -26,7 +40,10 @@ fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
     let line = read_record(Duration::from_secs(2), "rows", identifier, true, &limit).unwrap();
     assert!(line.starts_with("slow read rows ("));
     assert!(line.contains("degraded in 2000.0 ms, 0 SQLite steps"));
-    assert!(line.contains("query preparation"));
+    for stage in stages {
+        assert!(line.contains(stage), "missing {stage} in {line}");
+    }
+    assert_eq!(line.matches("query preparation").count(), 1);
     assert!(line.contains("query start acknowledgement"));
     assert!(line.contains("page"));
     assert!(!line.contains(identifier));

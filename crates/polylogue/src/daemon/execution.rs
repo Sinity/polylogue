@@ -101,11 +101,12 @@ pub(crate) fn read_record(
         |_| blake3::hash(request_id.as_bytes()).to_hex()[..16].to_owned(),
         |uuid| uuid.to_string(),
     );
+    // Each static stage occurs once, even across many pages. A short
+    // stage must not disappear when another one takes longer.
     let mut stages = limit.stage_timings();
     stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
     let stages = stages
         .into_iter()
-        .take(8)
         .map(|(name, elapsed)| format!("{name} {:.1} ms", elapsed.as_secs_f64() * 1000.0))
         .collect::<Vec<_>>()
         .join(", ");
