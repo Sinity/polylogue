@@ -13,25 +13,7 @@ pub fn with_catalog(
     text: &str,
     catalog: &query_language::catalog::Catalog,
 ) -> Result<Query, QueryError> {
-    use polylogue_model::{Reference, ReferenceKind};
-    let result_row =
-        if Reference::written_kind(text.trim(), |_| false) == Some(ReferenceKind::Result) {
-            match Reference::parse(text.trim()) {
-                Ok(reference @ Reference::Result { row: Some(_), .. }) => {
-                    Some(reference.selection_text())
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-    let syntax = result_row.as_deref().unwrap_or(text);
-    let parsed = crate::reads::parse(syntax, catalog);
-    if result_row.is_some() {
-        return parsed.map_err(|error| QueryError::language(error, syntax));
-    }
-
-    let mut query = parsed.map_err(|mut error| {
+    let mut query = crate::reads::parse(text, catalog).map_err(|mut error| {
         if error.kind == query_language::ErrorKind::UnknownField
             && text
                 .get(error.position..error.position + error.length)
@@ -67,9 +49,50 @@ pub fn with_catalog(
         }
         QueryError::language(error, text)
     })?;
+    bind_result_address(text, catalog, &mut query);
     refuse_unbuilt_unit(text, &query)?;
     select_address_unit(&mut query);
     Ok(query)
+}
+
+/// A bare result selector can be a printed Polylogue address. Quoted keys
+/// are already literal, including any percent escapes or fragment markers.
+fn bind_result_address(text: &str, catalog: &query_language::catalog::Catalog, query: &mut Query) {
+    use crate::ast::{Span, Transform, TransformKind};
+    use polylogue_model::Reference;
+    let Source::Result { reference, .. } = &mut query.source else {
+        return;
+    };
+    let Some(source) = query_language::parse::sole_result_source(text, catalog) else {
+        return;
+    };
+    if source.quoted {
+        return;
+    }
+    let Ok(Reference::Result { id, row }) = Reference::parse(&format!("result:{}", source.id))
+    else {
+        return;
+    };
+    if source.explicit_part && row.is_some() {
+        return;
+    }
+    *reference = format!("result:{id}");
+    if let Some(row) = row {
+        let span = Span {
+            start: text.len() - text.trim_start().len(),
+            end: text.trim_end().len(),
+        };
+        query.transforms.extend([
+            Transform {
+                kind: TransformKind::Offset { count: row },
+                span,
+            },
+            Transform {
+                kind: TransformKind::Limit { count: 1 },
+                span,
+            },
+        ]);
+    }
 }
 
 /// A query whose first word is the bare name of a unit this build lacks

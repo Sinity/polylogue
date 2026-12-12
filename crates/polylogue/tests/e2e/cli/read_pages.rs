@@ -135,6 +135,59 @@ fn continue_command(out: &std::process::Output) -> Option<String> {
 }
 
 #[test]
+fn printed_kept_read_resumes_the_same_ordinal_after_resave_and_restart() {
+    use polylogue_model::read::ReadDocument;
+    let dir = tempfile::tempdir().unwrap();
+    let (env, daemon) = three_prompts(dir.path());
+    let save = |id, selection| {
+        let out = cli(
+            &env,
+            &["--request-id", id, "--all", selection, "save", "kept"],
+        );
+        assert!(out.status.success(), "{out:?}");
+    };
+    save("original#part%23", "messages | sort by id");
+    let read = |budget| {
+        let out = cli(
+            &env,
+            &[
+                "result:kept#1",
+                "read",
+                "--format",
+                "json",
+                "--budget",
+                budget,
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        out
+    };
+    let first = read("1");
+    let command = continue_command(&first).unwrap();
+    let first: ReadDocument = serde_json::from_slice(&first.stdout).unwrap();
+    save("replacement", "messages | sort by id | offset 1");
+    drop(daemon);
+    let _reopened = start_daemon(&env);
+    let mut current = Items::default();
+    current.push_document(&serde_json::from_slice(&read("4000").stdout).unwrap());
+    assert_eq!(current.text(), "third marker gamma");
+
+    let resumed = printed_cli(&env, &command);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let second: ReadDocument = serde_json::from_slice(&resumed.stdout).unwrap();
+    let mut original = Items::default();
+    original.push_document(&first);
+    original.push_document(&second);
+    if let Some(mut rest) = second.footer.next {
+        rest.request.arguments["steps"][0]["budget"] = 4000.into();
+        original.push(&followed_page(&env, &rest));
+    }
+    assert_eq!(original.text(), "second marker beta");
+    let back = followed_page(&env, &second.footer.previous.unwrap());
+    assert_eq!(back.document.items, first.items);
+}
+
+#[test]
 fn read_without_json_on_pipe_prints_continue_command_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let (env, _daemon) = three_prompts(dir.path());
