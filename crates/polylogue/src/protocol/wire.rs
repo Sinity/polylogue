@@ -7,11 +7,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// The `protocol` a client sends when it reads replies by the fields it
-/// knows and ignores the rest, so a reply that gains a field does not stop
-/// it; only such clients send it (the Python client), never this program.
-pub const IGNORES_UNKNOWN_FIELDS: &str = "ignores_unknown_fields";
-
 /// A display belongs to one reply, even on a persistent connection that
 /// sends the same request twice. The reply id is the socket's SSE id.
 #[derive(Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -252,7 +247,7 @@ pub fn incoming(text: &str) -> Result<IncomingRequest, Rejected> {
         .transpose()?;
     match protocol.as_deref() {
         None => return Err(Rejected::OtherProtocol(Reason::ClientOlderThanDaemon {})),
-        Some(protocol) if protocol == identity() || protocol == IGNORES_UNKNOWN_FIELDS => {}
+        Some(protocol) if protocol == identity() => {}
         Some(_) => {
             let named = |revision: Option<&str>| revision.unwrap_or("not recorded").to_owned();
             return Err(Rejected::OtherProtocol(Reason::OtherBuild {

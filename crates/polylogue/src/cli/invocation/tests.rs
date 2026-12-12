@@ -95,7 +95,14 @@ fn valued_globals_come_from_the_declarations() {
             vec!["polylogue".to_owned(), format!("--{name}={value}")],
         ] {
             let mut words = words;
-            words.extend(["internal".into(), "hook".into(), "Stop".into()]);
+            // A root --request selects a complete envelope. A command
+            // consumes its own --request as arguments after its name.
+            if name == "request" {
+                words.splice(1..1, ["internal".into(), "hook".into()]);
+                words.push("Stop".into());
+            } else {
+                words.extend(["internal".into(), "hook".into(), "Stop".into()]);
+            }
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
             let invocation = scanned(&words);
             assert!(
@@ -213,4 +220,62 @@ fn completion_keeps_valid_deployment_flags_beside_an_invalid_one() {
         completion.arguments,
         arguments(&["polylogue", "rows", "--config"])
     );
+}
+
+#[test]
+fn ready_options_are_root_only_and_keep_os_paths() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let path = OsString::from_vec(vec![b'/', 0xff]);
+    let mut args = arguments(&["polylogue", "--json", "--archive", "/a", "--socket"]);
+    args.push(path.clone());
+    args.extend(arguments(&["--request=-", "--read-only"]));
+    let invocation = scan(&args, &EnvSnapshot::from_values([]));
+    assert!(invocation.problem.is_none());
+    let Shape::Ready(ready) = invocation.shape else {
+        panic!("expected ready")
+    };
+    assert!(invocation.json && ready.read_only);
+    assert_eq!(ready.payload, "-");
+    assert_eq!(ready.socket.unwrap().as_os_str(), path.as_os_str());
+    assert_eq!(invocation.overrides.archive, Some("/a".into()));
+    let row = scanned(&["polylogue", "status", "--request", "{}"]);
+    assert!(matches!(row.shape, Shape::Command(Some(command)) if command.name == "status"));
+    assert_eq!(row.words, ["status", "--request", "{}"]);
+    let literal = scanned(&["polylogue", "--", "--request"]);
+    assert!(matches!(literal.shape, Shape::Line));
+    assert_eq!(literal.words, ["--", "--request"]);
+    let hosted = scanned(&[
+        "polylogue",
+        "internal",
+        "host",
+        "gemini-cli",
+        "--socket",
+        "/a",
+    ]);
+    assert!(
+        matches!(hosted.shape, Shape::Command(Some(command)) if command.name == "internal host")
+    );
+    assert!(hosted.problem.is_none());
+}
+
+#[test]
+fn ready_rejects_mixed_or_duplicate_options_before_dispatch() {
+    for extra in [
+        &["--request=-"][..],
+        &["--json", "--json"],
+        &["--deadline", "1"],
+        &["sessions"],
+        &["internal", "hook"],
+        &["--request-id", "replacement"],
+        &["--read-only", "--read-only"],
+        &["--socket=/a"],
+        &["--read-only", "--socket=/a", "--socket", "/b"],
+    ] {
+        let mut words = vec!["polylogue", "--request", "-"];
+        words.extend_from_slice(extra);
+        let invocation = scanned(&words);
+        assert!(invocation.problem.is_some(), "{words:?}");
+        assert!(!matches!(invocation.shape, Shape::Hook));
+    }
+    assert!(scanned(&["polylogue", "--read-only"]).problem.is_some());
 }

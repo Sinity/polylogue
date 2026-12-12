@@ -9,9 +9,9 @@ use std::process::{Command, Output};
 /// as a tool call of an agent session whose harness process this test
 /// process stands for, with the registry record Claude Code keeps for it
 /// (pid, start time, session, written now).
-const CALLER: &str = "e2e-caller";
+pub(super) const CALLER: &str = "e2e-caller";
 
-fn as_agent(env: &crate::Fixture, command: &mut Command) {
+pub(super) fn as_agent(env: &crate::Fixture, command: &mut Command) {
     let pid = std::process::id();
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
     let start = stat

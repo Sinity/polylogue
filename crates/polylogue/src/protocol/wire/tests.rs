@@ -64,8 +64,7 @@ fn bare_request_needs_no_caller_details() {
 
 /// A request of another protocol is refused by the protocol alone, whatever
 /// else it holds, naming both revisions; a line without one is from a build
-/// older than protocol identities; a client that ignores unknown fields is
-/// served (docs/interfaces.md, the socket protocol).
+/// older than protocol identities; the previous wildcard is also refused.
 #[test]
 fn a_request_of_another_protocol_is_refused_before_it_is_decoded() {
     let reason = |text: &str| match incoming(text) {
@@ -95,13 +94,15 @@ fn a_request_of_another_protocol_is_refused_before_it_is_decoded() {
             daemon: revision().unwrap_or("not recorded").into(),
         }
     );
-    assert!(incoming(&line(&request, Some(IGNORES_UNKNOWN_FIELDS), None)).is_ok());
+    assert!(matches!(
+        reason(r#"{"protocol":"ignores_unknown_fields","operation":false}"#),
+        Reason::OtherBuild { .. }
+    ));
     let refusal = Rejected::OtherProtocol(Reason::ClientOlderThanDaemon {}).failure();
     assert_eq!(refusal.code.as_deref(), Some("daemon_protocol_mismatch"));
 }
 
-/// This program names its own protocol, never the value only clients that
-/// ignore unknown fields may send.
+/// This program names its own protocol.
 #[test]
 fn this_program_sends_its_protocol_identity() {
     let request = request("own-identity");
@@ -112,7 +113,6 @@ fn this_program_sends_its_protocol_identity() {
     ))
     .unwrap();
     assert_eq!(wire["protocol"], identity());
-    assert_ne!(identity(), IGNORES_UNKNOWN_FIELDS);
     assert_eq!(identity().len(), 16);
 }
 

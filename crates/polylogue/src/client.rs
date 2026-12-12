@@ -426,7 +426,7 @@ fn answer_down(socket: &Path, answer: io::Result<Answer<Value>>) -> io::Result<A
     }
 }
 
-fn answer_with_deadline(answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
+pub(crate) fn answer_with_deadline(answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
     match answer {
         Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(Answer::error(
             crate::protocol::failure(polylogue_model::Code::DeadlineExceeded, error.to_string()),

@@ -21,7 +21,9 @@ pub(crate) mod write_out;
 use crate::commands::{COMMANDS, Cli, Command, CommandRunner, GROUPS, LocalRun};
 use clap::ArgAction;
 use clap::parser::{ArgMatches, ValueSource};
-use command_surface::{Answer, ArgumentForm, CliArgument, ParsedCommand, TextStyle};
+use command_surface::{
+    Answer, ArgumentForm, CliArgument, ParsedCommand, RunnableRequest, TextStyle,
+};
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::process::ExitCode;
@@ -246,84 +248,26 @@ fn chosen(matches: &ArgMatches) -> Option<(&'static Command, &ArgMatches)> {
 
 /// Clap owns presentation, OS-valued startup options and lexical placement.
 /// The shared parser alone turns the accepted words into values and an envelope.
-fn parsed(c: &Command, m: &ArgMatches) -> Result<ParsedCommand, String> {
-    let mut words = c.cli_words();
-    for option in invocation::GLOBAL_OPTIONS
-        .iter()
-        .filter(|option| option.owner == invocation::Owner::Line)
+fn parsed(c: &Command, m: &ArgMatches, words: &[String]) -> Result<ParsedCommand, String> {
+    if let Some(value) = m.get_one::<String>("deadline")
+        && let Some((message, _)) = line::deadline_refusal(value)
     {
-        let name = option.name;
-        if option.value.is_none() {
-            if m.get_flag(name) {
-                words.push(format!("--{name}"));
-            }
-        } else if let Some(value) = m.try_get_one::<String>(name).ok().flatten() {
-            if name == "deadline"
-                && let Some((message, _)) = line::deadline_refusal(value)
-            {
-                return Err(message);
-            }
-            words.extend([format!("--{name}"), value.clone()]);
-        }
+        return Err(message);
     }
-    let arguments = arguments_of(c);
     if m.get_one::<String>("request").is_some()
-        && arguments
+        && arguments_of(c)
             .iter()
             .any(|argument| m.value_source(&argument.spec.name) == Some(ValueSource::CommandLine))
     {
         return Err("--request cannot be mixed with operation arguments".into());
     }
-    // Options precede positionals so a Rest field keeps its literal words.
-    for positional in [false, true] {
-        for projected in &arguments {
-            let name = projected.spec.name.as_str();
-            let is_positional = matches!(
-                projected.spec.form,
-                ArgumentForm::Positional | ArgumentForm::Words | ArgumentForm::Rest
-            );
-            if is_positional != positional || m.value_source(name) != Some(ValueSource::CommandLine)
-            {
-                continue;
-            }
-            if projected.spec.form == ArgumentForm::Flag {
-                if m.get_flag(name) {
-                    words.push(format!("--{}", projected.spec.name.replace('_', "-")));
-                }
-                continue;
-            }
-            let Some(raw) = m.get_raw(name) else {
-                continue;
-            };
-            let raw: Vec<String> = raw
-                .map(|value| {
-                    value
-                        .to_str()
-                        .expect("operation arguments are UTF-8")
-                        .to_owned()
-                })
-                .collect();
-            if positional {
-                if matches!(
-                    projected.spec.form,
-                    ArgumentForm::Words | ArgumentForm::Rest
-                ) {
-                    words.push("--".into());
-                }
-                words.extend(raw);
-            } else {
-                for value in raw {
-                    words.extend([
-                        format!("--{}", projected.spec.name.replace('_', "-")),
-                        value,
-                    ]);
-                }
-            }
-        }
+    let command = crate::commands::declarations()
+        .parse_cli(words, polylogue_store::user_writes::new_request_id())
+        .map_err(|failure| failure.message)?;
+    if command.request.operation != c.name {
+        return Err(format!("arguments do not select {}", c.name));
     }
-    crate::commands::declarations()
-        .parse_cli(&words, polylogue_store::user_writes::new_request_id())
-        .map_err(|failure| failure.message)
+    Ok(command)
 }
 
 /// The command and values a command line names, for tests.
@@ -333,7 +277,11 @@ pub fn parse(argv: &[&str]) -> Result<(&'static Command, ParsedCommand), String>
         .try_get_matches_from(argv)
         .map_err(|e| e.to_string())?;
     let (c, m) = chosen(&matches).ok_or("no command")?;
-    Ok((c, parsed(c, m)?))
+    let words = argv[1..]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect::<Vec<_>>();
+    Ok((c, parsed(c, m, &words)?))
 }
 
 /// The command a command line names and the request arguments it sends,
@@ -349,11 +297,7 @@ pub fn request_arguments(
     ),
     String,
 > {
-    let matches = command()
-        .try_get_matches_from(argv)
-        .map_err(|e| e.to_string())?;
-    let (c, m) = chosen(&matches).ok_or("no command")?;
-    let values = parsed(c, m)?;
+    let (c, values) = parse(argv)?;
     let arguments = values
         .request
         .arguments
@@ -384,6 +328,7 @@ pub(crate) fn parse_error(error: clap::Error, output: crate::config::OutputConfi
 
 /// The chosen command and its checked values, or the exit of their refusal.
 fn command_values(
+    words: &[String],
     matches: &ArgMatches,
     output: crate::config::OutputConfig,
 ) -> Result<(&'static Command, ParsedCommand), ExitCode> {
@@ -396,7 +341,7 @@ fn command_values(
             "no such command",
         ));
     };
-    let parsed = parsed(command, matches)
+    let parsed = parsed(command, matches, words)
         .map_err(|error| fail(output, json, polylogue_model::Code::BadRequest, &error))?;
     if let CommandRunner::Local(local) = command.run {
         (local.validate)(&parsed.request.arguments).map_err(|error| {
@@ -411,15 +356,140 @@ fn command_values(
     Ok((command, parsed))
 }
 
+/// Decode one complete object. Deserializing directly into the envelope
+/// also rejects duplicate fields. Serde would accept a positional array
+/// for a struct, which is not the shared request format.
+fn ready_request(
+    payload: &str,
+    mut input: impl std::io::Read,
+) -> Result<RunnableRequest, crate::daemon::Failure> {
+    use crate::daemon::Failure;
+    let mut bytes = Vec::new();
+    let bytes = if payload == "-" {
+        input
+            .read_to_end(&mut bytes)
+            .map_err(|error| Failure::new(polylogue_model::Code::Io, error))?;
+        bytes.as_slice()
+    } else {
+        payload.as_bytes()
+    };
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(Failure::bad_request(
+            "--request needs one JSON request object",
+        ));
+    }
+    serde_json::from_slice(bytes).map_err(Failure::bad_request)
+}
+
+enum ReadyCall {
+    Rows(crate::protocol::line::Rows),
+    Command(&'static Command),
+}
+
+/// The original arguments go on the wire, including omitted options. The
+/// typed line selects delivery and bounds what a continuation may do.
+fn admit_ready(
+    call: &RunnableRequest,
+    read_only: bool,
+) -> Result<ReadyCall, crate::daemon::Failure> {
+    use crate::daemon::Failure;
+    use crate::daemon::handler::{self, Operation as _};
+    use crate::protocol::line::{Rows, Step};
+
+    let (command, _) = handler::accept(call)?;
+    if command.name == "rows" {
+        let rows = Rows::deserialize(&call.arguments).map_err(Failure::bad_request)?;
+        let policy = crate::daemon::service::line::Line::policy(
+            &rows,
+            polylogue_model::authorship::Channel::Cli,
+        )?;
+        handler::refused_options(command, &policy, call)?;
+        if rows.steps.iter().any(|step| matches!(step, Step::Pick(_))) {
+            return Err(crate::daemon::verbs::refused_pick());
+        }
+        // Check the requested steps even in a preview, where execution
+        // would suppress both effects and streaming.
+        if read_only {
+            let streams = rows.steps.iter().any(
+                |step| matches!(step, Step::Read(read) if read.follow || read.delivery.streams()),
+            );
+            if rows.access() != crate::commands::ToolAccess::Read || rows.wait.is_some() || streams
+            {
+                return Err(Failure::bad_request(
+                    "--read-only requires finite read-only rows without wait or follow",
+                ));
+            }
+        }
+        return Ok(ReadyCall::Rows(rows));
+    }
+    if read_only {
+        return Err(Failure::bad_request("--read-only takes only rows requests"));
+    }
+    if command.cli.hidden() || command.read_stdin.is_some() || command.deliver.is_some() {
+        return Err(Failure::bad_request(format!(
+            "{} requires its dedicated command",
+            command.name
+        )));
+    }
+    if command.name == "status" {
+        let status = crate::protocol::status::Arguments::deserialize(&call.arguments)
+            .map_err(Failure::bad_request)?;
+        if status.watch || status.line {
+            return Err(Failure::bad_request(
+                "use status directly for --watch or --line",
+            ));
+        }
+    }
+    Ok(ReadyCall::Command(command))
+}
+
+pub(crate) fn run_ready(
+    ready: &invocation::Ready,
+    json: bool,
+    output: crate::config::OutputConfig,
+    client: impl FnOnce() -> Result<crate::config::Client, ExitCode>,
+) -> ExitCode {
+    let call = match ready_request(&ready.payload, std::io::stdin().lock()) {
+        Ok(call) => call,
+        Err(error) => return fail_with(output, json, &error.error, &[]),
+    };
+    let delivery = match admit_ready(&call, ready.read_only || ready.socket.is_some()) {
+        Ok(delivery) => delivery,
+        Err(error) => return fail_with(output, json, &error.error, &[]),
+    };
+    let client = match client() {
+        Ok(client) => client,
+        Err(exit) => return exit,
+    };
+    match delivery {
+        ReadyCall::Rows(rows) => {
+            run_line::ready(&call, rows, json, ready.socket.as_deref(), &client)
+        }
+        ReadyCall::Command(command) => {
+            let spec = crate::commands::declarations()
+                .spec_named(command.name)
+                .expect("declared command");
+            let values = ParsedCommand {
+                request: call,
+                kind: spec.kind.clone(),
+                json,
+                calling_process: Default::default(),
+            };
+            request(command, &values, &client)
+        }
+    }
+}
+
 /// Runs the command a command line chose, loading only the configuration
 /// it needs: none, the client's, or the whole deployment.
 pub(crate) fn run_command(
+    words: &[String],
     matches: &ArgMatches,
     output: crate::config::OutputConfig,
     client: impl FnOnce() -> Result<crate::config::Client, ExitCode>,
     startup: impl FnOnce() -> Result<crate::config::Startup, ExitCode>,
 ) -> ExitCode {
-    let (command, mut values) = match command_values(matches, output) {
+    let (command, mut values) = match command_values(words, matches, output) {
         Ok(values) => values,
         Err(exit) => return exit,
     };
@@ -499,11 +569,11 @@ pub(crate) fn bare_status(line: &line::LineOptions, client: &crate::config::Clie
             argv.extend([name.to_owned(), value.clone()]);
         }
     }
-    let matches = match command().try_get_matches_from(argv) {
+    let matches = match command().try_get_matches_from(&argv) {
         Ok(matches) => matches,
         Err(error) => return parse_error(error, client.output),
     };
-    match command_values(&matches, client.output) {
+    match command_values(&argv[1..], &matches, client.output) {
         Ok((command, values)) => request(command, &values, client),
         Err(exit) => exit,
     }
@@ -560,14 +630,7 @@ fn show(
     let json = values.json;
     let outcome_code = answer.exit_code();
     if json && cmd.output.is_none() {
-        println!(
-            "{}",
-            polylogue_render::terminal::json(
-                &serde_json::to_value(&answer).expect("answer serializes"),
-                false
-            )
-        );
-        return ExitCode::from(outcome_code);
+        return json_answer(&answer, policy);
     }
     if answer.is_error() {
         return fail_answer(policy, json, &answer);
@@ -663,19 +726,12 @@ pub fn status_output(
     };
     if !arguments.line {
         if json {
-            println!(
-                "{}",
-                polylogue_render::terminal::json(
-                    &serde_json::to_value(answer).expect("answer serializes"),
-                    false
-                )
-            );
-        } else {
-            let verification = status.verification.take();
-            print!("{}", status_view(&status, client, &arguments));
-            if let Some(found) = verification {
-                print!("{}", print::verification(&found, style(client.output)));
-            }
+            return json_answer(answer, client.output);
+        }
+        let verification = status.verification.take();
+        print!("{}", status_view(&status, client, &arguments));
+        if let Some(found) = verification {
+            print!("{}", print::verification(&found, style(client.output)));
         }
         return ExitCode::from(answer.exit_code());
     }
@@ -865,17 +921,22 @@ pub(crate) fn fail_answer(
     answer: &command_surface::Answer<Value>,
 ) -> ExitCode {
     if json {
-        println!(
-            "{}",
-            polylogue_render::terminal::json(
-                &serde_json::to_value(answer).expect("answer serializes"),
-                false
-            )
-        );
-    } else {
-        eprint!("{}", print::failure(answer, output.stderr_color()));
+        return json_answer(answer, output);
     }
+    eprint!("{}", print::failure(answer, output.stderr_color()));
     ExitCode::from(answer.exit_code())
+}
+
+fn json_answer(answer: &Answer<Value>, output: crate::config::OutputConfig) -> ExitCode {
+    match run_line::write_json(answer) {
+        Ok(()) => ExitCode::from(answer.exit_code()),
+        Err(error) => fail(
+            output,
+            false,
+            polylogue_model::Code::ReadOutput,
+            &error.to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]

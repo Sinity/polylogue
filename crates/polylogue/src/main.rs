@@ -142,7 +142,7 @@ fn run() -> ExitCode {
             if matches!(invocation.shape, Shape::Help) {
                 argv[1] = "help".into();
             }
-            let matches = match cli::command().try_get_matches_from(argv) {
+            let matches = match cli::command().try_get_matches_from(&argv) {
                 Ok(matches) => matches,
                 Err(error) => {
                     client_pipe_signal();
@@ -156,11 +156,18 @@ fn run() -> ExitCode {
                 client_pipe_signal();
             }
             cli::run_command(
+                &argv[1..],
                 &matches,
                 process.output,
                 || load_client(&process, &invocation, &start),
                 || load_startup(&process, &invocation, &start),
             )
+        }
+        Shape::Ready(ready) => {
+            client_pipe_signal();
+            cli::run_ready(ready, invocation.json, process.output, || {
+                load_client(&process, &invocation, &start)
+            })
         }
         Shape::Line => {
             client_pipe_signal();

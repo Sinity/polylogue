@@ -192,7 +192,7 @@ fn flag_value(word: &str, assigned: Option<&str>) -> Result<bool, Refusal> {
 /// is written as a duration (`40s`): the option takes milliseconds or `none`
 /// on every surface, so the refusal names the value to type.
 pub(crate) fn deadline_refusal(value: &str) -> Option<(String, Option<i64>)> {
-    if value == "none" || value.parse::<u64>().is_ok() {
+    if value.parse::<command_surface::Deadline>().is_ok() {
         return None;
     }
     Some(match crate::notices::duration(value) {
