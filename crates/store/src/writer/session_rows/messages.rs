@@ -891,65 +891,6 @@ fn text_keys(texts: &[Option<[u8; 32]>], resolved: &HashMap<[u8; 32], i64>) -> R
     Ok(serde_json::to_string(&keys)?)
 }
 
-/// Whether a stored statement holds the same bytes as a prepared message.
-/// Version equality alone does not establish it: some packs name values
-/// left in their own chain's bytes by their place there, so equal bytes
-/// mean the same only within one chain (`own`).
-fn same_bytes(
-    tx: &Connection,
-    reader: &mut crate::content::Reader,
-    step: &PreparedPart,
-    index: usize,
-    (hash, layout, stored): (&[u8], &ParseLayout, ContentRange),
-    own: bool,
-    decoded: &mut Option<(usize, Vec<u8>)>,
-) -> Result<bool> {
-    let incoming = &step.rows.messages[index].1;
-    if hash != incoming.hash
-        || u64::try_from(stored.length).ok() != Some(incoming.content.length)
-        || incoming.layout() != *layout
-        || (!own
-            && !step.rows.messages[index]
-                .0
-                .attributes
-                .stored_fields
-                .is_empty())
-    {
-        return Ok(false);
-    }
-    same_piece(tx, reader, step, index, stored, decoded)
-}
-
-fn same_piece(
-    tx: &Connection,
-    reader: &mut crate::content::Reader,
-    step: &PreparedPart,
-    index: usize,
-    stored: ContentRange,
-    decoded: &mut Option<(usize, Vec<u8>)>,
-) -> Result<bool> {
-    let incoming = &step.rows.messages[index].1;
-    // The step's pieces lie in its groups in order: the group decoded for
-    // the piece before serves this one.
-    let place = incoming.content;
-    if decoded
-        .as_ref()
-        .is_none_or(|(group, _)| *group != place.group)
-    {
-        *decoded = Some((
-            place.group,
-            crate::content::decode(&step.rows.content.get(place.group)?.body)?,
-        ));
-    }
-    let packed = decoded
-        .as_ref()
-        .and_then(|(_, bytes)| {
-            bytes.get(place.start as usize..(place.start + place.length) as usize)
-        })
-        .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
-    Ok(reader.bytes(tx, stored)? == packed)
-}
-
 /// One selected occurrence and the other observations of its source slot.
 struct Slot {
     index: usize,
@@ -1014,31 +955,77 @@ struct Edit {
     body: Body,
 }
 
-struct SourceReader {
-    stored: crate::content::Reader,
+/// Compare pieces while selecting slots for one prepared part. Group numbers
+/// are local to this part and row IDs belong to the current index transaction.
+struct SourceReader<'a> {
+    step: &'a PreparedPart,
+    stored: &'a mut crate::content::Reader,
+    // Keep only the latest comparison for each incoming frame.
+    group_matches: HashMap<usize, (i64, bool)>,
     decoded: Option<(usize, Vec<u8>)>,
 }
 
-impl SourceReader {
+impl SourceReader<'_> {
+    fn same_piece(
+        &mut self,
+        tx: &Connection,
+        place: crate::content::PieceLocation,
+        stored: ContentRange,
+    ) -> Result<bool> {
+        if u64::try_from(stored.length).ok() != Some(place.length) {
+            return Ok(false);
+        }
+        let group = self.step.rows.content.get(place.group)?;
+        // The full compressed hash names one immutable frame. An equal
+        // range in that frame proves equality without inflating either copy.
+        if u64::try_from(stored.start).ok() == Some(place.start) {
+            let same = match self.group_matches.get(&place.group) {
+                Some(&(id, same)) if id == stored.group => same,
+                _ => {
+                    let same = tx.scalar(
+                        "SELECT hash=?2 FROM content_group WHERE id=?1",
+                        params![stored.group, group.hash],
+                    )?;
+                    self.group_matches.insert(place.group, (stored.group, same));
+                    same
+                }
+            };
+            if same {
+                return Ok(true);
+            }
+        }
+
+        // Neighbours and omissions can change the frame or move the piece.
+        if self
+            .decoded
+            .as_ref()
+            .is_none_or(|(index, _)| *index != place.group)
+        {
+            self.decoded = Some((place.group, crate::content::decode(&group.body)?));
+        }
+        let packed = self
+            .decoded
+            .as_ref()
+            .and_then(|(_, bytes)| {
+                bytes.get(place.start as usize..(place.start + place.length) as usize)
+            })
+            .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
+        Ok(self.stored.bytes(tx, stored)? == packed)
+    }
+
     fn reuse(
         &mut self,
         tx: &Connection,
-        step: &PreparedPart,
         i: usize,
         own: Option<&MessageStatement>,
         witness: Option<&Witness>,
     ) -> Result<Body> {
+        let step = self.step;
         let (row, incoming) = &step.rows.messages[i];
         if let Some(own) = own
-            && same_bytes(
-                tx,
-                &mut self.stored,
-                step,
-                i,
-                (&own.hash, &own.layout, own.stored),
-                true,
-                &mut self.decoded,
-            )?
+            && own.hash == incoming.hash
+            && own.layout == incoming.layout()
+            && self.same_piece(tx, incoming.content, own.stored)?
         {
             // A sparse view names the complete version. Its packed
             // piece omits dictionary text, so a replacement must still
@@ -1049,19 +1036,18 @@ impl SourceReader {
                 Body::Shared(own.stored)
             });
         }
-        if let Some(witness) = witness {
-            if same_bytes(
-                tx,
-                &mut self.stored,
-                step,
-                i,
-                (&witness.hash, &witness.layout, witness.stored),
-                false,
-                &mut self.decoded,
-            )? {
+        // A stored-field marker refers to bytes in its own chain. The
+        // same marker in a different chain need not name the same value.
+        if let Some(witness) = witness
+            && row.attributes.stored_fields.is_empty()
+        {
+            if witness.hash == incoming.hash
+                && witness.layout == incoming.layout()
+                && self.same_piece(tx, incoming.content, witness.stored)?
+            {
                 return Ok(Body::Shared(witness.stored));
             }
-            if incoming.has_all_blocks() && row.attributes.stored_fields.is_empty() {
+            if incoming.has_all_blocks() {
                 let mut pieces = tx.prepare_cached(SHARED_PIECES)?;
                 let mut rows = pieces.query(params![
                     row.id.to_string(),
@@ -1074,9 +1060,7 @@ impl SourceReader {
                         start: piece.get(1)?,
                         length: piece.get(2)?,
                     };
-                    if stored != witness.stored
-                        && same_piece(tx, &mut self.stored, step, i, stored, &mut self.decoded)?
-                    {
+                    if stored != witness.stored && self.same_piece(tx, incoming.content, stored)? {
                         return Ok(Body::Shared(stored));
                     }
                 }
@@ -1090,12 +1074,12 @@ impl SourceReader {
     fn select(
         &mut self,
         tx: &Connection,
-        step: &PreparedPart,
         slot: Slot,
         prior: Option<MessageStatement>,
         witness: Option<Witness>,
         live: bool,
     ) -> Result<Option<Edit>> {
+        let step = self.step;
         let Slot {
             index,
             place,
@@ -1130,7 +1114,7 @@ impl SourceReader {
         } else if keep_place {
             return Ok(None);
         } else {
-            self.reuse(tx, step, index, prior.as_ref(), witness.as_ref())?
+            self.reuse(tx, index, prior.as_ref(), witness.as_ref())?
         };
         Ok(Some(Edit {
             index,
@@ -1143,25 +1127,24 @@ impl SourceReader {
     }
 }
 
-/// Apply one edit per source slot. Finish all frame omissions before
-/// placing a surviving message or event in a mixed frame.
-pub(in crate::writer) fn write(
+/// Finish all omissions in the prepared frames before placing any of
+/// their surviving messages or events.
+fn select_edits(
     tx: &Connection,
-    chain: &parses::Chain<'_>,
+    source: (i64, i64),
     step: &PreparedPart,
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
-) -> Result<()> {
-    if step.rows.messages.is_empty() {
-        return Ok(());
-    }
+    stored: &mut crate::content::Reader,
+) -> Result<Vec<Edit>> {
     let mut reader = SourceReader {
-        stored: crate::content::Reader::with_group_cache(),
+        step,
+        group_matches: HashMap::new(),
+        stored,
         decoded: None,
     };
     let mut edits = Vec::new();
     let mut names = slots(step)?.into_iter();
-    let source = (chain.input_pk, chain.chain);
     loop {
         let page: Vec<_> = names.by_ref().take(256).collect();
         if page.is_empty() {
@@ -1186,7 +1169,7 @@ pub(in crate::writer) fn write(
                     }
                 }
                 let selected = slot.index;
-                let edit = reader.select(tx, step, slot, prior, found.witness.clone(), live)?;
+                let edit = reader.select(tx, slot, prior, found.witness.clone(), live)?;
                 if !matches!(edit.as_ref().map(|edit| &edit.body), Some(Body::Prepared)) {
                     groups.omit(step.rows.messages[selected].1.content);
                 }
@@ -1195,7 +1178,29 @@ pub(in crate::writer) fn write(
         }
     }
     edits.sort_unstable_by_key(|edit| edit.index);
-    reader.decoded = None;
+    Ok(edits)
+}
+
+/// Apply one edit per source slot.
+pub(in crate::writer) fn write(
+    tx: &Connection,
+    chain: &parses::Chain<'_>,
+    step: &PreparedPart,
+    groups: &mut crate::content::StoredGroupRows<'_>,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    if step.rows.messages.is_empty() {
+        return Ok(());
+    }
+    let mut reader = crate::content::Reader::with_group_cache();
+    let edits = select_edits(
+        tx,
+        (chain.input_pk, chain.chain),
+        step,
+        groups,
+        touched,
+        &mut reader,
+    )?;
     let texts = step_texts(
         tx,
         step,
@@ -1232,7 +1237,7 @@ pub(in crate::writer) fn write(
                     let old = own.expect("a live fragment");
                     let value = parses::read_known_parse(
                         tx,
-                        &mut reader.stored,
+                        &mut reader,
                         &old.text_keys,
                         &old.layout,
                         &old.hash,
@@ -1262,7 +1267,7 @@ pub(in crate::writer) fn write(
                     && old.hash == merged.hash
                     && old.layout == merged.layout()
                     && {
-                        let previous = reader.stored.bytes(tx, old.stored)?;
+                        let previous = reader.bytes(tx, old.stored)?;
                         packed.with_piece(merged.content, |bytes| Ok(bytes == previous))?
                     } {
                     old.stored
@@ -1352,7 +1357,7 @@ pub(in crate::writer) fn write(
         }
         parent_facts(
             tx,
-            &mut reader.stored,
+            &mut reader,
             touched,
             witness.as_ref(),
             own,

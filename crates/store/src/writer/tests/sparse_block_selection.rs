@@ -397,10 +397,136 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
     assert_eq!(after.messages, before.messages);
     assert_eq!(after.writer_decodes, before.writer_decodes);
     assert_eq!(
+        after.message_reads.header_decodes,
+        before.message_reads.header_decodes
+    );
+    assert_eq!(
         after.message_reads.full_values,
         before.message_reads.full_values
     );
     assert_eq!(current(&w, &message.id).0, message);
+}
+
+#[test]
+fn replay_of_the_same_frame_still_replaces_text_and_placement() {
+    let w = test_archive();
+    let message = original();
+    let reading = |text, offset| {
+        let sibling = text_message("sibling", "s", Role::User, text, None);
+        batch(
+            "native",
+            Route::Live,
+            0,
+            vec![row(10, sibling), row(offset, message.clone())],
+            &["s"],
+        )
+    };
+    write(&w, reading("before", 20));
+    // Neither the dictionary text nor the source offset is in the frame.
+    let mut replay = reading("after", 5);
+    replay.change = Change::Reparse {
+        chain: w.head("native").unwrap().chain,
+    };
+    write(&w, replay);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.messages(&sid("s"), false).unwrap(),
+        [
+            message,
+            text_message("sibling", "s", Role::User, "after", None)
+        ]
+    );
+    assert_eq!(
+        reader
+            .query(
+                "SELECT source_start FROM message_parse ORDER BY position",
+                &[]
+            )
+            .unwrap(),
+        [
+            serde_json::json!({"source_start":5}),
+            serde_json::json!({"source_start":10})
+        ]
+    );
+}
+
+#[test]
+fn sparse_replacement_resolves_its_own_text_even_when_the_piece_matches() {
+    let w = test_archive();
+    let message = original();
+    let (part, selection) = selected(&message, &[0]);
+    let mut earlier = part.clone();
+    earlier.blocks[0] = Block::Text {
+        text: "earlier interpretation".into(),
+    };
+    write(&w, projected_batch("partial", earlier, selection.clone()));
+
+    // Only the dictionary text changes. The sparse version still names
+    // the original whole message, so its hash cannot prove text equality.
+    let mut replay = projected_batch("partial", part.clone(), selection.clone());
+    replay.change = Change::Reparse {
+        chain: w.head("partial").unwrap().chain,
+    };
+    write(&w, replay);
+    assert_eq!(current(&w, &message.id), (part, selection));
+    let (rest, selection) = selected(&message, &[1, 2, 3]);
+    write(&w, projected_batch("rest", rest, selection));
+    assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
+}
+
+#[test]
+fn a_new_record_pointer_replaces_an_equal_length_piece_of_the_same_version() {
+    let w = test_archive();
+    let mut bytes = br#"{"a":"opaque","b":"opaque"}"#.to_vec();
+    bytes.resize(100, b' ');
+    let mut message = original();
+    message.blocks = vec![Block::Thinking {
+        text: None,
+        signature: Some("opaque".into()),
+        redacted: true,
+    }];
+    let reading = |pointer: &str| {
+        let mut claim = row(0, message.clone());
+        claim.end = bytes.len() as u64;
+        claim
+            .attributes
+            .stored_fields
+            .push(polylogue_model::StoredField {
+                block: Some(0),
+                field: "/signature".into(),
+                start: 0,
+                end: claim.end,
+                pointer: pointer.into(),
+            });
+        batch("native", Route::Live, 0, vec![claim], &["s"])
+    };
+    w.store_reading(reading("/a"), Some(&bytes)).unwrap();
+    let mut replay = reading("/b");
+    replay.change = Change::Reparse {
+        chain: w.head("native").unwrap().chain,
+    };
+    w.store_reading(replay, None).unwrap();
+    assert_eq!(current(&w, &message.id).0, message);
+
+    // Both pointers restore the same value. Inspect the exact selected
+    // statement before restoration to distinguish their source evidence.
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let pk = conn
+        .query_row("SELECT statement_pk FROM message", [], |r| r.get(0))
+        .unwrap();
+    let stored =
+        crate::read::read_statement(conn, &mut crate::content::Reader::default(), pk).unwrap();
+    let Block::Thinking {
+        signature: Some(marker),
+        ..
+    } = &stored.message.blocks[0]
+    else {
+        panic!("the selected statement lost the signature")
+    };
+    assert_eq!(crate::content::stored_at(marker), Some((0, 100, "/b")));
 }
 
 #[test]
