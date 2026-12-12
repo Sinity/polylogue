@@ -184,3 +184,44 @@ impl polylogue_sources::export::ItemSink for Items {
         Ok(())
     }
 }
+
+/// A transactional sink that counts staged records without holding them.
+#[derive(Default)]
+pub(crate) struct Counter {
+    pub(crate) accepted: u64,
+    pub(crate) metadata: u64,
+    pub(crate) checkpoint: Option<(u64, u64)>,
+    pub(crate) fail_at: Option<u64>,
+}
+impl polylogue_sources::export::ItemSink for Counter {
+    fn push(
+        &mut self,
+        _: std::ops::Range<u64>,
+        _: Vec<u8>,
+        _: Option<&str>,
+        _: &[u8],
+    ) -> Result<(), String> {
+        self.accepted += 1;
+        if self.fail_at == Some(self.accepted) {
+            return Err("synthetic sink failure".into());
+        }
+        Ok(())
+    }
+    fn stage_metadata(&mut self, _: &str, _: &[u8], _: &[u8]) -> Result<(), String> {
+        self.metadata += 1;
+        Ok(())
+    }
+    fn begin(&mut self) -> Result<(), String> {
+        assert!(self.checkpoint.is_none());
+        self.checkpoint = Some((self.accepted, self.metadata));
+        Ok(())
+    }
+    fn commit(&mut self) -> Result<(), String> {
+        self.checkpoint.take().unwrap();
+        Ok(())
+    }
+    fn rollback(&mut self) -> Result<(), String> {
+        (self.accepted, self.metadata) = self.checkpoint.take().unwrap();
+        Ok(())
+    }
+}

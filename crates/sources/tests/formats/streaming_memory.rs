@@ -60,40 +60,29 @@ fn peak_growth(work: impl FnOnce()) -> isize {
     PEAK.with(Cell::get) - start
 }
 
-/// An OpenRouter room export generated as it is read, so the input itself
-/// is never held in memory: 12,000 messages of about 2 KiB each.
-struct Room {
+/// Generate one record per read so the fixture's own memory stays bounded.
+struct Stream {
     part: std::io::Cursor<Vec<u8>>,
     next: usize,
+    record: fn(usize) -> Vec<u8>,
 }
 
 const MESSAGES: usize = 12_000;
 
-impl Read for Room {
+impl Read for Stream {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let count = self.part.read(out)?;
-            if count > 0 {
+            if count > 0 || out.is_empty() || self.next > MESSAGES + 1 {
                 return Ok(count);
             }
-            let bytes = match self.next {
-                0 => br#"{"version":"example","messages":{"#.to_vec(),
-                n if n <= MESSAGES => format!(
-                    "{}\"{n}\":{{\"id\":\"{n}\",\"type\":\"user\",\"content\":\"{}\"}}",
-                    if n == 1 { "" } else { "," },
-                    "x".repeat(2048)
-                )
-                .into_bytes(),
-                n if n == MESSAGES + 1 => b"}}".to_vec(),
-                _ => return Ok(0),
-            };
+            self.part = std::io::Cursor::new((self.record)(self.next));
             self.next += 1;
-            self.part = std::io::Cursor::new(bytes);
         }
     }
 }
 
-impl Seek for Room {
+impl Seek for Stream {
     fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
         if from != SeekFrom::Start(0) {
             return Err(std::io::ErrorKind::Unsupported.into());
@@ -104,39 +93,71 @@ impl Seek for Room {
     }
 }
 
-#[test]
-fn an_openrouter_room_scan_holds_one_message_at_a_time() {
-    let mut count = 0;
-    let mut stats = None;
+fn scan_stream(parser: &mut dyn ExportParser, record: fn(usize) -> Vec<u8>, metadata: u64) {
+    let mut sink = super::support::array_fixture::Counter::default();
     let growth = peak_growth(|| {
-        let mut input = std::io::BufReader::new(Room {
+        let mut input = std::io::BufReader::new(Stream {
             part: std::io::Cursor::new(vec![]),
             next: 0,
+            record,
         });
-        stats = Some(
-            OpenRouter::default()
-                .scan(
-                    "synthetic-input",
-                    &mut input,
-                    &mut |_: std::ops::Range<u64>, _: Vec<u8>, _: Option<&str>, _: &[u8]| {
-                        count += 1;
-                        Ok(())
-                    },
-                )
-                .unwrap(),
-        );
+        let stats = parser
+            .scan("synthetic-input", &mut input, &mut sink)
+            .unwrap();
+        assert_eq!(stats.elements, MESSAGES as u64);
+        assert!(stats.peak_element_bytes < 4_500, "{stats:?}");
     });
-    let stats = stats.unwrap();
-    assert_eq!(count, MESSAGES);
-    assert_eq!(stats.elements, MESSAGES as u64);
-    // The record buffer holds one message (2,048 content bytes and its
-    // fields) and the scanner's copy of it.
-    assert!(stats.peak_element_bytes < 4_500, "{stats:?}");
-    // The whole input is about 24 MiB. Holding it, or any per-message
-    // state, would exceed this by orders of magnitude; one message (about
-    // 2 KiB, seen through the reader's 8 KiB buffer, the generator's
-    // current part and the scanner's copy) fits many times over.
+    assert_eq!(sink.accepted, MESSAGES as u64);
+    assert_eq!(sink.metadata, metadata);
+    assert!(sink.checkpoint.is_none());
+    // The ~24 MiB stream, its generator, reader, scanner and all staged
+    // callbacks together should need only a few 2 KiB records at a time.
+    eprintln!("12,000 records: peak live heap grew by {growth} bytes");
     assert!(growth < 64 * 1024, "scan held {growth} bytes at its peak");
+}
+
+#[test]
+fn an_openrouter_room_scan_holds_one_message_at_a_time() {
+    scan_stream(
+        &mut OpenRouter::default(),
+        |n| match n {
+            0 => br#"{"version":"example","messages":{"#.to_vec(),
+            n if n <= MESSAGES => format!(
+                r#"{}"{n}":{{"id":"{n}","type":"user","content":"{}"}}"#,
+                if n == 1 { "" } else { "," },
+                "x".repeat(2048)
+            )
+            .into_bytes(),
+            _ => b"}}".to_vec(),
+        },
+        0,
+    );
+}
+
+#[test]
+fn many_spans_scan_with_one_record_buffer() {
+    let otel = polylogue_sources::origin::by_name("otel-genai").unwrap();
+    let polylogue_sources::Parse::Export(mut parser) =
+        (otel.open)(std::path::Path::new("trace.json")).unwrap()
+    else {
+        panic!("OTLP requires an export parser")
+    };
+    scan_stream(
+        &mut *parser,
+        |n| match n {
+            0 => br#"{"resourceSpans":[{"scopeSpans":[{"spans":["#.to_vec(),
+            n if n <= MESSAGES => format!(
+                r#"{}{{"traceId":"synthetic","spanId":"{n}","name":"{}"}}"#,
+                if n == 1 { "" } else { "," },
+                "x".repeat(2048)
+            )
+            .into_bytes(),
+            _ => b"]}]}]}".to_vec(),
+        },
+        MESSAGES as u64,
+    );
+    // A valid document must not produce a refused-line preamble.
+    assert!(parser.begin(0, None).unwrap().is_none());
 }
 
 /// The rows a chain's names keep (`ChainNames`, what a parse set aside

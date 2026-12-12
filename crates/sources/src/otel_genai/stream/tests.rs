@@ -30,45 +30,7 @@ impl Input for CheckedInput {
         Ok(())
     }
 }
-#[derive(Default)]
-struct Counter {
-    accepted: u64,
-    metadata: u64,
-    checkpoint: Option<(u64, u64)>,
-    fail_at: Option<u64>,
-}
-impl ItemSink for Counter {
-    fn push(
-        &mut self,
-        _: std::ops::Range<u64>,
-        _: Vec<u8>,
-        _: Option<&str>,
-        _: &[u8],
-    ) -> Result<(), String> {
-        self.accepted += 1;
-        if self.fail_at == Some(self.accepted) {
-            return Err("synthetic sink failure".into());
-        }
-        Ok(())
-    }
-    fn stage_metadata(&mut self, _: &str, _: &[u8], _: &[u8]) -> Result<(), String> {
-        self.metadata += 1;
-        Ok(())
-    }
-    fn begin(&mut self) -> Result<(), String> {
-        assert!(self.checkpoint.is_none());
-        self.checkpoint = Some((self.accepted, self.metadata));
-        Ok(())
-    }
-    fn commit(&mut self) -> Result<(), String> {
-        self.checkpoint.take().unwrap();
-        Ok(())
-    }
-    fn rollback(&mut self) -> Result<(), String> {
-        (self.accepted, self.metadata) = self.checkpoint.take().unwrap();
-        Ok(())
-    }
-}
+use crate::export::fixture::Counter;
 
 #[test]
 fn input_and_sink_failures_abort_without_jsonl_fallback() {
@@ -97,4 +59,3 @@ fn input_and_sink_failures_abort_without_jsonl_fallback() {
 }
 
 mod chunking;
-mod resource;
