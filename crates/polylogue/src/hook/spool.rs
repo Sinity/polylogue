@@ -64,33 +64,6 @@ pub(super) fn path(directory: &Path, key: &ProcessKey) -> PathBuf {
     }
 }
 
-/// Pre-upgrade 20-digit segment path, read-only for `OpenCalls` across
-/// activation while an older hook binary may still be finishing in flight.
-pub(super) fn legacy_segment_path(directory: &Path, pid: u32, segment: u64) -> PathBuf {
-    directory.join(format!("{pid}-{segment:020}.ndjson"))
-}
-
-/// Lists any pre-upgrade `{pid}-{segment:020}.ndjson` files present in
-/// `directory` for `pid`, in ascending segment order.
-pub(super) fn legacy_segments(directory: &Path, pid: u32) -> io::Result<Vec<u64>> {
-    let prefix = format!("{pid}-");
-    let mut segments = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let name = entry?.file_name();
-        if let Some(number) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(&prefix))
-            .and_then(|name| name.strip_suffix(".ndjson"))
-            .filter(|number| number.len() == 20)
-            .and_then(|number| number.parse().ok())
-        {
-            segments.push(number);
-        }
-    }
-    segments.sort_unstable();
-    Ok(segments)
-}
-
 pub(super) fn append(directory: &Path, key: &ProcessKey, line: &[u8]) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let target = path(directory, key);

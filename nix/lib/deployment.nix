@@ -40,14 +40,14 @@ let
   ];
 in
 {
-  inherit defaultArchive;
+  inherit defaultArchive aliasNames;
   options = {
     enable = lib.mkEnableOption "Polylogue archives";
     package = mkOption {
       type = types.package;
       default = (packageFor pkgs.stdenv.hostPlatform.system).polylogue;
       defaultText = lib.literalExpression "self.packages.<system>.polylogue";
-      description = "Application package shared by the daemon and every client wrapper.";
+      description = "Application package shared by the daemon and its clients.";
     };
     archives = mkOption {
       type = types.attrsOf archiveType;
@@ -115,6 +115,8 @@ in
     # 78: the archive's format is refused; 74: the disk failed a sync of the
     # register, and writing stays stopped until the machine reboots.
     RestartPreventExitStatus = "74 78";
+    # A clean stop drains queued writes before the daemon exits.
+    TimeoutStopSec = "15min";
     # Runs after every end of the daemon. OnFailure= would miss the ends the
     # service manager restarts, which never enter the failed state.
     ExecStopPost = "-${failureNotice} %n";
@@ -140,15 +142,11 @@ in
         ${../../extension/native-host.json} > "$out"
     '';
   aliases =
-    {
-      cfg,
-      selected,
-      wrappers,
-    }:
+    { program, names }:
     pkgs.runCommand "polylogue-default-commands" { } ''
       mkdir -p "$out/bin"
       ${lib.concatMapStringsSep "\n" (name: ''
-        ln -s ${lib.escapeShellArg "${wrappers.${selected}}/bin/${cfg.archives.${selected}.command}"} "$out/bin/${name}"
-      '') aliasNames}
+        ln -s ${lib.escapeShellArg program} "$out/bin/${name}"
+      '') names}
     '';
 }

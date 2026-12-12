@@ -372,7 +372,6 @@ fn the_trigram_index_follows_tool_calls() {
     .unwrap();
 }
 
-#[cfg(feature = "faults")]
 mod durability;
 
 #[test]

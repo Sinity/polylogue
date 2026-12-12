@@ -1,5 +1,5 @@
-//! Daemons in the testkit's sandbox under a parent whose environment points
-//! at a marker directory full of the tools' files: the daemon reads none of
+//! A sandboxed daemon's parent points at a marker directory full of the
+//! tools' files. The daemon reads none of
 //! them and records nothing from them (docs/testing.md, Scenarios), and
 //! `cargo xtask run` serves its scratch archive and leaves no process.
 
@@ -164,7 +164,7 @@ fn daemon_under_a_marker_parent() {
     assert_ne!(port, DEFAULT_PORT);
     let mut command = env.command();
     command.arg("daemon").stderr(Stdio::piped());
-    let mut daemon = crate::cli::Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut daemon = crate::cli::Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
     // The daemon reports its web reader right after it starts serving.
     let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
     let mut web = String::new();
@@ -344,7 +344,7 @@ fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_fre
     let holder = std::net::TcpListener::bind(address).unwrap();
     let mut command = env.command();
     command.arg("daemon").stderr(Stdio::piped());
-    let mut daemon = crate::cli::Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut daemon = crate::cli::Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
     let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
     let reason =
         format!("waiting for {address} to come free (Address already in use (os error 98))");
@@ -396,7 +396,7 @@ fn a_daemon_with_its_web_reader_off_serves_its_socket_without_it() {
         .env("POLYLOGUE_LISTEN", "off")
         .arg("daemon")
         .stderr(Stdio::piped());
-    let mut daemon = crate::cli::Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut daemon = crate::cli::Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
     let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap());
     assert_eq!(web_reader_line(&mut stderr), "<6>polylogue: web reader off");
     std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));

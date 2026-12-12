@@ -2,7 +2,7 @@
 //! bounded in time is refused with its reason, never answered over the
 //! whole sessions (docs/measures.md).
 
-use crate::program;
+use super::program;
 use polylogue_model::Reason;
 use polylogue_store::StoreError;
 use polylogue_store::measure::{Selection, survival, time};

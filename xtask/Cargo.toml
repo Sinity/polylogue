@@ -11,9 +11,7 @@ clap = { version = "4", features = ["derive"] }
 devkit = { workspace = true, features = ["cli", "bench"] }
 libc.workspace = true
 notify.workspace = true
-# The sandbox only: the archives would build the engine and the store into
-# every xtask command.
-polylogue-testkit = { path = "../crates/testkit", default-features = false }
+polylogue-sandbox.workspace = true
 serde_json.workspace = true
 
 tempfile.workspace = true

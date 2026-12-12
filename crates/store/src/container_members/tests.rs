@@ -141,7 +141,6 @@ fn linked_duplicate_bytes_keep_every_observation_and_member_position() {
     );
 }
 
-#[cfg(feature = "faults")]
 mod durability;
 
 #[test]

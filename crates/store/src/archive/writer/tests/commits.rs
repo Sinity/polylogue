@@ -301,7 +301,6 @@ fn accepted_deliveries_are_pending_until_their_commit() {
     assert!(sender.pending_deliveries().is_empty());
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn a_user_write_commits_while_the_index_writer_holds_a_transaction() {
     use crate::fault::{self, Action};

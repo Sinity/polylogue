@@ -22,7 +22,7 @@ fn config(cases: u32) -> ProptestConfig {
         // Seeds of past failures are kept beside this file; cargo runs
         // integration tests from the package directory.
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
-            "tests/store/language/generated/regressions.txt",
+            "tests/engine/store/language/generated/regressions.txt",
         ))),
         ..ProptestConfig::default()
     }

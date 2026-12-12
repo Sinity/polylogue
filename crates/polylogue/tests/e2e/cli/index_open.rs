@@ -134,7 +134,7 @@ fn the_daemon_refuses_an_archive_in_another_format_and_leaves_it_unchanged() {
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut daemon = Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut daemon = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
     let mut stderr = String::new();
     daemon
         .0

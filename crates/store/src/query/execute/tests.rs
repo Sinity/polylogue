@@ -784,7 +784,6 @@ fn the_count_cache_holds_at_most_64_answers() {
     assert_eq!(reader.count_cache().lock().unwrap().entries.len(), 64);
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn a_cached_count_is_reused_by_the_next_reader_and_page() {
     let fixture = archive_of(vec![one_prompt("test:a"), one_prompt("test:b")]);

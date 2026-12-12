@@ -152,7 +152,7 @@ fn start_daemon_with(env: &crate::Fixture, command: Command) -> Daemon {
 /// Starts `command` as the daemon and waits for its readiness line.
 fn serving(mut command: Command, args: &[&str]) -> Daemon {
     command.arg("daemon").args(args).stderr(Stdio::piped());
-    let mut daemon = Daemon(polylogue_testkit::spawn_daemon(&mut command).unwrap());
+    let mut daemon = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
     use std::os::fd::AsRawFd;
     let mut stderr = daemon.0.stderr.take().unwrap();
     let mut startup = Vec::new();
@@ -364,7 +364,7 @@ fn killing_the_test_parent_stops_its_real_daemon() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut first = Daemon(
-        polylogue_testkit::spawn_daemon(
+        polylogue_sandbox::spawn_daemon(
             crate::test_process(dir.path())
                 .args([
                     "--exact",
@@ -427,7 +427,7 @@ fn killing_the_test_parent_stops_its_real_daemon() {
         polylogue_store::Archive::open_or_create(&dir.path().join("archive")),
         Err(polylogue_store::StoreError::Locked { .. })
     ));
-    let exit = polylogue_testkit::ProcessExit::watch(daemon_pid.try_into().unwrap()).unwrap();
+    let exit = polylogue_sandbox::ProcessExit::watch(daemon_pid.try_into().unwrap()).unwrap();
     first.0.kill().unwrap();
     assert_eq!(first.0.wait().unwrap().signal(), Some(9));
     // Stderr can close before other descriptors during process teardown.
@@ -448,7 +448,7 @@ fn daemon_parent_fixture() {
     };
     let dir = std::path::PathBuf::from(dir);
     let daemon = Daemon(
-        polylogue_testkit::spawn_daemon(
+        polylogue_sandbox::spawn_daemon(
             crate::command(&dir)
                 .arg("daemon")
                 .env("XDG_CONFIG_HOME", dir.join("config"))

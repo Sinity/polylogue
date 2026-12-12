@@ -7,7 +7,7 @@ impl Reader<'_> {
     /// were imported is read through its row stream, so its own chain has
     /// no parse.
     pub fn chain_state(&self, input: &str, chain: i64) -> Result<ChainState> {
-        #[cfg(feature = "faults")]
+        #[cfg(any(test, feature = "faults"))]
         crate::fault::check(
             "parser.checkpoint",
             &format!("{}:{input}", self.pool.archive.root.display()),

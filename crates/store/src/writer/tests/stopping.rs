@@ -2,7 +2,6 @@ use super::*;
 
 /// A rebuild can spend minutes applying a single reading. Stopping may discard
 /// that uncommitted reading, while its source and previous parse stay usable.
-#[cfg(feature = "faults")]
 #[test]
 fn stopping_stored_byte_replay_rolls_back_the_index() {
     for mode in [
@@ -219,7 +218,6 @@ fn stopping_still_commits_an_explicit_parse_failure() {
     );
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
     for staged in [false, true] {

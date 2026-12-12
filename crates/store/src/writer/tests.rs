@@ -1514,7 +1514,6 @@ mod hash_order;
 
 mod documents;
 
-#[cfg(feature = "faults")]
 mod search_settles;
 
 /// User writes commit on the authored writer, not behind the index writer's
@@ -1713,7 +1712,6 @@ fn recorded_message_sessions_preserve_ambiguity_after_shown_row_deduplication() 
     assert!(!absent);
 }
 
-#[cfg(feature = "faults")]
 #[test]
 fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
     let w = test_archive();

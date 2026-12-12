@@ -11,6 +11,7 @@
 //! as how the previous run ended.
 use crate::protocol::status::RunEnd;
 use polylogue_model::live::ProcessIdentity;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 polylogue_model::stored_names! {
@@ -78,7 +79,10 @@ pub(crate) fn publish(
     let Some(process) = crate::live_events::identity(std::process::id()) else {
         return Ok(());
     };
-    if let Some(directory) = path.parent() {
+    let directory = path
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty());
+    if let Some(directory) = directory {
         crate::config::create_private_dir(directory)?;
     }
     let record = Record {
@@ -88,11 +92,20 @@ pub(crate) fn publish(
         failure,
         end,
     };
-    polylogue_engine::atomic_write::write_atomic(
-        path,
-        &serde_json::to_vec(&record).map_err(std::io::Error::other)?,
-        None,
-    )
+    let bytes = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+    match phase {
+        Phase::Ended | Phase::StoppedForStorage => {
+            polylogue_engine::atomic_write::write_atomic(path, &bytes, None)
+        }
+        // Clients use these reports while the daemon runs. Atomic replacement
+        // also leaves the last report visible after a process crash in this boot.
+        Phase::Opening | Phase::Serving | Phase::Stopping => {
+            let mut report = tempfile::NamedTempFile::new_in(directory.unwrap_or(Path::new(".")))?;
+            report.write_all(&bytes)?;
+            report.persist(path).map_err(|error| error.error)?;
+            Ok(())
+        }
+    }
 }
 
 /// What the record at `path` says now: a storage failure of this boot, or

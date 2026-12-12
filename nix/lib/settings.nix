@@ -81,12 +81,10 @@ let
       };
     };
   };
-  stripNulls =
+  omitDefaults =
     value:
     if builtins.isAttrs value then
-      lib.mapAttrs (_: stripNulls) (lib.filterAttrs (_: item: item != null) value)
-    else if builtins.isList value then
-      map stripNulls value
+      lib.filterAttrs (_: item: item != null && item != { }) (lib.mapAttrs (_: omitDefaults) value)
     else
       value;
   render =
@@ -94,14 +92,14 @@ let
     assert lib.assertMsg (
       archive.sinex == null || archive.sinex.mode != "primary" || archive.settings.day == null
     ) "Primary Polylogue archives obtain their logical day from Sinex; omit settings.day.";
-    stripNulls (
+    omitDefaults (
       {
         polylogue =
           archive.settings
           // {
             archive = archive.path;
           }
-          # Set by the wrappers: each archive's own state directory.
+          # An additional archive has its own spools and collector state.
           // lib.optionalAttrs ((archive.stateHome or null) != null) {
             state_home = archive.stateHome;
           };
@@ -109,29 +107,34 @@ let
       }
       // lib.optionalAttrs (archive.sinex != null) { sinex = archive.sinex; }
     );
+  configFiles =
+    archive: lib.mapAttrs (name: (pkgs.formats.toml { }).generate "${name}.toml") (render archive);
   configDirectory =
     archive:
     pkgs.linkFarm "polylogue-config" (
-      lib.mapAttrsToList (name: value: {
+      lib.mapAttrsToList (name: path: {
         name = "polylogue/${name}.toml";
-        path = (pkgs.formats.toml { }).generate "${name}.toml" value;
-      }) (render archive)
+        inherit path;
+      }) (configFiles archive)
     );
 in
 {
-  inherit render configDirectory;
+  inherit render configFiles configDirectory;
   archiveType = types.submodule {
     options = {
       path = mkOption {
         type = absolutePath;
-        description = "Archive directory, passed explicitly to every invocation.";
+        description = "Absolute archive directory.";
       };
       settings = mkOption {
         type = deploymentType;
         default = { };
         description = "Deployment values accepted by polylogue.toml.";
       };
-      sinex = nullableOption sinexType "Sinex deployment. Omit for standalone storage.";
+      sinex = nullableOption sinexType ''
+        Mode for a deployment with an explicit config file. Home Manager's default archive
+        discovers its mode file in the archive directory. Omit for standalone storage.
+      '';
       notices = mkOption {
         type = noticesType;
         default = { };

@@ -108,7 +108,7 @@ fn an_already_published_socket_connects_on_the_first_attempt() {
 fn waiting(
     dir: &std::path::Path,
     path: &std::path::Path,
-) -> std::sync::mpsc::Receiver<io::Result<()>> {
+) -> std::sync::mpsc::Receiver<io::Result<std::os::unix::net::UnixStream>> {
     let (done, result) = std::sync::mpsc::channel();
     let daemon = address(dir, path);
     std::thread::spawn(move || {
@@ -126,15 +126,25 @@ fn waiting(
 
 #[test]
 fn socket_publication_wakes_an_already_waiting_client() {
+    use std::io::{Read as _, Write as _};
+
     let dir = tempfile::tempdir().unwrap();
     let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let path = dir.path().join("daemon.sock");
     let result = waiting(dir.path(), &path);
-    let _listener = bind(&path).unwrap();
-    result
+    let listener = bind(&path).unwrap();
+    let mut connection = result
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
         .unwrap();
+    connection.write_all(b"request").unwrap();
+    let (mut first_connection, _) = listener.accept().unwrap();
+    first_connection
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request = [0; 7];
+    first_connection.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"request");
 }
 
 #[test]

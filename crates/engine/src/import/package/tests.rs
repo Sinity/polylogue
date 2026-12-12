@@ -974,7 +974,7 @@ fn descriptor_window_child() {
 
 #[test]
 fn package_import_respects_a_bounded_descriptor_window() {
-    let result = polylogue_testkit::die_with_parent(
+    let result = polylogue_sandbox::die_with_parent(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

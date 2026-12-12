@@ -762,6 +762,12 @@ pub enum LoopMsg {
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
         reply: SyncSender<polylogue_store::Result<AssistantReceipt>>,
     },
+    AssistantEvent {
+        frame: Box<polylogue_sources::assistant::Frame>,
+        author: polylogue_model::authorship::Authorship,
+        parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
+        reply: SyncSender<polylogue_store::Result<AssistantReceipt>>,
+    },
     /// Chains were made pending outside the loop (`dev reparse`): the
     /// walk reads every input again.
     WalkAgain,

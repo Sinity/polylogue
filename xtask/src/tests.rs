@@ -16,18 +16,29 @@ fn parse(args: &[&str]) -> Result<(Base, Selection), String> {
     }
 }
 
-/// The packages and direct workspace dependencies of the real workspace.
+/// The packages and edges the selection cases exercise.
 fn workspace() -> selection::Workspace {
     selection::Workspace::of(&[
         ("polylogue-model", &[]),
         ("polylogue-query", &["polylogue-model"]),
         ("polylogue-sources", &["polylogue-model"]),
         ("polylogue-render", &["polylogue-model"]),
-        ("polylogue-store", &["polylogue-model", "polylogue-query"]),
+        ("polylogue-sandbox", &[]),
+        (
+            "polylogue-store",
+            &[
+                "polylogue-model",
+                "polylogue-query",
+                "polylogue-sandbox",
+                "polylogue-sources",
+            ],
+        ),
         (
             "polylogue-engine",
             &[
                 "polylogue-model",
+                "polylogue-query",
+                "polylogue-sandbox",
                 "polylogue-sources",
                 "polylogue-store",
                 "polylogue-testkit",
@@ -51,9 +62,11 @@ fn workspace() -> selection::Workspace {
                 "polylogue-engine",
                 "polylogue-query",
                 "polylogue-render",
+                "polylogue-sandbox",
+                "polylogue-testkit",
             ],
         ),
-        ("xtask", &[]),
+        ("xtask", &["polylogue-sandbox"]),
     ])
 }
 
@@ -133,6 +146,8 @@ fn a_package_selection_builds_that_package_with_the_test_features_it_reaches() {
             "polylogue-s*",
             "--exclude",
             "polylogue-sources",
+            "--exclude",
+            "polylogue-sandbox",
             "rows"
         ])
         .unwrap()
