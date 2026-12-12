@@ -352,21 +352,22 @@ impl TestDaemon {
         self.server.shutdown()
     }
 
-    /// Waits until a request holds a reader. The pool has no event for a
-    /// checkout, so this looks again each millisecond; a request that never
-    /// reads is ended by the test runner's timeout.
     pub(crate) fn wait_for_a_read(&self) {
-        while self.daemon.reads.checked_out() == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            self.daemon
+                .reads
+                .wait_for_checkouts(1.., Duration::from_secs(10)),
+            "request never took a reader"
+        );
     }
 
-    /// Waits until every reader is back in the pool. A request that keeps
-    /// its reader is ended by the test runner's timeout.
     pub(crate) fn assert_reads_released(&self) {
-        while self.daemon.reads.checked_out() > 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            self.daemon
+                .reads
+                .wait_for_checkouts(..=0, Duration::from_secs(10)),
+            "request retained a reader"
+        );
     }
 
     /// Sets an archive setting through the daemon, as the operator (some

@@ -328,7 +328,7 @@ pub struct ReadPool {
     _scope_wake: Arc<scope::ResetWake>,
     /// The writer's file set, or none for reads that follow publication.
     index_files: Option<Arc<IndexFiles>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixture"))]
     changed: Condvar,
 }
 
@@ -638,7 +638,7 @@ impl ReadPool {
             activity_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fixture"))]
             changed: Condvar::new(),
         })
     }
@@ -651,7 +651,23 @@ impl ReadPool {
 
     #[cfg(any(test, feature = "fixture"))]
     pub fn checked_out(&self) -> usize {
-        self.state.lock().unwrap().holders.values().sum()
+        self.state.lock().unwrap().in_use
+    }
+
+    /// Wait for the reader count under the same lock that changes it.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn wait_for_checkouts(
+        &self,
+        count: impl std::ops::RangeBounds<usize>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.state.lock().unwrap(), timeout, |state| {
+                !count.contains(&state.in_use)
+            })
+            .unwrap();
+        count.contains(&state.in_use)
     }
 
     /// The index file this pool reads and the file it names now: a file
@@ -817,6 +833,8 @@ impl ReadPool {
                     || state.background.contains_key(&holder);
                 if state.in_use < capacity && lane_free {
                     state.in_use += 1;
+                    #[cfg(any(test, feature = "fixture"))]
+                    self.changed.notify_all();
                     *state.holders.entry(holder).or_default() += 1;
                     if background {
                         *state.background.entry(holder).or_default() += 1;
@@ -956,6 +974,8 @@ impl Drop for Reader<'_> {
             }
         }
         state.in_use -= 1;
+        #[cfg(any(test, feature = "fixture"))]
+        self.pool.changed.notify_all();
         match conn {
             Some((conn, files))
                 if !state.closed

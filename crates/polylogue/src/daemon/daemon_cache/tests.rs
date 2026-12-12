@@ -620,13 +620,13 @@ fn slow_provider_calls_cannot_fill_the_read_pool() {
                 Err(error) => panic!("{error}"),
             }
         }
-        while d.reads.checked_out() > 0 {
-            assert!(
-                std::time::Instant::now() < until,
-                "reads waiting on the provider hold reader slots"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            d.reads.wait_for_checkouts(
+                ..=0,
+                until.saturating_duration_since(std::time::Instant::now())
+            ),
+            "reads waiting on the provider hold reader slots"
+        );
         drop(d.reads.reader().unwrap());
         for peer in peers {
             crate::test_daemon::embeddings::serve_request(
