@@ -290,3 +290,108 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         if distinct { inputs * WIDTH } else { shown }
     );
 }
+
+/// Exercise ordinary admission and reduction on repeated paths. Vary the
+/// fraction of messages for which every input gives a different version.
+#[test]
+#[ignore = "writer cost measurement"]
+fn overlapping_writer_cost() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const WIDTH: u64 = 1024;
+    const INPUTS: u64 = 12;
+    crate::timing::set_workers_enabled(true);
+    for (stride, reverse) in [(0, false), (8, false), (8, true), (1, false)] {
+        let w = test_archive();
+        let mut parts = Vec::new();
+        for n in 0..INPUTS {
+            let input = format!("source-{n:02}");
+            let mut bytes = Vec::new();
+            let mut rows = Vec::new();
+            for i in 0..WIDTH {
+                let variant = if stride != 0 && i.is_multiple_of(stride) {
+                    n
+                } else {
+                    0
+                };
+                let id = format!("node-{i:04}");
+                let text = format!("{id} version {variant:02} {}", "word ".repeat(96));
+                let mut message = text_message(&id, "shared", Role::User, &text, None);
+                if i > 0 {
+                    message.parent =
+                        Some(MessageId::parse(&format!("claude-code:node-{:04}", i - 1)).unwrap());
+                }
+                let mut record = row(bytes.len() as u64, message);
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.push(b'\n');
+                record.end = bytes.len() as u64;
+                rows.push(record);
+            }
+            let mut part = batch(&input, Route::Live, 0, rows, &["shared"]);
+            part.length = bytes.len() as u64;
+            part.parse[0].parsed_upto = part.length;
+            let mut part = w.commit_source(part, &bytes).unwrap();
+            part.parse[0].prepare();
+            parts.push(part);
+        }
+        if reverse {
+            parts.reverse();
+        }
+        let writer = &w.writer;
+        assert!(writer.flush_rows().unwrap().errors.is_empty());
+        let before = record();
+        let reads = record::MESSAGE_READS.load(Relaxed);
+        for part in parts {
+            admit_unit(writer, part).unwrap();
+        }
+        let report = writer.flush_rows().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        let after = record();
+        eprintln!(
+            "stride={stride} reverse={reverse} batches={} composed={} full_records={} statements={} steps={} parse_steps={} pages={} parse={:?} compose={:?} full={}",
+            after.batches - before.batches,
+            after.composed_messages - before.composed_messages,
+            record::MESSAGE_READS.load(Relaxed) - reads,
+            after.statements - before.statements,
+            after.vm_steps - before.vm_steps,
+            after.parse_vm_steps - before.parse_vm_steps,
+            after.pages_written - before.pages_written,
+            after.parse_rows - before.parse_rows,
+            after.compose - before.compose,
+            after.message_reads.full_values - before.message_reads.full_values,
+        );
+        let pool = writer.read_pool(1, 8 << 20).unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        assert_eq!(
+            conn.scalar::<u64>("SELECT count(*) FROM message", [])
+                .unwrap(),
+            WIDTH
+        );
+        assert_eq!(
+            conn.scalar::<u64>(
+                "SELECT count(*) FROM message_other_parse WHERE message_pk IS NOT NULL",
+                []
+            )
+            .unwrap(),
+            WIDTH * (INPUTS - 1)
+        );
+        let changed = if stride == 0 { 0 } else { WIDTH / stride };
+        assert_eq!(
+            conn.scalar::<u64>(
+                "SELECT count(*) FROM (SELECT DISTINCT message_id, hash FROM message_parse)",
+                []
+            )
+            .unwrap(),
+            WIDTH + changed * (INPUTS - 1)
+        );
+        drop(reader);
+        drop(pool);
+        drop(w);
+        let worker = crate::timing::workers()
+            .into_iter()
+            .rfind(|worker| worker.name == WRITER_THREAD)
+            .unwrap();
+        eprintln!("writer lifetime CPU seconds {:?}", worker.cpu_seconds);
+    }
+    crate::timing::set_workers_enabled(false);
+}

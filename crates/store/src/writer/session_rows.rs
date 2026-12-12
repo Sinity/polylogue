@@ -508,7 +508,11 @@ impl<'c> CompositionWork<'_, 'c> {
         while !pending.is_empty() {
             for message in pending.drain(..) {
                 if !composed.contains(&message) {
-                    session_work.extend(self.compose_message(&message, &mut withdrawn)?);
+                    session_work.extend(self.compose_message(
+                        &message,
+                        &mut withdrawn,
+                        whole_sessions.is_empty(),
+                    )?);
                     composed.insert(message);
                 }
             }
@@ -669,10 +673,13 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     fn stored_message_columns(&self, pk: i64) -> Result<Vec<Value>> {
-        let mut statement = self.tx().prepare_cached(&format!(
-            "SELECT {} FROM message WHERE pk=?1",
-            MESSAGE_COLUMNS.join(",")
-        ))?;
+        static SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {} FROM message WHERE pk=?1",
+                MESSAGE_COLUMNS.join(",")
+            )
+        });
+        let mut statement = self.tx().prepare_cached(&SELECT)?;
         Ok(statement.query_row([pk], |row| {
             (0..MESSAGE_COLUMNS.len())
                 .map(|n| row.get::<_, Value>(n))
@@ -680,19 +687,11 @@ impl<'c> CompositionWork<'_, 'c> {
         })?)
     }
 
-    fn update_message(&self, pk: i64, row: &[Value]) -> Result<()> {
+    fn update_message(&self, sql: &str, pk: i64, row: &[Value]) -> Result<()> {
         self.tx()
-            .prepare_cached(&format!(
-                "UPDATE message SET {} WHERE pk=?1",
-                MESSAGE_COLUMNS
-                    .iter()
-                    .enumerate()
-                    .map(|(n, column)| format!("{column}=?{}", n + 2))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ))?
+            .prepare_cached(sql)?
             .execute(rusqlite::params_from_iter(
-                std::iter::once(Value::Integer(pk)).chain(row.iter().cloned()),
+                row.iter().chain(std::iter::once(&Value::Integer(pk))),
             ))?;
         Ok(())
     }
@@ -1214,7 +1213,21 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
     columns
 });
 // A changed message start must rewrite its calls' copies of that start.
-const CONTENT_COLUMNS: usize = 28;
+const CONTENT_COLUMNS: usize = 4 + VALUE_COLUMNS.len();
+
+fn message_update(columns: &[&str]) -> String {
+    let assignments = columns
+        .iter()
+        .map(|name| format!("{name}=?"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("UPDATE message SET {assignments} WHERE pk=?")
+}
+
+static UPDATE_MESSAGE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| message_update(&MESSAGE_COLUMNS));
+static UPDATE_PLACEMENT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| message_update(&MESSAGE_COLUMNS[CONTENT_COLUMNS..]));
 
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
@@ -1298,8 +1311,8 @@ pub(super) struct RowPlace<'a> {
     pub original_blocks: Option<u64>,
     /// The statement's own time, when the row shows another statement's.
     pub stated_at: Option<Option<i64>>,
-    /// The row's block rows name exactly the statement's texts.
-    pub blocks_name_texts: bool,
+    /// Texts the statement names separately from the shown blocks.
+    pub text_keys: Option<&'a str>,
     /// The statement the row is shown from.
     pub statement: &'a MessageStatement,
 }
@@ -1308,7 +1321,6 @@ pub(super) struct RowPlace<'a> {
 /// decides and the statement it is shown from.
 pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<Value>> {
     let held = row.statement;
-    let int = |x: Option<i64>| x.map_or(Value::Null, Value::Integer);
     let text = |x: Option<&str>| x.map_or(Value::Null, |x| Value::Text(x.to_owned()));
     let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len());
     columns.push(Value::Integer(row.session_pk));
@@ -1316,7 +1328,15 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<
     columns.push(held.blocks_hash.clone().map_or(Value::Null, Value::Blob));
     columns.push(text(row.original_blocks.map(|n| n.to_string()).as_deref()));
     columns.extend(values);
-    columns.extend([
+    columns.extend(placement_columns(row)?);
+    Ok(columns)
+}
+
+fn placement_columns(row: &RowPlace<'_>) -> Result<[Value; 22]> {
+    let held = row.statement;
+    let int = |x: Option<i64>| x.map_or(Value::Null, Value::Integer);
+    let text = |x: Option<&str>| x.map_or(Value::Null, |x| Value::Text(x.to_owned()));
+    Ok([
         Value::Blob(row.order.to_owned()),
         Value::Integer(held.input_pk),
         Value::Integer(held.chain),
@@ -1343,15 +1363,10 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<
         Value::Integer(held.stored.start),
         Value::Integer(held.stored.length),
         held.layout.value()?,
-        if row.blocks_name_texts {
-            Value::Null
-        } else {
-            text(held.text_keys.as_deref())
-        },
+        text(row.text_keys),
         text((held.session != row.shown_session).then_some(held.session.as_str())),
         int(row.stated_at.flatten()),
-    ]);
-    Ok(columns)
+    ])
 }
 
 pub(crate) fn outcome_columns(o: &ToolOutcome) -> (&'static str, Option<String>, Option<i64>) {

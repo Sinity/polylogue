@@ -1108,3 +1108,52 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         [json!({"source_start":49})]
     );
 }
+
+/// The best content source and the source which orders the messages can
+/// be different even when both state exactly the same complete bodies.
+#[test]
+fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_changes() {
+    let earlier = input_sorting_before("a", "z");
+    let reading = |input: &str, names: [&str; 2]| {
+        let mut read = stating(
+            input,
+            Route::Live,
+            names
+                .into_iter()
+                .map(|name| said(name, name, 1_000))
+                .collect(),
+        );
+        for row in &mut read.parse[0].output.messages {
+            row.end = row.offset + if input == "a" { 3 } else { 5 };
+        }
+        read
+    };
+    for reverse in [false, true] {
+        let w = test_archive();
+        let mut sources = [reading("a", ["x", "y"]), reading(&earlier, ["y", "x"])];
+        if reverse {
+            sources.reverse();
+        }
+        for source in sources {
+            w.store_reading(source, Some(&SOURCE_RECORD)).unwrap();
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        }
+        assert_eq!(texts(&w), ["y", "x"]);
+        assert_eq!(
+            rows(
+                &w,
+                "SELECT m.id,i.id AS input,m.source_start,m.source_length,
+            o.source_start AS other_start,o.source_length AS other_length,t.parse_holds AS separate_holds
+            FROM message m JOIN input_key i ON i.pk=m.input_pk
+            JOIN message_other_parse o ON o.message_pk=m.pk
+            JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id ORDER BY m.id"
+            ),
+            [
+                json!({"id":"claude-code:x","input":"a","source_start":10,"source_length":3,
+                    "other_start":20,"other_length":5,"separate_holds":1}),
+                json!({"id":"claude-code:y","input":"a","source_start":20,"source_length":3,
+                    "other_start":10,"other_length":5,"separate_holds":1}),
+            ]
+        );
+    }
+}
