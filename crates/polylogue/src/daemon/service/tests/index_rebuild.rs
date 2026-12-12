@@ -160,7 +160,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
         json!({"paths": [&path], "origin": "claude-code"}),
     ));
     let receipt: polylogue_engine::ImportReport = serde_json::from_value(value).unwrap();
-    assert_eq!(receipt.imported, [path.clone()]);
+    assert_eq!(receipt.imported, std::slice::from_ref(&path));
     assert!(receipt.refused.is_empty());
     assert!(receipt.position.inputs > 0);
     assert!(matches!(
@@ -196,7 +196,8 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     std::fs::remove_file(&path).unwrap();
 
     let failure = crate::test_answers::refusal(call("import", json!({"paths": [&refused]})));
-    assert_eq!(failure.code.as_deref(), Some("import_refused"));
+    assert_eq!(failure.code.as_deref(), Some("bad_value"), "{failure:?}");
+    assert_eq!(failure.reason().unwrap().name, "import_refused");
     assert!(
         failure.message.contains(refused.to_str().unwrap()),
         "{failure:?}"

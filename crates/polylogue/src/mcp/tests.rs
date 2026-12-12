@@ -287,7 +287,10 @@ fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
         args(json!({"selection": "session:claude-code:nope", "steps":[{"verb":"read"}]})),
     )
     .unwrap_err();
-    assert!(e.starts_with("error (not_found)"), "{e}");
+    assert_eq!(
+        e,
+        "read failed\n\nerror (not_found): no session claude-code:nope"
+    );
 }
 
 pub(crate) mod read_pages;
