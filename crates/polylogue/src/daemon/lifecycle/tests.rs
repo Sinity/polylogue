@@ -112,7 +112,7 @@ fn daemon_address(root: &Path) -> crate::client::Address {
     crate::client::Address::of(&config.paths, root)
 }
 
-fn spawn(mode: &str, root: &Path, notify: Option<&Path>, watchdog: bool) -> Process {
+fn spawn(mode: &str, root: &Path, notify: Option<&Path>, watchdog: Option<Duration>) -> Process {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -132,8 +132,8 @@ fn spawn(mode: &str, root: &Path, notify: Option<&Path>, watchdog: bool) -> Proc
     if let Some(notify) = notify {
         command.env("NOTIFY_SOCKET", notify);
     }
-    if watchdog {
-        command.env("WATCHDOG_USEC", "2000000");
+    if let Some(period) = watchdog {
+        command.env("WATCHDOG_USEC", period.as_micros().to_string());
     }
     Process(polylogue_sandbox::spawn_daemon(&mut command).unwrap())
 }
@@ -165,7 +165,7 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let root = dir.path().join("archive");
-        let mut process = spawn("daemon", &root, Some(&notify), false);
+        let mut process = spawn("daemon", &root, Some(&notify), None);
         until(&receiver, "READY=1");
         let daemon = daemon_address(&root);
         let call = command_surface::Request {
@@ -256,7 +256,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     let unused = root.join("index/generation-Unused0000000000");
     std::fs::create_dir_all(&unused).unwrap();
     std::fs::write(unused.join("index.db"), b"left over").unwrap();
-    let mut process = spawn("daemon", &root, Some(&notify), false);
+    let mut process = spawn("daemon", &root, Some(&notify), None);
     let opening = notifications_until(&receiver, "READY=1");
     // The start timeout is extended before the first step can run long.
     assert_eq!(
@@ -419,7 +419,7 @@ fn a_long_step_names_what_each_busy_thread_is_doing() {
 #[test]
 fn a_second_signal_ends_the_process_while_startup_is_blocked() {
     let dir = tempfile::tempdir().unwrap();
-    let mut process = spawn("blocked-startup", dir.path(), None, false);
+    let mut process = spawn("blocked-startup", dir.path(), None, None);
     let mut output = BufReader::new(process.0.stdout.take().unwrap());
     let mut line = String::new();
     loop {
@@ -448,6 +448,57 @@ fn a_second_signal_ends_the_process_while_startup_is_blocked() {
 }
 
 #[test]
+fn watchdog_and_serving_status_both_report_on_the_first_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let notify = dir.path().join("notify");
+    let receiver = UnixDatagram::bind(&notify).unwrap();
+    let period = Duration::from_secs(30);
+    receiver.set_read_timeout(Some(period / 4)).unwrap();
+    let root = dir.path().join("archive");
+    let mut process = spawn("daemon", &root, Some(&notify), Some(period));
+    until(&receiver, "READY=1");
+    // Both intervals tick immediately. The second probe is not due until
+    // half a period, so it cannot make up for a lost first answer.
+    let first = notification(&receiver).unwrap();
+    let second = notification(&receiver)
+        .unwrap_or_else(|error| panic!("only {first} arrived on the first tick: {error}"));
+    let reports = [first, second];
+    assert!(reports.iter().any(|m| m == "WATCHDOG=1"), "{reports:?}");
+    assert!(
+        reports.iter().any(|m| m.starts_with("STATUS=Serving")),
+        "{reports:?}"
+    );
+    send(&process, rustix::process::Signal::TERM);
+    assert!(process.0.wait().unwrap().success());
+}
+
+#[test]
+fn watchdog_and_stop_do_not_wait_for_the_serving_headline() {
+    let dir = tempfile::tempdir().unwrap();
+    let notify = dir.path().join("notify");
+    let receiver = UnixDatagram::bind(&notify).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut process = spawn(
+        "blocked-status",
+        &dir.path().join("archive"),
+        Some(&notify),
+        Some(Duration::from_secs(2)),
+    );
+    until(&receiver, "READY=1");
+    // The child holds a lock needed by the first status report. Both
+    // the initial probe and a later one must reach the service manager.
+    for _ in 0..2 {
+        assert_eq!(notification(&receiver).unwrap(), "WATCHDOG=1");
+    }
+    send(&process, rustix::process::Signal::TERM);
+    until(&receiver, "STOPPING=1");
+    // The child releases the lock only after supervision has returned.
+    assert!(process.0.wait().unwrap().success());
+}
+
+#[test]
 fn watchdog_requires_a_response_from_the_request_path() {
     let dir = tempfile::tempdir().unwrap();
     let notify = dir.path().join("notify");
@@ -456,7 +507,7 @@ fn watchdog_requires_a_response_from_the_request_path() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let root = dir.path().join("archive");
-    let mut process = spawn("daemon", &root, Some(&notify), true);
+    let mut process = spawn("daemon", &root, Some(&notify), Some(Duration::from_secs(2)));
     until(&receiver, "READY=1");
     until(&receiver, "WATCHDOG=1");
     until(&receiver, "WATCHDOG=1");
@@ -498,7 +549,7 @@ fn continuous_worker_exit_wakes_supervision_without_a_watchdog() {
             "worker-exit",
             &dir.path().join("archive"),
             notify_enabled.then_some(notify.as_path()),
-            false,
+            None,
         );
         assert!(process.0.wait().unwrap().success());
         let mut output = String::new();
@@ -577,7 +628,7 @@ fn isolated_signal_child() {
     engine.workers = 1;
     let mut startup = crate::config::Startup::for_test(engine, &root);
     startup.lifecycle = inputs;
-    if mode == "worker-exit" {
+    if matches!(mode.as_str(), "worker-exit" | "blocked-status") {
         let runtime = super::super::service::start(
             std::sync::Arc::clone(&startup.config),
             startup.engine.clone(),
@@ -585,8 +636,15 @@ fn isolated_signal_child() {
             &Progress::default(),
         )
         .unwrap();
-        let stop_worker = runtime.signal_stop_for_test();
         let socket = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
+        if mode == "blocked-status" {
+            let web = Arc::clone(&runtime.daemon.web);
+            let _held = web.lock().unwrap();
+            let supervisor = Supervisor::start(&startup.lifecycle).unwrap();
+            supervisor.run(runtime, socket, None).unwrap();
+            return;
+        }
+        let stop_worker = runtime.signal_stop_for_test();
         let mut app = StartedServers {
             socket,
             web: None,
