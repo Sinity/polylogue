@@ -34,7 +34,7 @@ fn fragment(start: u64, text: &str) -> TextFragment {
 }
 
 #[test]
-fn text_fragment_separator_coverage_uses_the_existing_document_recipe() {
+fn document_separator_fragment_retains_its_exact_declared_range() {
     let mut value = fragment(1, "\n\n");
     value.container = Reference::Document(crate::DocumentId::parse("codex:document").unwrap());
     value.source_version = TextSourceVersion::ContentHash {
@@ -42,11 +42,10 @@ fn text_fragment_separator_coverage_uses_the_existing_document_recipe() {
         hash: BlobHash::of(b"document value identity"),
     };
     value.provenance.spans[0].reference = value.reference();
-    let mut check = value.check_source(&value.source_version).unwrap();
-    for text in ["A", crate::TEXT_BODY_SEPARATOR, "B"] {
-        check.push(text).unwrap();
-    }
-    check.finish().unwrap();
+    assert_eq!(
+        value.reference().to_string(),
+        "span:document:codex:document#b=1-3"
+    );
     let record = TextFragmentRecord {
         reference: value.reference().to_string(),
         commit: 99,
