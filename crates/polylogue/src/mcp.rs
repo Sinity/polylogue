@@ -552,6 +552,7 @@ struct EndsWithInput<T> {
 #[derive(Clone)]
 struct Relaunching {
     relaunch: relaunch::Relaunch,
+    socket: std::path::PathBuf,
     session: std::sync::Arc<std::sync::Mutex<relaunch::Session>>,
     writes: std::sync::Arc<relaunch::Writes>,
 }
@@ -575,7 +576,9 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
         let refused = matches!(result, Some(ServerResult::CallToolResult(call))
             if call.structured_content.as_ref().is_some_and(|body|
                 body["error"]["code"] == polylogue_model::Code::DaemonProtocolMismatch.as_str()))
-            && relaunching.as_ref().is_some_and(|r| !r.relaunch.relaunched);
+            && relaunching
+                .as_ref()
+                .is_some_and(|r| r.relaunch.previous.is_none());
         // A handed-over initialize was answered by the previous process.
         // Inline clients never initialize. Their first reply belongs to them.
         let item = if matches!(result, Some(ServerResult::InitializeResult(_)))
@@ -595,7 +598,11 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for EndsWithInput<T> {
                     // Every reply already admitted is written first; none is
                     // admitted after, so its request is handed over instead.
                     relaunching.writes.hold_for_relaunch().await;
-                    let why = relaunch::replace(&relaunching.relaunch, &relaunching.session);
+                    let why = relaunch::replace(
+                        &relaunching.relaunch,
+                        &relaunching.session,
+                        &relaunching.socket,
+                    );
                     relaunching.writes.abandon_relaunch();
                     eprintln!(
                         "polylogue mcp: not relaunched ({why}); the daemon's refusal goes to the client"
@@ -663,7 +670,7 @@ where
         relaunched: transport
             .relaunch
             .as_ref()
-            .is_some_and(|relaunching| relaunching.relaunch.relaunched),
+            .is_some_and(|relaunching| relaunching.relaunch.previous.is_some()),
     };
     let running = match server.serve_with_ct(transport, ended).await {
         Ok(running) => running,
@@ -692,6 +699,18 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 /// the requests it holds would never be answered.
 pub(crate) fn serve_stdio(target: Target, relaunch: relaunch::Relaunch) -> io::Result<()> {
     use std::io::IsTerminal as _;
+    let socket = match &target {
+        Target::Daemon(address) => address.socket.clone(),
+        Target::Socket(path) => path.clone(),
+    };
+    if let Some(previous) = relaunch.previous.as_deref()
+        && previous != "1"
+        && previous != socket.as_os_str()
+    {
+        return Err(io::Error::other(
+            "cannot continue the session on a different daemon socket",
+        ));
+    }
     let runtime = runtime()?;
     let output = tokio::io::stdout();
     if relaunch.handoff.is_none() && std::io::stdin().is_terminal() {
@@ -705,6 +724,7 @@ pub(crate) fn serve_stdio(target: Target, relaunch: relaunch::Relaunch) -> io::R
             target,
             Some(Relaunching {
                 relaunch,
+                socket,
                 session,
                 writes: Default::default(),
             }),

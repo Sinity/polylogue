@@ -403,7 +403,7 @@ fn relaunched(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/environ"))
         .unwrap()
         .split(|byte| *byte == 0)
-        .any(|variable| variable == b"POLYLOGUE_MCP_RELAUNCHED=1")
+        .any(|variable| variable.starts_with(b"POLYLOGUE_MCP_RELAUNCHED=/"))
 }
 
 /// An MCP server older than the daemon (one an agent session started
@@ -489,6 +489,71 @@ fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once(
     // The same process, now the relaunched program.
     assert_eq!(mcp.pid(), pid);
     assert!(relaunched(pid));
+}
+
+#[test]
+fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive");
+    let env = crate::Fixture::new(
+        &archive,
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let relay = Downgrading::start(&env, dir.path(), 1);
+    let client = crate::Fixture::new(
+        &archive,
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    )
+    .with_runtime(dir.path().join("client"));
+    std::fs::create_dir_all(client.socket().parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&relay.socket, client.socket()).unwrap();
+    let launcher = dir.path().join("installed");
+    std::fs::write(&launcher, "#!/bin/sh\nexec \"$BINARY\" mcp \"$@\"\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Explicit selectors take precedence over a managed default socket.
+    // This must remain true when a wrapper already supplies the verb.
+    let mut command = client.command();
+    command
+        .env("POLYLOGUE_MCP_COMMAND", launcher)
+        .env("POLYLOGUE_MCP_SOCKET", dir.path().join("other.sock"))
+        .env("BINARY", std::fs::canonicalize(crate::BIN).unwrap());
+    let mut mcp = Mcp::start_command(command);
+    let reply = mcp.request(
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{}}}),
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["value"]["archive"],
+        archive.to_str().unwrap(),
+        "{reply}"
+    );
+    assert_eq!(relay.downgraded(), 1);
+}
+
+#[test]
+fn a_handoff_to_a_different_endpoint_stops_before_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let out = env
+        .native_command()
+        .arg("mcp")
+        .env("POLYLOGUE_MCP_RELAUNCHED", dir.path().join("other.sock"))
+        .env("POLYLOGUE_MCP_HANDOFF", "987")
+        .stdin(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("different daemon socket"), "{stderr}");
 }
 
 /// An inline client sends its version with each request. There is no

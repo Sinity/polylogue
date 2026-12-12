@@ -36,7 +36,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 /// The variable naming the inherited file descriptor.
 const HANDOFF: &str = "POLYLOGUE_MCP_HANDOFF";
-/// Set in a relaunched process: it never relaunches again.
+/// The socket the previous process selected. Older servers set just "1".
 const RELAUNCHED: &str = "POLYLOGUE_MCP_RELAUNCHED";
 
 /// How this process would relaunch, from its environment and arguments.
@@ -44,14 +44,14 @@ const RELAUNCHED: &str = "POLYLOGUE_MCP_RELAUNCHED";
 pub(crate) struct Relaunch {
     /// `POLYLOGUE_MCP_COMMAND`: the program that starts this MCP server.
     pub command: Option<OsString>,
-    /// The arguments `polylogue` was run with, used when no command is set.
+    /// Original arguments, or just the archive selectors for a custom launcher.
     pub arguments: Vec<OsString>,
     /// `PATH`, searched for the program.
     pub path: Option<OsString>,
     /// The file a previous process handed over, by descriptor.
     pub handoff: Option<i32>,
-    /// This process is a relaunch.
-    pub relaunched: bool,
+    /// A prior process handed this session to us. Never relaunch twice.
+    pub previous: Option<OsString>,
     /// The explicitly configured private runtime directory for a handoff
     /// on systems without an anonymous memory file.
     #[cfg(not(target_os = "linux"))]
@@ -61,8 +61,18 @@ pub(crate) struct Relaunch {
 impl Relaunch {
     pub(crate) fn from_environment(
         environment: &crate::config::EnvSnapshot,
-        arguments: Vec<OsString>,
+        overrides: &crate::config::Overrides,
     ) -> Self {
+        let mut arguments = Vec::new();
+        for (flag, path) in [
+            ("--archive", &overrides.archive),
+            ("--config", &overrides.config_file),
+        ] {
+            if let Some(path) = path {
+                arguments.push(flag.into());
+                arguments.push(path.as_os_str().to_owned());
+            }
+        }
         Self {
             command: environment
                 .get_os("POLYLOGUE_MCP_COMMAND")
@@ -73,31 +83,29 @@ impl Relaunch {
             handoff: environment
                 .get_os(HANDOFF)
                 .and_then(|fd| fd.to_str()?.parse().ok()),
-            relaunched: environment.get_os(RELAUNCHED).is_some(),
+            previous: environment.get_os(RELAUNCHED).map(ToOwned::to_owned),
             #[cfg(not(target_os = "linux"))]
             scratch: None,
         }
     }
 
-    /// The executable file and arguments a relaunch runs, when one is found.
-    fn target(&self) -> Option<(PathBuf, Vec<OsString>)> {
-        let (program, arguments) = match &self.command {
-            Some(command) => (command.clone(), Vec::new()),
-            None => ("polylogue".into(), self.arguments.clone()),
-        };
-        let program = PathBuf::from(program);
+    /// The executable a relaunch runs, when one is found.
+    fn target(&self) -> Option<PathBuf> {
+        let program = self
+            .command
+            .as_deref()
+            .map_or_else(|| PathBuf::from("polylogue"), PathBuf::from);
         let executable = |path: &std::path::Path| {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::metadata(path)
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         };
         if program.components().count() > 1 {
-            return executable(&program).then_some((program, arguments));
+            return executable(&program).then_some(program);
         }
         std::env::split_paths(self.path.as_deref()?)
             .map(|directory| directory.join(&program))
             .find(|candidate| executable(candidate))
-            .map(|found| (found, arguments))
     }
 }
 
@@ -384,12 +392,16 @@ fn prepare_handoff(relaunch: &Relaunch, session: &Session) -> io::Result<File> {
 /// Replaces this process with the relaunch target, continuing the session;
 /// returns only when it cannot, saying why, and the caller writes the
 /// refusal instead.
-pub(super) fn replace(relaunch: &Relaunch, session: &Mutex<Session>) -> io::Error {
+pub(super) fn replace(
+    relaunch: &Relaunch,
+    session: &Mutex<Session>,
+    socket: &std::path::Path,
+) -> io::Error {
     use std::os::unix::process::CommandExt as _;
-    if relaunch.relaunched {
+    if relaunch.previous.is_some() {
         return io::Error::other("this MCP server was relaunched already");
     }
-    let Some((program, arguments)) = relaunch.target() else {
+    let Some(program) = relaunch.target() else {
         return io::Error::other("no program to relaunch was found");
     };
     // Held until the image is replaced: no input is read meanwhile.
@@ -400,9 +412,9 @@ pub(super) fn replace(relaunch: &Relaunch, session: &Mutex<Session>) -> io::Erro
     };
     let mut command = std::process::Command::new(&program);
     command
-        .args(arguments)
+        .args(&relaunch.arguments)
         .env(HANDOFF, file.as_raw_fd().to_string())
-        .env(RELAUNCHED, "1");
+        .env(RELAUNCHED, socket);
     // Keep the descriptor private through preparation and give it to the
     // replacement image only once the handoff is ready.
     if let Err(error) = rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()) {

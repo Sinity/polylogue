@@ -233,12 +233,14 @@ pub fn mcp(
             &client.archive,
         )),
     };
-    let relaunch = crate::mcp::relaunch::Relaunch {
-        arguments: std::env::args_os().skip(1).collect(),
-        #[cfg(not(target_os = "linux"))]
-        scratch: Some(client.paths.runtime_dir(&client.archive)),
-        ..client.mcp_relaunch.clone()
-    };
+    let mut relaunch = client.mcp_relaunch.clone();
+    if relaunch.command.is_none() {
+        relaunch.arguments = std::env::args_os().skip(1).collect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        relaunch.scratch = Some(client.paths.runtime_dir(&client.archive));
+    }
     match crate::mcp::serve_stdio(target, relaunch) {
         Ok(()) => ExitCode::SUCCESS,
         // Standard output carries the MCP protocol, so the failure goes to

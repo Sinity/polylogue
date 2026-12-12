@@ -108,7 +108,7 @@ fn the_target_is_found_on_path_and_must_be_executable() {
         arguments: vec!["mcp".into()],
         path: Some(std::env::join_paths(path).unwrap()),
         handoff: None,
-        relaunched: false,
+        previous: None,
         #[cfg(not(target_os = "linux"))]
         scratch: None,
     };
@@ -117,12 +117,12 @@ fn the_target_is_found_on_path_and_must_be_executable() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
         relaunch(&[&empty, &bin], None).target(),
-        Some((program.clone(), vec!["mcp".into()]))
+        Some(program.clone())
     );
     assert_eq!(relaunch(&[&empty], None).target(), None);
     assert_eq!(
         relaunch(&[&empty], Some(program.to_str().unwrap())).target(),
-        Some((program.clone(), Vec::new()))
+        Some(program.clone())
     );
 }
 

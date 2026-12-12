@@ -615,7 +615,7 @@ impl Client {
             mcp_socket,
             mcp_relaunch: crate::mcp::relaunch::Relaunch::from_environment(
                 &process.environment,
-                Vec::new(),
+                &overrides,
             ),
             clock: process.clock.clone(),
             output: process.output,
