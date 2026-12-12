@@ -3,11 +3,10 @@
 //! fixes the origins of its members before any bytes are committed.
 
 use super::*;
-use polylogue_model::HasCause;
 use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus};
 use polylogue_sources::origin::Arrival;
 use polylogue_store::Change;
-use polylogue_store::staging::StoredInput;
+use polylogue_store::staging::{PreparedBatch, StoredInput};
 use std::collections::HashSet;
 
 pub(crate) mod assets;
@@ -549,12 +548,8 @@ impl Engine {
         report.scratch_peak = report
             .scratch_peak
             .max(polylogue_store::staging::held_bytes());
-        let path_counts: Vec<_> = queued
-            .chunk_by(|left, right| left.0 == right.0)
-            .map(|members| members.len())
-            .collect();
-        let (paths, items): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-        let stored = self.store_import_group(items, &path_counts, report, offline)?;
+        let paths: Vec<_> = queued.iter().map(|(path, _)| *path).collect();
+        let stored = self.store_import_groups(queued, report)?;
         if stored.iter().any(Option::is_some) {
             first_commit.get_or_insert_with(Instant::now);
             self.catch_up.import_assets_pending = true;
@@ -599,26 +594,28 @@ impl Engine {
         Ok(())
     }
 
-    fn store_import_group(
+    fn store_import_groups(
         &mut self,
-        items: Vec<ImportItem>,
-        path_counts: &[usize],
+        items: Vec<(usize, ImportItem)>,
         report: &mut ImportReport,
-        offline: bool,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
-        // Every explicit import reaches the writer, including stored bytes:
-        // it checks the format and records this receiver's observation.
-        // The blob writer deduplicates bytes within the same transaction.
-        let mut metadata = Vec::new();
-        let mut group = Vec::new();
-        for ImportItem {
-            classification,
-            path: at,
-            origin,
-            facts,
-            staged: captured,
-        } in items
-        {
+        let mut metadata = Vec::with_capacity(items.len());
+        // Each path is an independent admission unit. The writer commits the
+        // accepted units in one turn and replies in their submission order.
+        let mut groups = Vec::<Vec<_>>::new();
+        let mut current = None;
+        for (run, item) in items {
+            if current != Some(run) {
+                groups.push(Vec::new());
+                current = Some(run);
+            }
+            let ImportItem {
+                classification,
+                path: at,
+                origin,
+                facts,
+                staged: captured,
+            } = item;
             let mut batch = self.import_batch(
                 &at,
                 origin,
@@ -632,10 +629,6 @@ impl Engine {
                 .as_mut()
                 .expect("import observation")
                 .container = captured.container;
-            batch.new_blob = Some(polylogue_store::NewBlob::whole(
-                captured.prepared.hash(),
-                captured.prepared.len(),
-            ));
             let asset = batch
                 .observation
                 .as_ref()
@@ -649,69 +642,16 @@ impl Engine {
                     })
                 });
             metadata.push((at, origin, classification, asset));
-            group.push(polylogue_store::staging::PreparedBatch {
-                batch,
-                files: vec![captured.prepared],
-            });
+            groups
+                .last_mut()
+                .expect("the path has an admission unit")
+                .push(PreparedBatch::new(batch, vec![captured.prepared]));
         }
-        // Independently submitted paths share the normal commit. If a
-        // member's refusal rolled that commit back, retry each path as its
-        // own group so the other paths can still commit. Prepared bytes are
-        // shared, so retaining them for a retry doesn't encode them twice.
-        let store = |group, position: &mut polylogue_store::archive::writer::Position| {
-            use polylogue_store::Result;
-            let written: Vec<Result<StoredInput>>;
-            let inputs;
-            if offline {
-                written = self
-                    .writer
-                    .store_group(group)?
-                    .into_iter()
-                    .map(|outcome| outcome.map(|committed| committed.stored))
-                    .collect();
-                inputs = self.writer.archive().committed_position().inputs;
-            } else {
-                let admitted = self.writer.admit_group(group)?;
-                written = admitted.outcome;
-                inputs = admitted.position.inputs;
-            }
-            if written.iter().any(Result::is_ok) {
-                position.inputs = position.inputs.max(inputs);
-            }
-            Ok::<_, polylogue_store::StoreError>(written)
-        };
-        let written = if path_counts.len() == 1 {
-            store(group, &mut report.position)?
-        } else {
-            let written = store(
-                group
-                    .iter()
-                    .map(|item| polylogue_store::staging::PreparedBatch {
-                        batch: item.batch.clone(),
-                        files: item.files.clone(),
-                    })
-                    .collect(),
-                &mut report.position,
-            )?;
-            if written.len() == metadata.len()
-                && written
-                    .iter()
-                    .all(|outcome| outcome.as_ref().is_err_and(|error| error.cause().recurs()))
-            {
-                let mut group = group.into_iter();
-                let mut retried = Vec::with_capacity(written.len());
-                for &count in path_counts {
-                    retried.extend(store(
-                        group.by_ref().take(count).collect(),
-                        &mut report.position,
-                    )?);
-                }
-                retried
-            } else {
-                written
-            }
-        };
-        self.finish_import_group(metadata, written, report)
+        let admitted = self.writer.admit_groups(groups)?;
+        if admitted.outcome.iter().any(Result::is_ok) {
+            report.position.inputs = report.position.inputs.max(admitted.position.inputs);
+        }
+        self.finish_import_group(metadata, admitted.outcome, report)
     }
 
     fn finish_import_group(

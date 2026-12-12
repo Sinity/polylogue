@@ -52,8 +52,8 @@ struct PendingMember {
     in_container: Option<InContainer>,
     refusal: Option<String>,
     format: std::io::Result<Option<Container>>,
-    /// The hash of a file given directly, when it was already read.
-    known_hash: Option<polylogue_model::BlobHash>,
+    /// The encoded bytes and descriptor facts of a top-level container.
+    source: Option<(polylogue_model::BlobHash, FileFacts)>,
     /// An attachment read from its ZIP archive only after its package is
     /// known.
     deferred: Option<Deferred>,
@@ -63,13 +63,20 @@ struct PendingMember {
 /// archive, and the package and recognition its level settled.
 struct Deferred {
     entry: OwnedZipFileEntry,
+    hash: polylogue_model::BlobHash,
+    length: u64,
     package: Option<polylogue_sources::origin::Package>,
     recognized: bool,
 }
 
 impl PendingMember {
     /// An attachment of a ZIP archive, checked and not yet prepared.
-    fn deferred(path: PathBuf, entry: OwnedZipFileEntry) -> Self {
+    fn deferred(
+        path: PathBuf,
+        entry: OwnedZipFileEntry,
+        hash: polylogue_model::BlobHash,
+        length: u64,
+    ) -> Self {
         Self {
             path,
             bytes: None,
@@ -77,9 +84,11 @@ impl PendingMember {
             in_container: None,
             refusal: None,
             format: Ok(None),
-            known_hash: None,
+            source: None,
             deferred: Some(Deferred {
                 entry,
+                hash,
+                length,
                 package: None,
                 recognized: false,
             }),
@@ -111,7 +120,7 @@ impl PendingMember {
             in_container,
             refusal: None,
             format,
-            known_hash: None,
+            source: None,
             deferred: None,
         })
     }
@@ -167,13 +176,7 @@ pub(super) fn walk(
     let mut pending = Vec::new();
     for path in paths {
         check_current()?;
-        let read = prepare_source(path.clone(), archive).and_then(|mut file| {
-            if file.bytes.is_none() {
-                let mut source = SourceFile::open(&file.path)?;
-                file.known_hash = Some(hash_file(&mut source)?.0);
-            }
-            Ok(file)
-        });
+        let read = prepare_source(path.clone(), archive);
         match read {
             Ok(file) => pending.push(file),
             Err(error) if directory => refused.push((path, error)),
@@ -185,7 +188,8 @@ pub(super) fn walk(
             .iter()
             .filter_map(|file| {
                 let hash = file
-                    .known_hash
+                    .source
+                    .map(|(hash, _)| hash)
                     .or_else(|| file.bytes.as_ref().map(|bytes| bytes.hash()))?;
                 Some((file.path.clone(), hash))
             })
@@ -253,6 +257,10 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
     (&mut source).take(4).read_to_end(&mut magic)?;
     let format = Container::of(&path, &magic);
     if !matches!(format, Ok(None)) {
+        source.rewind()?;
+        let mut hasher = blake3::Hasher::new();
+        let length = std::io::copy(&mut source, &mut hasher)?;
+        unchanged(&source.0, before, length)?;
         return Ok(PendingMember {
             path,
             bytes: None,
@@ -260,7 +268,10 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
             in_container: None,
             refusal: None,
             format,
-            known_hash: None,
+            source: Some((
+                polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
+                before,
+            )),
             deferred: None,
         });
     }
@@ -312,14 +323,11 @@ impl Seek for SourceFile {
     }
 }
 
-/// What container expansion has seen so far. Work follows distinct content:
-/// a container holding its own bytes (directly or through a chain of
-/// containers) is refused, and a container already expanded at another path
-/// in the same import is expanded once.
+/// Only ancestors can form a cycle. Equal containers at other positions
+/// supply independent receiving evidence for their members.
 #[derive(Default)]
 struct Expansion {
     ancestors: Vec<polylogue_model::BlobHash>,
-    expanded: std::collections::HashSet<polylogue_model::BlobHash>,
 }
 
 /// Refuses a member whose declared decoded size cannot fit in the free
@@ -336,18 +344,6 @@ fn fits_in_staging(archive: &HomePaths, declared: u64) -> std::io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// The BLAKE3 hash and length of a file's bytes, read once.
-fn hash_file(file: &mut SourceFile) -> std::io::Result<(polylogue_model::BlobHash, u64)> {
-    file.rewind()?;
-    let mut hasher = blake3::Hasher::new();
-    let length = std::io::copy(file, &mut hasher)?;
-    file.rewind()?;
-    Ok((
-        polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
-        length,
-    ))
 }
 
 /// Unix milliseconds of a ZIP member's stated time. The format records a
@@ -399,7 +395,7 @@ fn expand(
         in_container,
         refusal,
         format,
-        known_hash,
+        source,
         deferred: _,
     } = pending;
     let Some(container) = format? else {
@@ -424,6 +420,7 @@ fn expand(
     };
     // The container's bytes: its own file when it was given directly, else
     // its prepared member bytes. Neither is stored.
+    let mut descriptor = None;
     let (mut file, hash, length): (Box<dyn ReadSeek>, _, _) = match &bytes {
         Some(bytes) => (
             Box::new(bytes.reader().map_err(std::io::Error::other)?),
@@ -431,13 +428,11 @@ fn expand(
             bytes.len(),
         ),
         None => {
-            let mut source = SourceFile::open(&path)?;
-            let (hash, length) = match known_hash {
-                Some(hash) => (hash, source.metadata()?.len()),
-                None => hash_file(&mut source)?,
-            };
-            source.rewind()?;
-            (Box::new(source), hash, length)
+            let file = SourceFile::open(&path)?;
+            let (hash, facts) = source.expect("the walk sampled its top-level container");
+            unchanged(&file.0, facts, facts.size)?;
+            descriptor = Some((file.0.try_clone()?, facts));
+            (Box::new(file), hash, facts.size)
         }
     };
     if seen.ancestors.contains(&hash) {
@@ -445,10 +440,6 @@ fn expand(
             std::io::ErrorKind::InvalidData,
             format!("container {} contains its own bytes", path.display()),
         ));
-    }
-    if !seen.expanded.insert(hash) {
-        // The same container at another path: its members are already staged.
-        return Ok(());
     }
     // Where this container sits, for a container that is itself a member.
     let within = in_container.clone().map(|mut place| {
@@ -563,13 +554,18 @@ fn expand(
             let container = !matches!(Container::of(&child_path, &magic), Ok(None));
             if is_attachment(&shown) && !container {
                 // Read through so a damaged member refuses the container now.
-                let rest =
-                    std::io::copy(&mut limited, &mut std::io::sink()).map_err(read_failed)?;
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(&magic);
+                let rest = std::io::copy(&mut limited, &mut hasher).map_err(read_failed)?;
                 if magic.len() as u64 + rest != expected {
                     return Err(wrong_length());
                 }
                 drop(member);
-                children.push((listed, PendingMember::deferred(child_path, entry)));
+                let hash = polylogue_model::BlobHash(*hasher.finalize().as_bytes());
+                children.push((
+                    listed,
+                    PendingMember::deferred(child_path, entry, hash, expected),
+                ));
                 continue;
             }
             let child =
@@ -640,6 +636,9 @@ fn expand(
         // refuse the whole package before it is imported.
         std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
     }
+    if let Some((descriptor, facts)) = descriptor {
+        unchanged(&descriptor, facts, facts.size)?;
+    }
     let mut pending = Vec::new();
     for (listed, mut child) in children {
         child.in_container = Some(InContainer {
@@ -702,8 +701,20 @@ fn hand_on_zip(
             .as_ref()
             .with_reader(file, ZipReadOptions::default())
             .map_err(zip_error)?;
-        let mut child = PendingMember::prepare(stub.path, archive, member, stub.in_container)?;
+        let mut child = PendingMember::prepare(
+            stub.path,
+            archive,
+            member.take(place.length.saturating_add(1)),
+            stub.in_container,
+        )?;
         let bytes = child.bytes.as_ref().expect("prepared");
+        if bytes.hash() != place.hash || bytes.len() != place.length {
+            return Err(std::io::Error::other(
+                polylogue_store::StoreError::SourceChanged(
+                    "ZIP member changed after its receiving read",
+                ),
+            ));
+        }
         let alone = super::recognition::declared(
             &child.path,
             &mut bytes.reader().map_err(std::io::Error::other)?,

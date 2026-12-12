@@ -303,14 +303,13 @@ fn a_container_inside_its_own_bytes_is_refused() {
     // that starts with these same bytes.
     let mut seen = Expansion {
         ancestors: vec![hash],
-        ..Expansion::default()
     };
     let error = expand(pending, &archive, None, &mut seen, &mut |_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
-fn a_repeated_container_is_expanded_once() {
+fn identical_nested_containers_keep_each_receiving_path() {
     let scratch = tempfile::tempdir().unwrap();
     let inner = scratch.path().join("inner.zip");
     zip(&inner, &[("conversations.json", CHAT.as_bytes())]);
@@ -323,8 +322,39 @@ fn a_repeated_container_is_expanded_once() {
         None,
     )
     .unwrap();
-    assert_eq!(members.len(), 1);
-    assert!(members.iter().all(|member| member.origin.is_some()));
+    let paths: Vec<_> = members
+        .iter()
+        .map(|member| {
+            assert!(member.origin.is_some());
+            let inner = member.in_container.as_ref().unwrap();
+            assert_eq!(inner.position, 0);
+            let outer = inner.within.as_ref().unwrap();
+            (outer.position, outer.path_bytes.as_slice())
+        })
+        .collect();
+    assert_eq!(paths, [(0, b"a/inner.zip".as_slice()), (1, b"b/inner.zip")]);
+}
+
+#[test]
+fn replacing_a_container_after_its_receiving_hash_refuses_the_walk() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("export.zip");
+    let replacement = scratch.path().join("replacement.zip");
+    zip(&source, &[("conversations.json", CHAT.as_bytes())]);
+    zip(&replacement, &[("conversations.json", b"[]")]);
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
+    let error = walk(&source, &archive, None, &mut |walked| {
+        match walked {
+            Walked::Top(_) => std::fs::rename(&replacement, &source)?,
+            Walked::Member(_) => panic!("a different container supplied a member"),
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error.get_ref().and_then(|error| error.downcast_ref()),
+        Some(polylogue_store::StoreError::SourceChanged(_))
+    ));
 }
 
 #[test]

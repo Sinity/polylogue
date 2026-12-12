@@ -44,7 +44,10 @@ impl Engine {
         let size = captured.prepared.len();
         let hash = captured.prepared.hash();
         let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
-        let stored = match self.writer.store_bytes(captured.prepared, batch) {
+        let mut admitted = self
+            .writer
+            .admit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
+        let stored = match admitted.outcome.pop().expect("one import outcome") {
             Ok(stored) => stored,
             Err(error) => {
                 report
@@ -257,10 +260,7 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
     batch.parse.push(part);
     for result in engine
         .writer
-        .store_group(vec![PreparedBatch {
-            batch,
-            files: Vec::new(),
-        }])
+        .store_group(vec![PreparedBatch::new(batch, Vec::new())])
         .unwrap()
     {
         result.unwrap();
@@ -850,7 +850,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let mut report = ImportReport::default();
     for item in group(&reference) {
         reference
-            .store_import_group(vec![item], &[1], &mut report, true)
+            .store_import_groups(vec![(0, item)], &mut report)
             .unwrap();
     }
     reference.finish_catch_up(&mut report.work).unwrap();
@@ -866,7 +866,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         }
         let mut report = ImportReport::default();
         receiver
-            .store_import_group(items, &[1, 1], &mut report, true)
+            .store_import_groups(items.into_iter().enumerate().collect(), &mut report)
             .unwrap();
         receiver.finish_catch_up(&mut report.work).unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);

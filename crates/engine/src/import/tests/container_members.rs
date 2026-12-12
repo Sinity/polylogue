@@ -289,3 +289,142 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
         3
     );
 }
+
+#[test]
+fn equal_nested_positions_keep_separate_empty_receipts_across_mixed_retry_and_restart() {
+    let w = ClaudeHome::new();
+    let nested = w.dir.path().join("nested.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&nested).unwrap());
+    zip.start_file(
+        "conversations.json",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(br#"[{"conversation_id":"nested","mapping":{},"current_node":null}]"#)
+        .unwrap();
+    zip.start_file("file-Empty.dat", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.finish().unwrap();
+    let nested = std::fs::read(nested).unwrap();
+    let path = w.dir.path().join("outer.tar");
+    let mut tar = tar::Builder::new(std::fs::File::create(&path).unwrap());
+    for _ in 0..2 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(nested.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        tar.append_data(&mut header, "same.zip", nested.as_slice())
+            .unwrap();
+    }
+    tar.finish().unwrap();
+
+    let outer_hash = polylogue_model::BlobHash::of(&std::fs::read(&path).unwrap()).to_string();
+    let nested_hash = polylogue_model::BlobHash::of(&nested).to_string();
+    let empty_hash = polylogue_model::BlobHash::of(b"").to_string();
+    let empty_observations = || {
+        w.read(|reader| {
+            reader.query(
+                "SELECT id, json_extract(details_json, '$.import_container') AS positions
+                 FROM inputs.observation WHERE input=?1 ORDER BY id",
+                &[polylogue_store::read::SqlValue::Text(empty_hash.clone())],
+            )
+        })
+    };
+    let initial;
+    {
+        let (mut engine, _lock) = engine(&w, 1024);
+        let report = engine.import(std::slice::from_ref(&path)).unwrap();
+        assert!(report.work.errors.is_empty(), "{report:?}");
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert_eq!(report.members.len(), 4);
+        let empty_paths: Vec<_> = report
+            .members
+            .iter()
+            .filter(|member| member.path.ends_with("file-Empty.dat"))
+            .map(|member| &member.path)
+            .collect();
+        assert_eq!(empty_paths.len(), 2);
+        assert_eq!(empty_paths[0], empty_paths[1]);
+        initial = empty_observations();
+        let mut positions: Vec<serde_json::Value> = initial
+            .iter()
+            .map(|row| serde_json::from_str(row["positions"].as_str().unwrap()).unwrap())
+            .collect();
+        positions.sort_by_key(|place| place[0][1].as_u64().unwrap());
+        assert_eq!(
+            positions,
+            [
+                serde_json::json!([[outer_hash, 0], [nested_hash, 1]]),
+                serde_json::json!([[outer_hash, 1], [nested_hash, 1]]),
+            ]
+        );
+        assert_eq!(
+            w.count(&format!(
+                "SELECT count(*) AS n FROM inputs.blob WHERE length=0 AND hash=x'{empty_hash}'"
+            )),
+            1
+        );
+        assert_eq!(
+            w.count(&format!(
+                "SELECT count(*) AS n FROM inputs.extent WHERE input='{empty_hash}'"
+            )),
+            0
+        );
+    }
+
+    let extra = w.dir.path().join("extra.zip");
+    std::fs::write(&extra, &nested).unwrap();
+    let new = w.dir.path().join("new.json");
+    let body = br#"{"conversation_id":"new","mapping":{},"current_node":null}"#;
+    std::fs::write(&new, body).unwrap();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let report = engine.import(&[path, extra, new.clone()]).unwrap();
+    assert!(report.work.errors.is_empty(), "{report:?}");
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(report.already_stored.len(), 6);
+    assert_eq!(report.imported, [new]);
+    assert_eq!(report.work.bytes_stored, body.len() as u64);
+    let observed = empty_observations();
+    assert_eq!(&observed[..2], initial.as_slice());
+    assert_eq!(observed.len(), 3);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 3);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 7);
+}
+
+#[test]
+fn a_package_refusal_rolls_back_its_members_while_another_path_commits() {
+    let w = ClaudeHome::new();
+    let (path, original) = archive(&w);
+    let neighbor = w.dir.path().join("neighbor.json");
+    std::fs::write(
+        &neighbor,
+        br#"{"conversation_id":"neighbor","mapping":{},"current_node":null}"#,
+    )
+    .unwrap();
+    let hash = blake3::hash(b"second member").to_hex();
+    let (mut engine, _lock) = engine(&w, 1024);
+    let conn = rusqlite::Connection::open(w.root.join("archive/inputs.db")).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER reject_member BEFORE INSERT ON input WHEN NEW.id='{hash}'
+         BEGIN SELECT RAISE(ABORT,'synthetic package refusal'); END;"
+    ))
+    .unwrap();
+    let report = engine.import(&[path.clone(), neighbor.clone()]).unwrap();
+    assert_eq!(report.imported, [neighbor]);
+    assert_eq!(report.work.errors.len(), 3, "{report:?}");
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.container"), 0);
+    let zip = blake3::hash(&original).to_hex();
+    assert_eq!(
+        w.count(&format!(
+            "SELECT count(*) AS n FROM inputs.container_member WHERE container=x'{zip}'"
+        )),
+        0
+    );
+    conn.execute_batch("DROP TRIGGER reject_member").unwrap();
+    let retry = engine.import(&[path]).unwrap();
+    assert!(retry.work.errors.is_empty(), "{retry:?}");
+    assert_eq!(retry.imported.len(), 3);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 4);
+}
