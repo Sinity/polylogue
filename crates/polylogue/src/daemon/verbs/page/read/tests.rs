@@ -58,29 +58,45 @@ fn authored_page_obeys_a_one_token_budget_and_resumes_the_slot() {
     let next = first.document.footer.next.as_ref().unwrap();
 
     let mut follow = cursor_call(next);
-    follow.arguments["steps"][0]["budget"] = json!(4000);
+    follow.request.arguments["steps"][0]["budget"] = json!(4000);
     let continued = read(follow.answer(daemon));
     let ItemKind::Fragment {
-        text: remaining,
         position,
         until,
         total,
+        ..
     } = &continued.document.items[0].kind
     else {
         panic!("expected the rest of the original fragment");
     };
     assert_eq!(position.character, first_until);
     assert_eq!(until, total);
-    let reassembled: ReadItem = serde_json::from_str(&format!("{text}{remaining}")).unwrap();
-    let ItemKind::Slot { slot } = reassembled.kind else {
-        panic!("expected a slot");
+    let mut items = polylogue_testkit::read::Items::default();
+    items.extend(&first.document.items);
+    items.extend(&continued.document.items);
+    let complete = items.finish();
+    let [
+        ReadItem {
+            kind: ItemKind::Slot { slot: heading },
+            ..
+        },
+        ReadItem {
+            kind: ItemKind::Slot { slot: body },
+            ..
+        },
+        ReadItem {
+            kind: ItemKind::Slot { slot: following },
+            ..
+        },
+    ] = complete.as_slice()
+    else {
+        panic!("expected three authored slots: {complete:?}");
     };
-    assert!(matches!(slot.shows, SlotContent::Heading { ref text, .. } if text == "Evidence"));
-    assert_eq!(continued.document.items.len(), 3);
-    let ItemKind::Slot { slot } = &continued.document.items[1].kind else {
-        panic!("expected the authored note");
-    };
-    assert!(matches!(&slot.shows, SlotContent::Text { text, .. } if text == &note));
+    assert!(matches!(&heading.shows, SlotContent::Heading { text, .. } if text == "Evidence"));
+    assert!(matches!(&body.shows, SlotContent::Text { text, .. } if text == &note));
+    assert!(
+        matches!(&following.shows, SlotContent::Heading { text, .. } if text == "After the note")
+    );
     let previous = continued.document.footer.previous.as_ref().unwrap();
     let previous = read(cursor_call(previous).answer(daemon));
     assert_eq!(previous.document.items, first.document.items);

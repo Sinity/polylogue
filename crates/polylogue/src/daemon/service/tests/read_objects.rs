@@ -338,8 +338,7 @@ fn object_read_pages_past_its_budget() {
         "rows",
         serde_json::json!({"selection":"request:large-object", "steps":[{"verb":"read", "budget":64}]}),
     );
-    let mut pending = String::new();
-    let mut items = Vec::new();
+    let mut items = polylogue_testkit::read::Items::default();
     let mut first: Option<Vec<ReadItem>> = None;
     let mut pages = 0;
     loop {
@@ -370,32 +369,7 @@ fn object_read_pages_past_its_budget() {
         if pages == 0 {
             first = Some(page.document.items.clone());
         }
-        for item in &page.document.items {
-            match &item.kind {
-                ItemKind::Fragment {
-                    text,
-                    position,
-                    until,
-                    total,
-                } => {
-                    assert_eq!(position.character, pending.chars().count() as u64);
-                    pending.push_str(text);
-                    assert_eq!(*until, pending.chars().count() as u64);
-                    if until == total {
-                        assert_eq!(
-                            position.item_hash,
-                            polylogue_model::BlobHash::of(pending.as_bytes())
-                        );
-                        items.push(serde_json::from_str::<ReadItem>(&pending).unwrap());
-                        pending.clear();
-                    }
-                }
-                _ => {
-                    assert!(pending.is_empty());
-                    items.push(item.clone());
-                }
-            }
-        }
+        items.extend(&page.document.items);
         pages += 1;
         let Some(next) = page.document.footer.next else {
             break;
@@ -403,6 +377,5 @@ fn object_read_pages_past_its_budget() {
         call = test_daemon::Call::from_request(&next.request);
     }
     assert!(pages > 1);
-    assert!(pending.is_empty());
-    assert_eq!(items, [expected]);
+    assert_eq!(items.finish(), [expected]);
 }

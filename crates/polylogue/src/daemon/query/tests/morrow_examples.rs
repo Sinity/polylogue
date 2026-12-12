@@ -489,7 +489,7 @@ fn a_query_on_an_absent_id_answers_empty() {
     // Caught up, search filled included: a query answered while texts wait
     // for the search index is degraded, not empty.
     let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait": "60s"}));
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let status = crate::protocol::into_value(wait.answer(&runtime.daemon)).unwrap();
     assert_eq!(status["caught_up"], true, "{status}");
     let absent = "sessions where id:claude-code:7f3a2c10-0009-4000-8000-000000000009";

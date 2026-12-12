@@ -251,7 +251,7 @@ fn trace_pages_keep_every_source_after_restart() {
     });
     d.pause_notices();
     let mut request = read("message:claude-code:u1");
-    request.arguments["steps"][0]["budget"] = json!(512);
+    request.request.arguments["steps"][0]["budget"] = json!(512);
     let mut page = crate::test_answers::read(request.answer(&d.daemon));
     assert!(
         page.document.footer.next.is_some(),
@@ -259,31 +259,24 @@ fn trace_pages_keep_every_source_after_restart() {
     );
     d.restart();
     d.pause_notices();
-    let mut combined = String::new();
+    let mut items = polylogue_testkit::read::Items::default();
     let mut pages = 0;
     loop {
         pages += 1;
         assert!(pages <= 64, "trace must finish");
-        for item in &page.document.items {
-            let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                ..
-            } = &item.kind
-            else {
-                panic!("one paged trace item: {item:?}")
-            };
-            assert_eq!(position.character, combined.chars().count() as u64);
-            combined.push_str(text);
-            assert_eq!(*until, combined.chars().count() as u64);
-        }
+        assert!(
+            page.document
+                .items
+                .iter()
+                .all(|item| matches!(item.kind, ItemKind::Fragment { .. }))
+        );
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             break;
         };
         page = crate::test_answers::read(Call::from_request(&next.request).answer(&d.daemon));
     }
-    let restored: ReadItem = serde_json::from_str(&combined).unwrap();
+    let [restored]: [ReadItem; 1] = items.finish().try_into().expect("one complete trace card");
     let ItemKind::Card { card } = restored.kind else {
         panic!("original card")
     };

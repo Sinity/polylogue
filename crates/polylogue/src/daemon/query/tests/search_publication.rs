@@ -128,8 +128,8 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
             json!({"selection":selection,"page_size":1,"fields":["id"]}),
         )
         .cursor(cursor);
-        call.deadline = command_surface::Deadline::None;
-        crate::test_answers::listing(crate::client::call(&address.socket, &call.request()).unwrap())
+        call.request.deadline = command_surface::Deadline::None;
+        crate::test_answers::listing(crate::client::call(&address.socket, &call.request).unwrap())
     };
     let ordered = "sessions where curlewnest | sort by id";
     let ranked = "sessions where curlewnest";
@@ -140,9 +140,9 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         "rows",
         json!({"selection":ordered,"all":true,"steps":[{"verb":"save"}]}),
     );
-    save.deadline = command_surface::Deadline::None;
+    save.request.deadline = command_surface::Deadline::None;
     let result =
-        crate::test_answers::step(crate::client::call(&address.socket, &save.request()).unwrap());
+        crate::test_answers::step(crate::client::call(&address.socket, &save.request).unwrap());
     let crate::protocol::line::StepAnswer::Saved(saved) = result else {
         panic!("expected a saved result");
     };

@@ -122,14 +122,14 @@ fn hook_items(
     );
     assert!(output.status.success(), "{output:?}");
     let mut page = read_page(json(&output));
-    let mut items = super::read_current::Items::default();
+    let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     loop {
         assert!(
             !page.document.items.is_empty(),
             "hook read made no progress"
         );
-        items.push(&page);
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             break;
         };
@@ -139,5 +139,5 @@ fn hook_items(
         );
         page = followed_page(fixture, &next);
     }
-    items.into_values()
+    items.finish()
 }

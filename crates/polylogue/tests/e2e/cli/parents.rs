@@ -137,12 +137,12 @@ fn read(
     assert!(matches!(out.status.code(), Some(0 | 5)), "{out:?}");
     let exit_code = out.status.code();
     let mut page = read_page(json(&out));
-    let mut items = super::read_current::Items::default();
+    let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     let mut pages = 0;
     loop {
         assert!(!page.document.items.is_empty(), "empty continuation");
-        items.push(&page);
+        items.extend(&page.document.items);
         pages += 1;
         let Some(next) = page.document.footer.next else {
             break;
@@ -154,7 +154,7 @@ fn read(
         page = followed_page(env, &next);
     }
     Reading {
-        items: items.into_values(),
+        items: items.finish(),
         pages,
         exit_code,
     }

@@ -1,4 +1,3 @@
-use super::read_current::Items;
 use super::*;
 use polylogue_model::read::ReadPage;
 
@@ -52,9 +51,7 @@ fn cli_read_pages_cover_utf8_once_and_refuse_malformed_and_revoked_cursors() {
             !page.document.items.is_empty(),
             "continuation made no item progress"
         );
-        // Items validates distinct complete items and contiguous, advancing
-        // fragment coordinates; every page consumes the finite source.
-        joined.push(&page);
+        joined.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             complete = true;
             break;
@@ -67,7 +64,9 @@ fn cli_read_pages_cover_utf8_once_and_refuse_malformed_and_revoked_cursors() {
         page = followed_page(&env, &next);
     }
     assert!(complete, "finite source delivery did not terminate");
-    assert_eq!(joined.text(), expected);
+    let complete = joined.finish();
+    assert_eq!(read_text(&complete), expected);
+    assert_eq!(complete, whole.document.items);
     let next = first_next.expect("one-token page must continue");
     let mut invalid = next.clone();
     assert!(
@@ -169,20 +168,22 @@ fn printed_kept_read_resumes_the_same_ordinal_after_resave_and_restart() {
     drop(daemon);
     let _reopened = start_daemon(&env);
     let mut current = Items::default();
-    current.push_document(&serde_json::from_slice(&read("4000").stdout).unwrap());
-    assert_eq!(current.text(), "third marker gamma");
+    let current_document: polylogue_model::read::ReadDocument =
+        serde_json::from_slice(&read("4000").stdout).unwrap();
+    current.extend(&current_document.items);
+    assert_eq!(read_text(&current.finish()), "third marker gamma");
 
     let resumed = printed_cli(&env, &command);
     assert!(resumed.status.success(), "{resumed:?}");
     let second: ReadDocument = serde_json::from_slice(&resumed.stdout).unwrap();
     let mut original = Items::default();
-    original.push_document(&first);
-    original.push_document(&second);
+    original.extend(&first.items);
+    original.extend(&second.items);
     if let Some(mut rest) = second.footer.next {
         rest.request.arguments["steps"][0]["budget"] = 4000.into();
         original.push(&followed_page(&env, &rest));
     }
-    assert_eq!(original.text(), "second marker beta");
+    assert_eq!(read_text(&original.finish()), "second marker beta");
     let back = followed_page(&env, &second.footer.previous.unwrap());
     assert_eq!(back.document.items, first.items);
 }
@@ -340,8 +341,8 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
         "this source fits the unchanged item/byte allowance"
     );
     let mut whole = Items::default();
-    whole.push_document(&unlimited);
-    assert_eq!(whole.text(), text.repeat(12));
+    whole.extend(&unlimited.items);
+    assert_eq!(read_text(&whole.finish()), text.repeat(12));
     let (zero_out, zero) = run(Some("0"));
     assert!(
         !zero.items.is_empty(),
@@ -414,7 +415,7 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
     let mut output = out;
     let mut calls = std::collections::BTreeSet::new();
     loop {
-        items.push_document(&document);
+        items.extend(&document.items);
         let Some(command) = continue_command(&output) else {
             break;
         };
@@ -424,7 +425,129 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
         assert!(output.status.success(), "{output:?}");
         document = serde_json::from_slice(&output.stdout).unwrap();
     }
-    assert_eq!(items.text(), large);
+    assert_eq!(read_text(&items.finish()), large);
+}
+
+#[test]
+fn fixed_read_preserves_separated_repeated_occurrences_across_daemon_restart() {
+    use polylogue_model::read::ItemKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/-fixed");
+    std::fs::create_dir_all(&project).unwrap();
+    let a = "first source message";
+    let b = "second source message λ🙂 ".repeat(160);
+    std::fs::write(
+        project.join("fixed.jsonl"),
+        line("a", "fixed", a) + &line("b", "fixed", &b),
+    )
+    .unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    let daemon = start_daemon(&env);
+    wait_status(&env, |status| status["store"]["messages"] == 2);
+
+    let mut child = command(&env)
+        .args([
+            "--json",
+            "--deadline",
+            "none",
+            "-",
+            "read",
+            "--view",
+            "dialogue",
+            "--budget",
+            "256",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"message:claude-code:b\nmessage:claude-code:a\nmessage:claude-code:b\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let first = read_page(json(&output));
+    let next = first
+        .document
+        .footer
+        .next
+        .as_ref()
+        .expect("fixed read spans pages");
+    let second = followed_page(&env, next);
+
+    let walk = |second: ReadPage| {
+        let mut items = Items::default();
+        items.extend(&first.document.items);
+        let mut page = second;
+        let mut cursors = std::collections::BTreeSet::new();
+        for _ in 0..128 {
+            assert!(
+                !page.document.items.is_empty(),
+                "fixed page made no progress"
+            );
+            items.extend(&page.document.items);
+            let Some(next) = page.document.footer.next else {
+                return items.finish();
+            };
+            assert!(
+                cursors.insert(serde_json::to_string(&next.request).unwrap()),
+                "repeated continuation"
+            );
+            page = followed_page(&env, &next);
+        }
+        panic!("fixed read did not finish");
+    };
+    let complete = walk(second.clone());
+    let text: Vec<_> = complete
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Text { text } => Some((
+                item.source.message.as_ref().unwrap().to_string(),
+                text.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            ("claude-code:b".to_owned(), b.as_str()),
+            ("claude-code:a".to_owned(), a),
+            ("claude-code:b".to_owned(), b.as_str()),
+        ]
+    );
+
+    drop(daemon);
+    let _daemon = start_daemon(&env);
+    let resumed = followed_page(&env, next);
+    assert_eq!(resumed.document.items, second.document.items);
+    let previous = resumed
+        .document
+        .footer
+        .previous
+        .as_ref()
+        .expect("return to the start");
+    let returned = followed_page(&env, previous);
+    assert_eq!(returned.document.items, first.document.items);
+    let forward = returned
+        .document
+        .footer
+        .next
+        .as_ref()
+        .expect("return to the boundary");
+    let reopened = followed_page(&env, forward);
+    assert_eq!(reopened.document.items, resumed.document.items);
+    assert_eq!(walk(reopened), complete);
 }
 
 #[test]

@@ -1,8 +1,10 @@
 use super::*;
 use command_surface::RunnableRequest as ResumeArguments;
 use polylogue_model::read::{
-    ItemKind, ItemPlace, ReadDelivery, ReadItem, ReadOptions, ReadPage, ValueState, View,
+    ItemKind, ReadDelivery, ReadItem, ReadOptions, ReadPage, ValueState, View,
 };
+
+use polylogue_testkit::read::Items;
 
 fn request(
     target: &str,
@@ -122,68 +124,13 @@ fn provider_conversation_urls_read_original_capture_ids_and_ignore_page_fragment
         );
     }
 }
-#[derive(Default)]
-struct Text {
-    value: String,
-    item: String,
-    position: Option<ItemPlace>,
-}
-impl Text {
-    fn push(&mut self, item: &ReadItem) {
-        match &item.kind {
-            ItemKind::Text { text } => {
-                assert!(self.item.is_empty(), "an item interrupted a JSON fragment");
-                self.value.push_str(text);
-            }
-            ItemKind::Fragment {
-                text,
-                position,
-                until,
-                total,
-            } => {
-                assert_eq!(position.character, self.item.chars().count() as u64);
-                assert!(*until > position.character && *until <= *total);
-                if let Some(first) = self.position {
-                    assert_eq!(position.selection, first.selection);
-                    assert_eq!(position.item, first.item);
-                    assert_eq!(position.item_hash, first.item_hash);
-                } else {
-                    self.position = Some(*position);
-                }
-                self.item.push_str(text);
-                assert_eq!(*until, self.item.chars().count() as u64);
-                if until == total {
-                    assert_eq!(
-                        position.item_hash.0,
-                        *blake3::hash(self.item.as_bytes()).as_bytes()
-                    );
-                    let original: ReadItem = serde_json::from_str(&self.item).unwrap();
-                    self.item.clear();
-                    self.position = None;
-                    self.push(&original);
-                }
-            }
-            // A text cut at a page bound reads as its text.
-            ItemKind::TextPiece { text, .. } => {
-                assert!(self.item.is_empty(), "an item interrupted a JSON fragment");
-                self.value.push_str(text);
-            }
-            _ => assert!(self.item.is_empty(), "an item interrupted a JSON fragment"),
-        }
-    }
-    fn page(&mut self, page: &ReadPage) {
-        for item in &page.document.items {
-            self.push(item);
-        }
-    }
-}
 fn all(d: &Daemon, target: &str, inherited: bool, view: View) -> String {
     let mut cursor = None;
-    let mut text = Text::default();
+    let mut text = Items::default();
     loop {
         let page = page(d, target, inherited, view, 8, cursor.as_ref());
         assert!(serde_json::to_vec(&page).unwrap().len() <= 25_000);
-        text.page(&page);
+        text.extend(&page.document.items);
         let continued = next(&page);
         if let (Some(previous), Some(next)) = (&cursor, &continued) {
             assert_eq!(
@@ -196,11 +143,7 @@ fn all(d: &Daemon, target: &str, inherited: bool, view: View) -> String {
             break;
         }
     }
-    assert!(
-        text.item.is_empty(),
-        "transfer ended inside a structured item"
-    );
-    text.value
+    read_text(&text.finish())
 }
 
 #[test]
@@ -215,7 +158,7 @@ fn read_without_budget_pages_with_next() {
             "steps": [{"verb": "read"}]
         }),
     );
-    let mut text = Text::default();
+    let mut text = Items::default();
     let mut first = None;
     let mut pages = 0;
     loop {
@@ -232,7 +175,7 @@ fn read_without_budget_pages_with_next() {
             assert!(page.document.footer.next.is_some());
             first = Some(page.document.items.clone());
         }
-        text.page(&page);
+        text.extend(&page.document.items);
         pages += 1;
         let Some(next) = page.document.footer.next else {
             break;
@@ -240,8 +183,7 @@ fn read_without_budget_pages_with_next() {
         call = test_daemon::Call::from_request(&next.request);
     }
     assert!(pages > 1);
-    assert!(text.item.is_empty());
-    assert_eq!(text.value, original);
+    assert_eq!(read_text(&text.finish()), original);
 }
 
 /// A read's budget is a token allowance (docs/reading.md): `none` lifts it
@@ -307,18 +249,17 @@ fn read_budgets_none_and_zero_carry_through_continuations_and_a_restart() {
         follow(&d, &previous).document.items,
         unlimited.document.items
     );
-    let mut whole = Text::default();
+    let mut whole = Items::default();
     let mut page = unlimited;
     loop {
-        whole.page(&page);
+        whole.extend(&page.document.items);
         let Some(next) = page.document.footer.next.clone() else {
             break;
         };
         assert_eq!(budget_of(&next), serde_json::Value::Null);
         page = follow(&d, &next);
     }
-    assert!(whole.item.is_empty());
-    assert_eq!(whole.value, text);
+    assert_eq!(read_text(&whole.finish()), text);
 
     let zero = read(&d, serde_json::json!(0));
     assert!(!zero.document.items.is_empty(), "zero still moves forward");
@@ -887,9 +828,9 @@ fn inherited_source_text_survives_parent_child_page_boundaries() {
     );
     read.budget = polylogue_model::read::ReadBudget::Unlimited;
     let ranged = crate::test_answers::read(crate::test_daemon::read_call(read).answer(&d.daemon));
-    let mut text = Text::default();
-    text.page(&ranged);
-    assert_eq!(text.value, format!("{parent}{child}"));
+    let mut text = Items::default();
+    text.extend(&ranged.document.items);
+    assert_eq!(read_text(&text.finish()), format!("{parent}{child}"));
 }
 
 #[test]
@@ -947,9 +888,9 @@ fn first_and_last_select_messages_and_report_the_exact_omission() {
         );
         read.budget = polylogue_model::read::ReadBudget::Unlimited;
         let page = crate::test_answers::read(crate::test_daemon::read_call(read).answer(&d.daemon));
-        let mut text = Text::default();
-        text.page(&page);
-        assert_eq!(text.value, expected);
+        let mut text = Items::default();
+        text.extend(&page.document.items);
+        assert_eq!(read_text(&text.finish()), expected);
         let counts: Vec<_> = page
             .document
             .items
@@ -996,14 +937,14 @@ fn tail_pages_keep_their_original_end_after_an_append() {
     source.push_str(&polylogue_testkit::claude_user("m5", "s2", "epsilon"));
     std::fs::write(path, source).unwrap();
     d.wait_for(|status| status["store"]["messages"] == 6 && status["store"]["search_pending"] == 0);
-    let mut text = Text::default();
-    text.page(&opening);
+    let mut text = Items::default();
+    text.extend(&opening.document.items);
     while let Some(current) = cursor {
         let continued = page(&d.daemon, target, false, View::Dialogue, 8, Some(&current));
-        text.page(&continued);
+        text.extend(&continued.document.items);
         cursor = next(&continued);
     }
-    assert_eq!(text.value, "gammadelta");
+    assert_eq!(read_text(&text.finish()), "gammadelta");
 }
 
 #[test]
@@ -1043,8 +984,8 @@ fn a_cursor_on_a_live_session_continues_after_appended_messages() {
     d.wait_for(|status| {
         status["store"]["messages"] == 10 && status["store"]["search_pending"] == 0
     });
-    let mut text = Text::default();
-    text.page(&opening);
+    let mut text = Items::default();
+    text.extend(&opening.document.items);
     let mut cursor = Some(cursor);
     while let Some(current) = cursor {
         let continued = page(
@@ -1055,7 +996,7 @@ fn a_cursor_on_a_live_session_continues_after_appended_messages() {
             8,
             Some(&current),
         );
-        text.page(&continued);
+        text.extend(&continued.document.items);
         cursor = next(&continued);
     }
     let mut expected = String::new();
@@ -1065,7 +1006,7 @@ fn a_cursor_on_a_live_session_continues_after_appended_messages() {
     for n in 6..9 {
         expected.push_str(&format!("message {n} after the append"));
     }
-    assert_eq!(text.value, expected);
+    assert_eq!(read_text(&text.finish()), expected);
 }
 
 #[test]
@@ -1272,13 +1213,17 @@ fn session_ranges_use_message_time_and_compaction_boundaries() {
         ("2s", "alpha"),
         (last.as_str(), "alphabeta"),
     ] {
-        let mut text = Text::default();
-        text.page(&read(
-            None,
-            Some(until.into()),
-            polylogue_model::read::ReadBudget::Unlimited,
-        ));
-        assert_eq!(text.value, expected, "end before {until}");
+        let mut text = Items::default();
+        text.extend(
+            &read(
+                None,
+                Some(until.into()),
+                polylogue_model::read::ReadBudget::Unlimited,
+            )
+            .document
+            .items,
+        );
+        assert_eq!(read_text(&text.finish()), expected, "end before {until}");
     }
     for (from, until, expected) in [
         ("2026-03-01T10:00:02Z", None, "betagamma"),
@@ -1286,13 +1231,21 @@ fn session_ranges_use_message_time_and_compaction_boundaries() {
         (last.as_str(), None, "gamma"),
         (last.as_str(), Some("2s"), ""),
     ] {
-        let mut text = Text::default();
-        text.page(&read(
-            Some(from.into()),
-            until.map(str::to_owned),
-            polylogue_model::read::ReadBudget::Unlimited,
-        ));
-        assert_eq!(text.value, expected, "start at {from}, end at {until:?}");
+        let mut text = Items::default();
+        text.extend(
+            &read(
+                Some(from.into()),
+                until.map(str::to_owned),
+                polylogue_model::read::ReadBudget::Unlimited,
+            )
+            .document
+            .items,
+        );
+        assert_eq!(
+            read_text(&text.finish()),
+            expected,
+            "start at {from}, end at {until:?}"
+        );
     }
     let first = read(
         None,
@@ -1304,19 +1257,23 @@ fn session_ranges_use_message_time_and_compaction_boundaries() {
     source.push_str(&message("d", 5, "delta"));
     std::fs::write(path, source).unwrap();
     d.wait_for(|status| status["store"]["messages"] == 5);
-    let mut text = Text::default();
-    text.page(&first);
+    let mut text = Items::default();
+    text.extend(&first.document.items);
     while let Some(current) = cursor {
         let continued = page(&d.daemon, target, false, View::Dialogue, 8, Some(&current));
-        text.page(&continued);
+        text.extend(&continued.document.items);
         cursor = next(&continued);
     }
-    assert_eq!(text.value, "alpha");
-    let mut latest = Text::default();
-    latest.page(&read(
-        None,
-        Some("compaction".into()),
-        polylogue_model::read::ReadBudget::Unlimited,
-    ));
-    assert_eq!(latest.value, "alphabetagamma");
+    assert_eq!(read_text(&text.finish()), "alpha");
+    let mut latest = Items::default();
+    latest.extend(
+        &read(
+            None,
+            Some("compaction".into()),
+            polylogue_model::read::ReadBudget::Unlimited,
+        )
+        .document
+        .items,
+    );
+    assert_eq!(read_text(&latest.finish()), "alphabetagamma");
 }

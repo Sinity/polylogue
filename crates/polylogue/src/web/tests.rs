@@ -141,19 +141,33 @@ fn assert_reader_navigation(html: &str, page: &polylogue_model::read::ReadPage) 
 
 fn assert_copy_command(html: &str, command: &str) {
     assert!(html.contains("data-copy-forms="), "{html}");
-    assert!(
-        html.contains(&format!(
-            "<code id=\"page-command\">{}</code>",
-            polylogue_render::html::escape(command)
-        )),
-        "{html}"
+    let actual = code_contents(html, "page-command");
+    let (_, rest) = actual
+        .split_once(" --request-id ")
+        .expect("copy includes the request ID");
+    let (id, _) = rest.split_once(' ').expect("copy has a selection");
+    uuid::Uuid::parse_str(id).expect("generated request ID is a UUID");
+    let (options, selection) = command
+        .split_once(" -- ")
+        .expect("expected command has a selection");
+    assert_eq!(
+        actual,
+        format!("{options} --request-id {id} -- {selection}")
     );
+    if html.contains("<code id=\"page-tool-call\">") {
+        let call = code_contents(html, "page-tool-call");
+        let (_, arguments) = call.split_once(' ').expect("tool and arguments");
+        let arguments: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(
+            arguments["request_id"], id,
+            "both copy forms identify the same request"
+        );
+    }
 }
 
-fn assert_read_command(html: &str, selection: &str) {
-    let command = html
-        .split_once("<code id=\"page-command\">")
-        .expect("page command")
+fn code_contents(html: &str, id: &str) -> String {
+    html.split_once(&format!("<code id=\"{id}\">"))
+        .expect("code block")
         .1
         .split_once("</code>")
         .unwrap()
@@ -162,7 +176,11 @@ fn assert_read_command(html: &str, selection: &str) {
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&amp;", "&");
+        .replace("&amp;", "&")
+}
+
+fn assert_read_command(html: &str, selection: &str) {
+    let command = code_contents(html, "page-command");
     let shell = std::process::Command::new("sh")
         .args(["-c", &format!("printf '%s\\0' {command}")])
         .output()
@@ -1216,69 +1234,11 @@ async fn read_items(
     target: &str,
     extra: &[(&str, &str)],
 ) -> Vec<polylogue_model::read::ReadItem> {
-    use polylogue_model::{
-        BlobHash,
-        read::{ItemKind, ReadItem, SelectionLocator},
-    };
-    let mut partial =
-        std::collections::BTreeMap::<(SelectionLocator, u64, BlobHash), (String, u64)>::new();
-    let mut values = Vec::new();
+    let mut items = polylogue_testkit::read::Items::default();
     let mut calls = std::collections::BTreeSet::new();
     let mut page = read_page(r, target, extra).await;
     loop {
-        for item in &page.document.items {
-            if let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                total,
-            } = &item.kind
-            {
-                let key = (position.selection, position.item, position.item_hash);
-                let (encoded, characters) = partial.entry(key).or_default();
-                assert_eq!(
-                    position.character, *characters,
-                    "fragment gap or duplicate prefix"
-                );
-                assert!(*until > *characters && *until <= *total);
-                assert_eq!(*until - *characters, text.chars().count() as u64);
-                encoded.push_str(text);
-                *characters = *until;
-                if until == total {
-                    let (encoded, _) = partial.remove(&key).unwrap();
-                    assert_eq!(BlobHash::of(encoded.as_bytes()), position.item_hash);
-                    let item: ReadItem = serde_json::from_str(&encoded).unwrap();
-                    assert!(!matches!(item.kind, ItemKind::Fragment { .. }));
-                    assert!(!values.contains(&item), "duplicate reconstructed item");
-                    values.push(item);
-                }
-            } else if let ItemKind::TextPiece {
-                text,
-                position,
-                until,
-                total,
-                ..
-            } = &item.kind
-            {
-                // A text cut at a page bound: the item is its source with
-                // the joined text.
-                let key = (position.selection, position.item, position.item_hash);
-                let (joined, characters) = partial.entry(key).or_default();
-                assert_eq!(position.character, *characters, "text piece gap");
-                joined.push_str(text);
-                *characters = *until;
-                if until == total {
-                    let (joined, _) = partial.remove(&key).unwrap();
-                    values.push(ReadItem {
-                        source: item.source.clone(),
-                        kind: ItemKind::Text { text: joined },
-                    });
-                }
-            } else {
-                assert!(!values.contains(item), "duplicate item");
-                values.push(item.clone());
-            }
-        }
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next.as_ref() else {
             break;
         };
@@ -1290,16 +1250,9 @@ async fn read_items(
             !page.document.items.is_empty(),
             "continuation without item progress"
         );
-        eprintln!(
-            "typed web continuation: items={}, shown={}, next_page={}",
-            values.len(),
-            page.document.footer.shown,
-            calls.len()
-        );
         page = follow_read(r, next).await;
     }
-    assert!(partial.is_empty(), "delivery ended within an encoded item");
-    values
+    items.finish()
 }
 
 mod failure_pages;

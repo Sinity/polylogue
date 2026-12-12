@@ -143,7 +143,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     let plain = ReadLimit::without_deadline(Default::default());
     let deep = ReadLimit::without_deadline(Default::default());
     let mut plain_wait = Call::new("status", json!({"wait":"1m"})).within(&plain);
-    plain_wait.deadline = command_surface::Deadline::None;
+    plain_wait.request.deadline = command_surface::Deadline::None;
     // The vector request must remain pending even if the status worker
     // publishes a fresh snapshot before the index changes.
     let mut deep_wait = Call::new(
@@ -151,7 +151,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         json!({"wait":"1m", "vectors":true, "after_changes":u64::MAX}),
     )
     .within(&deep);
-    deep_wait.deadline = command_surface::Deadline::None;
+    deep_wait.request.deadline = command_surface::Deadline::None;
 
     std::thread::scope(|scope| {
         let _stop_plain = CancelOnDrop::new(plain.cancellation.clone());
@@ -773,7 +773,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
     let machine = "synthetic-walk";
     let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let before = crate::protocol::into_value(wait.answer(d)).unwrap();
     assert_eq!(before["caught_up"], true, "{before}");
     assert_eq!(before["sources"]["watching"], false);
@@ -807,7 +807,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         "status",
         serde_json::json!({"wait":"60s", "after_changes":before["changes"]}),
     );
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let caught_up = crate::protocol::into_value(wait.answer(d)).unwrap();
     assert_eq!(caught_up["caught_up"], true, "{caught_up}");
     assert_eq!(
@@ -902,7 +902,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
     let d = &runtime.daemon;
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
     let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
-    wait.deadline = command_surface::Deadline::None;
+    wait.request.deadline = command_surface::Deadline::None;
     let reply = wait.answer(d);
     let command_surface::Outcome::Degraded { value, missing } = reply.outcome else {
         panic!("expected an unavailable source observation: {reply:?}");
@@ -1056,7 +1056,7 @@ fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
         .unwrap();
     });
     let mut request = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
-    request.deadline = command_surface::Deadline::None;
+    request.request.deadline = command_surface::Deadline::None;
     let reply = request.answer(&daemon.daemon);
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
     let value = reply.value().unwrap();

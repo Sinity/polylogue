@@ -76,6 +76,16 @@ fn read(
 fn typed(response: command_surface::Answer<serde_json::Value>) -> polylogue_model::read::ReadPage {
     crate::test_answers::read(response)
 }
+fn read_text(items: &[polylogue_model::read::ReadItem]) -> String {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            polylogue_model::read::ItemKind::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn encoded(page: &polylogue_model::read::ReadPage, format: polylogue_render::Format) -> String {
     let mut bytes = Vec::new();
     polylogue_render::encode_document(
@@ -338,7 +348,7 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     let check_empty_status = |daemon: &Daemon| {
         let mut request =
             crate::test_daemon::Call::new("status", serde_json::json!({"wait": "30s"}));
-        request.deadline = command_surface::Deadline::None;
+        request.request.deadline = command_surface::Deadline::None;
         let answer = request.answer(daemon);
         assert_eq!(answer.exit_code(), 0, "{answer:?}");
         assert_eq!(answer.value().unwrap()["store"]["sessions"], 0);
@@ -455,20 +465,12 @@ fn read_and_query_share_stored_titles() {
     let source = w.home.join(".claude/projects/-p/s1.jsonl");
     let original = std::fs::read(&source).unwrap();
     let records = || {
-        let request = crate::test_daemon::Call::new(
+        let mut envelope = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection": "session:claude-code:s1", "steps":[{"verb":"read", "delivery": "stream", "format": "jsonl"}]}),
+            uuid::Uuid::now_v7().to_string(),
         );
-        let envelope = command_surface::Request {
-            operation: "rows".into(),
-            arguments: request.arguments.clone(),
-            request_id: uuid::Uuid::now_v7().to_string(),
-            deadline: command_surface::Deadline::None,
-            budget_tokens: Default::default(),
-            cursor: None,
-            fresh: false,
-            format: Default::default(),
-        };
+        envelope.deadline = command_surface::Deadline::None;
         let mut socket = crate::socket::connect(&w.daemon.address().socket).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))

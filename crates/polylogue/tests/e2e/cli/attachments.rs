@@ -1,5 +1,4 @@
 //! Stored attachment metadata and checked byte pages through the real CLI.
-use super::read_current::Items;
 use super::*;
 use polylogue_model::read::{ItemKind, ReadItem, ReadPage};
 use serde_json::{Value, json};
@@ -556,19 +555,7 @@ fn unicode_attachment_pages_check_the_descriptor_and_refuse_a_changed_file() {
                 "header-only page revealed attachment metadata"
             );
         }
-        for item in &page.document.items {
-            if let ItemKind::Fragment {
-                text,
-                position,
-                until,
-                total,
-            } = &item.kind
-            {
-                assert_eq!(*until - position.character, text.chars().count() as u64);
-                assert!(*until <= *total);
-            }
-        }
-        reconstructed.push(&page);
+        reconstructed.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             complete = true;
             break;
@@ -581,7 +568,7 @@ fn unicode_attachment_pages_check_the_descriptor_and_refuse_a_changed_file() {
         page = followed_page(&fixture.env(), &next);
     }
     assert!(complete, "finite attachment reading did not finish");
-    let joined = reconstructed.into_values();
+    let joined = reconstructed.finish();
     assert_eq!(joined.len(), whole.document.items.len());
     assert!(
         joined

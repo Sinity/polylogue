@@ -65,9 +65,9 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
         ],
     );
     let after = read_page(json(&after));
-    let mut text = super::read_current::Items::default();
-    text.push(&after);
-    assert_eq!(text.text(), "fourth marker delta");
+    let mut text = Items::default();
+    text.extend(&after.document.items);
+    assert_eq!(read_text(&text.finish()), "fourth marker delta");
     let file_after = dir.path().join("after.json");
     let out = cli(
         &env,
@@ -85,9 +85,9 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
     assert!(out.status.success(), "{out:?}");
     let document: polylogue_model::read::ReadDocument =
         serde_json::from_slice(&std::fs::read(file_after).unwrap()).unwrap();
-    let mut items = super::read_current::Items::default();
-    items.push_document(&document);
-    assert_eq!(items.text(), "fourth marker delta");
+    let mut items = Items::default();
+    items.extend(&document.items);
+    assert_eq!(read_text(&items.finish()), "fourth marker delta");
     assert_eq!(
         count(&env),
         1,
@@ -100,10 +100,10 @@ fn pipe_file_and_finite_stream_do_not_mark_but_explicit_pager_does() {
         ],
     );
     let again = read_page(json(&again));
-    let mut items = super::read_current::Items::default();
-    items.push(&again);
+    let mut items = Items::default();
+    items.extend(&again.document.items);
     assert_eq!(
-        items.text(),
+        read_text(&items.finish()),
         "fourth marker delta",
         "export must leave the accepted mark unchanged"
     );
@@ -307,18 +307,18 @@ fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
     let mut page = read(request(
         json!({"verb":"read", "budget":1, "hide":["annotations"]}),
     ));
-    let mut text = super::read_current::Items::default();
-    text.push(&page);
-    while text.text() != "opening question" {
+    let mut text = Items::default();
+    text.extend(&page.document.items);
+    while !text.is_complete() || read_text(text.items()) != "opening question" {
         let next = page.document.footer.next.expect("a next page");
         page = read(next.request);
-        text.push(&page);
+        text.extend(&page.document.items);
     }
     assert_eq!(count(&env), 1);
     let mut page = read(request(
         json!({"verb":"read", "from":"seen", "budget":100000}),
     ));
-    let mut items = super::read_current::Items::default();
+    let mut items = Items::default();
     let mut saw_fragment = false;
     let mut cursors = std::collections::BTreeSet::new();
     loop {
@@ -329,7 +329,7 @@ fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
                     | polylogue_model::read::ItemKind::TextPiece { .. }
             )
         });
-        items.push(&page);
+        items.extend(&page.document.items);
         let Some(next) = page.document.footer.next else {
             break;
         };
@@ -345,7 +345,7 @@ fn actual_mcp_returned_page_marks_and_from_seen_reads_the_remainder() {
     );
     assert!(!cursors.is_empty());
     assert_eq!(
-        items.text(),
+        read_text(&items.finish()),
         format!("second marker betathird marker gamma{large}")
     );
     assert_eq!(count(&env), 1);
@@ -399,10 +399,10 @@ fn logical_read_reuses_physical_progress_through_cli_and_actual_mcp() {
             "--json", target, "read", "--from", "seen", "--budget", "100000",
         ],
     );
-    let mut items = super::read_current::Items::default();
-    items.push(&read_page(json(&pipe)));
+    let mut items = Items::default();
+    items.extend(&read_page(json(&pipe)).document.items);
     assert_eq!(
-        items.text(),
+        read_text(&items.finish()),
         "opening questionsecond marker betathird marker gamma"
     );
     assert_eq!(count(&env), 1);
@@ -432,30 +432,30 @@ fn logical_read_reuses_physical_progress_through_cli_and_actual_mcp() {
     };
     // MCP's computed author is independent from the CLI's. Establish its own
     // physical continuation progress before reading that author's logical root.
-    let mut items = super::read_current::Items::default();
-    items.push(&read("session:claude-code:cont"));
-    assert_eq!(items.text(), "already read continuation");
+    let mut items = Items::default();
+    items.extend(&read("session:claude-code:cont").document.items);
+    assert_eq!(read_text(&items.finish()), "already read continuation");
     assert_eq!(count(&env), 2);
-    let mut items = super::read_current::Items::default();
-    items.push(&read(target));
+    let mut items = Items::default();
+    items.extend(&read(target).document.items);
     assert_eq!(
-        items.text(),
+        read_text(&items.finish()),
         "opening questionsecond marker betathird marker gamma"
     );
     assert_eq!(count(&env), 3, "MCP advances its own root physical mark");
-    let mut items = super::read_current::Items::default();
-    items.push(&read(target));
-    assert_eq!(items.text(), "");
+    let mut items = Items::default();
+    items.extend(&read(target).document.items);
+    assert_eq!(read_text(&items.finish()), "");
     let again = cli(
         &env,
         &[
             "--json", target, "read", "--from", "seen", "--budget", "100000",
         ],
     );
-    let mut items = super::read_current::Items::default();
-    items.push(&read_page(json(&again)));
+    let mut items = Items::default();
+    items.extend(&read_page(json(&again)).document.items);
     assert_eq!(
-        items.text(),
+        read_text(&items.finish()),
         "opening questionsecond marker betathird marker gamma",
         "MCP cannot consume the CLI reader's root progress"
     );

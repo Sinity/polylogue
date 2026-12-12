@@ -754,7 +754,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         let mut request = test_daemon::Call::new(operation, arguments);
         // The fixture checks observations during a held walk, independent
         // of the host's scheduling within the interactive latency budget.
-        request.deadline = command_surface::Deadline::Milliseconds(10_000);
+        request.request.deadline = command_surface::Deadline::Milliseconds(10_000);
         request.answer(&runtime.daemon)
     };
     let read_status = || {

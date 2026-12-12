@@ -822,7 +822,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             "session:claude-code:s1"
         };
         let mut call = historical_call(target, &at, 1, View::Context);
-        call.arguments["steps"][0]["physical"] = json!(physical);
+        call.request.arguments["steps"][0]["physical"] = json!(physical);
         let first = crate::test_answers::read(call.at(now).answer(&d.daemon));
         assert_eq!(
             first.snapshot.selection,

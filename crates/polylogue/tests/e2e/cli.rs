@@ -2,6 +2,7 @@
 //! home directory, driven through the CLI.
 
 #[cfg(target_os = "linux")]
+use polylogue_testkit::read::Items;
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -113,6 +114,16 @@ fn read_failure(answer: command_surface::Answer<serde_json::Value>) -> command_s
     assert_eq!(steps.len(), 1, "{answer:?}");
     assert_eq!(steps[0]["outcome"]["status"], "failed", "{answer:?}");
     serde_json::from_value(steps[0]["outcome"]["error"].clone()).unwrap()
+}
+
+fn read_text(items: &[polylogue_model::read::ReadItem]) -> String {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            polylogue_model::read::ItemKind::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn followed_page(
@@ -626,13 +637,13 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
 
     let out = cli(&env, &["--json", "session:claude-code:exported", "read"]);
     let read: polylogue_model::read::ReadPage = read_page(json(&out));
-    let mut imported_items = read_current::Items::default();
-    imported_items.push(&read);
+    let mut imported_items = Items::default();
+    imported_items.extend(&read.document.items);
     assert!(
         read.document.footer.next.is_none(),
         "single short imported message must fit its root"
     );
-    assert_eq!(imported_items.text(), "from an import");
+    assert_eq!(read_text(&imported_items.finish()), "from an import");
 
     let out = cli(&env, &["session:claude-code:live", "read"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("from a live file"));
@@ -690,9 +701,9 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut items = read_current::Items::default();
-    items.push(&read_page(json(&out)));
-    assert_eq!(items.text(), "a synthetic prompt");
+    let mut items = Items::default();
+    items.extend(&read_page(json(&out)).document.items);
+    assert_eq!(read_text(&items.finish()), "a synthetic prompt");
 
     let status = json(&cli(&env, &["--json", "status", "--log"]));
     let prefix = format!("read rows ({id}) answered in ");
@@ -754,7 +765,7 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
         );
         assert!(out.status.success(), "{out:?}");
         let mut page = read_page(json(&out));
-        let mut items = read_current::Items::default();
+        let mut items = Items::default();
         let mut header = None;
         let mut continuations = std::collections::BTreeSet::new();
         loop {
@@ -768,7 +779,7 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
             } else {
                 header = Some(page.document.header.clone());
             }
-            items.push(&page);
+            items.extend(&page.document.items);
             let Some(next) = page.document.footer.next else {
                 break;
             };
@@ -778,7 +789,7 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
             );
             page = followed_page(env, &next);
         }
-        (header.unwrap(), items.into_values())
+        (header.unwrap(), items.finish())
     }
 
     fn messages(env: &crate::Fixture, destination: &Path) -> Vec<polylogue_model::Message> {
@@ -1003,8 +1014,6 @@ mod python;
 mod query_surfaces;
 
 mod daemon_states;
-
-mod surface_table;
 
 mod agent_guidance;
 

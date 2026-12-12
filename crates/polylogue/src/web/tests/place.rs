@@ -303,8 +303,15 @@ fn a_read_stopped_by_its_deadline_offers_the_rerun_as_a_link() {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
         let rerun = link(&body, "complete without a deadline").expect("a link");
         assert!(rerun.starts_with("/rows?"), "{rerun}");
+        let request_id = rerun
+            .split(['?', '&'])
+            .find_map(|field| field.strip_prefix("request_id="))
+            .expect("rerun link carries the request identity");
+        uuid::Uuid::parse_str(request_id).expect("generated request ID is a UUID");
         assert!(
-            body.contains("<code>polylogue --deadline none -- messages</code>"),
+            body.contains(&format!(
+                "<code>polylogue --request-id {request_id} --deadline none -- messages</code>"
+            )),
             "{body}"
         );
         let listed = page(&r, &rerun).await;

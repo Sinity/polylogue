@@ -332,7 +332,7 @@ fn fixed_stale_cursor_restarts_the_same_ordered_read() {
         .expect("the fixed read continues");
 
     let mut rebuild = Call::new("rebuild-index", json!({}));
-    rebuild.deadline = Deadline::None;
+    rebuild.request.deadline = Deadline::None;
     crate::test_answers::ok(rebuild.answer(&d.daemon));
 
     let error = crate::test_answers::refusal(Call::from_request(&next.request).answer(&d.daemon));

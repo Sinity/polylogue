@@ -65,8 +65,8 @@ fn history_acknowledgement_after_a_deadline_keeps_the_phase_that_stopped() {
 /// How the daemon treats this call before it runs.
 fn policy(call: &test_daemon::Call) -> Policy {
     crate::daemon::handler::policy(
-        crate::commands::command(&call.operation).unwrap(),
-        &call.arguments,
+        crate::commands::command(&call.request.operation).unwrap(),
+        &call.request.arguments,
         call.caller.channel(),
     )
     .unwrap()
@@ -287,7 +287,7 @@ fn an_authored_write_commits_with_an_expired_read_deadline() {
     .id(id.clone().as_ref())
     .by_operator();
     // A pure write has no read deadline (docs/latency.md, writes and deadlines).
-    call.deadline = command_surface::Deadline::Milliseconds(0);
+    call.request.deadline = command_surface::Deadline::Milliseconds(0);
     let response = call.answer(&daemon.daemon);
     crate::test_answers::ok(response);
     assert!(

@@ -196,13 +196,13 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     safe(&text);
     let answer: command_surface::Answer<serde_json::Value> = serde_json::from_str(&text).unwrap();
     let page = read_page(answer.value().expect("typed line answer").clone());
-    let mut items = super::read_current::Items::default();
-    items.push(&page);
+    let mut items = Items::default();
+    items.extend(&page.document.items);
     assert!(
         page.document.footer.next.is_none(),
         "short source must fit this root"
     );
-    assert_eq!(items.text(), HOSTILE);
+    assert_eq!(read_text(&items.finish()), HOSTILE);
     assert_eq!(std::fs::read(&source).unwrap(), original);
     let error = cli(&env, &[HOSTILE, "read"]);
     assert!(!error.status.success());

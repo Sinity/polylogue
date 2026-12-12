@@ -228,7 +228,7 @@ pub(crate) fn vector_query() -> super::Call {
         "rows",
         serde_json::json!({"selection": "messages where similar:parser"}),
     );
-    call.deadline = command_surface::Deadline::None;
+    call.request.deadline = command_surface::Deadline::None;
     call
 }
 

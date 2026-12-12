@@ -173,7 +173,7 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
     let daemon = Arc::clone(&d.daemon);
     let rebuild = std::thread::spawn(move || {
         let mut request = test_daemon::Call::new("rebuild-index", serde_json::json!({}));
-        request.deadline = command_surface::Deadline::None;
+        request.request.deadline = command_surface::Deadline::None;
         request.answer(&daemon)
     });
     assert!(fault::wait_held_within(std::time::Duration::from_secs(15)));
@@ -258,7 +258,7 @@ fn reparse_waiting_on_the_retiring_index_is_stale_after_selection() {
     let daemon = Arc::clone(&d.daemon);
     let rebuild = std::thread::spawn(move || {
         let mut request = test_daemon::Call::new("rebuild-index", serde_json::json!({}));
-        request.deadline = command_surface::Deadline::None;
+        request.request.deadline = command_surface::Deadline::None;
         request.answer(&daemon)
     });
     assert!(fault::wait_held_within(Duration::from_secs(30)));

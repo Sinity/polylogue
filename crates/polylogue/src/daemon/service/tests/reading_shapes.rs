@@ -356,7 +356,7 @@ fn the_last_page_follows_what_the_session_appends() {
     let follow = last.document.footer.follow.expect("a follow call");
     let status = |arguments: StatusArguments| -> Status {
         let mut call = Call::new("status", serde_json::to_value(arguments).unwrap());
-        call.deadline = command_surface::Deadline::None;
+        call.request.deadline = command_surface::Deadline::None;
         let value = crate::protocol::into_value(call.answer(&d.daemon)).unwrap();
         serde_json::from_value(value).unwrap()
     };
