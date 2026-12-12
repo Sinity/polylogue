@@ -10,14 +10,6 @@ fn claude_code_harness() -> crate::hook::Harness {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NoArguments {}
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AssistantEvent {
-    /// Read one versioned native assistant frame from standard input
-    #[serde(default)]
-    pub stdin: bool,
-}
-
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Daemon {

@@ -171,6 +171,7 @@ Commands are not about selected rows.
 | *(bare)* | `polylogue` | where things stand and what to type next ([terminal.md](terminal.md#the-start-screen)) |
 | `help` | `help [VERB\|TOPIC] [--all] [--to browser\|FILE] [--format html\|markdown]` | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
 | `status` | `status [--line] [--vectors] [--verify [--index \| --manifest FILE]] [--log] [--details] [--watch] [--wait D [--after-changes N]]` | health of the daemon and archive, not rows ([operations.md](operations.md#status)) |
+| `assistant-event` | `polylogue --json assistant-event < FRAME` | records one versioned shell assistant event and returns its durable receipt |
 | `start` | `start TEXT [--in HARNESS\|WEBCHAT \| --role NAME] [--cwd DIR] [--attach FILE]… [--model M] [--effort E] [--project P] [--submit]` | starts something that has no row yet ([session-control.md](session-control.md#start)) |
 | `web` | `web` | opens the web UI ([web.md](web.md)) |
 | `import` | `import PATH… [--origin NAME] [--withdraw-missing]` · `import PROVIDER [--since TIME] [--cancel] [--wait D]` · `import PROVIDER --job ID [--wait D | --cancel]` | takes files or a provider, not rows ([capture.md](capture.md#import), [extension.md](extension.md#importing-a-provider)) |
@@ -181,6 +182,12 @@ Commands are not about selected rows.
 | `daemon` | `daemon [--until-idle] [--no-sources]` | the background service ([operations.md](operations.md#the-daemon)) |
 | `mcp` | `mcp` | the MCP server over stdio ([agents.md](agents.md#mcp-server)) |
 | `dev` | `dev sql STATEMENT` · `dev schema infer\|unread\|diff …` · `dev feed --after POSITION` · `dev import-status` · `dev discover ROOT` · `dev recompute GROUP` · `dev reparse ORIGIN` | read-only SQL over the `v1_*` views ([query.md](query.md#read-only-sql)), parser maintenance ([archive.md](archive.md#schema-tools)), the change feed for programs ([operations.md](operations.md#the-change-feed)), the parser and readability state of recorded inputs by their BLAKE3 addresses, for an import whose reply was lost, the files the daemon's discovery finds with ROOT as home, newest first, without an archive, and work asked for again: `dev recompute` refills one index table group (`summary`, `active_path`, `live`, `capture_facts`, `search`; [table groups](architecture.md#the-indexs-table-groups)) and `dev reparse` parses every stored input of one origin again, newest first; each runs as a stage `status` shows and replies, when it ends, with the stage, its outcome (`finished`, or `stopped` by a stop or deadline), what it did and its seconds; an unknown group or origin is refused with the valid names |
+
+A shell assistant submits one JSON frame of up to 512 KiB on standard input
+through the local CLI. The daemon attributes the frame to the authenticated
+caller and scopes the assistant session to that author and machine. Repeating
+the same event returns its existing receipt. Different content at the same
+event coordinate is a conflict.
 
 ### Discipline
 

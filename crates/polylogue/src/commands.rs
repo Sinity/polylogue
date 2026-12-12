@@ -337,6 +337,8 @@ pub struct Command {
     /// Options acting on the calling machine (`--to DIR`, `--exec`): the
     /// command line reads them and keeps them out of the request.
     pub calling_process: Option<fn() -> schemars::Schema>,
+    /// Read the operation's whole argument object from standard input.
+    pub read_stdin: Option<fn() -> Result<Value, crate::daemon::Failure>>,
     /// Command lines on the Morrow archive that help shows under the row.
     pub examples: &'static [&'static str],
     pub run: CommandRunner,
@@ -432,6 +434,7 @@ const CLI: Command = Command {
     name: "",
     help: "",
     calling_process: None,
+    read_stdin: None,
     examples: &[],
     run: local_command::<local::arguments::NoArguments>(local::no_action),
     cli: Cli::Subcommand,
@@ -587,18 +590,9 @@ pub static COMMANDS: &[Command] = &[
         name: "assistant-event",
         help: "Admit one versioned shell assistant event from standard input",
         reason: "Give the first-party shell assistant a durable archive receipt",
-        run: client_local::<local::arguments::AssistantEvent>(local::assistant_event),
-        writes: true,
-        ..CLI
-    },
-    Command {
-        name: "internal assistant-event",
-        reason: "The first-party shell assistant records a model attempt event",
-        help: "Admit a local shell assistant event",
         run: CommandRunner::Daemon(daemon::<H::AssistantEvent>()),
-        cli: Cli::Hidden,
+        read_stdin: Some(local::assistant_frame),
         writes: true,
-        tool: None,
         latency: command_surface::LatencyClass::Write,
         ..CLI
     },
@@ -934,7 +928,11 @@ pub fn first_page_budget(class: command_surface::LatencyClass) -> Option<std::ti
 pub(crate) fn specification<A: command_surface::JsonSchema>(
     command: &Command,
 ) -> command_surface::OperationSpec {
-    let mut arguments = arguments::from_schema(&schemars::schema_for!(A), false);
+    let mut arguments = if command.read_stdin.is_some() {
+        Vec::new()
+    } else {
+        arguments::from_schema(&schemars::schema_for!(A), false)
+    };
     if let Some(calling_process) = command.calling_process {
         arguments.extend(arguments::from_schema(&calling_process(), true));
     }

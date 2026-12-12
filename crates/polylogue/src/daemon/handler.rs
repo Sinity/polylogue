@@ -318,12 +318,13 @@ impl<O: Operation> Row for OperationRow<O> {
     }
 
     fn declare(&self, declarations: &mut DeclarationsBuilder, row: &'static Command) {
-        declarations
-            .declare::<O::Arguments, O::Reply>(
-                crate::commands::specification::<O::Arguments>(row),
-                O::PRINT,
-            )
-            .expect("declared command is unique");
+        let spec = crate::commands::specification::<O::Arguments>(row);
+        let declared = if row.read_stdin.is_some() {
+            declarations.declare_stdin::<O::Arguments, O::Reply>(spec, O::PRINT)
+        } else {
+            declarations.declare::<O::Arguments, O::Reply>(spec, O::PRINT)
+        };
+        declared.expect("declared command is unique");
     }
 
     fn arguments(&self) -> schemars::Schema {

@@ -419,11 +419,17 @@ pub(crate) fn run_command(
     client: impl FnOnce() -> Result<crate::config::Client, ExitCode>,
     startup: impl FnOnce() -> Result<crate::config::Startup, ExitCode>,
 ) -> ExitCode {
-    let (command, values) = match command_values(matches, output) {
+    let (command, mut values) = match command_values(matches, output) {
         Ok(values) => values,
         Err(exit) => return exit,
     };
     let json = values.json;
+    if let Some(read_stdin) = command.read_stdin {
+        match read_stdin() {
+            Ok(arguments) => values.request.arguments = arguments,
+            Err(failure) => return fail_with(output, json, &failure.error, &[]),
+        }
+    }
     match command.run {
         CommandRunner::Local(local) => match local.run {
             LocalRun::Alone(run) => run(command, &values, output, json),
