@@ -440,8 +440,8 @@ impl Reader<'_> {
         };
         let mut row = None;
         if fields == SESSION_RESPONSE_FIELDS {
-            // A stored ID can still be a stub. Let the selection program
-            // choose the row, just as it does for the individual fields.
+            // Use the same reference population as individual fields,
+            // including sessions that only have recorded events.
             let keys = self.query_keys(
                 prepared.program(),
                 crate::query::execute::QueryPopulation::Answer,
