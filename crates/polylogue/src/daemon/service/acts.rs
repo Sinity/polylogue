@@ -3459,7 +3459,6 @@ pub(crate) fn briefing(
             ranking_identity: None,
             near: None,
         },
-        &d.scope,
         &[],
         &crate::brief::BriefRequest::Sessions {
             sessions: vec![c.source.clone()],

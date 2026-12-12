@@ -20,7 +20,7 @@ pub struct Runtime {
     live_events: Option<JoinHandle<std::io::Result<()>>>,
     /// Records hosted-connection outcomes and runs resumes.
     acts: Option<JoinHandle<()>>,
-    scope: Option<crate::daemon::scope::ScopeWorker>,
+    status_worker: Option<crate::daemon::scope::StatusWorker>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
     storage: Option<polylogue_store::cancellation::CancellationWake>,
     drained: bool,
@@ -144,13 +144,13 @@ impl Runtime {
             );
         }
         let mut failure = None;
-        if let Some(scope) = self.scope.as_mut() {
-            steps.next("scope worker");
-            if let Err(error) = scope.shutdown() {
+        if let Some(worker) = self.status_worker.as_mut() {
+            steps.next("status worker");
+            if let Err(error) = worker.shutdown() {
                 failure.get_or_insert(error);
             }
         }
-        self.scope.take();
+        self.status_worker.take();
         if let Some(stop) = self.live_events_stop.take() {
             let _ = stop.send(());
         }
@@ -322,7 +322,6 @@ pub(crate) fn start_owned(
         requests: Default::default(),
         callers: crate::hook::open_calls::OpenCalls::new(spool.clone()),
         warm,
-        scope: crate::daemon::scope::SharedSessionsByDirectory::default(),
         status_snapshot: Default::default(),
         live_spool: Default::default(),
         advisories: crate::advisory::Cooldowns::default(),
@@ -371,7 +370,7 @@ pub(crate) fn start_owned(
         live_events_stop: None,
         live_events: None,
         acts: Some(acts_worker),
-        scope: None,
+        status_worker: None,
         engine: None,
         storage: Some(storage),
         drained: false,
@@ -394,8 +393,8 @@ pub(crate) fn start_owned(
         runtime.daemon.config.requests.now().unix_ms(),
         true,
     );
-    steps.next("starting the scope worker");
-    runtime.scope = Some(crate::daemon::scope::ScopeWorker::start(
+    steps.next("starting the status worker");
+    runtime.status_worker = Some(crate::daemon::scope::StatusWorker::start(
         Arc::clone(&runtime.daemon),
         Some(runtime.daemon.writer().content_and_authored_commits()),
         runtime.worker_events.clone(),

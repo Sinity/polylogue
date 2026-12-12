@@ -18,10 +18,7 @@ pub struct Daemon {
     pub(crate) callers: crate::hook::open_calls::OpenCalls,
 
     pub(crate) warm: crate::daemon::daemon_cache::DaemonCache,
-    /// Sessions by working directory, kept current by the refresh worker
-    /// ([`crate::daemon::scope`]).
-    pub(crate) scope: crate::daemon::scope::SharedSessionsByDirectory,
-    /// What `status` reads from the index, kept current by the same worker.
+    /// What the status worker has read from the index.
     pub(crate) status_snapshot: super::status::StatusSnapshot,
     pub(crate) live_spool: crate::live_events::SharedStatus,
     pub(crate) advisories: crate::advisory::Cooldowns,

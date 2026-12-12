@@ -2022,7 +2022,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, true));
     // The status snapshot is not read again (its worker halts at its next
     // pass), and a new session's transcript is stored but its parse held.
-    fault::arm("scope_index.apply", "", Action::Fail, 0, u32::MAX);
+    fault::arm("status_snapshot.refresh", "", Action::Fail, 0, u32::MAX);
     fault::arm("parse", "s2.jsonl", Action::Hold, 0, u32::MAX);
     std::fs::write(
         d.home.join(".claude/projects/-p/s2.jsonl"),
