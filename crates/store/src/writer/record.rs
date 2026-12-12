@@ -11,6 +11,16 @@ use rusqlite::Connection;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+
+#[cfg(test)]
+pub(super) static MESSAGE_READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static EVENT_READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static SETTLED: AtomicU64 = AtomicU64::new(0);
+
 /// The index writer's work since the process started.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct WriterRecord {

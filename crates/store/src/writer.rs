@@ -33,8 +33,8 @@ use polylogue_model::{
     SessionId, Timestamp, ToolAction, ToolOutcome,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
@@ -274,11 +274,6 @@ const QUEUE: usize = 256;
 /// commits ([`InFlight`]); committing well before that limit lets the pool
 /// keep parsing while the writer commits, instead of the two alternating.
 const BYTES_PER_TRANSACTION: u64 = 128 << 20;
-
-/// How long an already-started group can take in more background replay parts
-/// after first finding the queue empty. Several parsers can finish nearby
-/// ranges at almost the same time.
-const REPLAY_GROUP_WAIT: std::time::Duration = std::time::Duration::from_millis(75);
 
 /// What the writer's open batch covers before it commits: rows of parsed
 /// groups, their input bytes, and how long its first group has waited. A
@@ -1002,7 +997,8 @@ struct AfterCommit {
     /// Index transactions of their own this stands for.
     units: u64,
     /// Append batches and message row changes to include in the next flush.
-    /// Replacement units report their own changes in their replies.
+    /// Replacement replies count direct writes. Shared work is counted
+    /// once here, after all the units have succeeded or rolled back.
     parse_batches: u64,
     messages: u64,
     /// What a transaction of its own held.
@@ -1032,11 +1028,11 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// transaction that takes parsed groups, summary writes and search settles,
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
-    /// Sessions its units named for whole composition, composed once
-    /// before it commits ([`rows::compose_whole`]), and the commit number
-    /// of the last unit that named one.
-    whole: std::collections::BTreeSet<String>,
-    whole_at: i64,
+    /// Successful units contribute keys, never prepared parts or decoded values.
+    pending: Option<rows::Pending>,
+    /// Replay can be interrupted unless the batch also carries a live write
+    /// or a diagnosis which must survive cancellation.
+    cancellable: bool,
     /// Only the first parse in the group that opened this transaction can undo it whole.
     first_parse: bool,
     /// Inputs whose parse positions become visible at the outer commit.
@@ -1091,8 +1087,8 @@ impl IndexWriterThread {
         if self.batch.is_none() {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
-                whole: std::collections::BTreeSet::new(),
-                whole_at: 0,
+                pending: None,
+                cancellable: true,
                 first_parse: true,
                 parsed: Vec::new(),
                 foreground_before: self.foreground_summaries.clone(),
@@ -1112,30 +1108,28 @@ impl IndexWriterThread {
 
     /// Commits the open batch, tells those who wait for it, and starts the
     /// index log over when it has grown.
-    fn commit_batch(&mut self, ended: record::Ended, replacement_batch: bool) {
+    fn commit_batch(&mut self, ended: record::Ended) {
         let Some(mut batch) = self.batch.take() else {
             return;
         };
-        let whole = std::mem::take(&mut batch.whole);
-        let whole_at = batch.whole_at;
-        if !whole.is_empty() {
+        if let Some(pending) = batch.pending.take() {
             // Composition stays in the open transaction. The census locks
             // protect its publication, which starts only at the outer commit.
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
-                let unit = crate::unit::Unit::begin(&writer.index)?;
-                rows::compose_whole(
-                    &unit,
-                    whole,
-                    whole_at,
-                    writer.location.price_catalog(),
-                    &mut meter.messages,
-                )?;
+                let foreground = crate::timing::time(crate::timing::TimedStage::Rows, || {
+                    pending.finish(
+                        &writer.index,
+                        writer.location.price_catalog(),
+                        &mut meter.messages,
+                        &writer.foreground_summaries,
+                    )
+                })?;
                 meter.composed();
-                unit.commit()?;
+                writer.foreground_summaries.extend(foreground);
                 Ok(meter.messages.written_messages)
             };
-            let composed = if replacement_batch {
+            let composed = if batch.cancellable {
                 self.until_stopped(compose)
                     .and_then(|done| done.ok_or(StoreError::Stopped))
             } else {
@@ -1421,7 +1415,7 @@ impl IndexWriterThread {
                 match rx.recv_timeout(batch.wait()) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        self.commit_batch(record::Ended::Idle, false);
+                        self.commit_batch(record::Ended::Idle);
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1616,44 +1610,18 @@ impl IndexWriterThread {
                 }
             };
             if push(first, &mut held_back, &mut group, &mut rows, &mut bytes) {
-                let mut replay_deadline = None;
+                // Take the rows ready now. The open transaction already
+                // combines overlapping work across turns.
                 while rows < turn_rows && bytes < BYTES_PER_TRANSACTION {
-                    let replay = group
-                        .iter()
-                        .all(|part| part.replay && part.held && !part.sender_waits);
                     let next = (!copying)
                         .then(|| held_back.pop_front())
                         .flatten()
-                        .or_else(|| match rx.try_recv() {
-                            Ok(next) => Some(next),
-                            Err(TryRecvError::Empty) if replay => {
-                                let until = *replay_deadline.get_or_insert_with(|| {
-                                    std::time::Instant::now() + REPLAY_GROUP_WAIT
-                                });
-                                rx.recv_timeout(
-                                    until.saturating_duration_since(std::time::Instant::now()),
-                                )
-                                .ok()
-                            }
-                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-                        });
+                        .or_else(|| rx.try_recv().ok());
                     let Some(next) = next else {
                         drained = true;
                         break;
                     };
-                    // These background results are applied after the rows.
-                    // Collect replay parts across them so their overlapping
-                    // messages can be composed together.
-                    let keep_collecting = replay
-                        && (matches!(
-                            &next,
-                            IndexWriterMessage::Wake
-                                | IndexWriterMessage::SummaryWrite(_, false, _)
-                        ) || (!search_waited
-                            && matches!(&next, IndexWriterMessage::SearchSettle(..))));
-                    if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes)
-                        && !keep_collecting
-                    {
+                    if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes) {
                         break;
                     }
                 }
@@ -1797,7 +1765,7 @@ impl IndexWriterThread {
                 }
             });
             if let Some(ended) = ended {
-                self.commit_batch(ended, false);
+                self.commit_batch(ended);
             }
             if follow_now {
                 following = false;
@@ -1886,11 +1854,11 @@ impl IndexWriterThread {
                     .as_ref()
                     .is_some_and(|batch| batch.full(self.log_per_row))
                 {
-                    self.commit_batch(record::Ended::Full, true);
+                    self.commit_batch(record::Ended::Full);
                 }
             }
             if replaced {
-                self.commit_batch(record::Ended::Request, true);
+                self.commit_batch(record::Ended::Request);
                 self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
@@ -1989,7 +1957,7 @@ impl IndexWriterThread {
                 break;
             }
         }
-        self.commit_batch(record::Ended::Reader, false);
+        self.commit_batch(record::Ended::Reader);
         self.log_copier.stop();
         // A summary pass waiting for a write this loop will not apply ends.
         drop(held_back);
@@ -2454,12 +2422,19 @@ impl IndexWriterThread {
         batches: impl Iterator<Item = (&'a Batch, bool)> + Clone,
         replay: bool,
     ) -> Result<Vec<Option<ParseCommitted>>> {
-        if replay {
+        let cancellable = replay && batches.clone().all(|(b, _)| cancellable_catch_up(b));
+        let result = if replay {
             self.until_stopped(|inner| inner.write_uninterrupted(batches))?
                 .ok_or(StoreError::Stopped)
         } else {
             self.write_uninterrupted(batches)
+        };
+        if result.is_ok()
+            && let Some(open) = &mut self.batch
+        {
+            open.cancellable &= cancellable;
         }
+        result
     }
 
     fn write_uninterrupted<'a>(
@@ -2507,8 +2482,8 @@ impl IndexWriterThread {
         let messages = self.commit_parse_rows(
             &inputs,
             None,
-            &settling,
-            |tx, archive, changes, prices, touched| {
+            settling,
+            |tx, archive, changes, prices, touched, earlier| {
                 for (b, chain) in indexed.iter().zip(&chains) {
                     changes.observed(activity_time(tx, archive, &b.input.id)?);
                     let mut report = None;
@@ -2524,6 +2499,7 @@ impl IndexWriterThread {
                             b,
                             p,
                             rows::AppendWrite {
+                                earlier,
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,
@@ -2570,20 +2546,20 @@ impl IndexWriterThread {
 
     /// Writes parse rows in one index transaction: `write` puts the steps'
     /// rows into their chains' parse rows (given the attached archive and the
-    /// transaction's change record); then the session rows of what they state
-    /// are composed and their sessions marked pending. Returns this unit's
-    /// message row changes. `reparsed` names the input of a chain replacement.
+    /// transaction's change record). Returns this unit's own message writes.
+    /// Shared reductions are counted at the outer commit. `reparsed` names the input of a chain replacement.
     fn commit_parse_rows(
         &mut self,
         inputs: &[&str],
         reparsed: Option<&str>,
-        settling: &Settling,
+        settling: Settling,
         write: impl FnOnce(
             &Connection,
             &Connection,
             &crate::change_summary::ChangeSummary,
             &crate::archive::Prices,
             &mut parses::ChangedNames,
+            Option<&parses::ChangedNames>,
         ) -> Result<()>,
     ) -> Result<u64> {
         let first = self
@@ -2627,13 +2603,14 @@ impl IndexWriterThread {
         first: bool,
         inputs: &[&str],
         reparsed: Option<&str>,
-        settling: &Settling,
+        settling: Settling,
         write: impl FnOnce(
             &Connection,
             &Connection,
             &crate::change_summary::ChangeSummary,
             &crate::archive::Prices,
             &mut parses::ChangedNames,
+            Option<&parses::ChangedNames>,
         ) -> Result<()>,
     ) -> Result<(u64, std::time::Duration)> {
         let scope = self.location.scope_token().ok();
@@ -2647,38 +2624,31 @@ impl IndexWriterThread {
         crate::fault::check("write.catch_up_rows", "")?;
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
-        let changes = crate::change_summary::ChangeSummary::start(&tx)?;
-        let mut touched = parses::ChangedNames {
-            counter,
+        let earlier = self
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.pending.as_ref())
+            .map(|p| &p.names);
+        let mut unit = rows::Pending {
+            names: parses::ChangedNames {
+                counter,
+                ..Default::default()
+            },
+            settling,
             ..Default::default()
         };
         let parsed_rows = write(
             &tx,
             archive,
-            &changes,
+            &unit.changes,
             &self.location.state.prices,
-            &mut touched,
+            &mut unit.names,
+            earlier,
         );
-        meter.messages.inserted_messages = touched.inserted;
+        meter.messages.inserted_messages = unit.names.inserted;
+        meter.messages.written_messages = unit.names.inserted;
         parsed_rows?;
-        meter.composing();
-        let whole = rows::finish(
-            &tx,
-            touched,
-            &changes,
-            counter,
-            self.batch.as_ref().map(|batch| &batch.whole),
-            self.location.price_catalog(),
-            &mut meter.messages,
-        )?;
-        let foreground = crate::summary::settle(
-            &tx,
-            &settling.settled,
-            &settling.waiting,
-            &settling.background,
-            &self.foreground_summaries,
-        )?;
-        meter.composed();
+        unit.admit(&tx, earlier)?;
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;
@@ -2691,18 +2661,29 @@ impl IndexWriterThread {
         });
         let commit_time = if let Some(batch) = &mut self.batch {
             tx.commit()?;
-            batch.whole.extend(whole);
-            batch.whole_at = counter;
+            if let Some(pending) = &mut batch.pending {
+                pending.merge(unit);
+            } else {
+                batch.pending = Some(unit);
+            }
             batch.parsed.extend(parsed);
             std::time::Duration::ZERO
         } else {
+            meter.composing();
+            let foreground = unit.finish(
+                &tx,
+                self.location.price_catalog(),
+                &mut meter.messages,
+                &self.foreground_summaries,
+            )?;
+            meter.composed();
             let started = std::time::Instant::now();
             self.files.census.commit_parsing(parsed.as_slice(), || {
                 crate::timing::time(crate::timing::TimedStage::Commit, || tx.commit())
             })?;
+            self.foreground_summaries.extend(foreground);
             started.elapsed()
         };
-        self.foreground_summaries.extend(foreground);
         Ok((meter.messages.written_messages, commit_time))
     }
 }
@@ -2712,9 +2693,9 @@ impl IndexWriterThread {
 /// ([`crate::summary::settle`]).
 #[derive(Default)]
 pub(super) struct Settling {
-    settled: Vec<String>,
-    waiting: Vec<String>,
-    background: Vec<String>,
+    settled: BTreeSet<String>,
+    waiting: BTreeSet<String>,
+    background: BTreeSet<String>,
 }
 
 impl Settling {
@@ -2748,14 +2729,6 @@ impl Settling {
                         .map(ToString::to_string),
                 );
             }
-        }
-        for ids in [
-            &mut settling.settled,
-            &mut settling.waiting,
-            &mut settling.background,
-        ] {
-            ids.sort();
-            ids.dedup();
         }
         settling
     }

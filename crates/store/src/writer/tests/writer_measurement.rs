@@ -142,3 +142,151 @@ fn writer_measurement_ignores_already_applied_export_deliveries() {
     assert_eq!(after.messages, before.messages);
     assert_eq!(texts(&w, "export"), ["hello"]);
 }
+
+#[test]
+fn construction_work_across_inputs() {
+    for inputs in [1, 4, 16, 64] {
+        measure(false, inputs, false, false);
+        measure(false, inputs, true, false);
+    }
+}
+
+#[test]
+fn construction_work_in_a_private_index() {
+    measure(true, 64, false, false);
+    measure(true, 64, true, false);
+}
+
+#[test]
+fn construction_work_with_distinct_versions() {
+    for inputs in [16, 64] {
+        measure(false, inputs, true, true);
+    }
+}
+
+/// Submit one replay unit at a time. The receipt lets the next unit enter
+/// the same open batch, without coalescing them into one savepoint.
+fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const WIDTH: u64 = 8;
+    let w = test_archive();
+    let mut parts = Vec::new();
+    let mut originals = Vec::new();
+    for n in 0..inputs {
+        let source = format!("input-{n:02}");
+        let name = if shared { "shared" } else { &source };
+        let messages = (0..WIDTH)
+            .map(|i| {
+                let id = format!("{name}-{i}");
+                let text = if distinct { &source } else { &id };
+                let mut message = text_message(&id, "s", Role::User, text, None);
+                if i > 0 {
+                    message.parent =
+                        Some(MessageId::parse(&format!("claude-code:{name}-{}", i - 1)).unwrap());
+                }
+                row(10 * i, message)
+            })
+            .collect();
+        let mut part = batch(&source, Route::Live, 0, messages, &["s"]);
+        part.parse[0].output.events.push(
+            Event {
+                session: Some(sid("s")),
+                kind: "marker".into(),
+                at: None,
+                at_quality: polylogue_model::TimeQuality::Unknown,
+                at_precision: None,
+                at_until: None,
+                after: Some(MessageId::parse(&format!("claude-code:{name}-0")).unwrap()),
+                range: Some((90, 95)),
+                data: Json::Null,
+            }
+            .into(),
+        );
+        let mut bytes = part.clone();
+        bytes.parse.clear();
+        let (blob, file) = w.archive.prepare_blob(&SOURCE_RECORD).unwrap();
+        bytes.new_blob = Some(blob);
+        originals.push(crate::staging::PreparedBatch {
+            batch: bytes,
+            files: file.into_iter().collect(),
+        });
+        part.change = Change::Reparse { chain: 1 };
+        part.observation = None;
+        parts.push(part);
+    }
+    for stored in w.writer.admit_group(originals).unwrap().outcome {
+        assert_eq!(stored.unwrap().chain, 1);
+    }
+    let building = private.then(|| w.writer.start_replacement().unwrap());
+    let writer = building.as_ref().unwrap_or(&w.writer);
+    assert!(writer.flush_rows().unwrap().errors.is_empty());
+    let before = record();
+    let reads = record::MESSAGE_READS.load(Relaxed);
+    let events = record::EVENT_READS.load(Relaxed);
+    let settled = record::SETTLED.load(Relaxed);
+    for batch in parts {
+        admit_unit(writer, batch).unwrap();
+    }
+    let report = writer.flush_rows().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let after = record();
+    let reads = record::MESSAGE_READS.load(Relaxed) - reads;
+    let events = record::EVENT_READS.load(Relaxed) - events;
+    let settled = record::SETTLED.load(Relaxed) - settled;
+    let batches = after.batches - before.batches;
+    let composed = after.composed_messages - before.composed_messages;
+    let shown = if shared { WIDTH } else { inputs * WIDTH };
+    eprintln!(
+        "private={private} shared={shared} distinct={distinct} inputs={inputs} batches={batches} composed={composed} reads={reads} events={events} settled={settled} steps={} rows={} pages={} writer={:?}",
+        after.vm_steps - before.vm_steps,
+        after.rows - before.rows,
+        after.pages_written - before.pages_written,
+        after.parse_rows - before.parse_rows + (after.compose - before.compose)
+    );
+    assert_eq!(after.units - before.units, inputs);
+    assert_eq!(settled, batches);
+    if shared && inputs > 1 {
+        assert!((WIDTH..=WIDTH * batches).contains(&composed));
+        // One carrier probe on admission and one final reduction
+        // per key. A real early commit can revisit earlier claims.
+        // Different versions may also need one parent membership
+        // lookup per message, shared among the competing versions.
+        let passes = if distinct { 2 } else { 1 };
+        assert!(reads <= WIDTH * (inputs - 1 + passes * batches * inputs));
+        assert!(events <= inputs * (1 + 2 * batches) + batches);
+    } else {
+        assert_eq!((composed, reads, events), (0, 0, 0));
+    }
+    let pool = writer.read_pool(1, 8 << 20).unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    assert_eq!(
+        conn.scalar::<u64>("SELECT count(*) FROM message_parse", [])
+            .unwrap(),
+        inputs * WIDTH
+    );
+    assert_eq!(
+        conn.scalar::<u64>("SELECT count(*) FROM message", [])
+            .unwrap(),
+        shown
+    );
+    assert_eq!(
+        conn.scalar::<u64>("SELECT count(*) FROM event", [])
+            .unwrap(),
+        shown / WIDTH
+    );
+    assert_eq!(
+        conn.scalar::<u64>("SELECT count(*) FROM event_parse", [])
+            .unwrap(),
+        inputs
+    );
+    assert_eq!(after.inserted_messages - before.inserted_messages, shown);
+    assert_eq!(
+        conn.scalar::<u64>(
+            "SELECT count(*) FROM (SELECT DISTINCT message_id, hash FROM message_parse)",
+            []
+        )
+        .unwrap(),
+        if distinct { inputs * WIDTH } else { shown }
+    );
+}

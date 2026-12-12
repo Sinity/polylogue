@@ -398,8 +398,7 @@ store's module documentation, not of this page.
   resume from before the earliest affected row. Changes to capture counts
   invalidate capture diagnostics on their own.
   A change to wider facts such as session aliases can require composing
-  whole sessions and restarting their summaries. Consecutive ready
-  replacements share that work at the end of the index batch. Each owns
+  whole sessions and restarting their summaries. Each replacement owns
   a unit inside the batch and its reply waits for the outer commit.
 
 ### Parsers
@@ -662,8 +661,23 @@ takes: a batch. Each group of parsed rows, each summary write and each
 settled search entry is a unit inside it, undone alone when it fails, so one
 refused input costs only itself. The first parse can roll back its whole
 empty transaction. Later units use savepoints to preserve earlier writes.
-This is the one write path: a single live
-append is a batch of one group, a catch-up is batches of many.
+A single live append can be a batch of one group. Catch-up and construction
+of a private replacement use the same bounded batches.
+
+Each unit writes its statements, checks overlapping sparse views and
+withdraws missing claims inside its savepoint. An uncontested complete
+message can go straight onto its row. For a contested message the writer
+reads the carrier and the chain's own statement, checking other packed
+pieces when necessary. A retired carrier may still occupy its row until
+composition. Later units see the replacement claim in its place.
+
+Only successful units contribute changed names and the earliest affected
+positions to the batch. Before commit the writer resolves the final aliases,
+combines direct changes with dependent keys and whole sessions, and composes
+each affected message once from the standing statements. It settles each
+affected session once and marks summaries pending in that transaction.
+The batch retains keys and positions while the ordinary index tables hold
+the statements. No work crosses the commit on behalf of a later batch.
 
 **What a reader sees.** Nothing of the open batch until it commits, then all
 of it at once. A reader never sees part of a group, and never rows without

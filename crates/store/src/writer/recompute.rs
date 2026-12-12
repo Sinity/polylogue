@@ -137,7 +137,7 @@ pub(crate) fn recompose_inputs(
     input_pks: &[i64],
     catalog: &polylogue_model::Catalog,
 ) -> Result<()> {
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
+    let changes = crate::change_summary::ChangeSummary::default();
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
         super::statements::Named::read(tx, &changes, super::statements::Scope::Input(*pk))?
@@ -151,7 +151,6 @@ pub(crate) fn recompose_inputs(
             catalog,
         },
         touched,
-        |_| false,
     )?;
     for pk in input_pks {
         let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;

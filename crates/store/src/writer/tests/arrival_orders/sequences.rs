@@ -1743,7 +1743,7 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     let tx = index
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let mut whole = BTreeSet::new();
+    let mut pending_rows = crate::writer::rows::Pending::default();
     let mut in_units = 0;
     for (n, input) in names.iter().enumerate() {
         let mut again = four_messages(input, "as parsed again");
@@ -1754,24 +1754,24 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
             &again.parse[0],
             1,
             1_000 + n as i64,
-            Some(&mut whole),
+            Some(&mut pending_rows),
         )
         .unwrap();
     }
-    assert!(whole.is_empty(), "{whole:?}");
+    assert!(pending_rows.names.whole.is_empty());
     let mut at_the_end = crate::writer::record::MessageWork::default();
-    crate::writer::rows::compose_whole(
-        &tx,
-        whole,
-        1_050,
-        polylogue_model::Catalog::builtin(),
-        &mut at_the_end,
-    )
-    .unwrap();
+    pending_rows
+        .finish(
+            &tx,
+            polylogue_model::Catalog::builtin(),
+            &mut at_the_end,
+            &Default::default(),
+        )
+        .unwrap();
     assert_eq!(
         (in_units, at_the_end.composed_messages),
-        (200, 0),
-        "each unit composes its four messages once"
+        (0, 200),
+        "each of the 200 disjoint messages is composed once at the commit"
     );
     assert_eq!(
         tx.query_row("SELECT count(*) FROM message WHERE words = 3", [], |row| {
@@ -1808,20 +1808,10 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     edit.parse[0].output.messages[2].message.blocks = vec![Block::Text {
         text: "corrected".into(),
     }];
-    let mut whole = BTreeSet::new();
     assert_eq!(
-        super::super::write_test_rows_as_a_unit(
-            &tx,
-            &edit,
-            &edit.parse[0],
-            1,
-            1_051,
-            Some(&mut whole),
-        )
-        .unwrap(),
+        super::super::write_test_rows(&tx, &edit, &edit.parse[0], 1, 1_051,).unwrap(),
         1
     );
-    assert!(whole.is_empty());
     assert_eq!(pending(&tx), "claude-code:s~i00-2");
     let corrected: i64 = tx
         .query_row("SELECT count(*) FROM message WHERE words=1", [], |row| {
@@ -1880,7 +1870,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let pinned = read();
         pinned.execute_batch("BEGIN").unwrap();
         assert_eq!(count(&pinned), old_rows);
-        let before = crate::writer::record::record().sessions_composed_whole;
+        let before = crate::writer::record::record();
         if reject_commit {
             fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
         }
@@ -1894,10 +1884,13 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
             reject_commit || reject_first
         );
         assert_eq!(second.recv().unwrap().is_err(), reject_commit);
+        let after = crate::writer::record::record();
         assert_eq!(
-            crate::writer::record::record().sessions_composed_whole - before,
+            after.sessions_composed_whole - before.sessions_composed_whole,
             1
         );
+        // Whole-session work and the corrected keys overlap.
+        assert_eq!(after.composed_messages - before.composed_messages, 12);
         assert_eq!(count(&pinned), old_rows);
         assert_eq!(count(&read()), published_rows);
     }

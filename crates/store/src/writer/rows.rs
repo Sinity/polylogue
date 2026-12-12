@@ -2,7 +2,7 @@
 //! reading ([`super::parses`]), the parse position they cover and the
 //! step's counts and field shapes, all in the transaction that commits them.
 //! The session rows of what the transaction's parses state are computed
-//! when it ends ([`finish`]).
+//! when it ends ([`Pending::finish`]).
 
 use super::parses::{self, ChangedNames};
 use super::*;
@@ -20,6 +20,7 @@ pub(crate) enum AppendMode {
 
 /// How a step's rows are written.
 pub(crate) struct AppendWrite<'a> {
+    pub earlier: Option<&'a ChangedNames>,
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
@@ -108,6 +109,7 @@ pub(crate) fn write_append(
     parses::write(
         tx,
         &parses::Chain {
+            earlier: w.earlier,
             input_pk,
             input: &b.input.id,
             route: b.input.route,
@@ -249,87 +251,69 @@ fn recompose_shared_chatgpt(
     Ok(())
 }
 
-/// Ends a unit that wrote parses: computes the session rows of what they
-/// state and marks the sessions it touched pending their summaries.
-/// Returns the session names to compose at the end of the batch.
-///
-/// The sessions the unit names for whole composition are composed here
-/// when it is a transaction of its own. Inside the writer's open batch
-/// they are added to `batch_whole` instead and composed once when the
-/// batch ends ([`compose_whole`]), however many units of the batch named
-/// them; the unit composes what its own statements changed, and leaves
-/// those sessions' own rows to the batch's end.
-pub(super) fn finish(
-    tx: &Connection,
-    mut touched: ChangedNames,
-    changes: &ChangeSummary,
-    counter: i64,
-    batch_whole: Option<&std::collections::BTreeSet<String>>,
-    catalog: &polylogue_model::Catalog,
-    work: &mut record::MessageWork,
-) -> Result<std::collections::BTreeSet<String>> {
-    // A chain replaced in this transaction has made its new statements:
-    // what it stated before and not again leaves.
-    for (source, restated) in std::mem::take(&mut touched.replaced) {
-        parses::finish_replacement(tx, changes, source, restated, &mut touched)?;
-    }
-    if touched.capture_counts_changed {
-        crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
-    }
-    let whole = match batch_whole {
-        Some(_) => std::mem::take(&mut touched.whole),
-        None => {
-            work.sessions_composed_whole = touched.whole.len() as u64;
-            std::collections::BTreeSet::new()
-        }
-    };
-    let (composed, written) = super::session_rows::compose(
-        &super::session_rows::Context {
-            tx,
-            counter,
-            changes,
-            catalog,
-        },
-        touched,
-        |session| {
-            whole.contains(session) || batch_whole.is_some_and(|pending| pending.contains(session))
-        },
-    )?;
-    work.composed_messages = composed;
-    work.written_messages = written;
-    finish_summaries(tx, changes, counter)?;
-    crate::meta_set(tx, "parsing_position", counter)?;
-    Ok(whole)
+/// A unit collects only its own changes. Once its savepoint succeeds
+/// they join the work of the enclosing transaction. All statement bytes
+/// stay in the ordinary index tables.
+#[derive(Default)]
+pub(super) struct Pending {
+    pub names: ChangedNames,
+    pub changes: ChangeSummary,
+    pub settling: Settling,
 }
 
-/// Composes whole the sessions the units of a batch named
-/// ([`ChangedNames::compose_whole`]), once, before the batch commits.
-pub(super) fn compose_whole(
-    tx: &Connection,
-    whole: std::collections::BTreeSet<String>,
-    counter: i64,
-    catalog: &polylogue_model::Catalog,
-    work: &mut record::MessageWork,
-) -> Result<()> {
-    let changes = ChangeSummary::start(tx)?;
-    work.sessions_composed_whole = whole.len() as u64;
-    let (composed, written) = super::session_rows::compose(
-        &super::session_rows::Context {
+impl Pending {
+    /// Complete each chain inside its own savepoint. A refusal must leave
+    /// neither a withdrawn claim nor a pending change in the batch.
+    pub fn admit(&mut self, tx: &Connection, earlier: Option<&ChangedNames>) -> Result<()> {
+        let touched = &mut self.names;
+        for (source, prior) in std::mem::take(&mut touched.replaced) {
+            parses::finish_replacement(tx, &self.changes, source, prior, earlier, touched)?;
+        }
+        super::session_rows::validate_sparse(tx, earlier, touched)?;
+        if touched.capture_counts_changed {
+            crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, touched.counter)?;
+        }
+        crate::meta_set(tx, "parsing_position", touched.counter)
+    }
+
+    pub fn merge(&mut self, unit: Self) {
+        self.names.merge(unit.names);
+        self.changes.merge(unit.changes);
+        self.settling.settled.extend(unit.settling.settled);
+        self.settling.waiting.extend(unit.settling.waiting);
+        self.settling.background.extend(unit.settling.background);
+    }
+
+    /// Resolve the final names and dependencies together, before publication.
+    pub fn finish(
+        self,
+        tx: &Connection,
+        catalog: &polylogue_model::Catalog,
+        work: &mut record::MessageWork,
+        foreground: &HashSet<i64>,
+    ) -> Result<std::collections::BTreeSet<i64>> {
+        let counter = self.names.counter;
+        work.sessions_composed_whole = self.names.whole.len() as u64;
+        let (composed, written) = super::session_rows::compose(
+            &super::session_rows::Context {
+                tx,
+                counter,
+                changes: &self.changes,
+                catalog,
+            },
+            self.names,
+        )?;
+        work.composed_messages = composed;
+        work.written_messages += written;
+        finish_summaries(tx, &self.changes, counter)?;
+        crate::summary::settle(
             tx,
-            counter,
-            changes: &changes,
-            catalog,
-        },
-        ChangedNames {
-            counter,
-            whole,
-            ..Default::default()
-        },
-        |_| false,
-    )?;
-    work.composed_messages = composed;
-    work.written_messages = written;
-    finish_summaries(tx, &changes, counter)
+            &self.settling.settled,
+            &self.settling.waiting,
+            &self.settling.background,
+            foreground,
+        )
+    }
 }
 
 /// Marks the sessions a transaction's session rows changed due for their

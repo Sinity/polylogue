@@ -274,9 +274,9 @@ pub(crate) const QUIET_FOR: std::time::Duration = std::time::Duration::from_secs
 /// to remember only after this unit commits.
 pub(crate) fn settle(
     conn: &Connection,
-    settled: &[String],
-    waiting: &[String],
-    background: &[String],
+    settled: &BTreeSet<String>,
+    waiting: &BTreeSet<String>,
+    background: &BTreeSet<String>,
     foreground: &HashSet<i64>,
 ) -> Result<BTreeSet<i64>> {
     let mut named = conn.prepare_cached(
@@ -284,7 +284,7 @@ pub(crate) fn settle(
          JOIN summary_pending p ON p.session_pk = n.session_pk
          WHERE n.stated_id = ?1",
     )?;
-    let mut resolve = |ids: &[String]| -> Result<BTreeSet<i64>> {
+    let mut resolve = |ids: &BTreeSet<String>| -> Result<BTreeSet<i64>> {
         let mut rows = BTreeSet::new();
         for id in ids {
             for row in named.query_map([id], |row| row.get::<_, i64>(0))? {

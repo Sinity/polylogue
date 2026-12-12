@@ -1011,3 +1011,100 @@ fn replacement_changes_one_message_in_an_unshared_session() {
     w.writer.summarize().unwrap();
     assert_eq!(texts(&w), ["first", "corrected", "third"]);
 }
+
+#[test]
+fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
+    let w = test_archive();
+    let make = |input, body: Option<&str>, offset| {
+        let mut read = stating(
+            input,
+            Route::Live,
+            body.into_iter().map(|text| said("a", text, 1000)).collect(),
+        );
+        read.parse[0].parse_version = format!("synthetic={offset}");
+        if let Some(message) = read.parse[0].output.messages.first_mut() {
+            message.offset = offset;
+            message.end = offset + 3;
+            read.parse[0].output.events.push(
+                Event {
+                    session: Some(sid("s")),
+                    kind: "marker".into(),
+                    at: None,
+                    at_quality: polylogue_model::TimeQuality::Unknown,
+                    at_precision: None,
+                    at_until: None,
+                    after: Some(MessageId::parse("claude-code:a").unwrap()),
+                    range: Some((offset + 4, offset + 5)),
+                    data: Json::Null,
+                }
+                .into(),
+            );
+        }
+        read
+    };
+    w.store_reading(make("owner", Some("original"), 1), Some(&SOURCE_RECORD))
+        .unwrap();
+    let second = w
+        .commit_source(make("second", Some("different"), 15), &SOURCE_RECORD)
+        .unwrap();
+    let third = w
+        .commit_source(make("third", Some("different"), 25), &SOURCE_RECORD)
+        .unwrap();
+    w.writer.flush_rows().unwrap();
+    let before = record();
+    for step in [
+        second,
+        third,
+        make("owner", Some("temporary"), 35),
+        make("owner", None, 0),
+        make("owner", Some("final"), 45),
+    ] {
+        let mut step = step;
+        step.change = Change::Reparse { chain: 1 };
+        step.observation = None;
+        admit_unit(&w.writer, step).unwrap();
+    }
+    let report = w.writer.flush_rows().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let after = record();
+    assert_eq!(
+        after.composed_messages - before.composed_messages,
+        after.batches - before.batches
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT i.id, p.source_start FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id"
+        ),
+        [
+            json!({"id":"owner", "source_start":45}),
+            json!({"id":"second","source_start":15}),
+            json!({"id":"third","source_start":25})
+        ]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT i.id, p.source_start FROM event_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id"
+        ),
+        [
+            json!({"id":"owner", "source_start":49}),
+            json!({"id":"second","source_start":19}),
+            json!({"id":"third","source_start":29})
+        ]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*) AS pieces FROM (SELECT DISTINCT content_group, content_start FROM message_parse)"
+        ),
+        [json!({"pieces":2})]
+    );
+    replace(&w, make("second", None, 0));
+    replace(&w, make("third", None, 0));
+    assert_eq!(texts(&w), ["final"]);
+    assert_eq!(
+        rows(&w, "SELECT source_start FROM event"),
+        [json!({"source_start":49})]
+    );
+}

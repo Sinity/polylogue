@@ -410,3 +410,46 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
     tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         .unwrap();
 }
+
+#[test]
+fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
+    let w = test_archive();
+    let message = original();
+    let part = |input, ordinals: &[u64], conflict| {
+        let (mut view, selection) = selected(&message, ordinals);
+        if conflict {
+            view.blocks[0] = Block::Text {
+                text: "different".into(),
+            };
+        }
+        w.commit_source(projected_batch(input, view, selection), &SOURCE_RECORD)
+            .unwrap()
+    };
+    let first = part("a", &[0], false);
+    let conflict = part("b", &[0], true);
+    let last = part("c", &[1, 2, 3], false);
+    w.writer.flush_rows().unwrap();
+    admit_unit(&w.writer, first).unwrap();
+    let refusal = admit_unit(&w.writer, conflict).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict"),
+        "{refusal}"
+    );
+    admit_unit(&w.writer, last).unwrap();
+    w.writer.flush_rows().unwrap();
+    assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let sources = reader
+        .query(
+            "SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        sources,
+        [serde_json::json!({"id":"a"}), serde_json::json!({"id":"c"})]
+    );
+}

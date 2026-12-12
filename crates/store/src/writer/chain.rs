@@ -306,7 +306,11 @@ impl IndexWriterThread {
         }
         let refused_or_failed = facts.failed;
         if refused_or_failed {
-            self.replace_index(input, chain, length, replacement)
+            let written = self.replace_index(input, chain, length, replacement)?;
+            if let Some(batch) = &mut self.batch {
+                batch.cancellable = false;
+            }
+            Ok(written)
         } else {
             self.until_stopped(|inner| inner.replace_index(input, chain, length, replacement))?
                 .ok_or(StoreError::Stopped)
@@ -339,12 +343,13 @@ impl IndexWriterThread {
         self.commit_parse_rows(
             &[input.id.as_str()],
             Some(&input.id),
-            &super::Settling::default(),
-            |tx, archive, changes, prices, touched| {
+            super::Settling::default(),
+            |tx, archive, changes, prices, touched, earlier| {
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
                 write_parse(
                     tx,
                     ParseWrite {
+                        earlier,
                         inputs: archive,
                         changes,
                         prices,
@@ -362,6 +367,7 @@ impl IndexWriterThread {
 
 /// What a chain's parse is written with.
 pub(crate) struct ParseWrite<'a> {
+    pub earlier: Option<&'a super::parses::ChangedNames>,
     /// Answers which attachment bytes the archive holds.
     pub inputs: &'a Connection,
     pub changes: &'a crate::change_summary::ChangeSummary,
@@ -468,6 +474,7 @@ impl ChainAppends {
             &self.batch,
             step,
             rows::AppendWrite {
+                earlier: w.earlier,
                 chain: self.chain,
                 source_commit: &source_commit,
                 inputs: w.inputs,

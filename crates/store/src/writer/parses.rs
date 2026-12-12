@@ -59,6 +59,36 @@ pub(crate) struct ChangedNames {
 }
 
 impl ChangedNames {
+    /// Fold a released savepoint into the open transaction. Replacement
+    /// inventories never cross this boundary, only their actual withdrawals.
+    pub(super) fn merge(&mut self, unit: Self) {
+        debug_assert!(unit.replaced.is_empty());
+        self.counter = unit.counter;
+        self.sessions.extend(unit.sessions);
+        self.whole.extend(unit.whole);
+        self.newly_stated.extend(unit.newly_stated);
+        for (id, change) in unit.messages {
+            self.messages.entry(id).or_default().merge(change);
+        }
+        for (id, scope) in unit.message_facts {
+            let held = self.message_facts.entry(id).or_insert(scope);
+            *held = (*held).max(scope);
+        }
+        for (id, event) in unit.events {
+            self.events
+                .entry(id)
+                .or_default()
+                .withdrawn
+                .extend(event.withdrawn);
+        }
+        self.links.extend(unit.links);
+        self.documents.extend(unit.documents);
+        self.calls.extend(unit.calls);
+        self.unpaired.extend(unit.unpaired);
+        self.released_texts.extend(unit.released_texts);
+        self.released_groups.extend(unit.released_groups);
+    }
+
     /// Names for whole composition the session statements call `stated`:
     /// every message, event and link stated under its names is composed
     /// again from the statements present, and its summaries are computed
@@ -76,6 +106,8 @@ impl ChangedNames {
 
 /// The chain a step's rows belong to and what they are written with.
 pub(crate) struct Chain<'a> {
+    /// Earlier successful units may have retired a carrier still on display.
+    pub earlier: Option<&'a ChangedNames>,
     pub input_pk: i64,
     pub input: &'a str,
     pub route: Route,
@@ -192,9 +224,17 @@ pub(super) fn finish_replacement(
     changes: &crate::change_summary::ChangeSummary,
     (input_pk, chain): (i64, i64),
     prior: super::statements::ReplacedChain,
+    earlier: Option<&ChangedNames>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    super::session_rows::withdraw_unrestated_messages(tx, input_pk, chain, &prior.rows, touched)?;
+    super::session_rows::withdraw_unrestated_messages(
+        tx,
+        input_pk,
+        chain,
+        &prior.rows,
+        earlier,
+        touched,
+    )?;
     super::session_rows::withdraw_unrestated_events(tx, input_pk, chain, &prior.rows, touched)?;
     if super::statements::stated_outside_rows(tx, input_pk, chain)? != prior.outside_rows {
         prior.named.changed(tx, touched)?;

@@ -67,54 +67,68 @@ fn write_test_rows(
     write_test_rows_as_a_unit(tx, batch, step, chain, counter, None)
 }
 
-/// Writes a step's rows as one unit: by itself, or inside a batch whose
-/// units name sessions for whole composition in `batch_whole`.
+/// Admit one step in isolation, either adding it to the transaction or
+/// finishing the change immediately like a standalone parse.
 fn write_test_rows_as_a_unit(
     tx: &Connection,
     batch: &Batch,
     step: &ParsePart,
     chain: i64,
     counter: i64,
-    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
+    pending: Option<&mut rows::Pending>,
 ) -> Result<u64> {
     let mut batch = batch.clone();
     batch.parse = vec![step.clone()];
     batch.parse[0].prepare();
     normalize_attachments_with(tx, &mut batch)?;
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
-    let mut touched = ChangedNames::default();
+    let mut unit = rows::Pending {
+        names: ChangedNames {
+            counter,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let prices = crate::archive::Prices::builtin();
+    let earlier = pending.as_ref().map(|p| &p.names);
     rows::write_append(
         tx,
         &batch,
         &batch.parse[0],
         rows::AppendWrite {
+            earlier,
             chain,
             source_commit: &fixture_commit(),
             inputs: tx,
             mode: rows::AppendMode::Step,
-            changes: &changes,
+            changes: &unit.changes,
             prices: &prices,
         },
-        &mut touched,
+        &mut unit.names,
     )?;
     let mut work = record::MessageWork {
-        inserted_messages: touched.inserted,
+        inserted_messages: unit.names.inserted,
         ..Default::default()
     };
-    let whole = rows::finish(
-        tx,
-        touched,
-        &changes,
-        counter,
-        batch_whole.as_deref(),
-        &prices.catalog,
-        &mut work,
-    )?;
-    if let Some(batch_whole) = batch_whole {
-        batch_whole.extend(whole);
+    unit.admit(tx, earlier)?;
+    if let Some(batch) = pending {
+        batch.merge(unit);
+    } else {
+        unit.finish(tx, &prices.catalog, &mut work, &HashSet::new())?;
     }
     Ok(work.processed_messages())
+}
+
+/// Wait for admission without forcing the outer transaction to commit.
+fn admit_unit(writer: &Writer, batch: Batch) -> Result<()> {
+    let item = crate::staging::PreparedBatch {
+        batch,
+        files: Vec::new(),
+    };
+    let answers = writer
+        .enqueue_group(vec![item], Waits::Nobody)?
+        .recv()
+        .unwrap();
+    answers.into_iter().next().unwrap().map(|_| ())
 }
 
 /// Attachment references in a test step name only bytes the index's

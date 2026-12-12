@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
 pub(crate) struct ChangeSummary {
     changed: RefCell<ChangedMessages>,
     /// The activity time of the newest chain the transaction parsed
@@ -78,12 +79,28 @@ struct ChangedMessages {
 }
 
 impl ChangeSummary {
-    /// Starts the summary of a transaction.
-    pub(crate) fn start(_conn: &Connection) -> Result<Self> {
-        Ok(Self {
-            changed: RefCell::default(),
-            observed_at: std::cell::Cell::new(None),
-        })
+    /// Keep the first position observed before any successful unit changed
+    /// a row. A later unit may already see an intermediate position.
+    pub(crate) fn merge(&mut self, unit: Self) {
+        self.observed(unit.observed_at.get());
+        let into = self.changed.get_mut();
+        let unit = unit.changed.into_inner();
+        for (pk, before) in unit.messages {
+            into.messages.entry(pk).or_insert(before);
+        }
+        for (pk, before) in unit.events {
+            into.events.entry(pk).or_insert(before);
+        }
+        for (id, before) in unit.link_children {
+            into.link_children.entry(id).or_insert(before);
+        }
+        into.sessions.extend(unit.sessions);
+        into.whole.extend(unit.whole);
+        into.newly_stated.extend(unit.newly_stated);
+        into.inserted.extend(unit.inserted);
+        into.reached.extend(unit.reached);
+        into.inserted_events.extend(unit.inserted_events);
+        into.linked_sessions_changed |= unit.linked_sessions_changed;
     }
 
     /// Records a message before its row changes or is inserted, or one the

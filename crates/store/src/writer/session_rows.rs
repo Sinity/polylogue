@@ -37,8 +37,8 @@ pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messa
 pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(crate) use messages::{one as message_statement, statements_of as message_statements};
 pub(in crate::writer) use messages::{
-    read as read_messages_of_step, withdraw_unrestated as withdraw_unrestated_messages,
-    write as write_messages_of_step,
+    read as read_messages_of_step, validate_sparse,
+    withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
 #[cfg(test)]
 pub(crate) use {
@@ -128,17 +128,9 @@ pub(crate) fn text_words(message: &Message) -> i64 {
 /// Writes the session rows of everything `touched` names; returns the number
 /// of messages composed and the number of message rows written, changed or
 /// removed.
-///
-/// `waiting` names sessions whose whole composition waits for the end of
-/// the writer's batch: what `touched` names of them is composed now, and
-/// the sessions themselves are settled then.
-pub(crate) fn compose(
-    context: &Context<'_>,
-    touched: ChangedNames,
-    waiting: impl Fn(&str) -> bool,
-) -> Result<(u64, u64)> {
+pub(crate) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<(u64, u64)> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
-    let result = work.run(touched, waiting);
+    let result = work.run(touched);
     super::record::message_reads(work.headers.work);
     result?;
     Ok((work.composed, work.written))
@@ -428,7 +420,8 @@ impl<'c> CompositionWork<'_, 'c> {
         self.context.tx
     }
 
-    fn run(&mut self, touched: ChangedNames, waiting: impl Fn(&str) -> bool) -> Result<()> {
+    fn run(&mut self, mut touched: ChangedNames) -> Result<()> {
+        let event_groups = self.changed_event_groups(&mut touched)?;
         let ChangedNames {
             sessions,
             whole,
@@ -443,14 +436,10 @@ impl<'c> CompositionWork<'_, 'c> {
             released_texts,
             released_groups,
             replaced: _,
-            inserted,
+            inserted: _,
             counter: _,
             capture_counts_changed: _,
         } = touched;
-        // The messages inserted as their own statements show them are
-        // written already; what follows composes the other names from
-        // every statement present.
-        self.written += inserted;
         self.calls.extend(unpaired);
         self.released_texts.extend(released_texts);
         // Sessions composed whole, by the names given when each was named
@@ -483,10 +472,8 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut scopes = BTreeMap::new();
         for (stated, scope) in message_facts {
             let shown = self.ids.session(&stated)?;
-            if !waiting(&shown) {
-                let work = scopes.entry(shown).or_insert(scope);
-                *work = (*work).max(scope);
-            }
+            let work = scopes.entry(shown).or_insert(scope);
+            *work = (*work).max(scope);
         }
         for session in &whole_sessions {
             scopes.insert(session.clone(), MessageScope::Whole);
@@ -511,41 +498,30 @@ impl<'c> CompositionWork<'_, 'c> {
             session_work.insert(self.ids.session(stated)?);
             session_work.insert(stated.clone());
         }
+        // Moving a carrier can uncover another affected key. Placement
+        // cannot change an already reduced key: its inputs were selected
+        // by final identity from both carriers and alternates.
         let mut composed = BTreeSet::new();
-        let mut pending: Vec<String> = in_content_order(message_ids, true)
+        let mut pending: Vec<_> = in_content_order(message_ids, true)
             .map(|(message, ())| message)
             .collect();
         while !pending.is_empty() {
-            for message in std::mem::take(&mut pending) {
-                if composed.insert(message.clone()) {
+            for message in pending.drain(..) {
+                if !composed.contains(&message) {
                     session_work.extend(self.compose_message(&message, &mut withdrawn)?);
+                    composed.insert(message);
                 }
             }
-            // Messages whose statements came off another message's row, or
-            // that lost a statement to another message: each is composed
-            // from the statements it has now, again if it was composed
-            // before the statement moved.
-            for message in std::mem::take(&mut self.displaced) {
-                composed.remove(&message);
-                pending.push(message);
-            }
+            std::mem::swap(&mut pending, &mut self.displaced);
         }
         self.pair_calls(calls)?;
-        let mut event_work = events;
-        for event in std::mem::take(&mut self.events) {
-            event_work.entry(event).or_default();
-        }
-        self.compose_events(event_work, &whole_sessions)?;
+        self.compose_events(event_groups, events, &whole_sessions)?;
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
         }
         for session in session_work {
-            // A session waiting to be composed whole may show rows under
-            // names it no longer has: it is settled when it is composed.
-            if !waiting(&session) {
-                self.settle_session(&session)?;
-            }
+            self.settle_session(&session)?;
         }
         for stated in newly_stated {
             let shown = self.ids.session(&stated)?;
@@ -630,6 +606,8 @@ impl<'c> CompositionWork<'_, 'c> {
     /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
+        #[cfg(test)]
+        crate::writer::record::SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stated = self.ids.stated(session)?;
         // A session is a stub while only events name it: no parse states
         // its facts or a message of it.
