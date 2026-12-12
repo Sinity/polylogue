@@ -399,6 +399,13 @@ fn fused_search_counts_and_pages_the_same_population() {
         .into_iter()
         .enumerate()
         .map(|(n, (id, text))| said("test:fusion", id, Role::User, Some(n as i64 + 1), text))
+        .chain(std::iter::once(search_message(
+            "test:fusion",
+            "test:call",
+            Some(5),
+            "needle from the tool",
+            true,
+        )))
         .collect(),
     )]);
     let pool = fixture.reads().unwrap();
@@ -474,6 +481,38 @@ fn fused_search_counts_and_pages_the_same_population() {
             Ok(())
         })
         .unwrap();
+
+    options.fields = vec!["message".into()];
+    for (query, expected, missing) in [
+        (
+            "blocks where needle similar:report",
+            ["test:vector", "test:strong", "test:middle"].as_slice(),
+            2,
+        ),
+        (
+            "tool_calls where output:needle command:true similar:report",
+            ["test:call"].as_slice(),
+            0,
+        ),
+    ] {
+        let program = crate::query::compile(query, &options).unwrap();
+        reader
+            .with_query_context(&program, Some(&near), || -> Result<_, SelectionError> {
+                let rows = pages(&reader, &program);
+                let messages: Vec<_> = rows.iter().map(|row| &row["message"]).collect();
+                assert_eq!(messages, expected, "{query}");
+                assert_eq!(
+                    reader.query_count(&program)?,
+                    Some((expected.len() as u64, missing))
+                );
+                assert_eq!(
+                    reader.query_keys(&program, QueryPopulation::Answer)?.len(),
+                    expected.len()
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[test]

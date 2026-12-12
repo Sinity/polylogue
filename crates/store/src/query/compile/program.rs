@@ -20,9 +20,9 @@ struct SelectionSql<'s> {
     /// A `| measure` stage reads this selection: its population keeps the
     /// sessions a default would hide.
     measured: bool,
-    /// The `similar:` text to rank by and the rows whose texts it scores,
+    /// The `similar:` text to rank by and the unit whose texts it scores,
     /// built once the rows are complete.
-    similar: Option<(SemanticMatch, RowContext)>,
+    similar: Option<(SemanticMatch, Unit)>,
     ranking: Option<Ranking>,
     /// The scope that can drive the ranked text search.
     search_scope: Option<super::search::SearchScope>,
@@ -158,10 +158,7 @@ impl<'a> Compiler<'a> {
                     text: semantic.text.clone(),
                     text_ranked: false,
                 },
-                RowContext {
-                    unit: semantic.unit,
-                    a: scope.a.clone(),
-                },
+                semantic.unit,
             )),
             None => None,
         };
@@ -386,9 +383,9 @@ impl<'a> Compiler<'a> {
         let rows_answer = parts.matched.is_none() && parts.measure.is_none();
         let population_ctes = self.ctes.len();
         let similarity = match parts.similar.take().filter(|_| rows_answer) {
-            Some((mut near, rows)) => {
+            Some((mut near, unit)) => {
                 near.text_ranked = parts.ranking.is_some();
-                Some(self.similarity(&near, &rows, &parts.scope, &parts.where_sql))
+                Some(self.similarity(&near, unit, &parts.scope, &parts.where_sql))
             }
             None => None,
         };
