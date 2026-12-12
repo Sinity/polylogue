@@ -130,7 +130,9 @@ fn a_crash_at_a_write_boundary_loses_only_uncommitted_inputs() {
 
 fn check_reopened_archive(fail: bool) {
     for &(point, committed) in POINTS {
-        let w = ClaudeHome::new();
+        let w = ClaudeHome::in_directory(
+            tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap(),
+        );
         let first = claude_user("one", "first", "first committed body");
         let second = claude_user("two", "second", "second committed body");
         let pending = claude_user("three", "pending", "pending body");
@@ -189,7 +191,8 @@ fn check_reopened_archive(fail: bool) {
 /// published rows. The newly stored input is visible as work left to parse.
 #[test]
 fn status_is_correct_after_a_writer_killed_mid_transaction() {
-    let w = ClaudeHome::new();
+    let w =
+        ClaudeHome::in_directory(tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap());
     w.append("first.jsonl", &claude_user("one", "first", "first body"));
     {
         let (mut engine, _lock) = w.engine(64 << 20);
@@ -297,7 +300,9 @@ fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
     assert!(expected.iter().all(|records| !records.is_empty()));
     let mut reached = Vec::new();
     for &point in fault::DECLARED_POINTS {
-        let w = ClaudeHome::new();
+        let w = ClaudeHome::in_directory(
+            tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap(),
+        );
         let export = kill_scenario(&w);
         let mut child = polylogue_sandbox::die_with_parent(
             std::process::Command::new(std::env::current_exe().unwrap())

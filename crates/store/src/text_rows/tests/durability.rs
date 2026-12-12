@@ -5,7 +5,7 @@ use crate::fault::{self, Action};
 
 #[test]
 fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
     let path = installed(dir.path());
     let conn = open_write(&path, cache::SETUP).unwrap();
     let walrus = text(&conn, "walrus tusk", 1, true);
@@ -45,7 +45,7 @@ fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
     assert!(matching(&conn, "output_fts", None).is_empty());
 
     // The same texts written once rank the same.
-    let other = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
     let once = index(other.path());
     for body in ["walrus tusk", "narwhal tusk"] {
         text(&once, body, 1, true);
