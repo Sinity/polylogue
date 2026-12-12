@@ -440,7 +440,7 @@ fn chain_read_creates_no_database() {
     // The chain reads the archive itself, read-only: no database of its own,
     // and nothing in the temporary one.
     let guard = chain.extents.as_ref().unwrap().connection();
-    let handle = guard.as_ref().expect("open while the chain is read");
+    let handle = &guard.as_ref().expect("open while the chain is read").conn;
     let databases: Vec<(String, String)> = handle
         .prepare("PRAGMA database_list")
         .unwrap()
@@ -547,4 +547,54 @@ fn a_suffix_cannot_hide_an_overlap_behind_its_predecessor() {
     w.add(3, 3, 0, b"def");
     w.add(6, 3, 0, b"ghi");
     assert!(StoredChain::load_on(&w.conn, &w.catalog(), "input", 1, 7..9).is_err());
+}
+
+#[test]
+fn releasing_a_fragmented_reader_discards_its_prefetched_extents() {
+    let bytes: Vec<_> = (0..1024u32).flat_map(u32::to_le_bytes).collect();
+    let w = Fixture::new(bytes.len() as u64);
+    for (page, group) in bytes.chunks(128 * 4).enumerate() {
+        w.add_group(group.chunks(4).enumerate().map(|(n, part)| {
+            let offset = (page * 128 + n) as u64 * 4;
+            (offset, 4, 0, part)
+        }));
+    }
+    let chain = w.load(bytes.len() as u64);
+    let mut reader = chain.reader(Arc::clone(&w.store));
+    let mut first = [0; 4];
+    reader.read_exact(&mut first).unwrap();
+    assert_eq!(first, bytes[..4]);
+
+    // Change a later extent on disk while the reader is on its old snapshot.
+    // The reader must still see its old bytes even when it refills its batch.
+    let at = 512 * 4;
+    let ahead = at + 4;
+    w.conn
+        .execute(
+            "UPDATE extent SET blob=?1 WHERE chain_offset IN (?2,?3)",
+            params![
+                BlobHash::of(&bytes[..4]).0.as_slice(),
+                at as i64,
+                ahead as i64
+            ],
+        )
+        .unwrap();
+    let mut through = vec![0; ahead - 4];
+    reader.read_exact(&mut through).unwrap();
+    assert_eq!(through, bytes[4..ahead]);
+    assert!(checkpoint_blocked(&w));
+
+    reader.release();
+    assert!(!checkpoint_blocked(&w));
+    let error = reader.read_exact(&mut first).unwrap_err();
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<StoreError>()),
+        Some(StoreError::Internal(message)) if message == "stored extents changed since the chain was loaded"
+    ));
+    assert_eq!(
+        w.load(bytes.len() as u64)
+            .read_range(&w.store, ahead as u64, ahead as u64 + 4)
+            .unwrap(),
+        bytes[..4]
+    );
 }

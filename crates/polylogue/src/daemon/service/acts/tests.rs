@@ -2744,6 +2744,18 @@ fn a_sweep_keeps_mail_of_a_session_its_live_record_says_runs() {
     assert_eq!(outcomes(&d, "queued-by-hand"), ["not_sent"]);
 }
 
+#[test]
+fn an_empty_mailbox_sweep_opens_no_archive_snapshot() {
+    let d = test_daemon::start_with_clock("no mail", at("2026-03-01T10:20:00Z"));
+    let read = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
+    read.scope(|| super::finish_ended(&d.daemon, d.daemon.clock.now_ms(), false));
+    assert!(
+        read.stage_timings().is_empty(),
+        "{:?}",
+        read.stage_timings()
+    );
+}
+
 /// The sweep at start only raises flags: the index has not caught up at
 /// start, so a message pending for a session the index reads as ended stays
 /// pending with its flag raised, and the sweep after the catch-up records

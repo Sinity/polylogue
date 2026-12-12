@@ -47,6 +47,7 @@ fn exercise(sessions: u32) -> usize {
     archive.write("status-0", bash("status-0", 1, now, "true", true, ""));
     let new = pool.reader().unwrap();
     let conn = new.conn().unwrap();
+    let all = recount(conn).unwrap();
     let ticks = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&ticks);
     conn.progress_handler(
@@ -66,12 +67,16 @@ fn exercise(sessions: u32) -> usize {
     let totals = new.visible_activity_counts().unwrap();
     let origins = new.origin_sessions().unwrap();
     let running = new.running_candidates(now).unwrap().at(now);
+    // Status restarts after quota. A commit during that read makes the
+    // origin counts the first consumer of a newer snapshot.
+    archive.write("fresh", prose("fresh", 0, now + 10, "newest"));
+    new.restart().unwrap();
+    let latest = new.origin_sessions().unwrap();
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     assert_eq!(old.origin_sessions().unwrap(), old_origins);
     assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
     assert_eq!(origins.len(), 1);
     assert_eq!(origins[0].sessions, u64::from(sessions));
-    let all = recount(conn).unwrap();
     assert_eq!(totals, (all.0, all.1, all.2));
     assert_eq!(totals, (u64::from(sessions) + 2, 1, sessions.into()));
     assert_eq!(running.len(), 1);
@@ -79,6 +84,9 @@ fn exercise(sessions: u32) -> usize {
         old.visible_activity_counts().unwrap(),
         (sessions.into(), 0, sessions.into())
     );
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].sessions, u64::from(sessions) + 1);
+    assert_eq!(latest[0].newest_active.unwrap().unix_ms(), now + 10);
     ticks.load(Ordering::Relaxed)
 }
 

@@ -18,7 +18,6 @@
 use crate::Result;
 use crate::row::{Rows as _, row};
 use std::collections::BTreeMap;
-use std::io::Read as _;
 
 /// One chain's record: the earlier chain it begins like and through which
 /// byte.
@@ -42,105 +41,88 @@ impl Agreement {
 pub struct Chains(pub BTreeMap<i64, Agreement>);
 
 impl Chains {
-    /// The chains connected to `chain` by agreements that reach `end`.
-    /// Each edge proves the bytes from zero through that bound are alike.
-    pub(crate) fn matching_through(&self, chain: i64, end: u64) -> std::collections::BTreeSet<i64> {
-        use std::collections::BTreeSet;
-
-        let mut children = BTreeMap::<_, Vec<_>>::new();
-        for (&child, agreement) in &self.0 {
-            if let Some(parent) = agreement.begins_like.filter(|_| agreement.agrees_to >= end) {
-                children.entry(parent).or_default().push(child);
+    /// The longest prefix proved by any path from one of the given chains.
+    /// Every parent is older. Carry the strongest bound up the forest in
+    /// descending order, then down to all other branches in ascending order.
+    /// A path can prove only as much as its weakest link.
+    pub(crate) fn known_from(&self, chains: impl IntoIterator<Item = i64>) -> BTreeMap<i64, u64> {
+        let mut bounds: BTreeMap<_, _> = chains.into_iter().map(|n| (n, u64::MAX)).collect();
+        let mut extend = |from, to, length| {
+            if let Some(&prefix) = bounds.get(&from) {
+                let bound = bounds.entry(to).or_insert(0);
+                *bound = (*bound).max(prefix.min(length));
             }
-        }
-        let mut pending = vec![chain];
-        let mut matching = BTreeSet::new();
-        while let Some(current) = pending.pop() {
-            if !matching.insert(current) {
-                continue;
-            }
-            if let Some(children) = children.get(&current) {
-                pending.extend(children);
-            }
-            if let Some(agreement) = self.0.get(&current)
-                && let Some(parent) = agreement.begins_like.filter(|_| agreement.agrees_to >= end)
-            {
-                pending.push(parent);
-            }
-        }
-        matching.remove(&chain);
-        matching
-    }
-
-    /// How far chains `a` and `b` are known to agree: the smallest
-    /// agreement on the path between them; `None` when either is unknown.
-    pub fn known(&self, a: i64, b: i64) -> Option<u64> {
-        if a == b {
-            return Some(u64::MAX);
-        }
-        let path = |mut chain: i64| {
-            let mut path = vec![(chain, u64::MAX)];
-            while let Some(Agreement {
-                begins_like: Some(parent),
-                agrees_to,
-            }) = self.0.get(&chain).copied()
-            {
-                path.push((parent, agrees_to));
-                chain = parent;
-            }
-            path
         };
-        let (from_a, from_b) = (path(a), path(b));
-        // The weights on each path from a chain up to an ancestor; the first
-        // ancestor both reach joins them.
-        let mut least = u64::MAX;
-        for (n, (chain, weight)) in from_a.iter().enumerate() {
-            if n > 0 {
-                least = least.min(*weight);
-            }
-            let mut other = u64::MAX;
-            for (m, (shared, weight)) in from_b.iter().enumerate() {
-                if m > 0 {
-                    other = other.min(*weight);
+        for (&child, edge) in self.0.iter().rev() {
+            if let Some(parent) = edge.begins_like {
+                if parent >= child || !self.0.contains_key(&parent) {
+                    return BTreeMap::new();
                 }
-                if shared == chain {
-                    return Some(least.min(other));
-                }
+                extend(child, parent, edge.agrees_to);
             }
         }
-        None
+        for (&child, edge) in &self.0 {
+            if let Some(parent) = edge.begins_like {
+                extend(parent, child, edge.agrees_to);
+            }
+        }
+        bounds
     }
 
     /// The agreement of new bytes with the earlier chains of this input.
-    /// `latest` is the input's newest earlier chain and `compare(chain,
-    /// from)` the first byte at which the new bytes and `chain` differ,
-    /// comparing from `from` (bytes before it are known to be alike), or the
-    /// shorter length when one begins the other.
+    /// `latest` is the chain of the most recent revision. Ties go to the chain
+    /// that started newest. `compare(chain, from)` returns the first differing
+    /// byte at or after `from`, or the shorter length when one begins the other.
     pub fn agreement(
         &self,
         latest: Option<i64>,
+        size: u64,
+        lengths: &BTreeMap<i64, u64>,
         mut compare: impl FnMut(i64, u64) -> Result<u64>,
     ) -> Result<Agreement> {
-        let Some(latest) = latest else {
+        let Some(latest) = latest.filter(|_| size > 0) else {
             return Ok(Agreement::NONE);
         };
-        let exact = compare(latest, 0)?;
+        // A bad link can invalidate every bound that crosses it. Use the
+        // bytes directly if the recorded links do not form a valid forest.
+        let usable_bounds = self.0.iter().all(|(&chain, edge)| {
+            edge.begins_like.is_none_or(|parent| {
+                [chain, parent].into_iter().all(|end| {
+                    lengths
+                        .get(&end)
+                        .is_some_and(|&length| edge.agrees_to <= length)
+                })
+            })
+        });
+        let bounds = if usable_bounds {
+            self.known_from([latest])
+        } else {
+            BTreeMap::new()
+        };
+        let exact = if lengths.get(&latest).is_some_and(|&length| length > 0) {
+            compare(latest, 0)?
+        } else {
+            0
+        };
         let mut best = (exact, latest);
-        for (&chain, _) in self.0.iter().rev() {
-            if chain == latest {
+        for &chain in self.0.keys().rev() {
+            let Some(&length) = lengths.get(&chain) else {
+                continue;
+            };
+            let end = size.min(length);
+            if chain == latest || (end, chain) <= best {
                 continue;
             }
             // Chains in another tree of the input are known to agree on nothing.
-            let known = self.known(latest, chain).unwrap_or(0);
+            let known = bounds.get(&chain).copied().unwrap_or(0);
             let value = if known > exact {
                 exact
+            } else if known == end {
+                end
             } else {
                 compare(chain, known)?
             };
-            // Newest of equals: chains are visited newest first.
-            if value > best.0 {
-                best = (value, chain);
-            }
+            best = best.max((value, chain));
         }
         Ok(if best.0 == 0 {
             Agreement::NONE
@@ -189,16 +171,13 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ChainRow>();
 }
 
-/// Where two streams of bytes first differ, both read from `from` on (the
-/// bytes before it are known to be alike); the shorter length when one
-/// begins the other.
-pub fn first_difference(
+/// Where two streams positioned at `from` first differ, or the shorter
+/// length when one begins the other. Bytes before `from` are known to agree.
+pub(crate) fn first_difference(
     mut a: impl std::io::Read,
     mut b: impl std::io::Read,
     from: u64,
 ) -> Result<u64> {
-    std::io::copy(&mut (&mut a).take(from), &mut std::io::sink())?;
-    std::io::copy(&mut (&mut b).take(from), &mut std::io::sink())?;
     let (mut left, mut right) = (vec![0; 64 << 10], vec![0; 64 << 10]);
     let mut at = from;
     loop {

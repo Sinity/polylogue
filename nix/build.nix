@@ -176,14 +176,6 @@ in
     TZDIR = "${pkgs.tzdata}/share/zoneinfo";
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compress-debug-sections=zlib";
     shellHook = ''
-      # On a host that provides it, each checkout builds in its own target,
-      # seeded from a warm target of the same Cargo.lock; an explicitly set
-      # target directory is kept.
-      if [ -z "''${CARGO_TARGET_DIR:-}" ] && command -v sinnix-cargo-target >/dev/null 2>&1; then
-        if cargo_target="$(sinnix-cargo-target)"; then
-          export CARGO_TARGET_DIR="$cargo_target"
-        fi
-      fi
       # Where the host runs a shared compiler cache server (SCCACHE_DIR and
       # SCCACHE_SERVER_UDS name it and its socket exists), compilations go
       # through it. The shell never starts, waits for or stops a server: one

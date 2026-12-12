@@ -25,6 +25,7 @@ use polylogue_model::user::{Delivery, UserOutcome, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, SessionId};
 use polylogue_reading::operation::{Invocation, Wake};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 
 #[cfg(test)]
 mod tests;
@@ -477,7 +478,7 @@ pub(crate) fn running(
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
 ) -> Running {
-    match running_apart_from_hosting(d, reader, session, state) {
+    match running_apart_from_hosting(d, session, state, || !super::status::catching_up_in(reader)) {
         Running::LiveRecord(inbox) => Running::LiveRecord(inbox),
         _ if d.acts.is_hosted(session) => Running::Hosted,
         other => other,
@@ -489,9 +490,9 @@ pub(crate) fn running(
 /// it hosted.
 fn running_apart_from_hosting(
     d: &Daemon,
-    reader: &polylogue_store::Reader<'_>,
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
+    index_current: impl FnOnce() -> bool,
 ) -> Running {
     if let Some(inbox) =
         crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
@@ -499,12 +500,10 @@ fn running_apart_from_hosting(
         return Running::LiveRecord(inbox);
     }
     match state {
-        Some(state) if !live_settled(reader, state) => Running::Unsettled,
+        Some(state) if state.summary_pending => Running::Unsettled,
+        _ if !index_current() => Running::Unsettled,
         Some(state) if state.view.state.running() => Running::Archive,
         Some(_) => Running::Stopped,
-        // Read in `reader`'s snapshot, not from the cached status snapshot,
-        // which can say caught up while a file just stored waits to be parsed.
-        None if super::status::catching_up_in(reader) => Running::Unsettled,
         None => Running::Absent,
     }
 }
@@ -1670,6 +1669,27 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
     let invocation = d.invocation(&polylogue_reading::operation::Context::worker_authorship(
         "mailbox",
     ));
+    finish_pending(d, &invocation, now, starting);
+    settle_handed_over(d, &invocation, now);
+}
+
+fn finish_pending(d: &Daemon, invocation: &Invocation, now: i64, starting: bool) {
+    let hosted = if starting {
+        Vec::new()
+    } else {
+        d.acts.hosted_sessions()
+    };
+    let mut sessions = if starting {
+        Vec::new()
+    } else {
+        crate::mailbox::flagged(d.acts.mail()).unwrap_or_else(|error| {
+            d.acts.mailbox_failed("read flags", error);
+            Vec::new()
+        })
+    };
+    if !starting && sessions.is_empty() && hosted.is_empty() {
+        return;
+    }
     let reader = match d.reads.reader() {
         Ok(reader) => reader,
         Err(error) => {
@@ -1677,71 +1697,53 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
             return;
         }
     };
-    // While the index has not caught up with the archive (every start, and
-    // all through a rebuild), a session it does not know yet, or knows only
-    // from older inputs, may still be running: nothing is taken to have
-    // ended. Pending sessions keep their flags raised, so the sweep after
-    // the catch-up decides them. Read in this reader's snapshot, not from
-    // the cached status snapshot, which can be seconds old.
-    let index_current = !starting && !super::status::catching_up_in(&reader);
-    // Even then a session has ended only when it does not run ([`running`]:
-    // no live harness record, not hosted, settled live state not running)
-    // and, beyond that, by its recorded live facts (`LiveSession::stopped`):
-    // mail is pending only through the hook channel, which needs hook facts
-    // when it is sent, so absent facts mean emptied by a recompute or not
-    // computed yet, never an end.
-    // A hosted session that ended needs no connection or record; its own
-    // connection does not count against that.
-    if index_current {
-        for session in d.acts.hosted_sessions() {
-            let ended = match reader.live_state(&session.to_string(), now) {
-                Ok(state) => {
-                    state.as_ref().is_some_and(|s| {
-                        s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
-                    }) && matches!(
-                        running_apart_from_hosting(d, &reader, &session, state.as_ref()),
-                        Running::Stopped
-                    )
-                }
-                Err(error) => {
-                    d.acts
-                        .mailbox_failed(&format!("read live state for {session}"), error);
-                    continue;
-                }
-            };
-            if ended {
-                d.acts.release_host(&session);
+    // Every decision in this pass uses the same snapshot. An absent or
+    // apparently stopped session could still be running while files wait
+    // to be parsed, so confirm catch-up once, when a decision needs it.
+    let caught_up = OnceCell::new();
+    let index_current = || *caught_up.get_or_init(|| !super::status::catching_up_in(&reader));
+    for session in hosted {
+        let state = match reader.live_state(&session.to_string(), now) {
+            Ok(state) => state,
+            Err(error) => {
+                d.acts
+                    .mailbox_failed(&format!("read live state for {session}"), error);
+                continue;
             }
+        };
+        if state
+            .as_ref()
+            .is_some_and(|s| s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended)
+            && matches!(
+                running_apart_from_hosting(d, &session, state.as_ref(), index_current),
+                Running::Stopped
+            )
+        {
+            d.acts.release_host(&session);
         }
     }
-    let sessions: Vec<String> = if starting {
-        match reader.sessions_with_pending_hook_deliveries() {
-            Ok(sessions) => sessions,
+    if starting {
+        let pending = match reader.sessions_with_pending_hook_deliveries() {
+            Ok(pending) => pending,
             Err(error) => {
                 d.acts.mailbox_failed("read pending sessions", error);
                 return;
             }
-        }
-    } else {
-        crate::mailbox::flagged(d.acts.mail())
-            .unwrap_or_else(|error| {
-                d.acts.mailbox_failed("read flags", error);
-                Vec::new()
-            })
-            .iter()
-            .map(ToString::to_string)
-            .collect()
-    };
-    let mut stopped = Vec::new();
-    for session in sessions {
-        let id = match SessionId::parse(&session) {
-            Ok(id) => id,
-            Err(error) => {
-                d.acts
-                    .mailbox_failed(&format!("read session {session}"), error);
-                continue;
-            }
         };
+        sessions.extend(pending.into_iter().filter_map(|session| {
+            match SessionId::parse(&session) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    d.acts
+                        .mailbox_failed(&format!("read session {session}"), error);
+                    None
+                }
+            }
+        }));
+    }
+    let mut stopped = Vec::new();
+    for id in sessions {
+        let session = id.to_string();
         let pending = match reader.pending_hook_deliveries(&session) {
             Ok(pending) => pending,
             Err(error) => {
@@ -1758,7 +1760,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
         // A session the caught-up index does not know is missing; one it
         // knows ends only by `stopped`; neither while it runs by its live
         // harness record or its hosted connection.
-        let ended = if index_current {
+        let ended = if !starting && !d.acts.is_hosted(&id) {
             let state = match reader.live_state(&session, now) {
                 Ok(state) => state,
                 Err(error) => {
@@ -1767,10 +1769,19 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
                     continue;
                 }
             };
-            match (&state, running(d, &reader, &id, state.as_ref())) {
-                (None, Running::Absent) => Some(None),
-                (Some(state), Running::Stopped) if state.stopped() => Some(Some(state.view.state)),
-                _ => None,
+            if state
+                .as_ref()
+                .is_none_or(polylogue_store::LiveSession::stopped)
+            {
+                match running_apart_from_hosting(d, &id, state.as_ref(), index_current) {
+                    Running::Absent if !d.acts.is_hosted(&id) => Some(None),
+                    Running::Stopped if !d.acts.is_hosted(&id) => {
+                        Some(state.map(|state| state.view.state))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -1797,7 +1808,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
         for (id, ()) in taken {
             if let Err(error) = outcome_event(
                 d,
-                &invocation,
+                invocation,
                 &id,
                 DeliveryFacts::not_sent(reason.clone(), None),
             ) {
@@ -1809,7 +1820,6 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, starting: bool) {
                 .mailbox_failed(&format!("lower the flag for {session}"), error);
         }
     }
-    settle_handed_over(d, &invocation, now);
 }
 
 /// What the settle pass last saw of a session's handed-over record: the
@@ -1871,13 +1881,23 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
     seen.retain(|session, _| sessions.iter().any(|s| s.to_string() == *session));
     for session in sessions {
         let key = session.to_string();
-        let stopped = || match d.reads.reader() {
-            Ok(reader) => {
-                let state = reader.live_state(&key, now).ok().flatten();
-                running(d, &reader, &session, state.as_ref())
+        let stopped = || {
+            if d.acts.is_hosted(&session) {
+                return Running::Hosted;
             }
-            // An unreadable index decides nothing.
-            Err(_) => Running::Unsettled,
+            let Ok(reader) = d.reads.reader() else {
+                return Running::Unsettled;
+            };
+            let Ok(state) = reader.live_state(&key, now) else {
+                return Running::Unsettled;
+            };
+            if state
+                .as_ref()
+                .is_some_and(|state| state.view.state.running())
+            {
+                return Running::Archive;
+            }
+            running(d, &reader, &session, state.as_ref())
         };
         // Stopped by its settled live state: its record goes once read in
         // full. No live state at all with the index caught up (a session
@@ -1932,6 +1952,9 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
                 );
                 // Decided under the record's lock, so an inbox hand-over
                 // noted meanwhile is either read above or left alone.
+                if !settled.complete && !closing {
+                    return (settled.kept, ());
+                }
                 let running = stopped();
                 if matches!(running, Running::Stopped) && settled.complete {
                     return (Vec::new(), ());

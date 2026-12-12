@@ -2,7 +2,7 @@
 
 ## Set up
 
-Enter with `nix develop`, or run `direnv allow` to load the same shell. Keep local settings in the ignored `.envrc.local`. Cargo uses `target/` unless `CARGO_TARGET_DIR` is set or the shell selects a per-checkout target through `sinnix-cargo-target`. The shell supplies the check tools, SQLite, the time zone database, and coverage and fuzzing tools. `nix develop .#format` supplies just the pinned toolchain, Git and diff. Both shells select `.githooks` if Git has no hooks path. Rustup, the shells and the package take Rust and its components from `rust-toolchain.toml`. Change the compiler in polylogue-sinex-common and both products together.
+Enter with `nix develop`, or run `direnv allow` to load the same shell. Keep local settings in the ignored `.envrc.local`. Cargo uses `target/` unless `CARGO_TARGET_DIR` is set by the caller or host. The shell supplies the check tools, SQLite, the time zone database, and coverage and fuzzing tools. `nix develop .#format` supplies just the pinned toolchain, Git and diff. Both shells select `.githooks` if Git has no hooks path. Rustup, the shells and the package take Rust and its components from `rust-toolchain.toml`. Change the compiler in polylogue-sinex-common and both products together.
 
 Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCACHE_SERVER_UDS`, and the socket exists) and no custom Rust compiler wrapper is set, the development shell compiles through it. A host that exports `SCCACHE_CLIENT` selects the executable paired with its server. Otherwise the shell uses its packaged client. The shell never starts or stops the server. Without the socket or an executable client, builds run uncached. Checkouts, jobs and interactive shells share cached compilations. The xtask summary gives the server's hits, misses and uncacheable compilations during the run (other builds running at the same time count too), or says the cache did not serve the run.
 
@@ -42,7 +42,7 @@ Use `cargo xtask check` locally to reproduce a hosted failure. It runs formattin
 
 Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip, Node and mold. Hosted builds link with mold and use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
 
-Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
+Hosted jobs can reuse master's saved build for unchanged packages. On a master push, `lint` records the checkout commit and saves the cache only after the test build and pruning both succeed. Pruning checks the artifacts used by Clippy, tests and xtask before removing unused ones. A job that cannot compare its checkout with the recorded commit discards the restored target and keeps its Cargo dependency caches. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
 
 ## Landing
 
@@ -190,7 +190,7 @@ resources and site-specific notifications.
 
 ## Host job runner
 
-[AgentCTL operations](../.agentctl/project.toml) clear the inherited `CARGO_TARGET_DIR` so the shell can select and seed the checkout's target. `fast` and `compile` share the compile queue, `focused` uses the normal queue, and `check` and `package` use the bulk queue. `package` runs the full flake checks. `fmt` uses the formatting shell, and `lock` updates selected lock entries. Use `extension` for npm commands, `extension_package` for the extension build and Nix formatting, and `land_queue` for the landing queue. For a separate build target use `exec` with `env CARGO_TARGET_DIR=DIR` before the command, and use that directory exclusively for this checkout.
+[AgentCTL operations](../.agentctl/project.toml) clear the inherited `CARGO_TARGET_DIR` so the host can select and seed the checkout's target. `fast` and `compile` share the compile queue, `focused` uses the normal queue, and `check` and `package` use the bulk queue. `package` runs the full flake checks. `fmt` uses the formatting shell, and `lock` updates selected lock entries. Use `extension` for npm commands, `extension_package` for the extension build and Nix formatting, and `land_queue` for the landing queue. For a separate build target use `exec` with `env CARGO_TARGET_DIR=DIR` before the command, and use that directory exclusively for this checkout.
 
 Use `focused` for a package's test suite as well as for specific tests. Where AgentCTL's environment helper is installed, focused jobs reuse the Nix shell across source edits and still run the shell hook for each job. Standalone runs prefer `/dev/shm` where available.
 

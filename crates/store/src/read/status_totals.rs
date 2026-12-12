@@ -90,22 +90,12 @@ impl Reader<'_> {
     /// Open roots follow the same changed sessions as the totals. Either
     /// the live worker or status may be first to observe a commit.
     pub(crate) fn status_roots(&self) -> Result<Option<Vec<String>>> {
-        let position = self.read_position()?;
-        if self.refresh_activity(self.conn()?, &position)?.is_none() {
-            return Ok(None);
-        }
-        Ok(self
-            .pool
-            .activity_counts
-            .with(&self.scope_token(), &position.index_instance, |held| {
-                held.filter(|held| held.index == position.index)
-                    .map(|held| held.roots.iter().cloned().collect())
-            }))
+        self.activity_at_position(|held| held.roots.iter().cloned().collect())
     }
 
     pub(super) fn visible_activity_counts(&self) -> Result<(u64, u64, u64)> {
         let conn = self.conn()?;
-        let all = match self.refresh_activity(conn, &self.read_position()?)? {
+        let all = match self.activity_at_position(|held| held.all)? {
             Some(counts) => counts,
             None => recount(conn)?,
         };
@@ -133,22 +123,23 @@ impl Reader<'_> {
         ))
     }
 
-    /// None means another reader advanced past this snapshot. Each
-    /// caller can read just its own answer from the pinned transaction.
-    fn refresh_activity(
-        &self,
-        conn: &Connection,
-        position: &polylogue_model::ReadPosition,
-    ) -> Result<Option<Counts>> {
+    /// Status restarts the reader between parts. Any part can be the first
+    /// at a new commit, so advance and take its answer under the same lock.
+    /// If a newer snapshot is already held, read from the pinned transaction.
+    fn activity_at_position<T>(&self, read: impl Fn(&SessionTotalsAt) -> T) -> Result<Option<T>> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let position = self.read_position()?;
+        let conn = self.conn()?;
         let scope = self.scope_token();
         let cache = &self.pool.activity_counts;
-        let after = match cache.with(&scope, &position.index_instance, |held| {
-            held.map(|held| (held.index, held.all))
+        let after = match cache.with(&scope, &position.index_instance, |held| match held {
+            Some(held) if held.index == position.index => Break(Some(read(held))),
+            Some(held) if held.index > position.index => Break(None),
+            _ => Continue(held.map(|held| held.index)),
         }) {
-            Some((index, all)) if index == position.index => return Ok(Some(all)),
-            Some((index, _)) if index > position.index => return Ok(None),
-            Some((index, _)) => Some(index),
-            None => None,
+            Break(answer) => return Ok(answer),
+            Continue(after) => after,
         };
         let mut statement;
         let mut rows = if let Some(after) = after {
@@ -202,17 +193,17 @@ impl Reader<'_> {
                 candidate.replace(id, counts, root, transcript);
             }
             self.check()?;
-            let all = candidate.all;
+            let answer = read(&candidate);
             let index = position.index;
-            cache.store(scope, position.index_instance.clone(), candidate, |held| {
+            cache.store(scope, position.index_instance, candidate, |held| {
                 held.index >= index
             });
-            return Ok(Some(all));
+            return Ok(Some(answer));
         }
         let advanced = cache.with(&scope, &position.index_instance, |held| {
             let current = held?;
             if current.index == position.index {
-                return Some(Ok(current.all));
+                return Some(Ok(read(current)));
             }
             if Some(current.index) != after {
                 // A concurrent reader advanced the cache. Its totals may name
@@ -226,7 +217,7 @@ impl Reader<'_> {
                 current.replace(id, counts, root, transcript);
             }
             current.index = position.index;
-            Some(Ok(current.all))
+            Some(Ok(read(current)))
         });
         advanced.transpose()
     }
@@ -304,15 +295,7 @@ impl Reader<'_> {
 
     /// Each origin's sessions with a transcript and its newest activity.
     pub fn origin_sessions(&self) -> Result<Vec<OriginSessions>> {
-        let position = self.read_position()?;
-        if let Some(origins) =
-            self.pool
-                .activity_counts
-                .with(&self.scope_token(), &position.index_instance, |held| {
-                    held.filter(|held| held.index == position.index)
-                        .map(|held| held.origins())
-                })
-        {
+        if let Some(origins) = self.activity_at_position(SessionTotalsAt::origins)? {
             return Ok(origins);
         }
         let conn = self.conn()?;
