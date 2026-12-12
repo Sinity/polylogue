@@ -578,3 +578,19 @@ fn saving_an_executed_query_records_one_run_and_copying_its_result_does_not() {
         Some(1)
     );
 }
+
+#[test]
+fn addressed_session_records_the_actual_source_without_a_query() {
+    let mut d = test_daemon::start("one addressed session");
+    d.pause_notices();
+    let (run, outcome) = captured(&d.daemon, "session:claude-code:s1");
+    assert_eq!(run.query_id, None);
+    assert!(matches!(outcome.outcome, RunOutcome::Ok));
+    let RunBinding::FixedRead { population } = run.binding else {
+        panic!("expected the source actually read");
+    };
+    assert_eq!(
+        population.references,
+        [Reference::parse("session:claude-code:s1").unwrap()]
+    );
+}

@@ -1112,7 +1112,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
     let reader = pool.reader().unwrap();
     for query in [direct, projected] {
         let prepared = reader
-            .prepare_selection(&format!("{query} | fields id | sort by id"), &opts(&[]))
+            .prepare_query_selection(&format!("{query} | fields id | sort by id"), &opts(&[]))
             .unwrap();
         let mut first_position = None;
         let mut targets = Vec::new();
@@ -1179,7 +1179,7 @@ fn grouped_references_keep_metadata_not_row_targets() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for text in ["sessions | group by id", "sessions | agg min(id)"] {
-        let prepared = reader.prepare_selection(text, &opts(&[])).unwrap();
+        let prepared = reader.prepare_query_selection(text, &opts(&[])).unwrap();
         assert_eq!(
             prepared.program().columns[0].reference,
             Some(ColumnReference::Session)

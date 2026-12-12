@@ -444,6 +444,23 @@ impl<'a> Compiler<'a> {
             .unwrap_or_else(|| self.default_order(scope, ranking));
         let row_ctes_start = self.ctes.len();
         let (pk, cols, mut columns) = self.shown_columns(selection, scope)?;
+        // Only these native identities have a lossless address back to
+        // the same unit. A slot opens an annotation and a call opens a block.
+        if parts.purpose.answer
+            && parts.measure.is_none()
+            && matches!(
+                scope.unit,
+                Unit::Sessions
+                    | Unit::Messages
+                    | Unit::Blocks
+                    | Unit::Documents
+                    | Unit::Events
+                    | Unit::Annotations
+                    | Unit::Deliveries
+            )
+        {
+            self.current_fields = Some(cols.iter().map(|col| col.4.clone()).collect());
+        }
         let keyed = parts.purpose.answer && parts.measure.is_none();
         if ranking.is_some() {
             columns.push(RelationColumn::new(
@@ -572,12 +589,7 @@ impl<'a> Compiler<'a> {
         };
         let mut select = self.selected_columns(scope, &pk, &cols);
         let (rows, count, members) = if keyed {
-            let row_ctes = super::search::with(&self.ctes[row_ctes_start..]);
-            let rows = format!(
-                "{row_ctes}SELECT {} FROM {}",
-                select.join(", "),
-                units::spec(scope.unit).keyed_from(&scope.a)
-            );
+            let rows = projection_sql(scope, &self.ctes[row_ctes_start..], &select);
             let keys_sql = self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking);
             (
                 RowSql::Keyed(Box::new(KeyedRows {
@@ -713,6 +725,17 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    fn output_field(&mut self, scope: &RowContext, field: &str) -> Result<RowColumn, QueryError> {
+        let (expression, kind) = self.expr(field, scope, 0)?;
+        Ok((
+            column_name(field),
+            Self::display_value(&expression, kind),
+            kind,
+            Self::field_reference(field, scope),
+            field.to_owned(),
+        ))
+    }
+
     fn shown_columns(
         &mut self,
         selection: &Selection,
@@ -723,14 +746,7 @@ impl<'a> Compiler<'a> {
         if let FieldSelection::Fields(fields) = &selection.field_selection {
             cols.clear();
             for field in fields {
-                let (expression, kind) = self.expr(field, scope, 0)?;
-                cols.push((
-                    column_name(field),
-                    Self::display_value(&expression, kind),
-                    kind,
-                    Self::field_reference(field, scope),
-                    field.clone(),
-                ));
+                cols.push(self.output_field(scope, field)?);
             }
             self.shown.clear();
         }
@@ -767,15 +783,7 @@ impl<'a> Compiler<'a> {
                 {
                     continue;
                 }
-                let (expression, kind) = self.expr(field, scope, 0)?;
-                let reference = Self::field_reference(field, scope);
-                let row = (
-                    name,
-                    Self::display_value(&expression, kind),
-                    kind,
-                    reference,
-                    field.clone(),
-                );
+                let row = self.output_field(scope, field)?;
                 columns.push(declared(&row));
                 cols.push(row);
             }
@@ -1049,4 +1057,56 @@ fn merged_sessions(
             .map(|&id| units::default_sql(id, &scope.a)),
     );
     folded
+}
+
+fn projection_sql(scope: &RowContext, ctes: &[String], select: &[String]) -> String {
+    format!(
+        "{}SELECT {} FROM {}",
+        super::search::with(ctes),
+        select.join(", "),
+        units::spec(scope.unit).keyed_from(&scope.a)
+    )
+}
+
+/// Compile only the fields of an accepted unit row. Its statement owns its
+/// parameters and has no dependency on the selection, its names or its rank.
+pub(crate) fn native_projection(
+    unit: Unit,
+    paths: &[String],
+    columns: &[Column],
+    options: &Options,
+) -> Result<(String, Vec<Param>), QueryError> {
+    let mut compiler = Compiler::new("", options);
+    let scope = RowContext::plain(unit);
+    let (pk, mut cols) = row_columns(unit, &scope.a, options.clock.now.as_millisecond());
+    if options
+        .fields
+        .first()
+        .is_some_and(|field| !field.starts_with('+'))
+    {
+        cols.clear();
+    }
+    for field in paths.iter().skip(cols.len()) {
+        cols.push(compiler.output_field(&scope, field)?);
+    }
+    if cols.len() != paths.len()
+        || columns.len() < cols.len()
+        || cols.iter().zip(paths).zip(columns).any(
+            |(((name, _, kind, reference, path), expected), column)| {
+                path != expected
+                    || column.name != *name
+                    || column.kind != *kind
+                    || column.reference != *reference
+            },
+        )
+    {
+        return Err(QueryError::Unavailable {
+            reason: "the accepted native fields have changed".into(),
+        });
+    }
+    let select = compiler.selected_columns(&scope, &pk, &cols);
+    Ok((
+        projection_sql(&scope, &compiler.ctes, &select),
+        compiler.params.take(),
+    ))
 }

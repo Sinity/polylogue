@@ -63,6 +63,45 @@ impl Plan {
         &self,
         options: &crate::Options,
     ) -> Result<crate::bound::QueryBinding, QueryError> {
+        self.bind_execution(&self.expanded, options)
+    }
+
+    /// The optional match output belongs to this exact expanded question.
+    /// Appending a stage changes positional typing, so bind that tree anew.
+    pub fn match_rows(
+        &self,
+        options: &crate::Options,
+    ) -> Result<Option<crate::bound::QueryBinding>, QueryError> {
+        let query = self.expanded.query();
+        let Source::Unit {
+            condition: Some(condition),
+            ..
+        } = &query.source
+        else {
+            return Ok(None);
+        };
+        if !query.transforms.is_empty()
+            || !query.attach.is_empty()
+            || crate::bound::match_patterns(condition).len() != 1
+        {
+            return Ok(None);
+        }
+        let mut query = query.clone();
+        query.transforms.push(Transform {
+            kind: TransformKind::Matches,
+            span: Span::default(),
+        });
+        let bound = crate::reads::bind(&query, &self.catalog).map_err(|error| {
+            self.locate_diagnostic(QueryError::language(error, self.diagnostic_text()))
+        })?;
+        self.bind_execution(&Arc::new(bound), options).map(Some)
+    }
+
+    fn bind_execution(
+        &self,
+        bound: &Arc<BoundQuery>,
+        options: &crate::Options,
+    ) -> Result<crate::bound::QueryBinding, QueryError> {
         let binder = crate::filter::Binder {
             text: self.diagnostic_text(),
             origins: &options.origins,
@@ -74,7 +113,7 @@ impl Plan {
             fields: &options.fields,
             saved_results: &self.bindings.saved_results,
         };
-        crate::bound::QueryBinding::of_bound(&self.expanded, &binder)
+        crate::bound::QueryBinding::of_bound(bound, &binder)
             .map_err(|error| self.locate_diagnostic(error))
     }
     pub fn expanded_query(&self) -> &BoundQuery {
@@ -137,54 +176,35 @@ impl Plan {
     }
 }
 
-/// The identity of the implicit session query that names these references.
-pub fn reference_union_id(
-    references: &[polylogue_model::Reference],
-) -> Result<QueryId, QueryError> {
-    let condition = Condition {
-        span: Span::default(),
-        kind: ConditionKind::Or {
-            conditions: references
-                .iter()
-                .map(|reference| Condition {
-                    span: Span::default(),
-                    kind: ConditionKind::Reference {
-                        reference: reference.to_string(),
-                    },
-                })
-                .collect(),
-        },
-    };
-    let query = Query {
-        source: Source::Unit {
-            unit: "sessions".into(),
-            implicit: true,
-            condition: Some(condition),
-        },
-        attach: vec![],
-        transforms: vec![],
-    };
-    query_language::identity::query_id(&query, &crate::catalog::catalog(&[]), &BTreeMap::new())
-        .map_err(|error| QueryError::language(error, ""))
-}
-
 /// Product reference resolution is explicit and happens against the caller's pinned read.
 pub fn prepare(
     text: &str,
     options: &Bindings,
     mut resolve: impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
 ) -> Result<Plan, QueryError> {
-    prepare_inner(text, options, &mut resolve, &mut Vec::new())
+    let query = crate::parse::with_catalog(text, &options.catalog())?;
+    prepare_parsed(text, query, options, &mut resolve)
+}
+
+/// Bind the syntax whose names were resolved on the supplying snapshot.
+/// Keep the original text for diagnostics, including inside saved definitions.
+pub fn prepare_parsed(
+    text: &str,
+    query: Query,
+    options: &Bindings,
+    mut resolve: impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
+) -> Result<Plan, QueryError> {
+    prepare_inner(text, query, options, &mut resolve, &mut Vec::new())
 }
 fn prepare_inner(
     text: &str,
+    mut query: Query,
     options: &Bindings,
     resolve: &mut impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
     stack: &mut Vec<String>,
 ) -> Result<Plan, QueryError> {
     query_language::depth::deeper(|| {
         let mut catalog = options.catalog();
-        let mut query = crate::parse::with_catalog(text, &catalog)?;
         let written = query.clone();
         walk(
             &mut query,
@@ -212,6 +232,9 @@ fn prepare_inner(
                 } = &query.source
                 {
                     splices_saved_source = true;
+                    if catalog.source_output(&query.source).is_some() {
+                        return Ok(());
+                    }
                     let mut source = query.clone();
                     source.transforms.clear();
                     source.attach.clear();
@@ -224,11 +247,9 @@ fn prepare_inner(
                         name: name.clone(),
                         arguments: arguments.clone(),
                     };
-                    if catalog.source_output(&query.source).is_none() {
-                        Arc::make_mut(&mut catalog)
-                            .source_outputs
-                            .push(SourceOutput { source, schema });
-                    }
+                    Arc::make_mut(&mut catalog)
+                        .source_outputs
+                        .push(SourceOutput { source, schema });
                 }
                 Ok(())
             },
@@ -286,7 +307,9 @@ fn prepare_inner(
                 continue;
             }
             stack.push(name.clone());
-            let nested = prepare_inner(definition.executable_text()?, options, resolve, stack)?;
+            let body = definition.executable_text()?;
+            let syntax = crate::parse::with_catalog(body, &options.catalog())?;
+            let nested = prepare_inner(body, syntax, options, resolve, stack)?;
             stack.pop();
             if nested.query_id != definition.hash {
                 return Err(QueryError::invalid(format!(

@@ -137,7 +137,7 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
     match &run.binding {
         RunBinding::Original { execution } => validate_execution(run, execution),
         RunBinding::FixedRead { population } => {
-            if run.query_id.is_some() || population.references.len() < 2 {
+            if run.query_id.is_some() || population.references.is_empty() {
                 return Err(StoreError::internal(
                     "a fixed read requires a population and no query",
                 ));

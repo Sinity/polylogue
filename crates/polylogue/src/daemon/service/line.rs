@@ -4,7 +4,7 @@
 //! once). A failing step stops the line; earlier steps keep their effects.
 //! A selection with no steps is the listing; a line ending in a streamed
 //! read streams.
-use super::{Failure, answers, query_targets};
+use super::{Failure, answers};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy, ReadTimeLimit};
 use crate::daemon::verbs::{self, LineSubject, RowRule, Selection, StepDone, refused_pick};
@@ -749,125 +749,81 @@ fn resolve(
     let keeps_rows = steps
         .iter()
         .any(|step| matches!(step, Step::Save(save) if !save.places()));
-    if return_selection || result_rows || keeps_rows {
-        let text = match &given {
-            LineSubject::Query(text) => Some(text.clone()),
-            LineSubject::Reference(reference) => Some(reference.selection_text()),
-            LineSubject::References(references) => Some(
-                references
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" OR "),
-            ),
-            LineSubject::None => None,
-        };
-        if let Some(text) = text {
-            let (retained, query_rows) = retain_selection(
-                &text,
-                matches!(
-                    given,
-                    LineSubject::Query(_) | LineSubject::Reference(Reference::Query { .. })
-                ),
-                call,
-            )?;
-            if return_selection && query_rows.is_none() {
-                return Err(Failure::bad_request(
-                    "pick needs archive rows with native identities",
-                ));
-            }
-            if query_rows.is_none()
-                && let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any)
-            {
-                return Err(Failure::bad_request(format!(
-                    "{} needs archive rows; the selection is grouped or measured",
-                    step.verb()
-                )));
-            }
-            let resolved = match &given {
-                LineSubject::Reference(Reference::Result { .. }) => query_rows,
-                LineSubject::Reference(reference) => Some(vec![reference.clone()]),
-                LineSubject::References(references) => Some(references.clone()),
-                _ => query_rows,
-            };
-            return Ok(Selection {
-                given,
-                query,
-                resolved,
-                retained: Some(Box::new(retained)),
-            });
-        }
-    }
-    // A live query slot holds the question, whatever rows it has now.
+    let capture = return_selection || result_rows || keeps_rows;
     let needed = steps.len() > 1
         || steps.iter().any(|step| {
             (step.access() > ToolAccess::Read
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
                 || step.rows() == RowRule::One
         });
-    let (resolved, retained) = match &given {
-        LineSubject::None => (None, None),
-        LineSubject::Reference(reference) => (Some(vec![reference.clone()]), None),
-        LineSubject::References(references) => (Some(references.clone()), None),
-        LineSubject::Query(_) if !needed => (None, None),
-        LineSubject::Query(text) => {
-            let reader = call.reader()?;
-            if selects_rows(call, &reader, text)? {
-                let (targets, retained) =
-                    query_targets(call.daemon, &reader, text, call.invocation)?;
-                (Some(targets), retained)
-            } else if let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any) {
-                return Err(Failure::bad_request(format!(
-                    "{} needs archive rows; the selection is grouped or measured",
-                    step.verb()
-                )));
-            } else {
-                (None, None)
-            }
-        }
+    let fixed = match &given {
+        LineSubject::Reference(Reference::Result { .. }) if capture => None,
+        LineSubject::Reference(reference) => Some(std::slice::from_ref(reference)),
+        LineSubject::References(references) => Some(references.as_slice()),
+        _ => None,
     };
-    Ok(Selection {
-        given,
-        resolved,
-        query,
-        retained,
-    })
-}
-
-/// Capture Save's inputs during the same resolution that establishes the
-/// line population. Only derived relation values remain in the journal.
-fn retain_selection(
-    text: &str,
-    record_history: bool,
-    call: &Call<'_>,
-) -> Result<(polylogue_model::user::LineSelection, Option<Vec<Reference>>), Failure> {
+    if matches!(given, LineSubject::None) || (!capture && (!needed || fixed.is_some())) {
+        return Ok(Selection {
+            resolved: fixed.map(<[_]>::to_vec),
+            given,
+            query,
+            retained: None,
+        });
+    }
+    // A reusable definition of an explicit list is a disjunction. Its
+    // occurrences come from the list itself, never the disjunction's rows.
+    let text = match &given {
+        LineSubject::Query(text) => text.clone(),
+        LineSubject::Reference(reference) => reference.selection_text(),
+        LineSubject::References(references) => references
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" OR "),
+        LineSubject::None => unreachable!(),
+    };
+    use crate::daemon::query::{QueryRequest, SelectionUse, accept_selection, with_ranking};
     let reader = call.reader()?;
     let daemon = call.daemon;
-    crate::daemon::query::with_ranking(
+    let history = matches!(
+        given,
+        LineSubject::Query(_) | LineSubject::Reference(Reference::Query { .. })
+    )
+    .then_some(daemon);
+    let usage = if capture {
+        SelectionUse::Capture(fixed)
+    } else {
+        SelectionUse::Targets
+    };
+    let accepted = with_ranking(
         &reader,
         &daemon.warm,
         &daemon.config,
         call.invocation.allows_model_calls(),
-        |ranking_identity, near| {
-            crate::daemon::query::capture_selection(
-                &reader,
-                &crate::daemon::query::QueryRequest::new(text, call.context()?)
-                    .ranked(ranking_identity, near),
-                record_history.then_some(call),
-            )
+        |identity, near| {
+            let ask = QueryRequest::new(&text, call.context()?).ranked(identity, near);
+            accept_selection(&reader, &ask, history, usage)
         },
-    )
-}
-
-/// Whether a query's rows are archive rows rather than groups, a summary
-/// or a measurement.
-fn selects_rows(
-    call: &Call<'_>,
-    reader: &polylogue_store::Reader<'_>,
-    text: &str,
-) -> Result<bool, Failure> {
-    let ask = crate::daemon::query::QueryRequest::new(text, call.context()?);
-    crate::daemon::query::selects_rows(reader, &ask)
+    )?;
+    if accepted.references.is_none() {
+        if return_selection {
+            return Err(Failure::bad_request(
+                "pick needs archive rows with native identities",
+            ));
+        }
+        if let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any) {
+            return Err(Failure::bad_request(format!(
+                "{} needs archive rows; the selection is grouped or measured",
+                step.verb()
+            )));
+        }
+    }
+    Ok(Selection {
+        given,
+        query,
+        resolved: accepted.references,
+        retained: accepted.retained,
+    })
 }
 
 /// The resolved rows as the answer states them.

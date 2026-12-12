@@ -11,7 +11,7 @@ use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
 use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
 use polylogue_store::{
-    selection::{FixedSelection, PreparedSelection},
+    selection::{FixedSelection, PreparedSelection, ReadInput},
     writer::HistorySlot,
 };
 use query_language::cursor::OrderPosition;
@@ -413,7 +413,10 @@ impl ReadSelection<'_> {
     }
 
     fn direct_target(&self) -> Option<&ReadTarget> {
-        self.query().and_then(PreparedSelection::direct_target)
+        match self {
+            Self::Fixed(selection) => selection.direct_target(),
+            Self::Query { .. } => None,
+        }
     }
 
     fn clock(&self) -> &query_language::time::Clock {
@@ -502,28 +505,27 @@ fn prepared<T>(
         );
     }
     services.compiled(reader, operation, &reading.target, |compile| {
-        let mut query;
-        let fixed;
-        let (selection, similarity) = match reading.references.as_deref() {
+        let mut input = match reading.references.as_deref() {
             Some(references) if references.len() != 1 => {
-                fixed = reader.prepare_fixed_selection(
+                ReadInput::Address(reader.prepare_fixed_selection(
                     &reading.target,
                     references,
                     &compile.options,
                     reading.accepted_question.as_ref(),
-                )?;
-                (ReadSelection::Fixed(&fixed), None)
+                )?)
             }
-            _ => {
-                query = match reading.references.as_deref() {
-                    Some([reference @ Reference::Result { .. }]) => reader
-                        .prepare_query_selection(&reference.selection_text(), &compile.options)?,
-                    _ => reader.prepare_selection(&reading.target, &compile.options)?,
-                };
+            Some([reference @ Reference::Result { .. }]) => ReadInput::Query(Box::new(
+                reader.prepare_query_selection(&reference.selection_text(), &compile.options)?,
+            )),
+            _ => reader.prepare_read(&reading.target, &compile.options)?,
+        };
+        let (selection, similarity) = match &mut input {
+            ReadInput::Address(fixed) => (ReadSelection::Fixed(fixed), None),
+            ReadInput::Query(query) => {
                 let similarity = query.ranking(reader, Some(compile.near))?;
                 (
                     ReadSelection::Query {
-                        selection: &query,
+                        selection: query,
                         options: &compile.options,
                         ranking_identity: compile.ranking_identity.as_deref(),
                     },
@@ -565,7 +567,10 @@ fn present<T>(
     let program = selection.query().map(PreparedSelection::program);
     let question = reading.target.clone();
     let snapshot = ReadSnapshot {
-        query: format!("query:{}", selection.query_id()),
+        query: selection.direct_target().map_or_else(
+            || format!("query:{}", selection.query_id()),
+            ToString::to_string,
+        ),
         query_text: question.clone(),
         ran_at: operation.invocation().at,
         read_position: reader.read_position()?,
@@ -709,6 +714,20 @@ fn record_compiled(
     let Some(history) = history else {
         return Ok(());
     };
+    if let ReadSelection::Fixed(fixed) = compiled.selection {
+        return record_fixed(
+            reader,
+            services,
+            operation,
+            history,
+            FixedRun {
+                id: operation::new_run_id(),
+                identity: fixed.query_id(),
+            },
+            fixed.references(),
+            None,
+        );
+    }
     let (object, run) = compiled_run(reader, operation, request, reading, compiled)?;
     let outcome = QueryRunOutcome {
         run: run.id.clone(),
@@ -866,41 +885,69 @@ fn addressed_source(scope: &session::Scope) -> polylogue_model::Reference {
     }
 }
 
-/// Use the resolved source address for an individual session reading. The
-/// accepted request retains any logical scope or item the caller named.
+/// Record only the source that supplied a direct read. A completed page
+/// already proved this address at this cut and needs no query preparation.
 fn record_addressed_page(
     reader: &Reader<'_>,
     services: &impl ReadServices,
-    operation: &Arc<Context>,
-    request: &ReadRequest,
-    reading: &ResolvedRead,
-    reference: polylogue_model::Reference,
+    operation: &Context,
+    reference: Reference,
     history: Option<HistorySlot>,
 ) -> Result<(), Error> {
-    if history.is_none() {
+    let Some(history) = history else {
         return Ok(());
-    }
-    let target = reference.to_string();
-    services.compiled(reader, operation, &target, |compile| {
-        let query = reader.prepare_selection(&target, &compile.options)?;
-        let selection = ReadSelection::Query {
-            selection: &query,
-            options: &compile.options,
-            ranking_identity: compile.ranking_identity.as_deref(),
-        };
-        record_compiled(
-            reader,
-            services,
-            operation,
-            request,
-            reading,
-            &CompiledTarget {
-                selection: &selection,
-                history: None,
+    };
+    let references = vec![reference];
+    let fixed = FixedRun {
+        id: operation::new_run_id(),
+        identity: polylogue_store::selection::population_id(&references)?,
+    };
+    record_fixed(
+        reader, services, operation, history, fixed, references, None,
+    )
+}
+
+fn record_fixed(
+    reader: &Reader<'_>,
+    services: &impl ReadServices,
+    operation: &Context,
+    slot: HistorySlot,
+    fixed: FixedRun,
+    references: Vec<Reference>,
+    next: Option<ReadyCall>,
+) -> Result<(), Error> {
+    use polylogue_model::query_objects::{
+        FixedReadPopulation, QueryRun, QueryRunOutcome, RunBinding, RunOutcome,
+    };
+    let invocation = operation.invocation();
+    let run = QueryRun {
+        id: fixed.id.clone(),
+        query_id: None,
+        at: invocation.at,
+        read_position: reader.read_position()?,
+        machine: invocation.machine.clone(),
+        authorship: invocation.authorship.clone(),
+        binding: RunBinding::FixedRead {
+            population: FixedReadPopulation {
+                identity: fixed.identity,
+                references,
             },
-            history,
-        )
-    })
+        },
+    };
+    let outcome = QueryRunOutcome {
+        run: fixed.id,
+        binding_hash: run.binding_hash().map_err(Error::internal)?,
+        run_hash: run.record_hash().map_err(Error::internal)?,
+        at: services.requests().now(),
+        outcome: RunOutcome::Ok,
+        count: None,
+        exact: false,
+        next,
+    };
+    reader.scope_token().check()?;
+    slot.record(None, run, outcome)?;
+    reader.scope_token().check()?;
+    Ok(())
 }
 
 /// A reading's seed is its target's, so a sampled or shuffled reading
@@ -1106,17 +1153,13 @@ pub fn page(
                 session::with_snapshot(reader, request, operation, scope, |request, scope| {
                     session::page(reader, services, request, operation, scope)
                 })?;
-            record_addressed_page(
-                reader, services, operation, request, &reading, addressed, history,
-            )?;
+            record_addressed_page(reader, services, operation, addressed, history)?;
             (page, seen)
         }
         Route::Links(scope) => {
             let addressed = addressed_source(&scope);
             let page = links::page(reader, services, request, operation, scope)?;
-            record_addressed_page(
-                reader, services, operation, request, &reading, addressed, history,
-            )?;
+            record_addressed_page(reader, services, operation, addressed, history)?;
             (page, vec![])
         }
         Route::Trace | Route::Object(_) | Route::Rows => {
@@ -1178,35 +1221,15 @@ pub fn page(
                             (history, &request.fixed_run, compiled.selection)
                             && let Some(next) = &page.document.footer.next
                         {
-                            let invocation = operation.invocation();
-                            let run = polylogue_model::query_objects::QueryRun {
-                                id: fixed_run.id.clone(),
-                                query_id: None,
-                                at: invocation.at,
-                                read_position: reader.read_position()?,
-                                machine: invocation.machine.clone(),
-                                authorship: invocation.authorship.clone(),
-                                binding: polylogue_model::query_objects::RunBinding::FixedRead {
-                                    population:
-                                        polylogue_model::query_objects::FixedReadPopulation {
-                                            identity: fixed.query_id(),
-                                            references: fixed.references(),
-                                        },
-                                },
-                            };
-                            let outcome = polylogue_model::query_objects::QueryRunOutcome {
-                                run: fixed_run.id.clone(),
-                                binding_hash: run.binding_hash().map_err(Error::internal)?,
-                                run_hash: run.record_hash().map_err(Error::internal)?,
-                                at: services.requests().now(),
-                                outcome: polylogue_model::query_objects::RunOutcome::Ok,
-                                count: None,
-                                exact: false,
-                                next: Some(next.clone()),
-                            };
-                            reader.scope_token().check()?;
-                            slot.record(None, run, outcome)?;
-                            reader.scope_token().check()?;
+                            record_fixed(
+                                reader,
+                                services,
+                                operation,
+                                slot,
+                                fixed_run.clone(),
+                                fixed.references(),
+                                Some(next.clone()),
+                            )?;
                         }
                         Ok((page, vec![]))
                     }

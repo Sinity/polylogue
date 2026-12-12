@@ -99,25 +99,6 @@ fn invalid(message: &str) -> Failure {
     Failure::from(Error::new(ErrorKind::InvalidQuery, message, 0))
 }
 
-/// The read positions a cursor records: the index instance, the index file and
-/// the counters the read saw.
-pub(crate) fn read_positions(
-    position: &ReadPosition,
-    index_file: (u64, u64),
-) -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("index_instance".into(), position.index_instance.clone()),
-        (
-            "index_file".into(),
-            format!("{}:{}", index_file.0, index_file.1),
-        ),
-        ("index".into(), position.index.to_string()),
-        ("inputs".into(), position.inputs.to_string()),
-        ("authored".into(), position.authored.to_string()),
-        ("queries".into(), position.queries.to_string()),
-    ])
-}
-
 /// Whether the recorded read positions are still reachable from the current
 /// ones: same index instance and index file, counters not ahead.
 pub(crate) fn read_positions_unchanged<C>(
@@ -255,20 +236,30 @@ pub(super) fn context(
     seed: u64,
     why: bool,
 ) -> Result<CursorContext, Failure> {
-    let versions = BTreeMap::from([
-        ("compiler".into(), COMPILER_VERSION.into()),
-        ("binding".into(), binding(options, why)?),
-        ("definitions".into(), definitions(program)?),
+    let context = polylogue_store::query::continuation::context(
+        query_id,
+        position,
+        index_file,
+        program,
+        seed,
+        Default::default(),
+    )?;
+    listing_context(context, options, program, why)
+}
+
+/// A listing seals its binding and concrete definitions in addition to the
+/// shared positions, clock, seed and time witnesses of the preparation.
+pub(super) fn listing_context(
+    mut context: CursorContext,
+    options: &Options,
+    program: &Program,
+    why: bool,
+) -> Result<CursorContext, Failure> {
+    context.versions.extend([
+        ("compiler".to_owned(), COMPILER_VERSION.to_owned()),
+        ("binding".to_owned(), binding(options, why)?),
+        ("definitions".to_owned(), definitions(program)?),
     ]);
-    let mut context = CursorContext {
-        query: query_id,
-        clock: options.clock.clone(),
-        resolved_times: program.resolved_times.clone(),
-        random_seed: seed,
-        read_positions: read_positions(position, index_file),
-        versions,
-    };
-    polylogue_store::query::continuation::compact_resolved_times(&mut context)?;
     Ok(context)
 }
 

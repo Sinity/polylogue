@@ -2,6 +2,37 @@
 use crate::StoreError;
 use query_language::{cursor::CursorContext, time::ResolvedTime};
 
+/// The supplying positions are common to query listings and reading.
+pub fn context(
+    query: query_language::identity::QueryId,
+    position: &polylogue_model::ReadPosition,
+    index_file: (u64, u64),
+    program: &super::Program,
+    random_seed: u64,
+    versions: std::collections::BTreeMap<String, String>,
+) -> crate::Result<CursorContext> {
+    let mut context = CursorContext {
+        query,
+        clock: program.clock.clone(),
+        random_seed,
+        resolved_times: program.resolved_times.clone(),
+        read_positions: std::collections::BTreeMap::from([
+            ("index_instance".into(), position.index_instance.clone()),
+            (
+                "index_file".into(),
+                format!("{}:{}", index_file.0, index_file.1),
+            ),
+            ("index".into(), position.index.to_string()),
+            ("inputs".into(), position.inputs.to_string()),
+            ("authored".into(), position.authored.to_string()),
+            ("queries".into(), position.queries.to_string()),
+        ]),
+        versions,
+    };
+    compact_resolved_times(&mut context)?;
+    Ok(context)
+}
+
 /// The full resolution vector belongs to the execution record. A continuation
 /// commits to it and recomputes it from the saved query and signed clock.
 pub fn resolved_times_digest(times: &[ResolvedTime]) -> Result<String, StoreError> {

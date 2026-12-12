@@ -12,7 +12,11 @@ use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
 fn save_rows(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
-    let (retained, references) = capture_selection(reader, &ask, None)?;
+    let Accepted {
+        retained,
+        references,
+    } = accept_selection(reader, &ask, None, SelectionUse::Capture(None))?;
+    let retained = retained.unwrap();
     save_selected(
         reader,
         ask.text,
@@ -95,12 +99,16 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
     ask.fields = &fields;
     let listed = run_q(&archive, ask.clone()).unwrap();
     assert_eq!(listed["rows"], json!([{ "id": FIRST }]));
-    let (retained, references) = {
+    let Accepted {
+        retained,
+        references,
+    } = {
         let pool = archive.reads().unwrap();
         let reader = pool.reader().unwrap();
-        capture_selection(&reader, &ask, None).unwrap()
+        accept_selection(&reader, &ask, None, SelectionUse::Capture(None)).unwrap()
     };
-    assert!(retained.relation.is_none());
+    let mut retained = retained.unwrap();
+    assert_eq!(retained.current_fields.as_deref(), Some(fields.as_slice()));
     assert_eq!(
         references
             .as_ref()
@@ -111,6 +119,18 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
         [format!("session:{FIRST}")]
     );
 
+    // Hydration owns only the accepted projection, even when the definition
+    // can no longer be rerun under this compiler or the old prefix is ambiguous.
+    retained
+        .binding
+        .replay
+        .context
+        .versions
+        .insert("catalog".into(), "past-catalog".into());
+    assert!(matches!(
+        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        Err(polylogue_query::QueryError::StaleCursor { .. })
+    ));
     write(&mut archive, SECOND);
     assert_eq!(
         run_q(&archive, ask.clone()).unwrap_err().code(),
@@ -139,7 +159,11 @@ fn accepted_derived_rows_do_not_require_a_rerunnable_query() {
     let mut ask = ask(text);
     ask.ranking_identity = Some("historical-ranking-owner".into());
     let displayed = run(&reader, ask.clone()).unwrap();
-    let (mut retained, references) = capture_selection(&reader, &ask, None).unwrap();
+    let Accepted {
+        retained,
+        references,
+    } = accept_selection(&reader, &ask, None, SelectionUse::Capture(None)).unwrap();
+    let mut retained = retained.unwrap();
     retained
         .binding
         .replay
@@ -694,4 +718,35 @@ fn hidden_logical_root_still_counts_in_a_measurement() {
     );
     let usage = q(&w, "sessions where cwd:/w/c | measure usage");
     assert_eq!(usage["data"]["known_response_messages"], 5);
+}
+
+#[test]
+fn accepted_rank_and_attached_hits_survive_native_hydration() {
+    let archive = morrow();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let text = "sessions where chrono with messages(id, role)[last:1]";
+    let listed = run(&reader, ask(text)).unwrap();
+    let first = &listed["rows"][0];
+    assert!(first["rank"].is_number(), "{listed}");
+    assert!(!first["snippet"].is_null(), "{listed}");
+    assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+    let saved = save_rows(&reader, ask(text)).unwrap();
+    assert_eq!(saved["rows"], listed["rows"]);
+    drop(reader);
+    drop(pool);
+    archive.keep_result("ranked-attached", text, &saved.to_string());
+    let kept = q(&archive, "result:ranked-attached");
+    assert_eq!(kept["rows"], listed["rows"]);
+}
+
+#[test]
+fn browser_requires_one_occurrence_even_for_the_same_message() {
+    let archive = morrow();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let message = polylogue_model::Reference::parse("message:claude-code:repeated").unwrap();
+    let session = polylogue_model::Reference::parse("session:claude-code:example").unwrap();
+    let refused = check_browser_target(&reader, &[message.clone(), message], &session).unwrap_err();
+    assert_eq!(refused.code(), "conflict");
 }

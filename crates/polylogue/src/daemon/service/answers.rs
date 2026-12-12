@@ -8,7 +8,6 @@ use polylogue_model::{Cause, Code};
 use polylogue_reading::operation::{Context, Invocation};
 use polylogue_store::{StoreError, archive::writer::Committed, user_writes};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -600,20 +599,8 @@ pub(crate) fn shutting_down() -> Failure {
     Failure::shutting_down("the daemon has stopped accepting requests")
 }
 
-/// Resolve bulk targets through the same pinned selection and acknowledged
-/// execution lifecycle used by reads. The returned references keep the rows' own grain.
-pub(crate) fn query_targets(
-    d: &Daemon,
-    reader: &polylogue_store::Reader<'_>,
-    query: &str,
-    invocation: &polylogue_reading::operation::Invocation,
-) -> Result<ResolvedTargets, Failure> {
-    resolve_targets(d, reader, query, invocation, None)
-}
-
-/// A browser selection additionally requires one stored row in its supplied
-/// conversation. The selection must resolve to exactly one message, and that
-/// message's recorded session membership must be exactly the supplied session.
+/// Resolve in the same operation as a line, with the browser's stricter
+/// requirement of one message in one recorded conversation.
 pub(crate) fn query_targets_in(
     d: &Daemon,
     reader: &polylogue_store::Reader<'_>,
@@ -621,175 +608,19 @@ pub(crate) fn query_targets_in(
     invocation: &polylogue_reading::operation::Invocation,
     container: Option<&polylogue_model::Reference>,
 ) -> Result<Vec<polylogue_model::Reference>, Failure> {
-    resolve_targets(d, reader, query, invocation, container).map(|(targets, _)| targets)
-}
-
-type ResolvedTargets = (
-    Vec<polylogue_model::Reference>,
-    Option<Box<polylogue_model::user::LineSelection>>,
-);
-
-fn resolve_targets(
-    d: &Daemon,
-    reader: &polylogue_store::Reader<'_>,
-    query: &str,
-    invocation: &polylogue_reading::operation::Invocation,
-    container: Option<&polylogue_model::Reference>,
-) -> Result<ResolvedTargets, Failure> {
-    use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
-    crate::daemon::query::with_ranking(
+    use crate::daemon::query::{QueryRequest, SelectionUse, accept_selection, with_ranking};
+    with_ranking(
         reader,
         &d.warm,
         &d.config,
         invocation.allows_model_calls(),
-        |ranking_identity, near| {
-            let operation = d.resolve_operation_context(invocation.clone())?;
-            let ask = crate::daemon::query::QueryRequest::new(query, Arc::clone(&operation))
-                .ranked(ranking_identity.clone(), near);
-            let options = crate::daemon::query::execution_options(
-                reader,
-                &ask,
-                uuid::Uuid::new_v4().as_u128() as u64,
-            )?;
-            let selection = reader.prepare_query_selection(query, &options)?;
-            if selection.program().shape != polylogue_query::Shape::Rows {
-                return Err(Failure::bad_request(
-                    "annotations require identifiable rows, not a grouped or aggregate population",
-                ));
-            }
-            let object = selection.query_object()?;
-            let query_options = polylogue_store::query::execute::options_snapshot(
-                &options,
-                false,
-                ranking_identity,
-            )?;
-            let accepted = operation
-                .invocation()
-                .accepted_request()
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(Failure::internal)?;
-            let mut binding = selection.execution_binding(
-                query_options,
-                ExecutionPresentation::Query,
-                accepted,
-            )?;
-            binding
-                .replay
-                .context
-                .versions
-                .extend(operation.cursor_versions());
-            let run = QueryRun {
-                id: polylogue_reading::operation::new_run_id(),
-                query_id: Some(selection.query_id()),
-                at: operation.invocation().at,
-                read_position: reader.read_position()?,
-                machine: operation.invocation().machine.clone(),
-                authorship: operation.invocation().authorship.clone(),
-                binding: RunBinding::Original {
-                    execution: Box::new(binding),
-                },
-            };
-            let hash = run.binding_hash().map_err(Failure::internal)?;
-            let writes = &d.writer();
-            operation.invocation().check_parent_lifetime()?;
-            writes.archive().begin_query_run(
-                Some(object),
-                run.clone(),
-                operation.invocation().parent_lifetime(),
-            )?;
-            polylogue_reading::execution::finish(
-                writes,
-                &run,
-                hash,
-                || d.config.requests.now(),
-                (|| {
-                    if !selection.program().incomplete.is_empty() {
-                        return Err(Failure::not_yet_available(
-                            "the query population is incomplete; no annotation was written",
-                        ));
-                    }
-                    let mut row_count = 0_u64;
-                    let mut targets = Vec::new();
-                    let mut seen = HashSet::new();
-                    reader.visit_selection::<Failure>(&selection, polylogue_store::read::VisitFrom::First, Some(near), |row| {
-                        row_count = row_count
-                            .checked_add(1)
-                            .ok_or_else(|| Failure::internal("selected row count exceeds u64"))?;
-                        let reference = row
-                            .target
-                            .as_ref()
-                            .map(polylogue_model::read::ReadTarget::reference)
-                            .ok_or_else(|| {
-                                Failure::not_yet_available(
-                                    "the selected row has no source reference",
-                                )
-                            })?;
-                        if seen.insert(reference.clone()) {
-                            targets.push(reference);
-                        }
-                        Ok(std::ops::ControlFlow::Continue(()))
-                    })?;
-                    if let Some(polylogue_model::Reference::Session(expected)) = container {
-                        let Some(polylogue_model::Reference::Message(message)) = targets.first()
-                        else {
-                            return Err(Failure::conflict(match targets.first() {
-                                None => "the supplied message is missing, ambiguous or belongs to another conversation; capture the conversation and retry".to_string(),
-                                Some(first) => format!(
-                                    "the supplied source is not a recorded message; the query selected {row_count} rows, first {first}"
-                                ),
-                            }));
-                        };
-                        let mut memberships = 0_u8;
-                        let mut matches = false;
-                        reader.visit_message_sessions(message, |session| {
-                            memberships += 1;
-                            matches = &session == expected;
-                            Ok(if memberships == 2 {
-                                std::ops::ControlFlow::Break(())
-                            } else {
-                                std::ops::ControlFlow::Continue(())
-                            })
-                        })?;
-                        if memberships != 1 || !matches {
-                            return Err(Failure::conflict(
-                                "the message has missing, ambiguous or mismatching recorded conversation membership",
-                            ));
-                        }
-                    }
-                    if container.is_some() && row_count != 1 {
-                        return Err(Failure::conflict(
-                            "the supplied message is missing or ambiguous; capture the conversation and retry",
-                        ));
-                    }
-                    let count = u64::try_from(targets.len())
-                        .map_err(|_| Failure::internal("selected row count exceeds u64"))?;
-                    Ok(polylogue_reading::execution::InvocationResult {
-                        value: targets,
-                        count: Some(count),
-                        exact: selection.program().incomplete.is_empty(),
-                        next: None,
-                    })
-                })().map_err(|failure: Failure| polylogue_reading::Error::Operation(failure.error)),
-            )
-            .map(|completed| {
-                let targets = completed.value;
-                let retained = if targets.is_empty() {
-                    let RunBinding::Original { execution } = run.binding else {
-                        unreachable!("target resolution recorded its original execution");
-                    };
-                    Some(Box::new(polylogue_model::user::LineSelection {
-                        run: Some(run.id),
-                        binding: *execution,
-                        relation: None,
-                        matches: None,
-                    }))
-                } else {
-                    None
-                };
-                (targets, retained)
-            })
-            .map_err(Failure::from)
+        |identity, near| {
+            let ask = QueryRequest::new(query, d.resolve_operation_context(invocation.clone())?)
+                .ranked(identity, near);
+            let usage = container.map_or(SelectionUse::Targets, SelectionUse::Browser);
+            accept_selection(reader, &ask, Some(d), usage)?
+                .references
+                .ok_or_else(|| Failure::bad_request("annotations require identifiable rows"))
         },
     )
 }

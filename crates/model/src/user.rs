@@ -32,15 +32,18 @@ impl RequestMetadata {
     }
 }
 
-/// Accepted inputs for Save. Native keyed rows are hydrated at the step;
-/// derived relations and match rows retain their resolved values.
+/// Accepted inputs for the line. Each occurrence keeps its evidence at the
+/// same ordinal as its reference. Only the declared native paths may refresh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LineSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<crate::RunId>,
     pub binding: crate::query_objects::ExecutionBinding,
+    /// The output description and fixed cells, including empty schemas.
     pub relation: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_fields: Option<Vec<String>>,
     pub matches: Option<serde_json::Value>,
 }
 

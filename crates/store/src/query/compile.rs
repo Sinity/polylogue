@@ -40,6 +40,7 @@ mod conditions;
 pub(crate) mod custom_fields;
 mod expression;
 mod program;
+pub(crate) use program::native_projection;
 mod ranking;
 mod relations;
 mod saved;
@@ -143,6 +144,10 @@ pub struct Program {
     pub column_slots: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     output_schema: query_language::catalog::OutputSchema,
+    /// Paths of current native cells at the answer boundary. Rank and hit
+    /// evidence belong to the occurrence, as do all projected relation cells.
+    #[serde(skip)]
+    pub current_fields: Option<Vec<String>>,
     /// A relevance score is available, even when another key orders the rows.
     pub ranked: bool,
     /// Relevance participates in the ordering used to select or page rows.
@@ -503,6 +508,7 @@ pub(crate) struct Compiler<'a> {
     annotation_cutoffs: Vec<i64>,
     /// Fields shown beside each row because a condition or sort named them.
     shown: Vec<RowColumn>,
+    current_fields: Option<Vec<String>>,
     aliases: usize,
     /// The `similar:` text a statement of this query scores against,
     /// which execution embeds before reading.
@@ -534,6 +540,7 @@ impl<'a> Compiler<'a> {
             id_checks: vec![],
             annotation_cutoffs: vec![],
             shown: vec![],
+            current_fields: None,
             aliases: 0,
             similar_text: None,
             definitions: vec![],
@@ -659,6 +666,7 @@ impl<'a> Compiler<'a> {
                 .collect(),
             column_slots,
             output_schema,
+            current_fields: self.current_fields,
             ranked: relation.ranked,
             order_uses_rank: relation.order_uses_rank,
             snippet_terms: self.snippet_terms,

@@ -454,7 +454,7 @@ fn unit_rows(
 }
 
 /// The top-level `exists` and `seq` conditions, which `| matches` reads.
-fn match_patterns(condition: &Condition) -> Vec<&Condition> {
+pub(crate) fn match_patterns(condition: &Condition) -> Vec<&Condition> {
     top_level_refs(condition)
         .into_iter()
         .filter(|condition| {

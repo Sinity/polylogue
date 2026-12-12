@@ -248,7 +248,7 @@ pub(crate) fn page(
     {
         request.fixed_run = Some(polylogue_reading::FixedRun {
             id: polylogue_reading::operation::new_run_id(),
-            identity: polylogue_query::plan::reference_union_id(references).map_err(Error::from)?,
+            identity: polylogue_store::selection::population_id(references)?,
         });
     }
     polylogue_reading::resolve_start(&reader, &context, &mut request)

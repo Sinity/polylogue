@@ -253,7 +253,7 @@ A facet count is `group by F | count` over the same filtered population as the r
 
 ## Acting on rows
 
-Verbs after the selection act on the rows it resolved, once, in order: reading, briefing, notes, tags, judgments, saving and acts on live sessions ([interfaces.md](interfaces.md#verbs), [interfaces.md](interfaces.md#steps)). A write over several rows of a query needs `--all`, writes one annotation per row in one request, and reports the committed count with `query:<hash>` and its undo line; a reviewed population is named with `in:result:<id>`. There is no export verb, because writing out is `read --to`, and no delete verb, because Polylogue has no deletion.
+A list of references keeps its order and repetitions. A query uses its own ordering and membership rules. A range opened as an address is one source, while a query over the range can select multiple messages. Verbs after the selection act on its resolved rows in order, including reading, briefing, notes, tags, judgments, saving and acts on live sessions ([interfaces.md](interfaces.md#verbs), [interfaces.md](interfaces.md#steps)). A write over several rows of a query needs `--all`, writes one annotation per row in one request, and reports the committed count with `query:<hash>` and its undo line; a reviewed population is named with `in:result:<id>`. There is no export verb, because writing out is `read --to`, and no delete verb, because Polylogue has no deletion.
 
 ## Read-only SQL
 

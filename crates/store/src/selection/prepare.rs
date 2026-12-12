@@ -93,10 +93,16 @@ pub(crate) fn prepare_query_plan_on(
         // and private reading marks with this invocation's execution options.
         return Ok(polylogue_query::plan::rerun(&object)?);
     }
-    let bindings = named_definitions(original, authored, text, &supplied.origins, provisional)?;
+    let (parsed, bindings) =
+        named_definitions(original, authored, text, &supplied.origins, provisional)?;
     // `self` stays in the query: the compiler binds it to the calling
     // session of each execution, so a saved query follows whoever runs it.
-    Ok(polylogue_query::plan::prepare(text, &bindings, |_| Ok(()))?)
+    Ok(polylogue_query::plan::prepare_parsed(
+        text,
+        parsed,
+        &bindings,
+        |_| Ok(()),
+    )?)
 }
 
 /// The definitions a query names, and only those: its saved names with
@@ -110,7 +116,7 @@ pub(crate) fn named_definitions(
     text: &str,
     origins: &[String],
     provisional: Option<&ProvisionalQueries>,
-) -> Result<Bindings, StoreError> {
+) -> crate::Result<(polylogue_query::ast::Query, Bindings)> {
     let mut bindings = Bindings {
         origins: origins.to_vec(),
         ..Default::default()
@@ -129,10 +135,7 @@ pub(crate) fn named_definitions(
                     .iter()
                     .map(String::as_str),
             )?;
-            match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
-                Ok(parsed) => parsed,
-                Err(_) => return Ok(bindings),
-            }
+            polylogue_query::parse::with_catalog(text, &bindings.catalog())?
         }
     };
     let names: BTreeSet<String> = polylogue_query::plan::referenced_saved_names(&parsed)
@@ -235,7 +238,7 @@ pub(crate) fn named_definitions(
     }
     (bindings.saved_results, bindings.saved_result_names) =
         named_saved_result_bindings(authored, saved_results.iter().map(String::as_str))?;
-    Ok(bindings)
+    Ok((parsed, bindings))
 }
 
 /// Merge definitions, keeping the ones already bound.

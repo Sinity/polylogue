@@ -26,6 +26,36 @@ pub enum QueryPopulation {
 }
 
 impl Program {
+    /// A composable membership subquery. Bind this program's parameters and
+    /// execute in its selection context. A ranked window keeps the ranking
+    /// that chose its members even if the consumer does not need their order.
+    pub fn population_sql(&self, population: QueryPopulation) -> crate::Result<String> {
+        Ok(match population {
+            QueryPopulation::Answer => self.statements.members(self.counts_near),
+            QueryPopulation::MeasureSelection => format!(
+                "SELECT _pk FROM ({})",
+                self.measure
+                    .as_ref()
+                    .ok_or_else(|| StoreError::selection(
+                        polylogue_model::Code::BadRequest,
+                        "query has no measure selection"
+                    ))?
+                    .selection_sql
+            ),
+            QueryPopulation::MeasurePopulation => self
+                .measure
+                .as_ref()
+                .ok_or_else(|| {
+                    StoreError::selection(
+                        polylogue_model::Code::BadRequest,
+                        "query has no measure population",
+                    )
+                })?
+                .population_sql
+                .clone(),
+        })
+    }
+
     /// Resolve semantic ranking once, with the same notes for listings and parses.
     pub fn ranking(
         &mut self,
@@ -887,56 +917,53 @@ impl Reader<'_> {
         })?;
         Ok(rows)
     }
-    /// Current columns of the accepted native population, in its original order.
-    /// The keyed projection has no selection predicate to evaluate again.
-    pub fn query_fixed_rows(
+    /// Visit the current native cells of accepted occurrences in order. Bind
+    /// each exact identity into the projection itself, never a list of keys.
+    pub fn visit_current_rows<E: From<StoreError>>(
         &self,
-        program: &Program,
+        unit: polylogue_query::ast::Unit,
+        paths: &[String],
+        columns: &[super::Column],
+        options: &super::Options,
         references: &[polylogue_model::Reference],
-    ) -> Result<Vec<Value>, StoreError> {
-        self.check()?;
-        let hydrate = program
-            .statements
-            .hydrate(program.params.len())
-            .ok_or_else(|| {
-                StoreError::selection(
-                    polylogue_model::Code::Internal,
-                    "a derived relation cannot hydrate native rows",
-                )
-            })?;
-        let mut keys = Vec::with_capacity(references.len());
-        for reference in references {
-            let mut params = Vec::new();
-            let sql = super::references::membership(program.unit, reference, &mut |value| {
-                params.push(SqlValue::Text(value));
-                format!("?{}", params.len())
-            })
-            .ok_or_else(|| {
-                StoreError::selection(
-                    polylogue_model::Code::BadRequest,
-                    "reference has no identity in the saved result's unit",
-                )
-            })?;
-            let rows = self.query(&format!("SELECT pk AS _pk FROM ({sql})"), &params)?;
-            let [key] = rows.as_slice() else {
-                return Err(StoreError::selection(
-                    polylogue_model::Code::Conflict,
-                    "a saved result's reference no longer names one row",
-                ));
-            };
-            keys.push(key.clone());
-        }
-        let mut rows = Vec::new();
-        match self.with_clock(&program.clock, || {
-            self.visit_hydrated(program, &hydrate, keys, &mut |row| {
-                rows.push(row);
-                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
-            })
-        }) {
-            Ok(()) | Err(StreamError::Stop) => {}
-            Err(StreamError::Selection(error) | StreamError::Consumer(error)) => return Err(error),
-        }
-        Ok(rows)
+        mut visit: impl FnMut(usize, Value, Vec<Value>) -> Result<std::ops::ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        let scope = self.scope_token();
+        scope.check()?;
+        let (projection, params) = super::compile::native_projection(unit, paths, columns, options)
+            .map_err(StoreError::from)?;
+        let mut values = values(&params);
+        self.with_clock(&options.clock, || {
+            for (ordinal, reference) in references.iter().enumerate() {
+                self.check()?;
+                scope.check()?;
+                values.truncate(params.len());
+                let member = super::references::membership(unit, reference, &mut |value| {
+                    values.push(SqlValue::Text(value));
+                    format!("?{}", values.len())
+                }).ok_or_else(|| StoreError::selection(polylogue_model::Code::BadRequest,
+                    "reference has no identity in the saved result's unit"))?;
+                let sql = format!("SELECT found.* FROM ({member}) selected CROSS JOIN ({projection}) found ON found._pk=selected.pk LIMIT 2");
+                let mut rows = self.query(&sql, &values)?;
+                if rows.len() != 1 {
+                    return Err(E::from(StoreError::selection(polylogue_model::Code::Conflict,
+                        "a saved result's reference no longer names one row")));
+                }
+                let mut row = rows.remove(0);
+                let key = (0..super::units::spec(unit).identity.len())
+                    .map(|index| row[format!("_identity{index}")].take()).collect();
+                let mut output = serde_json::Map::new();
+                for column in columns.iter().take(paths.len()) {
+                    let mut value = row[&column.name].take();
+                    shape_value(column.kind, options.clock.day.zone(), &mut value)?;
+                    output.insert(column.name.clone(), value);
+                }
+                if visit(ordinal, Value::Object(output), key)?.is_break() {
+                    break;
+                }
+            }
+            scope.check().map_err(E::from)
+        })
     }
 
     pub fn query_keys(
@@ -945,31 +972,7 @@ impl Reader<'_> {
         population: QueryPopulation,
     ) -> Result<Vec<i64>, StoreError> {
         self.validate_selection(program)?;
-        let sql = match population {
-            QueryPopulation::Answer => program.statements.members(program.counts_near),
-            QueryPopulation::MeasureSelection => format!(
-                "SELECT _pk FROM ({})",
-                program
-                    .measure
-                    .as_ref()
-                    .ok_or_else(|| StoreError::selection(
-                        polylogue_model::Code::BadRequest,
-                        "query has no measure selection"
-                    ))?
-                    .selection_sql
-            ),
-            QueryPopulation::MeasurePopulation => program
-                .measure
-                .as_ref()
-                .ok_or_else(|| {
-                    StoreError::selection(
-                        polylogue_model::Code::BadRequest,
-                        "query has no measure population",
-                    )
-                })?
-                .population_sql
-                .clone(),
-        };
+        let sql = program.population_sql(population)?;
         let mut keys = Vec::new();
         self.with_clock(&program.clock, || {
             self.query_each(&sql, &values(&program.params), |row| {
@@ -981,6 +984,22 @@ impl Reader<'_> {
         })?;
         Ok(keys)
     }
+}
+
+impl Program {
+    pub(crate) fn needs_enrichment(&self) -> bool {
+        self.shape == super::Shape::Rows
+            && (!self.snippet_terms.is_empty() || !self.attach.is_empty())
+    }
+}
+
+/// Attach the evidence of this page while its raw hit and parent keys exist.
+pub fn enrich(reader: &Reader<'_>, program: &Program, rows: &mut [Value]) -> crate::Result<()> {
+    if program.needs_enrichment() {
+        snippets(reader, program, rows)?;
+        attach(reader, program, rows)?;
+    }
+    Ok(())
 }
 
 /// One snippet per row when the query has positive text terms, ranked or
@@ -1291,7 +1310,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 /// Rows read per statement while a key-first answer streams.
-const HYDRATE_BATCH: usize = 256;
+pub(crate) const HYDRATE_BATCH: usize = 256;
 
 fn flow<E>(visited: Result<std::ops::ControlFlow<()>, E>) -> Result<(), StreamError<E>> {
     match visited {

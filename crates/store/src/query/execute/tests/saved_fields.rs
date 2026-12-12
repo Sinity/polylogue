@@ -1451,7 +1451,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let selected = reader
-        .prepare_selection(&format!("run:{}", expected.id), &current)
+        .prepare_query_selection(&format!("run:{}", expected.id), &current)
         .unwrap();
     assert_eq!(selected.query_id(), object.id);
     let mut rerun = reader.query_rows(selected.program()).unwrap();

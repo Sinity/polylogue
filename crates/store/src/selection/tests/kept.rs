@@ -4,7 +4,7 @@ use serde_json::json;
 fn answer(f: &WriterArchive, text: &str) -> Vec<Value> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let prepared = reader.prepare_selection(text, &options()).unwrap();
+    let prepared = reader.prepare_query_selection(text, &options()).unwrap();
     all_rows(&reader, &prepared)
         .into_iter()
         .map(|row| row.values)
@@ -18,7 +18,7 @@ fn kept_stages_use_captured_values_after_rows_change() {
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
         let prepared = reader
-            .prepare_selection("sessions | fields id, last_active", &options())
+            .prepare_query_selection("sessions | fields id, last_active", &options())
             .unwrap();
         let program = prepared.program();
         let mut rows = reader.query_rows(program).unwrap();
@@ -87,11 +87,11 @@ fn kept_stages_use_captured_values_after_rows_change() {
     let reader = pool.reader().unwrap();
     assert!(
         reader
-            .prepare_selection("result:snapshot | fields origin", &options())
+            .prepare_query_selection("result:snapshot | fields origin", &options())
             .is_err()
     );
     let prepared = reader
-        .prepare_selection("result:snapshot", &options())
+        .prepare_query_selection("result:snapshot", &options())
         .unwrap();
     reader
         .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
@@ -117,7 +117,7 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader
-        .prepare_selection("result:duplicates", &options())
+        .prepare_query_selection("result:duplicates", &options())
         .unwrap();
     let mut identities = vec![];
     let mut after = None;
@@ -173,7 +173,7 @@ fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
     let reader = pool.reader().unwrap();
     assert_eq!(
         reader
-            .prepare_selection("result:groups", &options())
+            .prepare_query_selection("result:groups", &options())
             .unwrap()
             .program()
             .shape,
@@ -230,7 +230,7 @@ fn same_name_text_casts_keep_their_matching_policy() {
         let body = {
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
-            let prepared = reader.prepare_selection(text, &options()).unwrap();
+            let prepared = reader.prepare_query_selection(text, &options()).unwrap();
             let schema = prepared.plan().output_schema().unwrap();
             assert_eq!(schema.fields[0].kind, id_kind);
             assert_eq!(schema.fields[1].kind, path_kind);
@@ -321,7 +321,7 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader
-        .prepare_selection("result:large", &options())
+        .prepare_query_selection("result:large", &options())
         .unwrap();
     let every = all_rows(&reader, &prepared);
     assert_eq!(every.len(), 3000);

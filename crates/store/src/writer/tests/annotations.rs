@@ -39,7 +39,7 @@ fn restore(archive: &TestArchive, fact: AnnotationFact) {
 fn selected(reader: &crate::Reader<'_>, text: &str) -> Vec<String> {
     let options =
         crate::fixture::options::query_options("2026-10-29T12:00:00Z", "UTC", 4, &["codex"]);
-    let selection = reader.prepare_selection(text, &options).unwrap();
+    let selection = reader.prepare_query_selection(text, &options).unwrap();
     let program = selection.program();
     let mut ids: Vec<_> = reader
         .query_rows(program)

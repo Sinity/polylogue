@@ -9,7 +9,7 @@ impl PreparedSelection<'_> {
     /// rendered headers stay tied to their original read.
     pub fn execution_binding(
         &self,
-        mut query_options: QueryExecutionOptions,
+        query_options: QueryExecutionOptions,
         presentation: ExecutionPresentation,
         accepted_request: Option<Value>,
     ) -> Result<ExecutionBinding, StoreError> {
@@ -23,20 +23,12 @@ impl PreparedSelection<'_> {
                 "execution options differ from the prepared selection",
             ));
         }
-        let references = self.direct.as_ref().map(|target| vec![target.reference()]);
-        if query_options.references.is_some() && query_options.references != references {
+        if query_options.references.is_some() {
             return Err(StoreError::selection(
                 polylogue_model::Code::Conflict,
-                "direct presentation differs from the accepted selection",
+                "a query execution cannot supply fixed references",
             ));
         }
-        if self.direct.is_some() && matches!(presentation, ExecutionPresentation::Query) {
-            return Err(StoreError::selection(
-                polylogue_model::Code::Conflict,
-                "query execution requires query rows, not direct read presentation",
-            ));
-        }
-        query_options.references = references;
         let binding = bind_execution(
             &self.plan,
             &self.program,

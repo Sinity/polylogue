@@ -1657,3 +1657,42 @@ fn run_references_refuse_row_verbs_and_offer_the_recorded_run_reading() {
     assert_eq!(count(&d, "annotations"), 0);
     assert_eq!(count(&d, "results"), 0);
 }
+
+#[test]
+fn saved_occurrences_keep_repetitions_while_the_named_question_is_a_union() {
+    let d = two_sessions();
+    let request = json!({
+        "references":["session:claude-code:s2", "session:claude-code:s1", "session:claude-code:s2"],
+        "steps":[{"verb":"save","name":"ordered-input"}]
+    });
+    let reports = steps(&d, "save-ordered-input", request);
+    let kept = saved_result(&d, &reports[0]);
+    let ids = |answer: &Value| {
+        answer["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&kept),
+        ["claude-code:s2", "claude-code:s1", "claude-code:s2"]
+    );
+    assert_eq!(
+        ids(&listing_value(&d, "query:ordered-input | sort by id")),
+        ["claude-code:s1", "claude-code:s2"]
+    );
+    let result = reports[0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+        .as_str()
+        .unwrap();
+    let refused = refusal(line(
+        &d,
+        "duplicates-need-all",
+        json!({
+            "selection":format!(r#"{result} | where id = "claude-code:s2""#),
+            "steps":[{"verb":"tag","name":"duplicate"}]
+        }),
+    ));
+    assert_eq!(refused.code.as_deref(), Some("needs_all"));
+}

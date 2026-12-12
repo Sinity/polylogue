@@ -136,6 +136,7 @@ fn accepting_preparation_uses_original_rows() {
     let prepared = prepare_query_plan_on(original, &tx, "query:focus", &supplied, None).unwrap();
     let loaded = named_definitions(original, &tx, "query:focus", &[], None)
         .unwrap()
+        .1
         .saved;
     assert_eq!(loaded["focus"][0].hash, object.id);
     assert_eq!(loaded["focus"][0].denominator, Some(object.id));
@@ -313,6 +314,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
         let text = format!("query:{spelling}");
         let loaded = named_definitions(conn, conn, &text, &[], None)
             .unwrap()
+            .1
             .saved;
         let definition = &loaded[spelling][0];
         assert_eq!(definition.revision, id);

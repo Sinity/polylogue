@@ -446,7 +446,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
             )
         };
         let text = "sessions where since:7d";
-        let selection = reader.prepare_selection(text, &options).unwrap();
+        let selection = reader.prepare_query_selection(text, &options).unwrap();
         let object = selection.query_object().unwrap();
         let read_position = reader.read_position().unwrap();
         archive

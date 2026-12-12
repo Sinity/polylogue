@@ -65,7 +65,7 @@ pub(crate) fn ids(
     };
     let mut ids = Vec::new();
     (|| -> Result<(), crate::daemon::Failure> {
-        let options = super::options(reader, &ask, 0)?;
+        let options = super::execution_options(reader, &ask, 0)?;
         let prepared = reader.prepare_query_selection(&text, &options)?;
         reader.visit_query_values(prepared.program(), None, |row| {
             if let (Some(root), Some(id)) = (row["root"].as_str(), row["id"].as_str()) {

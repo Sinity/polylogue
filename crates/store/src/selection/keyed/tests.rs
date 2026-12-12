@@ -100,7 +100,7 @@ fn row_continuation_resumes_at_its_start_key() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let selection = reader
-        .prepare_selection("events | sort by id", &options())
+        .prepare_query_selection("events | sort by id", &options())
         .unwrap();
     let keys = positions(&reader, &selection);
     drop(reader);
@@ -112,7 +112,7 @@ fn row_continuation_resumes_at_its_start_key() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let selection = reader
-        .prepare_selection("events | sort by id", &options())
+        .prepare_query_selection("events | sort by id", &options())
         .unwrap();
     assert_eq!(kinds_from(&reader, &selection, Some(&keys[1])), order[1..]);
     assert_eq!(kinds_from(&reader, &selection, Some(&keys[2])), order[2..]);
@@ -158,7 +158,7 @@ fn reverse_selection_mirrors_nulls_ties_and_selection_stages() {
             vec![late(true)[1], "early", unknown(true)[0]],
         ),
     ] {
-        let selection = reader.prepare_selection(query, &options).unwrap();
+        let selection = reader.prepare_query_selection(query, &options).unwrap();
         let keys = positions(&reader, &selection);
         assert_eq!(kinds_from(&reader, &selection, None), expected, "{query}");
         for (end, key) in keys.iter().enumerate() {
@@ -207,7 +207,7 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
         ["events | sort by id", "events | sort by id | limit 3"]
             .into_iter()
             .map(|query| {
-                let selection = reader.prepare_selection(query, &options()).unwrap();
+                let selection = reader.prepare_query_selection(query, &options()).unwrap();
                 (query.to_owned(), positions(&reader, &selection)[2].clone())
             })
             .collect()
@@ -218,7 +218,7 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (query, start) in starts {
-        let selection = reader.prepare_selection(&query, &options()).unwrap();
+        let selection = reader.prepare_query_selection(&query, &options()).unwrap();
         let mut found = vec![];
         reader
             .visit_selection::<StoreError>(
@@ -269,7 +269,7 @@ fn last_selection_visit_reverses_the_complete_forward_order() {
             vec![late[1], "early"],
         ),
     ] {
-        let selection = reader.prepare_selection(query, &options()).unwrap();
+        let selection = reader.prepare_query_selection(query, &options()).unwrap();
         let forward = kinds_from(&reader, &selection, None);
         assert_eq!(forward, expected, "{query}");
         let mut reverse = Vec::new();
