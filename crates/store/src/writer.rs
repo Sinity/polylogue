@@ -162,7 +162,7 @@ pub struct Writer {
 /// Owns only the workers for one index. The archive writer owns its
 /// queues and remains usable when an index writer stops.
 struct IndexWriter {
-    queue: WriterQueue,
+    queue: Arc<WriterQueue>,
     files: Arc<IndexFiles>,
     handle: Option<JoinHandle<()>>,
 }
@@ -170,10 +170,10 @@ struct IndexWriter {
 /// Orders new work against shutdown. Once the stop message is queued,
 /// every remaining sender refuses new work rather than acknowledging a
 /// message that the receiver will never process.
-#[derive(Clone)]
+/// Capture jobs and the index workers share one queue for that index.
 struct WriterQueue {
-    summary_workers: Arc<Mutex<Option<summary_thread::SummaryWorkers>>>,
-    bulk: Arc<Mutex<Option<SyncSender<IndexWriterMessage>>>>,
+    summary_workers: Mutex<Option<summary_thread::SummaryWorkers>>,
+    bulk: Mutex<Option<SyncSender<IndexWriterMessage>>>,
     /// A second sender into the queue that only wakes the writer to follow
     /// the archive. Its lock is held only for one `try_send`, never while a
     /// sender waits for room.
@@ -527,17 +527,17 @@ impl IndexWriter {
         let archive_reads = open_archive_reads(archive)?;
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();
-        let queue = WriterQueue {
-            summary_workers: Arc::default(),
+        let queue = Arc::new(WriterQueue {
+            summary_workers: Mutex::default(),
             wake: Arc::new(Mutex::new(Some(tx.clone()))),
-            bulk: Arc::new(Mutex::new(Some(tx))),
+            bulk: Mutex::new(Some(tx)),
             location: archive.clone(),
             files: Arc::downgrade(&files),
             commits: commits.clone(),
             published: Arc::default(),
             #[cfg(any(test, feature = "fixture"))]
             dispatch: Default::default(),
-        };
+        });
         let follow = {
             let wake = queue.wake.clone();
             archive_commits.subscribe(move || {
@@ -655,7 +655,7 @@ impl Writer {
 /// A clonable sender into the writer, for worker threads.
 #[derive(Clone)]
 pub struct WriterSender {
-    index: WriterQueue,
+    index: Arc<WriterQueue>,
     archive: crate::archive::writer::ArchiveSender,
     archive_report: Option<Arc<Mutex<WriteReport>>>,
     bytes: Arc<dyn crate::bytes::Bytes>,

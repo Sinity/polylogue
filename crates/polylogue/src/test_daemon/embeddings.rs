@@ -71,6 +71,10 @@ impl SyntheticProvider {
     /// A provider that answers a request with the status `status` gives for
     /// its inputs: 200 with their vectors, anything else with an empty body.
     pub(crate) fn answering(status: fn(&[&str]) -> u16) -> Self {
+        Self::with_usage(status, Self::tokens)
+    }
+
+    pub(crate) fn with_usage(status: fn(&[&str]) -> u16, usage: fn(&str) -> u64) -> Self {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -105,7 +109,7 @@ impl SyntheticProvider {
                                 .collect();
                             let tokens: u64 = inputs
                                 .iter()
-                                .map(|input| Self::tokens(input.as_str().unwrap()))
+                                .map(|input| usage(input.as_str().unwrap()))
                                 .sum();
                             (
                                 200,

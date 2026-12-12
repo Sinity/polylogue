@@ -166,7 +166,7 @@ pub(super) struct Search {
 impl Search {
     pub(super) fn start(
         index_db: std::path::PathBuf,
-        queue: WriterQueue,
+        queue: Arc<WriterQueue>,
         stop: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
@@ -262,7 +262,7 @@ impl Drop for Search {
 pub(super) struct Worker {
     file: usize,
     index_db: std::path::PathBuf,
-    queue: WriterQueue,
+    queue: Arc<WriterQueue>,
     stop: crate::cancellation::Cancellation,
     cache_mib: i64,
     /// The text a batch reads before it stops (it reads at least one row).
@@ -278,7 +278,7 @@ impl Worker {
     pub(super) fn new(
         file: usize,
         index_db: std::path::PathBuf,
-        queue: WriterQueue,
+        queue: Arc<WriterQueue>,
         stop: crate::cancellation::Cancellation,
         cache_mib: i64,
         batch_bytes: usize,

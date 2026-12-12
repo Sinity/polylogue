@@ -269,7 +269,7 @@ fn stores_scans_and_survives_reopening() {
     }
     assert!(missing(&v, key, &[1], 1).is_empty());
     assert!(missing(&v, key, &[2], 2).is_empty());
-    assert_eq!(v.rejected(key).unwrap(), HashSet::from([vec![3]]));
+    assert_eq!(v.rejected(key, &[&[3]]).unwrap(), HashSet::from([vec![3]]));
     assert_eq!(
         v.status().unwrap().keys,
         [KeyStatus {
@@ -403,7 +403,7 @@ fn the_smallest_vector_writer_budget_gives_the_writer_one_cache_share() {
     assert!(missing(&vectors, "synthetic", &[1; 32], 1).is_empty());
     assert!(
         vectors
-            .rejected("synthetic")
+            .rejected("synthetic", &[&[2; 32]])
             .unwrap()
             .contains(&vec![2; 32])
     );
@@ -569,8 +569,19 @@ fn missing_chunks_keep_holes_and_dimension_keys_separate() {
             &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
         )
         .unwrap();
-    assert!(vectors.rejected(key).unwrap().contains(&vec![2; 32]));
-    assert!(!vectors.rejected(other).unwrap().contains(&vec![2; 32]));
+    assert!(vectors.rejected(key, &[&[1; 32]]).unwrap().is_empty());
+    assert!(
+        vectors
+            .rejected(key, &[&[2; 32]])
+            .unwrap()
+            .contains(&vec![2; 32])
+    );
+    assert!(
+        !vectors
+            .rejected(other, &[&[2; 32]])
+            .unwrap()
+            .contains(&vec![2; 32])
+    );
     assert_eq!(
         missing(&vectors, key, &[2; 32], 3),
         HashSet::from([0, 1, 2])

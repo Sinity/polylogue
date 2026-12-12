@@ -153,6 +153,7 @@ pub struct Archive {
 /// The state shared by handles from one open, independent of path aliases.
 #[derive(Debug)]
 pub(crate) struct OpenState {
+    pub(crate) provider_calls: crate::vectors::ProviderCalls,
     pub(crate) scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     pub(crate) index: index_build::State,
     pub(crate) prices: std::sync::Arc<Prices>,
@@ -304,6 +305,7 @@ impl Archive {
             paths,
             stop: crate::cancellation::Cancellation::stop_request(),
             state: std::sync::Arc::new(OpenState {
+                provider_calls: Default::default(),
                 scope: Default::default(),
                 index: Default::default(),
                 prices: std::sync::Arc::new(Prices::new(catalog)),

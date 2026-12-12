@@ -28,11 +28,12 @@ use crate::ConnExt as _;
 use crate::archive::{Archive, OpenState};
 use crate::row::{Rows as _, Statement, row};
 use crate::{Result, StoreError};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use polylogue_model::LockExt as _;
+use rusqlite::{Connection, ToSql, Transaction, TransactionBehavior, params};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod prose;
 mod search;
@@ -190,7 +191,7 @@ row! {
         chunk: u32,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND chunk_chars=?2 AND text_hash IN (?3)";
+        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND chunk_chars=?2 AND text_hash IN (?)";
     }
 }
 
@@ -199,7 +200,7 @@ row! {
         text_hash: Vec<u8>,
     }
     statements {
-        const OF_KEYS = "SELECT text_hash FROM vectors.vector_failure WHERE embedding_key IN (SELECT value FROM json_each(?1))";
+        const OF_TEXTS = "SELECT text_hash FROM vectors.vector_failure WHERE embedding_key IN (SELECT value FROM json_each(?1)) AND text_hash IN (?)";
     }
 }
 
@@ -279,11 +280,77 @@ row! {
         pub month_cost_nusd: i64,
     }
     statements {
-        const SINCE = "SELECT provider, model, sum(tokens) AS tokens, sum(free_tokens) AS free_tokens,
-                    sum(sent_at >= ?1) AS month_calls,
-                    sum(CASE WHEN sent_at >= ?1 THEN tokens ELSE 0 END) AS month_tokens,
-                    sum(CASE WHEN sent_at >= ?1 THEN cost_nusd ELSE 0 END) AS month_cost_nusd
-             FROM vectors.provider_call GROUP BY provider, model ORDER BY provider, model";
+        // Stream contributions in primary key order. GROUP BY would sort
+        // every call on disk just to produce a handful of model totals.
+        const AFTER = "SELECT provider, model, tokens, free_tokens,
+                    sent_at >= ?1 AS month_calls,
+                    CASE WHEN sent_at >= ?1 THEN tokens ELSE 0 END AS month_tokens,
+                    CASE WHEN sent_at >= ?1 THEN cost_nusd ELSE 0 END AS month_cost_nusd
+             FROM vectors.provider_call WHERE id > ?2";
+    }
+}
+
+impl ModelSent {
+    fn add(&mut self, row: &Self) -> Result<()> {
+        // Keep SQLite SUM's signed overflow check across the prefix boundary.
+        let add = |a: i64, b: i64| {
+            a.checked_add(b)
+                .ok_or_else(|| StoreError::stored_data("provider call total integer overflow"))
+        };
+        self.tokens = add(self.tokens, row.tokens)?;
+        self.free_tokens = add(self.free_tokens, row.free_tokens)?;
+        self.month_calls = add(self.month_calls, row.month_calls)?;
+        self.month_tokens = add(self.month_tokens, row.month_tokens)?;
+        self.month_cost_nusd = add(self.month_cost_nusd, row.month_cost_nusd)?;
+        Ok(())
+    }
+}
+
+/// One committed prefix of the append-only call record, shared by the
+/// vector handles of one open archive. Only the totals per model survive.
+#[derive(Debug, Default)]
+pub(crate) struct ProviderCalls(Mutex<CallTotals>);
+
+#[derive(Debug, Clone, Default)]
+struct CallTotals {
+    through: i64,
+    month_start: i64,
+    models: BTreeMap<(String, String), ModelSent>,
+}
+
+impl ProviderCalls {
+    // Read the end and the suffix in the caller's transaction. A writer
+    // counts before inserting its call, so even a rollback leaves this
+    // prefix valid. The lifetime allowance is independent of the month.
+    fn totals(&self, conn: &Connection, month_start: Option<i64>) -> Result<CallTotals> {
+        let through: i64 =
+            conn.scalar("SELECT coalesce(max(id), 0) FROM vectors.provider_call", [])?;
+        let mut totals = self.0.locked().clone();
+        let start = month_start.unwrap_or(totals.month_start);
+        if totals.through > through || totals.month_start != start {
+            totals = CallTotals {
+                month_start: start,
+                ..Default::default()
+            };
+        }
+        if totals.through == through {
+            return Ok(totals);
+        }
+        let _ = conn.each(&ModelSent::AFTER, params![start, totals.through], |row| {
+            let key = (row.provider.clone(), row.model.clone());
+            if let Some(total) = totals.models.get_mut(&key) {
+                total.add(&row)?;
+            } else {
+                totals.models.insert(key, row);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        totals.through = through;
+        let mut held = self.0.locked();
+        if held.through <= through {
+            *held = totals.clone();
+        }
+        Ok(totals)
     }
 }
 
@@ -308,7 +375,8 @@ pub(crate) fn declared_rows(
 /// fill); each reader owns its optional connection.
 pub struct Vectors {
     conn: Connection,
-    owner: Option<Arc<OpenState>>,
+    owner: Arc<OpenState>,
+    writable: bool,
 }
 
 impl Vectors {
@@ -319,11 +387,8 @@ impl Vectors {
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> Result<Self> {
         archive.stop().check()?;
-        let owner = writable.then(|| Arc::clone(&archive.state));
-        let _lease = owner
-            .as_ref()
-            .map(|owner| owner.write_lease())
-            .transpose()?;
+        let owner = Arc::clone(&archive.state);
+        let _lease = writable.then(|| owner.write_lease()).transpose()?;
         // Main is `:memory:` and the file is attached as `vectors`, as on
         // every connection that names an archive table.
         let conn = Connection::open_with_flags(
@@ -351,7 +416,11 @@ impl Vectors {
         }
         conn.pragma_update(Some("vectors"), "cache_size", -cache_kib)?;
         conn.pragma_update(Some("vectors"), "mmap_size", 0)?;
-        let vectors = Self { conn, owner };
+        let vectors = Self {
+            conn,
+            owner,
+            writable,
+        };
         if !writable {
             vectors.conn.execute_batch("BEGIN")?;
             // A deferred transaction takes its cut at the first read of the
@@ -363,11 +432,10 @@ impl Vectors {
     }
 
     fn write<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let owner = self
-            .owner
-            .as_ref()
-            .ok_or_else(|| StoreError::invalid("a vector snapshot cannot write"))?;
-        let _lease = owner.write_lease()?;
+        if !self.writable {
+            return Err(StoreError::invalid("a vector snapshot cannot write"));
+        }
+        let _lease = self.owner.write_lease()?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let result = apply(&tx)?;
         tx.commit()?;
@@ -438,7 +506,7 @@ impl Vectors {
                 params![key, query_text_hash(text), bytes, clock.now_ms()],
             )?;
             if let Some(call) = call {
-                record_call(tx, call, clock)?;
+                record_call(tx, &self.owner.provider_calls, call, clock)?;
             }
             Ok(())
         })
@@ -452,7 +520,7 @@ impl Vectors {
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
         self.write(|tx| {
-            record_call(tx, call, clock)?;
+            record_call(tx, &self.owner.provider_calls, call, clock)?;
             crate::fault::check("vectors.call", &call.model)?;
             Ok(())
         })
@@ -462,7 +530,13 @@ impl Vectors {
     /// `month_start` (milliseconds).
     pub fn sent(&self, month_start: i64) -> Result<Vec<ModelSent>> {
         let _read = self.read_transaction()?;
-        self.conn.all(&ModelSent::SINCE, [month_start])
+        Ok(self
+            .owner
+            .provider_calls
+            .totals(&self.conn, Some(month_start))?
+            .models
+            .into_values()
+            .collect())
     }
 
     /// The stored f32 vectors of `hashes` under `keys`, every chunk of each
@@ -509,7 +583,7 @@ impl Vectors {
     }
 
     pub(crate) fn writable(&self) -> bool {
-        self.owner.is_some()
+        self.writable
     }
 
     // Writable handles end each read transaction before their next put or fail.
@@ -526,6 +600,37 @@ impl Vectors {
         Ok(read)
     }
 
+    // A page of messages may hold arbitrarily many texts. Bind a bounded
+    // number of hashes at a time for both primary-key lookups.
+    fn for_hashes<R: crate::row::Row>(
+        &self,
+        select: &Statement<R>,
+        fixed: &[&dyn ToSql],
+        hashes: &[&[u8]],
+        mut visit: impl FnMut(R),
+    ) -> Result<()> {
+        let _read = self.read_transaction()?;
+        for page in hashes.chunks(512) {
+            let placeholders = vec!["?"; page.len()].join(",");
+            let statement = Statement::<R>::built(
+                select
+                    .sql()
+                    .replace("IN (?)", &format!("IN ({placeholders})")),
+            );
+            let args = fixed
+                .iter()
+                .copied()
+                .chain(page.iter().map(|hash| hash as &dyn ToSql));
+            let _ = self
+                .conn
+                .each(&statement, rusqlite::params_from_iter(args), |row| {
+                    visit(row);
+                    Ok(ControlFlow::Continue(()))
+                })?;
+        }
+        Ok(())
+    }
+
     /// The chunks stored for each of `hashes` under the space's keys, cut
     /// at the current chunk length. A text without a vector is absent.
     pub fn stored_chunks(
@@ -534,35 +639,14 @@ impl Vectors {
         hashes: &[&[u8]],
     ) -> Result<HashMap<Vec<u8>, HashSet<u32>>> {
         let mut stored: HashMap<Vec<u8>, HashSet<u32>> = HashMap::new();
-        if hashes.is_empty() {
-            return Ok(stored);
-        }
-        let _read = self.read_transaction()?;
-        let placeholders = (0..hashes.len())
-            .map(|index| format!("?{}", index + 3))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut arguments = vec![
-            rusqlite::types::Value::Text(space.into().keys_json()?),
-            rusqlite::types::Value::Integer(CHUNK_CHARS as i64),
-        ];
-        arguments.extend(
-            hashes
-                .iter()
-                .map(|hash| rusqlite::types::Value::Blob(hash.to_vec())),
-        );
-        let select = TextChunk::OF_TEXTS;
-        let statement = Statement::<TextChunk>::built(select.sql().replacen(
-            "IN (?3)",
-            &format!("IN ({placeholders})"),
-            1,
-        ));
-        let _ = self
-            .conn
-            .each(&statement, rusqlite::params_from_iter(arguments), |row| {
+        self.for_hashes(
+            &TextChunk::OF_TEXTS,
+            &[&space.into().keys_json()?, &(CHUNK_CHARS as i64)],
+            hashes,
+            |row| {
                 stored.entry(row.text_hash).or_default().insert(row.chunk);
-                Ok(ControlFlow::Continue(()))
-            })?;
+            },
+        )?;
         Ok(stored)
     }
 
@@ -592,16 +676,18 @@ impl Vectors {
         Ok(missing)
     }
 
-    /// Whole texts permanently refused under one of the space's keys.
-    pub fn rejected(&self, space: impl Into<Space>) -> Result<HashSet<Vec<u8>>> {
-        let _read = self.read_transaction()?;
+    /// Which of this page's texts were permanently refused under one of
+    /// the space's keys. The primary key starts with the text hash.
+    pub fn rejected(&self, space: impl Into<Space>, hashes: &[&[u8]]) -> Result<HashSet<Vec<u8>>> {
         let mut rejected = HashSet::new();
-        let _ = self
-            .conn
-            .each(&RefusedText::OF_KEYS, [space.into().keys_json()?], |row| {
+        self.for_hashes(
+            &RefusedText::OF_TEXTS,
+            &[&space.into().keys_json()?],
+            hashes,
+            |row| {
                 rejected.insert(row.text_hash);
-                Ok(ControlFlow::Continue(()))
-            })?;
+            },
+        )?;
         Ok(rejected)
     }
 
@@ -667,7 +753,7 @@ impl Vectors {
             }
             raise_revision(tx, key, stored)?;
             if let Some(call) = call {
-                record_call(tx, call, clock)?;
+                record_call(tx, &self.owner.provider_calls, call, clock)?;
             }
             crate::fault::check("vectors.put", key)?;
             Ok(())
@@ -950,13 +1036,15 @@ fn query_text_hash(text: &str) -> Vec<u8> {
 /// the model's price, rounded once to nano-USD.
 fn record_call(
     tx: &Connection,
+    calls: &ProviderCalls,
     call: &ProviderCall,
     clock: &polylogue_model::WallClock,
 ) -> Result<()> {
-    let sent: i64 = tx.scalar(
-        "SELECT coalesce(sum(tokens), 0) FROM vectors.provider_call WHERE provider = ?1 AND model = ?2",
-        params![call.provider, call.model],
-    )?;
+    let sent = calls
+        .totals(tx, None)?
+        .models
+        .get(&(call.provider.clone(), call.model.clone()))
+        .map_or(0, |model| model.tokens);
     let free_left = call
         .free_allowance
         .saturating_sub(u64::try_from(sent).unwrap_or(u64::MAX));

@@ -7,16 +7,15 @@
 //! 2. beyond it, the monthly limit in dollars (`embed.monthly_limit_usd`),
 //!    over the UTC calendar month, at the model's price.
 //!
-//! A request is admitted before it is sent, by an upper bound on its
-//! tokens (one for each byte, since a token covers at least one, and a few
-//! for what the provider adds to each input), so what is sent never passes
-//! a limit; what it then cost is recorded with the vectors it bought, from
-//! the provider's own count (`vectors.provider_call`). A request whose
-//! answer was lost is recorded at its bound. An answer that cannot be
-//! stored is recorded by itself, and when even that fails its bound stays
-//! charged in memory until the daemon stops, so no answered request goes
-//! uncounted while the daemon runs. The one request in flight when the
-//! daemon is killed is not recorded.
+//! Admission covers committed charges plus the worst settlement order of
+//! all outstanding bounds, including the proposed request. The provider
+//! must respect the token bound and the configured terms. Calls can run
+//! concurrently, and each commit assigns free tokens from the ledger.
+//!
+//! A known refusal releases its reservation. Other calls stay reserved
+//! until recorded at reported usage, or at the bound for a lost answer
+//! or missing usage. If even the call alone cannot be recorded, its bound
+//! stays in memory. Unrecorded reservations do not survive a daemon stop.
 //!
 //! No paid token is sent while a model the text may go to has free tokens
 //! for it: a request names whether it may use only a model's free tokens
@@ -27,6 +26,7 @@ use super::{EmbedError, Model, Provider};
 use polylogue_model::LockExt as _;
 use polylogue_model::money::{Amount, usd_display};
 use polylogue_store::vectors::{ProviderCall, Vectors};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// Tokens the provider may add to each input beyond its bytes.
@@ -63,12 +63,11 @@ pub struct Spending {
 
 struct InFlight {
     id: u64,
+    provider: &'static str,
     model: String,
     tokens: u64,
-    cost: i64,
-    /// Answered, and not recorded in the archive: charged until the
-    /// daemon stops.
-    kept: bool,
+    allowance: u64,
+    price: Option<i128>,
 }
 
 /// Which of a model's tokens a request may use.
@@ -83,31 +82,18 @@ pub(crate) enum Tokens {
 /// An admitted request, until it is recorded or given up.
 pub(crate) struct Admitted<'a> {
     spending: &'a Spending,
-    id: u64,
-}
-
-impl Admitted<'_> {
-    /// Leaves the request charged at its bound for as long as the daemon
-    /// runs: it was answered and could not be recorded.
-    fn keep(self) {
-        if let Some(held) = self
-            .spending
-            .in_flight
-            .locked()
-            .iter_mut()
-            .find(|held| held.id == self.id)
-        {
-            held.kept = true;
-        }
-    }
+    /// Clear to leave an unrecordable request charged until shutdown.
+    id: Option<u64>,
 }
 
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
-        self.spending
-            .in_flight
-            .locked()
-            .retain(|held| held.kept || held.id != self.id);
+        if let Some(id) = self.id {
+            self.spending
+                .in_flight
+                .locked()
+                .retain(|held| held.id != id);
+        }
     }
 }
 
@@ -133,8 +119,8 @@ impl Bought<'_> {
                 error,
                 "recording an answered embedding request: {error}; it stays charged until the daemon stops"
             );
-            if let Some(admitted) = self.admitted {
-                admitted.keep();
+            if let Some(mut admitted) = self.admitted {
+                admitted.id = None;
             }
         }
     }
@@ -185,25 +171,6 @@ pub struct Account {
 }
 
 impl Account {
-    /// The tokens of `model` a request may be bounded by.
-    fn room(&self, model: &Model, tokens: Tokens) -> u64 {
-        let free = self
-            .models
-            .iter()
-            .find(|account| account.model == model.name)
-            .map_or(0, |account| account.free_tokens_left);
-        let paid = match model.price_per_mtok.map(|price| price.pico_usd_per_token()) {
-            Some(0) => return u64::MAX,
-            _ if tokens == Tokens::Free => 0,
-            None => 0,
-            Some(price) => {
-                let left = i128::from((self.limit.nusd() - self.spent.nusd()).max(0));
-                u64::try_from(left * 1_000 / price).unwrap_or(u64::MAX)
-            }
-        };
-        free.saturating_add(paid)
-    }
-
     /// Why no request of `model` fits.
     fn paused(&self, model: &Model, tokens: Tokens) -> String {
         if tokens == Tokens::Free {
@@ -233,13 +200,97 @@ impl Account {
     }
 }
 
-/// What `tokens` of `model` cost beyond `free`, rounded up to nano-USD.
-fn cost(model: &Model, tokens: u64, free: u64) -> i64 {
-    let price = model
-        .price_per_mtok
-        .map_or(0, |price| price.pico_usd_per_token());
-    let pico = i128::from(tokens.saturating_sub(free)) * price;
-    i64::try_from((pico + 999) / 1_000).unwrap_or(i64::MAX)
+/// One model's unrecorded requests, including any whose write failed.
+/// Keep the terms at admission even if settings change between requests.
+struct Reservations {
+    calls: Vec<(i128, u64)>,
+    free: u64,
+    unknown_price: bool,
+}
+
+impl Reservations {
+    fn new(free: u64) -> Self {
+        Self {
+            free,
+            calls: Vec::new(),
+            unknown_price: false,
+        }
+    }
+
+    fn free_left(&self, free: u64) -> u64 {
+        self.calls
+            .iter()
+            .fold(self.free.min(free), |left, &(_, bound)| {
+                left.saturating_sub(bound)
+            })
+    }
+
+    /// The ledger awards free tokens in commit order. Giving them to the
+    /// cheapest calls first leaves the most expensive possible paid tokens.
+    /// A smaller answer or a refusal can only reduce this bound.
+    fn cost(&self) -> i128 {
+        let mut free = self.free;
+        let mut pico = 0_i128;
+        let mut rounding = 0_i128;
+        for &(price, bound) in &self.calls {
+            let paid = bound.saturating_sub(free);
+            free = free.saturating_sub(bound);
+            pico = pico.saturating_add(i128::from(paid).saturating_mul(price));
+            // Each call at a fractional rate could round up by half a
+            // nano-dollar, even one that is free in this ordering.
+            if price % 1_000 != 0 {
+                rounding += 500;
+            }
+        }
+        // Cover both the unrounded charge and the sum of individually
+        // rounded ledger entries. Zero dollars must admit only free tokens.
+        if pico == 0 {
+            0
+        } else {
+            pico.saturating_add(rounding.max(999)) / 1_000
+        }
+    }
+
+    fn room(mut self, model: &Model, tokens: Tokens, recorded: u64, remaining: i128) -> u64 {
+        let free = model.free_tokens.saturating_sub(recorded);
+        let budget = remaining + self.cost();
+        self.free = self.free.min(free);
+        let left = self.free_left(self.free);
+        let Some(price) = model.price_per_mtok.map(|price| price.pico_usd_per_token()) else {
+            return left;
+        };
+        if self.unknown_price || (tokens == Tokens::Free && price != 0) {
+            return left;
+        }
+        // All listed rates are whole nano-dollars per token. At a
+        // single such rate the excess costs the same in every order.
+        if self.calls.is_empty()
+            || (price % 1_000 == 0 && self.calls.iter().all(|&(rate, _)| rate == price))
+        {
+            if price == 0 {
+                return u64::MAX;
+            }
+            let paid = (budget - self.cost()).max(0) * 1_000 / price;
+            return left.saturating_add(u64::try_from(paid).unwrap_or(u64::MAX));
+        }
+        // A cheaper candidate can displace a dearer call from the free
+        // allowance. Find the largest fitting bound in memory, without
+        // re-reading the ledger or serializing provider calls.
+        let index = self.calls.partition_point(|&(rate, _)| rate < price);
+        self.calls.insert(index, (price, 0));
+        let mut low = left;
+        let mut high = u64::MAX;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            self.calls[index].1 = mid;
+            if self.cost() <= budget {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
 }
 
 impl Spending {
@@ -252,7 +303,7 @@ impl Spending {
         clock: &polylogue_model::WallClock,
     ) -> polylogue_store::Result<Account> {
         let in_flight = self.in_flight.locked();
-        Self::account_with(&in_flight, store, provider, clock)
+        Self::account_with(&in_flight, store, provider, clock, None).map(|(account, _)| account)
     }
 
     fn account_with(
@@ -260,46 +311,80 @@ impl Spending {
         store: &Vectors,
         provider: &Provider,
         clock: &polylogue_model::WallClock,
-    ) -> polylogue_store::Result<Account> {
+        request: Option<(&Model, Tokens)>,
+    ) -> polylogue_store::Result<(Account, u64)> {
         let (month, start) = month(clock);
-        let sent = store.sent(start)?;
-        let sent: Vec<_> = sent
+        let mut sent = store.sent(start)?;
+        sent.retain(|sent| sent.provider == provider.name());
+        let recorded = |model: &str| {
+            sent.iter()
+                .find(|sent| sent.model == model)
+                .map_or(0, |sent| sent.tokens.max(0) as u64)
+        };
+        let mut spent = sent
             .iter()
-            .filter(|sent| sent.provider == provider.name())
-            .collect();
-        let spent = sent.iter().map(|sent| sent.month_cost_nusd).sum::<i64>()
-            + in_flight.iter().map(|held| held.cost).sum::<i64>();
+            .map(|sent| i128::from(sent.month_cost_nusd))
+            .sum::<i128>();
+        let mut pending = BTreeMap::<&str, Reservations>::new();
+        for held in in_flight
+            .iter()
+            .filter(|held| held.provider == provider.name())
+        {
+            let free = held.allowance.saturating_sub(recorded(&held.model));
+            let group = pending
+                .entry(&held.model)
+                .or_insert_with(|| Reservations::new(free));
+            // If the allowance was corrected, rely only on the portion
+            // common to every outstanding call.
+            group.free = group.free.min(free);
+            group.unknown_price |= held.price.is_none();
+            group
+                .calls
+                .push((held.price.unwrap_or_default(), held.tokens));
+        }
+        for group in pending.values_mut() {
+            group.calls.sort_unstable();
+            spent += group.cost();
+        }
         let models = provider
             .models
             .iter()
             .map(|model| {
-                let recorded = sent
-                    .iter()
-                    .find(|sent| sent.model == model.name)
-                    .map_or(0, |sent| sent.tokens.max(0) as u64);
-                let held: u64 = in_flight
-                    .iter()
-                    .filter(|held| held.model == model.name)
-                    .map(|held| held.tokens)
-                    .sum();
+                let recorded = recorded(&model.name);
+                let free = model.free_tokens.saturating_sub(recorded);
+                let free_tokens_left = pending
+                    .get(model.name.as_str())
+                    .map_or(free, |group| group.free_left(free));
                 ModelAccount {
                     model: model.name.clone(),
                     tokens_sent: recorded,
                     free_tokens: model.free_tokens,
                     free_tokens_stated: model.free_tokens_stated,
-                    free_tokens_left: model
-                        .free_tokens
-                        .saturating_sub(recorded.saturating_add(held)),
+                    free_tokens_left,
                     price_per_mtok: model.price_per_mtok,
                 }
             })
             .collect();
-        Ok(Account {
-            month,
-            spent: Amount(spent),
-            limit: provider.monthly_limit,
-            models,
-        })
+        let room = request.map_or(0, |(model, tokens)| {
+            pending
+                .remove(model.name.as_str())
+                .unwrap_or_else(|| Reservations::new(model.free_tokens))
+                .room(
+                    model,
+                    tokens,
+                    recorded(&model.name),
+                    i128::from(provider.monthly_limit.nusd()) - spent,
+                )
+        });
+        Ok((
+            Account {
+                month,
+                spent: Amount(i64::try_from(spent).unwrap_or(i64::MAX)),
+                limit: provider.monthly_limit,
+                models,
+            },
+            room,
+        ))
     }
 
     /// Waits for the fill in progress, if any, and takes the turn. The
@@ -345,7 +430,10 @@ impl Spending {
         if !provider.is_paid() {
             return Ok(u64::MAX);
         }
-        Ok(self.account(store, provider, clock)?.room(model, tokens))
+        let in_flight = self.in_flight.locked();
+        let (_, room) =
+            Self::account_with(&in_flight, store, provider, clock, Some((model, tokens)))?;
+        Ok(room)
     }
 
     /// Admits a request of at most `bound` tokens, or says why none fits.
@@ -359,24 +447,24 @@ impl Spending {
         clock: &polylogue_model::WallClock,
     ) -> Result<Admitted<'_>, EmbedError> {
         let mut in_flight = self.in_flight.locked();
-        let account = Self::account_with(&in_flight, store, provider, clock)?;
-        if bound > account.room(model, tokens) {
+        let (account, room) =
+            Self::account_with(&in_flight, store, provider, clock, Some((model, tokens)))?;
+        if bound > room {
             return Err(EmbedError::Paused(account.paused(model, tokens)));
         }
-        let free = account
-            .models
-            .iter()
-            .find(|account| account.model == model.name)
-            .map_or(0, |account| account.free_tokens_left);
         let id = in_flight.last().map_or(0, |held| held.id + 1);
         in_flight.push(InFlight {
             id,
+            provider: provider.name(),
             model: model.name.clone(),
             tokens: bound,
-            cost: cost(model, bound, free),
-            kept: false,
+            allowance: model.free_tokens,
+            price: model.price_per_mtok.map(|price| price.pico_usd_per_token()),
         });
-        Ok(Admitted { spending: self, id })
+        Ok(Admitted {
+            spending: self,
+            id: Some(id),
+        })
     }
 
     /// Sends `inputs` to `model` when `tokens` of it admit them. `store` is

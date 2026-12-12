@@ -88,16 +88,16 @@ impl Settles {
         }
 
         let (sender, requests) = sync_channel(64);
-        let queue = WriterQueue {
-            summary_workers: Arc::default(),
-            bulk: Arc::new(Mutex::new(Some(sender))),
+        let queue = Arc::new(WriterQueue {
+            summary_workers: Mutex::default(),
+            bulk: Mutex::new(Some(sender)),
             wake: Arc::new(Mutex::new(None)),
             location: w.archive.clone(),
             files: Weak::new(),
             commits: Arc::default(),
             published: Arc::default(),
             dispatch: Default::default(),
-        };
+        });
         let mut worker = Worker::new(file, index_db, queue, w.archive.stop().child(), 4, 1);
         let (steps, step_requests) = channel::<Vec<Fence>>();
         let (event, events) = channel();
