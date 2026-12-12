@@ -57,8 +57,8 @@ let
       doCheck = false;
     }
   );
-  # The binary runs the git it finds on PATH; the deployment modules add a
-  # fallback after the user's PATH (lib/settings.nix).
+  # The binary runs the git it finds on PATH. The system-service wrapper
+  # provides a fallback (lib/settings.nix).
   polylogue = craneLib.buildPackage (
     common
     // {

@@ -119,7 +119,7 @@ Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PAT
 
 ## Package
 
-`nix build` builds the optimized release package. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the Home Manager service and aliases, literal paths and Git discovery.
+`nix build` builds the optimized release package. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the installed Home Manager commands, XDG configuration, scratch selection, MCP routing, and Git discovery.
 
 `nix build .#polylogue-extension` produces Chrome and Firefox archives and an unpacked Chrome extension. The overlay exports both packages. Standalone setups using the bare package need Git on `PATH` for repository identity and commit capture. For a local artifact use `npm --prefix extension run build -- --out DIR`, with `--version VERSION` after the separator to override the artifact version only. The builder strips development suffixes and validates the browser version. Output includes `build-manifest.json`. For a source release use `npm --prefix extension version VERSION --no-git-tag-version`, then update `extension/manifest.json` to the browser version and review it with the package and lock. Test the unpacked extension in a browser to qualify runtime behaviour.
 
@@ -141,9 +141,36 @@ services.polylogue = {
 };
 ```
 
-Each archive gets a `polylogue-NAME` command and service sharing explicit archive and XDG paths. With several archives, set `defaultArchive` for the `polylogue`, `plg` and `plog` aliases. NixOS also requires an existing `user` and runs its commands with that account's home and configured XDG paths. Wrappers put the caller's Git first and supply their own when needed.
+Each archive gets a `polylogue-NAME` command and service. With multiple
+archives, set `defaultArchive` to the one served by the bare `polylogue`
+command. In Home Manager that command is the native executable. Its
+configuration is linked at `$XDG_CONFIG_HOME/polylogue/polylogue.toml`,
+which the daemon, CLI and native browser host all discover normally. The
+default archive's named command, `plg` and `plog` point at the same
+executable. Other named commands pass their dedicated `--config` file and
+keep their own capture state. If you customize XDG homes in Home Manager,
+enable `xdg.enable` and use its session environment.
 
-Set `settings`, `sinex` and `notices` as described in [configuration](installing.md#configuration). Omitted settings use the binary defaults. Supply credential file paths. For deployments on Sinex the module requires the day setting to come from Sinex. Activation restarts services on a package change. Restart after a configuration-only change to apply it. Services use readiness notification, a watchdog and CPU and I/O weights below interactive work. After a storage failure or archive refusal the service stays stopped. Register hooks, MCP and shell completion with [`polylogue install TARGET`](installing.md#installing). Home Manager can configure [browser native messaging](installing.md#deployment) for the selected archive.
+The NixOS system-service module also requires an existing `user`. Its
+wrappers select the service account's home and XDG paths, and provide Git
+when it is missing from `PATH`. For Home Manager, provide Git on the normal
+client and service `PATH` when using repository capture.
+
+Set `settings` and `notices` as described in [configuration](installing.md#configuration).
+Explicit-config archives, including those in the NixOS module, can
+declare `sinex` alongside them. On the Home Manager default archive,
+Polylogue reads the archive's own `sinex.toml`. Primary mode is
+currently refused by the runtime.
+
+Services use readiness notification, a watchdog and restart backoff.
+A normal stop allows time to drain queued writes. A failed disk sync or
+archive refusal prevents automatic restart. The Home Manager service's
+name is stable across package and configuration changes. Activation
+normally restarts it when the executable changes. Restart it explicitly
+after a TOML-only change. Hosts can set `Unit.X-SwitchMethod = "keep-old"`
+on the user unit for an explicit restart even after package upgrades.
+Use the unit's normal systemd options for mount checks, placement,
+resources and site-specific notifications.
 
 ## Host job runner
 

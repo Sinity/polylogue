@@ -59,7 +59,10 @@ in
     environment.systemPackages =
       builtins.attrValues wrappers
       ++ lib.optional (selected != null && builtins.hasAttr selected wrappers) (
-        deployment.aliases { inherit cfg selected wrappers; }
+        deployment.aliases {
+          program = "${wrappers.${selected}}/bin/${cfg.archives.${selected}.command}";
+          names = deployment.aliasNames;
+        }
       );
     systemd.services = lib.mapAttrs' (
       _: archive:

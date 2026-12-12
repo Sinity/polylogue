@@ -56,15 +56,7 @@ let
 in
 assert lib.assertMsg (
   minimal == {
-    polylogue = {
-      archive = "/srv/minimal";
-      http = { };
-    };
-    notices = {
-      notifications = { };
-      value_targets = { };
-      action_commands = { };
-    };
+    polylogue.archive = "/srv/minimal";
   }
 ) "A minimal deployment must leave runtime defaults unspecified.";
 assert lib.assertMsg (refused {
@@ -94,13 +86,7 @@ assert lib.assertMsg (
   })) == {
     polylogue = {
       archive = "/archive";
-      http = { };
       day.zone = "Europe/Warsaw";
-    };
-    notices = {
-      notifications = { };
-      value_targets = { };
-      action_commands = { };
     };
     sinex.mode = "standalone";
   }
