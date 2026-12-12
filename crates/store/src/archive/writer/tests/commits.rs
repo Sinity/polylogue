@@ -1,25 +1,9 @@
 //! The archive writer's commits: positions, read-back after a position, the
 //! request ID rule, and user writes beside the index writer.
 use super::*;
-use crate::bytes::{Bytes, Segments};
 use crate::source::ArchiveSchema;
+use crate::staging::PreparedBatch;
 use crate::{InputKey, Observation};
-
-type Start = fn(&Archive) -> crate::Result<Arc<dyn Bytes>>;
-
-/// The byte store, started on an archive.
-fn homes() -> [(&'static str, Start); 1] {
-    [("segments", |archive| {
-        Ok(Arc::new(Segments::start(archive)?))
-    })]
-}
-
-/// The writers of the archive at `root`.
-fn open(root: &std::path::Path, start: Start) -> (Archive, crate::ArchiveLock, Writer) {
-    let (archive, lock) = Archive::open_or_create(root).unwrap();
-    let writer = Writer::start_with(&archive, start(&archive).unwrap()).unwrap();
-    (archive, lock, writer)
-}
 
 fn source_observation(input: &str, bytes: &[u8]) -> Batch {
     Batch {
@@ -74,13 +58,10 @@ fn a_mixed_capture_group_keeps_each_inputs_own_earlier_chain() {
     .into_iter()
     .map(|(input, bytes, change)| {
         let mut batch = source_observation(input, bytes);
-        let (blob, file) = w.archive.prepare_blob(bytes).unwrap();
+        let file = w.archive.prepare_bytes(bytes).unwrap();
         batch.change = change;
-        batch.new_blob = Some(blob);
-        crate::staging::PreparedBatch {
-            batch,
-            files: file.into_iter().collect(),
-        }
+
+        PreparedBatch::new(batch, vec![file])
     })
     .collect();
     let committed = w.writer.store_group(group).unwrap();
@@ -117,71 +98,40 @@ fn a_mixed_capture_group_keeps_each_inputs_own_earlier_chain() {
     );
 }
 
-fn after(archive: &Archive, position: Position) -> Vec<ArchiveRow> {
-    let pool = crate::ReadPool::open(archive).unwrap();
-    pool.reader()
-        .unwrap()
-        .after(position, FollowedRows::ALL)
-        .unwrap()
-}
-
-/// The inputs of `rows`, as revision or observation, in order.
-fn shape(rows: &[ArchiveRow]) -> Vec<(String, &'static str)> {
-    rows.iter()
-        .map(|row| match row {
-            ArchiveRow::Revision { input, .. } => (input.clone(), "revision"),
-            ArchiveRow::Observation { input, .. } => (input.clone(), "observation"),
-            ArchiveRow::Alternate { id, .. } => (id.clone(), "alternate"),
-        })
-        .collect()
-}
-
 #[test]
-fn commit_after_returns_rows_in_commit_order_across_restart() {
-    for (name, start) in homes() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("archive");
-        let first = {
-            let (archive, _lock, writer) = open(&root, start);
-            capture(&archive, &writer, "first", b"first synthetic file\n");
-            capture(&archive, &writer, "second", b"second synthetic file\n");
-            let rows = after(&archive, Position::default());
-            assert_eq!(
-                shape(&rows),
-                [
-                    ("first".into(), "revision"),
-                    ("first".into(), "observation"),
-                    ("second".into(), "revision"),
-                    ("second".into(), "observation"),
-                ],
-                "{name}"
-            );
-            assert!(rows[0].position() < rows[2].position(), "{name}");
-            assert_eq!(rows[0].position(), rows[1].position(), "{name}");
-            assert_eq!(
-                shape(&after(&archive, rows[1].position())),
-                [
-                    ("second".into(), "revision"),
-                    ("second".into(), "observation")
-                ],
-                "{name}"
-            );
-            rows
-        };
-        let (archive, _lock, writer) = open(&root, start);
-        assert_eq!(after(&archive, Position::default()), first, "{name}");
-        capture(&archive, &writer, "third", b"third synthetic file\n");
-        let later = after(&archive, first[3].position());
-        assert_eq!(
-            shape(&later),
-            [
-                ("third".into(), "revision"),
-                ("third".into(), "observation")
-            ],
-            "{name}"
-        );
-        assert!(later[0].position() > first[3].position(), "{name}");
-    }
+fn revision_and_observation_commit_together_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let head = {
+        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+        let writer = Writer::start(&archive).unwrap();
+        capture(&archive, &writer, "first", b"first synthetic file");
+        capture(&archive, &writer, "second", b"second synthetic file");
+        writer.archive_position().inputs
+    };
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    assert_eq!(writer.archive_position().inputs, head);
+    capture(&archive, &writer, "third", b"third synthetic file");
+    let conn = inputs(&archive);
+    let rows = conn
+        .prepare(
+            "SELECT r.input,r.commit_number,o.commit_number
+        FROM inputs.revision r JOIN inputs.observation o ON r.input=o.input
+        ORDER BY r.commit_number",
+        )
+        .unwrap()
+        .query_map([], |r| <(String, u64, u64)>::try_from(r))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("first".into(), head - 1, head - 1),
+            ("second".into(), head, head),
+            ("third".into(), head + 1, head + 1),
+        ]
+    );
 }
 
 fn setting(id: &str, value: &str) -> UserRequest {
@@ -384,7 +334,7 @@ fn step(
     bytes: &[u8],
     length: u64,
 ) -> StoredInput {
-    let (new_blob, file) = archive.prepare_blob(bytes).unwrap();
+    let file = archive.prepare_bytes(bytes).unwrap();
     let batch = Batch {
         input: InputKey {
             id: input.into(),
@@ -410,7 +360,7 @@ fn step(
             database: None,
         }),
         continues: false,
-        new_blob: Some(new_blob),
+        new_blob: None,
         blobs: Vec::new(),
         length,
         parse: Vec::new(),
@@ -418,10 +368,7 @@ fn step(
         release: Default::default(),
     };
     writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch,
-            files: file.into_iter().collect(),
-        }])
+        .store_group(vec![PreparedBatch::new(batch, vec![file])])
         .unwrap()
         .pop()
         .unwrap()
@@ -723,7 +670,7 @@ fn an_observation_keeps_the_length_its_step_stored() {
         b"first half\n",
         11,
     );
-    let (new_blob, file) = archive.prepare_blob(b"second half\n").unwrap();
+    let file = archive.prepare_bytes(b"second half\n".as_slice()).unwrap();
     let batch = Batch {
         input: InputKey {
             id: "file".into(),
@@ -733,7 +680,7 @@ fn an_observation_keeps_the_length_its_step_stored() {
         change: crate::Change::Appended { from: 11 },
         observation: None,
         continues: true,
-        new_blob: Some(new_blob),
+        new_blob: None,
         blobs: Vec::new(),
         length: 23,
         parse: Vec::new(),
@@ -741,10 +688,7 @@ fn an_observation_keeps_the_length_its_step_stored() {
         release: Default::default(),
     };
     writer
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch,
-            files: file.into_iter().collect(),
-        }])
+        .store_group(vec![PreparedBatch::new(batch, vec![file])])
         .unwrap()
         .pop()
         .unwrap()
@@ -900,4 +844,124 @@ fn an_idle_archive_writer_truncates_its_log() {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+fn prepared_source(archive: &Archive, input: &str, body: &[u8]) -> PreparedBatch {
+    PreparedBatch::new(
+        source_observation(input, body),
+        vec![archive.prepare_bytes(body).unwrap()],
+    )
+}
+
+#[test]
+fn independent_units_rollback_in_order_and_keep_synced_bodies() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let make = |input: &str, body: &[u8]| prepared_source(&w.archive, input, body);
+    let before = w.writer.archive_position().inputs;
+    let result = w
+        .writer
+        .admit_groups(vec![
+            vec![make("first", b"a")],
+            vec![
+                make("refused", b"shared"),
+                make("first", b"orphan").expect_missing(),
+            ],
+            vec![make("last", b"shared")],
+        ])
+        .unwrap();
+    assert_eq!(result.position.inputs, before + 1);
+    let [first, refused, conflict, last] = result.outcome.try_into().unwrap();
+    assert_eq!(first.unwrap().bytes_written, 1);
+    assert!(refused.is_err() && conflict.is_err());
+    assert_eq!(last.unwrap().bytes_written, 6);
+    let report = w.writer.flush_rows().unwrap();
+    assert_eq!(
+        (
+            report.segment_syncs,
+            report.archive_write.blob_catalog_commits,
+            report.archive_write.capture_commits
+        ),
+        (1, 1, 1)
+    );
+    let conn = inputs(&w.archive);
+    let observations = conn
+        .prepare("SELECT input, substr(id,18,16) FROM inputs.observation ORDER BY id")
+        .unwrap()
+        .query_map([], |r| <(String, String)>::try_from(r))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        observations,
+        [
+            ("first".into(), "0000000000000001".into()),
+            ("last".into(), "0000000000000002".into())
+        ]
+    );
+    assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.revision"), 2);
+    assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.blob"), 3);
+    assert_eq!(
+        w.archive
+            .blobs()
+            .unwrap()
+            .read_range(&hashed_blobs::Hash::of(b"orphan"), 0, 6)
+            .unwrap(),
+        b"orphan"
+    );
+}
+
+#[test]
+fn a_stale_same_length_head_leaves_only_a_catalog_commit() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let old = capture(&w.archive, &w.writer, "source", b"abc");
+    let mut append = source_observation("source", b"abcdef");
+    append.change = Change::Appended { from: 3 };
+    let stale = || {
+        PreparedBatch::new(
+            append.clone(),
+            vec![w.archive.prepare_bytes(&b"def"[..]).unwrap()],
+        )
+        .with_expected_head(old.revision.unwrap(), old.chain, old.length)
+    };
+    let mut replacement = source_observation("source", b"xyz");
+    replacement.change = Change::Rewritten;
+    w.writer
+        .store_bytes(w.archive.prepare_bytes(&b"xyz"[..]).unwrap(), replacement)
+        .unwrap();
+    let before = w.writer.archive_position().inputs;
+    for _ in 0..2 {
+        let result = w.writer.admit_group(vec![stale()]).unwrap();
+        assert!(matches!(
+            result.outcome[0],
+            Err(StoreError::SourceChanged(_))
+        ));
+        assert_eq!(result.position.inputs, before + 1);
+        assert_eq!(w.writer.archive_position().inputs, before + 1);
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key='capture_commit'"
+            ),
+            before as i64
+        );
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.commit_identity WHERE commit_number = (SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key='commit_number')"
+            ),
+            1
+        );
+        assert_eq!(rows(&w.archive, "SELECT count(*) FROM inputs.extent"), 2);
+    }
+    assert_eq!(
+        w.archive
+            .blobs()
+            .unwrap()
+            .read_range(&hashed_blobs::Hash::of(b"def"), 0, 3)
+            .unwrap(),
+        b"def"
+    );
+    w.writer
+        .followed(w.writer.archive_position(), None)
+        .unwrap();
 }

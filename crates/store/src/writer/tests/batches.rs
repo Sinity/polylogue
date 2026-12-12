@@ -11,7 +11,7 @@ fn group(w: &TestArchive, inputs: &[&str]) -> Vec<PreparedBatch> {
     inputs
         .iter()
         .map(|input| {
-            let mut batch = batch(
+            let batch = batch(
                 input,
                 Route::Live,
                 0,
@@ -19,12 +19,9 @@ fn group(w: &TestArchive, inputs: &[&str]) -> Vec<PreparedBatch> {
                 &[input],
             );
             let bytes: Vec<u8> = input.bytes().cycle().take(100).collect();
-            let (blob, file) = w.archive.prepare_blob(&bytes).unwrap();
-            batch.new_blob = Some(blob);
-            PreparedBatch {
-                batch,
-                files: file.into_iter().collect(),
-            }
+            let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+
+            PreparedBatch::new(batch, vec![file])
         })
         .collect()
 }
@@ -74,7 +71,7 @@ fn archive_admission_returns_while_the_index_commit_is_held() {
     let w = test_archive();
     let sender = w.writer.sender();
     let mut original = group(&w, &["accepted-input"]);
-    original[0].batch.parse.clear();
+    original[0].batch_mut().parse.clear();
 
     // In the same writer, hold the transaction of a different input.
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
@@ -127,7 +124,7 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
     // are readable, and it brings the catch-up groups written before it
     // along.
     let live = sender.enqueue_live_group(group(&w, &["live"])).unwrap();
-    sender.capture.wait_handed_on();
+    sender.archive.flush().unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -329,7 +326,7 @@ fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
     // they are parsed again from stored bytes; what was committed is not
     // written again.
     for input in ["c", "d"] {
-        let mut again = group(&w, &[input]).remove(0).batch;
+        let mut again = group(&w, &[input]).remove(0).into_batch();
         again.change = Change::Reparse { chain: 1 };
         again.observation = None;
         again.new_blob = None;

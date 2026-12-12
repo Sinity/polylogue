@@ -1,8 +1,7 @@
 //! The archive writers: one thread per archive file, each with the one
 //! connection that writes it (docs/architecture.md, Durability; WRITERS.md).
-//! The capture writer commits captured inputs whose bytes are put to
-//! `inputs.db` (the byte store records their blob rows itself,
-//! [`crate::bytes`]); the authored writer commits user requests, deliveries
+//! The inputs writer appends to the segment log and commits its catalog
+//! with the captured inputs in `inputs.db`. The authored writer commits requests, deliveries
 //! and the other acts, and restored records, to `authored.db`; the query
 //! writer commits query objects, runs and their outcomes to `queries.db`.
 //! Each commit raises its own file's commit number; together the three are
@@ -25,19 +24,18 @@
 //! the archive files by their commit numbers ([`crate::writer`]).
 use crate::archive::Archive;
 use crate::source::ArchiveSchema;
+use crate::staging::PreparedBytes;
 use crate::staging::StoredInput;
+use crate::writer::capture::CaptureJob;
 use crate::{Batch, Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
 use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
 use rusqlite::{Connection, OptionalExtension as _};
-use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-mod after;
-#[cfg(test)]
-pub(crate) use after::declared_rows as declared_after_rows;
 pub mod agreement;
 pub(crate) mod captured;
 mod hook_originals;
@@ -53,7 +51,6 @@ mod restore;
 mod saved;
 mod scoped;
 mod user_queue;
-pub use after::{ArchiveRow, FollowedRows};
 pub use dispatch::ParentLifetime;
 #[cfg(any(test, feature = "fixture"))]
 pub use dispatch::{DispatchPause, DispatchStage};
@@ -112,33 +109,8 @@ impl Position {
     }
 }
 
-/// Blob rows a capture commit writes for bytes the byte store staged.
-#[derive(Debug, Clone, Default)]
-pub struct Staged {
-    pub extents: Vec<hashed_blobs::Extent>,
-    pub end: Option<(String, u64)>,
-}
-
-/// A group of rows a writer commits in one transaction.
+/// A restoration the owning writer commits on its own.
 pub enum Group {
-    /// The rows of captured inputs: input, revision, extents and
-    /// observation, for the capture writer. Their blobs are put already;
-    /// `added` names the blobs those puts added, so each batch is told the
-    /// bytes it stored. An atomic group (a package, one consistent database
-    /// read) commits alone; other groups waiting together commit together.
-    Captured {
-        batches: Vec<Batch>,
-        added: BTreeMap<polylogue_model::BlobHash, u64>,
-        /// For each batch that starts a chain, the earlier chain of its input
-        /// its bytes begin like, found by the caller before the commit
-        /// ([`agreement`]); `None` records none.
-        agreements: Vec<Option<agreement::Agreement>>,
-        atomic: bool,
-        /// Blobs stored durably whose rows this commit writes, with the
-        /// segment's committed end ([`crate::bytes::Bytes::stage_all`]): one
-        /// `inputs.db` transaction holds the blob rows and the capture rows.
-        staged: Staged,
-    },
     /// Historical immutable hook inputs, whose whole blobs are already stored.
     RestoredHookOriginals(Vec<HookOriginal>),
     /// A complete original population and the exact carrier records it replaces.
@@ -246,9 +218,10 @@ const CAPTURE_QUEUE: usize = 256;
 type Reply = SyncSender<Result<Committed<Outcome>>>;
 
 enum Capture {
-    /// A group, and where its outcome is answered; with nobody waiting, a
-    /// failure is reported at the next flush.
-    Commit(Box<Group>, Option<Reply>),
+    Admit(captured::Admission),
+    Taken,
+    /// Restore previously acquired hook data.
+    Commit(Box<Group>, Reply),
     /// Answered once every group sent before it is committed.
     Flush(SyncSender<()>),
     Stop,
@@ -259,12 +232,13 @@ enum Signal {
     /// A message is waiting in its queue.
     Wake,
     /// A restored record (authored writer only).
-    Restored(Box<Group>, Option<Reply>),
+    Restored(Box<Group>, Reply),
     Stop,
 }
 
 struct WriterShared {
     capture: Mutex<Option<SyncSender<Capture>>>,
+    handoff: Arc<Handoff>,
     /// Wakes the authored writer; the senders of restored records use it too.
     authored: Mutex<Option<SyncSender<Signal>>>,
     queries: Mutex<Option<SyncSender<Signal>>>,
@@ -345,6 +319,7 @@ impl ArchiveWriter {
             Ok((conn, number))
         };
         let (capture, inputs) = open(ArchiveSchema::Inputs)?;
+        let segments = crate::bytes::SegmentHome::start(&capture, paths)?;
         let (authored, authored_number) = open(ArchiveSchema::Authored)?;
         let (queries, queries_number) = open(ArchiveSchema::Queries)?;
         // Result bindings name saved rows (`query_objects::validate_result_bindings`).
@@ -358,6 +333,10 @@ impl ArchiveWriter {
         let (authored_tx, authored_rx) = sync_channel(USER_QUEUE);
         let (queries_tx, queries_rx) = sync_channel(USER_QUEUE);
         let shared = Arc::new(WriterShared {
+            handoff: Arc::new(Handoff {
+                wake: capture_tx.clone(),
+                pending: AtomicUsize::new(0),
+            }),
             capture: Mutex::new(Some(capture_tx)),
             authored: Mutex::new(Some(authored_tx)),
             queries: Mutex::new(Some(queries_tx)),
@@ -382,7 +361,7 @@ impl ArchiveWriter {
         let mut queries = inner(queries, ArchiveSchema::Queries);
         let handles = vec![
             polylogue_model::spawn_named(CAPTURE_WRITER_THREAD, move || {
-                capture.run_capture(&capture_rx)
+                capture.run_capture(&capture_rx, segments)
             })?,
             polylogue_model::spawn_named(AUTHORED_WRITER_THREAD, move || {
                 authored.run_queue(&authored_rx, Queue::Authored)
@@ -435,6 +414,28 @@ impl ArchiveSender {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    pub(crate) fn admit(&self, job: CaptureJob) -> Result<()> {
+        self.send_capture(Capture::Admit(captured::Admission::Group(job)))
+    }
+
+    /// Store unattached bodies through the same queue as observations.
+    pub fn store_blobs(&self, files: Vec<PreparedBytes>) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        for file in &files {
+            if file.owner != self.0.location.root {
+                return Err(StoreError::invalid(
+                    "a prepared blob belongs to another archive",
+                ));
+            }
+            crate::to_i64(file.len(), "blob exceeds archive address space")?;
+        }
+        let (reply, wait) = sync_channel(1);
+        self.send_capture(Capture::Admit(captured::Admission::Blobs(files, reply)))?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+
     fn signal(&self, queue: Queue) -> &Mutex<Option<SyncSender<Signal>>> {
         match queue {
             Queue::Authored => &self.0.authored,
@@ -479,32 +480,11 @@ impl ArchiveSender {
         Ok(())
     }
 
-    /// Commits `group` and waits for its commit and sync. Capture groups
-    /// waiting together commit together.
+    /// Restore one group and wait for its durable position.
     pub fn commit(&self, group: Group) -> Result<Committed<Outcome>> {
-        self.enqueue(group)?
-            .recv()
-            .map_err(|_| StoreError::WriterGone)?
-    }
-
-    /// Hands `group` over without waiting for its commit.
-    pub fn enqueue(&self, group: Group) -> Result<Receiver<Result<Committed<Outcome>>>> {
         let (reply, wait) = sync_channel(1);
-        self.route(group, Some(reply))?;
-        Ok(wait)
-    }
-
-    /// Hands `group` over with nobody waiting for it; a failure is reported
-    /// at the next flush.
-    pub fn hand_over(&self, group: Group) -> Result<()> {
-        self.route(group, None)
-    }
-
-    fn route(&self, group: Group, reply: Option<Reply>) -> Result<()> {
         match group {
-            Group::Captured { .. }
-            | Group::RestoredHookOriginals(_)
-            | Group::ReplacedHookCompaction(_) => {
+            Group::RestoredHookOriginals(_) | Group::ReplacedHookCompaction(_) => {
                 self.send_capture(Capture::Commit(Box::new(group), reply))
             }
             Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
@@ -515,7 +495,8 @@ impl ArchiveSender {
                 .ok_or(StoreError::WriterGone)?
                 .send(Signal::Restored(Box::new(group), reply))
                 .map_err(|_| StoreError::WriterGone),
-        }
+        }?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
     }
 
     /// Waits until every capture group handed over before is committed.
@@ -792,33 +773,81 @@ impl Drop for WriterThread {
     }
 }
 
-type WaitingGroup = (Box<Group>, Option<Reply>);
+/// Acknowledgements never take the producer mutex. It can be held by a
+/// sender waiting for room while the inputs writer hands work to the index.
+/// A full queue already wakes the writer to recheck the count.
+pub(crate) struct Handoff {
+    pending: AtomicUsize,
+    wake: SyncSender<Capture>,
+}
+
+impl Handoff {
+    pub(crate) fn sent(self: &Arc<Self>) -> Arc<Self> {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        Arc::clone(self)
+    }
+
+    pub(crate) fn taken(&self) {
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.wake.try_send(Capture::Taken);
+        }
+    }
+}
 
 impl WriterThread {
-    /// The capture writer's loop: every group waiting commits together.
-    fn run_capture(&mut self, rx: &Receiver<Capture>) {
+    fn run_capture(&mut self, rx: &Receiver<Capture>, mut segments: crate::bytes::SegmentHome) {
         let mut idle = crate::archive::Idle::default();
-        while let Some(first) = idle.receive(rx, || self.restart_full_log(0)) {
+        let mut next = None;
+        while let Some(first) = next
+            .take()
+            .or_else(|| idle.receive(rx, || self.restart_full_log(0)))
+        {
             let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing = crate::activity::doing("writing captured inputs");
-            let mut stopping = false;
-            let mut groups = Vec::new();
-            let mut flushes = Vec::new();
-            for message in std::iter::once(first).chain(rx.try_iter()) {
-                match message {
-                    Capture::Commit(group, reply) => groups.push((group, reply)),
-                    Capture::Flush(reply) => flushes.push(reply),
-                    Capture::Stop => stopping = true,
+            match first {
+                Capture::Admit(first) => {
+                    let mut bytes = first.size();
+                    let mut jobs = vec![first];
+                    // A live change or an atomic source closes a pending turn.
+                    // A pure blob put can share a sync but never waits for the index.
+                    while jobs.len() < CAPTURE_QUEUE && bytes < 64 << 20 && !jobs[0].alone() {
+                        let message = match rx.try_recv() {
+                            Ok(message) => message,
+                            Err(_)
+                                if jobs.iter().any(captured::Admission::standalone)
+                                    || self.shared.handoff.pending.load(Ordering::Acquire) == 0 =>
+                            {
+                                break;
+                            }
+                            Err(_) => match rx.recv() {
+                                Ok(message) => message,
+                                Err(_) => break,
+                            },
+                        };
+                        match message {
+                            Capture::Taken => continue,
+                            Capture::Admit(job) if !job.alone() => {
+                                bytes = bytes.saturating_add(job.size());
+                                jobs.push(job);
+                            }
+                            other => {
+                                next = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if !self.admit(&mut segments, jobs) {
+                        return;
+                    }
                 }
-            }
-            self.commit_groups(groups);
-            for reply in flushes {
-                let _ = reply.send(());
+                Capture::Commit(group, reply) => self.restore(*group, reply),
+                Capture::Flush(reply) => {
+                    let _ = reply.send(());
+                }
+                Capture::Taken => continue,
+                Capture::Stop => return,
             }
             self.restart_full_log(crate::archive::WAL_AUTOCHECKPOINT);
-            if stopping {
-                break;
-            }
         }
     }
 
@@ -836,7 +865,7 @@ impl WriterThread {
             match signal {
                 Signal::Wake => {}
                 Signal::Restored(group, reply) => {
-                    self.commit_alone(vec![(group, reply)]);
+                    self.restore(*group, reply);
                     self.serve_users(queue);
                 }
                 Signal::Stop => break,
@@ -847,123 +876,35 @@ impl WriterThread {
         self.serve_users(queue);
     }
 
-    /// Commits the capture groups that were waiting together: independent
-    /// groups share one transaction, retried one group at a time if it fails.
-    fn commit_groups(&mut self, groups: Vec<WaitingGroup>) {
-        let (together, alone): (Vec<WaitingGroup>, Vec<WaitingGroup>) = groups
-            .into_iter()
-            .partition(|(group, _)| matches!(**group, Group::Captured { atomic: false, .. }));
-        if together.len() > 1 {
-            let mut batches = Vec::new();
-            let mut added = BTreeMap::new();
-            let mut agreements = Vec::new();
-            let mut counts = Vec::new();
-            let mut staged = Staged::default();
-            for (group, _) in &together {
-                let Group::Captured {
-                    batches: these,
-                    added: their,
-                    agreements: theirs,
-                    staged: their_staged,
-                    ..
-                } = &**group
-                else {
-                    unreachable!()
-                };
-                staged.extents.extend(their_staged.extents.iter().cloned());
-                if their_staged.end.is_some() {
-                    staged.end.clone_from(&their_staged.end);
-                }
-                counts.push(these.len());
-                batches.extend(these.iter().cloned());
-                agreements.extend(
-                    theirs
-                        .iter()
-                        .copied()
-                        .chain(std::iter::repeat(None))
-                        .take(these.len()),
-                );
-                added.extend(their.iter().map(|(hash, size)| (*hash, *size)));
+    fn restore(&mut self, group: Group, reply: Reply) {
+        let result = match group {
+            Group::RestoredRequest(prepared) => {
+                self.restore_request(*prepared).map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::Restored(committed.outcome),
+                })
             }
-            if let Ok(committed) = self.captured(batches, added, agreements, &staged) {
-                let mut stored = committed.outcome.into_iter();
-                for ((_, reply), count) in together.into_iter().zip(counts) {
-                    let outcome = Outcome::Stored(stored.by_ref().take(count).collect());
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Ok(Committed {
-                            position: committed.position,
-                            outcome,
-                        }));
-                    }
-                }
-                return self.commit_alone(alone);
-            }
-        }
-        self.commit_alone(together);
-        self.commit_alone(alone);
-    }
-
-    fn commit_alone(&mut self, groups: Vec<WaitingGroup>) {
-        for (group, reply) in groups {
-            let inputs = match &*group {
-                Group::Captured { batches, .. } => batches
-                    .iter()
-                    .map(|b| b.input.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Group::RestoredRequest(prepared) => prepared.request.id.clone(),
-                Group::RestoredAnnotation { fact, .. } => fact.id.clone(),
-                Group::RestoredHookOriginals(originals) => {
-                    format!("{} historical hook originals", originals.len())
-                }
-                Group::ReplacedHookCompaction(_) => "historical hook compaction".into(),
-            };
-            let result = match *group {
-                Group::Captured {
-                    batches,
-                    added,
-                    agreements,
-                    staged,
-                    ..
-                } => self
-                    .captured(batches, added, agreements, &staged)
+            Group::RestoredHookOriginals(originals) => {
+                self.restore_hook_originals(originals)
                     .map(|committed| Committed {
                         position: committed.position,
                         outcome: Outcome::Stored(committed.outcome),
-                    }),
-                Group::RestoredRequest(prepared) => {
-                    self.restore_request(*prepared).map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Restored(committed.outcome),
                     })
-                }
-                Group::RestoredHookOriginals(originals) => self
-                    .restore_hook_originals(originals)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Stored(committed.outcome),
-                    }),
-                Group::ReplacedHookCompaction(replacement) => self
-                    .replace_hook_compaction(replacement)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::ReplacedHookCompaction(committed.outcome),
-                    }),
-                Group::RestoredAnnotation { fact, import } => self
-                    .restore_annotation(*fact, import)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Restored(committed.outcome),
-                    }),
-            };
-            match (reply, result) {
-                (Some(reply), result) => {
-                    let _ = reply.send(result);
-                }
-                (None, Err(error)) => self.failed(format_args!("input {inputs}"), &error),
-                (None, Ok(_)) => {}
             }
-        }
+            Group::ReplacedHookCompaction(replacement) => self
+                .replace_hook_compaction(replacement)
+                .map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::ReplacedHookCompaction(committed.outcome),
+                }),
+            Group::RestoredAnnotation { fact, import } => self
+                .restore_annotation(*fact, import)
+                .map(|committed| Committed {
+                    position: committed.position,
+                    outcome: Outcome::Restored(committed.outcome),
+                }),
+        };
+        let _ = reply.send(result);
     }
 
     /// The position as it stands, for a request that writes nothing.
@@ -971,9 +912,7 @@ impl WriterThread {
         Ok(*self.shared.followed.locked())
     }
 
-    /// An immediate transaction on the writer's connection: the byte store
-    /// writes blob rows on a connection of its own, so a transaction that
-    /// reads before it writes takes the write lock first.
+    /// Take the write lock before reading the head of this file.
     fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
         Ok(rusqlite::Transaction::new_unchecked(
             &self.conn,

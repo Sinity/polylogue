@@ -253,6 +253,7 @@ impl WriterThread {
             stored.push(StoredInput {
                 input,
                 chain: 1,
+                revision: Some(1),
                 length,
                 already_stored,
                 bytes_written: 0,

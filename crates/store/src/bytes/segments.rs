@@ -11,65 +11,14 @@
 //! follow the selected segment until it has a committed group. Within the
 //! selected segment, `committed-length` helps recognize bytes committed by
 //! a newer copy of `inputs.db` before recovering an unfinished append.
-use super::{ByteStore, StoredGroup};
 use crate::paths::{HomePaths, SEGMENT_TARGET, segment_name, segment_number};
-use crate::{Archive, Result, StoreError};
+use crate::staging::PreparedBytes;
+use crate::{Result, StoreError, WriteReport};
 use rusqlite::Connection;
 use std::os::unix::fs::FileExt as _;
 use std::time::Instant;
 
-/// The segment log of an archive, written by its own thread.
-pub struct Segments {
-    thread: super::PutThread,
-}
-
-impl Segments {
-    /// Opens the archive's current segment, cutting an uncommitted tail, and
-    /// starts the thread that appends to it. A segment holding bytes past the
-    /// length its record names that a newer record committed stops the open.
-    pub fn start(archive: &Archive) -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        crate::source::attach(
-            &conn,
-            &archive.paths,
-            &[crate::source::ArchiveSchema::Inputs],
-        )?;
-        let (number, writer) = open(&conn, &archive.paths)?;
-        drop(conn);
-        let home = SegmentHome {
-            paths: archive.paths.clone(),
-            number,
-            writer: Some(writer),
-        };
-        Ok(Self {
-            thread: super::PutThread::start(archive, "polylogue-segments", home)?,
-        })
-    }
-}
-
-impl super::Bytes for Segments {
-    fn put_all(&self, blobs: Vec<super::PreparedBlob>) -> Result<super::PutResult> {
-        self.thread.put_all(blobs)
-    }
-
-    fn stage_all(&self, blobs: Vec<super::PreparedBlob>) -> Result<super::StagedBlobs> {
-        self.thread.stage_all(blobs)
-    }
-
-    fn open(
-        &self,
-        hash: &polylogue_model::BlobHash,
-        range: std::ops::Range<u64>,
-    ) -> Result<Box<dyn std::io::Read + Send>> {
-        self.thread.open(hash, range)
-    }
-
-    fn close(&self) {
-        self.thread.stop();
-    }
-}
-
-struct SegmentHome {
+pub(crate) struct SegmentHome {
     paths: HomePaths,
     /// The number of the segment being appended to.
     number: u32,
@@ -77,8 +26,22 @@ struct SegmentHome {
     writer: Option<hashed_blobs::SegmentWriter>,
 }
 
-impl ByteStore for SegmentHome {
-    fn store(&mut self, conn: &Connection, blobs: Vec<super::PreparedBlob>) -> Result<StoredGroup> {
+impl SegmentHome {
+    pub(crate) fn start(conn: &Connection, paths: &HomePaths) -> Result<Self> {
+        let (number, writer) = open(conn, paths)?;
+        Ok(Self {
+            paths: paths.clone(),
+            number,
+            writer: Some(writer),
+        })
+    }
+
+    pub(super) fn store(
+        &mut self,
+        conn: &Connection,
+        blobs: Vec<&PreparedBytes>,
+        report: &mut WriteReport,
+    ) -> Result<hashed_blobs::SyncedGroup> {
         let append = Instant::now();
         if self.writer.is_none() {
             let (number, writer) = open(conn, &self.paths)?;
@@ -86,8 +49,8 @@ impl ByteStore for SegmentHome {
             self.writer = Some(writer);
         }
         let writer = self.writer.as_mut().expect("opened segment writer");
-        let prepared = blobs.into_iter().map(super::PreparedBlob::into_prepared);
-        // Only this put thread records blobs. The group already checked
+        let prepared = blobs.into_iter().map(PreparedBytes::prepared);
+        // Only the inputs writer records blobs. The group already checked
         // these hashes against its catalog before opening their encodings.
         let pending = writer.append_group(prepared, |_| Ok(None))?;
         let append_seconds = append.elapsed().as_secs_f64();
@@ -96,21 +59,29 @@ impl ByteStore for SegmentHome {
         let synced = pending.wait()?;
         let sync_wait_seconds = wait.elapsed().as_secs_f64();
         crate::fault::check("segment.after_sync", "")?;
-        Ok(StoredGroup {
-            extents: synced.extents.clone(),
-            end: Some((segment_name(self.number), synced.end)),
-            syncs: synced.metrics.syncs,
-            bytes_written: synced.metrics.appended_bytes,
-            append_seconds,
-            sync_wait_seconds,
-            acknowledge: Some(synced),
-        })
+        report.segment_syncs = synced.metrics.syncs;
+        report.segment_bytes_written = synced.metrics.appended_bytes;
+        report.blobs_appended = synced.extents.len() as u64;
+        report.archive_write.blob_append_seconds = append_seconds;
+        report.archive_write.blob_sync_wait_seconds = sync_wait_seconds;
+        Ok(synced)
     }
 
-    fn recorded(&mut self, stored: StoredGroup) -> Result<()> {
-        let synced = stored
-            .acknowledge
-            .ok_or_else(|| StoreError::internal("a segment group without its sync"))?;
+    pub(crate) fn catalog(
+        &self,
+        conn: &Connection,
+        synced: &hashed_blobs::SyncedGroup,
+    ) -> Result<()> {
+        for extent in &synced.extents {
+            if !crate::blobs::insert_extent(conn, extent)? {
+                return Err(StoreError::internal("a new blob appeared during admission"));
+            }
+        }
+        crate::blobs::record_committed_end(conn, &segment_name(self.number), synced.end)?;
+        crate::fault::check("bytes.rows", "")
+    }
+
+    pub(crate) fn recorded(&mut self, synced: hashed_blobs::SyncedGroup) -> Result<()> {
         let writer = self
             .writer
             .as_mut()
@@ -126,7 +97,7 @@ impl ByteStore for SegmentHome {
         Ok(())
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.writer = None;
     }
 }

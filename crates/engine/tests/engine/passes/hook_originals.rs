@@ -112,10 +112,9 @@ fn round_trip(reverse: bool) -> BTreeMap<String, Vec<polylogue_model::Event>> {
         assert!(carrier_import.refused.is_empty(), "{carrier_import:?}");
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let writer = engine.writer();
-        let bytes = writer.bytes();
         for body in &bodies {
-            bytes
-                .put(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
+            writer
+                .store_blob(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
                 .unwrap();
         }
 
@@ -296,8 +295,7 @@ fn historical_hook_originals_without_invocation_id_have_distinct_statements() {
         .unwrap();
     let writer = engine.writer();
     writer
-        .bytes()
-        .put(engine.archive.prepare_bytes(old.as_bytes()).unwrap())
+        .store_blob(engine.archive.prepare_bytes(old.as_bytes()).unwrap())
         .unwrap();
     writer
         .archive()
@@ -414,8 +412,7 @@ fn historical_hook_compaction_preserves_occurrences_and_unreplaced_carrier_recor
         let writer = engine.writer();
         for body in [&original_a, &original_b] {
             writer
-                .bytes()
-                .put(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
+                .store_blob(engine.archive.prepare_bytes(body.as_bytes()).unwrap())
                 .unwrap();
         }
         let sender = writer.archive();

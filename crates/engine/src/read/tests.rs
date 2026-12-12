@@ -28,8 +28,7 @@ fn stats(source: &ImportedBlobReader) -> hashed_blobs::VerificationStats {
 
 fn commit_blob(engine: &crate::Engine, bytes: impl std::io::Read) -> polylogue_model::BlobHash {
     let file = engine.archive.prepare_bytes(bytes).unwrap();
-    let blob = polylogue_store::NewBlob::whole(file.hash(), file.len());
-    engine.writer.store_blob(blob, Some(file)).unwrap()
+    engine.writer.store_blob(file).unwrap()
 }
 
 #[test]
@@ -251,6 +250,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         route: polylogue_model::Route::Live,
     };
     let file = crate::file_capture::FileCapture {
+        expected_head: None,
         path: path.clone(),
         input: input.clone(),
         facts,

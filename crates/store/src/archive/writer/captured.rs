@@ -1,19 +1,25 @@
-//! Archive rows for captured inputs whose bytes are put: inputs,
-//! revisions, extents and observations, numbered by the archive's write
-//! counter, committed in one transaction per group.
+//! One admission turn appends new bodies, syncs once and commits their
+//! catalog entries with the accepted source units in a single transaction.
 
 use super::*;
 use crate::ConnExt as _;
 use crate::OptionExt as _;
 use crate::blobs::Change;
+use crate::bytes::SegmentHome;
 use crate::input_rows::{
     Extent, InputRows, ObservationEffect, ObservationRow, Revision, RevisionKind,
 };
 use crate::row::{Rows as _, row};
+use crate::staging::PreparedBatch;
 use crate::{ImportMember, NewBlob};
+use agreement::Agreement;
 use polylogue_model::BlobHash;
 use rusqlite::{Transaction, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read as _;
+use std::time::Instant;
+
+mod imports;
 
 row! {
     struct RevisionLength {
@@ -23,25 +29,6 @@ row! {
     statements {
         const LATEST = "SELECT chain, length FROM inputs.revision WHERE input = ?1
             ORDER BY number DESC LIMIT 1";
-    }
-}
-
-row! {
-    struct RepeatedImport {
-        chain: i64,
-        length: i64,
-        observed: bool,
-    }
-    statements {
-        const MATCHING = "SELECT r.chain,r.length,
-               EXISTS(SELECT 1 FROM inputs.observation o WHERE o.input=?1 AND o.machine=?4 AND o.path_bytes=?5 AND o.kind='imported' AND json_extract(o.details_json,'$.import') IS json_extract(?6,'$.import') AND json_extract(o.details_json,'$.import_format') IS json_extract(?6,'$.import_format')) AS observed
-             FROM inputs.revision r WHERE r.input=?1
-               AND r.number=(SELECT max(number) FROM inputs.revision WHERE input=?1)
-               AND r.length=?2
-               AND (SELECT count(*) FROM inputs.extent WHERE input=?1 AND chain=r.chain)=1
-               AND EXISTS(SELECT 1 FROM inputs.extent x JOIN inputs.blob b ON b.hash=x.blob
-                   WHERE x.input=?1 AND x.chain=r.chain AND x.chain_offset=0
-                     AND x.length=?2 AND x.blob_offset=0 AND x.blob=?3 AND b.length=?2)";
     }
 }
 
@@ -68,130 +55,265 @@ row! {
     }
 }
 
-row! {
-    struct ObservationOrdinal {
-        ordinal: i64,
+pub(super) enum Admission {
+    Group(CaptureJob),
+    Blobs(Vec<PreparedBytes>, SyncSender<Result<()>>),
+}
+
+impl Admission {
+    pub(super) fn standalone(&self) -> bool {
+        matches!(self, Self::Blobs(..))
     }
-    statements {
-        const NEXT = "SELECT count(*)+1 AS ordinal FROM inputs.observation WHERE commit_number = ?1";
+
+    pub(super) fn alone(&self) -> bool {
+        matches!(self, Self::Group(job) if job.live || job.atomic)
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        match self {
+            Self::Blobs(files, _) => files.iter().map(PreparedBytes::len).sum(),
+            Self::Group(job) => job
+                .units
+                .iter()
+                .flatten()
+                .flat_map(PreparedBatch::files)
+                .map(PreparedBytes::len)
+                .sum(),
+        }
     }
 }
 
+fn errors(count: usize, error: StoreError) -> Vec<Result<StoredInput>> {
+    let mut errors: Vec<_> = (1..count).map(|_| Err(error.for_group_member())).collect();
+    errors.insert(0, Err(error));
+    errors
+}
+
+/// The files of a malformed preparation never reach the segment. A valid
+/// preparation can still encounter a conflicting head or a refused source
+/// inside the transaction. Its synced bytes then remain in the catalog.
+struct Unit<'a> {
+    items: &'a mut [PreparedBatch],
+    agreements: Result<Vec<Option<Agreement>>>,
+}
+
 impl WriterThread {
-    /// Commits the rows of `batches`, whose blobs are put, in one
-    /// transaction, and answers where each batch's bytes are. A batch that
-    /// only parses stored bytes, and an import already recorded the same
-    /// way, write nothing.
-    pub(super) fn captured(
-        &mut self,
-        mut batches: Vec<Batch>,
-        mut added: BTreeMap<BlobHash, u64>,
-        agreements: Vec<Option<super::agreement::Agreement>>,
-        staged: &super::Staged,
-    ) -> Result<Committed<Vec<StoredInput>>> {
-        // Staged blob rows always need the transaction below.
-        let nothing_staged = staged.extents.is_empty() && staged.end.is_none();
-        if nothing_staged && batches.iter().all(Batch::replays_stored_bytes) {
-            let stored = replay_receipts(&self.conn, batches.iter())?;
-            return Ok(Committed {
-                position: self.position()?,
-                outcome: stored,
-            });
-        }
-        for batch in &batches {
-            check(&self.conn, batch)?;
-        }
-        if nothing_staged && let Some(stored) = repeated_imports(&self.conn, &batches)? {
-            return Ok(Committed {
-                position: self.position()?,
-                outcome: stored,
-            });
-        }
-        let committing = std::time::Instant::now();
-        let tx = self.begin()?;
-        tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-        let seq = self.bump(&tx)?;
-        // Staged blob rows are changes of their own: a commit holding only
-        // them still commits.
-        let counted = tx.total_changes();
-        // The staged blobs' rows commit with the capture rows that cite them.
-        for extent in &staged.extents {
-            if crate::blobs::insert_extent(&tx, extent)? {
-                added.insert(BlobHash(extent.hash.0), extent.decoded_len);
-            }
-        }
-        if let Some((segment, end)) = &staged.end {
-            crate::blobs::record_committed_end(&tx, segment, *end)?;
-        }
-        let mut stored = Vec::new();
-        let mut seen = BTreeSet::new();
-        for (b, agreement) in batches
-            .iter_mut()
-            .zip(agreements.into_iter().chain(std::iter::repeat(None)))
-        {
-            let bytes_written = b
-                .new_blob
-                .iter()
-                .chain(&b.blobs)
-                .flat_map(NewBlob::parts)
-                .filter_map(|part| added.remove(&part.hash))
-                .sum();
-            // An immutable import named by its bytes may be stored already, or
-            // appear twice in a group (equal container members).
-            let known = if b.input.route.is_imported() && b.new_blob.is_some() {
-                tx.maybe(&RevisionLength::LATEST, [&b.input.id])?
-            } else {
-                None
-            };
-            let again = !seen.insert(b.input.id.clone());
-            if b.input.route.is_imported() && b.new_blob.is_some() && (known.is_some() || again) {
-                let new_blob = b.new_blob.as_ref().expect("checked new_blob");
-                // Empty bytes are stored with no extent.
-                let same: bool = tx.scalar("SELECT CASE WHEN ?2 <> ?3 THEN 0 WHEN ?3 = 0 THEN count(*) = 0
-                            ELSE count(*) = 1 AND min(chain_offset) = 0 AND min(length) = ?3 AND min(blob) = ?4 END
-                     FROM inputs.extent WHERE input = ?1 AND chain = (SELECT chain FROM inputs.revision WHERE input = ?1 ORDER BY number DESC LIMIT 1)", params![b.input.id, known.map_or(b.length as i64, |row| row.length), b.length as i64, &new_blob.hash.0[..]])?;
-                if !same {
-                    return Err(StoreError::Conflict(
-                        "an import named by its bytes holds other bytes".into(),
-                    ));
-                }
-                b.change = Change::Unchanged;
-                b.new_blob = None;
-            }
-            let (chain, _) = write_bytes(&tx, b, seq, agreement)?;
-            let chain = chain.or_invalid("stored bytes produced no chain")?;
-            crate::fault::check("import.rows", &b.input.id)?;
-            let already_stored = again
-                || matches!(
-                    b.change,
-                    Change::Unchanged | Change::Observed { .. } | Change::Shorter { .. }
+    pub(super) fn admit(&self, home: &mut SegmentHome, mut jobs: Vec<Admission>) -> bool {
+        let result = self.store(home, &mut jobs);
+        let mut running = true;
+        let (position, mut receipts, mut failure) = match result {
+            Ok(commit) => (commit.position, commit.outcome.into_iter(), None),
+            Err(error) => {
+                // Never reuse append state across an interrupted store. A
+                // failed disk or unknown SQL outcome ends this writer.
+                home.reset();
+                running = !matches!(
+                    error,
+                    StoreError::Sqlite(_)
+                        | StoreError::StorageFailed(_)
+                        | StoreError::StoredValue { .. }
+                        | StoreError::BlobCorrupt(_)
+                        | StoreError::Blobs(hashed_blobs::Error::Io(_))
                 );
-            stored.push(StoredInput {
-                input: b.input.id.clone(),
-                chain,
-                length: b.length,
-                already_stored,
-                bytes_written,
-            });
+                (Position::default(), Vec::new().into_iter(), Some(error))
+            }
+        };
+        let count = jobs.len();
+        for (n, job) in jobs.into_iter().enumerate() {
+            let error = if n + 1 == count {
+                failure.take()
+            } else {
+                failure.as_ref().map(StoreError::for_group_member)
+            };
+            match job {
+                Admission::Blobs(files, reply) => {
+                    drop(files);
+                    let _ = reply.send(error.map_or(Ok(()), Err));
+                }
+                Admission::Group(job) => {
+                    let count = job.units.iter().map(Vec::len).sum();
+                    let stored = match error {
+                        Some(error) => errors(count, error),
+                        None => receipts.by_ref().take(count).collect(),
+                    };
+                    job.finish(position, stored, Some(&self.shared.handoff));
+                }
+            }
         }
-        if tx.total_changes() == counted {
-            // A step that names the chain its stored bytes are in writes nothing.
+        running
+    }
+
+    fn store(
+        &self,
+        home: &mut SegmentHome,
+        jobs: &mut [Admission],
+    ) -> Result<Committed<Vec<Result<StoredInput>>>> {
+        let mut units = Vec::new();
+        let mut standalone = Vec::new();
+        for job in jobs {
+            match job {
+                Admission::Group(job) => {
+                    for items in &mut job.units {
+                        let agreements = match items
+                            .iter()
+                            .try_for_each(|item| item.validate(&self.shared.location.root))
+                        {
+                            Ok(()) => Ok(self.agreements(items)?),
+                            Err(error) => Err(error),
+                        };
+                        units.push(Unit { items, agreements });
+                    }
+                }
+                Admission::Blobs(files, _) => standalone.extend(files.iter()),
+            }
+        }
+        let mut work = WriteReport::default();
+        let files = units
+            .iter()
+            .filter(|unit| unit.agreements.is_ok())
+            .flat_map(|unit| unit.items.iter().flat_map(PreparedBatch::files))
+            .chain(standalone);
+        let synced = home.append(&self.conn, files, &mut work)?;
+        let has_sources = !units.is_empty();
+        if has_sources {
+            crate::fault::check("capture.between_put_and_commit", "")?;
+        }
+        let commit = if synced.is_some() || has_sources {
+            self.write_units(home, synced.as_ref(), units, &mut work)?
+        } else {
+            Committed {
+                position: self.position()?,
+                outcome: Vec::new(),
+            }
+        };
+        {
+            let mut report = self.shared.report.locked();
+            report.batches += work.batches;
+            report.segment_syncs += work.segment_syncs;
+            report.segment_bytes_written += work.segment_bytes_written;
+            report.blobs_appended += work.blobs_appended;
+            report.blobs_deduplicated += work.blobs_deduplicated;
+            report.archive_write.add(work.archive_write);
+        }
+        if let Some(synced) = synced {
+            home.recorded(synced)?;
+        }
+        if has_sources {
+            crate::fault::check("capture.after_commit", "")?;
+        }
+        Ok(commit)
+    }
+
+    fn write_units(
+        &self,
+        home: &SegmentHome,
+        synced: Option<&hashed_blobs::SyncedGroup>,
+        units: Vec<Unit<'_>>,
+        work: &mut WriteReport,
+    ) -> Result<Committed<Vec<Result<StoredInput>>>> {
+        let committing = Instant::now();
+        let tx = self.begin()?;
+        let seq = crate::source::commit_number(&tx, self.schema)?
+            .checked_add(1)
+            .or_internal("inputs commit number exhausted")?;
+        let seq = crate::to_i64(seq, "inputs commit number exhausted")?;
+        let mut added = HashSet::new();
+        if let Some(synced) = synced {
+            home.catalog(&tx, synced)?;
+            added.extend(synced.extents.iter().map(|e| BlobHash(e.hash.0)));
+        }
+        let mut outcome = Vec::new();
+        let mut ordinal = 0;
+        let mut captured = false;
+        for Unit { items, agreements } in units {
+            let agreements = match agreements {
+                Ok(agreements) => agreements,
+                Err(error) => {
+                    outcome.extend(errors(items.len(), error));
+                    continue;
+                }
+            };
+            // Immediate foreign keys: the catalog, revision, and nested
+            // container all precede their references. A failed unit cannot
+            // leave a constraint for an unrelated unit to discover at COMMIT.
+            tx.execute_batch("SAVEPOINT source")?;
+            let mut next = ordinal;
+            let mut changed = false;
+            let result = items
+                .iter_mut()
+                .zip(agreements)
+                .map(|(item, agreement)| {
+                    let (stored, wrote) = store_item(&tx, item, seq, &mut next, agreement)?;
+                    changed |= wrote;
+                    Ok(stored)
+                })
+                .collect::<Result<Vec<_>>>()
+                .map_err(|error| match error {
+                    // An explicit row rejection belongs to this source.
+                    // Other SQL failures invalidate the whole transaction.
+                    StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, Some(reason)))
+                        if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER =>
+                    {
+                        StoreError::Conflict(reason)
+                    }
+                    other => other,
+                });
+            match result {
+                Ok(stored) => {
+                    tx.execute_batch("RELEASE source")?;
+                    ordinal = next;
+                    captured |= changed;
+                    for (item, mut stored) in items.iter().zip(stored) {
+                        stored.bytes_written = item
+                            .files()
+                            .iter()
+                            .filter(|file| added.remove(&file.hash()))
+                            .map(PreparedBytes::len)
+                            .sum();
+                        work.batches += u64::from(item.batch().parse.is_empty());
+                        outcome.push(Ok(stored));
+                    }
+                }
+                Err(
+                    error @ (StoreError::Invalid(_)
+                    | StoreError::Conflict(_)
+                    | StoreError::Refused(_)
+                    | StoreError::SourceChanged(_)
+                    | StoreError::Internal(_)
+                    | StoreError::NotFound(_)),
+                ) => {
+                    tx.execute_batch("ROLLBACK TO source; RELEASE source")?;
+                    outcome.extend(errors(items.len(), error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !captured && synced.is_none() {
             tx.rollback()?;
             return Ok(Committed {
                 position: self.position()?,
-                outcome: stored,
+                outcome,
             });
         }
-        let position = self.commit_capture(tx, seq)?;
+        // Even a catalog-only change belongs to the history an index may
+        // have consulted. The capture census advances only for source facts.
+        let number = self.bump(&tx)?;
+        debug_assert_eq!(seq, number);
+        let position = if captured {
+            self.commit_capture(tx, number)?
+        } else {
+            self.commit(tx, number, crate::completion::CommittedParts::CONTENT)?
+        };
         let seconds = committing.elapsed().as_secs_f64();
-        let mut report = self.shared.report.locked();
-        report.batches += batches.iter().filter(|b| b.parse.is_empty()).count() as u64;
-        report.archive_write.capture_commits += 1;
-        report.archive_write.capture_commit_seconds += seconds;
-        Ok(Committed {
-            position,
-            outcome: stored,
-        })
+        if captured {
+            work.archive_write.capture_commits = 1;
+            work.archive_write.capture_commit_seconds = seconds;
+        }
+        if synced.is_some() {
+            work.archive_write.blob_catalog_commits = 1;
+            work.archive_write.blob_catalog_commit_seconds = seconds;
+        }
+        Ok(Committed { position, outcome })
     }
 
     pub(super) fn commit_capture(&self, tx: Transaction<'_>, seq: i64) -> Result<Position> {
@@ -220,6 +342,7 @@ pub(crate) fn replay_receipts<'a>(
             Ok(StoredInput {
                 input: batch.input.id.clone(),
                 chain: stored_parse_chain(conn, batch)?,
+                revision: None,
                 length: batch.length,
                 already_stored: true,
                 bytes_written: 0,
@@ -240,7 +363,10 @@ fn check(conn: &Connection, b: &Batch) -> Result<()> {
         b.observation.as_ref().and_then(|o| o.import.as_ref()),
     )?;
     if b.new_blob.as_ref().is_some_and(|new_blob| {
-        new_blob.parts().map(|part| part.size).sum::<u64>() != new_blob.size
+        new_blob
+            .parts()
+            .try_fold(0u64, |sum, part| sum.checked_add(part.size))
+            != Some(new_blob.size)
     }) {
         return Err(StoreError::Invalid(
             "the chunks of new bytes do not add up to their length".into(),
@@ -257,86 +383,120 @@ fn check(conn: &Connection, b: &Batch) -> Result<()> {
     Ok(())
 }
 
-/// A retry of an unchanged import group has nothing new to write. A new
-/// path, receiver or import membership is a new observation even for known
-/// bytes.
-fn repeated_imports(conn: &Connection, group: &[Batch]) -> Result<Option<Vec<StoredInput>>> {
-    let mut stored = Vec::with_capacity(group.len());
-    for b in group {
-        let (Some(observation), Some(blob)) = (&b.observation, &b.new_blob) else {
-            return Ok(None);
-        };
-        if !b.input.route.is_imported() || !b.parse.is_empty() || !b.blobs.is_empty() {
-            return Ok(None);
-        }
-        let details = observation
-            .import
-            .as_ref()
-            .map(|member| {
-                serde_json::to_string(
-                    &serde_json::json!({"import":member,"import_format":member.format}),
-                )
-            })
-            .transpose()?;
-        let Some(RepeatedImport {
-            chain,
-            length,
-            observed: true,
-        }) = conn.maybe(
-            &RepeatedImport::MATCHING,
-            params![
-                b.input.id,
-                b.length as i64,
-                &blob.hash.0[..],
-                observation.machine,
-                observation.path_bytes,
-                details
-            ],
-        )?
-        else {
-            return Ok(None);
-        };
-        stored.push(StoredInput {
-            input: b.input.id.clone(),
-            chain,
-            length: length as u64,
-            already_stored: true,
-            bytes_written: 0,
-        });
-    }
-    Ok(Some(stored))
-}
-
-/// Stores the bytes' rows and returns the revision chain the batch's
-/// records are in (`None` when there is none: a disappearance before any
-/// revision), with the archive rows it wrote, if any.
-pub(crate) fn write_bytes(
+fn store_item(
     tx: &Transaction<'_>,
-    b: &Batch,
+    item: &mut PreparedBatch,
     seq: i64,
-    agreement: Option<super::agreement::Agreement>,
-) -> Result<(Option<i64>, Option<InputRows>)> {
-    tx.prepare_cached("INSERT OR IGNORE INTO inputs.input(id, origin) VALUES (?1, ?2)")?
-        .execute(params![b.input.id, b.input.format])?;
-    for part in b.blobs.iter().flat_map(NewBlob::parts) {
-        check_blob_size(tx, part)?;
-    }
+    ordinal: &mut u64,
+    agreement: Option<Agreement>,
+) -> Result<(StoredInput, bool)> {
+    let b = item.batch();
+    check(tx, b)?;
     if matches!(b.change, Change::Reparse { .. }) {
-        return Ok((Some(stored_parse_chain(tx, b)?), None));
+        return Ok((
+            StoredInput {
+                input: b.input.id.clone(),
+                revision: None,
+                chain: stored_parse_chain(tx, b)?,
+                length: b.length,
+                already_stored: true,
+                bytes_written: 0,
+            },
+            false,
+        ));
     }
-    let (chain, mut rows) = input_rows(tx, b, seq, agreement)?;
+    let latest = tx.maybe(&LatestRevision::OF_INPUT, [&b.input.id])?;
+    if (item.expects_missing() && latest.is_some())
+        || item.expected_head().is_some_and(|expected| {
+            latest
+                .as_ref()
+                .map(|r| (r.number, r.chain, r.length as u64))
+                != Some(expected)
+        })
+    {
+        return Err(StoreError::SourceChanged(
+            "the stored head changed before admission",
+        ));
+    }
+    let mut repeated = false;
+    if b.input.route.is_imported()
+        && let Some(blob) = &b.new_blob
+        && let Some(known) = &latest
+    {
+        // An empty import still owns an encoded empty frame. A non-empty
+        // import must be exactly one whole blob, including its offset.
+        let same: bool = tx.scalar(
+            "SELECT EXISTS(SELECT 1 FROM inputs.blob WHERE hash=?3 AND length=?4)
+                AND (SELECT CASE WHEN ?4 = 0 THEN count(*) = 0
+                     ELSE count(*) = 1 AND min(chain_offset)=0 AND min(blob_offset)=0
+                        AND min(length)=?4 AND min(blob)=?3 END
+                     FROM inputs.extent WHERE input=?1 AND chain=?2)",
+            params![b.input.id, known.chain, &blob.hash.0[..], b.length as i64],
+        )?;
+        if known.length != b.length as i64 || !same {
+            return Err(StoreError::Conflict(
+                "an import named by its bytes holds other bytes".into(),
+            ));
+        }
+        repeated = imports::repeated(tx, b)?;
+        let b = item.batch_mut();
+        b.change = Change::Unchanged;
+        b.new_blob = None;
+        if repeated {
+            b.observation = None;
+        }
+    }
+    let b = item.batch_mut();
+    let latest = latest
+        .map(|row| {
+            RevisionKind::from_name(&row.produced)
+                .map(|kind| (row.number, row.chain, row.length, kind))
+                .ok_or_else(|| {
+                    StoreError::stored(3, format!("revision produced {:?}", row.produced))
+                })
+        })
+        .transpose()?;
+    let (chain, mut rows) = input_rows_at(tx, b, latest, agreement)?;
+    let chain = chain.or_invalid("stored bytes produced no chain")?;
+    if let (Some(read), Some(blob)) = (&mut rows.capture_read, &mut b.new_blob) {
+        read.chunks = std::mem::take(&mut blob.chunks);
+    }
     if rows
         .revision
         .as_ref()
         .is_some_and(|r| r.chain == r.number && r.produced.starts_chain())
     {
-        rows.chain = Some(agreement.unwrap_or(super::agreement::Agreement::NONE));
+        rows.chain = Some(agreement.unwrap_or(Agreement::NONE));
     }
-    for part in b.new_blob.iter().flat_map(NewBlob::parts) {
-        check_blob_size(tx, part)?;
+    let revision = rows
+        .revision
+        .as_ref()
+        .map(|r| r.number)
+        .or_else(|| rows.observation.as_ref().and_then(|o| o.seen.revision()))
+        .or_else(|| repeated.then(|| latest.unwrap().0));
+    let changed = rows.revision.is_some() || rows.observation.is_some();
+    if changed {
+        if let Some(observation) = &mut rows.observation {
+            *ordinal += 1;
+            observation.id = observation_id(seq, *ordinal, &b.input.id);
+        }
+        rows.insert(tx, seq)?;
+        crate::fault::check("import.rows", &b.input.id)?;
     }
-    rows.insert(tx, seq)?;
-    Ok((chain, Some(rows)))
+    Ok((
+        StoredInput {
+            input: b.input.id.clone(),
+            revision,
+            chain,
+            length: b.length,
+            already_stored: matches!(
+                b.change,
+                Change::Unchanged | Change::Observed { .. } | Change::Shorter { .. }
+            ),
+            bytes_written: 0,
+        },
+        changed,
+    ))
 }
 
 // A chain only grows. Seek the latest revision first so replay of
@@ -372,34 +532,9 @@ pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64
 /// What one step of an input adds to the archive, from the input's latest
 /// revision and the step's change.
 /// Returns it with the revision chain the step's records are in.
-fn input_rows(
-    tx: &Connection,
-    b: &Batch,
-    seq: i64,
-    agreement: Option<super::agreement::Agreement>,
-) -> Result<(Option<i64>, InputRows)> {
-    let latest = tx
-        .maybe(&LatestRevision::OF_INPUT, [&b.input.id])?
-        .map(
-            |LatestRevision {
-                 number,
-                 chain,
-                 length,
-                 produced,
-             }| {
-                RevisionKind::from_name(&produced)
-                    .map(|produced| (number, chain, length, produced))
-                    .ok_or_else(|| StoreError::stored(3, format!("revision produced {produced:?}")))
-            },
-        )
-        .transpose()?;
-    input_rows_at(tx, b, seq, latest, agreement)
-}
-
 fn input_rows_at(
     tx: &Connection,
     b: &Batch,
-    seq: i64,
     latest: Option<(i64, i64, i64, RevisionKind)>,
     agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, InputRows)> {
@@ -445,7 +580,7 @@ fn input_rows_at(
             revision: number,
             length: b.length,
         };
-        rows.observation = observation(tx, b, seen, seq)?;
+        rows.observation = observation(b, seen)?;
         return Ok((Some(chain), rows));
     }
     if let Change::Shorter { chain } = b.change {
@@ -469,13 +604,11 @@ fn input_rows_at(
             ));
         }
         rows.observation = observation(
-            tx,
             b,
             ObservationEffect::Prefix {
                 chain,
                 length: b.length,
             },
-            seq,
         )?;
         return Ok((Some(chain), rows));
     }
@@ -500,18 +633,28 @@ fn input_rows_at(
     // never land on a stored extent. `None` when they are stored already.
     let (number, chain, offset) = match (&b.change, b.continues, latest) {
         (Change::Disappeared, _, latest) => {
-            rows.observation = observation(tx, b, ObservationEffect::Deleted, seq)?;
+            rows.observation = observation(b, ObservationEffect::Deleted)?;
             return Ok((latest.map(|l| l.1), rows));
+        }
+        (_, true, None) => {
+            return Err(StoreError::invalid(
+                "a continuation needs a stored revision",
+            ));
         }
         (_, true, Some((number, chain, length, produced))) => {
             never_shorter(b, length)?;
             rows.revision = Some(revision(number, produced, chain));
             (number, chain, Some(length as u64))
         }
-        (Change::Unchanged, _, Some((number, chain, _, _))) => {
-            if b.new_blob.is_some() {
+        (Change::Unchanged, _, Some((number, chain, length, _))) => {
+            if b.new_blob.is_some() || (!b.blobs.is_empty() && b.capture_read.is_none()) {
                 return Err(StoreError::Invalid(
                     "an unchanged step adds no bytes".into(),
+                ));
+            }
+            if b.length != length as u64 {
+                return Err(StoreError::invalid(
+                    "an unchanged step must name the stored length",
                 ));
             }
             (number, chain, None)
@@ -568,6 +711,11 @@ fn input_rows_at(
         }
     };
     if let (Some(new_blob), Some(offset)) = (&b.new_blob, offset) {
+        if offset.checked_add(new_blob.size) != Some(b.length) {
+            return Err(StoreError::invalid(
+                "the new bytes must reach the declared input end",
+            ));
+        }
         rows.extents = extents(new_blob, chain, offset);
     }
     if b.observation.is_some() && !b.continues {
@@ -617,7 +765,7 @@ fn input_rows_at(
                         })
             });
         if !revision_only {
-            rows.observation = observation(tx, b, seen, seq)?;
+            rows.observation = observation(b, seen)?;
         }
     }
     Ok((Some(chain), rows))
@@ -684,28 +832,11 @@ pub(crate) fn extents(new_blob: &NewBlob, chain: i64, offset: u64) -> Vec<Extent
         .collect()
 }
 
-/// Refuses a chunk whose blob row already exists with another size. A new
-/// blob's row is written by the segment log, not here.
-fn check_blob_size(tx: &Transaction<'_>, new_blob: crate::Chunk) -> Result<()> {
-    let size: Option<i64> = tx.scalar_optional(
-        "SELECT length FROM inputs.blob WHERE hash=?1",
-        [&new_blob.hash.0[..]],
-    )?;
-    if size.is_some_and(|size| size != new_blob.size as i64) {
-        return Err(StoreError::BlobCorrupt(new_blob.hash));
-    }
-    Ok(())
-}
-
 /// New IDs sort by insertion: the commit number, then the observation's
 /// place among those of its commit, both in fixed-width hex. A UUID
 /// distinguishes independent archives with equal local counters.
-pub(crate) fn observation_id(tx: &Connection, seq: i64, input: &str) -> Result<String> {
-    let ordinal = tx.one(&ObservationOrdinal::NEXT, [seq])?.ordinal;
-    Ok(format!(
-        "{seq:016x}-{ordinal:016x}-{}-{input}",
-        uuid::Uuid::now_v7()
-    ))
+fn observation_id(seq: i64, ordinal: u64, input: &str) -> String {
+    format!("{seq:016x}-{ordinal:016x}-{}-{input}", uuid::Uuid::now_v7())
 }
 
 pub(crate) fn check_import_format(
@@ -754,16 +885,11 @@ fn last_location(tx: &Connection, input: &str) -> Result<Option<LastLocation>> {
 
 /// The observation a step records, checked against what the archive
 /// already holds for the input.
-pub(crate) fn observation(
-    tx: &Connection,
-    b: &Batch,
-    seen: ObservationEffect,
-    seq: i64,
-) -> Result<Option<ObservationRow>> {
+fn observation(b: &Batch, seen: ObservationEffect) -> Result<Option<ObservationRow>> {
     let Some(o) = &b.observation else {
         return Ok(None);
     };
-    check_import_format(tx, &b.input.id, o.import.as_ref())?;
+
     let container = o
         .container
         .as_ref()
@@ -771,7 +897,7 @@ pub(crate) fn observation(
         .transpose()?;
     let f = o.facts;
     Ok(Some(ObservationRow {
-        id: observation_id(tx, seq, &b.input.id)?,
+        id: String::new(),
         machine: o.machine.clone(),
         host: Some(o.host.clone()),
         path_bytes: o.path_bytes.clone(),
@@ -784,13 +910,20 @@ pub(crate) fn observation(
         polylogue_version: env!("CARGO_PKG_VERSION").to_owned(),
         seen_at: o.seen_at_ms,
         details_json: match (&o.import, &o.database) {
-            (Some(member), _) => Some(serde_json::to_string(
-                &serde_json::json!({"import": member, "import_format": member.format}),
-            )?),
+            _ if b.input.route.is_imported() || o.import.is_some() => imports::details(b)?,
+            (None, None)
+                if let Some(c) = &container
+                    && c.format == "zstd" =>
+            {
+                Some(
+                    serde_json::json!({"encoded": [c.container.to_string(), c.position]})
+                        .to_string(),
+                )
+            }
             (None, Some(log)) => Some(serde_json::to_string(
                 &serde_json::json!({"database_wal": log.wal.map(crate::tool_databases::facts_json)}),
             )?),
-            (None, None) => None,
+            _ => None,
         },
         container,
     }))
@@ -799,9 +932,122 @@ pub(crate) fn observation(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<RevisionLength>();
-    check.row::<RepeatedImport>();
     check.row::<RevisionExists>();
     check.row::<LatestRevision>();
-    check.row::<ObservationOrdinal>();
     check.row::<LastLocation>();
+}
+
+impl WriterThread {
+    /// For each batch that starts a chain of an input with earlier chains,
+    /// the earlier chain its bytes begin like for longest and through which
+    /// byte. Compare prepared encodings against this writer’s current head.
+    fn agreements(&self, group: &[PreparedBatch]) -> Result<Vec<Option<Agreement>>> {
+        let starts: Vec<_> = group
+            .iter()
+            .enumerate()
+            .filter_map(|(position, item)| {
+                let b = item.batch();
+                match (
+                    &b.new_blob,
+                    &b.change,
+                    b.continues || b.input.route.is_imported(),
+                ) {
+                    (Some(blob), Change::First | Change::Rewritten, false) => {
+                        Some((position, b.input.id.as_str(), blob))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut agreements = vec![None; group.len()];
+        if starts.is_empty() {
+            return Ok(agreements);
+        }
+        let conn = &self.conn;
+        // Most starts have no recorded chain. Look up the latest in one
+        // statement for the group before opening any chain histories.
+        let mut query = conn.prepare_cached(
+            "SELECT (SELECT r.chain FROM inputs.revision r WHERE r.input = chosen.value
+                     ORDER BY r.number DESC LIMIT 1)
+             FROM json_each(?1) chosen ORDER BY chosen.key",
+        )?;
+        let inputs: Vec<_> = starts.iter().map(|(_, input, _)| input).collect();
+        let latest = query
+            .query_map([serde_json::to_string(&inputs)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<Option<i64>>>>()?;
+        let mut store = None;
+        for ((position, input, new_blob), latest) in starts.into_iter().zip(latest) {
+            let Some(latest) = latest else { continue };
+            if store.is_none() {
+                store = Some(Arc::new(self.shared.location.blobs()?));
+            }
+            let store = store.as_ref().expect("opened blobs");
+            let lengths: BTreeMap<i64, u64> = conn
+                .prepare_cached(
+                    "SELECT chain, max(length) FROM inputs.revision WHERE input = ?1 GROUP BY chain",
+                )?
+                .query_map([input], |row| {
+                    Ok((row.get(0)?, row.get::<_, i64>(1)?))
+                })?
+                .map(|row| row.map(|(chain, length)| (chain, length.max(0) as u64)))
+                .collect::<rusqlite::Result<_>>()?;
+            let catalog = self.shared.location.paths.inputs_db();
+            let encodings: BTreeMap<_, _> = group[position]
+                .files()
+                .iter()
+                .map(|f| (f.hash(), f))
+                .collect();
+            let new_bytes = |mut skip: u64| -> Result<Box<dyn std::io::Read>> {
+                let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
+                for part in new_blob.parts().filter(|part| part.size > 0) {
+                    if skip >= part.size {
+                        skip -= part.size;
+                        continue;
+                    }
+                    let mut blob: Box<dyn std::io::Read> = match encodings.get(&part.hash) {
+                        Some(encoding) => Box::new(encoding.reader()?),
+                        None => Box::new(store.read(&hashed_blobs::Hash(part.hash.0))?),
+                    };
+                    if skip > 0 {
+                        let skipped =
+                            std::io::copy(&mut blob.by_ref().take(skip), &mut std::io::sink())?;
+                        if skipped != skip {
+                            return Err(StoreError::stored_data("prepared byte range missing"));
+                        }
+                        skip = 0;
+                    }
+                    reader = Box::new(reader.chain(blob));
+                }
+                Ok(reader)
+            };
+            let recorded = agreement::recorded(conn, input)?;
+            // Earlier bytes that cannot be read are known to agree on nothing:
+            // no agreement is the lower bound that is always true.
+            let compared =
+                recorded.agreement(Some(latest), new_blob.size, &lengths, |chain, from| {
+                    let end = new_blob.size.min(lengths[&chain]);
+                    let new = new_bytes(from)?.take(end - from);
+                    let stored = crate::blobs::StoredChain::load_on(
+                        conn,
+                        &catalog,
+                        input,
+                        chain,
+                        from..end,
+                    )?;
+                    let found = agreement::first_difference(
+                        new,
+                        stored.reader_from(Arc::clone(store), from)?,
+                        from,
+                    );
+                    stored.release();
+                    found
+                });
+            agreements[position] = Some(match compared {
+                Ok(agreement) => agreement,
+                Err(StoreError::Stopped) => return Err(StoreError::Stopped),
+                Err(_) => Agreement::NONE,
+            });
+        }
+        Ok(agreements)
+    }
 }

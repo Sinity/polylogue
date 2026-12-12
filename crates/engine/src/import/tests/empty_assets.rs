@@ -177,13 +177,7 @@ fn missing_or_corrupt_empty_frames_are_refused() {
 
 fn unrelated_empty_blob(engine: &Engine) {
     let prepared = engine.archive.prepare_bytes(b"".as_slice()).unwrap();
-    engine
-        .writer
-        .store_blob(
-            polylogue_store::NewBlob::whole(prepared.hash(), prepared.len()),
-            Some(prepared),
-        )
-        .unwrap();
+    engine.writer.store_blob(prepared).unwrap();
 }
 
 fn unavailable(engine: &Engine) {
@@ -271,13 +265,13 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
                 release: Default::default(),
             },
         );
-        if matches!(invalid, "machine" | "path") {
+        if invalid != "absent" {
             assert!(
                 result.is_err(),
                 "mismatched {invalid} source read was accepted"
             );
         } else {
-            // The writer accepts these; the reader refuses the mismatch.
+            // Without a read, the reader cannot attribute an empty blob.
             result.unwrap();
             engine
                 .refresh_import_assets(&mut Report::default())

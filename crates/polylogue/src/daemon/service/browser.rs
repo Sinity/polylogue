@@ -306,15 +306,20 @@ pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
-    let writes = &d.writer();
     let mut attachments = Vec::with_capacity(files.len());
+    let mut bodies = Vec::with_capacity(files.len());
     for file in files {
-        let result = d
+        let body = d
             .archive
-            .prepare_blob(&file.bytes)
-            .and_then(|(new_blob, prepared)| writes.store_blob(new_blob, prepared));
-        attachments.push(actions::attachment(file, result.map_err(Failure::from)?));
+            .prepare_bytes(file.bytes.as_slice())
+            .map_err(Failure::from)?;
+        attachments.push(actions::attachment(file, body.hash()));
+        bodies.push(body);
     }
+    d.writer()
+        .archive()
+        .store_blobs(bodies)
+        .map_err(Failure::from)?;
     Ok(attachments)
 }
 

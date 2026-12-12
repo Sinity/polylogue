@@ -42,7 +42,7 @@ use std::thread::JoinHandle;
 mod assets;
 mod attachments;
 mod batch;
-mod capture;
+pub(crate) mod capture;
 pub(crate) mod chain;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
@@ -348,15 +348,8 @@ impl Writer {
     /// its segment log as the byte store.
     pub fn start(archive: &Archive) -> Result<Self> {
         archive.stop().check()?;
-        Self::start_with(archive, Arc::new(crate::bytes::Segments::start(archive)?))
-    }
-
-    /// Starts the archive writer and the index writer of `archive` with
-    /// `bytes` as its byte store.
-    pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
-        archive.stop().check()?;
         let files = archive.index_files_at(&archive.index_db())?;
-        Self::start_on(archive, bytes, files)
+        Self::start_on(archive, files)
     }
 
     /// Starts the ordinary writers with the catalog still private.
@@ -373,31 +366,19 @@ impl Writer {
                 "the prepared index belongs to another location",
             ));
         }
-        Self::start_on(
-            archive,
-            Arc::new(crate::bytes::Segments::start(archive)?),
-            files,
-        )
+        Self::start_on(archive, files)
     }
 
-    fn start_on(
-        archive: &Archive,
-        bytes: Arc<dyn crate::bytes::Bytes>,
-        files: Arc<IndexFiles>,
-    ) -> Result<Self> {
+    fn start_on(archive: &Archive, files: Arc<IndexFiles>) -> Result<Self> {
         let commits = crate::completion::CommitEvents::default();
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
         let archive_sender = archive_writer.sender();
         let index = IndexWriter::start(archive, files, archive_writer.commit_reader(), commits)?;
-        let capture =
-            capture::CaptureQueue::start(archive, archive_sender.clone(), Arc::clone(&bytes))?;
         let sender = WriterSender {
             index: index.queue.clone(),
             archive_report: Some(Arc::clone(archive_sender.report())),
             archive: archive_sender,
-            bytes,
-            capture,
         };
         Ok(Self {
             sender,
@@ -409,7 +390,7 @@ impl Writer {
     /// Selects this writer's prepared index once it has read the archive
     /// through the same position the writer has committed.
     pub fn publish_prepared(&self, replayed: Position) -> Result<Selection> {
-        self.sender.try_select(replayed, || {})
+        self.sender.try_select(&self.index.files, replayed, || {})
     }
 
     /// A cheap handle the parse pool's threads send through.
@@ -431,17 +412,19 @@ impl Writer {
 impl WriterSender {
     /// Drain in-flight capture before the potentially expensive file sync.
     /// The selector rechecks the actual archive under the publication lock.
-    fn try_select(&self, replayed: Position, on_selected: impl FnOnce()) -> Result<Selection> {
-        self.capture.wait_handed_on();
+    fn try_select(
+        &self,
+        files: &IndexFiles,
+        replayed: Position,
+        on_selected: impl FnOnce(),
+    ) -> Result<Selection> {
+        self.archive.flush()?;
         if !same_cut(self.archive.committed_position(), replayed)
             || !same_cut(self.followed_position(), replayed)
         {
             return Ok(Selection::Moved);
         }
-        let files = self.index.files()?;
-        self.index
-            .location
-            .try_select(&files, replayed, on_selected)
+        self.index.location.try_select(files, replayed, on_selected)
     }
 
     /// Starts a private index writer using the same capture resources.
@@ -485,15 +468,17 @@ impl Writer {
                 "the serving writer needs a private replacement",
             ));
         }
-        replacement.sender().try_select(replayed, || {
-            let commits = self.index.queue.commits.locked().clone();
-            *replacement.index.queue.commits.locked() = commits.clone();
-            std::mem::swap(&mut self.index, &mut replacement.index);
-            self.sender.index = self.index.queue.clone();
-            replacement.sender.index = replacement.index.queue.clone();
-            on_selected(self.sender());
-            commits.committed(crate::completion::CommittedParts::CONTENT);
-        })
+        replacement
+            .sender()
+            .try_select(&Arc::clone(&replacement.index.files), replayed, || {
+                let commits = self.index.queue.commits.locked().clone();
+                *replacement.index.queue.commits.locked() = commits.clone();
+                std::mem::swap(&mut self.index, &mut replacement.index);
+                self.sender.index = self.index.queue.clone();
+                replacement.sender.index = replacement.index.queue.clone();
+                on_selected(self.sender());
+                commits.committed(crate::completion::CommittedParts::CONTENT);
+            })
     }
 }
 
@@ -627,11 +612,8 @@ impl Writer {
     /// commit before it stops; later calls fail with [`StoreError::WriterGone`].
     pub fn stop(&mut self) {
         if let Some(mut archive) = self.archive.take() {
-            // Groups handed to the capture thread need the archive writer.
-            self.sender.capture.stop();
             archive.stop();
             self.index.stop();
-            self.sender.bytes.close();
         } else {
             self.index.stop();
         }
@@ -644,8 +626,6 @@ pub struct WriterSender {
     index: Arc<WriterQueue>,
     archive: crate::archive::writer::ArchiveSender,
     archive_report: Option<Arc<Mutex<WriteReport>>>,
-    bytes: Arc<dyn crate::bytes::Bytes>,
-    capture: Arc<capture::CaptureQueue>,
 }
 
 impl WriterSender {
@@ -676,11 +656,6 @@ impl WriterSender {
     /// archive commits.
     pub fn archive(&self) -> &crate::archive::writer::ArchiveSender {
         &self.archive
-    }
-
-    /// The byte store captured bytes are put into.
-    pub fn bytes(&self) -> &Arc<dyn crate::bytes::Bytes> {
-        &self.bytes
     }
 
     /// The archive position the index has taken in: everything the index
@@ -798,9 +773,8 @@ impl WriterSender {
         // Bytes the parse decoded (inline images) are stored first: the
         // index receives parses of stored bytes only.
         if !replacement.decoded.is_empty() {
-            for result in self.store_group(std::mem::take(&mut replacement.decoded))? {
-                result?;
-            }
+            self.archive
+                .store_blobs(std::mem::take(&mut replacement.decoded))?;
         }
         if self
             .index
@@ -903,9 +877,6 @@ impl WriterSender {
     /// The archive's queued groups commit first, so a report covers every
     /// write handed over before the flush.
     fn flush_at(&self, search: Option<SearchReply>) -> Result<WriteReport> {
-        // Groups still with the capture thread are part of what was handed
-        // over before the flush.
-        self.capture.wait_handed_on();
         self.archive.flush()?;
         self.index.ask(|reply| IndexWriterMessage::Flush {
             reply,
@@ -2867,9 +2838,9 @@ fn cancellable_catch_up(batch: &Batch) -> bool {
 /// its message rows ([`message_rows`]) on the sending thread, before the writer takes the
 /// batches: references name only bytes the archive holds
 /// (`writer/attachments.rs`).
-fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<()> {
+fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<Option<Connection>> {
     if batches.iter().all(|batch| batch.parse.is_empty()) {
-        return Ok(());
+        return Ok(None);
     }
     for batch in batches.iter_mut() {
         for step in &mut batch.parse {
@@ -2881,6 +2852,7 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
     let pending: HashMap<_, _> = batches
         .iter()
         .flat_map(|batch| batch.new_blob.iter().chain(&batch.blobs))
+        .flat_map(crate::NewBlob::parts)
         .map(|blob| (blob.hash, blob.size))
         .collect();
     for batch in batches.iter_mut() {
@@ -2899,7 +2871,7 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
             }
         }
     });
-    Ok(())
+    Ok(Some(archive))
 }
 
 /// How long what archive commits handed over waits for a batch whose

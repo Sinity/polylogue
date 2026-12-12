@@ -4,7 +4,7 @@
 //! `run-state.json` what the daemon saw of the files in its runs.
 use std::path::{Path, PathBuf};
 
-/// The size past which the segment put thread starts the next segment, after
+/// The size past which the inputs writer starts the next segment, after
 /// the group that crossed it.
 pub const SEGMENT_TARGET: u64 = 4 << 30;
 

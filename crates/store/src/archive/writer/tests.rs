@@ -152,12 +152,12 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
 }
 
 fn imported(archive: &Archive, bytes: &[u8]) -> crate::staging::PreparedBatch {
-    let (new_blob, file) = archive.prepare_blob(bytes).unwrap();
-    crate::staging::PreparedBatch {
-        batch: crate::Batch {
+    let file = archive.prepare_bytes(bytes).unwrap();
+    crate::staging::PreparedBatch::new(
+        crate::Batch {
             // An import is named by its complete bytes.
             input: InputKey {
-                id: new_blob.hash.to_string(),
+                id: file.hash().to_string(),
                 format: "test-bytes".into(),
                 route: polylogue_model::Route::Export,
             },
@@ -174,15 +174,15 @@ fn imported(archive: &Archive, bytes: &[u8]) -> crate::staging::PreparedBatch {
                 database: None,
             }),
             continues: false,
-            new_blob: Some(new_blob.clone()),
+            new_blob: None,
             blobs: Vec::new(),
             length: bytes.len() as u64,
             parse: Vec::new(),
             capture_read: None,
             release: Default::default(),
         },
-        files: file.into_iter().collect(),
-    }
+        vec![file],
+    )
 }
 
 /// Fails the next register sync before it reaches the disk call, so the

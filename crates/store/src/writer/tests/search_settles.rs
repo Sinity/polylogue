@@ -496,14 +496,11 @@ fn a_removed_text_loses_its_entry_when_a_settle_is_answered_at_its_commit() {
 
 /// Prepares one catch-up group of one document input for the real writer.
 fn catch_up_group(w: &TestArchive, name: &str) -> Vec<crate::staging::PreparedBatch> {
-    let mut b = doc_batch(name, document(name, &format!("narwhal {name}"), 1), true);
+    let b = doc_batch(name, document(name, &format!("narwhal {name}"), 1), true);
     let bytes: Vec<u8> = name.bytes().cycle().take(100).collect();
-    let (blob, file) = w.archive.prepare_blob(&bytes).unwrap();
-    b.new_blob = Some(blob);
-    vec![crate::staging::PreparedBatch {
-        batch: b,
-        files: file.into_iter().collect(),
-    }]
+    let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+
+    vec![crate::staging::PreparedBatch::new(b, vec![file])]
 }
 
 /// Writes the first pending search text into its full-text file and returns
@@ -572,7 +569,7 @@ fn a_settle_inside_an_open_batch_waits_for_commit_including_no_op() {
     let catch_up = sender
         .enqueue_group(catch_up_group(&w, "open-1"), Waits::Nobody)
         .unwrap();
-    sender.capture.wait_handed_on();
+    sender.archive.flush().unwrap();
 
     let (tx1, rx1) = sync_channel(1);
     let (tx2, rx2) = sync_channel(1);

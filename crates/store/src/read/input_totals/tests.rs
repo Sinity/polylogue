@@ -56,8 +56,7 @@ fn stored_input_totals_include_blobs_committed_without_a_capture() {
     let put = || {
         archive
             .writer
-            .bytes()
-            .put(
+            .store_blob(
                 archive
                     .archive
                     .prepare_bytes(&b"uncited bytes\n"[..])
@@ -67,12 +66,16 @@ fn stored_input_totals_include_blobs_committed_without_a_capture() {
     };
     put();
     let new = pool.reader().unwrap();
-    // The byte store can commit independently of the capture writer.
-    assert_eq!(new.read_position().unwrap().inputs, before.inputs);
+    // A blob advances file history without advancing source progress.
+    assert_eq!(new.read_position().unwrap().inputs, before.inputs + 1);
     assert_eq!(totals(&new), (0, 0, 14));
     assert_eq!(totals(&old), (0, 0, 0));
     drop(new);
     put();
+    assert_eq!(
+        pool.reader().unwrap().read_position().unwrap().inputs,
+        before.inputs + 1
+    );
     assert_eq!(totals(&pool.reader().unwrap()), (0, 0, 14));
 }
 
@@ -83,7 +86,7 @@ fn population(archive: &WriterArchive, inputs: usize) -> Vec<StoredInput> {
     for n in 0..inputs {
         let input = format!("hook-{n}");
         let bytes = format!("hook {n:08}\n");
-        let (blob, file) = archive.archive.prepare_blob(bytes.as_bytes()).unwrap();
+        let file = archive.archive.prepare_bytes(bytes.as_bytes()).unwrap();
         let mut batch = step(
             &input,
             "hook-spool",
@@ -93,11 +96,8 @@ fn population(archive: &WriterArchive, inputs: usize) -> Vec<StoredInput> {
             bytes.len() as u64 - 1,
         );
         batch.parse.clear();
-        batch.new_blob = Some(blob);
-        group.push(PreparedBatch {
-            batch,
-            files: file.into_iter().collect(),
-        });
+
+        group.push(PreparedBatch::new(batch, vec![file]));
     }
     archive
         .writer
@@ -296,14 +296,11 @@ fn stored_input_total_deltas_touch_only_new_rows() {
         continuation.observation = None;
         // The prepared-batch path accepts a continuation with no new
         // observation; store_bytes requires an observed private file.
-        let (blob, file) = archive.archive.prepare_blob(&body[..]).unwrap();
-        continuation.new_blob = Some(blob);
+        let file = archive.archive.prepare_bytes(&body[..]).unwrap();
+
         let continued = archive
             .writer
-            .store_group(vec![PreparedBatch {
-                batch: continuation,
-                files: file.into_iter().collect(),
-            }])
+            .store_group(vec![PreparedBatch::new(continuation, vec![file])])
             .unwrap()
             .pop()
             .unwrap()
@@ -329,8 +326,7 @@ fn stored_input_total_deltas_touch_only_new_rows() {
         let put = || {
             archive
                 .writer
-                .bytes()
-                .put(archive.archive.prepare_bytes(&independent[..]).unwrap())
+                .store_blob(archive.archive.prepare_bytes(&independent[..]).unwrap())
                 .unwrap()
         };
         put();
@@ -340,7 +336,7 @@ fn stored_input_total_deltas_touch_only_new_rows() {
             ..expected
         };
         let blob_work = checked_delta(&archive, &loose, inputs, "independent_blob", expected);
-        assert_eq!(loose.read_position().unwrap().inputs, captured.inputs);
+        assert_eq!(loose.read_position().unwrap().inputs, captured.inputs + 1);
 
         // A repeated put stores no new bytes. Reading the old snapshot after
         // publication must neither return newer totals nor evict their cache.
@@ -380,14 +376,12 @@ fn stored_input_total_deltas_touch_only_new_rows() {
 
 #[test]
 fn stored_input_totals_follow_a_segment_rollover() {
-    use crate::bytes::Bytes as _;
-
     let directory = tempfile::tempdir().unwrap();
     let (archive, _lock) = crate::Archive::open_or_create(directory.path()).unwrap();
     let first = b"the first segment\n";
     {
-        let home = crate::bytes::Segments::start(&archive).unwrap();
-        home.put(archive.prepare_bytes(&first[..]).unwrap())
+        let home = crate::Writer::start(&archive).unwrap();
+        home.store_blob(archive.prepare_bytes(&first[..]).unwrap())
             .unwrap();
     }
     // The byte-store rollover fixture uses a sparse segment at the real
@@ -418,9 +412,9 @@ fn stored_input_totals_follow_a_segment_rollover() {
     };
     assert_eq!(old.input_totals().unwrap(), initial);
     let before = old.read_position().unwrap();
-    let home = crate::bytes::Segments::start(&archive).unwrap();
+    let home = crate::Writer::start(&archive).unwrap();
     let second = b"the next segment\n";
-    home.put(archive.prepare_bytes(&second[..]).unwrap())
+    home.store_blob(archive.prepare_bytes(&second[..]).unwrap())
         .unwrap();
     let new = pool.reader().unwrap();
     assert_eq!(
@@ -430,7 +424,7 @@ fn stored_input_totals_follow_a_segment_rollover() {
             .unwrap(),
         crate::paths::segment_name(2)
     );
-    assert_eq!(new.read_position().unwrap().inputs, before.inputs);
+    assert_eq!(new.read_position().unwrap().inputs, before.inputs + 1);
     let expected = InputTotals {
         stored_bytes: initial.stored_bytes + second.len() as u64,
         ..initial
@@ -532,8 +526,7 @@ fn stored_input_total_overflow_does_not_publish_partial_counts() {
     let archive = WriterArchive::new();
     archive
         .writer
-        .bytes()
-        .put(archive.archive.prepare_bytes(&b"x"[..]).unwrap())
+        .store_blob(archive.archive.prepare_bytes(&b"x"[..]).unwrap())
         .unwrap();
     // Only the synthetic catalog length is large. No blob body is allocated
     // or decoded: both readers are testing the same signed SQLite SUM bound.
