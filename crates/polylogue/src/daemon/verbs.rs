@@ -171,7 +171,7 @@ impl StepDone {
     /// A failed answer is the step's failure.
     pub(crate) fn checked(self) -> Result<Self, Failure> {
         match self.answer.outcome {
-            Outcome::Error(error) => Err(Failure::from(error)),
+            Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => Err(Failure::from(error)),
             _ => Ok(self),
         }
     }
@@ -420,7 +420,9 @@ pub(crate) fn merge_outcome(current: &mut Outcome<()>, next: Outcome<()>) {
             _ => *current = Outcome::Degraded { value: (), missing },
         },
         Outcome::Ok(()) if matches!(current, Outcome::Empty(())) => *current = Outcome::Ok(()),
-        Outcome::Error(error) => *current = Outcome::Error(error),
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => {
+            *current = Outcome::Error(error)
+        }
         _ => {}
     }
 }

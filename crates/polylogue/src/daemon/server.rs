@@ -108,7 +108,6 @@ impl Output for Reply<'_> {
     fn answer(
         &mut self,
         answer: command_surface::Answer<serde_json::Value>,
-        _: Option<command_surface::FailureKind>,
     ) -> std::io::Result<()> {
         self.events(&answer_frame(&answer)?)?;
         self.spill
@@ -638,11 +637,11 @@ impl RunOwner {
         progress: &super::lifecycle::Progress,
     ) -> std::io::Result<Self> {
         let root = &startup.config.archive;
-        let archive = polylogue_store::Archive::begin_open(root, startup.config.price_catalog())
-            .map_err(std::io::Error::other)?;
         let sources = captures
             .then(|| super::state_lock::take(&startup.engine.state_dir(), root))
             .transpose()?;
+        let archive = polylogue_store::Archive::begin_open(root, startup.config.price_catalog())
+            .map_err(std::io::Error::other)?;
         let path = super::phase::path(&startup.config.paths.socket(root));
         let previous = super::storage_stop::previous(&path).map_err(std::io::Error::other)?;
         Ok(Self {

@@ -279,8 +279,8 @@ fn step_query_declarations(row: &Command) -> &'static command_surface::Operation
 /// One piece of a reply on its way from the blocking task to the response.
 enum ReplyPiece {
     Bytes(Vec<u8>),
-    /// A reply with no events, and the failure its reply carries inside it.
-    Answer(Box<Answer<Value>>, Option<StatusCode>),
+    /// A reply with no events.
+    Answer(Box<Answer<Value>>),
 }
 
 /// The response side of a reply as a [`Sink`].
@@ -317,22 +317,15 @@ impl Output for Reply {
         self.spill.as_mut().ok_or_else(gone)?.write(frames)
     }
 
-    fn answer(
-        &mut self,
-        answer: Answer<Value>,
-        inside: Option<command_surface::FailureKind>,
-    ) -> std::io::Result<()> {
+    fn answer(&mut self, answer: Answer<Value>) -> std::io::Result<()> {
         let mut spill = self.spill.take().ok_or_else(gone)?;
         if self.streaming {
             spill.write(&answer_frame(&answer)?)?;
             spill.finish().map(drop)
         } else {
             let Channel(sender) = spill.finish()?;
-            let step_status = inside
-                .and_then(FailureKind::http_status)
-                .and_then(|status| StatusCode::from_u16(status).ok());
             sender
-                .blocking_send(ReplyPiece::Answer(Box::new(answer), step_status))
+                .blocking_send(ReplyPiece::Answer(Box::new(answer)))
                 .map_err(|_| gone())
         }
     }
@@ -340,7 +333,7 @@ impl Output for Reply {
 
 /// A complete answer or the stream already in progress.
 pub(super) enum HttpReply {
-    Answer(Box<Answer<Value>>, Option<StatusCode>),
+    Answer(Box<Answer<Value>>),
     Stream(HttpResponse),
 }
 
@@ -363,10 +356,10 @@ pub(super) async fn execute(
         crate::daemon::handler::answer(&daemon, &request, &caller, &mut reply);
     });
     match pieces.recv().await {
-        Some(ReplyPiece::Answer(answer, step_status)) => {
+        Some(ReplyPiece::Answer(answer)) => {
             let mut cancel = cancel;
             cancel.disarm();
-            HttpReply::Answer(answer, step_status)
+            HttpReply::Answer(answer)
         }
         Some(ReplyPiece::Bytes(first)) => HttpReply::Stream(
             (
@@ -383,12 +376,9 @@ pub(super) async fn execute(
             )
                 .into_response(),
         ),
-        None => HttpReply::Answer(
-            Box::new(
-                crate::daemon::Failure::internal("the request ended without an answer").answer(),
-            ),
-            None,
-        ),
+        None => HttpReply::Answer(Box::new(
+            crate::daemon::Failure::internal("the request ended without an answer").answer(),
+        )),
     }
 }
 
@@ -398,14 +388,9 @@ pub(super) async fn respond(
     caller: crate::operation::Caller,
 ) -> HttpResponse {
     match execute(web, request, caller).await {
-        HttpReply::Answer(answer, step_status) => {
+        HttpReply::Answer(answer) => {
             let (status, bytes) = super::prepare_json_answer(web, *answer);
-            (
-                step_status.unwrap_or(status),
-                [(header::CONTENT_TYPE, "application/json")],
-                bytes,
-            )
-                .into_response()
+            (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
         HttpReply::Stream(response) => response,
     }

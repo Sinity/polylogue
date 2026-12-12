@@ -42,8 +42,8 @@ pub(super) async fn render(
         super::api::execute(web, request.clone(), caller)
     );
     let strip = &strip;
-    let (answer, step_status) = match reply {
-        super::api::HttpReply::Answer(answer, step_status) => (*answer, step_status),
+    let answer = match reply {
+        super::api::HttpReply::Answer(answer) => *answer,
         super::api::HttpReply::Stream(response) => return response,
     };
     let declarations = crate::commands::declarations();
@@ -57,13 +57,6 @@ pub(super) async fn render(
             );
         }
     };
-    // A single failed step is the failure of this view, with the line's details.
-    if let Some(LineAnswer::Steps(steps)) = &line
-        && steps.steps.len() == 1
-        && let StepOutcome::Failed { error } = &steps.steps[0].outcome
-    {
-        answer.outcome = command_surface::Outcome::Error(error.clone());
-    }
     let cli = crate::protocol::person_line(&request);
     // A failed view keeps what was asked in the query field.
     let asked = polylogue_model::JsonExt::str(&request.arguments, "selection")
@@ -111,52 +104,41 @@ pub(super) async fn render(
             }
         };
     }
-    let rendered = declarations.render_text(row.name, &answer, command_surface::TextStyle::Plain);
-    match rendered {
-        Ok(text) => {
-            // A listing is the search page's table, with its row links; any
-            // other line is its text.
-            // Its pages continue in the search page, which asks with the
-            // options a cursor is bound to (`why`, the chosen fields).
-            let listing = match (&line, Rows::deserialize(&request.arguments)) {
-                (Some(LineAnswer::Listing(_)), Ok(rows)) => rows.selection.map(|selection| {
-                    let paging = pages::Paging {
-                        why: rows.why,
-                        page_size: rows.page_size.map(std::num::NonZeroU64::get),
-                        fields: rows.fields.clone(),
-                        cursor: request.cursor.clone(),
-                    };
-                    (selection, paging)
-                }),
-                _ => None,
+    // The shared details block owns all diagnostics, including partial failures.
+    let text = line
+        .as_ref()
+        .map(|line| crate::cli::print::line(line, command_surface::TextStyle::Plain))
+        .unwrap_or_default();
+    // A listing is the search page's table, with its row links; any
+    // other line is its text.
+    // Its pages continue in the search page, which asks with the
+    // options a cursor is bound to (`why`, the chosen fields).
+    let listing = match (&line, Rows::deserialize(&request.arguments)) {
+        (Some(LineAnswer::Listing(_)), Ok(rows)) => rows.selection.map(|selection| {
+            let paging = pages::Paging {
+                why: rows.why,
+                page_size: rows.page_size.map(std::num::NonZeroU64::get),
+                fields: rows.fields.clone(),
+                cursor: request.cursor.clone(),
             };
-            let mut response =
-                answer_page_keeping(strip, &[(&answer, &cli)], &asked, "", || match &listing {
-                    Some((selection, paging)) => pages::search(
-                        selection,
-                        &answer.value().unwrap()["reply"],
-                        paging,
-                        &text,
-                        &cli,
-                    )
-                    .with_tool_call(polylogue_render::web::tool_call(declarations, &request)),
-                    None => pages::layout(
-                        "Polylogue",
-                        "",
-                        &cli,
-                        &format!("<pre>{}</pre>", polylogue_render::html::escape(&text)),
-                    ),
-                });
-            if let Some(status) = step_status {
-                *response.status_mut() = status;
+            (selection, paging)
+        }),
+        _ => None,
+    };
+    answer_page_keeping(strip, &[(&answer, &cli)], &asked, "", || {
+        match (&listing, answer.value()) {
+            (Some((selection, paging)), Some(value)) => {
+                pages::search(selection, &value["reply"], paging, &text, &cli)
+                    .with_tool_call(polylogue_render::web::tool_call(declarations, &request))
             }
-            response
+            _ => pages::layout(
+                "Polylogue",
+                &asked,
+                &cli,
+                &format!("<pre>{}</pre>", polylogue_render::html::escape(&text)),
+            ),
         }
-        Err(failure) => {
-            answer.outcome = command_surface::Outcome::Error(failure);
-            answer_page_keeping(strip, &[(&answer, &cli)], &asked, "", no_view)
-        }
-    }
+    })
 }
 
 /// Change only the read step, with a fresh identity and no continuation.

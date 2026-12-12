@@ -150,7 +150,8 @@ fn readme_examples_run_against_morrow() {
     );
     // The daemon line: the daemon serves the archive the demo built.
     let _daemon = super::cli::start_daemon(&env);
-    let status = super::cli::wait_status(&env, |_| true);
+    let status = super::cli::wait_status(&env, |status| status["web"]["origin"].is_string());
+    check_reader(&env, status["web"]["origin"].as_str().unwrap());
     // Logical sessions as `sessions` lists them, and every session: #3
     // folds into #2 and #6 into #5, while the copy #4 has no recorded
     // provider relationship and stays its own root (docs/measures.md,
@@ -241,4 +242,42 @@ fn listed_ids(list: &str) -> Vec<&str> {
     list.lines()
         .filter_map(|line| line.strip_prefix('@')?.split_whitespace().nth(1))
         .collect()
+}
+
+/// The listener published by a normal daemon serves the same Morrow archive.
+fn check_reader(env: &crate::Fixture, origin: &str) {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let mut socket = UnixStream::connect(env.socket()).unwrap();
+    let call = command_surface::RunnableRequest::new(
+        "internal reader-url",
+        serde_json::json!({}),
+        "demo-reader",
+    );
+    writeln!(socket, "{}", super::cli::request_line(env, &call)).unwrap();
+    let answer = super::cli::socket_answer(socket);
+    let url = answer.value().unwrap()["url"].as_str().unwrap();
+    let token = url
+        .strip_prefix(origin)
+        .unwrap()
+        .strip_prefix("/auth#")
+        .unwrap();
+    let host = origin.strip_prefix("http://").unwrap();
+    let get = |authorization: &str| {
+        let mut peer = std::net::TcpStream::connect(host).unwrap();
+        write!(peer, "GET /api/v1/rows?selection=repo%3Amorrow%20since%3A2026-10-05 HTTP/1.1\r\nHost: {host}\r\n{authorization}Connection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        peer.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(get("").starts_with("HTTP/1.1 401 "));
+    let response = get(&format!("Authorization: Bearer {token}\r\n"));
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "));
+    assert!(head.contains("content-type: application/json"));
+    let answer: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(answer["outcome"], "ok");
+    let rows = answer["value"]["reply"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "codex:01a20000-0005-7000-8000-000000000005");
 }

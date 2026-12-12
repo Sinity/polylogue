@@ -16,7 +16,7 @@ pub(crate) struct OutputState {
     pub connection: Arc<crate::client::Connection>,
     undo: Vec<String>,
     outcome: Outcome<()>,
-    failed: Option<u8>,
+    pub(crate) local_exit: Option<u8>,
     population: Option<Box<Answer<crate::protocol::query::Answer>>>,
 }
 impl Default for OutputState {
@@ -26,7 +26,7 @@ impl Default for OutputState {
             connection: Default::default(),
             undo: vec![],
             outcome: Outcome::Empty(()),
-            failed: None,
+            local_exit: None,
             population: None,
         }
     }
@@ -41,6 +41,9 @@ impl OutputState {
         crate::daemon::verbs::merge_outcome(&mut self.outcome, answer.outcome.clone().map(|_| ()));
     }
     pub(crate) fn exit_code(&self) -> u8 {
+        if let Some(code) = self.local_exit {
+            return code;
+        }
         Answer {
             outcome: self.outcome.clone(),
             envelope: Default::default(),
@@ -166,46 +169,60 @@ pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
         Some(SelectionWord::References(references)) => (None, references.clone()),
         None => (None, vec![]),
     };
-    let mut arguments = json!({"selection": selection, "references": references,
-        "steps": parsed.steps.iter().map(|step| step.step.clone()).collect::<Vec<_>>(),
-        "page_size": parsed.listing.page_size, "fields": parsed.listing.fields,
-        "wait": parsed.line.wait });
-    // A flag left off stays out of the request, as it stays out of a line
-    // printed from the request: the rerun a deadline offers holds only what
-    // was typed.
-    for (name, set) in [
-        ("all", parsed.line.all),
-        ("dry_run", parsed.line.dry_run),
-        ("explain", parsed.line.explain),
-        ("why", parsed.listing.why),
-    ] {
-        if set {
-            arguments[name] = Value::Bool(true);
-        }
+    let rows = crate::protocol::line::Rows {
+        selection,
+        references,
+        steps: vec![],
+        page_size: parsed.listing.page_size,
+        fields: parsed.listing.fields.clone(),
+        wait: parsed.line.wait.clone(),
+        all: parsed.line.all,
+        dry_run: parsed.line.dry_run,
+        explain: parsed.line.explain,
+        why: parsed.listing.why,
+        return_selection: false,
+    };
+    let mut arguments = serde_json::to_value(rows)
+        .map_err(|error| Refusal::new(Code::BadRequest, error.to_string()))?;
+    // The parser validated these steps. Retain omitted options on retries
+    // rather than serializing defaults such as the read view.
+    if !parsed.steps.is_empty() {
+        arguments["steps"] =
+            Value::Array(parsed.steps.iter().map(|step| step.step.clone()).collect());
     }
-    let mut words = vec!["rows".into()];
-    if parsed.line.json {
-        words.push("--json".into());
-    }
-    if parsed.line.fresh {
-        words.push("--fresh".into());
-    }
-    for (name, value) in [
-        ("--deadline", &parsed.line.deadline),
-        ("--request-id", &parsed.line.request_id),
-        ("--cursor", &parsed.listing.cursor),
-        ("--budget", &parsed.listing.budget),
-    ] {
-        if let Some(value) = value {
-            words.extend([name.into(), value.clone()]);
-        }
-    }
-    let mut call = crate::commands::declarations()
-        .parse_cli(&words, polylogue_store::user_writes::new_request_id())
-        .map_err(|e| Refusal::new(Code::BadRequest, e.message))?
-        .request;
-    call.arguments = arguments;
-    Ok(call)
+    let bad = |error: command_surface::Failure| Refusal::new(Code::BadRequest, error.message);
+    Ok(RunnableRequest {
+        operation: "rows".into(),
+        arguments,
+        request_id: parsed
+            .line
+            .request_id
+            .clone()
+            .unwrap_or_else(polylogue_store::user_writes::new_request_id),
+        deadline: parsed
+            .line
+            .deadline
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(bad)?
+            .unwrap_or_default(),
+        budget_tokens: parsed
+            .listing
+            .budget
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(bad)?
+            .unwrap_or_default(),
+        cursor: parsed.listing.cursor.clone(),
+        fresh: parsed.line.fresh,
+        format: if parsed.line.json {
+            command_surface::Format::Json
+        } else {
+            command_surface::Format::Text
+        },
+    })
 }
 /// Consume only the input the parser marked, and clear that intent after reading.
 pub(crate) fn read_stdin(parsed: &mut ParsedLine, input: &mut impl Read) -> io::Result<()> {
@@ -260,7 +277,7 @@ async fn picker_call(
 /// The line answer, when the answer carries one: a line that ended in a
 /// failed step (`ErrorAfter`) still carries the reports of the steps that
 /// completed, which are printed before the failure decides the exit.
-fn decoded(answer: &Answer<Value>) -> Result<LineAnswer, command_surface::Failure> {
+pub(crate) fn decoded(answer: &Answer<Value>) -> Result<LineAnswer, command_surface::Failure> {
     if let Outcome::Error(error) = &answer.outcome {
         return Err(error.clone());
     }
@@ -293,7 +310,12 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
     {
         return exit;
     }
-    deliver(&parsed, &request, client, &mut output_state)
+    deliver(
+        &Delivery::words(&request, &parsed),
+        None,
+        client,
+        &mut output_state,
+    )
 }
 
 /// Replaces row numbers in the selection with the references of the last
@@ -401,9 +423,10 @@ fn choose_in_picker(
             Break(super::fail_with(client.output, json, error, &[]))
         };
         let (choices, resume_next) = if frozen {
-            let streamed = parsed.steps[..split].iter().any(streams);
+            let delivery = Delivery::words(&before, parsed);
+            let streamed = delivery.streaming;
             let code = if streamed {
-                super::write_out::line_stream(client, &before, parsed, output_state)
+                super::write_out::line_stream(client, &delivery, output_state)
             } else {
                 let answer = match output_state
                     .connection
@@ -422,9 +445,12 @@ fn choose_in_picker(
                     Ok(line) => line,
                     Err(error) => return failed(&error),
                 };
-                output(parsed, &line, &answer, client, output_state)
+                output(&delivery, &line, &answer, client, output_state)
             };
-            if output_state.failed.is_some() || !matches!(code, 0 | 1 | 5) {
+            if output_state.local_exit.is_some()
+                || output_state.outcome.failure().is_some()
+                || !matches!(code, 0 | 1 | 5)
+            {
                 for step in &parsed.steps[split..] {
                     eprintln!("{} not run", step.verb);
                 }
@@ -589,23 +615,109 @@ fn choose_in_picker(
     Continue(())
 }
 
-/// Sends the line and delivers its replies: an attachment's bytes, a
-/// streamed read, or one answer printed step by step.
-fn deliver(
-    parsed: &ParsedLine,
+/// Only the calling process knows local destinations. A ready request
+/// already has its wire arguments and never needs a reconstructed command.
+pub(crate) struct Delivery<'a> {
+    pub request: &'a RunnableRequest,
+    pub json: bool,
+    pub steps: &'a [Value],
+    local: &'a [ParsedStep],
+    listing: Option<&'a Destination>,
+    pub may_rank: bool,
+    streaming: bool,
+    explained_locally: bool,
+}
+
+impl<'a> Delivery<'a> {
+    fn new(request: &'a RunnableRequest, json: bool, streaming: bool) -> Self {
+        Self {
+            request,
+            json,
+            streaming,
+            steps: request.arguments["steps"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
+            local: &[],
+            listing: None,
+            explained_locally: false,
+            may_rank: request.arguments["selection"]
+                .as_str()
+                .is_none_or(|text| polylogue_model::Reference::parse(text).is_err())
+                && request.arguments["references"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
+        }
+    }
+
+    pub(crate) fn words(request: &'a RunnableRequest, parsed: &'a ParsedLine) -> Self {
+        let mut delivery = Self::new(request, parsed.line.json, false);
+        delivery.local = &parsed.steps[..delivery.steps.len()];
+        delivery.listing = parsed.listing.to.as_ref();
+        delivery.explained_locally = parsed.line.explain;
+        delivery.streaming = !parsed.line.explain
+            && !parsed.line.dry_run
+            && delivery
+                .local
+                .iter()
+                .any(|step| streams(step) || step.follow);
+        delivery.may_rank = !matches!(
+            parsed.first,
+            FirstWord::Nothing
+                | FirstWord::Stdin
+                | FirstWord::Command
+                | FirstWord::Reference
+                | FirstWord::RowNumbers
+        );
+        delivery
+    }
+
+    pub fn destination(&self, index: usize) -> Option<&Destination> {
+        self.local.get(index)?.to.as_ref()
+    }
+}
+
+pub(crate) fn ready(
     request: &RunnableRequest,
+    rows: crate::protocol::line::Rows,
+    json: bool,
+    socket: Option<&std::path::Path>,
+    client: &crate::config::Client,
+) -> ExitCode {
+    let streaming = crate::daemon::service::line::streams(&rows);
+    deliver(
+        &Delivery::new(request, json, streaming),
+        socket,
+        client,
+        &mut OutputState::default(),
+    )
+}
+
+pub(crate) fn write_json(answer: &Answer<Value>) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "{}",
+        polylogue_render::terminal::json(
+            &serde_json::to_value(answer).map_err(io::Error::other)?,
+            false
+        )
+    )?;
+    stdout.flush()
+}
+
+fn deliver(
+    delivery: &Delivery<'_>,
+    socket: Option<&std::path::Path>,
     client: &crate::config::Client,
     output_state: &mut OutputState,
 ) -> ExitCode {
-    let json = parsed.line.json;
-    let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    if !parsed.line.dry_run
-        && !parsed.line.explain
+    let json = delivery.json;
+    let request = delivery.request;
+    if !delivery.explained_locally
+        && request.arguments["dry_run"] != true
         && super::attachment::reads_attachment(request)
-        && let Some(destination) = parsed
-            .steps
-            .first()
-            .and_then(|step| step.to.as_ref())
+        && let Some(destination) = delivery
+            .destination(0)
             .filter(|destination| **destination != Destination::Stdout)
     {
         return match destination {
@@ -618,28 +730,25 @@ fn deliver(
             ),
         };
     }
-    if parsed
-        .steps
-        .iter()
-        .any(|step| streams(step) || (step.verb == "read" && step.step["follow"] == true))
-        && !parsed.line.dry_run
-        && !parsed.line.explain
-    {
+    if delivery.streaming {
         return ExitCode::from(super::write_out::line_stream(
             client,
-            request,
-            parsed,
+            delivery,
             output_state,
         ));
     }
-    let answer = match output_state
-        .connection
-        .call(&daemon, request)
-        .map_err(client_failure)
-    {
+    let exchange = crate::client::Exchange {
+        connection: Some(&output_state.connection),
+        ..crate::client::Exchange::new(request)
+    };
+    let result = match socket {
+        Some(path) => crate::client::answer_with_deadline(exchange.call(path)),
+        None => exchange.call_ready(&crate::client::Address::of(&client.paths, &client.archive)),
+    };
+    let answer = match result.map_err(client_failure) {
         // The grammar part of `--explain` was printed without the daemon.
         Ok(answer)
-            if parsed.line.explain
+            if delivery.explained_locally
                 && !json
                 && answer.failure().is_some_and(|failure| {
                     failure.code.as_deref() == Some(Code::NotRunning.as_str())
@@ -657,17 +766,7 @@ fn deliver(
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
     if json {
-        let mut stdout = io::stdout().lock();
-        if let Err(error) = writeln!(
-            stdout,
-            "{}",
-            polylogue_render::terminal::json(
-                &serde_json::to_value(&answer).expect("answer serializes"),
-                false
-            )
-        )
-        .and_then(|()| stdout.flush())
-        {
+        if let Err(error) = write_json(&answer) {
             return super::fail(client.output, false, Code::ReadOutput, &error.to_string());
         }
         if client.output.stdout_terminal && answer.value().is_some() {
@@ -675,7 +774,7 @@ fn deliver(
                 .connection
                 .displayed(crate::protocol::wire::Displayed::Answer);
         }
-        return ExitCode::from(failed_code(&answer).unwrap_or_else(|| answer.exit_code()));
+        return ExitCode::from(answer.exit_code());
     }
     // A line that ended in a failed step (`ErrorAfter`) prints the reports
     // of the steps before it, then exits with the step's code.
@@ -686,14 +785,10 @@ fn deliver(
         Ok(line) => line,
         Err(error) => return super::fail_with(client.output, json, &error, &[]),
     };
-    ExitCode::from(output(parsed, &line, &answer, client, output_state))
+    ExitCode::from(output(delivery, &line, &answer, client, output_state))
 }
-fn failed_code(answer: &Answer<Value>) -> Option<u8> {
-    let line = decoded(answer).ok()?;
-    Some(line.failed_step()?.kind.exit_code())
-}
-fn output(
-    parsed: &ParsedLine,
+pub(crate) fn output(
+    delivery: &Delivery<'_>,
     line: &LineAnswer,
     answer: &Answer<Value>,
     client: &crate::config::Client,
@@ -706,24 +801,19 @@ fn output(
             if let crate::protocol::query::Answer::Rows(rows) = found.as_ref() {
                 remember(
                     client,
-                    parsed
-                        .selection
-                        .as_ref()
-                        .and_then(|selection| match selection {
-                            SelectionWord::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        })
+                    delivery.request.arguments["selection"]
+                        .as_str()
                         .unwrap_or("references"),
                     rows,
                 );
             }
             if let Err(error) = text_output(
                 &super::print::query(found, super::style(client.output)),
-                parsed.listing.to.as_ref(),
+                delivery.listing,
                 client,
             ) {
                 super::fail_with(client.output, false, &error, &[]);
-                return *state.failed.get_or_insert(error.kind.exit_code());
+                return *state.local_exit.get_or_insert(error.kind.exit_code());
             }
         }
         LineAnswer::Explained(explanation) => {
@@ -737,16 +827,19 @@ fn output(
             {
                 state.population = Some(population.clone());
             }
-            let mut failed = None;
+
             let mut resume_plans = Vec::new();
             for (relative, report) in steps.steps.iter().enumerate() {
                 let index = offset + relative;
                 match &report.outcome {
-                    StepOutcome::Failed { error } => {
-                        super::fail_with(client.output, false, error, &[]);
-                        failed.get_or_insert(*state.failed.get_or_insert(error.kind.exit_code()));
-                    }
-                    StepOutcome::NotRun => eprintln!("{} not run", report.verb),
+                    StepOutcome::Failed { .. } => eprintln!(
+                        "{} failed",
+                        polylogue_render::terminal::escape(&report.verb)
+                    ),
+                    StepOutcome::NotRun => eprintln!(
+                        "{} not run",
+                        polylogue_render::terminal::escape(&report.verb)
+                    ),
                     StepOutcome::WouldDo { would, refusal } => {
                         println!("{}", polylogue_render::terminal::escape(would));
                         if let Some(error) = refusal {
@@ -755,18 +848,18 @@ fn output(
                     }
                     StepOutcome::Done { reply, undo: lines } => {
                         state.undo.extend(lines.iter().cloned());
-                        let to = parsed.steps.get(index).and_then(|step| step.to.as_ref());
+                        let to = delivery.destination(index);
                         let result = match reply {
                             StepAnswer::Read(page) => super::write_out::line_page(
                                 client,
                                 page,
                                 (state.connection.clone(), index),
-                                index + 1 == parsed.steps.len(),
+                                index + 1 == delivery.steps.len(),
                                 to,
-                                parsed
+                                delivery
                                     .steps
                                     .get(index)
-                                    .and_then(|step| step.step["format"].as_str()),
+                                    .and_then(|step| step["format"].as_str()),
                             ),
                             StepAnswer::Streamed(_) | StepAnswer::Followed(_) => Ok(()),
                             StepAnswer::Attachment(page) => text_output(
@@ -781,7 +874,7 @@ fn output(
                             ),
                             StepAnswer::Resume(resume) => {
                                 if terminal()
-                                    && !parsed.line.dry_run
+                                    && delivery.request.arguments["dry_run"] != true
                                     && let crate::protocol::resume::Answer::Plan(plan) =
                                         resume.as_ref()
                                 {
@@ -810,21 +903,25 @@ fn output(
                         };
                         if let Err(error) = result {
                             super::fail_with(client.output, false, &error, &[]);
-                            failed
-                                .get_or_insert(*state.failed.get_or_insert(error.kind.exit_code()));
+                            state.local_exit.get_or_insert(error.kind.exit_code());
                         }
                     }
                 }
             }
             state.offset += steps.steps.len();
             state.flush_undo();
-            if let Some(code) = failed {
+            if answer.is_error() {
+                super::fail_answer(client.output, false, answer);
+                return state.exit_code();
+            }
+            if let Some(code) = state.local_exit {
                 return code;
             }
             let count = resume_plans.len();
             for (index, plan) in resume_plans.into_iter().enumerate() {
                 let code = super::run_plan(plan, client.output, index + 1 == count);
                 if code != 0 {
+                    state.local_exit = Some(code);
                     return code;
                 }
             }
@@ -913,16 +1010,12 @@ fn remember(client: &crate::config::Client, selection: &str, rows: &crate::proto
 fn candidates(
     answer: &Answer<Value>,
 ) -> Result<(picker::Page, Option<polylogue_model::read::ReadyCall>), command_surface::Failure> {
-    let line = decoded(answer)?;
-    if let Some(error) = line.failed_step() {
+    if let Some(error) = answer.failure() {
         return Err(error.clone());
     }
-    match line {
+    match decoded(answer)? {
         LineAnswer::Listing(found) => query_candidates(&found).map(|page| (page, None)),
         LineAnswer::Steps(steps) => {
-            if let Some(error) = answer.failure() {
-                return Err(error.clone());
-            }
             for report in steps.steps {
                 if let StepOutcome::Done {
                     reply: StepAnswer::Resume(resume),
@@ -1141,45 +1234,4 @@ impl picker::Source for Source {
         );
         Ok(())
     }
-}
-
-/// Render one ordered stream batch at its declared step positions.
-pub(crate) fn stream_steps(
-    data: &str,
-    parsed: &ParsedLine,
-    client: &crate::config::Client,
-    state: &mut OutputState,
-) -> io::Result<std::ops::ControlFlow<u8, u8>> {
-    let answer: Answer<Value> = serde_json::from_str(data).map_err(io::Error::other)?;
-    let line = decoded(&answer).map_err(|error| io::Error::other(error.message))?;
-    if !matches!(line, LineAnswer::Steps(_)) {
-        return Err(io::Error::other("a steps event must contain step reports"));
-    }
-    let code = failed_code(&answer).unwrap_or_else(|| answer.exit_code());
-    // What delivering the steps' output here ended with: a failed
-    // delivery or a resumed harness's own status stops the line.
-    let delivered = if parsed.line.json {
-        println!(
-            "{}",
-            polylogue_render::terminal::json(
-                &serde_json::to_value(&answer).map_err(io::Error::other)?,
-                false
-            )
-        );
-        state.accept(&answer);
-        if let LineAnswer::Steps(steps) = &line {
-            state.offset += steps.steps.len();
-        }
-        None
-    } else {
-        Some(output(parsed, &line, &answer, client, state))
-            .filter(|code| !matches!(code, 0 | 1 | 5))
-    };
-    Ok(
-        if let Some(code) = failed_code(&answer).or(state.failed).or(delivered) {
-            std::ops::ControlFlow::Break(code)
-        } else {
-            std::ops::ControlFlow::Continue(if code == 5 { 5 } else { 0 })
-        },
-    )
 }

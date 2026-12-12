@@ -21,10 +21,10 @@ use polylogue_model::authorship::Channel;
 use polylogue_reading::operation::{Context, Invocation};
 pub(crate) use polylogue_store::ConnectionClass;
 use polylogue_store::read::limit::ReadLimit;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::any::TypeId;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -40,22 +40,12 @@ pub(crate) trait Operation: 'static {
     /// channel that carried it. A refusal here runs nothing.
     fn policy(arguments: &Self::Arguments, channel: Channel) -> Result<Policy, Failure>;
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure>;
-    /// The failure a successful reply carries inside it, such as a line's
-    /// failed step; HTTP answers with its status.
-    fn failure(_reply: &Self::Reply) -> Option<command_surface::FailureKind> {
-        None
-    }
     /// The same request answered as one reply, for a caller that cannot
     /// hold a stream; none when it does not stream.
     fn without_stream(_arguments: &Self::Arguments) -> Option<Self::Arguments> {
         None
     }
-    /// The reply as text for a model, when it has one other than its JSON.
-    const MODEL_TEXT: Option<ModelText<Self::Reply>> = None;
 }
-
-/// A reply as text for a model, or why it cannot be.
-pub(crate) type ModelText<Reply> = fn(&Reply) -> Result<String, String>;
 
 /// How one request is treated before and while it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,12 +261,10 @@ impl Write for EventWriter<'_> {
 /// A transport's output as the events of one request.
 struct Transport<'o> {
     output: RefCell<&'o mut dyn Output>,
-    written: Cell<bool>,
 }
 
 impl Events for Transport<'_> {
     fn write(&self, frames: &[u8]) -> std::io::Result<()> {
-        self.written.set(true);
         self.output.borrow_mut().events(frames)
     }
 }
@@ -292,16 +280,7 @@ pub(crate) trait Row: Sync {
     fn policy(&self, arguments: &Value, channel: Channel) -> Result<Policy, Failure>;
     /// The request answered as one reply, when it would stream.
     fn without_stream(&self, arguments: &Value) -> Result<Option<Value>, Failure>;
-    /// The failure a successful reply carries inside it.
-    fn failure_inside(&self, reply: &Value) -> Option<command_surface::FailureKind>;
-    /// The reply as text for a model, when it has one other than its JSON.
-    fn model_text(&self, reply: &Value) -> Option<Result<String, String>>;
-    /// The answer, and the failure its reply carries inside it.
-    fn respond(
-        &self,
-        request: &AcceptedRequest<'_>,
-        events: &dyn Events,
-    ) -> (Answer<Value>, Option<command_surface::FailureKind>);
+    fn respond(&self, request: &AcceptedRequest<'_>, events: &dyn Events) -> Answer<Value>;
 }
 
 struct OperationRow<O>(PhantomData<fn() -> O>);
@@ -340,30 +319,12 @@ impl<O: Operation> Row for OperationRow<O> {
             .transpose()
     }
 
-    fn failure_inside(&self, reply: &Value) -> Option<command_surface::FailureKind> {
-        O::failure(&O::Reply::deserialize(reply).ok()?)
-    }
-
-    fn model_text(&self, reply: &Value) -> Option<Result<String, String>> {
-        let text = O::MODEL_TEXT?;
-        Some(
-            O::Reply::deserialize(reply)
-                .map_err(|error| error.to_string())
-                .and_then(|reply| text(&reply)),
-        )
-    }
-
-    fn respond(
-        &self,
-        request: &AcceptedRequest<'_>,
-        events: &dyn Events,
-    ) -> (Answer<Value>, Option<command_surface::FailureKind>) {
+    fn respond(&self, request: &AcceptedRequest<'_>, events: &dyn Events) -> Answer<Value> {
         let arguments = match decode::<O::Arguments>(&request.request.arguments) {
             Ok(arguments) => arguments,
-            Err(failure) => return (failure.answer(), None),
+            Err(failure) => return failure.answer(),
         };
         let answer = respond::<O>(request, arguments, events);
-        let inside = answer.value().and_then(O::failure);
         let mut problem = None;
         let value = answer.map(|reply| {
             serde_json::to_value(reply)
@@ -371,8 +332,8 @@ impl<O: Operation> Row for OperationRow<O> {
                 .unwrap_or_default()
         });
         match problem {
-            Some(error) => (Failure::internal(error).answer(), None),
-            None => (value, inside),
+            Some(error) => Failure::internal(error).answer(),
+            None => value,
         }
     }
 }
@@ -446,17 +407,16 @@ pub(crate) fn answer(
     let permit = match daemon.requests.enter() {
         Ok(permit) => permit,
         Err(failure) => {
-            if let Err(error) = output.answer(failure.answer(), None) {
+            if let Err(error) = output.answer(failure.answer()) {
                 log_unsent(request, &error);
             }
             return Default::default();
         }
     };
-    let (answer, inside) = match accept(request) {
+    let answer = match accept(request) {
         Ok((row, operation)) => {
             let events = Transport {
                 output: RefCell::new(&mut *output),
-                written: Cell::new(false),
             };
             let accepted = AcceptedRequest {
                 permit: &permit,
@@ -468,11 +428,11 @@ pub(crate) fn answer(
             };
             operation.respond(&accepted, &events)
         }
-        Err(failure) => (failure.answer(), None),
+        Err(failure) => failure.answer(),
     };
     // A deadline or a revoked scope can replace a prepared page with a refusal.
     let carries_value = answer.value().is_some();
-    if let Err(error) = output.answer(answer, inside) {
+    if let Err(error) = output.answer(answer) {
         log_unsent(request, &error);
         return Default::default();
     }
@@ -503,7 +463,9 @@ fn log_unsent(request: &RunnableRequest, error: &std::io::Error) {
 
 /// The row a request names, once its envelope is checked, while the daemon
 /// counts it as running.
-fn accept(request: &RunnableRequest) -> Result<(&'static Command, &'static dyn Row), Failure> {
+pub(crate) fn accept(
+    request: &RunnableRequest,
+) -> Result<(&'static Command, &'static dyn Row), Failure> {
     let row = crate::commands::command(&request.operation)
         .ok_or_else(|| Failure::bad_request(format!("unknown operation {}", request.operation)))?;
     let crate::commands::CommandRunner::Daemon(operation) = row.run else {
@@ -643,11 +605,21 @@ fn respond<O: Operation>(
         },
     );
     if let Some(failure) = guarded.stopped.take() {
-        answer = match limit.check() {
+        let stopped = match limit.check() {
             Err(error) => {
                 super::execution::stopped_read(&error, row.name, query.borrow().as_deref(), &limit)
             }
             Ok(()) => failure.answer(),
+        };
+        answer = match (answer.outcome, stopped.outcome) {
+            (Outcome::ErrorAfter { value, .. }, Outcome::Error(error)) => Answer {
+                outcome: Outcome::ErrorAfter { value, error },
+                envelope: answer.envelope,
+            },
+            (_, outcome) => Answer {
+                outcome,
+                envelope: stopped.envelope,
+            },
         };
     }
     if let Outcome::Error(failure) | Outcome::ErrorAfter { error: failure, .. } =
@@ -684,7 +656,7 @@ fn respond<O: Operation>(
     let degraded = matches!(answer.outcome, Outcome::Degraded { .. });
     answer.envelope.mark_lower_bounds(degraded);
     if let Some(started) = started
-        && answer.value().is_some()
+        && !answer.is_error()
         && let Some(message) = super::execution::read_record(
             started.elapsed(),
             row.name,
@@ -692,9 +664,6 @@ fn respond<O: Operation>(
             degraded,
             &limit,
         )
-        && answer
-            .value()
-            .is_some_and(|value| O::failure(value).is_none())
     {
         polylogue_store::log!(info, "{message}");
     }
@@ -832,7 +801,8 @@ pub(crate) fn within_limit<T>(
         let response = work();
         // A writer hand-over ends required reads; an answer prepared after
         // it keeps its result.
-        if ReadLimit::current().is_some()
+        if !matches!(response.outcome, Outcome::ErrorAfter { .. })
+            && ReadLimit::current().is_some()
             && let Err(error) = limit.check()
         {
             return super::execution::stopped_read(&error, stage, query().as_deref(), limit);

@@ -151,7 +151,7 @@ fn html_and_json_report_the_failed_step_and_keep_a_completed_read() {
     }));
     let arguments = serde_json::json!({
         "selection": "session:claude-code:s1",
-        "steps": [{"verb": "read"}, {"verb": "read", "show": ["unknown-kind"]}]
+        "steps": [{"verb": "read"}, {"verb": "read", "show": ["unknown-kind"]}, {"verb":"read"}]
     });
     let tail = format!(
         "/rows?arguments={}",
@@ -163,6 +163,17 @@ fn html_and_json_report_the_failed_step_and_keep_a_completed_read() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
             assert!(body.contains("unknown-kind"), "{path}: {body}");
             assert!(body.contains(seed), "{path}: {body}");
+            if path == tail {
+                assert_eq!(body.matches(r#"role="alert""#).count(), 1, "{body}");
+                assert!(body.contains("read not run"), "{body}");
+            } else {
+                let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(answer["outcome"], "error");
+                assert_eq!(
+                    answer["value"]["reply"]["steps"][2]["outcome"]["status"],
+                    "not_run"
+                );
+            }
         }
     });
 }

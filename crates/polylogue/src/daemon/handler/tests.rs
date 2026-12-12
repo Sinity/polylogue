@@ -720,3 +720,67 @@ fn a_derived_mcp_request_id_belongs_to_its_author() {
         .is_none()
     );
 }
+
+#[test]
+fn failed_report_delivery_retains_the_committed_write_and_skips_the_read() {
+    #[derive(Default)]
+    struct RejectReport(Option<Answer<Value>>);
+    impl Output for RejectReport {
+        fn events(&mut self, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("report refused"))
+        }
+        fn answer(&mut self, answer: Answer<Value>) -> std::io::Result<()> {
+            assert!(self.0.replace(answer).is_none());
+            Ok(())
+        }
+    }
+
+    let daemon = crate::test_daemon::start("receipt fixture");
+    let call = crate::test_daemon::Call::new(
+        "rows",
+        json!({
+            "selection": "session:claude-code:s1",
+            "steps": [{"verb":"note","text":"retained"}, {"verb":"read","delivery":"stream"}]
+        }),
+    )
+    .id("receipt")
+    .channel(command_surface::Via::Cli);
+    let mut sink = RejectReport::default();
+    super::answer(&daemon.daemon, &call.request, &call.caller, &mut sink);
+    let answer = sink.0.unwrap();
+    assert_eq!(answer.failure().unwrap().message, "report refused");
+    let reports = &answer.value().unwrap()["reply"]["steps"];
+    assert_eq!(reports[0]["outcome"]["status"], "done");
+    assert_eq!(reports[0]["request_id"], "receipt-1");
+    assert_eq!(reports[0]["outcome"]["undo"].as_array().unwrap().len(), 1);
+    assert_eq!(reports[1]["outcome"]["status"], "not_run");
+}
+
+#[test]
+fn a_late_deadline_does_not_discard_a_partial_outcome() {
+    let limit = ReadLimit::without_deadline(Default::default());
+    let answer = within_limit(&limit, true, false, "rows", &|| None, || {
+        limit.stop_by(std::time::Instant::now());
+        Answer::from(Outcome::ErrorAfter {
+            value: "retained receipt",
+            error: Failure::bad_request("failed next step").error,
+        })
+    });
+    assert!(limit.check().is_err());
+    assert_eq!(answer.value(), Some(&"retained receipt"));
+    assert_eq!(answer.failure().unwrap().message, "failed next step");
+}
+
+#[test]
+fn step_completion_rejects_a_partial_failure() {
+    use crate::daemon::verbs::StepDone;
+    use crate::protocol::line::StepAnswer;
+    let step = StepDone::from(Answer::from(Outcome::ErrorAfter {
+        value: StepAnswer::Acted(Vec::new()),
+        error: Failure::bad_request("recipient refused").error,
+    }));
+    let Err(error) = step.checked() else {
+        panic!("a partial error cannot complete a step")
+    };
+    assert_eq!(error.message, "recipient refused");
+}

@@ -700,7 +700,7 @@ pub(crate) async fn ask(
         lifetime.authorship(&web.daemon.callers, false),
     );
     let answer = match api::execute(web, request, caller).await {
-        api::HttpReply::Answer(answer, _) => browser_response(*answer, &web.daemon.archive.root),
+        api::HttpReply::Answer(answer) => browser_response(*answer, &web.daemon.archive.root),
         api::HttpReply::Stream(_) => {
             crate::daemon::Failure::internal("a view's request answered with a stream").answer()
         }
@@ -793,14 +793,16 @@ fn answer_page_keeping<T>(
             command_surface::Outcome::Error(failure) => Some((failure, *cli)),
             _ => None,
         });
-    let status = failure
-        .and_then(|(failure, _)| failure.kind.http_status())
-        .and_then(|status| StatusCode::from_u16(status).ok())
-        .unwrap_or(if failure.is_some() {
-            StatusCode::INTERNAL_SERVER_ERROR
-        } else {
-            StatusCode::OK
-        });
+    let status = answers
+        .iter()
+        .find(|(answer, _)| answer.is_error())
+        .map(|(answer, _)| {
+            answer
+                .http_status()
+                .and_then(|code| StatusCode::from_u16(code).ok())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        })
+        .unwrap_or(StatusCode::OK);
     let content = pages::answer_content(answers);
     let page = if let Some((_, cli)) = failure {
         pages::layout("Read failed", query, cli, &format!("{content}{recovery}"))

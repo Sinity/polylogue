@@ -88,16 +88,16 @@ fn measurement(what: &str, data: &Value, next: Option<&str>, zone: &str) -> Stri
     out
 }
 
-/// The same typed read document, rendered for an MCP/model-facing transcript.
-pub fn read(page: &polylogue_model::read::ReadPage, _style: TextStyle) -> String {
+/// Use model-facing Markdown only for the MCP channel.
+fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
     let mut bytes = Vec::new();
     polylogue_render::encode_document(
         &page.document,
         polylogue_render::Format::Markdown,
         polylogue_render::EncodeOptions {
             commands: Some(crate::commands::declarations()),
-            via: command_surface::Via::Mcp,
-            model_facing: true,
+            via,
+            model_facing: via == command_surface::Via::Mcp,
             ..Default::default()
         },
         &mut bytes,
@@ -109,6 +109,14 @@ pub fn read(page: &polylogue_model::read::ReadPage, _style: TextStyle) -> String
 /// A line: its listing, or each step's reply in order with the failed and
 /// skipped steps named, then the lines that take its writes back.
 pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
+    line_for(answer, style, command_surface::Via::Cli)
+}
+
+pub(crate) fn line_for(
+    answer: &protocol::line::LineAnswer,
+    style: TextStyle,
+    via: command_surface::Via,
+) -> String {
     use protocol::line::{LineAnswer, StepOutcome};
     let steps = match answer {
         LineAnswer::Listing(found) => return query(found, style),
@@ -118,19 +126,27 @@ pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
     let mut out = String::new();
     let mut undo = Vec::new();
     for step in steps {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
         match &step.outcome {
             StepOutcome::Done { reply, undo: lines } => {
-                out.push_str(&step_reply(reply, &step.verb, style));
+                out.push_str(&step_reply(reply, &step.verb, style, via));
                 undo.extend(lines);
             }
-            StepOutcome::Failed { error } => {
-                out.push_str(&failure(
-                    &command_surface::Answer::error(error.clone()),
-                    style == TextStyle::Ansi,
-                ));
+            StepOutcome::Failed { .. } => {
+                let _ = writeln!(
+                    out,
+                    "{} failed",
+                    polylogue_render::terminal::escape(&step.verb)
+                );
             }
             StepOutcome::NotRun => {
-                let _ = writeln!(out, "{} not run", step.verb);
+                let _ = writeln!(
+                    out,
+                    "{} not run",
+                    polylogue_render::terminal::escape(&step.verb)
+                );
             }
             StepOutcome::WouldDo { would, refusal } => {
                 let _ = writeln!(out, "{}", polylogue_render::terminal::escape(would));
@@ -150,10 +166,15 @@ pub fn line(answer: &protocol::line::LineAnswer, style: TextStyle) -> String {
 }
 
 /// One finished step's reply as text; the MCP text of a step is this too.
-pub fn step_reply(reply: &protocol::line::StepAnswer, verb: &str, style: TextStyle) -> String {
+pub(crate) fn step_reply(
+    reply: &protocol::line::StepAnswer,
+    verb: &str,
+    style: TextStyle,
+    via: command_surface::Via,
+) -> String {
     use protocol::line::StepAnswer;
     match reply {
-        StepAnswer::Read(page) => read(page, style),
+        StepAnswer::Read(page) => read(page, via),
         StepAnswer::Streamed(_) | StepAnswer::Followed(_) => String::new(),
         StepAnswer::Brief(prepared) => brief(prepared, style),
         StepAnswer::Resume(found) => resume(found, style),
@@ -561,6 +582,14 @@ fn import_jobs_text(jobs: &[crate::browser::import_job::JobSummary]) -> String {
     out
 }
 
+/// A suggested request already offered as a next call needs only one rendering.
+pub(crate) fn separate_suggestion<'a>(
+    failure: &'a command_surface::Failure,
+    next: &[command_surface::Next],
+) -> Option<&'a command_surface::Suggestion> {
+    failure.suggestion().filter(|suggestion| !matches!(suggestion, command_surface::Suggestion::Request(call) if next.iter().any(|offer| &offer.request == call)))
+}
+
 /// A failure with every correction, next line and note carried by its reply.
 pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> String {
     let mut text = String::new();
@@ -569,7 +598,9 @@ pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> S
         text.push_str(&diagnostic(
             code,
             &failure.message,
-            crate::protocol::suggestion_text(failure).as_deref(),
+            separate_suggestion(failure, &answer.envelope.next)
+                .and_then(|_| crate::protocol::suggestion_text(failure))
+                .as_deref(),
             color,
         ));
         if let Some(hint) = &failure.hint {

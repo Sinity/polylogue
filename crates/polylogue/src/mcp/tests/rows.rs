@@ -160,6 +160,7 @@ fn needs_all_next_call_adds_all() {
     let (text, answer, failed) = invoke(daemon.daemon.archive.paths(), Tool::Write, call.clone());
     assert!(failed, "{text}");
     assert_eq!(answer.failure().unwrap().code.as_deref(), Some("needs_all"));
+    assert_eq!(answer.envelope.next.len(), 1);
     let next = &answer.envelope.next[0].request;
     let mut expected = call["arguments"].clone();
     expected["all"] = json!(true);
@@ -202,7 +203,9 @@ fn mcp_step_failure_keeps_undo_and_skipped_steps() {
     assert_eq!(reports[1]["outcome"]["error"]["kind"], "bad_request");
     assert_eq!(reports[1]["request_id"], "step-failure-2");
     assert!(text.contains(&format!("undo: {undo}")), "{text}");
-    assert!(text.contains("error (bad_request)"), "{text}");
+    assert_eq!(text.matches("error (bad_request)").count(), 1, "{text}");
+    assert_eq!(text.matches("undo: ").count(), 1, "{text}");
+    assert!(text.contains("edit failed"), "{text}");
     assert!(text.contains("read not run"), "{text}");
 }
 
@@ -425,10 +428,19 @@ fn mcp_and_cli_print_the_same_step_text() {
          rows    result:kept-1 (3 rows, {at}), now result:open-work\n\
          \ntagged 2 rows\n"
     );
-    assert_eq!(line_text(&line).unwrap(), expected);
+    let expected = expected.replace("\n\n", "\n");
+    let answer = Answer::ok(serde_json::to_value(&line).unwrap());
+    assert_eq!(
+        format_answer(
+            crate::commands::command("rows").unwrap(),
+            &answer,
+            command_surface::Format::Text
+        ),
+        expected
+    );
     assert_eq!(
         crate::cli::print::line(&line, command_surface::TextStyle::Plain),
-        expected.replace("\n\n", "\n")
+        expected
     );
 }
 
@@ -471,4 +483,21 @@ fn mcp_selection_of_a_saved_name_is_its_saved_query() {
     );
     assert!(!failed, "{text}");
     assert_eq!(answer.value().unwrap()["reply"]["count"], 1, "{text}");
+}
+
+#[test]
+fn preview_refusal_is_advice_without_an_execution_error() {
+    let daemon = test_daemon::start("preview a read");
+    let (text, answer, failed) = invoke(
+        daemon.daemon.archive.paths(),
+        Tool::Read,
+        json!({"arguments":{"selection":"session:claude-code:s1","dry_run":true,
+            "steps":[{"verb":"read","show":["unknown-kind"]}]}}),
+    );
+    assert!(!failed, "{text}");
+    let value = crate::test_answers::ok(answer);
+    let outcome = &value["reply"]["steps"][0]["outcome"];
+    assert_eq!(outcome["status"], "would_do");
+    assert_eq!(outcome["refusal"]["kind"], "bad_request");
+    assert_eq!(text.matches("unknown-kind").count(), 1, "{text}");
 }

@@ -337,6 +337,14 @@ fn unit(property: &serde_json::Value) -> String {
     text
 }
 
+#[test]
+fn assistant_event_reads_its_timestamp_only_from_stdin() {
+    let row = command("assistant-event").unwrap();
+    assert!(row.read_stdin.is_some());
+    assert!(crate::cli::arguments_of(row).is_empty());
+    assert!(crate::cli::parse(&["polylogue", "assistant-event", "--at", "1"]).is_err());
+}
+
 /// One option name has one unit wherever a person types it: in every
 /// command a person types and in every verb's step. Program rows under
 /// `internal` keep their own fields.
@@ -361,10 +369,20 @@ fn no_flag_name_has_two_units() {
         else {
             continue;
         };
-        if let Some(properties) = description.input_schema["properties"].as_object() {
-            for (name, property) in properties {
-                note(name, unit(property), command.name.to_owned());
-            }
+        // A frame read from stdin is an operation argument, but its
+        // fields aren't flags. Use the same declaration as CLI help.
+        let local = command.calling_process.map(|schema| schema());
+        for flag in crate::cli::arguments_of(command) {
+            let name = &flag.spec.name;
+            let schema = if flag.spec.calling_process {
+                local.as_ref().expect("calling process schema").as_value()
+            } else {
+                &description.input_schema
+            };
+            let property = schema["properties"]
+                .get(name)
+                .unwrap_or_else(|| panic!("{}: missing schema for {name}", command.name));
+            note(name, unit(property), command.name.to_owned());
         }
     }
     let steps = crate::daemon::verbs::declarations();

@@ -49,28 +49,26 @@ pub(crate) fn structured_call_as(
     arguments: serde_json::Map<String, Value>,
     request_id: &str,
 ) -> command_surface::Answer<Value> {
+    structured_request(
+        archive,
+        &command_surface::RunnableRequest::new(operation, Value::Object(arguments), request_id),
+    )
+}
+
+pub(crate) fn structured_request(
+    archive: &HomePaths,
+    request: &command_surface::RunnableRequest,
+) -> Answer<Value> {
     let reply = Peer::initialized(archive).request(json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": tool_call(operation, Value::Object(arguments), request_id),
+        "params": crate::commands::declarations().mcp_call(request).unwrap(),
     }));
     let answer: command_surface::Answer<Value> =
         serde_json::from_value(reply["result"]["structuredContent"].clone())
             .unwrap_or_else(|error| panic!("invalid structured tool answer: {error}: {reply}"));
-    let failed_step = operation == "rows"
-        && answer.value().is_some_and(|value| {
-            let line: crate::protocol::line::LineAnswer =
-                serde_json::from_value(value.clone()).expect("typed line answer");
-            matches!(line, crate::protocol::line::LineAnswer::Steps(steps)
-                if steps.steps.iter().any(|step| matches!(step.outcome,
-                    crate::protocol::line::StepOutcome::Failed { .. })))
-        });
-    assert_eq!(
-        reply["result"]["isError"],
-        answer.failure().is_some() || failed_step,
-        "{reply}",
-    );
+    assert_eq!(reply["result"]["isError"], answer.is_error(), "{reply}",);
     answer
 }
 
@@ -172,6 +170,10 @@ impl Peer {
     /// Sends a request and returns the reply that carries its id, or the
     /// first reply without one.
     pub(crate) fn request(&mut self, request: Value) -> Value {
+        self.request_with_wire_bytes(request).0
+    }
+
+    pub(crate) fn request_with_wire_bytes(&mut self, request: Value) -> (Value, usize) {
         use std::io::BufRead;
         self.send(&request.to_string());
         loop {
@@ -179,7 +181,7 @@ impl Peer {
             assert_ne!(self.input.read_line(&mut line).unwrap(), 0, "MCP closed");
             let reply: Value = serde_json::from_str(&line).unwrap();
             if reply["id"] == request["id"] || reply["id"].is_null() {
-                return reply;
+                return (reply, line.len());
             }
         }
     }
@@ -250,7 +252,17 @@ fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
     else {
         panic!("finished read")
     };
-    assert!(read_pages::body(read).contains("walrus"));
+    let texts = read
+        .document
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            polylogue_model::read::ItemKind::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts, ["the walrus migration"]);
+    assert!(read.document.footer.next.is_none());
 
     let found = structured_call_as(
         &archive,
@@ -489,38 +501,6 @@ fn every_served_command_is_reachable_over_mcp() {
                 command.tool.is_some(),
                 "{} is not reachable over MCP",
                 command.name
-            );
-        }
-    }
-}
-
-/// A row's request arguments as declared, without its calling-process options.
-fn arguments(
-    command: &crate::commands::Command,
-) -> impl Iterator<Item = &'static command_surface::ArgumentSpec> {
-    crate::commands::declarations()
-        .spec_named(command.name)
-        .expect("declared row")
-        .arguments
-        .iter()
-        .filter(|arg| !arg.calling_process)
-}
-
-#[test]
-fn every_argument_is_in_its_tool_schema_or_unlisted() {
-    let tools = tools();
-    for command in tool_commands() {
-        let tool = tools
-            .iter()
-            .find(|tool| tool["name"] == command.tool.unwrap().name())
-            .unwrap();
-        let properties = &tool["inputSchema"]["properties"]["arguments"]["properties"];
-        for arg in arguments(command).filter(|argument| argument.listed) {
-            assert!(
-                properties.get(&arg.name).is_some(),
-                "{} {}",
-                command.name,
-                arg.name
             );
         }
     }
@@ -803,45 +783,23 @@ fn generated_ready_mcp_call_executes_its_typed_envelope() {
 
 #[test]
 fn json_mode_reports_a_failed_step_in_the_reply() {
-    use std::io::{BufRead, BufReader, Write};
-
     let daemon = test_daemon::start("successful read marker");
     let arguments = json!({
         "selection": "session:claude-code:s1",
         "steps": [{"verb": "read", "view": "dialogue"}, {"verb": "edit", "text": "edit"}]
     });
-    let actual = structured_call_as(
-        daemon.daemon.archive.paths(),
-        "rows",
-        args(arguments.clone()),
-        "read-then-invalid-edit",
-    );
-    let value = actual.value().unwrap().clone();
-    let steps = &value["reply"]["steps"];
+    let mut params = tool_call("rows", arguments, "read-then-invalid-edit");
+    params["arguments"]["format"] = json!("json");
+    let reply = Peer::initialized(daemon.daemon.archive.paths())
+        .request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}));
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    let steps = &result["structuredContent"]["value"]["reply"]["steps"];
     assert_eq!(steps[0]["outcome"]["status"], "done");
     assert!(steps[0].to_string().contains("successful read marker"));
     assert_eq!(steps[1]["outcome"]["status"], "failed");
     let message = steps[1]["outcome"]["error"]["message"].as_str().unwrap();
-
-    // Exercise the case where the step report alone carries the failure.
-    let reply = serde_json::to_string(&Answer::ok(value.clone())).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let archive = HomePaths::of(directory.path());
-    let listener = stand_in_daemon(&archive);
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = String::new();
-        BufReader::new(&stream).read_line(&mut request).unwrap();
-        write!(stream, "event: answer\ndata: {reply}\n\n").unwrap();
-    });
-    let mut params = tool_call("rows", arguments, "nested-failure");
-    params["arguments"]["format"] = json!("json");
-    let reply = Peer::initialized(&archive)
-        .request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}));
-    server.join().unwrap();
-    let result = &reply["result"];
-    assert_eq!(result["isError"], true, "{reply}");
-    assert_eq!(result["structuredContent"]["value"], value, "{reply}");
+    assert_eq!(result["structuredContent"]["error"]["message"], message);
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("error (bad_request):"), "{text}");
     assert!(text.contains(message), "{text}");

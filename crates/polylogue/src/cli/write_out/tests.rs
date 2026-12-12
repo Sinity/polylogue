@@ -1,3 +1,4 @@
+use super::super::run_line::{Delivery, request};
 use super::*;
 use polylogue_model::bundle::Record;
 use std::path::Path;
@@ -17,7 +18,7 @@ fn begin() -> serde_json::Value {
     })
 }
 
-fn deliver(destination: &Path, failed: bool) -> Result<u8, OutputError> {
+fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, OutputError> {
     let engine = polylogue_engine::Config::new(
         destination.parent().unwrap().to_owned(),
         Default::default(),
@@ -81,8 +82,9 @@ fn deliver(destination: &Path, failed: bool) -> Result<u8, OutputError> {
     }
     write_read_stream(
         &startup.client,
-        &parsed,
+        &Delivery::words(&request(&parsed).unwrap(), &parsed),
         &mut Default::default(),
+        output,
         |callback| crate::client::receive(&mut bytes.as_slice(), None, callback),
     )
 }
@@ -92,7 +94,7 @@ fn a_streamed_bundle_over_current_data_carries_no_missing_work() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     std::fs::create_dir(&destination).unwrap();
-    assert_eq!(deliver(&destination, false).unwrap(), 0);
+    assert_eq!(deliver(&destination, false, &mut Vec::new()).unwrap(), 0);
     let records: Vec<Record> = serde_json::Deserializer::from_reader(
         std::fs::File::open(destination.join("records.jsonl")).unwrap(),
     )
@@ -118,9 +120,22 @@ fn streamed_primary_bundle_preserves_terminal_error_without_publication() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     std::fs::create_dir(&destination).unwrap();
-    let Err(OutputError::Answer(answer)) = deliver(&destination, true) else {
-        panic!("the stream must return its terminal failure")
-    };
+    let mut output = Vec::new();
+    let code = deliver(&destination, true, &mut output).unwrap();
+    let events = serde_json::Deserializer::from_slice(&output)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["begin", "record", "answer"]
+    );
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_value(events[2]["data"].clone()).unwrap();
+    assert_eq!(code, answer.exit_code());
     let command_surface::Outcome::Error(error) = answer.outcome else {
         panic!("a failure answer is required")
     };
@@ -155,13 +170,14 @@ fn stream_line(
     words: &[&str],
     events: &[(&str, serde_json::Value)],
 ) -> Result<u8, OutputError> {
-    observe_stream_line(root, words, events, |_| {})
+    observe_stream_line(root, words, events, &mut Vec::new(), |_| {})
 }
 
 fn observe_stream_line(
     root: &Path,
     words: &[&str],
     events: &[(&str, serde_json::Value)],
+    output: &mut Vec<u8>,
     mut after: impl FnMut(&str),
 ) -> Result<u8, OutputError> {
     let engine = polylogue_engine::Config::new(
@@ -182,8 +198,9 @@ fn observe_stream_line(
     }
     write_read_stream(
         &startup.client,
-        &parsed,
+        &Delivery::words(&request(&parsed).unwrap(), &parsed),
         &mut Default::default(),
+        output,
         |callback| {
             crate::client::receive(&mut bytes.as_slice(), None, |frame| {
                 let event = frame.event.clone();
@@ -252,6 +269,7 @@ fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
                         .starts_with(".tmp")
                 })
         };
+        let mut output = Vec::new();
         let result = observe_stream_line(
             root.path(),
             &[
@@ -261,8 +279,10 @@ fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
                 "jsonl",
                 "--to",
                 destination.to_str().unwrap(),
+                "--json",
             ],
             &events,
+            &mut output,
             |event| {
                 if event == "record" {
                     let partial = std::fs::read(temporary().expect("a staged reading")).unwrap();
@@ -277,7 +297,23 @@ fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
             let error = match result {
                 Err(OutputError::Text(error)) => error,
                 Err(OutputError::Answer(answer)) => answer.failure().unwrap().message.clone(),
-                Ok(_) => panic!("the incomplete reading must fail"),
+                Ok(6) => {
+                    let event: serde_json::Value = serde_json::from_slice(
+                        output
+                            .trim_ascii_end()
+                            .rsplit(|&c| c == b'\n')
+                            .next()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(event["event"], "answer");
+                    assert_eq!(event["data"]["error"]["kind"], "not_running");
+                    event["data"]["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                }
+                Ok(code) => panic!("the incomplete reading must fail, got {code}"),
             };
             assert!(error.contains(failure), "{error}");
             assert_eq!(std::fs::read(&destination).unwrap(), b"previous reading");
@@ -441,10 +477,12 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
         ] {
             let (mut socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
             let until = std::time::Instant::now() + remaining;
+            let call = request(&parsed).unwrap();
             let result = write_read_stream(
                 &startup.client,
-                &parsed,
+                &Delivery::words(&call, &parsed),
                 &mut Default::default(),
+                &mut Vec::new(),
                 |callback| crate::client::receive(&mut socket, Some(until), callback),
             );
             let Err(OutputError::Answer(answer)) = result else {
@@ -482,13 +520,77 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
                 Some("rerun with `--deadline none`, or narrow to one session")
             );
             assert_eq!(answer.envelope.next.len(), 1);
-            let mut expected = super::super::run_line::request(&parsed).unwrap();
+            let mut expected = call;
             expected.deadline = command_surface::Deadline::None;
             assert_eq!(
                 answer.envelope.next[0].request.arguments,
                 expected.arguments
             );
-            assert_eq!(answer.envelope.next[0].request.deadline, expected.deadline);
+            assert_eq!(answer.envelope.next[0].request, expected);
         }
     }
+}
+
+#[test]
+fn terminal_failure_keeps_the_first_file_and_aborts_the_open_file() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first.jsonl");
+    let second = root.path().join("second.jsonl");
+    std::fs::write(&second, "original").unwrap();
+    let footer = ReadFooter::default();
+    let prefix = command_surface::Answer::ok(
+        json!({"kind":"steps","reply":{"resolved":null,"steps":[
+            {"verb":"read","request_id":"line-1","outcome":{"status":"done","reply":{"kind":"streamed","reply":footer}}}
+        ]}}),
+    );
+    let error =
+        crate::protocol::failure(polylogue_model::Code::BadRequest, "interrupted second read");
+    let terminal = command_surface::Answer::from(command_surface::Outcome::ErrorAfter {
+        value: json!({"kind":"steps","reply":{"resolved":null,"steps":[
+            {"verb":"read","request_id":"line-2","outcome":{"status":"failed","error":error}},
+            {"verb":"read","request_id":null,"outcome":{"status":"not_run"}}
+        ]}}),
+        error,
+    });
+    let mut output = Vec::new();
+    let code = observe_stream_line(
+        root.path(),
+        &[
+            "sessions",
+            "read",
+            "--to",
+            first.to_str().unwrap(),
+            "read",
+            "--to",
+            second.to_str().unwrap(),
+            "read",
+            "--json",
+        ],
+        &[
+            ("begin", begin()),
+            ("complete", json!(footer)),
+            ("steps", json!(prefix)),
+            ("begin", begin()),
+            ("answer", json!(terminal)),
+        ],
+        &mut output,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(code, 2);
+    assert!(first.is_file());
+    assert_eq!(std::fs::read_to_string(second).unwrap(), "original");
+    let events = serde_json::Deserializer::from_slice(&output)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["begin", "complete", "written", "steps", "begin", "answer"]
+    );
+    assert_eq!(events.last().unwrap()["data"], json!(terminal));
 }

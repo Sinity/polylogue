@@ -5,6 +5,7 @@
 use super::*;
 use crate::test_daemon;
 use axum::body::{Body, to_bytes};
+use command_surface::RunnableRequest;
 use polylogue_model::authorship::Authorship;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -38,27 +39,24 @@ const ASKED: &[(&str, &[&str])] = &[
         &["sessions where since:2024-01-01 until:2024-01-01 | measure responses"],
     ),
 ];
-fn parse_line(argv: &[&str]) -> Result<(&'static Command, command_surface::ParsedCommand), String> {
+fn parse_line(argv: &[&str], id: &str) -> (&'static Command, RunnableRequest) {
     let words = argv
         .iter()
         .skip(1)
         .map(|word| (*word).to_owned())
         .collect::<Vec<_>>();
-    let parsed = crate::cli::line::parse(&words, false).map_err(|error| error.message)?;
-    if parsed.first == crate::cli::line::FirstWord::Command {
-        return crate::cli::parse(argv);
-    }
-    let row = command("rows").unwrap();
-    let request = crate::cli::run_line::request(&parsed).map_err(|error| error.message)?;
-    Ok((
-        row,
-        command_surface::ParsedCommand {
-            request,
-            kind: declarations().spec_named("rows").unwrap().kind.clone(),
-            json: parsed.line.json,
-            calling_process: Default::default(),
-        },
-    ))
+    let parsed = crate::cli::line::parse(&words, false).unwrap();
+    let (row, mut request) = if parsed.first == crate::cli::line::FirstWord::Command {
+        let (command, parsed) = crate::cli::parse(argv).unwrap();
+        (command, parsed.request)
+    } else {
+        (
+            command("rows").unwrap(),
+            crate::cli::run_line::request(&parsed).unwrap(),
+        )
+    };
+    request.request_id = id.into();
+    (row, request)
 }
 
 /// Read commands left out, each with the reason.
@@ -74,14 +72,8 @@ type Answer = Result<Value, String>;
 /// or the refusal's code. A refusal before the request is sent has none.
 type Exit = Option<u8>;
 
-fn cli_answer(w: &test_daemon::TestDaemon, argv: &[&str], request_id: &str) -> (Answer, Exit) {
-    let (c, values) = match parse_line(argv) {
-        Ok(parsed) => parsed,
-        Err(e) => return (Err(format!("bad_request: {e}")), None),
-    };
-    let request =
-        command_surface::RunnableRequest::new(c.name, values.request.arguments, request_id);
-    let answer = crate::client::call_ready(&w.daemon.address(), &request).unwrap();
+fn cli_answer(w: &test_daemon::TestDaemon, request: &RunnableRequest) -> (Answer, Exit) {
+    let answer = crate::client::call_ready(&w.daemon.address(), request).unwrap();
     let exit = answer.exit_code();
     let shown = crate::protocol::into_value(answer).map_err(|error| {
         format!(
@@ -94,35 +86,8 @@ fn cli_answer(w: &test_daemon::TestDaemon, argv: &[&str], request_id: &str) -> (
 }
 
 /// The MCP answer for the same request through its declared operation.
-fn mcp_answer(
-    w: &test_daemon::TestDaemon,
-    c: &Command,
-    values: &command_surface::ParsedCommand,
-    request_id: &str,
-) -> Answer {
-    let names: Vec<&str> = crate::commands::declarations()
-        .spec_named(c.name)
-        .expect("declared row")
-        .arguments
-        .iter()
-        .filter(|a| !a.calling_process)
-        .map(|a| a.name.as_str())
-        .collect();
-    let arguments = values
-        .request
-        .arguments
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(k, _)| names.contains(&k.as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let answer = crate::mcp::tests::structured_call_as(
-        w.daemon.archive.paths(),
-        c.name,
-        arguments,
-        request_id,
-    );
+fn mcp_answer(w: &test_daemon::TestDaemon, request: &RunnableRequest) -> Answer {
+    let answer = crate::mcp::tests::structured_request(w.daemon.archive.paths(), request);
     crate::protocol::into_value(answer).map_err(|error| {
         format!(
             "{}: {}",
@@ -132,54 +97,10 @@ fn mcp_answer(
     })
 }
 
-/// Text as a query parameter value.
-fn encoded(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-fn http_answer(
-    web: &Arc<crate::web::Web>,
-    c: &Command,
-    values: &command_surface::ParsedCommand,
-    request_id: &str,
-) -> (Answer, Exit) {
-    let names: Vec<&str> = crate::commands::declarations()
-        .spec_named(c.name)
-        .expect("declared row")
-        .arguments
-        .iter()
-        .filter(|a| !a.calling_process)
-        .map(|a| a.name.as_str())
-        .collect();
-    let arguments: serde_json::Map<String, Value> = values
-        .request
-        .arguments
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(name, _)| names.contains(&name.as_str()))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    let arguments = Value::Object(arguments);
-    let reads = crate::commands::declarations().request_access(
-        &command_surface::RunnableRequest::new(c.name, arguments.clone(), request_id),
-    ) == Some(command_surface::Access::Read);
-    let pairs = [
-        format!("operation={}", encoded(c.name)),
-        format!("arguments={}", encoded(&arguments.to_string())),
-        format!("request_id={}", encoded(request_id)),
-    ];
-    let uri = format!("/api/v1{}?{}", c.http_path(), pairs.join("&"));
+fn http_answer(web: &Arc<crate::web::Web>, c: &Command, call: &RunnableRequest) -> (Answer, Exit) {
+    let reads = declarations().request_access(call) == Some(command_surface::Access::Read);
     let (request, body) = if !reads {
-        let body =
-            serde_json::json!({"operation":c.name,"arguments":arguments,"request_id":request_id});
+        let body = serde_json::to_value(call).unwrap();
         (
             axum::http::Request::post(format!("/api/v1{}", c.http_path())).header(
                 axum::http::header::ORIGIN,
@@ -188,6 +109,20 @@ fn http_answer(
             Body::from(body.to_string()),
         )
     } else {
+        let value = serde_json::to_value(call).unwrap();
+        let pairs = value
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| {
+                let encoded = match value {
+                    Value::String(text) => web_shell::encode_url_component(text),
+                    _ => web_shell::encode_url_component(&value.to_string()),
+                };
+                format!("{name}={encoded}")
+            })
+            .collect::<Vec<_>>();
+        let uri = format!("/api/v1{}?{}", c.http_path(), pairs.join("&"));
         (axum::http::Request::get(uri), Body::empty())
     };
     let request = request
@@ -323,11 +258,11 @@ fn answer_from(
     argv: &[&str],
     request_id: &str,
 ) -> Answer {
-    let (c, values) = parse_line(argv).unwrap();
+    let (c, request) = parse_line(argv, request_id);
     match client {
-        "cli" => cli_answer(w, argv, request_id).0,
-        "mcp" => mcp_answer(w, c, &values, request_id),
-        _ => http_answer(web, c, &values, request_id).0,
+        "cli" => cli_answer(w, &request).0,
+        "mcp" => mcp_answer(w, &request),
+        _ => http_answer(web, c, &request).0,
     }
 }
 
@@ -423,7 +358,7 @@ fn internal_completion_http_returns_candidates() {
     ])
     .unwrap();
     assert_eq!(command.http_path(), "/internal/complete");
-    let (answer, exit) = http_answer(&web, command, &arguments, "internal-http-completion");
+    let (answer, exit) = http_answer(&web, command, &arguments.request);
     assert_eq!(exit, Some(0));
     let candidates = answer.unwrap();
     // The outcomes are ok, error, pending and unknown; only `error` starts with `err`.
@@ -504,16 +439,16 @@ fn every_client_answers_the_same_request_identically() {
             argv.extend(words.iter().map(String::as_str));
         }
         argv.extend(*args);
-        let (c, values) = parse_line(&argv).unwrap();
+        let (c, mut call) = parse_line(&argv, &request_id);
         let cli_position = read_position(&w);
-        let (cli, cli_exit) = cli_answer(&w, &argv, &request_id);
-        let owned = crate::commands::declarations().request_access(&values.request)
+        let (cli, cli_exit) = cli_answer(&w, &call);
+        let owned = crate::commands::declarations().request_access(&call)
             > Some(command_surface::Access::Read);
         let stored = |id: &str| w.daemon.reads.reader().unwrap().user_request(id).unwrap();
         let original =
             owned.then(|| stored(&request_id).expect("the owned line retains its accepted intent"));
         let mcp_position = read_position(&w);
-        let mcp = mcp_answer(&w, c, &values, &request_id);
+        let mcp = mcp_answer(&w, &call);
         if let Some(original) = &original {
             assert_eq!(original.authorship, socket_author);
             assert_eq!(
@@ -521,7 +456,7 @@ fn every_client_answers_the_same_request_identically() {
                 Some(original),
                 "same-author replay preserves the exact accepted body"
             );
-            let (same, exit) = cli_answer(&w, &argv, &request_id);
+            let (same, exit) = cli_answer(&w, &call);
             assert_eq!((&same, exit), (&cli, cli_exit));
             assert_eq!(stored(&request_id).as_ref(), Some(original));
         }
@@ -544,7 +479,7 @@ fn every_client_answers_the_same_request_identically() {
         }
         let http_position = read_position(&w);
         let http_id = if owned {
-            let (refused, _) = http_answer(&web, c, &values, &request_id);
+            let (refused, _) = http_answer(&web, c, &call);
             assert_eq!(
                 refused,
                 Err(format!(
@@ -557,7 +492,8 @@ fn every_client_answers_the_same_request_identically() {
         } else {
             request_id.clone()
         };
-        let (http, http_exit) = http_answer(&web, c, &values, &http_id);
+        call.request_id.clone_from(&http_id);
+        let (http, http_exit) = http_answer(&web, c, &call);
         if let Some(original) = &original {
             let independent = stored(&http_id).expect("the web action owns its own request");
             assert_eq!(independent.machine, original.machine);
@@ -573,14 +509,12 @@ fn every_client_answers_the_same_request_identically() {
                 assert_eq!(
                     serde_json::from_value::<crate::protocol::line::Rows>(request.arguments)
                         .unwrap(),
-                    serde_json::from_value::<crate::protocol::line::Rows>(
-                        values.request.arguments.clone()
-                    )
-                    .unwrap(),
+                    serde_json::from_value::<crate::protocol::line::Rows>(call.arguments.clone())
+                        .unwrap(),
                     "each channel accepted the same semantic line"
                 );
             }
-            let (again, exit) = http_answer(&web, c, &values, &http_id);
+            let (again, exit) = http_answer(&web, c, &call);
             assert_eq!((&again, exit), (&http, http_exit));
             assert_eq!(stored(&http_id).as_ref(), Some(&independent));
         }

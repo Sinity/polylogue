@@ -1173,7 +1173,7 @@ fn a_local_read_without_process_evidence_cannot_request_model_calls() {
         }),
     ] {
         let mut call = Call::new("rows", arguments);
-        call.caller = local_socket_read(&call.request(), Default::default()).unwrap();
+        call.caller = local_socket_read(&call.request, Default::default()).unwrap();
         let answer = call.answer(&d.daemon);
         assert!(answer.value().is_some(), "{answer:?}");
         assert!(provider.requests().is_empty(), "{:?}", provider.requests());

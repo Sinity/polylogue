@@ -13,13 +13,8 @@ use std::path::PathBuf;
 pub(crate) trait Output {
     /// Bytes of server-sent-event frames, in order.
     fn events(&mut self, frames: &[u8]) -> io::Result<()>;
-    /// The final answer, and the failure its reply carries inside it (a
-    /// line's failed step); nothing follows it.
-    fn answer(
-        &mut self,
-        answer: Answer<Value>,
-        inside: Option<command_surface::FailureKind>,
-    ) -> io::Result<()>;
+    /// The terminal answer. Nothing follows it.
+    fn answer(&mut self, answer: Answer<Value>) -> io::Result<()>;
 }
 
 /// The final answer as the server-sent-event frame that ends a reply.
@@ -41,11 +36,7 @@ impl Output for CollectedReply {
         self.events.extend_from_slice(frames);
         Ok(())
     }
-    fn answer(
-        &mut self,
-        answer: Answer<Value>,
-        _: Option<command_surface::FailureKind>,
-    ) -> io::Result<()> {
+    fn answer(&mut self, answer: Answer<Value>) -> io::Result<()> {
         self.answer = Some(answer);
         Ok(())
     }

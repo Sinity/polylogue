@@ -29,9 +29,6 @@ impl Operation for Line {
     type Arguments = Rows;
     type Reply = LineAnswer;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::line;
-    fn failure(line: &LineAnswer) -> Option<command_surface::FailureKind> {
-        line.failed_step().map(|failure| failure.kind)
-    }
     /// Each read pages instead of streaming or following.
     fn without_stream(rows: &Rows) -> Option<Rows> {
         if !streams(rows) {
@@ -46,8 +43,6 @@ impl Operation for Line {
         }
         Some(paged)
     }
-    const MODEL_TEXT: Option<crate::daemon::handler::ModelText<LineAnswer>> =
-        Some(crate::mcp::line_text);
     /// A line changes the archive when a step writes or acts (a brief writes nothing: a hook's brief becomes a
     /// delivery with its receipt); a line with a streamed read takes only a
     /// deadline its caller names.
@@ -120,7 +115,19 @@ impl Operation for Line {
             return listing(rows, given, call);
         }
         let limit = ReadLimit::current();
-        let (selection, accepted_line) = prepare(&rows, given, exact_send, call)?;
+        let (selection, accepted_line) = match prepare(&rows, given, exact_send, call) {
+            Err(failure) if failure.error.code.as_deref() == Some(Code::NeedsAll.as_str()) => {
+                let mut answer = failure.answer();
+                if let Some(command_surface::Suggestion::Request(next)) =
+                    answer.failure().and_then(|error| error.suggestion())
+                {
+                    let next = next.clone();
+                    answer = answer.with_next("act on all matching rows", next);
+                }
+                return Ok(answer);
+            }
+            result => result?,
+        };
         let call = &Call {
             accepted_line,
             ..*call
@@ -891,7 +898,15 @@ impl Stream<'_> {
             })),
             envelope: std::mem::take(envelope),
         };
-        crate::protocol::stream::event(self.output, "steps", &answer).map_err(Failure::io)?;
+        if let Err(error) = crate::protocol::stream::event(self.output, "steps", &answer) {
+            // Only a successful emission transfers ownership of these receipts.
+            let Outcome::Ok(LineAnswer::Steps(batch)) = answer.outcome else {
+                unreachable!()
+            };
+            *reports = batch.steps;
+            *envelope = answer.envelope;
+            return Err(Failure::io(error));
+        }
         self.progress.borrow_mut().reports_emitted();
         Ok(())
     }
@@ -930,11 +945,11 @@ fn execute_steps(
     let mut reports = Vec::with_capacity(steps.len());
     let mut envelope = Envelope::default();
     let mut outcome = Outcome::Empty(());
-    let mut failed = false;
+
     let mut after_write = None;
     for (index, step) in steps.into_iter().enumerate() {
         let verb = step.verb();
-        if failed {
+        if matches!(outcome, Outcome::ErrorAfter { .. }) {
             reports.push(StepReport {
                 verb: verb.into(),
                 request_id: None,
@@ -943,13 +958,14 @@ fn execute_steps(
             continue;
         }
         let request_id = step_request(call.request_id, index);
+        let access = step.access();
         let mut step_call = call.for_step(index, &request_id);
         step_call.after_write = after_write;
         let work = || {
             if let Some(limit) = limit {
                 limit.check()?;
             }
-            if step.access() == ToolAccess::Act
+            if access == ToolAccess::Act
                 && !step_call.reader()?.owns_line_execution(call.request_id)?
             {
                 return Err(Failure::conflict(
@@ -999,7 +1015,6 @@ fn execute_steps(
                 StepOutcome::Done { reply, undo }
             }
             Err(failure) => {
-                failed = true;
                 // The line ends in the failure, and its answer still carries
                 // the reports of the steps that completed before it.
                 outcome = Outcome::ErrorAfter {
@@ -1016,11 +1031,23 @@ fn execute_steps(
             request_id: Some(request_id),
             outcome: reported,
         });
-        if !failed
+        if !matches!(outcome, Outcome::ErrorAfter { .. })
             && limit.is_none_or(|limit| limit.check().is_ok())
             && let Some(stream) = &mut stream
         {
-            stream.reports(selection, &mut reports, &mut envelope)?;
+            if let Err(failure) = stream.reports(selection, &mut reports, &mut envelope) {
+                // A rejected read page was never displayed. Only committed
+                // effects need receipts in the final answer.
+                if access == ToolAccess::Read {
+                    return Err(failure);
+                }
+                // The step completed. Stop before the next one and return
+                // its undelivered receipts with the transport failure.
+                outcome = Outcome::ErrorAfter {
+                    value: (),
+                    error: failure.error,
+                };
+            }
         }
     }
     Ok(Answer {

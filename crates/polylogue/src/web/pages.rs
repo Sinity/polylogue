@@ -108,13 +108,13 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                             ul { @for reason in missing { li { (reason) } } }
                         }
                     },
-                    Outcome::Error(failure) => {
+                    Outcome::Error(failure) | Outcome::ErrorAfter { error: failure, .. } => {
                         div class="error" role="alert" {
                             h1 { "Read failed" }
                             @if let Some(code) = &failure.code { p { code { (code) } } }
                             p { (&failure.message) }
                             @if let Some(hint) = &failure.hint { p { (hint) } }
-                            @match failure.suggestion() {
+                            @match crate::cli::print::separate_suggestion(failure, &answer.envelope.next) {
                                 Some(command_surface::Suggestion::Query(query)) => {
                                     p { "Try " a href=(format!("/search?q={}", encode_id(query))) { code { (query) } } }
                                 },

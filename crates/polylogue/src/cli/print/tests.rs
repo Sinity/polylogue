@@ -68,7 +68,6 @@ fn terminal_printers_escape_archived_text() {
         captured: 0,
         unchanged: 0,
         failed: 0,
-        position: None,
         detail: Some(HOSTILE.into()),
         created_at: None,
         updated_at: Some(HOSTILE.into()),
@@ -78,6 +77,7 @@ fn terminal_printers_escape_archived_text() {
     escaped(&import_job_answer(
         &protocol::browser::ImportJobAnswer::Current(protocol::browser::ImportJobCurrent {
             job: Some(Box::new(job)),
+            claim: None,
         }),
         TextStyle::Plain,
     ));
@@ -91,7 +91,7 @@ fn terminal_printers_escape_archived_text() {
         }
     });
     let page: polylogue_model::read::ReadPage = serde_json::from_value(page).unwrap();
-    escaped(&read(&page, TextStyle::Plain));
+    escaped(&read(&page, command_surface::Via::Mcp));
     let sessions = protocol::resume::Answer::Sessions(CandidatePage {
         sessions: vec![ResumableSession {
             session: polylogue_store::NearbySession {
@@ -208,7 +208,11 @@ fn a_day_zone_this_machine_cannot_load_is_named_not_replaced() {
 fn typed_request(words: &[&str]) -> command_surface::RunnableRequest {
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    crate::cli::run_line::request(&parsed).unwrap()
+    let mut request = crate::cli::run_line::request(&parsed).unwrap();
+    if parsed.line.request_id.is_none() {
+        request.request_id = "01971abc-dabc-7000-8000-000000000001".into();
+    }
+    request
 }
 
 fn deadline_failure(
@@ -231,7 +235,7 @@ fn deadline_failure_prints_the_hint_the_line_to_type_and_notes() {
         concat!(
             "polylogue: deadline_exceeded: the read deadline was exceeded\n",
             "polylogue: hint: rerun with `--deadline none`, or narrow to one session\n",
-            "polylogue: complete without a deadline: polylogue --deadline none -- session:claude-code:ID read\n",
+            "polylogue: complete without a deadline: polylogue --request-id 01971abc-dabc-7000-8000-000000000001 --deadline none -- session:claude-code:ID read\n",
             "polylogue: note: stopped during reading\n"
         )
     );
@@ -248,7 +252,7 @@ fn a_rerun_line_keeps_the_options_typed_and_a_chosen_request_id() {
     };
     assert_eq!(
         line(&["messages where role:user", "--why", "--page-size", "5"]),
-        "polylogue --why --page-size 5 --deadline none -- 'messages where role:user'"
+        "polylogue --why --page-size 5 --request-id 01971abc-dabc-7000-8000-000000000001 --deadline none -- 'messages where role:user'"
     );
     assert_eq!(
         line(&["--request-id", "mine", "sessions", "--deadline", "200"]),
@@ -283,11 +287,18 @@ fn a_failed_step_prints_its_suggestion_hint_and_candidates() {
         steps: vec![protocol::line::StepReport {
             verb: "read".into(),
             request_id: None,
-            outcome: protocol::line::StepOutcome::Failed { error },
+            outcome: protocol::line::StepOutcome::Failed {
+                error: error.clone(),
+            },
         }],
     });
+    assert_eq!(line(&reply, TextStyle::Plain), "read failed\n");
+    let answer = command_surface::Answer::from(command_surface::Outcome::ErrorAfter {
+        error,
+        value: serde_json::to_value(reply).unwrap(),
+    });
     assert_eq!(
-        line(&reply, TextStyle::Plain),
+        failure(&answer, false),
         concat!(
             "polylogue: ambiguous: choose a session\n",
             "polylogue: try: polylogue session:codex:one read\n",
