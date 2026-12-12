@@ -219,9 +219,8 @@ pub struct Batch {
     /// The chain's stored length after this batch.
     pub length: u64,
     pub parse: Vec<ParsePart>,
-    /// Runs when the writer is done with the batch: after its transaction
-    /// commits (the writer keeps a transaction's batches to retry them one
-    /// at a time), or when a batch is dropped unsent.
+    /// Releases payload memory after admission or refusal, including
+    /// the per-input retry of a refused group, or when dropped unsent.
     pub release: InFlight,
     /// The receiver's record of the capture read that produced the body; not
     /// parsed payload data.
@@ -230,7 +229,7 @@ pub struct Batch {
 
 /// A callback that runs once, when the value holding it is dropped. The
 /// parse pool puts one in each batch so a job's bytes stay counted in its
-/// bytes-in-flight limit until the writer has committed the batch; parsed
+/// bytes-in-flight limit until the writer has taken the batch. Parsed
 /// rows waiting for the writer are memory too. A clone holds nothing.
 #[derive(Default)]
 pub struct InFlight(Option<Box<dyn FnOnce() + Send>>);
@@ -346,5 +345,198 @@ impl WriteReport {
     /// committed: the first failure's cause and code, every sentence.
     pub fn failed(&self) -> Option<crate::StoreError> {
         polylogue_model::Failure::joined(&self.errors).map(crate::StoreError::Failed)
+    }
+}
+
+/// Outcome of the outer transaction shared by all its admitted parse units.
+#[derive(Debug)]
+pub enum PublicationOutcome {
+    Visible,
+    RolledBack(polylogue_model::Failure),
+    /// The owner disappeared or could not establish the outcome of COMMIT.
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Receipt(Arc<std::sync::OnceLock<PublicationOutcome>>);
+
+impl Receipt {
+    /// None while the writer still owns the open transaction.
+    pub fn outcome(&self) -> Option<&PublicationOutcome> {
+        self.0.get()
+    }
+
+    fn allows(&self, open: Option<&Self>) -> bool {
+        match self.outcome() {
+            Some(PublicationOutcome::Visible) => true,
+            None => open.is_some_and(|other| Arc::ptr_eq(&other.0, &self.0)),
+            Some(_) => false,
+        }
+    }
+}
+
+/// The unique resolving end. Unwinding cannot strand a catch-up lease.
+pub(super) struct Publisher {
+    pub receipt: Receipt,
+    pub progress: Arc<WriterPublication>,
+}
+
+impl Publisher {
+    pub fn resolve(&self, outcome: PublicationOutcome) {
+        if self.receipt.0.set(outcome).is_ok() {
+            self.progress.wake();
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.resolve(PublicationOutcome::Unknown);
+    }
+}
+
+/// Authority for one parser continuation. An index counter identifies
+/// a *published* incarnation only within its generation. Before publication
+/// even the same counter and offset can belong to a different transaction.
+#[derive(Debug, Clone)]
+pub struct ParseCheckpoint {
+    files: Weak<IndexFiles>,
+    input: InputKey,
+    chain: i64,
+    length: u64,
+    version: String,
+    through: u64,
+    pub(super) state: Option<(i64, bool)>,
+    receipt: Option<Receipt>,
+}
+
+impl ParseCheckpoint {
+    pub fn receipt(&self) -> Option<&Receipt> {
+        self.receipt.as_ref()
+    }
+
+    fn state(conn: &Connection, input: &str, chain: i64) -> Result<Option<(i64, bool)>> {
+        let mut statement = conn.prepare_cached(
+            "SELECT p.incarnation, p.force_reparse FROM input_key k
+             JOIN parse_state p ON p.input_pk=k.pk WHERE k.id=?1 AND p.chain=?2",
+        )?;
+        Ok(statement
+            .query_row(params![input, chain], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
+    }
+
+    pub(super) fn admitted(
+        mut self,
+        parse: Option<ParseCommitted>,
+        receipt: Option<Receipt>,
+    ) -> Self {
+        if let Some(parse) = parse
+            && self.state != parse.incarnation
+        {
+            self.state = parse.incarnation;
+            self.receipt = receipt;
+        }
+        // A duplicate export delivery proves only the predecessor. It
+        // inherits that receipt, independent of an unrelated open batch.
+        self
+    }
+
+    pub fn current(&self, reader: &crate::Reader<'_>) -> Result<bool> {
+        Ok(self
+            .receipt
+            .as_ref()
+            .is_none_or(|receipt| receipt.allows(None))
+            && self.matches(reader.index_files()?, reader.conn()?)?)
+    }
+
+    pub(super) fn stamp(&self, conn: &Connection) -> Result<Option<(i64, bool)>> {
+        Self::state(conn, &self.input.id, self.chain)
+    }
+
+    pub(super) fn check_state(&self, conn: &Connection) -> Result<()> {
+        if self.stamp(conn)? != self.state {
+            return Err(StoreError::SourceChanged("the chain was parsed again"));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, files: &Arc<IndexFiles>, conn: &Connection) -> Result<bool> {
+        Ok(self.files.ptr_eq(&Arc::downgrade(files))
+            && self.state == Self::state(conn, &self.input.id, self.chain)?)
+    }
+
+    pub(super) fn check(
+        &self,
+        writer: &IndexWriterThread,
+        input: &InputKey,
+        chain: i64,
+        length: u64,
+        version: &str,
+    ) -> Result<()> {
+        let open = writer.batch.as_ref().map(|batch| &batch.publisher.receipt);
+        if &self.input != input
+            || self.chain != chain
+            || self.length != length
+            || self.version != version
+            || self
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| !receipt.allows(open))
+            || !self.files.ptr_eq(&Arc::downgrade(&writer.files))
+        {
+            return Err(StoreError::SourceChanged(
+                "the parse no longer continues this checkpoint",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the exact supplying input inside the unit's archive read.
+    /// Other inputs advancing cannot invalidate a parser's work.
+    pub(super) fn check_source(&self, archive: &Connection) -> Result<()> {
+        let through = crate::source::commit_number(archive, ArchiveSchema::Inputs)?;
+        if through < self.through {
+            return Err(StoreError::SourceChanged(
+                "the supplying archive position is unavailable",
+            ));
+        }
+        if through == self.through {
+            return Ok(());
+        }
+        let moved: bool = archive.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND commit_number>?2)
+             OR EXISTS(SELECT 1 FROM inputs.extent WHERE input=?1 AND chain=?3 AND commit_number>?2)
+             OR EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND commit_number>?2)
+             OR EXISTS(SELECT 1 FROM inputs.hook_original_admission WHERE input=?1 AND commit_number>?2)
+             OR EXISTS(SELECT 1 FROM inputs.hook_carrier_selection WHERE input=?1 AND commit_number>?2)")?
+            .query_row(params![self.input.id, self.through, self.chain], |row| row.get(0))?;
+        if moved {
+            return Err(StoreError::SourceChanged(
+                "the input changed after planning its parse",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::Reader<'_> {
+    /// Take this on the same reader that selected the pending chain.
+    pub fn parse_checkpoint(
+        &self,
+        input: &InputKey,
+        chain: i64,
+        length: u64,
+        version: &str,
+    ) -> Result<ParseCheckpoint> {
+        Ok(ParseCheckpoint {
+            files: Arc::downgrade(self.index_files()?),
+            input: input.to_owned(),
+            chain,
+            length,
+            version: version.to_owned(),
+            through: crate::source::commit_number(self.conn()?, ArchiveSchema::Inputs)?,
+            state: ParseCheckpoint::state(self.conn()?, &input.id, chain)?,
+            receipt: None,
+        })
     }
 }

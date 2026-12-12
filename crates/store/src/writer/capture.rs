@@ -27,6 +27,13 @@ pub(super) struct ParsedGroup {
 }
 
 impl ParsedGroup {
+    pub(super) fn checkpoint(&self) -> Option<&ParseCheckpoint> {
+        match &self.reply {
+            Reply::Parse { checkpoint, .. } => Some(checkpoint),
+            Reply::Nobody | Reply::Stored { .. } => None,
+        }
+    }
+
     /// The index writer has taken the group into a transaction it forms.
     pub(super) fn taken(&mut self) {
         if let Some(capture) = self.from_capture.take() {
@@ -47,6 +54,11 @@ impl Drop for ParsedGroup {
 pub(super) enum Reply {
     /// Nobody: a failure is reported at the next flush.
     Nobody,
+    /// One group of parser callbacks, admitted as a single unit.
+    Parse {
+        checkpoint: ParseCheckpoint,
+        reply: SyncSender<Result<ParseCheckpoint>>,
+    },
     /// A capture group, answered with where each of its batches is stored:
     /// `stored` for every batch of the group, `positions` naming the batches
     /// whose rows these are.
@@ -221,6 +233,37 @@ impl WriterSender {
         self.enqueue(group, true, Waits::Reader)
     }
 
+    /// These bytes already belong to the archive. Only attachments
+    /// decoded by this parse need admission before its index unit.
+    pub fn enqueue_parse(
+        &self,
+        mut batch: Batch,
+        decoded: Vec<PreparedBytes>,
+        waits: Waits,
+        checkpoint: ParseCheckpoint,
+    ) -> Result<Receiver<Result<ParseCheckpoint>>> {
+        if batch.parse.is_empty() || !batch.replays_stored_bytes() {
+            return Err(StoreError::internal(
+                "a continuation needs a parse of stored bytes",
+            ));
+        }
+        self.archive.store_blobs(decoded)?;
+        prepare_batches(&self.index, &mut [&mut batch])?;
+        let (reply, wait) = sync_channel(1);
+        self.index
+            .send(IndexWriterMessage::Batch(ParsedGroup {
+                batches: vec![batch],
+                atomic: true,
+                replay: true,
+                held: waits != Waits::Reader,
+                sender_waits: waits == Waits::Sender,
+                reply: Reply::Parse { checkpoint, reply },
+                from_capture: None,
+            }))
+            .map_err(|_| StoreError::WriterGone)?;
+        Ok(wait)
+    }
+
     fn enqueue(
         &self,
         mut group: Vec<PreparedBatch>,
@@ -299,8 +342,7 @@ pub enum Waits {
     /// batch commits once the writer has taken everything that was waiting.
     Sender,
     /// Nobody (catch-up): they commit with the batch, and the group is
-    /// answered once its rows are written into it. A flush waits for the
-    /// commit and reports a batch that did not commit.
+    /// answered after admission. Catch-up tracks publication on its receipt.
     Nobody,
 }
 

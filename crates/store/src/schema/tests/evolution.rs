@@ -535,7 +535,7 @@ fn requesting_a_reread_keeps_the_visible_parser_provenance() {
         ),
         polylogue_model::chain::ParseNeed::Whole,
     );
-    crate::parse_state::write(&conn, 1, 1, &recorded, None).unwrap();
+    crate::parse_state::write(&conn, 1, 1, &recorded, None, 1).unwrap();
     assert_eq!(crate::parse_state::state(&conn, 1, 1).unwrap(), recorded);
 }
 

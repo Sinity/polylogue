@@ -844,3 +844,91 @@ fn an_append_in_several_parts_numbers_equal_content_named_messages_without_gaps(
     let expected: Vec<String> = (0..9).map(|n| format!("{name}-{n}")).collect();
     assert_eq!(ids, expected);
 }
+
+#[cfg(feature = "faults")]
+#[test]
+fn publication_evicted_names_yield_before_commit_and_resume_from_visible_rows() {
+    for force in [false, true] {
+        evicted_names(force);
+    }
+}
+
+#[cfg(feature = "faults")]
+fn evicted_names(force: bool) {
+    use super::{ChainParse, End, Hand};
+    use polylogue_store::fault::{self, Action};
+    use polylogue_store::writer::PublicationOutcome;
+    use std::time::Duration;
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            fault::release();
+        }
+    }
+
+    let home = ClaudeHome::new();
+    let prefix = claude_user("first", "evicted", "first");
+    home.append("evicted.jsonl", &prefix);
+    let (mut engine, _lock) =
+        crate::import::tests::engine_with_workers(&home, prefix.len() as u64, 1);
+    engine.capture_line(&home, "evicted", "second", 1);
+    let input = engine.capture.locations[&home.file("evicted.jsonl")]
+        .input_id
+        .clone();
+    let mut pending = engine.pending(&input).unwrap().unwrap();
+    assert!(pending.go_on_from(&engine.reads).unwrap());
+    let mut parse = ChainParse::new(pending, engine.writer.sender(), None);
+    let context = engine.worker_context();
+    let hand = Hand::new(engine.pool.shared(), 0);
+    fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
+    let release = Release;
+    assert!(parse.part(&context, &hand));
+    parse.set_aside(false);
+    assert!(!parse.part(&context, &hand));
+    let mut result = parse.finish(None);
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    result.answered();
+    assert!(matches!(result.end, End::Yielded), "{:?}", result.end);
+    let receipt = result.chain.receipt().unwrap();
+    assert!(receipt.outcome().is_none());
+    assert_eq!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .chain_state(&input, result.chain.chain)
+            .unwrap()
+            .parsed_to(),
+        0
+    );
+    drop(release);
+    assert!(engine.writer.flush_rows().unwrap().errors.is_empty());
+    fault::clear();
+    assert!(matches!(
+        receipt.outcome(),
+        Some(PublicationOutcome::Visible)
+    ));
+    let due = engine.pending(&input).unwrap().unwrap();
+    assert_eq!(due.from, prefix.len() as u64);
+    if force {
+        let changed = engine
+            .writer
+            .again(polylogue_store::writer::Again::Origin("claude-code".into()))
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert!(
+            !result
+                .chain
+                .checkpoint()
+                .current(&engine.reads.reader().unwrap())
+                .unwrap()
+        );
+        let fresh = engine.pending(&input).unwrap().unwrap();
+        assert_eq!(fresh.from, 0);
+        assert!(fresh.reparse);
+    }
+    engine
+        .finish_catch_up(&mut crate::Report::default())
+        .unwrap();
+    assert_eq!(home.texts("evicted"), ["first", "second"]);
+}

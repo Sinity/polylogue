@@ -210,6 +210,7 @@ impl Engine {
                             Arc::clone(&self.blobs),
                             self.config.reader_memory_per_connection()?,
                             self.config.chunk,
+                            self.catch_up.wake.clone(),
                         )?;
                         self.pool.lend_to(&catch_up.writer);
                         new_index.state = State::CatchingUp {
@@ -230,6 +231,29 @@ impl Engine {
                 moved,
             } => (|| {
                 let capture = &self.capture;
+                // No new parse may invalidate the candidate's summary and
+                // search drain. Serving work continues on the shared pool.
+                if let Some(running) = finishing.as_ref()
+                    && !running.is_finished()
+                {
+                    return Ok(false);
+                }
+                if let Some(finished) = finishing.take() {
+                    finished.join().unwrap_or_else(|_| Err(worker_died()))?;
+                    polylogue_store::fault::check("index.new.finished", "")?;
+                    if stopping {
+                        return Ok(false);
+                    }
+                    if !capture.in_flight.is_empty()
+                        || capture.captures.pending()
+                        || !catch_up.caught_up(through.inputs)
+                    {
+                        *through = self.writer.archive_position();
+                        *moved += 1;
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
                 catch_up.step(
                     &self.pool,
                     false,
@@ -238,43 +262,14 @@ impl Engine {
                     &mut Report::default(),
                     &mut Phases::unseen(),
                 )?;
-                // At a stop its tasks end where they stand, so it may look
-                // caught up without being so: nothing is finished or
-                // selected then.
-                // A tool database being read commits again: the index is
-                // selected between two reads.
-                if stopping || !catch_up.caught_up(through.inputs) || capture.captures.pending() {
-                    return Ok(false);
+                if !stopping && catch_up.caught_up(through.inputs) && !capture.captures.pending() {
+                    let sender = writer.sender();
+                    *finishing = Some(polylogue_model::spawn_named(
+                        "polylogue-new-index",
+                        move || finish(&sender),
+                    )?);
                 }
-                match finishing.take() {
-                    None => {
-                        let sender = writer.sender();
-                        *finishing = Some(polylogue_model::spawn_named(
-                            "polylogue-new-index",
-                            move || finish(&sender),
-                        )?);
-                        Ok(false)
-                    }
-                    Some(running) if !running.is_finished() => {
-                        *finishing = Some(running);
-                        Ok(false)
-                    }
-                    Some(finished) => {
-                        finished.join().unwrap_or_else(|_| Err(worker_died()))?;
-                        polylogue_store::fault::check("index.new.finished", "")?;
-                        // The archive may have moved meanwhile: the index
-                        // serves only holding all of it. A capture in
-                        // flight may have taken the serving writer and may
-                        // yet commit through it: the index serves once it
-                        // has ended, and capture starts nothing meanwhile.
-                        if !capture.in_flight.is_empty() {
-                            *through = self.writer.archive_position();
-                            *moved += 1;
-                            return Ok(false);
-                        }
-                        Ok(true)
-                    }
-                }
+                Ok(false)
             })(),
             State::Ended => Ok(false),
         };

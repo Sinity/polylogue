@@ -4,6 +4,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 /// Independently compressed parser steps bound memory before one replacement transaction.
 pub struct Replacement {
+    checkpoint: Option<ParseCheckpoint>,
     file: Option<BufWriter<std::fs::File>>,
     path: tempfile::TempPath,
     first: bool,
@@ -58,6 +59,7 @@ impl Replacement {
             first: true,
             decoded: Vec::new(),
             target: None,
+            checkpoint: None,
             facts: PartFacts::default(),
         })
     }
@@ -86,6 +88,12 @@ impl Replacement {
         });
         Ok((replacement, wait))
     }
+    /// Replace only the generation and parse this scan was planned from.
+    pub fn continuing(mut self, checkpoint: ParseCheckpoint) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
     pub fn push(&mut self, step: &mut ParsePart) -> Result<()> {
         step.start_chain_part(self.first)?;
         write_append(
@@ -324,6 +332,20 @@ impl IndexWriterThread {
         length: u64,
         replacement: Replacement,
     ) -> Result<u64> {
+        if let Some(checkpoint) = &replacement.checkpoint {
+            checkpoint.check_state(&self.index)?;
+            checkpoint.check(
+                self,
+                &input,
+                chain,
+                length,
+                replacement
+                    .facts
+                    .parse_version
+                    .as_deref()
+                    .unwrap_or_default(),
+            )?;
+        }
         // Only export deliveries can already have been applied. A byte
         // replacement is read once, in the transaction that consumes it.
         if !replacement.first && !replacement.facts.local_parts {
@@ -336,6 +358,9 @@ impl IndexWriterThread {
                 }
             }
             if all_applied {
+                if let Some(checkpoint) = &replacement.checkpoint {
+                    checkpoint.check_source(&self.archive_reads)?;
+                }
                 return Ok(0);
             }
         }
@@ -345,6 +370,9 @@ impl IndexWriterThread {
             Some(&input.id),
             super::Settling::default(),
             |tx, archive, changes, prices, touched| {
+                if let Some(checkpoint) = &replacement.checkpoint {
+                    checkpoint.check_source(archive)?;
+                }
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
                 write_parse(
                     tx,

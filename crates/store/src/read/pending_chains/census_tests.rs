@@ -64,7 +64,7 @@ formats AS (
 SELECT c.input, c.length, f.format,
        p.input_pk, p.chain, p.state, p.parser_version, p.parsed_length,
        p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
-       p.failure_kind, p.failure_detail
+       p.failure_kind, p.failure_detail, p.incarnation
 FROM (
     SELECT input, chain, length FROM (
         SELECT input, chain, length, max(number)
@@ -94,7 +94,7 @@ formats AS MATERIALIZED (
 SELECT c.input, c.length, f.format,
        p.input_pk, p.chain, p.state, p.parser_version, p.parsed_length,
        p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
-       p.failure_kind, p.failure_detail
+       p.failure_kind, p.failure_detail, p.incarnation
 FROM (
     SELECT input, chain, length FROM (
         SELECT input, chain, length, max(number)
@@ -234,7 +234,7 @@ fn parsed(index: &Connection, input: &str, chain: i64, state: ChainState) {
             row.get(0)
         })
         .unwrap();
-    crate::parse_state::write(index, pk, chain, &state, None).unwrap();
+    crate::parse_state::write(index, pk, chain, &state, None, 1).unwrap();
 }
 
 fn read_to(version: &str, parsed_to: u64, seen_to: u64) -> ChainState {

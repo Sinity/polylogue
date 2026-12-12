@@ -144,7 +144,8 @@ pub(crate) fn write_append(
         first_replacement,
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
-    crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
+    // A replacement can change names without moving the parser cursor.
+    crate::parse_state::write(tx, input_pk, chain, &next, latest_revision, touched.counter)?;
     // An export's activity time is the newest time its whole scan found
     // (its records' headers, else the messages it states), never later than
     // when the export was read; its file's time until its first delivery.

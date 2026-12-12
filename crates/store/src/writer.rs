@@ -71,7 +71,7 @@ use crate::encoding::{PreparedDocument, PreparedMessage, block_text, unpack_bloc
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
     ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
-    InputKey, Observation, ParsePart, WriteReport,
+    InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome, Receipt, WriteReport,
 };
 pub use capture::Waits;
 use search::*;
@@ -191,6 +191,7 @@ struct WriterQueue {
 /// ended.
 #[derive(Default)]
 struct WriterPublication {
+    progress: Mutex<Option<crossbeam_channel::Sender<()>>>,
     state: Mutex<Publication>,
     changed: std::sync::Condvar,
 }
@@ -202,15 +203,27 @@ struct Publication {
 }
 
 impl WriterPublication {
+    fn wake(&self) {
+        if let Some(cue) = self.progress.locked().as_ref() {
+            let _ = cue.try_send(());
+        }
+    }
+
     fn publish(&self, position: Position) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let moved = state.position != position;
         state.position = position;
+        drop(state);
         self.changed.notify_all();
+        if moved {
+            self.wake();
+        }
     }
 
     fn close(&self) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.changed.notify_all();
+        self.wake();
     }
 }
 
@@ -260,7 +273,7 @@ impl WriterQueue {
 const ROWS_PER_TRANSACTION: usize = 50_000;
 
 /// Groups waiting for the writer before senders block. A batch's bytes stay
-/// counted against the parse pool's limit until its transaction commits
+/// counted against the parse pool's limit until the writer admits or refuses it
 /// ([`InFlight`]), so that limit bounds their memory, not this depth. The
 /// writer commits every group waiting at the start of its turn together,
 /// up to [`ROWS_PER_TRANSACTION`] and [`BYTES_PER_TRANSACTION`]; with four
@@ -629,6 +642,12 @@ pub struct WriterSender {
 }
 
 impl WriterSender {
+    /// Register the owning engine's bounded inbox before its initial read.
+    /// A cue means to check receipts and archive progress, never success.
+    pub fn wake_catch_up(&self, cue: crossbeam_channel::Sender<()>) {
+        *self.index.published.progress.locked() = Some(cue);
+    }
+
     /// Opens a read pool for the same index this sender updates.
     pub fn read_pool(&self, readers: usize, memory_bytes: u64) -> Result<crate::ReadPool> {
         self.index.read_pool(readers, memory_bytes)
@@ -811,6 +830,9 @@ impl WriterSender {
     /// worker runs on its own after every commit, newest activity first;
     /// this is for a caller that must see the result (`--until-idle`, tests).
     pub fn summarize(&self) -> Result<u64> {
+        // A prior send can still be crossing from the archive queue to
+        // this index. Do not let the summary and search fence pass it.
+        self.archive.flush()?;
         let (search, wait) = sync_channel(1);
         let summarized = self
             .index
@@ -821,6 +843,7 @@ impl WriterSender {
 
     /// Settles full-text work queued when this request reaches the writer.
     pub fn finish_search(&self) -> Result<()> {
+        self.archive.flush()?;
         self.index.ask(IndexWriterMessage::FinishSearch)
     }
 
@@ -985,6 +1008,7 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// transaction that takes parsed groups, summary writes and search settles,
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
+    publisher: batch::Publisher,
     /// Successful units contribute keys, never prepared parts or decoded values.
     pending: Option<rows::Pending>,
     /// Replay can be interrupted unless the batch also carries a live write
@@ -1044,6 +1068,10 @@ impl IndexWriterThread {
         if self.batch.is_none() {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
+                publisher: batch::Publisher {
+                    receipt: Receipt::default(),
+                    progress: self.published.clone(),
+                },
                 pending: None,
                 cancellable: true,
                 first_parse: true,
@@ -1110,6 +1138,7 @@ impl IndexWriterThread {
         });
         match committed {
             Ok(()) => {
+                batch.publisher.resolve(PublicationOutcome::Visible);
                 let pages = record::committed(
                     &self.index,
                     started.elapsed(),
@@ -1142,7 +1171,15 @@ impl IndexWriterThread {
                 self.merge_row_keys();
                 self.copy_index_log();
             }
-            Err(error) => self.lose_batch(batch, &error),
+            Err(error) => {
+                // A failed COMMIT with no transaction left cannot establish
+                // whether the disk contains the admitted units.
+                if self.index.is_autocommit() {
+                    batch.publisher.resolve(PublicationOutcome::Unknown);
+                    self.stop.cancel();
+                }
+                self.lose_batch(batch, &error);
+            }
         }
     }
 
@@ -1151,8 +1188,9 @@ impl IndexWriterThread {
     /// is told. The inputs it covered are still pending by their stored
     /// parse positions.
     fn lose_batch(&mut self, batch: OpenBatch, error: &StoreError) {
-        if !self.index.is_autocommit() {
-            let _ = self.index.execute_batch("ROLLBACK");
+        if !self.index.is_autocommit() && self.index.execute_batch("ROLLBACK").is_err() {
+            batch.publisher.resolve(PublicationOutcome::Unknown);
+            self.stop.cancel();
         }
         self.foreground_summaries = batch.foreground_before;
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
@@ -1162,6 +1200,9 @@ impl IndexWriterThread {
             self.report.errors.push(failure.clone());
             crate::log!(error, "writer: an index batch did not commit: {error}");
         }
+        batch
+            .publisher
+            .resolve(PublicationOutcome::RolledBack(failure.clone()));
         self.lost = (self.lost.0 + 1, Some(failure));
         for owed in batch.owed {
             owed(Some(error));
@@ -1452,6 +1493,20 @@ impl IndexWriterThread {
                             group: &mut Vec<capture::ParsedGroup>,
                             rows: &mut usize,
                             bytes: &mut u64| match m {
+                fence @ (IndexWriterMessage::Flush { .. }
+                | IndexWriterMessage::Summarize(..)
+                | IndexWriterMessage::FinishSearch(..))
+                    if copying
+                        && held_back.iter().any(|prior| {
+                            matches!(
+                                prior,
+                                IndexWriterMessage::Batch(_) | IndexWriterMessage::ReplaceChain(..)
+                            )
+                        }) =>
+                {
+                    held_back.push_back(fence);
+                    false
+                }
                 IndexWriterMessage::Batch(parsed) if copying && parsed.held => {
                     held_back.push_back(IndexWriterMessage::Batch(parsed));
                     false
@@ -1809,13 +1864,11 @@ impl IndexWriterThread {
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
                 let _doing = crate::activity::doing("replacing a chain's parse");
                 let weight = replacement.weight();
-                let units_before = self.batch.as_ref().map_or(0, |batch| batch.after.units);
                 let result = crate::timing::time(crate::timing::TimedStage::Rows, || {
                     self.replace_chain(input, chain, length, replacement)
                 });
                 if result.is_ok()
                     && let Some(batch) = &mut self.batch
-                    && batch.after.units > units_before
                 {
                     batch.rows += weight;
                     batch.bytes += length;
@@ -1839,6 +1892,9 @@ impl IndexWriterThread {
             }
             if replaced {
                 self.commit_batch(record::Ended::Request);
+                // Replacement replies, including refusals and no-ops,
+                // are now readable by the scheduler.
+                self.published.wake();
                 self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
@@ -2272,12 +2328,15 @@ impl IndexWriterThread {
             crate::log!(error, "writer: opening an index batch: {error}");
         }
         let batches = || {
-            group
-                .iter()
-                .flat_map(|parsed| parsed.batches.iter().map(move |batch| (batch, parsed.held)))
+            group.iter().flat_map(|parsed| {
+                parsed
+                    .batches
+                    .iter()
+                    .map(move |batch| (batch, parsed.held, parsed.checkpoint()))
+            })
         };
         let replay = group.iter().all(|parsed| parsed.replay)
-            && batches().any(|(batch, _)| cancellable_catch_up(batch));
+            && batches().any(|(batch, _, _)| cancellable_catch_up(batch));
         let mut together = if batches().count() > 1 {
             self.write(batches(), replay).ok().map(Vec::into_iter)
         } else {
@@ -2300,7 +2359,10 @@ impl IndexWriterThread {
             } else if parsed.atomic || parsed.batches.len() == 1 {
                 let replay = parsed.replay && parsed.batches.iter().all(cancellable_catch_up);
                 let answer = self.write(
-                    parsed.batches.iter().map(|batch| (batch, parsed.held)),
+                    parsed
+                        .batches
+                        .iter()
+                        .map(|batch| (batch, parsed.held, parsed.checkpoint())),
                     replay,
                 );
                 answers.push(match answer {
@@ -2320,7 +2382,7 @@ impl IndexWriterThread {
                     .iter()
                     .map(|b| {
                         self.write(
-                            std::iter::once((b, parsed.held)),
+                            std::iter::once((b, parsed.held, parsed.checkpoint())),
                             parsed.replay && cancellable_catch_up(b),
                         )
                         .map(|mut reports| reports.pop().flatten())
@@ -2375,34 +2437,57 @@ impl IndexWriterThread {
                 open.written = std::time::Instant::now();
             }
             match reply {
+                capture::Reply::Parse { checkpoint, reply } => {
+                    let result = answer.pop().expect("one parse unit");
+                    let receipt = self
+                        .batch
+                        .as_ref()
+                        .map(|open| open.publisher.receipt.clone());
+                    let answer = result.map(|parse| checkpoint.admitted(parse, receipt));
+                    if parsed.sender_waits
+                        && let Ok(next) = &answer
+                        && next
+                            .receipt()
+                            .is_some_and(|receipt| receipt.outcome().is_none())
+                        && let Some(open) = &mut self.batch
+                    {
+                        // The export cursor must be durable before the next delivery.
+                        let progress = self.published.clone();
+                        open.owed.push(Box::new(move |lost| {
+                            let _ = reply.send(match lost {
+                                Some(error) => Err(error.for_group_member()),
+                                None => answer,
+                            });
+                            progress.wake();
+                        }));
+                    } else {
+                        // Live appends request an immediate commit, but
+                        // their workers only need the admitted checkpoint.
+                        let _ = reply.send(answer);
+                        self.published.wake();
+                    }
+                }
                 capture::Reply::Stored {
                     stored,
                     positions,
                     reply,
                 } => {
                     let owed: Owed = Box::new(move |lost| {
-                        let answer = match lost {
-                            Some(error) => answer
-                                .iter()
-                                .map(|_| Err(error.for_group_member()))
-                                .collect(),
-                            None => answer,
-                        };
+                        // Preserve individual refusals. If an atomic unit
+                        // loses the batch, stored_answer fails it as a whole.
+                        if let Some(error) = lost {
+                            for result in &mut answer {
+                                if result.is_ok() {
+                                    *result = Err(error.for_group_member());
+                                }
+                            }
+                        }
                         let _ =
                             reply.send(capture::stored_answer(stored, &positions, answer, atomic));
                     });
                     match &mut self.batch {
-                        // Rows nobody waits for are answered once they are
-                        // in the open batch: the parse pool goes on to the
-                        // input's next part from the state it holds in
-                        // memory, and reads the index only after a flush,
-                        // which commits the batch. Should the batch not
-                        // commit, the flush reports it and the inputs stay
-                        // pending by their stored parse positions.
-                        Some(_) if held && !continues => owed(None),
-                        Some(open) => open.owed.push(owed),
-                        // The batch was lost with this group's own failure.
-                        None => owed(None),
+                        Some(open) if !held || continues => open.owed.push(owed),
+                        _ => owed(None),
                     }
                 }
                 capture::Reply::Nobody => {
@@ -2424,10 +2509,10 @@ impl IndexWriterThread {
     /// committed (none for a batch whose steps were all applied before).
     fn write<'a>(
         &mut self,
-        batches: impl Iterator<Item = (&'a Batch, bool)> + Clone,
+        batches: impl Iterator<Item = (&'a Batch, bool, Option<&'a ParseCheckpoint>)> + Clone,
         replay: bool,
     ) -> Result<Vec<Option<ParseCommitted>>> {
-        let cancellable = replay && batches.clone().all(|(b, _)| cancellable_catch_up(b));
+        let cancellable = replay && batches.clone().all(|(b, _, _)| cancellable_catch_up(b));
         let result = if replay {
             self.until_stopped(|inner| inner.write_uninterrupted(batches))?
                 .ok_or(StoreError::Stopped)
@@ -2444,11 +2529,11 @@ impl IndexWriterThread {
 
     fn write_uninterrupted<'a>(
         &mut self,
-        batches: impl Iterator<Item = (&'a Batch, bool)> + Clone,
+        batches: impl Iterator<Item = (&'a Batch, bool, Option<&'a ParseCheckpoint>)> + Clone,
     ) -> Result<Vec<Option<ParseCommitted>>> {
-        let settling = Settling::of(batches.clone());
+        let settling = Settling::of(batches.clone().map(|(b, held, _)| (b, held)));
         let mut chains = Vec::new();
-        for (b, _) in batches.clone() {
+        for (b, _, checkpoint) in batches.clone() {
             if crate::container_members::container_of(b).is_some() {
                 return Err(StoreError::Invalid(
                     "a container member is stored with its container's group".into(),
@@ -2463,9 +2548,17 @@ impl IndexWriterThread {
                     "the index writer takes parsed rows of bytes the archive has committed",
                 ));
             }
+            if let (Some(checkpoint), Change::Reparse { chain }) = (checkpoint, &b.change) {
+                for step in &b.parse {
+                    checkpoint.check(self, &b.input, *chain, b.length, &step.parse_version)?;
+                }
+            }
             chains.push(stored_parse_chain(&self.archive_reads, b)?);
         }
-        let indexed = batches.map(|(batch, _)| batch).collect::<Vec<_>>();
+        let indexed = batches
+            .clone()
+            .map(|(batch, _, _)| batch)
+            .collect::<Vec<_>>();
         let steps = indexed
             .iter()
             .zip(&chains)
@@ -2480,6 +2573,12 @@ impl IndexWriterThread {
             }
         }
         if has_step && all_applied {
+            for (_, _, checkpoint) in batches {
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint.check_state(&self.index)?;
+                    checkpoint.check_source(&self.archive_reads)?;
+                }
+            }
             return Ok(indexed.iter().map(|_| None).collect());
         }
         let inputs: Vec<&str> = indexed.iter().map(|b| b.input.id.as_str()).collect();
@@ -2489,7 +2588,13 @@ impl IndexWriterThread {
             None,
             settling,
             |tx, archive, changes, prices, touched| {
-                for (b, chain) in indexed.iter().zip(&chains) {
+                for ((b, _, checkpoint), chain) in batches.zip(&chains) {
+                    if let Some(checkpoint) = checkpoint {
+                        checkpoint.check_source(archive)?;
+                        // An earlier member of this same savepoint can
+                        // have replaced the checkpoint since preflight.
+                        checkpoint.check_state(tx)?;
+                    }
                     changes.observed(activity_time(tx, archive, &b.input.id)?);
                     let mut report = None;
                     for p in &b.parse {
@@ -2518,6 +2623,9 @@ impl IndexWriterThread {
                             report.map_or(0, |r: ParseCommitted| r.messages)
                                 + p.output.messages.len() as u64,
                         ));
+                    }
+                    if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
+                        report.incarnation = checkpoint.stamp(tx)?;
                     }
                     reports.push(report);
                 }
@@ -2738,6 +2846,7 @@ impl Settling {
 /// the chain is parsed now and whether its parse failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseCommitted {
+    incarnation: Option<(i64, bool)>,
     pub parsed_length: u64,
     pub state: ParsedState,
     /// The messages the batch's steps stated.
@@ -2755,6 +2864,7 @@ impl ParseCommitted {
     fn of(state: &polylogue_model::chain::ChainState, messages: u64) -> Self {
         use polylogue_model::chain::ChainState;
         Self {
+            incarnation: None,
             parsed_length: state.parsed_to(),
             state: match state {
                 ChainState::Failed { .. } => ParsedState::Failed,
