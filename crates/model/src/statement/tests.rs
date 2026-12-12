@@ -124,6 +124,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
                 inspected.push(n);
                 Ok(mask & (1 << n) != 0)
             },
+            |_, _| Ok(false),
             |_| unreachable!("every parse states the shown session"),
             |_, _| Ok(false),
             |_, _| unreachable!(),
@@ -144,6 +145,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             &headers,
             None,
             |n| Ok(mask & (1 << n) != 0),
+            |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
             |_, _| unreachable!(),
@@ -210,6 +212,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
                 Err("unneeded fact")
             }
         },
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
         |_, _| unreachable!(),
@@ -222,6 +225,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             &parses,
             None,
             |_| Err("needed fact"),
+            |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
             |_, _| unreachable!()
@@ -233,6 +237,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             &[],
             None,
             |_| unreachable!(),
+            |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
             |_, _| unreachable!()
@@ -245,6 +250,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             std::slice::from_ref(&parses[0]),
             None,
             |_| unreachable!(),
+            |_, _| Ok(false),
             |_| unreachable!(),
             |_, _| Ok(false),
             |_, _| unreachable!()
@@ -317,6 +323,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
         &same_session,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
         |_, _| unreachable!(),
@@ -355,6 +362,7 @@ fn a_parent_comes_from_the_shown_session_or_from_another_that_shares_it() {
             &parses,
             None,
             |_| Ok(false),
+            |_, _| Ok(false),
             |n| {
                 assert_eq!(n, 1);
                 Ok(stated)
@@ -405,6 +413,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
         &parses,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
         |_, _| unreachable!(),
@@ -439,6 +448,7 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
         &exports,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
         |_, _| unreachable!(),
@@ -483,6 +493,7 @@ fn an_export_shows_the_model_and_stop_reason_its_capture_recorded() {
         &parses,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(true),
         |_, _| unreachable!(),
@@ -534,6 +545,7 @@ fn streaming_content_takes_no_stop_reason_from_a_finished_statement_of_other_blo
         &parses,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
         |_, _| unreachable!(),
@@ -590,6 +602,7 @@ fn the_shown_sessions_statement_gives_the_parent_before_a_copys() {
         &parses,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| Ok(true),
         |_, _| Ok(false),
         |_, _| unreachable!(),
@@ -707,6 +720,7 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
                 &parses,
                 None,
                 |_| Ok(false),
+                |_, _| Ok(false),
                 |_| unreachable!(),
                 |_, _| Ok(false),
                 |session, of| {
@@ -763,6 +777,7 @@ fn the_nearest_stated_parent_is_shown_whichever_export_is_newer() {
         &parses,
         None,
         |_| Ok(false),
+        |_, _| Ok(false),
         |_| unreachable!(),
         |_, _| Ok(false),
         |_, of| graph(&branches)(of),
@@ -805,6 +820,7 @@ fn equally_deep_parents_keep_the_same_order_when_export_dates_trade_places() {
             &claims,
             None,
             |n| Ok(n == 1),
+            |_, _| Ok(false),
             |_| unreachable!("all claims are in the shown session"),
             |_, _| Ok(false),
             |_, of| graph(&branches)(of),

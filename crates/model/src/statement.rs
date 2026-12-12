@@ -101,6 +101,9 @@ impl MessageClaim<'_> {
 pub struct Composition {
     /// The parse whose content is shown: the main route.
     pub main: usize,
+    /// The ordinary content winner, which determines placement unless the
+    /// caller has separate ownership evidence.
+    pub placement: usize,
     /// Each other field group whose value comes from another parse.
     pub groups: Vec<(FieldGroup, usize)>,
     pub message: Message,
@@ -152,21 +155,22 @@ fn field_order<'a>(parse: &MessageClaim<'a>, group: FieldGroup) -> FieldOrder<'a
 /// Content comes from an explicitly recorded work session. Otherwise it
 /// prefers a parse that has content, then a main session's parse, then one
 /// not known to be in progress, then the route precedence, then the later
-/// observed input, and last the content hash. Each other field group comes
-/// from a parse that states the same content
-/// ([`MessageClaim::agrees_with`]), by the same order; the parent
-/// also from any parse of the shown session,
-/// whatever its blocks, and from another session's parse of the same
-/// content only when its parent resolves in a session that states the
-/// message (`parent_resolves(n)`: parse `n`'s own session states that
-/// parent). When the shown session's parses state different parents, the
-/// nearest one is shown ([`parent`]); `parents_of(session, id)` gives the
-/// parents the session's statements of message `id` state. `None` without
-/// parses.
+/// observed input, and last the content hash. A finished compaction may
+/// extend an in-progress main statement (`copy_extends`) without changing
+/// placement or which parents are eligible. Competing extensions must
+/// agree on the blocks. Each other field group comes from a parse that
+/// states the same content ([`MessageClaim::agrees_with`]), by the same
+/// order. The parent can also come from any parse of the owning session,
+/// whatever its blocks. From another session it requires agreement with
+/// the ordinary winner and a parent that resolves there (`parent_resolves`).
+/// When the owning session's parses state different parents, the nearest
+/// one is shown ([`parent`]); `parents_of(session, id)` gives the parents
+/// the session's statements of message `id` state. `None` without parses.
 pub fn message<E>(
     parses: &[MessageClaim<'_>],
     owner: Option<&str>,
     mut explicit_session: impl FnMut(usize) -> Result<bool, E>,
+    mut copy_extends: impl FnMut(usize, usize) -> Result<bool, E>,
     mut parent_resolves: impl FnMut(usize) -> Result<bool, E>,
     mut same_texts: impl FnMut(usize, usize) -> Result<bool, E>,
     parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
@@ -192,8 +196,36 @@ pub fn message<E>(
             }
         }
     }
+    let placement = main;
+    let original = &parses[placement];
+    if original.main && original.has_content && original.completion == FinishState::InProgress {
+        let mut finished: Option<usize> = None;
+        for (n, parse) in parses.iter().enumerate() {
+            if parse.session == original.session
+                || parse.completion != FinishState::Finished
+                || !parse.has_content
+                || parse.blocks == original.blocks
+                || !copy_extends(placement, n)?
+            {
+                continue;
+            }
+            if let Some(prior) = finished {
+                if parse.blocks != parses[prior].blocks {
+                    finished = None;
+                    break;
+                }
+                if field_order(parse, FieldGroup::Content)
+                    >= field_order(&parses[prior], FieldGroup::Content)
+                {
+                    continue;
+                }
+            }
+            finished = Some(n);
+        }
+        main = finished.unwrap_or(placement);
+    }
     let shown = &parses[main];
-    let parent_session = owner.unwrap_or(shown.session);
+    let parent_session = owner.unwrap_or(original.session);
     let mut eligible = Vec::with_capacity(parses.len());
     let mut parent_eligible = Vec::with_capacity(parses.len());
     for (n, parse) in parses.iter().enumerate() {
@@ -206,7 +238,9 @@ pub fn message<E>(
         // a path that runs through this row from that session finds it.
         parent_eligible.push(
             parse.session == parent_session
-                || (agrees && FieldGroup::Parent.present(parse.message) && parent_resolves(n)?),
+                || (parse.agrees_with(original)
+                    && FieldGroup::Parent.present(parse.message)
+                    && parent_resolves(n)?),
         );
     }
     // The single exception to "other groups come from a parse of the same
@@ -238,7 +272,7 @@ pub fn message<E>(
     };
     let parent_from = parent(parses, &parent_eligible, parent_session, parents_of)?;
     let mut message = parses[main].message.clone();
-    if owner.is_some() {
+    if owner.is_some() || main != placement {
         message.parent = None;
         if let Some(from) = parent_from {
             message.parent.clone_from(&parses[from].message.parent);
@@ -262,6 +296,7 @@ pub fn message<E>(
     }
     Ok(Some(Composition {
         main,
+        placement,
         groups,
         message,
     }))

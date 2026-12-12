@@ -171,6 +171,248 @@ fn replace(w: &TestArchive, mut read: Batch) {
 }
 
 #[test]
+fn compaction_completion_keeps_main_session_path_and_exact_sources() {
+    use polylogue_model::{FieldGroup, Reference, read::TraceStep};
+
+    let id = |name: &str| MessageId::parse(&format!("claude-code:{name}")).unwrap();
+    let mut main = with_call();
+    main[1].parent = Some(id("a"));
+    main[1].usage.output = Some(2);
+    main[1].blocks.push(Block::Text {
+        text: "Found the".into(),
+    });
+    main[2].parent = Some(id("call"));
+    let mut original = stating("work-log", Route::Live, main.clone());
+    original.parse[0].output.messages[1].end = 26;
+    original.parse[0].output.messages[1].response = Some("response-1".into());
+    original.parse[0].output.events.push(
+        polylogue_model::Event {
+            session: Some(sid("s")),
+            kind: "active_leaf".into(),
+            at: Timestamp::from_unix_ms(4_000),
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            after: Some(id("result")),
+            range: Some((90, 99)),
+            data: Json::Null,
+        }
+        .into(),
+    );
+
+    let mut complete = main[1].clone();
+    complete.session = sid("replay");
+    complete.parent = Some(id("replay-root"));
+    complete.stop_reason = Some("tool_use".into());
+    complete.model = Some("complete-model".into());
+    complete.usage.output = Some(11);
+    complete.blocks[1] = Block::Text {
+        text: "Found the matching record.".into(),
+    };
+
+    for (case, kind, promote) in [
+        ("extended text", SessionKind::Compaction, true),
+        ("extra block", SessionKind::Compaction, true),
+        ("parent unstated", SessionKind::Compaction, true),
+        ("different text", SessionKind::Compaction, false),
+        ("different call", SessionKind::Compaction, false),
+        ("different response", SessionKind::Compaction, false),
+        ("other work session", SessionKind::Sidechain, false),
+    ] {
+        let mut original = original.clone();
+        if case == "parent unstated" {
+            original.parse[0].output.messages[1].message.parent = None;
+        }
+        let parent = &original.parse[0].output.messages[1].message.parent;
+        let mut replay = complete.clone();
+        match case {
+            "extra block" => {
+                replay.blocks[1] = main[1].blocks[1].clone();
+                replay.blocks.extend(call_message("call", "c2").blocks);
+            }
+            "different text" => {
+                replay.blocks[1] = Block::Text {
+                    text: "Nothing matched.".into(),
+                }
+            }
+            "different call" => {
+                replay.blocks[0] = call_message("call", "other-call").blocks.remove(0)
+            }
+            _ => {}
+        }
+        let mut root = text_message("replay-root", "replay", Role::User, "Replay context", None);
+        root.prompt_kind = None;
+        let mut copied_prompt = main[0].clone();
+        copied_prompt.session = sid("replay");
+        copied_prompt.prompt_kind = None;
+        let mut answer = row(60, replay.clone());
+        answer.end = 73;
+        answer.response = Some(
+            if case == "different response" {
+                "response-2"
+            } else {
+                "response-1"
+            }
+            .into(),
+        );
+        let mut compaction = batch(
+            "compaction-log",
+            Route::Live,
+            0,
+            vec![row(40, root), row(50, copied_prompt), answer],
+            &["replay"],
+        );
+        compaction.parse[0].output.sessions[0].kind = kind;
+
+        for replay_first in [false, true] {
+            let w = test_archive();
+            let sources = if replay_first {
+                [&compaction, &original]
+            } else {
+                [&original, &compaction]
+            };
+            for source in sources {
+                w.store_reading(source.clone(), Some(&SOURCE_RECORD))
+                    .unwrap();
+                assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+            }
+            let check = |promoted, replay_present| {
+                w.writer.summarize().unwrap();
+                let pool = ReadPool::open(&w.archive).unwrap();
+                let read = pool.reader().unwrap();
+                let messages = read.messages(&sid("s"), false).unwrap();
+                assert_eq!(
+                    messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                    [id("a"), id("call"), id("result")]
+                );
+                assert_eq!(messages[0].prompt_kind, Some(PromptKind::Prose));
+                assert_eq!(&messages[1].parent, parent);
+                assert_eq!(read.message_session(&id("call")).unwrap(), Some(sid("s")));
+                assert_eq!(
+                    read.messages(&sid("replay"), false)
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.id.clone())
+                        .collect::<Vec<_>>(),
+                    [id("replay-root")]
+                );
+                assert_eq!(
+                    read.query(
+                        "SELECT id FROM message WHERE on_active_path=1 ORDER BY id",
+                        &[]
+                    )
+                    .unwrap(),
+                    ["a", "call", "result"]
+                        .into_iter()
+                        .filter(|name| *name != "a" || parent.is_some())
+                        .map(|name| json!({"id": id(name)}))
+                        .collect::<Vec<_>>()
+                );
+
+                let expected = if promoted { &replay } else { &main[1] };
+                assert_eq!(
+                    messages[1].blocks, expected.blocks,
+                    "{case}, replay first={replay_first}"
+                );
+                assert_eq!(messages[1].stop_reason, expected.stop_reason);
+                assert_eq!(messages[1].model, expected.model);
+                assert_eq!(messages[1].usage, expected.usage);
+                assert_eq!(
+                    read.query(
+                        "SELECT in_progress FROM message WHERE id='claude-code:call'",
+                        &[]
+                    )
+                    .unwrap(),
+                    [json!({"in_progress": if replay_present { 0 } else { 1 }})]
+                );
+
+                let pair = read.message_tool_pair(&id("call"), 0).unwrap().unwrap();
+                assert_eq!(pair.call.source.source_session, Some(sid("s")));
+                assert_eq!(pair.result.unwrap().source.message, Some(id("result")));
+                assert_eq!(
+                    read.message_tool_pair(&id("call"), 2).unwrap().is_some(),
+                    promoted && case == "extra block"
+                );
+
+                let trace = read
+                    .record_chain(&Reference::Message(id("call")))
+                    .unwrap()
+                    .unwrap();
+                let records: Vec<_> = trace
+                    .chain
+                    .into_iter()
+                    .filter(|step| matches!(step, TraceStep::InputRecord { .. }))
+                    .collect();
+                let original = TraceStep::InputRecord {
+                    input: "work-log".into(),
+                    chain: 1,
+                    start: 20,
+                    end: 26,
+                    route: Route::Live,
+                    shown: !promoted,
+                    stated_message: replay_present.then(|| id("call")),
+                    stated_session: replay_present.then(|| sid("s")),
+                    field_groups: (promoted && parent.is_some())
+                        .then_some(FieldGroup::Parent)
+                        .into_iter()
+                        .collect(),
+                };
+                let copy = TraceStep::InputRecord {
+                    input: "compaction-log".into(),
+                    chain: 1,
+                    start: 60,
+                    end: 73,
+                    route: Route::Live,
+                    shown: promoted,
+                    stated_message: Some(id("call")),
+                    stated_session: Some(sid("replay")),
+                    field_groups: Vec::new(),
+                };
+                if promoted {
+                    assert_eq!(records, [copy, original]);
+                } else if replay_present {
+                    assert_eq!(records, [original, copy]);
+                } else {
+                    assert_eq!(records, [original]);
+                }
+            };
+            check(promote, true);
+
+            if case == "extended text" {
+                let mut rival = replay.clone();
+                rival.blocks[1] = Block::Text {
+                    text: "Found the older record.".into(),
+                };
+                let mut rival = batch(
+                    "another-compaction",
+                    Route::Live,
+                    0,
+                    vec![row(10, rival)],
+                    &["replay"],
+                );
+                rival.parse[0].output.sessions[0].kind = SessionKind::Compaction;
+                w.store_reading(rival.clone(), Some(&SOURCE_RECORD))
+                    .unwrap();
+                assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+                let pool = ReadPool::open(&w.archive).unwrap();
+                let messages = pool.reader().unwrap().messages(&sid("s"), false).unwrap();
+                assert_eq!(messages[1], main[1]);
+                rival.parse[0].output.messages.clear();
+                replace(&w, rival);
+                check(true, true);
+            }
+
+            if promote {
+                let mut changed = compaction.clone();
+                changed.parse[0].output.messages.pop();
+                replace(&w, changed);
+                check(false, false);
+            }
+        }
+    }
+}
+
+#[test]
 fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
     use polylogue_model::TimeQuality;
 

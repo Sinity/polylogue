@@ -2456,6 +2456,63 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
+    /// A compactor's replay can complete a native Claude Code response, but
+    /// its own session and parent describe the replay's placement.
+    fn completes(
+        &self,
+        partial: &Self,
+        tx: &Connection,
+        reader: &mut crate::content::Reader,
+        keys: &[String],
+    ) -> Result<bool> {
+        let (current, original) = (self.statement, partial.statement);
+        let (message, _) = self.value.fields();
+        let (prior, _) = partial.value.fields();
+        if self.kind != Some(SessionKind::Compaction)
+            || partial.kind != Some(SessionKind::Main)
+            || current.id != original.id
+            || !current.id.starts_with("claude-code:")
+            || current.content_named
+            || original.content_named
+            || !current.layout.is_complete()
+            || !original.layout.is_complete()
+            || message.role != polylogue_model::Role::Assistant
+            || message.prompt_kind.is_some()
+            || prior.prompt_kind.is_some()
+            || matches!((&current.response_key, &original.response_key),
+                (Some(a), Some(b)) if a != b)
+        {
+            return Ok(false);
+        }
+        let mut blocks = |claim: &Self| {
+            let held = claim.statement;
+            parses::read_known_parse(
+                tx,
+                reader,
+                &keys[claim.position],
+                &held.layout,
+                &held.hash,
+                held.stored,
+            )
+            .map(|parse| parse.message.blocks)
+        };
+        let original = blocks(partial)?;
+        let complete = blocks(self)?;
+        if complete.len() < original.len() {
+            return Ok(false);
+        }
+        if complete.starts_with(&original) {
+            return Ok(complete.len() > original.len());
+        }
+        let Some((last, earlier)) = original.split_last() else {
+            return Ok(false);
+        };
+        Ok(complete.starts_with(earlier)
+            && matches!((last, &complete[earlier.len()]),
+                (Block::Text { text: start }, Block::Text { text: whole })
+                    if !start.is_empty() && whole.len() > start.len() && whole.starts_with(start)))
+    }
+
     fn texts(&self, tx: &Connection) -> Result<Vec<i64>> {
         match &self.value {
             MessageCandidate::Fields(_) => text_sequence(tx, self.statement),
@@ -2909,7 +2966,7 @@ impl<'c> CompositionWork<'_, 'c> {
             let mut composed = {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
-                let reader = &mut self.reader;
+                let reader = std::cell::RefCell::new(&mut self.reader);
                 let headers = &mut self.headers;
                 let known = &mut self.stated_parents;
                 let mut resolved = BTreeMap::new();
@@ -2920,6 +2977,14 @@ impl<'c> CompositionWork<'_, 'c> {
                         Ok(candidates[n]
                             .kind
                             .is_some_and(|kind| kind != SessionKind::Compaction))
+                    },
+                    |partial, copy| {
+                        candidates[copy].completes(
+                            &candidates[partial],
+                            tx,
+                            &mut reader.borrow_mut(),
+                            keys,
+                        )
                     },
                     |n| {
                         let Some(parent) = &inputs[n].message.parent else {
@@ -2953,7 +3018,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         }
                         let parents = stated_parents(
                             tx,
-                            reader,
+                            &mut reader.borrow_mut(),
                             headers,
                             &mut ids.borrow_mut(),
                             session,
@@ -2971,6 +3036,9 @@ impl<'c> CompositionWork<'_, 'c> {
                 .into_iter()
                 .map(|(group, n)| (group, candidates[n].statement))
                 .collect();
+            let placement_session = (composed.placement != composed.main)
+                .then(|| candidates[composed.placement].session.clone());
+            let owner = owner.or(placement_session);
             let content = candidates.swap_remove(composed.main);
             let main = content.position;
             let chosen = content.statement;
