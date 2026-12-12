@@ -148,7 +148,7 @@ CREATE TABLE shared_prefix (
   chain             INTEGER NOT NULL,
   parent_id         TEXT NOT NULL,
   child_id          TEXT NOT NULL,
-  mode              TEXT NOT NULL CHECK (mode IN ('listed', 'from_chain', 'restated')),
+  mode              TEXT NOT NULL,
   source_input      TEXT NOT NULL,
   source_chain      INTEGER NOT NULL,
   source_version    TEXT NOT NULL,
