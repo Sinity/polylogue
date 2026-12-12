@@ -47,8 +47,14 @@ fn a_revealed_branch_is_inherited_before_the_summary_runs() {
     let old = pool.reader().unwrap();
     let hidden = old.item_index(&sid("parent")).unwrap().unwrap();
     let pause = world.writer.sender().pause_summary_for_test();
+    let bodies_before = crate::summary::lines::counted::now()[2];
     world.reparse_output("input-parent", Output::default(), false);
     pause.wait().unwrap();
+    assert_eq!(
+        crate::summary::lines::counted::now()[2] - bodies_before,
+        1,
+        "withdrawal reveals one retained message with no newly composed body"
+    );
     let reader = pool.reader().unwrap();
     let (parts, parents, _) = reader.parent_parts(&sid("child")).unwrap();
     assert!(parents.issues.is_empty(), "{:?}", parents.issues);
@@ -57,6 +63,12 @@ fn a_revealed_branch_is_inherited_before_the_summary_runs() {
     assert_eq!((parts[0].start, parts[0].end), (0, 2));
     let shown = reader.item_index(&sid("parent")).unwrap().unwrap();
     assert!(shown.rewrite_version > hidden.rewrite_version);
+    assert_eq!(
+        shown.entries[0].key,
+        polylogue_model::read::EntryKey::header(
+            &MessageId::parse("claude-code:parent-p0").unwrap()
+        )
+    );
     assert_eq!(shown.entries[1].body_bytes, 25);
     assert_eq!(
         shown.entries,
