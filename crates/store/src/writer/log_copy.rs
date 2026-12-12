@@ -26,6 +26,7 @@ use super::{IndexWriterMessage, WriterQueue};
 use crate::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ pub(super) struct LogCopier {
 }
 
 impl LogCopier {
-    pub(super) fn start(index_db: PathBuf, queue: WriterQueue) -> Result<Self> {
+    pub(super) fn start(index_db: PathBuf, queue: Arc<WriterQueue>) -> Result<Self> {
         let conn = Connection::open_with_flags(
             &index_db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

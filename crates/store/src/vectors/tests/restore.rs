@@ -301,6 +301,7 @@ fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
     let mut v = Vectors {
         conn,
         writable: true,
+        calls: Default::default(),
     };
     assert_eq!(v.revision(KEY).unwrap(), 1);
     let base = v.load(KEY).unwrap();

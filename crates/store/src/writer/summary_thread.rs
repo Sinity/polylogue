@@ -64,7 +64,7 @@ pub(super) struct SummaryThread {
 impl SummaryThread {
     pub(super) fn start(
         files: Arc<IndexFiles>,
-        queue: WriterQueue,
+        queue: Arc<WriterQueue>,
         stopping: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
@@ -148,7 +148,7 @@ impl Drop for SummaryThread {
 struct Worker {
     cache_mib: i64,
     files: Arc<IndexFiles>,
-    queue: WriterQueue,
+    queue: Arc<WriterQueue>,
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
     /// The read connection the calculations read on.

@@ -535,7 +535,12 @@ impl Provider {
             loop {
                 tokio::select! {
                     result = &mut request => {
-                        limit.check().map_err(EmbedError::from)?;
+                        // A deadline can win just as the response arrives.
+                        // Discarding an answer does not undo the purchase.
+                        limit.check().map_err(|error| Unanswered {
+                            error: error.into(),
+                            maybe_counted: result.as_ref().err().is_none_or(|failure| failure.maybe_counted),
+                        })?;
                         return result;
                     }
                     // A request given up while in flight may still be counted.
