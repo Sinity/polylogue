@@ -396,3 +396,116 @@ fn a_provider_call_counts_its_free_tokens_once_and_costs_the_rest() {
     );
     assert_eq!(v.sent(march).unwrap()[1].tokens, 120);
 }
+
+#[test]
+fn provider_totals_follow_committed_calls_across_handles_without_rescanning_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, writer) = store(dir.path());
+    writer
+        .conn
+        .execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+             INSERT INTO vectors.provider_call
+             SELECT x, -1, 'synthetic', 'small', 'document', 1, 1, 1, 1, 0 FROM n;",
+        )
+        .unwrap();
+    let old = Vectors::snapshot(&archive, 256).unwrap();
+    assert_eq!(old.sent(0).unwrap()[0].tokens, 10000);
+
+    // An independent writer commits between the account read and the
+    // purchase. Only two of the next five tokens can still be free.
+    let call = ProviderCall {
+        provider: "synthetic".into(),
+        model: "small".into(),
+        query: true,
+        inputs: 1,
+        tokens: 5,
+        reported: true,
+        free_allowance: 10007,
+        pico_usd_per_token: 20000,
+    };
+    let other = Vectors::writer(&archive, 256).unwrap();
+    other.record_call(&call, &clock()).unwrap();
+    // Even a small fraction of the history would exceed this work bound.
+    let bounded = |v: &Vectors| {
+        v.conn.progress_handler(2000, Some(|| true)).unwrap();
+    };
+    bounded(&writer);
+    writer.record_call(&call, &clock()).unwrap();
+    let latest = Vectors::snapshot(&archive, 256).unwrap();
+    bounded(&latest);
+    let expected = ModelSent {
+        provider: "synthetic".into(),
+        model: "small".into(),
+        tokens: 10010,
+        free_tokens: 10007,
+        month_calls: 2,
+        month_tokens: 10,
+        month_cost_nusd: 60,
+    };
+    assert_eq!(latest.sent(0).unwrap(), std::slice::from_ref(&expected));
+    assert_eq!(old.sent(0).unwrap()[0].tokens, 10000);
+    assert_eq!(writer.sent(0).unwrap(), std::slice::from_ref(&expected));
+    // A cold read after reopening derives the same totals from the archive.
+    let cold = Vectors::snapshot(&archive.reopened(), 256).unwrap();
+    assert_eq!(cold.sent(0).unwrap(), [expected]);
+}
+
+#[test]
+fn a_large_page_checks_only_its_own_refusals_and_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_archive, _lock, mut v) = store(dir.path());
+    let key = "synthetic/small/2/document/unit";
+    v.conn.execute_batch(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+         INSERT INTO vectors.vector_failure
+         SELECT CAST(printf('%032d',x) AS BLOB), 'synthetic/small/2/document/unit', 'refused', 0 FROM n;",
+    ).unwrap();
+    v.fail(key, &[1; 32], "refused", &clock()).unwrap();
+    v.put(key, &[vector(2, &[1., 0.])], &clock()).unwrap();
+    v.conn.progress_handler(2000, Some(|| true)).unwrap();
+    assert_eq!(
+        v.rejected(key, &[&[1; 32], &[2; 32]]).unwrap(),
+        HashSet::from([vec![1; 32]])
+    );
+    v.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let mut hashes: Vec<&[u8]> = vec![&[0; 32]; 1024];
+    hashes.extend([&[1u8; 32][..], &[2u8; 32][..]]);
+    assert_eq!(
+        v.rejected(key, &hashes).unwrap(),
+        HashSet::from([vec![1; 32]])
+    );
+    assert_eq!(
+        v.stored_chunks(key, &hashes).unwrap(),
+        HashMap::from([(vec![2; 32], HashSet::from([0]))])
+    );
+}
+
+#[test]
+fn a_failed_charge_count_never_publishes_partial_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, writer) = store(dir.path());
+    writer
+        .conn
+        .execute_batch(
+            "INSERT INTO vectors.provider_call VALUES
+            (1, 0, 'a', 'small', 'query', 1, 9223372036854775807, 1, 0, 0),
+            (2, 0, 'b', 'small', 'query', 1, 2, 1, 0, 0);",
+        )
+        .unwrap();
+    let old = Vectors::snapshot(&archive, 256).unwrap();
+    let before = old.sent(0).unwrap();
+    assert_eq!((before[0].tokens, before[1].tokens), (i64::MAX, 2));
+    writer
+        .conn
+        .execute_batch(
+            "INSERT INTO vectors.provider_call VALUES
+            (3, 0, 'b', 'small', 'query', 1, 2, 1, 0, 0),
+            (4, 0, 'a', 'small', 'query', 1, 1, 1, 0, 0);",
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert!(writer.sent(0).unwrap_err().to_string().contains("overflow"));
+        assert_eq!(old.sent(0).unwrap(), before);
+    }
+}

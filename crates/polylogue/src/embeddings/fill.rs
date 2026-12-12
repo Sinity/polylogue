@@ -111,19 +111,19 @@ pub(crate) fn pending(
     chunks: Chunks,
     found: &mut Found,
 ) -> Result<Vec<Pending>, EmbedError> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
     let stored = Stored::of(provider, store)?;
-    let refused = store.rejected(&stored.refusing)?;
-    let texts: Vec<&ProseText> = texts
-        .iter()
-        .filter(|text| !refused.contains(&text.hash))
-        .collect();
-    let hashes: Vec<&[u8]> = texts.iter().map(|text| text.hash.as_slice()).collect();
+    let mut hashes: Vec<&[u8]> = texts.iter().map(|text| text.hash.as_slice()).collect();
+    let refused = store.rejected(&stored.refusing, &hashes)?;
+    hashes.retain(|hash| !refused.contains(*hash));
     let held = match stored.dims {
         Some(_) => store.stored_chunks(&stored.holding, &hashes)?,
         None => Default::default(),
     };
     let mut out = Vec::new();
-    for text in texts {
+    for text in texts.iter().filter(|text| !refused.contains(&text.hash)) {
         let has = |chunk: u32| {
             held.get(&text.hash)
                 .is_some_and(|held| held.contains(&chunk))

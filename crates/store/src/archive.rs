@@ -136,6 +136,7 @@ impl MemoryBudget {
 /// keeps its own setting. Blobs are checked with BLAKE3.
 #[derive(Debug, Clone)]
 pub struct Archive {
+    pub(crate) provider_calls: crate::vectors::ProviderCalls,
     memory: MemoryBudget,
     index_log: std::sync::Arc<IndexLogLimit>,
     pub root: PathBuf,
@@ -204,6 +205,7 @@ impl Archive {
     pub fn reopened(&self) -> Self {
         Self {
             stop: crate::cancellation::Cancellation::stop_request(),
+            provider_calls: Default::default(),
             ..self.clone()
         }
     }
@@ -245,6 +247,7 @@ impl Archive {
     /// The archive at `root` without opening it, for clients and readers.
     pub fn at(root: &Path) -> Self {
         Self {
+            provider_calls: Default::default(),
             memory: MemoryBudget::default(),
             index_log: std::sync::Arc::default(),
             root: root.to_path_buf(),
