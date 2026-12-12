@@ -87,9 +87,13 @@ fn recount(conn: &Connection) -> Result<Counts> {
 }
 
 impl Reader<'_> {
-    /// Open roots at the exact snapshot whose totals the status read warmed.
+    /// Open roots follow the same changed sessions as the totals. Either
+    /// the live worker or status may be first to observe a commit.
     pub(crate) fn status_roots(&self) -> Result<Option<Vec<String>>> {
         let position = self.read_position()?;
+        if self.refresh_activity(self.conn()?, &position)?.is_none() {
+            return Ok(None);
+        }
         Ok(self
             .pool
             .activity_counts
@@ -101,7 +105,10 @@ impl Reader<'_> {
 
     pub(super) fn visible_activity_counts(&self) -> Result<(u64, u64, u64)> {
         let conn = self.conn()?;
-        let all = self.activity_counts(conn)?;
+        let all = match self.refresh_activity(conn, &self.read_position()?)? {
+            Some(counts) => counts,
+            None => recount(conn)?,
+        };
         static HIDDEN: LazyLock<String> = LazyLock::new(|| {
             let hidden = crate::query::fields::hidden_session_ids();
             format!(
@@ -126,15 +133,20 @@ impl Reader<'_> {
         ))
     }
 
-    fn activity_counts(&self, conn: &Connection) -> Result<Counts> {
-        let position = self.read_position()?;
+    /// None means another reader advanced past this snapshot. Each
+    /// caller can read just its own answer from the pinned transaction.
+    fn refresh_activity(
+        &self,
+        conn: &Connection,
+        position: &polylogue_model::ReadPosition,
+    ) -> Result<Option<Counts>> {
         let scope = self.scope_token();
         let cache = &self.pool.activity_counts;
         let after = match cache.with(&scope, &position.index_instance, |held| {
             held.map(|held| (held.index, held.all))
         }) {
-            Some((index, all)) if index == position.index => return Ok(all),
-            Some((index, _)) if index > position.index => return recount(conn),
+            Some((index, all)) if index == position.index => return Ok(Some(all)),
+            Some((index, _)) if index > position.index => return Ok(None),
             Some((index, _)) => Some(index),
             None => None,
         };
@@ -192,10 +204,10 @@ impl Reader<'_> {
             self.check()?;
             let all = candidate.all;
             let index = position.index;
-            cache.store(scope, position.index_instance, candidate, |held| {
+            cache.store(scope, position.index_instance.clone(), candidate, |held| {
                 held.index >= index
             });
-            return Ok(all);
+            return Ok(Some(all));
         }
         let advanced = cache.with(&scope, &position.index_instance, |held| {
             let current = held?;
@@ -216,10 +228,7 @@ impl Reader<'_> {
             current.index = position.index;
             Some(Ok(current.all))
         });
-        match advanced {
-            Some(counts) => counts,
-            None => recount(conn),
-        }
+        advanced.transpose()
     }
 }
 
