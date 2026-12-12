@@ -1499,7 +1499,10 @@ impl IndexWriterThread {
                     held_back.push_back(IndexWriterMessage::Batch(parsed));
                     false
                 }
-                m @ IndexWriterMessage::SummaryWrite(_, false, _) if copying => {
+                IndexWriterMessage::SummaryWrite(write, false, reply)
+                    if copying && !write.is_waited_for() =>
+                {
+                    let m = IndexWriterMessage::SummaryWrite(write, false, reply);
                     held_back.push_back(m);
                     false
                 }
@@ -1636,8 +1639,8 @@ impl IndexWriterThread {
             }
             // A fold reads the unordered step's marks on another connection.
             // Its acknowledgement, like a reader's, needs the outer commit.
-            for (write, waited_for, reply) in summary_writes.drain(..) {
-                let needs_commit = waited_for || write.precedes_folds();
+            for (mut write, waited_for, reply) in summary_writes.drain(..) {
+                let needs_commit = waited_for || write.precedes_folds() || write.is_waited_for();
                 let _doing = crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(
                     &self.index,
@@ -1663,6 +1666,7 @@ impl IndexWriterThread {
                     }
                     Err(error) => self.after_failed_unit(error),
                 }
+                let claims = std::mem::take(&mut write.claims);
                 let cache_update = result
                     .as_ref()
                     .ok()
@@ -1674,6 +1678,7 @@ impl IndexWriterThread {
                     {
                         update(&mut end_states.locked());
                     }
+                    drop(claims);
                 };
                 if result.is_ok()
                     && let Some(batch) = &mut self.batch
@@ -2224,7 +2229,10 @@ impl IndexWriterThread {
                     .push(polylogue_model::Failure::new("summary", &e));
                 let _ = reply.send(Ok(*report));
             }
-            (Err(e), summary_thread::SummaryWaiter::Nobody) => {
+            (
+                Err(e),
+                summary_thread::SummaryWaiter::Nobody | summary_thread::SummaryWaiter::Requested,
+            ) => {
                 self.report
                     .errors
                     .push(polylogue_model::Failure::new("summary", &e));

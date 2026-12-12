@@ -251,6 +251,7 @@ fn background_counts_read_committed_branch_marks() {
             },
             &|| false,
             false,
+            &mut || Ok(()),
         )
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());

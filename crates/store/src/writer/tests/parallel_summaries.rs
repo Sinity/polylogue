@@ -47,6 +47,101 @@ fn pending_transcript_does_not_wait_for_an_unrelated_background_summary() {
 }
 
 #[test]
+fn pending_transcript_joins_an_in_flight_summary() {
+    use crate::read::limit::ReadLimit;
+
+    let mut fixture = WriterArchive::new();
+    let background = fixture.writer.sender().pause_summary_for_test();
+    let messages = (0..128)
+        .flat_map(|n| prose("shared", n, n as i64 + 1, "request"))
+        .collect();
+    fixture.write_underived("shared", messages);
+    background.wait().unwrap();
+
+    let pool = fixture.reads().unwrap();
+    let limit = ReadLimit::new(Duration::from_millis(500), fixture.archive.stop().child());
+    let result = limit.scope(|| pool.reader()?.item_index(&sid("shared")));
+    assert!(
+        matches!(result, Err(StoreError::ReadDeadlineExceeded)),
+        "the read got its own fold while the first output was held: {:?}",
+        result.map(|index| index.map(|index| index.entries.len())),
+    );
+    background.release();
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .item_index(&sid("shared"))
+            .unwrap()
+            .unwrap()
+            .entries
+            .len(),
+        256
+    );
+}
+
+#[test]
+fn oversized_requests_wait_for_the_background_lane_while_small_reads_finish() {
+    use crate::archive::MemoryBudget;
+    use crate::read::limit::ReadLimit;
+
+    let mut fixture = WriterArchive::with_memory_budget(MemoryBudget::from_allowance(2 << 20));
+    let sender = fixture.writer.sender();
+    let background = sender.pause_summary_for_test();
+    // One message can be large even though the message count is small.
+    let wide = |session| {
+        vec![message(
+            "wide",
+            session,
+            Role::User,
+            1,
+            (0..128)
+                .map(|n| Block::Text {
+                    text: format!("block {n}"),
+                })
+                .collect(),
+        )]
+    };
+    fixture.write_underived("first", wide("first"));
+    background.wait().unwrap();
+    fixture.mid_parse = true;
+    fixture.write_underived("second", prose("second", 0, 2, &"word ".repeat(32_768)));
+    fixture.mid_parse = true;
+    fixture.write_underived("small", prose("small", 0, 3, "request"));
+
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let large = reader
+        .index_files()
+        .unwrap()
+        .summaries
+        .ask(sid("second"))
+        .unwrap();
+    drop(reader);
+    let limit = ReadLimit::new(Duration::from_secs(2), fixture.archive.stop().child());
+    let small = limit
+        .scope(|| pool.reader()?.item_index(&sid("small")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(small.entries.len(), 2);
+    // The second request was ahead of the small one in the foreground inbox.
+    // Holding the first output must leave it pending until that lane is free.
+    let read = fixture.archive.open_index_read().unwrap();
+    assert!(read.scalar::<bool>(
+        "SELECT EXISTS(SELECT 1 FROM summary_pending d JOIN session s ON s.pk = d.session_pk WHERE s.id = ?1)",
+        [sid("second").to_string()],
+    ).unwrap());
+
+    background.release();
+    let limit = ReadLimit::new(Duration::from_secs(5), fixture.archive.stop().child());
+    assert!(large.wait(Some(&limit), fixture.archive.stop()).unwrap());
+    let second = limit
+        .scope(|| pool.reader()?.item_index(&sid("second")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.entries.len(), 2);
+}
+
+#[test]
 fn pending_transcript_still_observes_its_deadline_before_publication() {
     use crate::read::limit::ReadLimit;
 
@@ -95,7 +190,8 @@ fn pending_transcript_wakes_when_its_request_is_dropped() {
 #[test]
 fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle() {
     let mut fixture = WriterArchive::new();
-    let background = fixture.writer.sender().pause_summary_for_test();
+    let sender = fixture.writer.sender();
+    let background = sender.pause_summary_for_test();
     fixture.write_underived("session", prose("session", 0, 1, "one original"));
     background.wait().unwrap();
 
@@ -107,6 +203,21 @@ fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle()
             .unwrap()
             .unwrap()
     };
+    // Drive the conflicting write directly to exercise the writer's token
+    // fence independently of the workers' shared admission.
+    let conn = fixture.archive.open_index_read().unwrap();
+    assert_eq!(
+        Pass::for_archive(&fixture.archive)
+            .run(
+                &conn,
+                &mut |step| send_step(&sender, step),
+                &|| false,
+                true,
+                &mut || Ok(())
+            )
+            .unwrap(),
+        1
+    );
     let first = read();
     assert_eq!(first.entries.len(), 2);
 
@@ -169,6 +280,7 @@ fn only_changed_fold_inputs_publish_before_the_fold() {
             },
             &|| false,
             true,
+            &mut || Ok(()),
         )
         .unwrap();
     assert_eq!(writes, 2);
@@ -210,10 +322,20 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
     };
     fixture.write_underived("small", vec![prompt("small", "one", 1)]);
     pause.wait().unwrap();
-    fixture.write_underived(
-        "large",
-        vec![prompt("large", "one", 2), prompt("large", "two", 3)],
-    );
+    fixture.write_underived("other", vec![prompt("other", "one", 2)]);
+    for name in ["large", "larger"] {
+        let leaf = prompt(name, "three", 5);
+        fixture.events.push(event(
+            &sid(name).to_string(),
+            "active_leaf",
+            6,
+            Some(&leaf.id.to_string()),
+        ));
+        fixture.write_underived(
+            name,
+            vec![prompt(name, "one", 3), prompt(name, "two", 4), leaf],
+        );
+    }
 
     let archive = fixture.archive.clone();
     let observing = archive.clone();
@@ -223,29 +345,43 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
         slots: 2,
         submit: Arc::new(move |_| {
             let read = observing.open_index_read().unwrap();
-            let messages: Option<i64> = read
-                .query_row(
-                    "SELECT message_count FROM session WHERE id = 'claude-code:large'",
+            let settled = read
+                .scalar::<u64>(
+                    "SELECT count(*) FROM session
+                 WHERE id IN ('claude-code:large', 'claude-code:larger') AND message_count = 1",
                     [],
-                    |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(messages, Some(2));
+            assert_eq!(settled, 2);
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             false
         }),
         path: archive.index_db(),
         archive: archive.clone(),
         cache_mib: 1,
-        row_budget: 1,
         stop: archive.stop().clone(),
     };
     let read = archive.open_index_read().unwrap();
+    let mut unordered = 0;
     let done = Pass::for_archive(&archive)
+        .with_work_kib(4)
         .with_fold_workers(Some(workers))
-        .run(&read, &mut |step| send_step(&sender, step), &|| false, true)
+        .run(
+            &read,
+            &mut |step| {
+                if step.precedes_folds() {
+                    assert_eq!(step.session_rows().count(), 1);
+                    unordered += 1;
+                }
+                send_step(&sender, step)
+            },
+            &|| false,
+            true,
+            &mut || Ok(()),
+        )
         .unwrap();
-    assert_eq!(done, 2);
-    assert_eq!(offers.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(unordered, 2);
+    assert_eq!(done, 4);
+    assert_eq!(offers.load(std::sync::atomic::Ordering::Relaxed), 2);
     pause.release();
 }
