@@ -6,14 +6,12 @@ use super::{LineSubject, RowRule, Selection, StepDone, Verb};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
-use crate::daemon::service::Daemon;
 use crate::protocol::line::{Rows, Step, StepAnswer};
 use crate::protocol::steps::ReadStep;
 use command_surface::{Answer, Deadline, RunnableRequest};
 use polylogue_model::read::{Format, HeaderKind, ReadBudget, ReadFooter, ReadPage, ReadyCall};
 use polylogue_model::{Reason, Reference};
-use polylogue_reading::{AttachmentPlace, CompileInput, Error, ReadRequest, ReadServices};
-use polylogue_store::{Reader, WriterSender};
+use polylogue_reading::{Error, ReadRequest, operation::Context};
 use std::sync::Arc;
 
 pub(crate) struct Read;
@@ -254,13 +252,9 @@ pub(crate) fn page(
     }
     polylogue_reading::resolve_start(&reader, &context, &mut request)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let services = &LineReads {
-        daemon: call.daemon,
-        accepted: context.invocation().accepted_request(),
-    };
-    let request = polylogue_reading::with_alternates(&reader, services, request.clone())
+    let request = polylogue_reading::with_alternates(&reader, call.daemon, request.clone())
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
+    let (page, marks) = polylogue_reading::page(&reader, call.daemon, &request, &context, history)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     use polylogue_model::authorship::Channel;
     if !marks.is_empty()
@@ -353,23 +347,22 @@ impl Progress {
     }
 }
 
-/// A read as a stream of events; `services` make its ready calls.
+/// A read as a stream of events.
 pub(crate) fn stream(
     mut request: ReadRequest,
     call: &Call<'_>,
-    context: &Arc<polylogue_reading::operation::Context>,
+    context: &Arc<Context>,
     output: &mut dyn std::io::Write,
-    services: &impl ReadServices,
 ) -> Result<Answer<ReadFooter>, Failure> {
     crate::daemon::service::accepting(call.daemon)?;
     let reader = call.reader()?;
     polylogue_store::read::limit::ReadLimit::set_stage("read resolve");
     polylogue_reading::resolve_start(&reader, context, &mut request)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let request = polylogue_reading::with_alternates(&reader, services, request.clone())
+    let request = polylogue_reading::with_alternates(&reader, call.daemon, request.clone())
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    let missing = services.missing(&reader)?;
-    let footer = polylogue_reading::stream(&reader, services, &request, context, output)
+    let missing = call.daemon.missing(&reader)?;
+    let footer = polylogue_reading::stream(&reader, call.daemon, &request, context, output)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
     if footer.counts.is_empty()
         && footer.coverage.is_empty()
@@ -490,92 +483,53 @@ fn failure(error: Error, request: &ReadRequest, accepted: Option<&RunnableReques
     failure
 }
 
-/// The daemon's read services, whose next pages are `rows` calls.
-pub(crate) struct LineReads<'a> {
-    pub daemon: &'a Daemon,
-    pub accepted: Option<&'a RunnableRequest>,
-}
-
-impl ReadServices for LineReads<'_> {
-    fn requests(&self) -> &polylogue_model::user::RequestMetadata {
-        ReadServices::requests(self.daemon)
-    }
-    fn missing(
-        &self,
-        reader: &Reader<'_>,
-    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
-        ReadServices::missing(self.daemon, reader)
-    }
-    fn compiled<T>(
-        &self,
-        reader: &Reader<'_>,
-        operation: &Arc<polylogue_reading::operation::Context>,
-        target: &str,
-        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        ReadServices::compiled(self.daemon, reader, operation, target, run)
-    }
-    fn continuation(
-        &self,
-        request: &ReadRequest,
-        cursor: Option<String>,
-        deadline: Deadline,
-    ) -> Result<ReadyCall, Error> {
-        let original: Option<Rows> = self
-            .accepted
-            .filter(|accepted| accepted.operation == "rows")
-            .map(|accepted| serde::Deserialize::deserialize(&accepted.arguments))
-            .transpose()
-            .map_err(|error: serde_json::Error| Error::Internal(error.to_string()))?;
-        let rows = Rows {
-            all: original.is_some_and(|rows| rows.all),
-            selection: request.references.is_none().then(|| request.target.clone()),
-            references: if request.fixed_run.is_some() {
-                Vec::new()
-            } else {
-                reference_names(request)
-            },
-            steps: vec![Step::Read(Box::new(step_from(request, cursor)))],
-            ..Rows::default()
-        };
-        let arguments =
-            serde_json::to_value(rows).map_err(|error| Error::Internal(error.to_string()))?;
-        let identity = canonical_json::canonical_hash("polylogue-rows-call", &arguments)
-            .map_err(|error| Error::Internal(error.to_string()))?;
-        let request = RunnableRequest {
-            operation: "rows".into(),
-            arguments,
-            request_id: format!("rows-page-{}", identity.to_hex()),
-            deadline,
-            budget_tokens: self
-                .accepted
-                .map_or(Default::default(), |accepted| accepted.budget_tokens),
-            cursor: None,
-            fresh: self.accepted.is_some_and(|accepted| accepted.fresh),
-            format: self
-                .accepted
-                .map_or(Default::default(), |accepted| accepted.format),
-        };
-        // A continuation obeys the same declared options as its first page.
-        let row = crate::commands::command(&request.operation).expect("rows is a row");
-        crate::daemon::handler::policy(
-            row,
-            &request.arguments,
-            polylogue_model::authorship::Channel::Cli,
-        )
-        .map_err(|failure| Error::Operation(failure.error))?;
-        Ok(ReadyCall { request })
-    }
-    fn attachment_call(
-        &self,
-        reader: &Reader<'_>,
-        at: &AttachmentPlace,
-    ) -> Result<ReadyCall, Error> {
-        ReadServices::attachment_call(self.daemon, reader, at)
-    }
-    fn writer(&self) -> Option<WriterSender> {
-        ReadServices::writer(self.daemon)
-    }
+/// Turn a read position into the declared request a caller can execute.
+pub(crate) fn ready_read(
+    request: &ReadRequest,
+    cursor: Option<String>,
+    operation: &Context,
+    deadline: Deadline,
+) -> Result<ReadyCall, Error> {
+    let accepted = operation.invocation().accepted_request();
+    let original: Option<Rows> = accepted
+        .filter(|accepted| accepted.operation == "rows")
+        .map(|accepted| serde::Deserialize::deserialize(&accepted.arguments))
+        .transpose()
+        .map_err(|error: serde_json::Error| Error::Internal(error.to_string()))?;
+    let rows = Rows {
+        all: original.is_some_and(|rows| rows.all),
+        selection: request.references.is_none().then(|| request.target.clone()),
+        references: if request.fixed_run.is_some() {
+            Vec::new()
+        } else {
+            reference_names(request)
+        },
+        steps: vec![Step::Read(Box::new(step_from(request, cursor)))],
+        ..Rows::default()
+    };
+    let arguments =
+        serde_json::to_value(rows).map_err(|error| Error::Internal(error.to_string()))?;
+    let identity = canonical_json::canonical_hash("polylogue-rows-call", &arguments)
+        .map_err(|error| Error::Internal(error.to_string()))?;
+    let request = RunnableRequest {
+        operation: "rows".into(),
+        arguments,
+        request_id: format!("rows-page-{}", identity.to_hex()),
+        deadline,
+        budget_tokens: accepted.map_or(Default::default(), |accepted| accepted.budget_tokens),
+        cursor: None,
+        fresh: accepted.is_some_and(|accepted| accepted.fresh),
+        format: accepted.map_or(Default::default(), |accepted| accepted.format),
+    };
+    // A continuation obeys the same declared options as its first page.
+    let row = crate::commands::command(&request.operation).expect("rows is a row");
+    crate::daemon::handler::policy(
+        row,
+        &request.arguments,
+        polylogue_model::authorship::Channel::Cli,
+    )
+    .map_err(|failure| Error::Operation(failure.error))?;
+    Ok(ReadyCall { request })
 }
 
 #[cfg(test)]

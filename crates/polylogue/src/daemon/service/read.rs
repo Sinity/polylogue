@@ -53,13 +53,10 @@ impl ReadServices for Daemon {
         &self,
         request: &ReadRequest,
         cursor: Option<String>,
+        operation: &Context,
         deadline: Deadline,
     ) -> Result<ReadyCall, Error> {
-        crate::daemon::verbs::read::LineReads {
-            daemon: self,
-            accepted: None,
-        }
-        .continuation(request, cursor, deadline)
+        crate::daemon::verbs::read::ready_read(request, cursor, operation, deadline)
     }
     fn attachment_call(
         &self,

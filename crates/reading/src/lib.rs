@@ -225,6 +225,7 @@ pub trait ReadServices {
         &self,
         request: &ReadRequest,
         cursor: Option<String>,
+        operation: &Context,
         deadline: Deadline,
     ) -> Result<ReadyCall, Error>;
     fn attachment_call(
@@ -928,9 +929,9 @@ fn next_call(
     services: &impl ReadServices,
     request: &ReadRequest,
     cursor: String,
-    deadline: Deadline,
+    operation: &Context,
 ) -> Result<ReadyCall, Error> {
-    services.continuation(request, Some(cursor), deadline)
+    services.continuation(request, Some(cursor), operation, deadline(operation))
 }
 
 pub fn is_object_read(request: &ReadRequest) -> bool {
@@ -1389,7 +1390,7 @@ fn rows_page(
             },
             direction,
         };
-        next_call(services, request, cursor.seal(&key), deadline(operation))
+        next_call(services, request, cursor.seal(&key), operation)
             .map_err(|e| PageError::Serialization(e.to_string()))
     };
     let mut document = pager

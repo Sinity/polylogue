@@ -7,9 +7,7 @@
 use super::{Failure, answers, query_targets};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy, ReadTimeLimit};
-use crate::daemon::verbs::{
-    self, LineSubject, RowRule, Selection, StepDone, read::LineReads, refused_pick,
-};
+use crate::daemon::verbs::{self, LineSubject, RowRule, Selection, StepDone, refused_pick};
 use crate::protocol::line::{
     LineAnswer, LineExplanation, ResolvedRows, Rows, SelectionForm, Step, StepAnswer,
     StepExplanation, StepOutcome, StepReport, StepsAnswer,
@@ -957,10 +955,6 @@ impl Stream<'_> {
             call,
             self.context,
             self.output,
-            &LineReads {
-                daemon: call.daemon,
-                accepted: self.context.invocation().accepted_request(),
-            },
         )?;
         Ok(answer
             .map(|complete| StepAnswer::Streamed(Box::new(complete)))

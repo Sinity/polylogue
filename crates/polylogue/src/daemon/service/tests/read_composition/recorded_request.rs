@@ -1,9 +1,10 @@
 //! Read native Claude records through the ordinary typed context reader.
-use super::long_answer::Services;
-use super::*;
-use crate::operation::{Context, Invocation};
-use polylogue_model::user::RequestMetadata;
-use polylogue_store::items::RecordTable;
+use super::{captured, page, stream_records};
+use crate::daemon::service::Daemon;
+use crate::test_daemon::{Call, read_call};
+use polylogue_model::{bundle::Record, read::*};
+use polylogue_reading::ReadRequest;
+use polylogue_store::{Reader, items::RecordTable};
 use polylogue_testkit::ClaudeHome;
 use serde_json::{Value, json};
 
@@ -57,42 +58,22 @@ fn append(home: &ClaudeHome, file: &str, rows: &[Value]) {
     }
 }
 
-fn catch_up(home: &ClaudeHome) {
-    let (mut engine, _lock) = home.installed_engine(1 << 16);
-    let pass = engine.run_until_idle().unwrap();
-    assert!(pass.errors.is_empty(), "{pass:?}");
-}
-
-fn typed_request(target: &str) -> (Services, Arc<Context>, ReadRequest) {
-    let clock = polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap());
-    let services = Services {
-        requests: RequestMetadata::new("test-machine".into(), clock),
-    };
-    let invocation = Invocation::capture(&services.requests, &Context::worker_authorship("test"));
-    let day = query_language::time::DaySetting::new(
-        jiff::tz::TimeZone::UTC,
-        jiff::civil::Time::constant(4, 0, 0, 0),
-    )
-    .unwrap();
-    let operation = Arc::new(Context::standalone(invocation, day));
-    let request = ReadRequest::new(
+fn context_request(target: &str) -> ReadRequest {
+    ReadRequest::new(
         target,
         ReadOptions {
             view: View::Context,
             ..ReadOptions::default()
         },
-    );
-    (services, operation, request)
+    )
 }
 
-fn read(reader: &Reader<'_>, target: &str) -> Vec<ReadItem> {
-    let (services, operation, mut request) = typed_request(target);
-    crate::resolve_start(reader, &operation, &mut request).unwrap();
-    crate::page(reader, &services, &request, &operation, None)
-        .unwrap()
-        .0
-        .document
-        .items
+fn at_capture(request: ReadRequest) -> Call {
+    read_call(request).at("2026-10-07T10:00:00Z".parse().unwrap())
+}
+
+fn read(d: &Daemon, target: &str) -> Vec<ReadItem> {
+    page(d, at_capture(context_request(target))).document.items
 }
 
 fn message(part: &str) -> String {
@@ -117,57 +98,64 @@ fn recorded_request_native_alias_ranges_use_canonical_transcript_endpoints() {
             request(SESSION, "q2", "shape-b", "model-b", EARLY),
         ],
     );
-    catch_up(&home);
-    let pool = home.reads();
-    let reader = pool.reader().unwrap();
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
     let dialogue = |range: &str| {
-        let (services, operation, mut request) = typed_request(range);
+        let mut request = context_request(range);
         request.options.view = View::Dialogue;
-        crate::page(&reader, &services, &request, &operation, None)
-            .map(|(page, _)| page.document.items)
+        at_capture(request).answer(d)
     };
-    let canonical = dialogue("message:claude-code:head..claude-code:later").unwrap();
+    let items = |answer| crate::test_answers::read(answer).document.items;
+    let refusal = crate::test_answers::refusal;
+    let canonical = items(dialogue("message:claude-code:head..claude-code:later"));
     item_with_text(&canonical, "Response part head");
     item_with_text(&canonical, "Response part tail");
     item_with_text(&canonical, "Synthetic prompt");
     assert_eq!(
-        dialogue("message:claude-code:tail..claude-code:later").unwrap(),
+        items(dialogue("message:claude-code:tail..claude-code:later")),
         canonical
     );
     assert_eq!(
-        dialogue("message:claude-code:prompt-a..claude-code:tail").unwrap(),
-        dialogue("message:claude-code:prompt-a..claude-code:head").unwrap(),
+        items(dialogue("message:claude-code:prompt-a..claude-code:tail")),
+        items(dialogue("message:claude-code:prompt-a..claude-code:head")),
     );
-    assert!(matches!(
-        dialogue("message:claude-code:later..claude-code:tail"),
-        Err(Error::BadRequest(Reason::RangeEndsBeforeStart {}))
-    ));
-    assert!(matches!(
-        dialogue("message:claude-code:tail..claude-code:foreign"),
-        Err(Error::BadRequest(Reason::RangeAcrossSessions {}))
-    ));
-    assert!(matches!(
-        dialogue("message:claude-code:tail..claude-code:missing"),
-        Err(Error::NotFound(_))
-    ));
-    let context = read(&reader, "message:claude-code:head..claude-code:tail");
+    assert_eq!(
+        refusal(dialogue("message:claude-code:later..claude-code:tail"))
+            .reason()
+            .unwrap()
+            .name,
+        "range_ends_before_start"
+    );
+    assert_eq!(
+        refusal(dialogue("message:claude-code:tail..claude-code:foreign"))
+            .reason()
+            .unwrap()
+            .name,
+        "range_across_sessions"
+    );
+    assert_eq!(
+        refusal(dialogue("message:claude-code:tail..claude-code:missing"))
+            .code
+            .as_deref(),
+        Some("not_found")
+    );
+    let context = read(d, "message:claude-code:head..claude-code:tail");
     item_with_text(
         &context,
         "Recorded request q2 by harness version 2.2.0: model model-b",
     );
     let difference = |from: &str| {
-        let (services, operation, mut request) = typed_request(&message("later"));
+        let mut request = context_request(&message("later"));
         request.options.diff = Some(from.into());
-        crate::page(&reader, &services, &request, &operation, None)
-            .map(|(page, _)| page.document.items)
+        at_capture(request).answer(d)
     };
-    let canonical = difference("claude-code:head").unwrap();
+    let canonical = items(difference("claude-code:head"));
     item_with_text(&canonical, "Response part tail");
-    assert_eq!(difference("claude-code:tail").unwrap(), canonical);
-    assert!(matches!(
-        difference("claude-code:foreign"),
-        Err(Error::NotFound(_))
-    ));
+    assert_eq!(items(difference("claude-code:tail")), canonical);
+    assert_eq!(
+        refusal(difference("claude-code:foreign")).code.as_deref(),
+        Some("not_found")
+    );
 }
 
 fn item_with_text<'a>(items: &'a [ReadItem], expected: &str) -> &'a ReadItem {
@@ -204,10 +192,7 @@ fn evidence(reader: &Reader<'_>, item: &ReadItem, expected: &Value) -> String {
         .stored_record(RecordTable::Event, id)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&record.bytes).unwrap(),
-        *expected
-    );
+    assert_eq!(record.bytes, expected.to_string().as_bytes());
     reference.clone()
 }
 
@@ -242,11 +227,9 @@ fn recorded_request_follows_native_parts_through_ties_reversed_and_missing_clock
             ),
         ],
     );
-    catch_up(&home);
     {
-        let pool = home.reads();
-        let reader = pool.reader().unwrap();
-        let response = read(&reader, &message("part-a2"));
+        let runtime = captured(&home, 1 << 16);
+        let response = read(&runtime.daemon, &message("part-a2"));
         assert!(matches!(
             omission(&response).1,
             ValueState::Unavailable { .. }
@@ -264,14 +247,15 @@ fn recorded_request_follows_native_parts_through_ties_reversed_and_missing_clock
             b.clone(),
         ],
     );
-    catch_up(&home);
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
 
     let pool = home.reads();
     let reader = pool.reader().unwrap();
     let a_label = "Recorded request q1 by harness version 2.2.0: model model-a";
     let b_label = "Recorded request q2 by harness version 2.2.0: model model-b";
     for part in ["part-a1", "part-a2"] {
-        let page = read(&reader, &message(part));
+        let page = read(d, &message(part));
         evidence(&reader, item_with_text(&page, a_label), &a);
         let reference = evidence(
             &reader,
@@ -282,21 +266,21 @@ fn recorded_request_follows_native_parts_through_ties_reversed_and_missing_clock
             matches!(&item.kind, ItemKind::Text { text } if text.starts_with("Tool definitions (1): tool_a;"))));
     }
 
-    let joined = read(&reader, &message("part-x1"));
+    let joined = read(d, &message("part-x1"));
     assert_eq!(
         omission(&joined).2,
         "response parts name different requests (message:claude-code:part-x1, message:claude-code:part-x2)"
     );
-    let first = read(&reader, "block:claude-code:part-x1#0");
+    let first = read(d, "block:claude-code:part-x1#0");
     evidence(&reader, item_with_text(&first, a_label), &a);
-    let second = read(&reader, "block:claude-code:part-x1#1");
+    let second = read(d, "block:claude-code:part-x1#1");
     evidence(&reader, item_with_text(&second, b_label), &b);
-    let alias = read(&reader, &message("part-x2"));
+    let alias = read(d, &message("part-x2"));
     evidence(&reader, item_with_text(&alias, b_label), &b);
-    let (services, operation, mut historical) = typed_request(&message("part-x2"));
+    let mut historical = context_request(&message("part-x2"));
     historical.options.at =
         polylogue_model::Timestamp::parse_rfc3339("2026-10-07T10:00:00Z").map(ReadAt::Time);
-    let (historical, _) = crate::page(&reader, &services, &historical, &operation, None).unwrap();
+    let historical = super::page(d, at_capture(historical));
     evidence(
         &reader,
         item_with_text(&historical.document.items, b_label),
@@ -304,7 +288,7 @@ fn recorded_request_follows_native_parts_through_ties_reversed_and_missing_clock
     );
 
     let target = "block:claude-code:part-b#0";
-    let page = read(&reader, target);
+    let page = read(d, target);
     let request_ref = evidence(&reader, item_with_text(&page, b_label), &b);
     let shape_ref = evidence(
         &reader,
@@ -314,16 +298,9 @@ fn recorded_request_follows_native_parts_through_ties_reversed_and_missing_clock
 
     // A streamed context carries the cited originals even when they lie
     // beyond the selected response in the transcript.
-    let (services, operation, mut request) = typed_request(target);
+    let mut request = context_request(target);
     request.delivery = ReadDelivery::Stream;
-    let mut bytes = Vec::new();
-    crate::stream(&reader, &services, &request, &operation, &mut bytes).unwrap();
-    let records: Vec<ReadRecord> = std::str::from_utf8(&bytes)
-        .unwrap()
-        .split("\n\n")
-        .filter_map(|event| event.strip_prefix("event: record\ndata: "))
-        .map(|record| serde_json::from_str(record).unwrap())
-        .collect();
+    let records = stream_records(d, at_capture(request));
     assert!(records.iter().any(|record| matches!(
         record.record(),
         Some(Record::Message(part))
@@ -401,20 +378,21 @@ fn recorded_request_preserves_missing_and_conflicting_native_references() {
             request(SESSION, "conflict", "also-missing", "model-second", TIED),
         ],
     );
-    catch_up(&home);
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
     let pool = home.reads();
     let reader = pool.reader().unwrap();
 
-    let missing = read(&reader, &message("part-missing"));
+    let missing = read(d, &message("part-missing"));
     let (source, state, why) = omission(&missing);
     assert_eq!(source.reference, message("part-missing"));
     assert!(matches!(state, ValueState::Unavailable { .. }));
     assert!(why.contains("names request missing, which is missing from this session"));
 
-    let unlinked = read(&reader, &message("part-unlinked"));
+    let unlinked = read(d, &message("part-unlinked"));
     assert_eq!(omission(&unlinked).1, &ValueState::NotRecorded);
 
-    let conflict = read(&reader, &message("part-conflict"));
+    let conflict = read(d, &message("part-conflict"));
     let (source, state, why) = omission(&conflict);
     assert_eq!(source.reference, message("part-conflict"));
     assert!(matches!(state, ValueState::Unknown { .. }));
@@ -439,7 +417,7 @@ fn recorded_request_preserves_missing_and_conflicting_native_references() {
     models.sort();
     assert_eq!(models, ["model-first", "model-second"]);
 
-    let no_shape = read(&reader, &message("part-no-shape"));
+    let no_shape = read(d, &message("part-no-shape"));
     item_with_text(
         &no_shape,
         "Recorded request q1 by harness version 2.2.0: model model-a",
@@ -466,26 +444,25 @@ fn recorded_request_labels_historical_time_candidates_and_exposes_ties() {
             request(SESSION, "q2", "shape-a", "model-b", TIED),
         ],
     );
-    catch_up(&home);
-    let pool = home.reads();
-    let reader = pool.reader().unwrap();
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
 
     assert_eq!(
-        omission(&read(&reader, &message("before-clock"))).1,
+        omission(&read(d, &message("before-clock"))).1,
         &ValueState::NotRecorded
     );
-    let inferred = read(&reader, &message("one-candidate"));
+    let inferred = read(d, &message("one-candidate"));
     item_with_text(
         &inferred,
         "Candidate request inferred from recorded time by harness version 2.2.0: model early-model",
     );
-    let tied = read(&reader, &message("tied-candidates"));
+    let tied = read(d, &message("tied-candidates"));
     assert!(matches!(omission(&tied).1, ValueState::Unknown { .. }));
     assert!(
         omission(&tied)
             .2
             .starts_with("conflicting requests tied at the latest recorded time (event:")
     );
-    let latest = read(&reader, &format!("session:claude-code:{SESSION}"));
+    let latest = read(d, &format!("session:claude-code:{SESSION}"));
     assert_eq!(omission(&latest), omission(&tied));
 }

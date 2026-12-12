@@ -48,7 +48,7 @@ fn joint_export_shows_the_credited_header_but_exports_the_original_message() {
             polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         ),
     };
-    let page = long_answer::read(&reader, &services, "original", ReadBudget::Unlimited, None);
+    let page = long_answer::read(&reader, &services, "original", ReadBudget::Unlimited);
     let header = page
         .document
         .items
@@ -130,45 +130,5 @@ fn a_link_that_copies_nothing_is_never_the_unstored_copy_marker() {
     );
 }
 
-#[test]
-fn transcript_and_store_compose_the_same_copied_prefix() {
-    use polylogue_testkit::{Morrow, MorrowSet, session};
-    let archive = Morrow::build(MorrowSet::Main);
-    let pool = archive.reads();
-    let reader = pool.reader().unwrap();
-    let id = session(4);
-    let mut expected = Vec::new();
-    let selection = reader.select_messages(&id, true).unwrap();
-    selection
-        .visit(Default::default(), |message| {
-            expected.push(message.id.clone());
-            std::ops::ControlFlow::Continue(())
-        })
-        .unwrap();
-    let (mut parts, parents, unstored) = reader.parent_parts(&id).unwrap();
-    assert!(parents.issues.is_empty());
-    assert!(!unstored);
-    parts.push(CompositionPart {
-        session: id.clone(),
-        start: 0,
-        end: reader.item_state(&id).unwrap().unwrap().entries as usize,
-        inherited: false,
-        inherited_branch: None,
-        joined_by: None,
-    });
-    let mut actual = Vec::new();
-    for part in parts {
-        let items = reader.item_index(&part.session).unwrap().unwrap();
-        for entry in &items.entries[part.start..part.end] {
-            if entry.kind == EntryKind::Header {
-                actual.push(entry.key.message().unwrap().clone());
-            }
-        }
-    }
-    assert_eq!(actual, expected);
-    assert_eq!(actual.len(), 29);
-}
-
 mod long_answer;
-mod recorded_request;
 mod snapshot;

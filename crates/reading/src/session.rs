@@ -613,7 +613,7 @@ impl SessionReading {
         services: &impl ReadServices,
         shown: &ShownEntries<'_, '_>,
         entries: &[entries::PageEntry],
-        at: polylogue_model::Timestamp,
+        operation: &crate::operation::Context,
         cache: &mut Option<lay_out::PreparedRecord>,
         originals: bool,
     ) -> Result<lay_out::LaidOut, Error> {
@@ -626,7 +626,7 @@ impl SessionReading {
             &self.runs,
             entries,
             options,
-            at,
+            operation.invocation().at,
             cache,
             self.request.start.uses_seen(),
             originals,
@@ -640,6 +640,7 @@ impl SessionReading {
             entries,
             &mut laid.items,
             options,
+            operation,
         )?;
         for positioned in [&self.omission, &self.selection].into_iter().flatten() {
             if let Some(slot) = entries
@@ -835,7 +836,7 @@ pub(super) fn stream(
             services,
             &shown,
             &window.entries,
-            operation.invocation().at,
+            operation,
             &mut cache,
             true,
         )?;

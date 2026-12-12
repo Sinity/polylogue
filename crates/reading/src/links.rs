@@ -511,12 +511,7 @@ pub(super) fn page(
             },
             direction,
         };
-        super::next_call(
-            services,
-            request,
-            next.seal(&key),
-            super::deadline(operation),
-        )
+        super::next_call(services, request, next.seal(&key), operation)
     };
     let footer = ReadFooter {
         estimator: Some(TOKEN_ESTIMATOR.into()),

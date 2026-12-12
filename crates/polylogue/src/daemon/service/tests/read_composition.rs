@@ -1,15 +1,29 @@
 //! A stream of a reading and the pages of the same reading come from one
-//! composition (docs/reading.md, Paging and budgets), over the Morrow archive.
+//! composition (docs/reading.md, Paging and budgets).
+mod long_answer;
+mod recorded_request;
 use crate::daemon::service::{Daemon, Runtime};
+use crate::operation::Caller;
 use crate::test_daemon::{Call, read_call};
 use polylogue_model::Reference;
 use polylogue_model::read::*;
-use polylogue_testkit::{Morrow, MorrowSet, session};
+use polylogue_testkit::{ClaudeHome, Morrow, MorrowSet, session};
 
 fn morrow() -> (Morrow, Runtime) {
     let archive = Morrow::build(MorrowSet::Main);
     let runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     (archive, runtime)
+}
+
+fn captured(home: &ClaudeHome, chunk: u64) -> Runtime {
+    {
+        let (mut engine, _lock) = home.engine(chunk);
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+    }
+    let mut config = home.config(chunk);
+    config.captures = false;
+    crate::test_daemon::start_runtime(&home.root, config).unwrap()
 }
 
 fn request(
@@ -78,47 +92,85 @@ fn page(d: &Daemon, call: Call) -> ReadPage {
     crate::test_answers::read(call.answer(d))
 }
 
+fn ready_answer(
+    d: &Daemon,
+    request: &command_surface::RunnableRequest,
+    caller: &Caller,
+) -> command_surface::Answer<serde_json::Value> {
+    crate::daemon::handler::answer_collected(d, request, caller).1
+}
+
+fn ready_page(d: &Daemon, ready: &ReadyCall) -> ReadPage {
+    let caller = Caller::local(command_surface::Via::Daemon, Default::default());
+    crate::test_answers::read(ready_answer(d, &ready.request, &caller))
+}
+
 /// The items of every page reached by following `next` from the first page.
 fn paged(d: &Daemon, target: &str, view: View, budget: u64) -> Vec<ReadItem> {
-    let mut call = read_call(request(
-        target,
-        view,
-        ReadDelivery::Page,
-        ReadBudget::Tokens(budget),
-    ));
+    let mut current = page(
+        d,
+        read_call(request(
+            target,
+            view,
+            ReadDelivery::Page,
+            ReadBudget::Tokens(budget),
+        )),
+    );
     let (mut items, mut pending) = (Vec::new(), String::new());
     loop {
-        let page = page(d, call);
-        joined(page.document.items, &mut pending, &mut items);
-        let Some(next) = page.document.footer.next else {
+        joined(current.document.items, &mut pending, &mut items);
+        let Some(next) = current.document.footer.next else {
             break;
         };
-        call = Call::from_request(&next.request);
+        current = ready_page(d, &next);
     }
     assert!(pending.is_empty(), "the last page left an item unfinished");
     items
 }
 
-/// The items a stream of the reading sends, in order.
-fn streamed(d: &Daemon, target: &str, view: View) -> Vec<ReadItem> {
-    let (bytes, answer) = read_call(request(
-        target,
-        view,
-        ReadDelivery::Stream,
-        ReadBudget::Default,
-    ))
-    .answer_with_events(d);
+/// The typed records delivered by the line's streamed read.
+fn stream_records(d: &Daemon, call: Call) -> Vec<ReadRecord> {
+    let (bytes, answer) = call.answer_with_events(d);
+    delivered_records(&bytes, &answer)
+}
+
+fn delivered_records(
+    bytes: &[u8],
+    answer: &command_surface::Answer<serde_json::Value>,
+) -> Vec<ReadRecord> {
     assert!(!answer.is_error(), "{answer:?}");
-    let frames = command_surface::SseDecoder::new().push(&bytes).unwrap();
-    let events: Vec<&str> = frames.iter().map(|frame| frame.event.as_str()).collect();
-    assert_eq!(events.first(), Some(&"begin"), "{target} {view}");
+    let frames = command_surface::SseDecoder::new().push(bytes).unwrap();
     assert_eq!(
-        events.iter().filter(|event| **event == "complete").count(),
+        frames.first().map(|frame| frame.event.as_str()),
+        Some("begin")
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame.event == "complete")
+            .count(),
         1
     );
+    frames
+        .into_iter()
+        .filter(|frame| frame.event == "record")
+        .map(|frame| serde_json::from_str(&frame.data).unwrap())
+        .collect()
+}
+
+/// The items a stream of the reading sends, in order.
+fn streamed(d: &Daemon, target: &str, view: View) -> Vec<ReadItem> {
+    let records = stream_records(
+        d,
+        read_call(request(
+            target,
+            view,
+            ReadDelivery::Stream,
+            ReadBudget::Default,
+        )),
+    );
     let mut items = Vec::new();
-    for frame in frames.iter().filter(|frame| frame.event == "record") {
-        let record: ReadRecord = serde_json::from_str(&frame.data).unwrap();
+    for record in records {
         if let ReadRecord::Presentation { parts } = record {
             for part in parts {
                 let ReadPart::Item(item) = part else {
@@ -167,20 +219,19 @@ fn backward_pages_number_from_the_end() {
     };
     // Forward to the last page.
     let (mut forward, mut pending) = (Vec::new(), String::new());
-    let mut call = first();
+    let mut current = page(d, first());
     let last = loop {
-        let page = page(d, call);
-        joined(page.document.items.clone(), &mut pending, &mut forward);
-        match &page.document.footer.next {
-            Some(next) => call = Call::from_request(&next.request),
-            None => break page,
+        joined(current.document.items.clone(), &mut pending, &mut forward);
+        match &current.document.footer.next {
+            Some(next) => current = ready_page(d, next),
+            None => break current,
         }
     };
     assert!(pending.is_empty());
     // Back from the last page to the first, through `previous`.
     let mut backward = vec![last];
     while let Some(previous) = &backward.last().unwrap().document.footer.previous {
-        let page = page(d, Call::from_request(&previous.request));
+        let page = ready_page(d, previous);
         backward.push(page);
     }
     assert!(backward.len() > 2, "the reading spans several pages");
@@ -212,4 +263,257 @@ fn backward_pages_number_from_the_end() {
     }
     assert!(pending.is_empty());
     assert_eq!(walked, forward);
+}
+
+fn with_outer_options(
+    mut request: command_surface::RunnableRequest,
+) -> command_surface::RunnableRequest {
+    request.arguments["all"] = true.into();
+    request.deadline = command_surface::Deadline::None;
+    request.budget_tokens = command_surface::TokenBudget::Tokens(8192);
+    request.format = command_surface::Format::Json;
+    request
+}
+
+fn assert_outer_options(ready: &ReadyCall, deadline: command_surface::Deadline) {
+    let request = &ready.request;
+    assert_eq!(request.operation, "rows");
+    assert_eq!(request.arguments["all"], true);
+    assert_eq!(request.deadline, deadline);
+    assert_eq!(
+        request.budget_tokens,
+        command_surface::TokenBudget::Tokens(8192)
+    );
+    assert!(!request.fresh);
+    assert_eq!(request.format, command_surface::Format::Json);
+    assert!(request.cursor.is_none());
+}
+
+#[test]
+fn fixed_read_continuations_carry_the_accepted_outer_options_and_owner() {
+    use serde_json::json;
+
+    let home = ClaudeHome::new();
+    for (id, text) in [
+        ("first", "First source prose. "),
+        ("second", "Second source prose. "),
+    ] {
+        home.append(
+            "fixed.jsonl",
+            &polylogue_testkit::claude_user(id, "fixed", &text.repeat(40)),
+        );
+    }
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
+    let call = Call::new(
+        "rows",
+        json!({
+            "references": ["message:claude-code:second", "message:claude-code:first", "message:claude-code:second"],
+            "steps": [{"verb": "read", "view": "dialogue", "budget": 350}]
+        }),
+    );
+    let mut caller = call.caller.clone();
+    caller.allows_read_effects = false;
+    let first = with_outer_options(call.request());
+    let mut current = crate::test_answers::read(ready_answer(d, &first, &caller));
+    let next = current
+        .document
+        .footer
+        .next
+        .as_ref()
+        .expect("fixed rows continue");
+    let run = next.request.arguments["steps"][0]["fixed_run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other_reader = Call::new("rows", json!(null)).by_operator().caller;
+    assert_eq!(
+        crate::test_answers::refusal(ready_answer(d, &next.request, &other_reader))
+            .code
+            .as_deref(),
+        Some("not_found")
+    );
+
+    let mut pending = String::new();
+    let mut items = Vec::new();
+    for _ in 0..20 {
+        joined(current.document.items, &mut pending, &mut items);
+        let Some(next) = current.document.footer.next else {
+            assert!(pending.is_empty());
+            let prose: Vec<_> = items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    ItemKind::Text { text }
+                        if text.starts_with("First source")
+                            || text.starts_with("Second source") =>
+                    {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                prose,
+                [
+                    "Second source prose. ".repeat(40),
+                    "First source prose. ".repeat(40),
+                    "Second source prose. ".repeat(40),
+                ]
+            );
+            return;
+        };
+        assert_outer_options(&next, command_surface::Deadline::None);
+        assert!(next.request.arguments["selection"].is_null());
+        assert!(next.request.arguments["references"].is_null());
+        assert_eq!(next.request.arguments["steps"][0]["fixed_run"], run);
+        assert!(next.request.arguments["steps"][0]["cursor"].is_string());
+        current = crate::test_answers::read(ready_answer(d, &next.request, &caller));
+    }
+    panic!("the fixed population should finish within twenty pages");
+}
+
+#[test]
+fn streamed_child_open_inherits_outer_options_with_its_own_target_and_deadline() {
+    let (_archive, runtime) = morrow();
+    let d = &runtime.daemon;
+    let call = read_call(request(
+        &Reference::Session(session(2)).to_string(),
+        View::Dialogue,
+        ReadDelivery::Stream,
+        ReadBudget::Default,
+    ));
+    let parent = with_outer_options(call.request());
+    let (bytes, answer) = crate::daemon::handler::answer_collected(d, &parent, &call.caller);
+    let child = Reference::Session(session(3)).to_string();
+    let open = delivered_records(&bytes, &answer)
+        .into_iter()
+        .find_map(|record| {
+            let ReadRecord::Presentation { parts } = record else {
+                return None;
+            };
+            parts.into_iter().find_map(|part| {
+                let ReadPart::Item(ReadItem {
+                    kind: ItemKind::Card { card },
+                    ..
+                }) = part
+                else {
+                    return None;
+                };
+                match *card {
+                    Card::Delegation { card } if card.child == child => card.open,
+                    _ => None,
+                }
+            })
+        })
+        .expect("the parent stream shows its delegation card");
+    assert_outer_options(&open, command_surface::Deadline::Default);
+    assert_eq!(open.request.arguments["selection"], child);
+    let step = &open.request.arguments["steps"][0];
+    assert!(step["cursor"].is_null());
+    assert!(step["fixed_run"].is_null());
+    assert_eq!(step["view"], "dialogue");
+    let opened = crate::test_answers::read(ready_answer(d, &open.request, &call.caller));
+    assert!(
+        matches!(opened.document.header.kind, HeaderKind::Session { session: shown } if shown.id == session(3))
+    );
+}
+
+#[test]
+fn page_slot_requests_continue_with_the_same_options_in_both_directions() {
+    use serde_json::{Value, json};
+
+    let home = ClaudeHome::new();
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
+    let target = "page:continuing-slots";
+    let write = |step: Value| {
+        crate::test_answers::step(
+            Call::new("rows", json!({"selection": target, "steps": [step]}))
+                .by_operator()
+                .answer(d),
+        );
+    };
+    write(json!({"verb": "note", "as": "page", "text": "A page with three sections"}));
+    for title in ["A first heading", "A second heading", "A third heading"] {
+        write(
+            json!({"verb": "note", "as": "heading", "text": format!("{title} {}", "section ".repeat(48))}),
+        );
+    }
+
+    let call = read_call(request(
+        target,
+        View::Transcript,
+        ReadDelivery::Page,
+        ReadBudget::Tokens(220),
+    ))
+    .by_operator();
+    let first = with_outer_options(call.request());
+    let first = crate::test_answers::read(ready_answer(d, &first, &call.caller));
+    let next = first
+        .document
+        .footer
+        .next
+        .as_ref()
+        .expect("the slots are paged");
+    assert_outer_options(next, command_surface::Deadline::None);
+    assert_eq!(next.request.arguments["selection"], target);
+    assert!(next.request.arguments["steps"][0]["cursor"].is_string());
+    assert_eq!(first.document.footer.count, ValueState::known(3));
+
+    let mut later = call.caller.clone();
+    later.accepted_at = Some("2026-10-08T10:00:00Z".parse().unwrap());
+    let second = crate::test_answers::read(ready_answer(d, &next.request, &later));
+    assert_eq!(second.snapshot.ran_at, first.snapshot.ran_at);
+    let previous = second
+        .document
+        .footer
+        .previous
+        .as_ref()
+        .expect("the first slots can be reopened");
+    assert_outer_options(previous, command_surface::Deadline::None);
+    let returned = crate::test_answers::read(ready_answer(d, &previous.request, &later));
+    assert_eq!(returned.document.items, first.document.items);
+    assert_eq!(returned.document.footer.count, first.document.footer.count);
+}
+
+#[test]
+fn ready_read_keeps_freshness_and_delivery_checks_the_envelope() {
+    use polylogue_reading::ReadServices;
+
+    let home = ClaudeHome::new();
+    let runtime = captured(&home, 1 << 16);
+    let d = &runtime.daemon;
+    let request = request(
+        "sessions",
+        View::Transcript,
+        ReadDelivery::Page,
+        ReadBudget::Default,
+    );
+    let call = read_call(request.clone());
+    let standalone = d.invocation(&call.caller.authorship);
+    let context = d.resolve_operation_context(standalone).unwrap();
+    let ready = d
+        .continuation(&request, None, &context, command_surface::Deadline::Default)
+        .unwrap();
+    assert!(ready.request.arguments["all"].is_null());
+    assert_eq!(
+        ready.request.budget_tokens,
+        command_surface::TokenBudget::Default
+    );
+    assert_eq!(ready.request.format, command_surface::Format::Text);
+    assert!(!ready.request.fresh);
+
+    // The producer carries the accepted envelope. Polylogue's declaration
+    // currently refuses fresh on delivery.
+    let mut outer = with_outer_options(call.request());
+    outer.fresh = true;
+    let invocation = call.caller.invocation(d, &outer);
+    let context = d.resolve_operation_context(invocation).unwrap();
+    let ready = d
+        .continuation(&request, None, &context, outer.deadline)
+        .unwrap();
+    assert!(ready.request.fresh);
+    let failure = crate::test_answers::refusal(ready_answer(d, &ready.request, &call.caller));
+    assert_eq!(failure.code.as_deref(), Some("bad_request"));
+    assert!(failure.message.contains("does not take fresh"));
 }

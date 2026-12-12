@@ -150,7 +150,7 @@ pub(super) fn page(
             services,
             &shown,
             &page_entries,
-            operation.invocation().at,
+            operation,
             &mut cache,
             false,
         )?
@@ -298,12 +298,7 @@ pub(super) fn page(
             },
             direction,
         };
-        crate::next_call(
-            services,
-            continuation,
-            next.seal(key),
-            crate::deadline(operation),
-        )
+        crate::next_call(services, continuation, next.seal(key), operation)
     };
     let positions = reader.read_position()?;
     let marks = seen_marks(
@@ -353,7 +348,7 @@ pub(super) fn page(
                 services,
                 continuation,
                 cursor.seal(key),
-                crate::deadline(operation),
+                operation,
             )?)
         }
         None => after_page
@@ -386,7 +381,7 @@ pub(super) fn page(
                     direction: ReadDirection::Before,
                 }
                 .seal(key),
-                crate::deadline(operation),
+                operation,
             )?),
             (Some(first), None) if start > 0 || lead_before => {
                 Some(call(first, ReadDirection::Before)?)

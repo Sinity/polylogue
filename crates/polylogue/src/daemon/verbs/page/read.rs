@@ -17,7 +17,7 @@ use polylogue_model::read::{
     Source, TimeValue, ValueState, View, options_digest,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, Timestamp, WrittenBy};
-use polylogue_reading::{ReadServices, operation::Context};
+use polylogue_reading::operation::Context;
 use polylogue_render::pager::{PageBuilder, PageError, PagerPush};
 use polylogue_store::Reader;
 use polylogue_store::read::limit::ReadLimit;
@@ -245,10 +245,6 @@ pub(crate) fn read(
             break;
         }
     }
-    let services = crate::daemon::verbs::read::LineReads {
-        daemon: call.daemon,
-        accepted: context.invocation().accepted_request(),
-    };
     let deadline = context
         .invocation()
         .accepted_request()
@@ -261,9 +257,13 @@ pub(crate) fn read(
             direction,
             at,
         };
-        services
-            .continuation(&request, Some(seal.seal(CURSOR_DOMAIN, &cursor)), deadline)
-            .map_err(|error| PageError::Serialization(error.to_string()))
+        crate::daemon::verbs::read::ready_read(
+            &request,
+            Some(seal.seal(CURSOR_DOMAIN, &cursor)),
+            &context,
+            deadline,
+        )
+        .map_err(|error| PageError::Serialization(error.to_string()))
     };
     let upper = pager.upper_position().copied();
     let document = pager

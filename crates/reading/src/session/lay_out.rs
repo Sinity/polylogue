@@ -5,9 +5,9 @@
 use super::compose::{ComposedSession, Runs};
 use super::entries::{PageEntry, ShownEntries};
 use super::still_wanted;
-use crate::records::SelectedRecord;
 use crate::{Error, ReadRequest, ReadServices};
 use crate::{layout_facts, output};
+use crate::{operation::Context, records::SelectedRecord};
 use polylogue_model::{SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::items::ItemLookup;
@@ -365,6 +365,7 @@ fn card(
     child: &SessionId,
     call: Option<&IndexEntry>,
     view: View,
+    operation: &Context,
 ) -> Result<ReadItem, Error> {
     let reference = format!("session:{child}");
     let open = services.continuation(
@@ -376,6 +377,7 @@ fn card(
             },
         ),
         None,
+        operation,
         command_surface::Deadline::Default,
     )?;
     let kind = if link.kind == "spawn" {
@@ -570,6 +572,7 @@ pub(super) fn lay_out(
 /// What a reading adds around laid-out entries: `continues` lines and
 /// cards from composition, turn dividers, the context meter on model
 /// headers, and for the raw view each record's stored bytes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decorate(
     services: &impl ReadServices,
     reader: &Reader<'_>,
@@ -578,13 +581,14 @@ pub(super) fn decorate(
     page: &[PageEntry],
     laid: &mut [Vec<ReadItem>],
     options: &ReadOptions,
+    operation: &Context,
 ) -> Result<(), Error> {
     let human_prompt = |entry: &IndexEntry| {
         entry.kind == EntryKind::Header
             && entry.written_by == polylogue_model::WrittenBy::Human
             && entry.prompt_kind == Some(polylogue_model::PromptKind::Prose)
     };
-    let mut placed = place_cards(services, reader, composed, shown, page, options)?;
+    let mut placed = place_cards(services, reader, composed, shown, page, options, operation)?;
     for (offset, items) in laid.iter_mut().enumerate() {
         let PageEntry {
             part,
@@ -822,6 +826,7 @@ fn place_cards(
     shown: &ShownEntries,
     page: &[PageEntry],
     options: &ReadOptions,
+    operation: &Context,
 ) -> Result<PlacedCards, Error> {
     let mut placed = PlacedCards::new();
     let (Some(first), Some(last)) = (page.first(), page.last()) else {
@@ -864,6 +869,7 @@ fn place_cards(
             &card_slot.child,
             call.as_ref(),
             options.view,
+            operation,
         )?;
         let held = placed.entry(slot).or_default();
         if page[slot].place() == place {
