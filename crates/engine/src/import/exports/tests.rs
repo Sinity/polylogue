@@ -644,58 +644,30 @@ fn active_chatgpt_branch_follows_the_newest_export_update() {
 #[test]
 fn pending_live_input_commits_before_bulk_array_delivery() {
     let w = ClaudeHome::new();
+    let (mut e, _lock) = crate::import::tests::engine_with_workers(&w, 1 << 20, 1);
+    // The walk will see both inputs. Give the export the later activity
+    // (the fixture clock), so only the new commit can put the append first.
+    e.capture_line(&w, "live", "before", 1);
     let path = w.dir.path().join("conversations.json");
-    fs::write(
-        &path,
-        serde_json::to_vec(&vec![conversation("bulk", 1, &[("b", "bulk")])]).unwrap(),
-    )
-    .unwrap();
-    let live_path = w.dir.path().join("live.jsonl");
-    fs::write(
-        &live_path,
-        polylogue_testkit::claude_user("l", "live", "live"),
-    )
-    .unwrap();
-    // One worker: the order the chains are handed over in is the order
-    // they are parsed in.
-    let (mut e, _lock) = crate::import::tests::engine_with_workers(&w, 8, 1);
+    let bytes = serde_json::to_vec(&[conversation("bulk", 1, &[("b", "bulk")])]).unwrap();
+    let captured = StagedImport::stream(&e.archive, bytes.as_slice()).unwrap();
+    let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
     let mut report = ImportReport::default();
-    let mut plans = Vec::new();
-    for (path, origin, walked) in [(&path, "chatgpt", true), (&live_path, "claude-code", false)] {
-        let captured = StagedImport::stream(&e.archive, fs::File::open(path).unwrap()).unwrap();
-        let mut plan = e
-            .import_pending(
-                path,
-                polylogue_sources::origin::by_name(origin).unwrap(),
-                captured,
-                None,
-                &mut report,
-            )
-            .unwrap()
-            .unwrap();
-        plan.walked = walked;
-        plans.push(plan);
-    }
-    let live_id = plans[1].input.id.clone();
-    let db = rusqlite::Connection::open(w.index_db()).unwrap();
-    db.execute_batch(
-        "CREATE TABLE delivery_order(seq INTEGER PRIMARY KEY,id TEXT);
-        CREATE TRIGGER record_delivery AFTER INSERT ON parse_state BEGIN
-          INSERT INTO delivery_order(id) SELECT id FROM input_key WHERE pk=NEW.input_pk;
-        END;",
-    )
-    .unwrap();
-    let mut pass = Report::default();
-    e.execute(plans, &mut pass).unwrap();
-    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let rows = e
-        .reads
-        .reader()
+    e.import_pending(&path, origin, captured, None, &mut report)
         .unwrap()
-        .query("SELECT id FROM delivery_order ORDER BY seq", &[])
         .unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["id"], live_id);
+    e.catch_up.walk_again();
+    e.capture_line(&w, "live", "after", 2);
+
+    // Both parses are eligible together and fit in one part each. Compare
+    // the commits readers see, independent of when the worker wakes up.
+    e.finish_catch_up(&mut report.work).unwrap();
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+    assert_eq!(w.texts("live"), ["before", "after"]);
+    assert_eq!(texts(&w, "chatgpt:bulk"), ["bulk"]);
+    let live = w.count("SELECT commit_number AS n FROM session WHERE id='claude-code:live'");
+    let bulk = w.count("SELECT commit_number AS n FROM session WHERE id='chatgpt:bulk'");
+    assert!(live < bulk, "live commit {live}, export commit {bulk}");
 }
 
 #[test]

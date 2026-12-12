@@ -11,19 +11,21 @@
 //! parser version and an index being rebuilt differ only in what the
 //! comparison finds.
 //!
-//! Chains read as pending wait in one order, newest activity first, and
-//! one chain of an input is parsed at a time. Catch-up holds only what
+//! Pending chains wait in worker rank order: new commits before the walk,
+//! newest activity first within each. Only one chain of an input is
+//! parsed at a time. Catch-up holds only what
 //! schedules that, all of it rebuildable: the chains read and not yet
 //! handed to a worker, the inputs with a parse in flight or not yet
 //! committed, where the walk stands, and the chains that failed for a
 //! cause other than their bytes, with when they are tried again.
 
 use crate::parse::{End, Outcome, Parsed, Pending};
-use crate::pool::Pool;
+use crate::pool::{Pool, Rank};
 use crate::retry::Retries;
 use crate::run::Phases;
 use crate::{EngineError, Report, parser_versions};
 use polylogue_model::Failure;
+use polylogue_store::archive::writer::Position;
 use polylogue_store::read::OrderKey;
 use polylogue_store::{ReadPool, WriterSender};
 use std::cmp::Reverse;
@@ -38,23 +40,13 @@ const PAGE_INPUTS_PER_WORKER: usize = 4;
 /// waits before it is read again.
 use crate::retry::RETRY_AFTER;
 
-/// Where a pending chain stands among the others: one the archive
-/// committed while catch-up ran before any the walk found (somebody may
-/// wait for it); then its input's activity, newest first and an unknown
-/// time last, then its input, then the input's latest chain before its
-/// older ones.
-type Place = (
-    bool,
-    Reverse<Option<i64>>,
-    Reverse<String>,
-    bool,
-    Reverse<i64>,
-);
+/// Break ties in worker rank by descending input ID, then the current
+/// chain before older ones.
+type Place = (Rank, Reverse<String>, bool, Reverse<i64>);
 
 fn place(chain: &Pending) -> Place {
     (
-        chain.walked,
-        Reverse(chain.active_at),
+        chain.rank(),
         Reverse(chain.input.id.clone()),
         !chain.current,
         Reverse(chain.chain),
@@ -91,8 +83,10 @@ pub(crate) struct CatchUp {
 }
 
 enum Walk {
-    /// Not begun, or asked for again.
-    Wanted,
+    /// Waiting for the index to reach the archive position when the walk was
+    /// requested. Later captures take the commit path even if they reach the
+    /// index before the walk starts.
+    Wanted(Position),
     Reading {
         /// Chains in existence at this inputs commit are the walk's.
         through: u64,
@@ -111,6 +105,7 @@ impl CatchUp {
         read_memory: u64,
         chunk: u64,
     ) -> Result<Self, EngineError> {
+        let through = writer.archive().committed_position();
         Ok(Self {
             reads: Arc::new(writer.read_pool(1, read_memory)?),
             writer,
@@ -120,7 +115,7 @@ impl CatchUp {
             in_flight: HashSet::new(),
             read_after: HashMap::new(),
             uncommitted: HashSet::new(),
-            walk: Walk::Wanted,
+            walk: Walk::Wanted(through),
             looked_through: 0,
             import_assets_pending: false,
             retries: Retries::default(),
@@ -137,7 +132,7 @@ impl CatchUp {
     /// Walks every input again: chain states were changed outside the
     /// loop (`dev reparse`, a test's fixture).
     pub(crate) fn walk_again(&mut self) {
-        self.walk = Walk::Wanted;
+        self.walk = Walk::Wanted(self.writer.archive().committed_position());
     }
 
     /// Judges the chains of `inputs` at the next step, whatever the
@@ -176,7 +171,7 @@ impl CatchUp {
         self.ready.is_empty()
             && self.in_flight.is_empty()
             && self.read_after.is_empty()
-            && (matches!(self.walk, Walk::Wanted)
+            && (matches!(self.walk, Walk::Wanted(_))
                 || self.looked_through >= self.writer.archive().committed_position().inputs)
     }
 
@@ -197,7 +192,7 @@ impl CatchUp {
     /// may still be pending: not looked at yet, read as pending or being
     /// parsed.
     pub(crate) fn behind(&self, inputs: &HashSet<String>, position: u64) -> bool {
-        matches!(self.walk, Walk::Wanted)
+        matches!(self.walk, Walk::Wanted(_))
             || self.looked_through < position
             || inputs
                 .iter()
@@ -291,21 +286,19 @@ impl CatchUp {
         Ok(())
     }
 
-    /// Starts the walk once the index has taken in the archive's commits:
-    /// the order it walks in is the index's.
+    /// Starts the walk once the index has taken in the commits through its
+    /// cutoff: the order it walks in is the index's.
     fn begin_walk(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if !matches!(self.walk, Walk::Wanted) {
+        let Walk::Wanted(through) = self.walk else {
             return Ok(());
-        }
-        let committed = self.writer.archive().committed_position();
-        if !self.writer.followed_position().index_covers(&committed) {
+        };
+        if !self.writer.followed_position().index_covers(&through) {
             return Ok(());
         }
         // Export associations come from stored observations and sidecars:
         // the index has them before it parses a message that names one.
         self.refresh_import_assets(report)?;
-        let reader = self.reads.reader()?;
-        let through = reader.projected_archive_position()?.inputs;
+        let through = through.inputs;
         self.looked_through = self.looked_through.max(through);
         self.walk = Walk::Reading {
             through,
@@ -335,7 +328,7 @@ impl CatchUp {
     /// The inputs the archive committed since the last look, once the
     /// index has taken those commits in.
     fn read_committed(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if matches!(self.walk, Walk::Wanted) {
+        if matches!(self.walk, Walk::Wanted(_)) {
             return Ok(());
         }
         let committed = self.taken_in();
@@ -586,10 +579,7 @@ impl CatchUp {
             }
         }
     }
-
-    /// Queues a chain a test read as pending itself.
-    #[cfg(test)]
-    pub(crate) fn queue(&mut self, chain: Pending) {
-        self.ready.insert(place(&chain), chain);
-    }
 }
+
+#[cfg(test)]
+mod tests;

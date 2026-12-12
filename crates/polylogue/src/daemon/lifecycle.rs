@@ -474,13 +474,18 @@ impl Supervisor {
                     if ready.send(Ok(())).is_err() {
                         return Ok(());
                     }
-                    executor.block_on(supervise(
+                    let result = executor.block_on(supervise(
                         receive,
                         signals,
                         notifications,
                         inputs.watchdog,
                         reported,
-                    ))
+                    ));
+                    // Supervision joins the drain. A cancelled probe or
+                    // headline read cannot send anything after monitor
+                    // returns, and must not hold shutdown on a busy lock.
+                    executor.shutdown_background();
+                    result
                 }
                 Err(error) => {
                     let _ = ready.send(Err(error));
@@ -634,16 +639,19 @@ async fn supervise(
     let result = loop {
         tokio::select! { biased;
             signal = signals.next() => {
-                let signal = signal?;
+                let signal = match signal {
+                    Ok(signal) => signal,
+                    Err(error) => break drained.await.map(|result| result.and(Err(error))),
+                };
                 if first_signal.is_some() { end_at_once(signal, &steps); }
                 first_signal = Some(signal);
             }
-            result = &mut drained => break result.map_err(|_| io::Error::other("daemon shutdown panicked"))?,
+            result = &mut drained => break result,
             _ = steps.changed() => report_stage(notifications.as_ref(), LifecycleStage::Stopping, &mut steps),
             _ = reports.tick() => log_slow_stage(LifecycleStage::Stopping, &steps),
         }
     };
-    result?;
+    result.map_err(|_| io::Error::other("daemon shutdown panicked"))??;
     match stop {
         Stop::Failed(error) => Err(error),
         Stop::Signal(_) | Stop::Listener | Stop::Idle => Ok(()),
@@ -730,52 +738,62 @@ async fn monitor(
             return Stop::Failed(error);
         }
     }
-    // The status line follows the daemon's work while it serves.
-    let mut status = notifications.map(|notifications| {
-        let mut ticker = tokio::time::interval(REPORT_EVERY);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        (notifications, ticker, String::new())
-    });
-    let mut ticker = watchdog.map(|period| {
-        let mut ticker = tokio::time::interval(period / 2);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        (ticker, period / 4)
-    });
+    // Each loop lives until supervision ends. If a status tick could win a
+    // select against one probe, it would discard that probe's answer after
+    // its tick was consumed, leaving a full watchdog period between feeds.
+    tokio::select! { biased;
+        signal = signals.next() => signal.map_or_else(Stop::Failed, Stop::Signal),
+        _ = listener_ended => Stop::Listener,
+        changed = workers.changed() => worker_stop(changed, &mut workers),
+        _ = idle.changed() => Stop::Idle,
+        error = feed_watchdog(notifications, watchdog, &address) => Stop::Failed(error),
+        error = report_serving(notifications, &app.runtime.daemon) => Stop::Failed(error),
+    }
+}
+
+async fn feed_watchdog(
+    notifications: Option<&Notifications>,
+    period: Option<Duration>,
+    address: &crate::client::Address,
+) -> io::Error {
+    let (Some(notifications), Some(period)) = (notifications, period) else {
+        return pending().await;
+    };
+    let mut ticker = tokio::time::interval(period / 2);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let pulse = async {
-            let Some((ticker, budget)) = &mut ticker else {
-                return pending::<bool>().await;
-            };
-            ticker.tick().await;
-            probe(&address, *budget).await
-        };
-        tokio::select! { biased;
-            signal = signals.next() => return signal.map_or_else(Stop::Failed, Stop::Signal),
-            _ = &mut *listener_ended => return Stop::Listener,
-            changed = workers.changed() => return worker_stop(changed, &mut workers),
-            _ = idle.changed() => return Stop::Idle,
-            responsive = pulse => {
-                if responsive && let Some(notifications) = notifications && let Err(error) = notifications.send(b"WATCHDOG=1") { return Stop::Failed(error); }
-            }
-            () = report_serving(&mut status, &app.runtime.daemon) => {}
+        ticker.tick().await;
+        if probe(address, period / 4).await
+            && let Err(error) = notifications.send(b"WATCHDOG=1")
+        {
+            return error;
         }
     }
 }
 
-/// Sends the serving status on each report tick when it changed; pending
-/// forever without a service manager.
+/// Composing the headline takes locks shared with ordinary work. Keep one
+/// report at a time off the supervisor thread, and send only while serving.
 async fn report_serving(
-    status: &mut Option<(&Notifications, tokio::time::Interval, String)>,
-    daemon: &super::service::Daemon,
-) {
-    let Some((notifications, ticker, sent)) = status else {
+    notifications: Option<&Notifications>,
+    daemon: &Arc<super::service::Daemon>,
+) -> io::Error {
+    let Some(notifications) = notifications else {
         return pending().await;
     };
-    ticker.tick().await;
-    let line = serving_status(daemon);
-    if *sent != line {
-        notifications.report(&line);
-        *sent = line;
+    let mut ticker = tokio::time::interval(REPORT_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sent = String::new();
+    loop {
+        ticker.tick().await;
+        let daemon = Arc::clone(daemon);
+        let line = match tokio::task::spawn_blocking(move || serving_status(&daemon)).await {
+            Ok(line) => line,
+            Err(error) => return io::Error::other(format!("serving status: {error}")),
+        };
+        if sent != line {
+            notifications.report(&line);
+            sent = line;
+        }
     }
 }
 
