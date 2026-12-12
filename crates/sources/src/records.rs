@@ -2,9 +2,10 @@
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
-use crate::fields::{Fields, inspect};
+use crate::fields::{Accounting, Fields, inspect_into};
 use polylogue_model::{CountMismatch, Json, RecordCounts, RecordOutcome};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// A parse step's record counts. Parsers supply record outcomes and field
 /// declarations; only the framework can finish and expose the counts.
@@ -16,6 +17,14 @@ pub struct Records {
     line_count_supplied: bool,
     field_checks: u64,
     wire_origin: Option<&'static str>,
+    observations: BTreeMap<Scope, Accounting>,
+}
+
+/// The public part of a wire key common to all paths of a record.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Scope {
+    kind: Cow<'static, str>,
+    table: Option<String>,
 }
 
 impl Records {
@@ -26,8 +35,7 @@ impl Records {
                 ..RecordCounts::default()
             },
             line_count_supplied: true,
-            field_checks: 0,
-            wire_origin: None,
+            ..Self::default()
         }
     }
 
@@ -67,38 +75,25 @@ impl Records {
         unknown: bool,
     ) {
         self.field_checks += 1;
-        let accounting = inspect(value, declared);
-        for path in accounting.unused {
+        let public = declared.kind(kind);
+        let scope = Scope {
+            kind: match self.wire_origin {
+                Some(origin) => Cow::Owned([origin, ":", public].concat()),
+                None => Cow::Borrowed(public),
+            },
+            table: table.map(str::to_owned),
+        };
+        let accounting = self.observations.entry(scope).or_default();
+        inspect_into(value, declared, accounting);
+        for path in accounting.unused.drain(..) {
             self.counts.unread(kind, &path);
         }
-        let public_kind = declared.kind(kind);
-        let public_kind = match self.wire_origin {
-            Some(origin) => Cow::Owned(format!("{origin}:{public_kind}")),
-            None => Cow::Borrowed(public_kind),
-        };
-        // The key is the JSON array `[kind, table?, path]`; its first members
-        // are the same for every shape of this record, so they are written once.
-        let mut prefix = match table {
-            Some(table) => serde_json::to_string(&(public_kind.as_ref(), table)),
-            None => serde_json::to_string(&(public_kind.as_ref(),)),
-        }
-        .expect("string tuple");
-        prefix.pop();
-        prefix.push(',');
-        for (path, mut shape) in accounting.shapes {
-            shape.record_kind = public_kind.to_string();
-            shape.table = table.map(str::to_owned);
-            if unknown && path.is_empty() {
-                shape.unknown_table_count += 1;
-            }
-            let mut key = prefix.clone();
-            key.push_str(&serde_json::to_string(&path).expect("string"));
-            key.push(']');
-            self.counts
-                .wire_shapes
-                .entry(key)
-                .or_default()
-                .merge(&shape);
+        if unknown {
+            accounting
+                .shapes
+                .get_mut("")
+                .expect("root shape")
+                .unknown_table_count += 1;
         }
     }
 
@@ -209,8 +204,20 @@ impl Records {
         );
     }
 
-    pub(crate) fn finish(self) -> Result<RecordCounts, CountMismatch> {
+    pub(crate) fn finish(mut self) -> Result<RecordCounts, CountMismatch> {
         self.counts.check()?;
+        for (Scope { kind, table }, accounting) in self.observations {
+            for (path, mut shape) in accounting.shapes {
+                let key = match &table {
+                    Some(table) => serde_json::to_string(&(&kind, table, path)),
+                    None => serde_json::to_string(&(&kind, path)),
+                }
+                .expect("string tuple");
+                shape.record_kind = kind.to_string();
+                shape.table.clone_from(&table);
+                self.counts.wire_shapes.insert(key, shape);
+            }
+        }
         Ok(self.counts)
     }
 }

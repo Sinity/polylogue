@@ -363,15 +363,6 @@ struct Prompt {
     row: MessageRow,
 }
 
-/// One record, unwrapped from its outer record.
-struct CodexRecord<'a> {
-    /// `session_meta`, `response_item`, `event_msg`, `turn_context`, ...
-    ty: &'a str,
-    payload: &'a Json,
-    at: Option<crate::time::SourceTime>,
-    ordinal: Option<u64>,
-}
-
 const BARE_ITEMS: &[&str] = &[
     "message",
     "reasoning",
@@ -383,34 +374,23 @@ const BARE_ITEMS: &[&str] = &[
     "web_search_call",
 ];
 
-fn unwrap(v: &Json) -> CodexRecord<'_> {
-    let at = v.get("timestamp").and_then(time::rfc3339);
-    let ordinal = v.u64("ordinal");
-    if let Some(payload) = v.get("payload").filter(|p| p.is_object()).or_else(|| {
-        matches!(v.str("type"), Some("retained_context" | "realtime_item")).then_some(v)
-    }) {
-        return CodexRecord {
-            ty: v.str("type").filter(|s| !s.is_empty()).unwrap_or("?"),
-            payload,
-            // Some writers put the time on the item, not the outer record.
-            at: at.or_else(|| payload.get("timestamp").and_then(time::rfc3339)),
-            ordinal,
-        };
+/// Classification also runs for record counts. Leave timestamps and
+/// ordinals to the stateful read.
+fn envelope(v: &Json) -> (&str, &Json) {
+    let ty = v.str("type").filter(|s| !s.is_empty());
+    if let Some(payload) = v.get("payload").filter(|p| p.is_object()) {
+        return (ty.unwrap_or("?"), payload);
     }
-    // Mid-2025 rollouts: a header, then bare items and state markers.
-    let ty = match v.str("type").filter(|s| !s.is_empty()) {
+    let ty = match ty {
+        Some(t @ ("retained_context" | "realtime_item")) => t,
+        // Mid-2025 rollouts: a header, then bare items and state markers.
         Some(t) if BARE_ITEMS.contains(&t) => "response_item",
         Some(_) => "?",
         None if v.get("record_type").is_some() => "state",
         None if v.get("id").is_some() => "older_header",
         None => "?",
     };
-    CodexRecord {
-        ty,
-        payload: v,
-        at,
-        ordinal,
-    }
+    (ty, v)
 }
 
 impl Rollout {
@@ -446,7 +426,6 @@ impl Rollout {
         at: Option<crate::time::SourceTime>,
         out: &mut Output,
     ) -> RecordOutcome {
-        let at = at.or_else(|| p.get("timestamp").and_then(time::rfc3339));
         let Some(thread) = p
             .str("id")
             .filter(|s| !s.is_empty())
@@ -666,11 +645,10 @@ impl Rollout {
         record: Record<'_>,
         item: &Json,
         at: Option<crate::time::SourceTime>,
-        ordinal: Option<u64>,
+        copied: bool,
         out: &mut Output,
     ) -> RecordOutcome {
         let ty = item.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
-        let copied = Self::copied(parser_state, ordinal);
         let session = if copied {
             // A copy with a known parent keeps its contents there. Items
             // without provider IDs use the parent's content names.
@@ -1446,19 +1424,13 @@ impl Parser for Rollout {
     type ParserState = ParserState;
 
     fn kind(&self, v: &Json) -> String {
-        let rec = unwrap(v);
-        match rec.ty {
+        let (ty, p) = envelope(v);
+        match ty {
             "response_item" | "event_msg" => {
-                format!(
-                    "{}/{}",
-                    rec.ty,
-                    rec.payload
-                        .str("type")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("?")
-                )
+                let sub = p.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+                format!("{ty}/{sub}")
             }
-            ty => ty.to_owned(),
+            _ => ty.to_owned(),
         }
     }
 
@@ -1473,51 +1445,51 @@ impl Parser for Rollout {
         if !v.is_object() {
             return RecordOutcome::unreadable("record is not a JSON object");
         }
-        let rec = unwrap(v);
-        let p = rec.payload;
-        parser_state.item_at = if std::ptr::eq(p, v) { "" } else { "/payload" };
-        if rec.ty != "session_meta"
-            && let (Some(until), Some(ordinal)) = (parser_state.copied_until, rec.ordinal)
+        let (ty, p) = envelope(v);
+        let sub = p.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let ordinal = v.u64("ordinal");
+        let wrapped = !std::ptr::eq(p, v);
+        parser_state.item_at = if wrapped { "/payload" } else { "" };
+        if ty != "session_meta"
+            && let (Some(until), Some(ordinal)) = (parser_state.copied_until, ordinal)
             && ordinal >= until.saturating_sub(1)
         {
             parser_state.copied_history_complete = true;
         }
-        if rec.ty == "response_item"
-            && p.str("type").filter(|s| !s.is_empty()) != Some("token_count")
-        {
-            let ty = p.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
-            records.fields(&format!("response_item/{ty}"), p, fields::for_item(ty));
+        if ty == "response_item" && sub != "token_count" {
+            records.fields(&format!("response_item/{sub}"), p, fields::for_item(sub));
         }
-        if rec.ty == "event_msg" && p.str("type").filter(|s| !s.is_empty()) == Some("user_message")
-        {
+        let user_event = ty == "event_msg" && sub == "user_message";
+        if user_event {
             records.fields("event_msg/user_message", p, &fields::USER_MESSAGE);
         }
         parser_state.current = Some((record.offset, record.offset + record.bytes.len() as u64));
         if record.offset == 0 {
             parser_state.usage.start();
         }
-        parser_state.copied_session = Self::copied(parser_state, rec.ordinal)
+        let copied = Self::copied(parser_state, ordinal);
+        parser_state.copied_session = copied
             .then(|| parser_state.copied_from.as_deref().and_then(session_id))
             .flatten();
-        let token_observation =
-            rec.ty == "event_msg" && p.str("type").filter(|s| !s.is_empty()) == Some("token_count");
-        if Self::copied(parser_state, rec.ordinal)
-            && rec.ty != "response_item"
-            && !token_observation
-        {
+        let token_observation = ty == "event_msg" && sub == "token_count";
+        if copied && ty != "response_item" && !token_observation {
             return RecordOutcome::skipped("copied from the parent thread, which stores it");
         }
+        // Some writers put the time on the item, not the outer record.
+        let at = v.get("timestamp").and_then(time::rfc3339).or_else(|| {
+            wrapped
+                .then_some(p)
+                .and_then(|p| p.get("timestamp"))
+                .and_then(time::rfc3339)
+        });
         let prev = parser_state.prompt.take();
-        if rec.ty == "response_item"
-            && p.str("type").filter(|s| !s.is_empty()) == Some("token_count")
-        {
-            return self.event_by_time(parser_state, p, "token_count_item", rec.at, out);
+        if ty == "response_item" && sub == "token_count" {
+            return self.event_by_time(parser_state, p, "token_count_item", at, out);
         }
-        let event_item = (rec.ty == "event_msg" && p.str("type") == Some("user_message"))
-            .then(|| user_event_item(p));
+        let event_item = user_event.then(|| user_event_item(p));
         if let Some(item) = event_item
             .as_ref()
-            .or_else(|| (rec.ty == "response_item").then_some(p))
+            .or_else(|| (ty == "response_item").then_some(p))
             && let Some((content, text)) = user_content(item)
         {
             let from_event = event_item.is_some();
@@ -1530,7 +1502,7 @@ impl Parser for Rollout {
                     out,
                 );
             }
-            let d = self.response_item(parser_state, record, item, rec.at, rec.ordinal, out);
+            let d = self.response_item(parser_state, record, item, at, copied, out);
             if d == RecordOutcome::Used {
                 parser_state.prompt = Some(Prompt {
                     text,
@@ -1540,15 +1512,13 @@ impl Parser for Rollout {
             }
             return d;
         }
-        match rec.ty {
-            "session_meta" | "older_header" => self.session_meta(parser_state, p, rec.at, out),
+        match ty {
+            "session_meta" | "older_header" => self.session_meta(parser_state, p, at, out),
             "state" => {
                 RecordOutcome::skipped("turn-state marker of 2025 rollouts; holds no content")
             }
-            "response_item" => {
-                self.response_item(parser_state, record, p, rec.at, rec.ordinal, out)
-            }
-            "event_msg" => self.event_msg(parser_state, record, p, rec.at, out, records),
+            "response_item" => self.response_item(parser_state, record, p, at, copied, out),
+            "event_msg" => self.event_msg(parser_state, record, p, at, out, records),
             "retained_context" | "realtime_item" => {
                 let kind = v
                     .get("payload")
@@ -1556,7 +1526,7 @@ impl Parser for Rollout {
                     .filter(|kind| !kind.is_empty())
                     .unwrap_or("missing");
                 if !matches!(
-                    (rec.ty, kind),
+                    (ty, kind),
                     ("retained_context", "verified_answer")
                         | (
                             "realtime_item",
@@ -1564,8 +1534,7 @@ impl Parser for Rollout {
                         )
                 ) {
                     return RecordOutcome::skipped(format!(
-                        "{} payload type {kind} has no reader",
-                        rec.ty
+                        "{ty} payload type {kind} has no reader"
                     ));
                 }
                 let after = (kind == "verified_answer")
@@ -1575,7 +1544,7 @@ impl Parser for Rollout {
                             .and_then(|call| call.message.clone())
                     })
                     .flatten();
-                let outcome = self.event_by_time(parser_state, p, kind, rec.at, out);
+                let outcome = self.event_by_time(parser_state, p, kind, at, out);
                 if outcome == RecordOutcome::Used {
                     out.events.last_mut().expect("new event").event.after = after;
                 }
@@ -1603,10 +1572,10 @@ impl Parser for Rollout {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
                 }
-                self.event(parser_state, p, "turn_context", rec.at, out)
+                self.event(parser_state, p, "turn_context", at, out)
             }
             "token_usage_record" => {
-                self.event_by_time(parser_state, p, "token_usage_record", rec.at, out)
+                self.event_by_time(parser_state, p, "token_usage_record", at, out)
             }
             "compacted" => {
                 records.fields("compacted", p, &fields::COMPACTED);
@@ -1628,7 +1597,7 @@ impl Parser for Rollout {
                         out.links.push(relation);
                     }
                 }
-                let outcome = self.event(parser_state, &Json::Null, "compaction", rec.at, out);
+                let outcome = self.event(parser_state, &Json::Null, "compaction", at, out);
                 let mut boundary = polylogue_model::CompactionBoundary {
                     kept: p
                         .array("replacement_history")
@@ -1645,7 +1614,7 @@ impl Parser for Rollout {
                 };
                 if let Some(summary) = p.str("message").filter(|s| !s.is_empty()) {
                     let item = serde_json::json!({"type":"compaction_summary", "message":summary});
-                    if self.response_item(parser_state, record, &item, rec.at, None, out)
+                    if self.response_item(parser_state, record, &item, at, false, out)
                         == RecordOutcome::Used
                     {
                         boundary.summary = parser_state.last.clone();
@@ -1668,7 +1637,7 @@ impl Parser for Rollout {
                 outcome
             }
             "world_state" | "inter_agent_communication_metadata" => {
-                self.event(parser_state, p, rec.ty, rec.at, out)
+                self.event(parser_state, p, ty, at, out)
             }
             _ => RecordOutcome::skipped("unrecognized record type"),
         }

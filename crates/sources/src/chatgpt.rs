@@ -164,7 +164,7 @@ impl crate::export::ExportParser for Export {
     ) -> Result<(), String> {
         let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let value = &value;
-        conversation_with_sessions(value, sink, first_sessions)
+        conversation_with_sessions(value, sink, Some(first_sessions))
     }
 }
 
@@ -279,18 +279,16 @@ static CONVERSATION_FIELDS: Fields = Fields::new(
 /// One conversation object: its session, messages and events. Shared by
 /// the export and by browser captures of the same conversation, so both
 /// arrivals produce the same IDs and unite.
-pub(crate) fn conversation(
-    conv: &Json,
-    sink: &mut Sink<'_>,
-    first_sessions: &mut crate::export::MemoryState,
-) {
-    conversation_with_sessions(conv, sink, first_sessions).expect("in-memory session state");
+pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
+    // A browser frame contains one conversation. Only a package can
+    // provide evidence of a copy from a different session.
+    conversation_with_sessions(conv, sink, None).expect("no export state in a capture");
 }
 
 fn conversation_with_sessions(
     conv: &Json,
     sink: &mut Sink<'_>,
-    first_sessions: &mut dyn crate::export::ExportState,
+    mut first_sessions: Option<&mut dyn crate::export::ExportState>,
 ) -> Result<(), String> {
     let Some(obj) = conv.as_object() else {
         sink.records
@@ -371,15 +369,9 @@ fn conversation_with_sessions(
         &CONVERSATION_FIELDS,
     );
     let tree = Tree::new(mapping);
-    let places = tree.places();
-    let default_model = conv
-        .str("default_model_slug")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let mut rows: Vec<(i128, usize, Message)> = Vec::new();
-    let mut nodes: Vec<(&String, &Json)> = mapping.iter().collect();
-    nodes.sort_by_key(|(id, _)| places.get(id.as_str()).copied());
-    for (index, (node_id, node)) in nodes.into_iter().enumerate() {
+    let default_model = conv.str("default_model_slug").filter(|s| !s.is_empty());
+    let mut rows = Vec::new();
+    for (index, (node_id, node)) in tree.walk().into_iter().enumerate() {
         sink.records.fields(
             "node",
             &crate::fields::header(node, &["message"]),
@@ -388,16 +380,12 @@ fn conversation_with_sessions(
         let Some(msg) = node.get("message").filter(|m| !m.is_null()) else {
             continue; // The root and other empty nodes hold no record.
         };
-        let kind = msg
-            .pointer("/content/content_type")
-            .and_then(Json::as_str)
-            .unwrap_or("?")
-            .to_owned();
-        sink.records.fields(&kind, msg, &MESSAGE_FIELDS);
-        let m = match message(&sid, node_id, msg, &tree, default_model.as_deref()) {
+        let kind = message_kind(msg);
+        sink.records.fields(kind, msg, &MESSAGE_FIELDS);
+        let m = match message(&sid, node_id, msg, &tree, default_model) {
             Ok(m) => m,
             Err(outcome) => {
-                sink.records.record(&kind, &outcome);
+                sink.records.record(kind, &outcome);
                 continue;
             }
         };
@@ -414,7 +402,7 @@ fn conversation_with_sessions(
                 });
             }
             sink.records.record(
-                &kind,
+                kind,
                 &RecordOutcome::skipped("a hidden copy of the end of the answer before it"),
             );
             continue;
@@ -423,7 +411,7 @@ fn conversation_with_sessions(
         // orders a message where it is stored.
         let time = m.at.map_or(i128::MIN, |time| time.unix_ns());
         rows.push((time, index, m));
-        sink.records.record(&kind, &RecordOutcome::Used);
+        sink.records.record(kind, &RecordOutcome::Used);
     }
     // A message without a time keeps its place in the tree among its
     // neighbours: it takes the time of the message before it.
@@ -440,31 +428,31 @@ fn conversation_with_sessions(
     // statement. A copied node still has its own bytes and parent in this graph.
     let mut branch = None;
     for (position, (_, _, message)) in rows.into_iter().enumerate() {
-        let native = message.id.native().as_str().to_owned();
-        match first_sessions.claim_native_id(&native, &sid)? {
-            Some(first_session) if first_session != sid => {
-                if !sink
-                    .out
-                    .prefix_copies
-                    .iter()
-                    .any(|copy| copy.parent == first_session && copy.child == sid)
-                {
-                    sink.out.prefix_copies.push(polylogue_model::PrefixCopy {
-                        parent: first_session.clone(),
-                        child: sid.clone(),
-                        explicit_members: true,
-                    });
-                }
-                sink.out.prefix_members.push(polylogue_model::PrefixMember {
+        if let Some(state) = first_sessions.as_deref_mut()
+            && let Some(first_session) =
+                state.claim_native_id(message.id.native().as_str(), &sid)?
+            && first_session != sid
+        {
+            if !sink
+                .out
+                .prefix_copies
+                .iter()
+                .any(|copy| copy.parent == first_session && copy.child == sid)
+            {
+                sink.out.prefix_copies.push(polylogue_model::PrefixCopy {
                     parent: first_session.clone(),
                     child: sid.clone(),
-                    message: message.id.clone(),
-                    source: None,
-                    position: [0, position as u64],
+                    explicit_members: true,
                 });
-                branch = Some((first_session, message.id.clone()));
             }
-            _ => {}
+            sink.out.prefix_members.push(polylogue_model::PrefixMember {
+                parent: first_session.clone(),
+                child: sid.clone(),
+                message: message.id.clone(),
+                source: None,
+                position: [0, position as u64],
+            });
+            branch = Some((first_session, message.id.clone()));
         }
         sink.push_message(polylogue_model::IdKind::Native, message);
     }
@@ -552,41 +540,41 @@ impl<'a> Tree<'a> {
         self.nodes.get(node)?.str("parent")
     }
 
-    /// Each node's place in a walk from the roots through every node's
-    /// `children`, in their listed order: the tree's own order, which no
-    /// JSON object's key order changes. Roots, and nodes no walk reaches,
-    /// follow by ID.
-    fn places(&self) -> HashMap<&'a str, usize> {
-        let mut ids: Vec<&'a str> = self.nodes.keys().map(String::as_str).collect();
-        ids.sort_unstable();
-        let mut place = HashMap::new();
-        for root in ids
+    /// Follow each root's children in their listed order. Roots, and
+    /// nodes no walk reaches, follow by ID regardless of JSON key order.
+    fn walk(&self) -> Vec<(&'a str, &'a Json)> {
+        let mut nodes: Vec<_> = self
+            .nodes
             .iter()
-            .copied()
-            .filter(|n| self.parent(n).is_none_or(|p| !self.nodes.contains_key(p)))
-        {
-            let mut stack = vec![root];
-            while let Some(n) = stack.pop() {
-                if place.contains_key(n) {
+            .map(|(key, node)| (key.as_str(), node))
+            .collect();
+        nodes.sort_unstable_by_key(|&(key, _)| key);
+        let mut seen = HashSet::with_capacity(nodes.len());
+        let mut ordered = Vec::with_capacity(nodes.len());
+        let mut stack = Vec::new();
+        for &(key, root) in &nodes {
+            if root
+                .str("parent")
+                .is_some_and(|p| self.nodes.contains_key(p))
+            {
+                continue;
+            }
+            stack.push((key, root));
+            while let Some((key, node)) = stack.pop() {
+                if !seen.insert(key) {
                     continue;
                 }
-                place.insert(n, place.len());
-                if let Some(children) = self.nodes.get(n).and_then(|v| v.array("children")) {
-                    stack.extend(
-                        children
-                            .iter()
-                            .rev()
-                            .filter_map(Json::as_str)
-                            .filter(|c| self.nodes.contains_key(*c)),
-                    );
+                ordered.push((key, node));
+                if let Some(children) = node.array("children") {
+                    stack.extend(children.iter().rev().filter_map(|child| {
+                        let key = child.as_str()?;
+                        Some((key, self.nodes.get(key)?))
+                    }));
                 }
             }
         }
-        for n in ids {
-            let next = place.len();
-            place.entry(n).or_insert(next);
-        }
-        place
+        ordered.extend(nodes.into_iter().filter(|(key, _)| !seen.contains(key)));
+        ordered
     }
 
     /// The same name for a node's message and every link to it.
@@ -601,8 +589,9 @@ impl<'a> Tree<'a> {
     fn author_role(&self, node: &str) -> Option<&'a str> {
         self.nodes
             .get(node)?
-            .pointer("/message/author/role")?
-            .as_str()
+            .get("message")?
+            .get("author")?
+            .str("role")
     }
 
     /// The answer a node repeats the end of, when it is a copy ChatGPT writes
@@ -618,18 +607,20 @@ impl<'a> Tree<'a> {
     fn streamed_tail_of(&self, node: &str, copy: &Json, blocks: &[Block]) -> Option<&str> {
         let message = |n: &str| self.nodes.get(n)?.get("message").filter(|m| !m.is_null());
         fn exchange_of(m: &Json) -> Option<&str> {
-            m.pointer("/metadata/turn_exchange_id")
-                .and_then(Json::as_str)
+            m.get("metadata")?
+                .str("turn_exchange_id")
                 .filter(|s| !s.is_empty())
         }
         let hidden = |m: &Json| {
-            m.pointer("/metadata/is_visually_hidden_from_conversation") == Some(&Json::Bool(true))
+            m.get("metadata")
+                .and_then(|meta| meta.bool("is_visually_hidden_from_conversation"))
+                == Some(true)
         };
         let final_answer = |m: &Json| {
-            m.pointer("/author/role").and_then(Json::as_str) == Some("assistant")
+            m.get("author").and_then(|author| author.str("role")) == Some("assistant")
                 && m.str("channel") == Some("final")
                 && matches!(m.str("recipient"), None | Some("" | "all"))
-                && m.pointer("/content/content_type").and_then(Json::as_str) == Some("text")
+                && message_kind(m) == "text"
         };
         if !final_answer(copy) || !hidden(copy) {
             return None;
@@ -669,11 +660,11 @@ impl<'a> Tree<'a> {
         let mut seen = HashSet::new();
         let mut at = Some(node);
         while let Some(n) = at {
-            if !seen.insert(n) {
-                return None;
-            }
             if let Some(id) = self.message_native(n) {
                 return Some(id);
+            }
+            if !seen.insert(n) {
+                return None;
             }
             at = self.parent(n);
         }
@@ -692,18 +683,24 @@ impl<'a> Tree<'a> {
         let mut seen = HashSet::new();
         let mut at = self.parent(node);
         while let Some(n) = at {
-            if !seen.insert(n) {
-                return None;
-            }
             if self.author_role(n) != Some("tool")
                 && let Some(name) = self.message_native(n)
             {
                 return Some(name);
             }
+            if !seen.insert(n) {
+                return None;
+            }
             at = self.parent(n);
         }
         None
     }
+}
+
+fn message_kind(msg: &Json) -> &str {
+    msg.get("content")
+        .and_then(|content| content.str("content_type"))
+        .unwrap_or("?")
 }
 
 fn message(
@@ -718,8 +715,8 @@ fn message(
         .filter(|c| c.is_object())
         .ok_or_else(|| RecordOutcome::unreadable("no content object"))?;
     let role_name = msg
-        .pointer("/author/role")
-        .and_then(Json::as_str)
+        .get("author")
+        .and_then(|author| author.str("role"))
         .ok_or_else(|| RecordOutcome::unreadable("no author role"))?;
     let native = tree
         .message_native(node_id)
@@ -842,8 +839,8 @@ fn message(
             blocks,
             usage: Default::default(),
             stop_reason: meta
-                .pointer("/finish_details/type")
-                .and_then(Json::as_str)
+                .get("finish_details")
+                .and_then(|details| details.str("type"))
                 .map(str::to_owned),
             reported_cost_usd: None,
             duration_ms: meta
@@ -854,7 +851,7 @@ fn message(
                 // u64::MAX rounds to 2^64 as f64, so that boundary is exclusive.
                 .filter(|ms| ms.is_finite() && *ms < u64::MAX as f64)
                 .map(|ms| ms as u64),
-            attrs: message_attrs(msg),
+            attrs: crate::fields::attributes(msg, &MESSAGE_FIELDS),
             production: production(meta),
         }
     })
@@ -928,18 +925,6 @@ fn web_result(kind: &str, content: &Json) -> Option<Json> {
         }
     }
     Some(Json::Object(data))
-}
-
-/// Provider metadata keeps the original nested references, groups and canvas
-/// data, including fields added by the provider after this parser was written.
-fn message_attrs(msg: &Json) -> serde_json::Map<String, Json> {
-    let mut attrs = crate::fields::attributes(msg, &MESSAGE_FIELDS);
-    for key in ["metadata", "channel", "weight"] {
-        if let Some(value) = msg.get(key) {
-            attrs.insert(key.into(), value.clone());
-        }
-    }
-    attrs
 }
 
 /// The request settings ChatGPT recorded beside a response.

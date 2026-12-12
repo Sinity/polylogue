@@ -317,7 +317,7 @@ impl DocumentParser for Capture {
                 }
             }
             (Some(NativeShape::ChatGpt), Some(raw)) => {
-                crate::chatgpt::conversation(raw, &mut sink, &mut Default::default());
+                crate::chatgpt::conversation(raw, &mut sink);
             }
             (Some(NativeShape::ClaudeAi), Some(raw)) => {
                 crate::claude_ai::conversation(raw, &mut sink);

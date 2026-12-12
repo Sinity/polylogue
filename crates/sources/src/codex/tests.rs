@@ -1597,3 +1597,34 @@ fn a_message_with_an_unknown_role_is_an_unreadable_record() {
         ])
     );
 }
+
+#[test]
+fn shared_item_bytes_take_their_time_and_span_from_each_envelope() {
+    let inner = "2026-03-01T09:00:00.123456Z";
+    let outer = "2026-03-01T10:00:00Z";
+    let item = json!({"type":"reasoning","timestamp":inner,"encrypted_content":"opaque"});
+    let input = jsonl(&[
+        json!({"type":"response_item","timestamp":outer,"payload":item}),
+        json!({"type":"response_item","timestamp":"invalid","payload":item}),
+        item,
+    ]);
+    let step = run(&rollout(), &mut ParserState::default(), &input, 0).unwrap();
+    assert_eq!(step.counts.used["response_item/reasoning"], 3);
+    let rows = step.output.messages;
+    assert_eq!(rows.len(), 3);
+    for (row, time) in rows.iter().zip([outer, inner, inner]) {
+        assert_eq!(
+            row.message.at,
+            polylogue_model::Timestamp::parse_rfc3339(time)
+        );
+        let field = &row.attributes.stored_fields[0];
+        assert_eq!((field.start, field.end), (row.offset, row.end));
+        let bytes = &input[field.start as usize..field.end as usize];
+        let record: Json = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(record.pointer(&field.pointer), Some(&json!("opaque")));
+    }
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].end + 1 == pair[1].offset)
+    );
+}
