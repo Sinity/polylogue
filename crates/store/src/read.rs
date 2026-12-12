@@ -67,8 +67,8 @@ pub use status_totals::{OriginSessions, SideFiles};
 mod source_observation;
 use order::RecordOrder;
 
-pub(crate) use parents::compare_session_messages;
 pub use parents::{MessagePosition, MessageSelection, ParentIssue, Parents};
+pub(crate) use parents::{compare_session_messages, composed_keys};
 
 /// Where a visit starts and which way it walks.
 /// First, At and After walk forward; Before and Last walk backward.
@@ -85,36 +85,12 @@ pub struct MessageParse {
     pub blocks: ShownBlocks,
     pub committed: Option<u64>,
     pub ordinal: u64,
+    /// Membership in the selected history is independent of the session
+    /// named by the content statement.
+    pub inherited: bool,
     /// Whether the message is on its session's active path; unknown when
     /// the session marks no active leaf.
     pub on_active_path: Option<bool>,
-}
-
-/// Where a shown message sits, and the version its commit is read for.
-struct MessageArrival {
-    order: Option<i64>,
-    /// The message's ID and shown version, when it has one.
-    version: Option<(String, Vec<u8>)>,
-    on_active_path: Option<bool>,
-}
-
-impl MessageArrival {
-    /// The commit, the snapshot ordinal and the active-path state.
-    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64, Option<bool>)> {
-        let order =
-            order::checked(self.order.ok_or_else(|| {
-                StoreError::stored(0, "message snapshot ordinal was not selected")
-            })?)?;
-        let on_active_path = self.on_active_path;
-        Ok((self.resolve(conn)?, order, on_active_path))
-    }
-
-    fn resolve(self, conn: &Connection) -> Result<Option<u64>> {
-        let Some((id, hash)) = self.version else {
-            return Ok(None);
-        };
-        version_commit(conn, &id, &hash)
-    }
 }
 
 row! {
@@ -189,10 +165,23 @@ row! {
 row! {
     /// A shown message's version.
     struct MessageCommit {
+        stated_id: String,
         version_hash: Vec<u8>,
     }
     statements {
-        const OF_MESSAGE = "SELECT m.version_hash FROM message m WHERE m.id=?1 AND m.version_hash IS NOT NULL";
+        const OF_MESSAGE = "SELECT coalesce(m.stated_id,m.id) AS stated_id, m.version_hash FROM message m WHERE m.id=?1 AND m.version_hash IS NOT NULL";
+    }
+}
+
+row! {
+    /// The composed fields shown on a transcript header for a source record.
+    struct ShownHeader {
+        at_time: Json<(Option<polylogue_model::Timestamp>, polylogue_model::TimeAccuracy)>,
+        model: Option<String>,
+    }
+    statements {
+        const OF_VERSION = "SELECT at_time, model FROM message
+            WHERE (id=?1 OR stated_id=?1) AND version_hash=?2";
     }
 }
 
@@ -216,7 +205,7 @@ macro_rules! message_columns {
             m.cache_write_1h_tokens, m.speed, m.version_hash, m.original_blocks,
             CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
             CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
-            m.on_active_path,
+            m.on_active_path, m.content_group, m.content_start, m.content_length,
             "
     };
 }
@@ -247,6 +236,9 @@ row! {
         source_input: Option<String>,
         source_chain: Option<i64>,
         on_active_path: Option<bool>,
+        content_group: i64,
+        content_start: i64,
+        content_length: i64,
         record_order: Option<i64>,
     }
     statements {
@@ -268,15 +260,6 @@ row! {
     }
 }
 
-/// Stored item kinds read by capture diagnostics. Writer invalidation uses
-/// the same predicate, including newly stored zero-count rows.
-macro_rules! capture_count_item {
-    () => {
-        "(item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*')"
-    };
-}
-pub(crate) use capture_count_item;
-
 row! {
     /// A count kept under a name.
     struct NamedCount {
@@ -284,11 +267,10 @@ row! {
         n: u64,
     }
     statements {
-        const CAPTURE = concat!(
-            "SELECT item AS name, sum(count) AS n FROM parse_unused WHERE ",
-            capture_count_item!(),
-            " GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item"
-        );
+        const FIELDS = "SELECT item AS name, count AS n FROM capture_total
+            WHERE is_field = 1 ORDER BY count DESC, item LIMIT 20";
+        const FAULTS = "SELECT item AS name, count AS n FROM capture_total
+            WHERE is_field = 0 ORDER BY count DESC, item";
     }
 }
 
@@ -312,14 +294,12 @@ row! {
 /// never wait behind a full pool.
 pub struct ReadPool {
     archive: Archive,
+    local_observer: bool,
     state: Arc<Mutex<PoolState>>,
     available: Arc<Condvar>,
     max_readers: usize,
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
-    /// Capture counts change only when a chain is parsed: held with the
-    /// parsing position they were read at.
-    capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
     input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
@@ -495,13 +475,11 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     Ok((found.min(bound), found > bound))
 }
 
-/// The parse transaction that last changed stored rows read by capture diagnostics.
-pub(crate) const CAPTURE_COUNTS_POSITION: &str = "capture_counts_position";
 /// Changes in the transaction that inserts or reclassifies side files.
 pub(crate) const SIDE_FILES_POSITION: &str = "side_files_position";
 
 /// The capture counts as status shows them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CaptureCounts {
     top: Vec<(String, u64)>,
     fields: u64,
@@ -606,7 +584,28 @@ impl ReadPool {
     /// so mapped pages cannot multiply outside that allocation.
     /// This is not a process RSS limit: result values and SQLite work space vary.
     pub fn with_budget(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
-        Self::with_files(archive, None, max_readers, memory_bytes)
+        Self::with_files(archive, None, max_readers, memory_bytes, false)
+    }
+
+    /// Local operator observation of the installed index. It uses disk
+    /// publication fences and cannot issue an owner-bound write.
+    pub fn observe(paths: &crate::paths::HomePaths) -> Result<Self> {
+        Self::observe_with_budget(
+            paths,
+            4,
+            128 << 20,
+            polylogue_model::Catalog::builtin_shared(),
+        )
+    }
+
+    pub fn observe_with_budget(
+        paths: &crate::paths::HomePaths,
+        max_readers: usize,
+        memory_bytes: u64,
+        catalog: Arc<polylogue_model::Catalog>,
+    ) -> Result<Self> {
+        let local = Archive::with_catalog(paths.clone(), catalog);
+        Self::with_files(&local, None, max_readers, memory_bytes, true)
     }
 
     pub(crate) fn for_index(
@@ -615,7 +614,7 @@ impl ReadPool {
         max_readers: usize,
         memory_bytes: u64,
     ) -> Result<Self> {
-        Self::with_files(archive, Some(files), max_readers, memory_bytes)
+        Self::with_files(archive, Some(files), max_readers, memory_bytes, false)
     }
 
     fn with_files(
@@ -623,6 +622,7 @@ impl ReadPool {
         index_files: Option<Arc<IndexFiles>>,
         max_readers: usize,
         memory_bytes: u64,
+        local_observer: bool,
     ) -> Result<Self> {
         let divisor = u64::try_from(max_readers)
             .ok()
@@ -644,15 +644,15 @@ impl ReadPool {
             let (state, available) = (Arc::clone(&state), Arc::clone(&available));
             Arc::new(move || wake_all(&state, &available))
         };
-        archive.read_scope.on_reset(&scope_wake);
+        archive.state.scope.on_reset(&scope_wake);
         Ok(Self {
             archive: archive.clone(),
+            local_observer,
             state,
             available,
             max_readers,
             cache_kib,
             counts: Mutex::default(),
-            capture_counts: Default::default(),
             side_files: Default::default(),
             input_totals: Default::default(),
             session_counts: Default::default(),
@@ -751,7 +751,11 @@ impl ReadPool {
 
     /// Pins the commit scope without acquiring a SQL reader.
     pub fn scope_token(&self) -> Result<scope::ReadScopeToken> {
-        self.archive.read_scope.token()
+        // Releasing the owner stops reads, then invalidates every delivery
+        // token. A new read must see the stop even if it raced that reset.
+        let scope = self.archive.scope_token();
+        self.archive.stop().check()?;
+        scope
     }
 
     /// A request's reader: waits for a connection of its lane until the
@@ -820,7 +824,7 @@ impl ReadPool {
         reuse_idle: bool,
         connect: impl FnOnce(&Path) -> Result<Connection>,
     ) -> Result<Reader<'_>> {
-        let scope = self.archive.read_scope.token()?;
+        let scope = self.scope_token()?;
         if let Some(limit) = &limit {
             limit.bind_scope(scope.clone())?;
         }
@@ -1037,6 +1041,7 @@ impl rusqlite::ToSql for SqlValue {
 }
 
 struct MessageContent<'a> {
+    /// A portable source record carries its order. A composed visit skips both.
     order: RecordOrder,
     structured: bool,
     visibility: Option<&'a parents::Visibility>,
@@ -1101,6 +1106,11 @@ impl Reader<'_> {
 
     /// An embedding build uses the same connection and cache share.
     pub fn vectors_writer(&self) -> Result<std::cell::RefMut<'_, crate::vectors::Vectors>> {
+        if self.pool.local_observer {
+            return Err(StoreError::invalid(
+                "a local observation cannot write vectors",
+            ));
+        }
         self.vectors_access(true)
     }
 
@@ -1487,7 +1497,9 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    /// The shown reading and its original block positions in this snapshot.
+    /// The content statement and its original block positions in this snapshot.
+    /// Its header belongs to the source version, even when the session shows
+    /// fields supplied by another statement.
     pub fn message_with_block_selection(
         &self,
         id: &MessageId,
@@ -1524,6 +1536,28 @@ impl Reader<'_> {
         Ok(Some((message, selection)))
     }
 
+    /// Display time and model for the selected source version. A different
+    /// version under the same name cannot supply its presentation.
+    pub fn message_header(
+        &self,
+        id: &MessageId,
+        version: polylogue_model::BlobHash,
+    ) -> Result<Option<(polylogue_model::read::TimeValue, Option<String>)>> {
+        Ok(self
+            .conn()?
+            .maybe(
+                &ShownHeader::OF_VERSION,
+                params![id.to_string(), version.0.as_slice()],
+            )?
+            .map(|header| {
+                let Json((at, evidence)) = header.at_time;
+                (
+                    polylogue_model::read::TimeValue { at, evidence },
+                    header.model,
+                )
+            }))
+    }
+
     /// Commit of the shown stored rows, including all contributing sparse
     /// parses. A parse of a source file uses its source extent commit; an
     /// older record without one stays unknown.
@@ -1531,12 +1565,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
         match conn.maybe(&MessageCommit::OF_MESSAGE, [id.to_string()])? {
-            Some(commit) => MessageArrival {
-                order: None,
-                version: Some((id.to_string(), commit.version_hash)),
-                on_active_path: None,
-            }
-            .resolve(conn),
+            Some(commit) => version_commit(conn, &commit.stated_id, &commit.version_hash),
             None => Ok(None),
         }
     }
@@ -1574,14 +1603,6 @@ impl Reader<'_> {
         parents::own_keys(self.conn()?, session)
     }
 
-    /// A message's blocks; without `structured`, tool results lack their
-    /// structured data (`block.data`), which is then neither read nor decoded.
-    fn message_blocks(&self, message: MessagePk, structured: bool) -> Result<Vec<Block>> {
-        let conn = self.conn()?;
-        let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-        crate::ordered_blocks::message(conn, message.0, structured, &mut reader)
-    }
-
     fn resident_groups(&self) -> &Arc<crate::content::ResidentGroups> {
         &self
             .started
@@ -1602,12 +1623,7 @@ impl Reader<'_> {
         from: Option<MessagePk>,
         content: MessageContent<'_>,
         mut keep: impl FnMut(MessagePk) -> bool,
-        visit: &mut impl FnMut(
-            MessagePk,
-            Message,
-            Option<ShownBlocks>,
-            MessageArrival,
-        ) -> std::ops::ControlFlow<()>,
+        visit: &mut impl FnMut(MessagePk, Message, Option<MessageParse>) -> std::ops::ControlFlow<()>,
     ) -> Result<std::ops::ControlFlow<()>> {
         use rusqlite::types::Value;
         let start = match from {
@@ -1660,14 +1676,6 @@ impl Reader<'_> {
             if !keep(pk) {
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
-            let named = row.id.to_string();
-            let unreadable =
-                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
-            let attrs: Option<serde_json::Value> = row
-                .attrs_json
-                .map(|attrs| serde_json::from_str(&attrs))
-                .transpose()
-                .map_err(|_| unreadable("unparseable attributes"))?;
             let (role, kind) = (row.role, row.prompt_kind);
             let visible = match content.visibility {
                 None => true,
@@ -1684,8 +1692,9 @@ impl Reader<'_> {
                     )?
                     .unwrap_or(false),
             };
+            let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
             let mut blocks = if visible {
-                self.message_blocks(pk, content.structured)?
+                crate::ordered_blocks::message(self.conn()?, pk.0, content.structured, &mut reader)?
             } else {
                 Vec::new()
             };
@@ -1696,6 +1705,45 @@ impl Reader<'_> {
             {
                 self.resolve_stored_blocks(input, chain, &mut blocks)?;
             }
+            // Sourced visits emit portable records. The content version
+            // identifies its own header, even when placement or fields differ.
+            if let Some(ordinal) = record_order {
+                let bytes = reader.bytes(self.conn()?, crate::content::ContentRange {
+                    group: row.content_group,
+                    start: row.content_start,
+                    length: row.content_length,
+                })?;
+                let (mut original, _) = crate::encoding::read_message_fields(bytes)?;
+                let hash = row.version_hash.ok_or_else(|| StoreError::stored_data("the message has no source parse"))?;
+                let stored = match (visible, &row.original_blocks) {
+                    (true, _) => blocks.len(),
+                    (false, Some(_)) => 0,
+                    (false, None) => self.conn()?.query_row(
+                        "SELECT count(*) FROM block WHERE message_pk=?1",
+                        [pk],
+                        |row| row.get(0),
+                    )?,
+                };
+                original.blocks = blocks;
+                let parse = MessageParse {
+                    blocks: crate::ordered_blocks::selection(
+                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
+                    )?,
+                    committed: version_commit(self.conn()?, &original.id.to_string(), &hash)?,
+                    ordinal: order::checked(ordinal)?,
+                    on_active_path: row.on_active_path,
+                    inherited: false,
+                };
+                return Ok(visit(pk, original, Some(parse)));
+            }
+            let named = row.id.to_string();
+            let unreadable =
+                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
+            let attrs: Option<serde_json::Value> = row
+                .attrs_json
+                .map(|attrs| serde_json::from_str(&attrs))
+                .transpose()
+                .map_err(|_| unreadable("unparseable attributes"))?;
             let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
@@ -1739,57 +1787,29 @@ impl Reader<'_> {
                     .map_err(|_| unreadable("an unparseable production record"))?
                     .unwrap_or_default(),
             };
-            let version = row.version_hash.clone().map(|hash| (named.clone(), hash));
-            let block_selection = row
-                .version_hash
-                .map(|hash| {
-                    let stored = match (visible, &row.original_blocks) {
-                        (true, _) => message.blocks.len(),
-                        (false, Some(_)) => 0,
-                        (false, None) => self.conn()?.query_row(
-                            "SELECT count(*) FROM block WHERE message_pk=?1",
-                            [pk],
-                            |row| row.get(0),
-                        )?,
-                    };
-                    crate::ordered_blocks::selection(
-                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
-                    )
-                })
-                .transpose()?;
-            let commit = MessageArrival {
-                order: record_order,
-                version,
-                on_active_path: row.on_active_path,
-            };
-            Ok(visit(pk, message, block_selection, commit))
+            Ok(visit(pk, message, None))
         })
     }
 
-    /// Capture counts, read once for each change to their stored evidence.
-    fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
-        self.pool
-            .capture_counts
-            .at_position(self, CAPTURE_COUNTS_POSITION, || self.read_capture_counts())
-    }
-
-    fn read_capture_counts(&self) -> Result<Arc<CaptureCounts>> {
-        let mut counts = CaptureCounts::default();
+    fn read_capture_counts(&self) -> Result<CaptureCounts> {
+        let conn = self.conn()?;
+        // SQLite can count the whole tree without visiting each field.
+        // Subtract each non-field as we read it, before grouping reasons.
+        let mut fields: u64 = conn.scalar("SELECT count(*) FROM capture_total", [])?;
+        let top = conn
+            .all(&NamedCount::FIELDS, [])?
+            .into_iter()
+            .map(|row| (row.name, row.n))
+            .collect();
         let mut faults = BTreeMap::new();
-        let _ = self.conn()?.each(&NamedCount::CAPTURE, [], |row| {
+        let _ = conn.each(&NamedCount::FAULTS, [], |row| {
             use std::ops::ControlFlow::Continue;
 
+            fields -= 1;
             let Some((category, item)) = row.name.split_once(':') else {
                 return Ok(Continue(()));
             };
             let category = match category {
-                "field" => {
-                    counts.fields += 1;
-                    if counts.top.len() < 20 {
-                        counts.top.push((row.name, row.n));
-                    }
-                    return Ok(Continue(()));
-                }
                 "fault" => CaptureFaultCategory::FieldFault,
                 "unreadable" => CaptureFaultCategory::UnreadableRecord,
                 _ => return Ok(Continue(())),
@@ -1804,7 +1824,7 @@ impl Reader<'_> {
             }
             Ok(Continue(()))
         })?;
-        counts.faults = faults
+        let faults = faults
             .into_iter()
             .map(
                 |((category, kind), (count, most_common_reason))| CaptureFault {
@@ -1815,7 +1835,11 @@ impl Reader<'_> {
                 },
             )
             .collect();
-        Ok(Arc::new(counts))
+        Ok(CaptureCounts {
+            top,
+            fields,
+            faults,
+        })
     }
 
     /// Totals for `status`, with every chain shown as the model judges it
@@ -1827,7 +1851,7 @@ impl Reader<'_> {
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
         let (sessions, sessions_physical) = self.session_counts(transcripts)?;
-        let capture = self.capture_counts_at_position()?;
+        let capture = self.read_capture_counts()?;
         let inputs = self.input_totals()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
@@ -1844,9 +1868,9 @@ impl Reader<'_> {
             revisions: inputs.revisions,
             stored_bytes: inputs.stored_bytes,
             parse_states,
-            unused: capture.top.clone(),
+            unused: capture.top,
             unused_fields: capture.fields,
-            capture_faults: capture.faults.clone(),
+            capture_faults: capture.faults,
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
@@ -2138,6 +2162,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ReadPosition>();
     check.row::<SessionMessageSource>();
     check.row::<MessageCommit>();
+    check.row::<ShownHeader>();
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();

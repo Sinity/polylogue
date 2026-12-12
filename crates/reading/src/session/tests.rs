@@ -2,6 +2,84 @@ use super::*;
 use polylogue_model::{Block, LinkKind, Role, Session, SessionKind};
 use polylogue_store::fixture::writer::{WriterArchive, link, message_in};
 
+#[test]
+fn joint_export_shows_the_credited_header_but_exports_the_original_message() {
+    use polylogue_model::{IdKind, MessageRow, Output, TimeAccuracy, Timestamp};
+    let mut body = message_in(
+        "chatgpt:original",
+        "chatgpt:shared",
+        Role::Assistant,
+        0,
+        vec![Block::Text {
+            text: "answer".into(),
+        }],
+    );
+    body.set_time(None, TimeAccuracy::UNKNOWN).unwrap();
+    let mut donor = message_in(
+        "chatgpt:branch",
+        "chatgpt:shared",
+        Role::Assistant,
+        5_000,
+        vec![],
+    );
+    donor.model = Some("recorded-model".into());
+    let mut archive = WriterArchive::new();
+    let mut output = Output::default();
+    for (offset, message) in [(0, body.clone()), (1, donor)] {
+        output
+            .sessions
+            .push(Session::new(message.session.clone(), SessionKind::Main));
+        output.messages.push(MessageRow {
+            response: None,
+            page_text: false,
+            id_kind: IdKind::Native,
+            offset,
+            end: offset + 1,
+            message,
+            attributes: Default::default(),
+        });
+    }
+    archive.write_output("joint", "chatgpt", "/p/joint", output, 2);
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let services = long_answer::Services {
+        requests: polylogue_model::user::RequestMetadata::new(
+            "test-machine".into(),
+            polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
+        ),
+    };
+    let page = long_answer::read(&reader, &services, "original", ReadBudget::Unlimited, None);
+    let header = page
+        .document
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::MessageHeader { header } => Some(header),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(header.time.at, Timestamp::from_unix_ms(5_000));
+    assert_eq!(header.model, ValueState::known("recorded-model".to_owned()));
+
+    for target in [
+        ReadTarget::Session(body.session.clone()),
+        ReadTarget::Message(body.id.clone()),
+    ] {
+        let mut originals = Vec::new();
+        crate::records::reference(&reader, &target, false, None, &mut |row, _, _| {
+            if let crate::records::SelectedRecord::Original(record) = row
+                && let Record::Message(original) = *record
+            {
+                original.validate().unwrap();
+                originals.push(original.message);
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(originals.as_slice(), std::slice::from_ref(&body));
+    }
+}
+
 /// The session `test:child` with one message of its own, written with the
 /// parser link `parent_link` states.
 fn child_with(parent_link: polylogue_model::Link) -> WriterArchive {
@@ -75,6 +153,7 @@ fn transcript_and_store_compose_the_same_copied_prefix() {
         start: 0,
         end: reader.item_state(&id).unwrap().unwrap().entries as usize,
         inherited: false,
+        inherited_branch: None,
         joined_by: None,
     });
     let mut actual = Vec::new();

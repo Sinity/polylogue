@@ -89,6 +89,7 @@ CREATE TABLE hook_carrier_selection (
             commit_number INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
 CREATE INDEX hook_carrier_selection_commit_number ON hook_carrier_selection(commit_number);",
+        // Seal committed cuts without changing the meaning of earlier formats.
         crate::archive::commit_identity::SCHEMA,
     ],
     conversions: &[],

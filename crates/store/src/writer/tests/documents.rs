@@ -112,6 +112,53 @@ pub(super) fn doc_batch(input: &str, doc: Document, prepared: bool) -> Batch {
 }
 
 #[test]
+fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
+    let w = test_archive();
+    let original = document("project:morrow:doc:notes", "original", 1);
+    w.store_reading(
+        doc_batch("morrow", original.clone(), false),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+
+    let mut replacement = doc_batch(
+        "morrow",
+        document("project:morrow:doc:notes", "temporary", 2),
+        false,
+    );
+    replacement.change = Change::Reparse { chain: 1 };
+    replacement.observation = None;
+    replacement.parse[0].parse_version = "synthetic=2".into();
+    let mut empty = replacement.clone();
+    empty.parse[0].output.documents.clear();
+    empty.parse[0].counts = counts(0);
+    empty.parse[0].parse_version = "synthetic=3".into();
+    let replies = w
+        .writer
+        .store_group(
+            [replacement, empty]
+                .into_iter()
+                .map(|batch| crate::staging::PreparedBatch {
+                    batch,
+                    files: Vec::new(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        reply.unwrap();
+    }
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(pool.reader().unwrap().document(&original.id).unwrap(), None);
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+}
+
+#[test]
 fn prepared_and_unprepared_documents_keep_values_and_source_versions_without_chat_rows() {
     let w = test_archive();
     let original = document("project:a:doc:native", "Exact document λ🙂\nsecond line", 1);

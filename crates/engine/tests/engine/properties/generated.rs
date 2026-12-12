@@ -123,7 +123,7 @@ fn view(w: &ClaudeHome) -> Vec<Vec<Record>> {
 /// files while it composes and a live pass through the search queue; both
 /// must give the same index.
 fn search_index(w: &ClaudeHome) -> Vec<serde_json::Value> {
-    let archive = Archive::at(&w.root);
+    let archive = polylogue_store::paths::HomePaths::of(&w.root);
     let conn = polylogue_store::archive::open_read(&archive.index_db()).unwrap();
     let files = conn
         .prepare("SELECT name FROM pragma_database_list WHERE name LIKE 'search_%' ORDER BY name")

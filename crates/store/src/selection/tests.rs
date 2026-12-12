@@ -1106,7 +1106,6 @@ fn session_field_and_reference_return_same_rows() {
 #[test]
 fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
     use crate::read::VisitFrom;
-    use polylogue_model::query_objects::{ExecutionPresentation, QueryExecutionOptions};
     let fixture = fixture();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -1124,9 +1123,15 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
             .map(|reference| Reference::parse(reference).unwrap())
             .collect();
         let selected = reader
-            .prepare_fixed_selection("sessions", &references, &options())
+            .prepare_fixed_selection("sessions", &references, &options(), None)
             .unwrap();
-        let rows = all_rows(&reader, &selected);
+        let mut rows = Vec::new();
+        reader
+            .visit_fixed_selection::<SelectionError>(&selected, VisitFrom::First, |row| {
+                rows.push(row);
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
         assert_eq!(
             rows.iter()
                 .map(|row| row.target.as_ref().unwrap().reference())
@@ -1136,10 +1141,9 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
         if let Some(first) = rows.first() {
             let mut later = Vec::new();
             reader
-                .visit_selection::<SelectionError>(
+                .visit_fixed_selection::<SelectionError>(
                     &selected,
                     VisitFrom::After(&first.position),
-                    None,
                     |row| {
                         later.push(row.target.unwrap().reference());
                         Ok(ControlFlow::Continue(()))
@@ -1151,10 +1155,9 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
         if let Some(last) = rows.last() {
             let mut earlier = Vec::new();
             reader
-                .visit_selection::<SelectionError>(
+                .visit_fixed_selection::<SelectionError>(
                     &selected,
                     VisitFrom::Before(&last.position),
-                    None,
                     |row| {
                         earlier.push(row.target.unwrap().reference());
                         Ok(ControlFlow::Continue(()))
@@ -1170,30 +1173,45 @@ fn fixed_populations_keep_zero_one_many_grains_and_cursor_order() {
                     .collect::<Vec<_>>()
             );
         }
-        let binding = selected
-            .execution_binding(
-                QueryExecutionOptions {
-                    references: None,
-                    fields: vec![],
-                    self_session: None,
-                    here: None,
-                    seen_marks_of: None,
-                    embeddings: false,
-                    why: false,
-                    ranking_identity: None,
-                },
-                ExecutionPresentation::Read {
-                    options: Default::default(),
-                    delivery: Default::default(),
-                    format: polylogue_model::read::Format::Json,
-                    page_budget: Some(Default::default()),
-                    direct_source: None,
-                },
-                None,
-            )
-            .unwrap();
-        assert_eq!(binding.query_options.references, Some(references));
+        for reference in &references {
+            assert!(
+                reader
+                    .fixed_selection_contains(&selected, reference)
+                    .unwrap()
+            );
+        }
     }
+}
+
+#[test]
+fn fixed_reference_union_has_the_query_identity_without_parsing_the_list() {
+    let fixture = fixture();
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let references = [
+        Reference::parse("session:test:two").unwrap(),
+        Reference::parse("message:test:three:m").unwrap(),
+    ];
+    let text = format!("{} OR {}", references[0], references[1]);
+    let legacy = reader.prepare_query_plan(&text, &options()).unwrap();
+    let fixed = reader
+        .prepare_fixed_selection(&text, &references, &options(), None)
+        .unwrap();
+    assert_eq!(fixed.query_id(), legacy.query_id());
+
+    let many: Vec<_> = references.iter().cycle().take(1_100).cloned().collect();
+    let fixed = reader
+        .prepare_fixed_selection("ordered references", &many, &options(), None)
+        .unwrap();
+    assert_eq!(fixed.query_id(), legacy.query_id());
+    let mut visited = Vec::new();
+    reader
+        .visit_fixed_selection::<SelectionError>(&fixed, crate::read::VisitFrom::Last, |row| {
+            visited.push(row.target.unwrap().reference());
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+    assert_eq!(visited, many.into_iter().rev().collect::<Vec<_>>());
 }
 
 /// An unlimited reading must show exactly the listing's fields, even when

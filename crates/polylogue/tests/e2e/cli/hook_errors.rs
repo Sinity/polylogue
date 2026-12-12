@@ -20,12 +20,13 @@ fn cli_read_shows_hook_error_events_in_every_format() {
     // The daemon has caught up: the pass that stored the summary has also
     // derived from it.
     let id = polylogue_model::SessionId::parse("claude-code:hooks").unwrap();
-    let stored = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive))
-        .unwrap()
-        .reader()
-        .unwrap()
-        .events(&id)
-        .unwrap();
+    let stored =
+        polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
+            .unwrap()
+            .reader()
+            .unwrap()
+            .events(&id)
+            .unwrap();
     assert!(
         stored.iter().any(|event| event.data == summary),
         "{stored:?}"

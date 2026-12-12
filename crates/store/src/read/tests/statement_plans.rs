@@ -7,7 +7,10 @@ use crate::fixture::writer::WriterArchive;
 
 /// The steps of `sql`'s plan.
 pub(crate) fn plan(sql: &str) -> Vec<String> {
-    let f = WriterArchive::new();
+    explain(&WriterArchive::new(), sql)
+}
+
+fn explain(f: &WriterArchive, sql: &str) -> Vec<String> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
@@ -26,6 +29,7 @@ const STATEMENT_TABLES: &[&str] = &[
     "e",
     "own",
     "beside",
+    "t",
     "message",
     "message_other_parse",
     "event",
@@ -67,10 +71,19 @@ fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
         "SEARCH t USING INDEX event_input (input_pk=?)",
         "SEARCH t USING PRIMARY KEY (input_pk=?)",
         "SEARCH t USING INDEX message_source (input_pk=?)",
-        "SEARCH t USING INDEX message_other_parse_source (input_pk=?)",
     ] {
         assert!(plan.iter().any(|step| step.contains(search)), "{plan:#?}");
     }
+    // The primary key also covers session_id. Either plan must seek
+    // on the input prefix, and no arm may walk its chain table.
+    let keyed = plan.iter().any(|step| {
+        matches!(
+            step.as_str(),
+            "SEARCH t USING INDEX message_other_parse_source (input_pk=?)"
+                | "SEARCH t USING COVERING INDEX sqlite_autoindex_message_other_parse_1 (input_pk=?)"
+        )
+    });
+    assert!(keyed, "{plan:#?}");
 }
 
 /// The statements of one message by its stated ID, as the readers of a
@@ -125,6 +138,7 @@ fn the_statements_of_one_shown_message_are_found_by_its_row() {
 /// nothing reads a chain's or a session's statements by walking a table.
 #[test]
 fn the_writer_finds_statements_by_chain_session_and_stated_id() {
+    let archive = WriterArchive::new();
     let reads = crate::writer::session_rows::message_statement_reads()
         .into_iter()
         .chain(crate::writer::session_rows::event_statement_reads());
@@ -134,7 +148,7 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             .replace("?1", "1")
             .replace("?2", "1")
             .replace("?3", "'s'");
-        let plan = plan(&sql);
+        let plan = explain(&archive, &sql);
         assert!(
             !plan
                 .iter()
@@ -142,7 +156,8 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             "{sql}\n{plan:#?}"
         );
     }
-    let end = plan(
+    let end = explain(
+        &archive,
         "SELECT position FROM chain_session_end WHERE input_pk=1 AND chain=1 AND session_id='s'",
     );
     assert_eq!(

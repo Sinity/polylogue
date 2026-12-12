@@ -40,7 +40,7 @@ fn the_fence_does_not_lock_sqlite_or_follow_the_inputs_database_inode() {
 
     std::fs::rename(replacement, inputs).unwrap();
     assert!(matches!(
-        wait_shared(&Archive::at(dir.path()), || panic!(
+        wait_shared(&Archive::with_paths(crate::paths::HomePaths::of(dir.path())), || panic!(
             "a reader of the same archive must refuse before waiting"
         )),
         Err(StoreError::Internal(reason)) if reason == "cannot start a read while this thread holds the write lock"
@@ -207,12 +207,12 @@ fn panic_releases_the_lock_before_another_commit() {
 fn archive_aliases_share_the_fence_and_a_copied_archive_can_read() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _writer) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
-    let restored = Archive::at(&dir.path().join("restored"));
+    let restored = Archive::with_paths(crate::paths::HomePaths::of(&dir.path().join("restored")));
     let restored_dir = restored.paths.archive_dir();
     std::fs::create_dir_all(&restored_dir).unwrap();
     std::fs::copy(archive.paths.inputs_db(), restored.paths.inputs_db()).unwrap();
     let alias = dir.path().join("alias");
-    let aliased = Archive::at(&alias);
+    let aliased = Archive::with_paths(crate::paths::HomePaths::of(&alias));
     std::fs::create_dir(&alias).unwrap();
     std::os::unix::fs::symlink(archive.paths.archive_dir(), aliased.paths.archive_dir()).unwrap();
     let _lock = hold(&archive.paths).unwrap();

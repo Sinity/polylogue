@@ -474,7 +474,7 @@ fn importing_a_directory_imports_every_file_under_it() {
 }
 
 fn messages_of(root: &Path, session: &str) -> Vec<Message> {
-    let pool = ReadPool::open(&Archive::at(root)).unwrap();
+    let pool = ReadPool::observe(&polylogue_store::paths::HomePaths::of(root)).unwrap();
     let id = SessionId::parse(session).unwrap();
     pool.reader().unwrap().messages(&id, false).unwrap()
 }

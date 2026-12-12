@@ -45,8 +45,12 @@ impl ChainRows {
             .map_err(|_| StoreError::internal("a cursor exceeds SQLite's integer range"))?;
         let input_pk = conn
             .query_row(
-                "SELECT i.pk FROM input_key i JOIN parse_state p ON p.input_pk=i.pk
-                 WHERE i.id=?1 AND p.chain=?2 AND p.parser_version=?3 AND p.parsed_length=?4",
+                concat!(
+                    "SELECT i.pk FROM input_key i JOIN parse_state p ON p.input_pk=i.pk
+                     WHERE i.id=?1 AND p.chain=?2 AND ",
+                    crate::parse_state::checkpoint_version!(),
+                    "=?3 AND p.parsed_length=?4"
+                ),
                 params![input, chain, parse_version, cursor],
                 |row| row.get::<_, i64>(0),
             )

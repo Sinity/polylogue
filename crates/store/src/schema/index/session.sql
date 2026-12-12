@@ -165,6 +165,7 @@ CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT N
 CREATE INDEX message_source ON message(input_pk, source_chain, source_start);
 CREATE INDEX message_content_group ON message(content_group);
 CREATE INDEX message_stated_id ON message(stated_id) WHERE stated_id IS NOT NULL;
+CREATE INDEX message_sparse ON message(coalesce(stated_id,id)) WHERE typeof(block_shape)='blob';
 CREATE INDEX message_stated_session ON message(stated_session) WHERE stated_session IS NOT NULL;
 CREATE INDEX message_response ON message(input_pk, source_chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_content_name ON message(input_pk, source_chain, content_name, source_start) WHERE content_name IS NOT NULL;
@@ -214,30 +215,16 @@ CREATE TABLE message_other_parse (
   text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
   block_shape       ANY NOT NULL DEFAULT 0,
   message_pk        INTEGER REFERENCES message(pk),
-  PRIMARY KEY (input_pk, chain, message_id)
+  PRIMARY KEY (input_pk, chain, message_id, session_id)
 ) STRICT;
 CREATE INDEX message_other_parse_id ON message_other_parse(message_id);
+CREATE INDEX message_other_parse_sparse ON message_other_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE INDEX message_other_parse_message ON message_other_parse(message_pk) WHERE message_pk IS NOT NULL;
 CREATE INDEX message_other_parse_session ON message_other_parse(session_id);
 CREATE INDEX message_other_parse_source ON message_other_parse(input_pk, chain, source_start);
 CREATE INDEX message_other_parse_group ON message_other_parse(content_group);
 CREATE INDEX message_other_parse_response ON message_other_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_other_parse_content_name ON message_other_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
-CREATE TRIGGER message_other_parse_text_added AFTER INSERT ON message_other_parse
-WHEN new.text_keys <> '{}' BEGIN
-  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (SELECT value FROM json_each(new.text_keys));
-END;
-CREATE TRIGGER message_other_parse_text_removed AFTER DELETE ON message_other_parse
-WHEN old.text_keys <> '{}' BEGIN
-  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (SELECT value FROM json_each(old.text_keys));
-END;
-CREATE TRIGGER message_other_parse_text_changed AFTER UPDATE OF text_keys ON message_other_parse
-WHEN old.text_keys <> new.text_keys BEGIN
-  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (
-    SELECT value FROM json_each(old.text_keys) EXCEPT SELECT value FROM json_each(new.text_keys));
-  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (
-    SELECT value FROM json_each(new.text_keys) EXCEPT SELECT value FROM json_each(old.text_keys));
-END;
 
 -- One route a field group of a message came from, where it is not the main route.
 CREATE TABLE message_route (
@@ -245,6 +232,8 @@ CREATE TABLE message_route (
   field_group       TEXT NOT NULL,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
+  message_id        TEXT NOT NULL,           -- as stated, before alias resolution
+  session_id        TEXT NOT NULL,           -- conversation within the chain
   PRIMARY KEY (message_pk, field_group)
 ) STRICT, WITHOUT ROWID;
 

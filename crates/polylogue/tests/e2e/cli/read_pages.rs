@@ -426,3 +426,101 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
     }
     assert_eq!(items.text(), large);
 }
+
+#[test]
+fn fixed_1050_references_continue_with_one_run_across_daemon_restart() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/-fixed");
+    std::fs::create_dir_all(&project).unwrap();
+    let capture: String = (0..1049)
+        .map(|n| {
+            line(
+                &format!("fixed-{n:04}"),
+                "fixed",
+                &format!("Fixed selection marker {n:04}."),
+            )
+        })
+        .collect();
+    std::fs::write(project.join("fixed.jsonl"), capture).unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    let daemon = start_daemon(&env);
+    wait_status(&env, |status| status["store"]["messages"] == 1049);
+    let mut child = command(&env)
+        .args([
+            "--json",
+            "--deadline",
+            "none",
+            "-",
+            "read",
+            "--view",
+            "dialogue",
+            "--budget",
+            "none",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        // Descending order, with an adjacent repeated occurrence at its head.
+        writeln!(input, "message:claude-code:fixed-1048").unwrap();
+        for n in (0..1049).rev() {
+            writeln!(input, "message:claude-code:fixed-{n:04}").unwrap();
+        }
+    }
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let first = read_page(json(&result));
+    let next = first
+        .document
+        .footer
+        .next
+        .as_ref()
+        .expect("first page continues");
+    let arguments = &next.request.arguments;
+    let run = arguments["steps"][0]["fixed_run"].as_str().unwrap();
+    assert!(arguments["references"].is_null());
+    assert!(arguments["selection"].is_null());
+    assert_eq!(next.request.deadline, command_surface::Deadline::None);
+    assert!(serde_json::to_vec(next).unwrap().len() < 4096);
+    let first_body = serde_json::to_string(&first.document.items).unwrap();
+    assert!(first_body.matches("Fixed selection marker 1048.").count() >= 2);
+    assert!(first_body.find("marker 1048").unwrap() < first_body.find("marker 1047").unwrap());
+
+    drop(daemon);
+    let _daemon = start_daemon(&env);
+    let second = followed_page(&env, next);
+    assert_ne!(second.document.items, first.document.items);
+    let previous = second.document.footer.previous.as_ref().unwrap();
+    assert_eq!(previous.request.arguments["steps"][0]["fixed_run"], run);
+    let returned = followed_page(&env, previous);
+    assert_eq!(returned.document.items, first.document.items);
+    let restarted = cli(
+        &env,
+        &[
+            "--json",
+            "--deadline",
+            "none",
+            "read",
+            "--fixed-run",
+            run,
+            "--view",
+            "dialogue",
+            "--budget",
+            "none",
+        ],
+    );
+    assert!(restarted.status.success(), "{restarted:?}");
+    let restarted = read_page(json(&restarted));
+    assert_eq!(restarted.document.items, first.document.items);
+    assert_eq!(restarted.document.header, first.document.header);
+}

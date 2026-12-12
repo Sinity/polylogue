@@ -658,7 +658,26 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
     for step in &card.chain {
         lines.push(match step {
             TraceStep::Record{reference}=>format!("Record: {reference}"),
-            TraceStep::InputRecord{input,chain,start,end,route,shown}=>format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}{}",route.as_str(),if *shown {" (shown source)"}else{" (additional source)"}),
+            TraceStep::InputRecord {
+                input, chain, start, end, route, shown,
+                stated_message, stated_session, field_groups,
+            } => {
+                use std::fmt::Write as _;
+                let mut line = format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}", route.as_str());
+                if *shown {
+                    line.push_str(" (shown source)");
+                } else if field_groups.is_empty() {
+                    line.push_str(" (additional source)");
+                }
+                if !field_groups.is_empty() {
+                    let groups = field_groups.iter().map(|group| group.as_str()).collect::<Vec<_>>();
+                    let _ = write!(line, " (contributes {})", groups.join(", "));
+                }
+                if let (Some(message), Some(session)) = (stated_message, stated_session) {
+                    let _ = write!(line, " · stated message:{message} in session:{session}");
+                }
+                line
+            }
             TraceStep::MatchingInputBytes { input, chains, start, end } => format!("Matching bytes: {input}, chains {}, bytes {start}..{end}", chains.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
             TraceStep::StoredBytes{blob,size,offset,length,blob_offset}=>format!("Stored bytes: b3:{blob}, {size} bytes; chain offset {offset}, length {length}, blob offset {blob_offset}"),
             TraceStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),

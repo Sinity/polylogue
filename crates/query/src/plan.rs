@@ -109,7 +109,7 @@ impl Plan {
         objects::from_plan(self)
     }
     /// The expanded query bound whole for one execution: times resolved
-    /// against its clock, its columns, origins and provider catalog.
+    /// against its clock, its columns, origins and conversation resolver.
     pub fn bound(
         &self,
         options: &crate::Options,
@@ -118,7 +118,7 @@ impl Plan {
             text: self.diagnostic_text(),
             origins: &options.origins,
             clock: &options.clock,
-            provider_catalog: options.provider_catalog.as_deref(),
+            conversation_session: options.conversation_session,
             saved: &self.bindings.saved,
             catalog: &self.catalog,
             expanding: &[],
@@ -193,6 +193,37 @@ impl Plan {
                 || crate::transform_spans::measures(transform)
         })
     }
+}
+
+/// The identity of the implicit session query that names these references.
+pub fn reference_union_id(
+    references: &[polylogue_model::Reference],
+) -> Result<QueryId, QueryError> {
+    let condition = Condition {
+        span: Span::default(),
+        kind: ConditionKind::Or {
+            conditions: references
+                .iter()
+                .map(|reference| Condition {
+                    span: Span::default(),
+                    kind: ConditionKind::Reference {
+                        reference: reference.to_string(),
+                    },
+                })
+                .collect(),
+        },
+    };
+    let query = Query {
+        source: Source::Unit {
+            unit: "sessions".into(),
+            implicit: true,
+            condition: Some(condition),
+        },
+        attach: vec![],
+        transforms: vec![],
+    };
+    query_language::identity::query_id(&query, &crate::catalog::catalog(&[]), &BTreeMap::new())
+        .map_err(|error| QueryError::language(error, ""))
 }
 
 /// Product reference resolution is explicit and happens against the caller's pinned read.

@@ -12,7 +12,7 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
         .id("mcp-event-fixture")
         .answer(&daemon.daemon);
     crate::test_answers::ok(imported);
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let answer = structured_call_as(
         &archive,
         "rows",

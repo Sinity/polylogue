@@ -352,17 +352,38 @@ impl WriterArchive {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
-        Self::open(dir, &root)
+        Self::open(dir, &root, polylogue_model::Catalog::builtin_shared())
     }
 
     /// An archive at `root`, for a test that serves it once this value is
     /// dropped (which stops the writer and releases the archive's lock).
     pub fn at(root: &std::path::Path) -> Self {
-        Self::open(tempfile::tempdir().expect("temporary directory"), root)
+        Self::open(
+            tempfile::tempdir().expect("temporary directory"),
+            root,
+            polylogue_model::Catalog::builtin_shared(),
+        )
     }
 
-    fn open(dir: tempfile::TempDir, root: &std::path::Path) -> Self {
-        let (archive, lock) = Archive::open_or_create(root).expect("open the archive");
+    #[cfg(test)]
+    pub(crate) fn priced_at(
+        root: &std::path::Path,
+        catalog: std::sync::Arc<polylogue_model::Catalog>,
+    ) -> Self {
+        Self::open(
+            tempfile::tempdir().expect("temporary directory"),
+            root,
+            catalog,
+        )
+    }
+
+    fn open(
+        dir: tempfile::TempDir,
+        root: &std::path::Path,
+        catalog: std::sync::Arc<polylogue_model::Catalog>,
+    ) -> Self {
+        let (archive, lock, _) = Archive::open_with_prepared_index(root, None, catalog, |_| {})
+            .expect("open the archive");
         // The archive's open created its empty index; the writer catches up
         // into it as the daemon's does.
         let writer = Writer::start(&archive).expect("start the writer");

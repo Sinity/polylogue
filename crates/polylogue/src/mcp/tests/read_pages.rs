@@ -376,7 +376,7 @@ pub(super) fn collect(
         .next
         .as_ref()
         .map(|next| AllItems::from_root(daemon, next));
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let query = page.snapshot.query.clone();
     let format = page.format;
     let mut root = None;
@@ -524,7 +524,7 @@ pub(super) fn collect(
 /// Whole-byte reconstruction uses the documented lifted deadline at the root.
 /// Children keep that accepted choice; the client never edits their deadlines.
 pub(super) fn structured_read_without_deadline(
-    archive: &Archive,
+    archive: &HomePaths,
     arguments: Value,
 ) -> Result<ReadPage, String> {
     let mut request =
@@ -568,7 +568,7 @@ fn decode_page(text: String, structured: Value, failed: bool) -> Result<ReadPage
     }
 }
 
-pub(crate) fn execute_ready(archive: &Archive, ready: &ReadyCall) -> Result<ReadPage, String> {
+pub(crate) fn execute_ready(archive: &HomePaths, ready: &ReadyCall) -> Result<ReadPage, String> {
     let projected = crate::commands::declarations()
         .mcp_call(&ready.request)
         .unwrap();
@@ -592,7 +592,7 @@ pub(crate) fn execute_ready(archive: &Archive, ready: &ReadyCall) -> Result<Read
 fn mcp_read_pages_execute_the_generated_continuation_without_losing_unicode() {
     let source = "synthetic MCP prompt λ🙂 boundary ".repeat(1000);
     let daemon = test_daemon::start(&source);
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let first = structured_read_without_deadline(
         &archive,
         json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read", "budget":256}]}),
@@ -629,7 +629,7 @@ fn mcp_read_pages_execute_the_generated_continuation_without_losing_unicode() {
 fn budgeted_mcp_output_contains_one_bounded_layout_and_no_duplicate_source_records() {
     let source = "synthetic word ".repeat(10000);
     let daemon = test_daemon::start(&source);
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let output = structured_read_without_deadline(
         &archive,
         json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read", "budget":2048}]}),
@@ -663,7 +663,7 @@ fn budgeted_mcp_output_contains_one_bounded_layout_and_no_duplicate_source_recor
 #[test]
 fn an_omitted_read_deadline_stays_default_in_the_next_call() {
     let daemon = test_daemon::start(&"small default read fragment ".repeat(100));
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let answer = structured_call_as(
         &archive,
         "rows",

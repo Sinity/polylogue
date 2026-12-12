@@ -24,6 +24,7 @@ struct PartFacts {
     failed: bool,
     /// Some part is not an export's delivery.
     local_parts: bool,
+    rows: usize,
     /// Whether the last part read to the end of its bytes, and to where.
     last: Option<(bool, u64)>,
     /// The stored bytes its attachments name.
@@ -104,6 +105,7 @@ impl Replacement {
             .get_or_insert_with(|| step.parse_version.clone());
         facts.failed |= step.failure.is_some();
         facts.local_parts |= step.delivery.is_none();
+        facts.rows = facts.rows.saturating_add(super::part_weight(step));
         facts.last = Some((step.at_end, step.parsed_upto));
         facts.input_events.add(step.input_events());
         for block in step
@@ -137,6 +139,10 @@ impl Replacement {
         self.decoded.push(batch);
     }
 
+    pub(super) fn weight(&self) -> usize {
+        self.facts.rows.saturating_add(1)
+    }
+
     /// Complete parse steps are read without resolving local cache keys first.
     #[cfg(test)]
     pub(crate) fn visit_source(
@@ -168,7 +174,8 @@ impl Replacement {
     }
 }
 
-/// Writes one step record with its prepared rows.
+/// Writes the compressed step metadata followed by the content and text
+/// frames the parser has already compressed.
 fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result<()> {
     let start = file.stream_position()?;
     file.write_all(&0u64.to_le_bytes())?;
@@ -180,8 +187,7 @@ fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result
             &step.prepared.messages,
             &step.prepared.documents,
             &step.prepared.events,
-            &step.prepared.texts,
-            &step.prepared.content,
+            step.prepared.texts.locations().collect::<Vec<_>>(),
             step.prepared.released,
         ),
     )?;
@@ -190,6 +196,8 @@ fn write_append(file: &mut BufWriter<std::fs::File>, step: &ParsePart) -> Result
     file.seek(SeekFrom::Start(start))?;
     file.write_all(&(end - start - 8).to_le_bytes())?;
     file.seek(SeekFrom::Start(end))?;
+    write_groups(file, step.prepared.content.as_slice())?;
+    write_groups(file, step.prepared.texts.groups())?;
     Ok(())
 }
 
@@ -201,17 +209,18 @@ fn read_append(reader: &mut BufReader<std::fs::File>) -> Result<Option<ParsePart
     }
     reader.read_exact(&mut size[1..])?;
     let size = u64::from_le_bytes(size);
-    let mut decoder = zstd::stream::read::Decoder::new(reader.take(size))?;
-    let mut bytes = Vec::new();
-    decoder.read_to_end(&mut bytes)?;
-    let StoredAppend(mut step, messages, documents, events, texts, content, released) =
-        crate::encoding::read_json(&bytes)?;
+    let StoredAppend(mut step, messages, documents, events, texts, released) = {
+        let mut decoder = zstd::stream::read::Decoder::new(reader.take(size))?;
+        let mut bytes = Vec::new();
+        decoder.read_to_end(&mut bytes)?;
+        crate::encoding::read_json(&bytes)?
+    };
     step.prepared = batch::PreparedRows {
         messages,
         documents,
         events,
-        texts,
-        content,
+        content: read_groups(reader)?.into(),
+        texts: crate::text_rows::PreparedTexts::from_staged(texts, read_groups(reader)?)?,
         released,
     };
     Ok(Some(step))
@@ -223,10 +232,39 @@ struct StoredAppend(
     Vec<PreparedMessage>,
     Vec<PreparedDocument>,
     Vec<crate::encoding::PreparedEvent>,
-    crate::text_rows::PreparedTexts,
-    crate::content::Groups,
+    Vec<([u8; 32], crate::text_rows::PreparedText)>,
     bool,
 );
+
+fn write_groups(file: &mut impl Write, groups: &[crate::content::Group]) -> Result<()> {
+    file.write_all(&(groups.len() as u64).to_le_bytes())?;
+    for group in groups {
+        file.write_all(&group.hash)?;
+        file.write_all(&(group.body.len() as u64).to_le_bytes())?;
+        file.write_all(&group.body)?;
+    }
+    Ok(())
+}
+
+fn read_groups(file: &mut impl Read) -> Result<Vec<crate::content::Group>> {
+    let mut count = [0; 8];
+    file.read_exact(&mut count)?;
+    let mut groups = Vec::new();
+    for _ in 0..u64::from_le_bytes(count) {
+        let mut hash = [0; 32];
+        let mut length = [0; 8];
+        file.read_exact(&mut hash)?;
+        file.read_exact(&mut length)?;
+        let length = u64::from_le_bytes(length);
+        let mut body = Vec::new();
+        file.take(length).read_to_end(&mut body)?;
+        if body.len() as u64 != length {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        groups.push(crate::content::Group { hash, body });
+    }
+    Ok(groups)
+}
 impl IndexWriterThread {
     pub(crate) fn replace_chain(
         &mut self,
@@ -268,7 +306,11 @@ impl IndexWriterThread {
         }
         let refused_or_failed = facts.failed;
         if refused_or_failed {
-            self.replace_index(input, chain, length, replacement)
+            let written = self.replace_index(input, chain, length, replacement)?;
+            if let Some(batch) = &mut self.batch {
+                batch.cancellable = false;
+            }
+            Ok(written)
         } else {
             self.until_stopped(|inner| inner.replace_index(input, chain, length, replacement))?
                 .ok_or(StoreError::Stopped)
@@ -282,33 +324,35 @@ impl IndexWriterThread {
         length: u64,
         replacement: Replacement,
     ) -> Result<u64> {
-        let file = std::fs::File::open(&replacement.path)?;
-        let mut reader = BufReader::new(file);
-        let mut all_applied = true;
-        let mut has_step = false;
-        while let Some(step) = read_append(&mut reader)? {
-            has_step = true;
-            if !self.export_applied(&input.id, chain, length, &step)? {
-                all_applied = false;
-                break;
+        // Only export deliveries can already have been applied. A byte
+        // replacement is read once, in the transaction that consumes it.
+        if !replacement.first && !replacement.facts.local_parts {
+            let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
+            let mut all_applied = true;
+            while let Some(step) = read_append(&mut reader)? {
+                if !self.export_applied(&input.id, chain, length, &step)? {
+                    all_applied = false;
+                    break;
+                }
+            }
+            if all_applied {
+                return Ok(0);
             }
         }
-        if has_step && all_applied {
-            return Ok(0);
-        }
-        drop(reader);
         // A replacement reads its chain whole: its sessions wait for nothing.
         self.commit_parse_rows(
             &[input.id.as_str()],
             Some(&input.id),
-            &super::Settling::default(),
-            |tx, archive, changes, touched| {
+            super::Settling::default(),
+            |tx, archive, changes, prices, touched, earlier| {
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
                 write_parse(
                     tx,
                     ParseWrite {
+                        earlier,
                         inputs: archive,
                         changes,
+                        prices,
                     },
                     &input,
                     chain,
@@ -323,9 +367,11 @@ impl IndexWriterThread {
 
 /// What a chain's parse is written with.
 pub(crate) struct ParseWrite<'a> {
+    pub earlier: Option<&'a super::parses::ChangedNames>,
     /// Answers which attachment bytes the archive holds.
     pub inputs: &'a Connection,
     pub changes: &'a crate::change_summary::ChangeSummary,
+    pub prices: &'a crate::archive::Prices,
 }
 
 impl Replacement {
@@ -428,11 +474,13 @@ impl ChainAppends {
             &self.batch,
             step,
             rows::AppendWrite {
+                earlier: w.earlier,
                 chain: self.chain,
                 source_commit: &source_commit,
                 inputs: w.inputs,
                 mode,
                 changes: w.changes,
+                prices: w.prices,
             },
             touched,
         )

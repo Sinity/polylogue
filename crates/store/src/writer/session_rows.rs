@@ -3,20 +3,22 @@
 //! (docs/architecture.md, composition). The row of a message or event
 //! carries the statement it is shown from ([`messages`], [`events`]). A transaction collects what its
 //! parses changed ([`ChangedNames`]); before it commits, the session rows of
-//! those things are computed again by the composition functions of
-//! [`super::compose`] and written where they differ from what is stored.
-//! Nothing is corrected by the difference a step made: each shown row is a
-//! function of the parses present, so it does not depend on the order or
+//! those things are reduced using the rules of [`polylogue_model::statement`] and
+//! written where they differ. Each shown row is a function of the
+//! statements present, so it does not depend on the order or
 //! division of the steps that brought them. Names stay as the source wrote
 //! them: a message's parent and a link's ends are joined when read, a tool
 //! result is joined to its call by call ID within the session, and an event
 //! names the message it follows by ID.
-use super::compose;
 use super::identity::Identities;
 use super::parses::{self, ChangedNames};
+use super::statements::{Restated, statement_session};
+#[cfg(test)]
+use super::statements::{StatementKind, replacement_reads};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
+use polylogue_model::statement as compose;
 use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -32,11 +34,11 @@ pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,
 };
 pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messages};
-pub(crate) use messages::{ChangedMessage, MessageStatement, Restated};
+pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(crate) use messages::{one as message_statement, statements_of as message_statements};
 pub(in crate::writer) use messages::{
-    read as read_messages_of_step, withdraw_unrestated as withdraw_unrestated_messages,
-    write as write_messages_of_step,
+    read as read_messages_of_step, validate_sparse,
+    withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
 #[cfg(test)]
 pub(crate) use {
@@ -62,11 +64,22 @@ pub(crate) const SESSION_STATED_WITH_A_TRANSCRIPT: &str =
          OR EXISTS(SELECT 1 FROM session s JOIN message m ON m.session_pk=s.pk
                    WHERE s.id=?1 AND m.stated_session IS NULL)";
 
+/// Which messages can read a changed fact, in increasing order of scope.
+/// A claim in another session can lend a parent only if it resolves there.
+/// Comparing several parents within one session also reads raw ancestry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MessageScope {
+    Membership,
+    Ancestry,
+    Whole,
+}
+
 /// What composition writes with.
 pub(crate) struct Context<'a> {
     pub tx: &'a Connection,
     pub counter: i64,
     pub changes: &'a ChangeSummary,
+    pub catalog: &'a polylogue_model::Catalog,
 }
 
 /// What composition takes from a parse's value: its message and where its
@@ -115,17 +128,11 @@ pub(crate) fn text_words(message: &Message) -> i64 {
 /// Writes the session rows of everything `touched` names; returns the number
 /// of messages composed and the number of message rows written, changed or
 /// removed.
-///
-/// `waiting` names sessions whose whole composition waits for the end of
-/// the writer's batch: what `touched` names of them is composed now, and
-/// the sessions themselves are settled then.
-pub(crate) fn compose(
-    context: &Context<'_>,
-    touched: ChangedNames,
-    waiting: &BTreeSet<String>,
-) -> Result<(u64, u64)> {
+pub(crate) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<(u64, u64)> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
-    work.run(touched, waiting)?;
+    let result = work.run(touched);
+    super::record::message_reads(work.headers.work);
+    result?;
     Ok((work.composed, work.written))
 }
 
@@ -187,7 +194,9 @@ fn in_content_order<T>(
 struct ParseFacts {
     recency: HashMap<(i64, i64), i64>,
     newest_complete: HashMap<i64, Option<i64>>,
+    export_observed: HashMap<(i64, i64), Option<i64>>,
     kinds: HashMap<(i64, i64), HashMap<String, Option<SessionKind>>>,
+    chatgpt_starts: HashMap<(i64, i64, String), Option<Timestamp>>,
 }
 
 impl ParseFacts {
@@ -282,12 +291,14 @@ struct CompositionWork<'a, 'c> {
     events: BTreeSet<String>,
     /// Texts a cleared block named; those nothing names any more leave.
     released_texts: BTreeSet<i64>,
+    alternate_holds: parses::AlternateTextHolds,
     /// Messages to compose because a statement of theirs came off the row
     /// of another message, by shown ID.
     displaced: Vec<String>,
     /// The parents each message's statements state, by shown session and
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
+    headers: messages::MessageHeaders,
     composed: u64,
     written: u64,
     reader: crate::content::Reader,
@@ -395,8 +406,10 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
             released_texts: BTreeSet::new(),
+            alternate_holds: parses::AlternateTextHolds::default(),
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
+            headers: messages::MessageHeaders::default(),
             composed: 0,
             written: 0,
             reader: crate::content::Reader::with_group_cache(),
@@ -409,11 +422,13 @@ impl<'c> CompositionWork<'_, 'c> {
         self.context.tx
     }
 
-    fn run(&mut self, touched: ChangedNames, waiting: &BTreeSet<String>) -> Result<()> {
+    fn run(&mut self, mut touched: ChangedNames) -> Result<()> {
+        let event_groups = self.changed_event_groups(&mut touched)?;
         let ChangedNames {
             sessions,
             whole,
             messages,
+            repeats,
             message_facts,
             events,
             newly_stated,
@@ -422,18 +437,15 @@ impl<'c> CompositionWork<'_, 'c> {
             calls,
             unpaired,
             released_texts,
+            alternate_holds,
             released_groups,
             replaced: _,
-            inserted,
+            inserted: _,
             counter: _,
-            capture_counts_changed: _,
         } = touched;
-        // The messages inserted as their own statements show them are
-        // written already; what follows composes the other names from
-        // every statement present.
-        self.written += inserted;
         self.calls.extend(unpaired);
-        self.released_texts.extend(released_texts);
+        self.released_texts = released_texts;
+        self.alternate_holds = alternate_holds;
         // Sessions composed whole, by the names given when each was named
         // and by the sessions those names are shown as now: every message,
         // event and link stated under their names, and every row they show
@@ -446,11 +458,9 @@ impl<'c> CompositionWork<'_, 'c> {
             whole_sessions.insert(self.ids.session(stated)?);
         }
         let mut message_ids = BTreeMap::<String, WithContentPlace<()>>::new();
-        let mut withdrawn = BTreeSet::<(String, i64, i64)>::new();
+        let mut withdrawn = BTreeSet::<messages::StatementKey>::new();
         for (message, change) in messages {
-            for (input_pk, chain) in change.withdrawn {
-                withdrawn.insert((message.clone(), input_pk, chain));
-            }
+            withdrawn.extend(change.withdrawn);
             // A stated ID is shown as itself or, for a copy's statement of
             // it, under the ID it has in the session that records the copy.
             for shown in [self.ids.message(&message)?, message] {
@@ -461,58 +471,27 @@ impl<'c> CompositionWork<'_, 'c> {
             }
         }
         let tx = self.tx();
-        // A newly stated ancestor or a changed raw edge can change which
-        // claim supplies another message's parent. The affected session
-        // must hold an alternate claim: either it lends a parent to
-        // another session, or it offers competing parents of its own.
-        // Seek those claims by their stated session. This also reaches
-        // parents that were unresolved and lost the earlier composition.
-        let mut facts = BTreeSet::new();
-        for stated in message_facts {
+        // Resolve old and new source names together at the accepted cut.
+        // Whole composition also visits every row previously shown there.
+        let mut scopes = BTreeMap::new();
+        for (stated, scope) in message_facts {
             let shown = self.ids.session(&stated)?;
-            if !whole_sessions.contains(&shown) && !waiting.contains(&shown) {
-                facts.insert(shown);
-            }
+            let work = scopes.entry(shown).or_insert(scope);
+            *work = (*work).max(scope);
         }
-        if !facts.is_empty() {
-            let mut alternates = tx.prepare_cached(
-                "SELECT message_id,content_group,content_start FROM message_other_parse
-                 WHERE session_id=?1",
-            )?;
-            for shown in facts {
-                for stated in self.ids.stated(&shown)? {
-                    for row in
-                        alternates.query_map([stated], |row| <(String, i64, i64)>::try_from(row))?
-                    {
-                        let (id, group, offset) = row?;
-                        let shown = self.ids.named_in(&shown, &id)?;
-                        message_ids
-                            .entry(shown)
-                            .or_default()
-                            .record((group, offset));
-                    }
-                }
-            }
-        }
-        // A session composed whole is read statement by statement, and only
-        // the IDs of its messages are kept: each message is composed from
-        // its own statements, read when it is composed.
         for session in &whole_sessions {
-            for stated in self.ids.stated(session)? {
-                messages::each_of_session(tx, &stated, |held| {
-                    message_ids
-                        .entry(self.shown_message(&held)?)
-                        .or_default()
-                        .record((held.stored.group, held.stored.start));
-                    Ok(())
-                })?;
-            }
+            scopes.insert(session.clone(), MessageScope::Whole);
+        }
+        for (session, scope) in scopes {
+            self.name_stated_messages(&session, scope, &mut message_ids)?;
+        }
+        for session in &whole_sessions {
             if let Some(pk) = self.session_pk(session)? {
-                messages::each_shown_in(tx, pk, |held| {
-                    if let Some(row) = held.row() {
-                        message_ids.entry(row.id.clone()).or_default();
-                    }
-                    message_ids.entry(self.shown_message(&held)?).or_default();
+                messages::visit_shown_carriers(tx, pk, |shown, id, stated| {
+                    let owner = self.ids.session(stated.unwrap_or(session))?;
+                    let next = self.ids.named_in(&owner, id)?;
+                    message_ids.entry(shown).or_default();
+                    message_ids.entry(next).or_default();
                     Ok(())
                 })?;
             }
@@ -523,41 +502,44 @@ impl<'c> CompositionWork<'_, 'c> {
             session_work.insert(self.ids.session(stated)?);
             session_work.insert(stated.clone());
         }
+        // Moving a carrier can uncover another affected key. Placement
+        // cannot change an already reduced key: its inputs were selected
+        // by final identity from both carriers and alternates.
         let mut composed = BTreeSet::new();
-        let mut pending: Vec<String> = in_content_order(message_ids, true)
+        let mut pending: Vec<_> = in_content_order(message_ids, true)
             .map(|(message, ())| message)
             .collect();
         while !pending.is_empty() {
-            for message in std::mem::take(&mut pending) {
-                if composed.insert(message.clone()) {
-                    session_work.extend(self.compose_message(&message, &mut withdrawn)?);
+            for message in pending.drain(..) {
+                if !composed.contains(&message) {
+                    session_work.extend(self.compose_message(
+                        &message,
+                        &mut withdrawn,
+                        whole_sessions.is_empty(),
+                    )?);
+                    composed.insert(message);
                 }
             }
-            // Messages whose statements came off another message's row, or
-            // that lost a statement to another message: each is composed
-            // from the statements it has now, again if it was composed
-            // before the statement moved.
-            for message in std::mem::take(&mut self.displaced) {
-                composed.remove(&message);
-                pending.push(message);
+            std::mem::swap(&mut pending, &mut self.displaced);
+        }
+        // A repeated source was reduced in its savepoint. Dependencies
+        // can still require a full reduction above. In either case settle
+        // events, calls and summaries just once at the published cut.
+        for (id, (pk, session_pk)) in repeats {
+            if !composed.contains(&id) {
+                self.composed += 1;
+                self.context.changes.message(tx, pk)?;
+                self.compose_dependents(pk, &id, session_pk)?;
             }
         }
         self.pair_calls(calls)?;
-        let mut event_work = events;
-        for event in std::mem::take(&mut self.events) {
-            event_work.entry(event).or_default();
-        }
-        self.compose_events(event_work, &whole_sessions)?;
+        self.compose_events(event_groups, events, &whole_sessions)?;
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
         }
         for session in session_work {
-            // A session waiting to be composed whole may show rows under
-            // names it no longer has: it is settled when it is composed.
-            if !waiting.contains(&session) {
-                self.settle_session(&session)?;
-            }
+            self.settle_session(&session)?;
         }
         for stated in newly_stated {
             let shown = self.ids.session(&stated)?;
@@ -572,8 +554,39 @@ impl<'c> CompositionWork<'_, 'c> {
                 self.context.changes.whole_session(pk);
             }
         }
-        parses::remove_released_texts(self.tx(), &self.released_texts)?;
+        std::mem::take(&mut self.alternate_holds).apply(tx, &mut self.released_texts)?;
+        parses::remove_released_texts(tx, &self.released_texts)?;
         parses::remove_released_groups(self.tx(), &released_groups)?;
+        Ok(())
+    }
+
+    fn name_stated_messages(
+        &mut self,
+        session: &str,
+        scope: MessageScope,
+        messages: &mut BTreeMap<String, WithContentPlace<()>>,
+    ) -> Result<()> {
+        let stated = self.ids.stated(session)?;
+        let renamed = stated.iter().any(|name| name != session);
+        for name in stated {
+            messages::visit_stated_keys(self.context.tx, &name, session, scope, |id, place| {
+                if renamed {
+                    let shown = self.ids.named_in(session, id)?;
+                    messages.entry(shown).or_default().record(place);
+                } else if let Some(work) = messages.get_mut(id) {
+                    work.record(place);
+                } else {
+                    messages.insert(
+                        id.to_owned(),
+                        WithContentPlace {
+                            at: Some(place),
+                            value: (),
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -612,6 +625,8 @@ impl<'c> CompositionWork<'_, 'c> {
     /// are computed from its parses' facts by its session summary
     /// (`summary/session.rs`).
     fn settle_session(&mut self, session: &str) -> Result<()> {
+        #[cfg(test)]
+        crate::writer::record::SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stated = self.ids.stated(session)?;
         // A session is a stub while only events name it: no parse states
         // its facts or a message of it.
@@ -673,10 +688,13 @@ impl<'c> CompositionWork<'_, 'c> {
     }
 
     fn stored_message_columns(&self, pk: i64) -> Result<Vec<Value>> {
-        let mut statement = self.tx().prepare_cached(&format!(
-            "SELECT {} FROM message WHERE pk=?1",
-            MESSAGE_COLUMNS.join(",")
-        ))?;
+        static SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT {} FROM message WHERE pk=?1",
+                MESSAGE_COLUMNS.join(",")
+            )
+        });
+        let mut statement = self.tx().prepare_cached(&SELECT)?;
         Ok(statement.query_row([pk], |row| {
             (0..MESSAGE_COLUMNS.len())
                 .map(|n| row.get::<_, Value>(n))
@@ -684,19 +702,11 @@ impl<'c> CompositionWork<'_, 'c> {
         })?)
     }
 
-    fn update_message(&self, pk: i64, row: &[Value]) -> Result<()> {
+    fn update_message(&self, sql: &str, pk: i64, row: &[Value]) -> Result<()> {
         self.tx()
-            .prepare_cached(&format!(
-                "UPDATE message SET {} WHERE pk=?1",
-                MESSAGE_COLUMNS
-                    .iter()
-                    .enumerate()
-                    .map(|(n, column)| format!("{column}=?{}", n + 2))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ))?
+            .prepare_cached(sql)?
             .execute(rusqlite::params_from_iter(
-                std::iter::once(Value::Integer(pk)).chain(row.iter().cloned()),
+                row.iter().chain(std::iter::once(&Value::Integer(pk))),
             ))?;
         Ok(())
     }
@@ -952,7 +962,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     } else {
                         parses::DocumentSourceOrder::default()
                     };
-                    Ok(compose::DocumentParse {
+                    Ok(compose::DocumentClaim {
                         input: &r.0,
                         source_order: order.revision(),
                         time: order.source_time,
@@ -1218,12 +1228,39 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
     columns
 });
 // A changed message start must rewrite its calls' copies of that start.
-const CONTENT_COLUMNS: usize = 28;
+const CONTENT_COLUMNS: usize = 4 + VALUE_COLUMNS.len();
+
+fn message_update(columns: &[&str]) -> String {
+    let assignments = columns
+        .iter()
+        .map(|name| format!("{name}=?"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("UPDATE message SET {assignments} WHERE pk=?")
+}
+
+static UPDATE_MESSAGE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| message_update(&MESSAGE_COLUMNS));
+static UPDATE_PLACEMENT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| message_update(&MESSAGE_COLUMNS[CONTENT_COLUMNS..]));
+
+fn message_cost(catalog: &polylogue_model::Catalog, m: &Message) -> Option<i64> {
+    catalog.cost_nusd(
+        m.model.as_deref(),
+        m.at.map(polylogue_model::Timestamp::unix_ms),
+        &m.usage,
+    )
+}
 
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
 /// blocks.
-pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value> {
+pub(super) fn value_columns(
+    m: &Message,
+    time: Vec<u8>,
+    words: i64,
+    catalog: &polylogue_model::Catalog,
+) -> Vec<Value> {
     let author = polylogue_model::WrittenBy::of(m);
     let attrs = {
         let mut a = serde_json::Map::new();
@@ -1273,11 +1310,7 @@ pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value
         int(reported_nusd(m.reported_cost_usd.as_ref())),
         // The cost derivation's value, written with the row so a first
         // build's derive does not rewrite every priced message.
-        int(polylogue_model::Catalog::active().cost_nusd(
-            m.model.as_deref(),
-            m.at.map(polylogue_model::Timestamp::unix_ms),
-            u,
-        )),
+        int(message_cost(catalog, m)),
         text(m.stop_reason.clone()),
         int(n(m.duration_ms)),
         Value::Integer(words),
@@ -1297,8 +1330,8 @@ pub(super) struct RowPlace<'a> {
     pub original_blocks: Option<u64>,
     /// The statement's own time, when the row shows another statement's.
     pub stated_at: Option<Option<i64>>,
-    /// The row's block rows name exactly the statement's texts.
-    pub blocks_name_texts: bool,
+    /// Texts the statement names separately from the shown blocks.
+    pub text_keys: Option<&'a str>,
     /// The statement the row is shown from.
     pub statement: &'a MessageStatement,
 }
@@ -1307,15 +1340,23 @@ pub(super) struct RowPlace<'a> {
 /// decides and the statement it is shown from.
 pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<Value>> {
     let held = row.statement;
-    let int = |x: Option<i64>| x.map_or(Value::Null, Value::Integer);
     let text = |x: Option<&str>| x.map_or(Value::Null, |x| Value::Text(x.to_owned()));
-    let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len());
+    // Inserts append the row key and ID to this same buffer.
+    let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len() + 2);
     columns.push(Value::Integer(row.session_pk));
     columns.push(Value::Blob(held.hash.clone()));
     columns.push(held.blocks_hash.clone().map_or(Value::Null, Value::Blob));
     columns.push(text(row.original_blocks.map(|n| n.to_string()).as_deref()));
     columns.extend(values);
-    columns.extend([
+    columns.extend(placement_columns(row)?);
+    Ok(columns)
+}
+
+fn placement_columns(row: &RowPlace<'_>) -> Result<[Value; 22]> {
+    let held = row.statement;
+    let int = |x: Option<i64>| x.map_or(Value::Null, Value::Integer);
+    let text = |x: Option<&str>| x.map_or(Value::Null, |x| Value::Text(x.to_owned()));
+    Ok([
         Value::Blob(row.order.to_owned()),
         Value::Integer(held.input_pk),
         Value::Integer(held.chain),
@@ -1342,15 +1383,10 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<
         Value::Integer(held.stored.start),
         Value::Integer(held.stored.length),
         held.layout.value()?,
-        if row.blocks_name_texts {
-            Value::Null
-        } else {
-            text(held.text_keys.as_deref())
-        },
+        text(row.text_keys),
         text((held.session != row.shown_session).then_some(held.session.as_str())),
         int(row.stated_at.flatten()),
-    ]);
-    Ok(columns)
+    ])
 }
 
 pub(crate) fn outcome_columns(o: &ToolOutcome) -> (&'static str, Option<String>, Option<i64>) {

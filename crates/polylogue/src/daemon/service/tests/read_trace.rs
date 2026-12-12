@@ -54,7 +54,10 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
                 end,
                 route: polylogue_model::Route::Live,
                 shown: true,
-            } => Some((input.clone(), *chain, *start, *end)),
+                stated_message: None,
+                stated_session: None,
+                field_groups,
+            } if field_groups.is_empty() => Some((input.clone(), *chain, *start, *end)),
             _ => None,
         })
         .unwrap();
@@ -96,6 +99,104 @@ fn trace_shows_record_chain_and_names_unbuilt_sources() {
     d.pause_notices();
     let repeated = crate::test_answers::read(read("message:claude-code:u1").answer(&d.daemon));
     assert_eq!(repeated.document.items, first.document.items);
+}
+
+#[test]
+fn trace_credits_the_exact_conversations_in_an_imported_export() {
+    use polylogue_model::{FieldGroup, Route};
+
+    let conversation = |id: &str, start: i64, parts: &[&str], time, metadata| {
+        json!({
+            "conversation_id": id, "title": id, "create_time": start,
+            "current_node": "shared", "mapping": {
+                "shared": {
+                    "id": "shared", "parent": null, "children": [],
+                    "message": {
+                        "id": "shared", "author": {"role": "assistant"},
+                        "create_time": time, "recipient": "all",
+                        "content": {"content_type": "text", "parts": parts},
+                        "metadata": metadata
+                    }
+                }
+            }
+        })
+    };
+    let export = json!([
+        conversation("original", 1, &["fixture answer"], None, json!({})),
+        conversation("clock", 3, &[], Some(2), json!({})),
+        conversation(
+            "model",
+            4,
+            &[],
+            None,
+            json!({"model_slug": "fixture-model"})
+        )
+    ]);
+    let d = test_daemon::start("trace import");
+    let path = d.dir.path().join("conversations.json");
+    std::fs::write(&path, serde_json::to_vec(&export).unwrap()).unwrap();
+    crate::test_answers::ok(
+        Call::new("import", json!({"paths": [path]}))
+            .by_operator()
+            .answer(&d.daemon),
+    );
+    d.wait_for(|status| status["store"]["sessions_physical"] == 4);
+
+    let page = crate::test_answers::read(read("message:chatgpt:shared").answer(&d.daemon));
+    let trace = card(&page);
+    let reader = d.daemon.reads.reader().unwrap();
+    let blobs = reader.blob_reader().unwrap();
+    let mut sources = Vec::new();
+    for step in &trace.chain {
+        let TraceStep::InputRecord {
+            input,
+            chain: 1,
+            start,
+            end,
+            route: Route::Export,
+            shown,
+            stated_message,
+            stated_session,
+            field_groups,
+        } = step
+        else {
+            continue;
+        };
+        assert_eq!(
+            stated_message.as_ref().unwrap().to_string(),
+            "chatgpt:shared"
+        );
+        let bytes = reader.stored_range(input, 1, *start, *end, &blobs).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let session = stated_session.as_ref().unwrap().to_string();
+        assert_eq!(
+            original["conversation_id"],
+            session.strip_prefix("chatgpt:").unwrap()
+        );
+        sources.push((session, *shown, field_groups.as_slice()));
+    }
+    assert_eq!(
+        sources,
+        [
+            ("chatgpt:original".into(), true, &[][..]),
+            ("chatgpt:clock".into(), false, &[FieldGroup::Time][..]),
+            ("chatgpt:model".into(), false, &[FieldGroup::Model][..]),
+        ]
+    );
+    for format in [Format::Terminal, Format::Markdown, Format::Html] {
+        let text = encoded(&page, format);
+        for (group, session) in [("time", "clock"), ("model", "model")] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(&format!("(contributes {group})"))
+                        && line.contains(&format!(
+                            "stated message:chatgpt:shared in session:chatgpt:{session}"
+                        ))),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("fixture answer") && !text.contains("fixture-model"));
+    }
 }
 
 #[test]

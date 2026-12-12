@@ -262,8 +262,8 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     );
     let _daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 0);
-    let archive = polylogue_store::Archive::at(env.archive());
-    let reads = polylogue_store::ReadPool::open(&archive).unwrap();
+    let archive = polylogue_store::paths::HomePaths::of(env.archive());
+    let reads = polylogue_store::ReadPool::observe(&archive).unwrap();
     let mut mcp = Mcp::start(&env);
     for (source, request_id, empty) in [
         ("startup", "native-context-startup", false),

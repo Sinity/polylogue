@@ -508,6 +508,37 @@ fn the_newest_snapshot_is_the_current_schema() {
     );
 }
 
+#[test]
+fn requesting_a_reread_keeps_the_visible_parser_provenance() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    for group in GROUPS {
+        conn.execute_batch(group.sql).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO input_key(pk,id,origin) VALUES (1,'multiplexed','browser-capture');
+         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting,force_reparse)
+         VALUES (1,1,'parsed','previous',50,0,1);",
+    )
+    .unwrap();
+    let recorded = crate::parse_state::state_of_input(&conn, "multiplexed", 1).unwrap();
+    assert_eq!(recorded.version(), Some("previous"));
+    let scheduled = crate::parse_state::state(&conn, 1, 1).unwrap();
+    assert_eq!(
+        polylogue_model::chain::parse_need(
+            &scheduled,
+            &polylogue_model::chain::ChainFacts {
+                stored: 50,
+                parser: Some("previous".to_owned()),
+                finished: true,
+            },
+        ),
+        polylogue_model::chain::ParseNeed::Whole,
+    );
+    crate::parse_state::write(&conn, 1, 1, &recorded, None).unwrap();
+    assert_eq!(crate::parse_state::state(&conn, 1, 1).unwrap(), recorded);
+}
+
 /// Appends a snapshot when the recorded declarations and versions change.
 fn record_snapshot(dir: &Path, now: &Snapshot) -> Option<u32> {
     std::fs::create_dir_all(dir).unwrap();

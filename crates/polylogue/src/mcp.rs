@@ -16,7 +16,7 @@ use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use command_surface::Answer;
 use polylogue_model::LockExt as _;
 #[cfg(test)]
-use polylogue_store::Archive;
+use polylogue_store::paths::HomePaths;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, CompleteRequestParams,
     CompleteResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, Implementation,

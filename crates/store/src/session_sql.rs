@@ -347,20 +347,59 @@ pub fn triage_score(s: &str) -> String {
     )
 }
 
-/// The message population of the reader's recorded parent prefixes, including own rows.
-/// Limits compare the position of a branch point in the composed ancestry rather
-/// than treating an ancestor's entire history as inherited.
-pub fn parent_prefix_messages(s: &str) -> String {
+/// Origin-native call IDs can follow a ChatGPT message to another owner.
+/// Resolve them through the exact statement that supports the shown blocks.
+pub(crate) fn tool_call_membership(session: &str, call: &str, chatgpt: bool) -> String {
+    let own = format!(
+        "SELECT t.pk FROM tool_call t JOIN session s ON s.pk=t.session_pk
+         WHERE s.id={session} AND t.call_id={call}"
+    );
+    if !chatgpt {
+        return own;
+    }
     format!(
-        "WITH RECURSIVE ancestors(pk,id,depth,path,child_id,point,copied) AS (SELECT {s}.pk,{s}.id,0,'/'||{s}.pk||'/',NULL,NULL,0 UNION ALL SELECT p.pk,p.id,a.depth+1,a.path||p.pk||'/',a.id,l.branch_point,(EXISTS(SELECT 1 FROM shared_prefix pc WHERE pc.child_id=a.id AND pc.parent_id=p.id AND pc.explicit_members=1) OR l.copies_prefix=1 AND l.branch_point IS NULL) FROM ancestors a JOIN session_prefix l ON l.child_id=a.id JOIN session p ON p.id=l.parent_id AND p.has_transcript=1 WHERE a.copied=0 AND instr(a.path,'/'||p.pk||'/')=0 AND (l.branch_point IS NULL OR (SELECT count(*) FROM session_prefix conflicting WHERE conflicting.child_id=a.id AND conflicting.branch_point IS NOT NULL)=1)), candidates AS (SELECT a.*,m.pk AS message_pk,m.id AS message_id,m.session_order FROM ancestors a JOIN message m ON m.session_pk=a.pk WHERE {}) SELECT DISTINCT c.message_pk FROM candidates c WHERE c.depth=0 OR NOT EXISTS(SELECT 1 FROM ancestors edge WHERE edge.depth>0 AND instr(c.path,edge.path)=1 AND ((edge.copied=1 AND NOT(EXISTS(SELECT 1 FROM shared_prefix_message pm WHERE pm.child_id=edge.child_id AND pm.parent_id=edge.id AND pm.message_id=c.message_id) OR EXISTS(SELECT 1 FROM message_parse ms JOIN shared_prefix pc ON pc.input_pk=ms.input_pk AND pc.chain=ms.chain AND pc.explicit_members=0 WHERE ms.message_id=(SELECT id FROM message WHERE pk=c.message_pk) AND pc.child_id=edge.child_id AND pc.parent_id=edge.id AND NOT EXISTS(SELECT 1 FROM shared_prefix explicit WHERE explicit.child_id=pc.child_id AND explicit.parent_id=pc.parent_id AND explicit.input_pk=pc.input_pk AND explicit.chain=pc.chain AND explicit.explicit_members=1)))) OR (edge.copied=0 AND NOT EXISTS(SELECT 1 FROM candidates point WHERE point.message_id=edge.point AND instr(point.path,edge.path)=1 AND (c.depth>point.depth OR c.depth=point.depth AND (c.session_order,c.message_id)<=(point.session_order,point.message_id))))))",
-        own_messages("m", None)
+        "{own}
+         UNION ALL
+         SELECT t.pk FROM message m JOIN session s ON s.pk=m.session_pk
+         JOIN tool_call t ON t.session_pk=m.session_pk AND t.call_id={call}
+         JOIN block b ON b.pk=t.call_block_pk AND b.message_pk=m.pk
+         WHERE m.id='chatgpt:'||{call} AND m.duplicate_of IS NULL AND s.id<>{session}
+           AND ((m.stated_session={session} AND m.stated_id IS NULL)
+             OR EXISTS(SELECT 1 FROM message_other_parse o
+                WHERE o.message_pk=m.pk AND o.message_id=m.id AND o.session_id={session}
+                  AND o.blocks_hash=m.blocks_hash))"
     )
 }
+
+/// Indexed test for whether a session can have inherited rows. Only a
+/// negative answer allows the plain own-session read. The parent walk
+/// decides which messages the evidence actually supports.
+pub(crate) fn may_inherit(s: &str) -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM shared_prefix p WHERE p.child_id={s}.id)
+          OR EXISTS(SELECT 1 FROM session_link l WHERE l.child_id={s}.id
+                    AND l.kind<>'reference' AND (l.copies_prefix OR l.kind<>'spawn'))
+          OR ({s}.origin='chatgpt' AND (
+            EXISTS(SELECT 1 FROM message m WHERE m.stated_session={s}.id AND m.stated_id IS NULL
+                   AND m.session_pk<>{s}.pk AND m.duplicate_of IS NULL)
+            OR EXISTS(SELECT 1 FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
+                      WHERE o.session_id={s}.id AND o.message_id=m.id
+                        AND m.session_pk<>{s}.pk AND m.duplicate_of IS NULL))))"
+    )
+}
+
+/// SQL needs the same population before filtering, sorting and counting.
+/// An incomplete selection gives json_each no rows, hence a NULL sum.
+/// Keep the key list outside the message lookup so it runs once per evaluation.
 pub fn cost_with_parents(s: &str) -> String {
     format!(
-        "(SELECT sum(m.cost_nusd) FROM message m WHERE m.pk IN ({}) AND {})",
-        parent_prefix_messages(s),
-        crate::measure::response_rows()
+        "CASE WHEN {} THEN
+           (SELECT sum(m.cost_nusd) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
+            CROSS JOIN message m ON m.pk=k.value WHERE {})
+         ELSE {} END",
+        may_inherit(s),
+        own_responses(),
+        own_cost(s),
     )
 }
 

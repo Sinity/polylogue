@@ -37,6 +37,9 @@ pub struct ReadStep {
     /// Continue from a previous page's cursor
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Continue a fixed population accepted by an earlier read
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_run: Option<polylogue_model::RunId>,
     /// A page, a stream the command line writes a file from, or a bundle's stream
     #[serde(default, skip_serializing_if = "is_page")]
     #[schemars(extend("unlisted" = true))]

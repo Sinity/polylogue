@@ -42,7 +42,7 @@ fn active(w: &TestArchive) -> Vec<Json> {
 }
 
 #[test]
-fn a_replaced_chain_recomputes_the_marks_of_its_session() {
+fn a_replaced_chain_recomputes_only_the_marks_its_changes_affect() {
     let w = test_archive();
     let mut messages = restating("messages", 0, &[("a", "A"), ("b", "B"), ("c", "C")]);
     messages.parse[0].output.messages[1].message.parent =
@@ -119,10 +119,8 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
         conn.query_row("SELECT count(*) FROM recomputed_marks", [], |row| row
             .get::<_, i64>(0))
             .unwrap(),
-        // A replaced chain's sessions are summarized again from their first
-        // row, whichever of its statements changed: the marks of repeated
-        // messages and of the active path are both computed again.
-        2
+        // A hook timestamp affects neither repeated messages nor the path.
+        0
     );
     assert_eq!(path(), [Some(1), Some(1), Some(0)]);
 
@@ -136,7 +134,16 @@ fn a_replaced_chain_recomputes_the_marks_of_its_session() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        2
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM recomputed_marks WHERE name='duplicates'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
     );
 
     hooks.parse[0].output.push_event(marker);

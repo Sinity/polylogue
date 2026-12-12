@@ -117,8 +117,12 @@ fn mcp_answer(
         .filter(|(k, _)| names.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let answer =
-        crate::mcp::tests::structured_call_as(&w.daemon.archive, c.name, arguments, request_id);
+    let answer = crate::mcp::tests::structured_call_as(
+        w.daemon.archive.paths(),
+        c.name,
+        arguments,
+        request_id,
+    );
     crate::protocol::into_value(answer).map_err(|error| {
         format!(
             "{}: {}",

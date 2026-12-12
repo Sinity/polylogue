@@ -288,21 +288,18 @@ fn delete_reinsert_does_not_keep_the_old_run_and_plain_append_stays_incremental(
 #[test]
 fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
     // Rows already stored under a revision of 1, as a restored vectors.db has.
-    let conn = Connection::open_in_memory().unwrap();
-    crate::authored_records::test_db::attach(&conn, "vectors", crate::schema::VECTORS.base);
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let mut v = Vectors::writer(&archive, 256).unwrap();
     for hash in 1..=3u8 {
-        conn.execute("INSERT INTO vectors.vector(text_hash,embedding_key,chunk,chunk_chars,dims,vector,embedded_at) VALUES(?1,?2,0,6000,2,x'0000803f00000000',10)",params![vec![hash],KEY]).unwrap();
+        v.conn.execute("INSERT INTO vectors.vector(text_hash,embedding_key,chunk,chunk_chars,dims,vector,embedded_at) VALUES(?1,?2,0,6000,2,x'0000803f00000000',10)",params![vec![hash],KEY]).unwrap();
     }
-    conn.execute(
-        "INSERT INTO vectors.key_revision(embedding_key, revision) VALUES (?1, 1)",
-        [KEY],
-    )
-    .unwrap();
-    let mut v = Vectors {
-        conn,
-        writable: true,
-        calls: Default::default(),
-    };
+    v.conn
+        .execute(
+            "INSERT INTO vectors.key_revision(embedding_key, revision) VALUES (?1, 1)",
+            [KEY],
+        )
+        .unwrap();
     assert_eq!(v.revision(KEY).unwrap(), 1);
     let base = v.load(KEY).unwrap();
     assert_eq!(base.vectors(), 3);

@@ -26,6 +26,8 @@ CREATE TABLE parse_state (
   -- activity time of its input in the catch-up order once it is parsed,
   -- which is its file's time until then.
   stated_activity_at   INTEGER,
+  -- A requested reread does not change which parser produced the visible rows.
+  force_reparse     INTEGER NOT NULL DEFAULT 0 CHECK (force_reparse IN (0, 1)),
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;
@@ -179,8 +181,8 @@ CREATE TABLE message_hook_field (
   PRIMARY KEY (input_pk, chain, message_id, source_block_position, field)
 ) STRICT, WITHOUT ROWID;
 
--- One count of records or fields a chain's parse did not use:
--- 'skipped:<kind>: <reason>', 'unreadable:<kind>: <reason>' or 'field:<kind>.<path>'.
+-- One chain's count for a skipped or unreadable record, an unread
+-- field or a field fault. Only positive diagnostics contribute to status.
 CREATE TABLE parse_unused (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
@@ -188,8 +190,45 @@ CREATE TABLE parse_unused (
   item              TEXT NOT NULL,
   count             INTEGER NOT NULL,
   counted_only      INTEGER NOT NULL DEFAULT 0,
+  diagnostic        TEXT AS (CASE WHEN count > 0 AND (item GLOB 'field:*'
+                      OR item GLOB 'unreadable:*' OR item GLOB 'fault:*') THEN item END),
   PRIMARY KEY (input_pk, chain, item)
 ) STRICT, WITHOUT ROWID;
+
+-- Positive totals for status. The chain rows above still own the evidence,
+-- including skips and zeros. Rank fields separately so even an unchanged
+-- status read needs only the first twenty fields and the fault reasons.
+CREATE TABLE capture_total (
+  item              TEXT PRIMARY KEY,
+  count             INTEGER NOT NULL,
+  is_field          INTEGER AS (item GLOB 'field:*')
+) STRICT, WITHOUT ROWID;
+CREATE INDEX capture_rank ON capture_total(is_field, count DESC, item);
+
+CREATE TRIGGER parse_unused_added AFTER INSERT ON parse_unused
+WHEN NEW.diagnostic IS NOT NULL BEGIN
+  INSERT INTO capture_total(item, count) VALUES (NEW.item, NEW.count)
+    ON CONFLICT(item) DO UPDATE SET count = count + NEW.count;
+END;
+CREATE TRIGGER parse_unused_removed AFTER DELETE ON parse_unused
+WHEN OLD.diagnostic IS NOT NULL BEGIN
+  UPDATE capture_total SET count = count - OLD.count WHERE item = OLD.item;
+  DELETE FROM capture_total WHERE item = OLD.item AND count = 0;
+END;
+CREATE TRIGGER parse_unused_changed AFTER UPDATE OF item, count ON parse_unused
+WHEN OLD.diagnostic = NEW.diagnostic BEGIN
+  UPDATE capture_total SET count = count + (NEW.count - OLD.count) WHERE item = NEW.item;
+END;
+-- A rename or a transition through zero withdraws one contribution and
+-- may start another. A NULL diagnostic contributes nothing.
+CREATE TRIGGER parse_unused_moved AFTER UPDATE OF item, count ON parse_unused
+WHEN OLD.diagnostic IS NOT NEW.diagnostic BEGIN
+  UPDATE capture_total SET count = count - OLD.count WHERE item = OLD.diagnostic;
+  DELETE FROM capture_total WHERE item = OLD.diagnostic AND count = 0;
+  INSERT INTO capture_total(item, count)
+    SELECT NEW.diagnostic, NEW.count WHERE NEW.diagnostic IS NOT NULL
+    ON CONFLICT(item) DO UPDATE SET count = count + NEW.count;
+END;
 
 -- One content group: a zstd frame of pieces (texts, or message and event
 -- parse content) laid out in the order a parse worker wrote them. Its bytes

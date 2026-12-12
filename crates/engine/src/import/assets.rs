@@ -21,6 +21,37 @@ impl Engine {
     }
 }
 
+/// Which import observations need an asset row, and the identities it holds.
+pub(super) fn member_projection(
+    origin: &str,
+    membership: &polylogue_store::ImportMember,
+) -> Option<(Option<String>, Option<String>)> {
+    let member = &membership.member;
+    let source_id = export_assets()
+        .find_map(|rules| (rules.member_id)(member))
+        .map(str::to_owned);
+    let sidecar = export_assets()
+        .filter(|rules| {
+            rules
+                .sidecar_origin
+                .is_none_or(|origin| membership.format.as_deref() == Some(origin))
+        })
+        .find_map(|rules| (rules.sidecar_kind)(member))
+        .map(str::to_owned);
+    // Attachments resolve through their import's rows: a
+    // transcript's row names its import, and a kept file's row holds
+    // its path there. A transcript of an origin without attachments,
+    // other than a bundle, that names no attachment and no sidecar,
+    // has nothing to resolve: a folder of one-event files records no
+    // row per file.
+    let parsed_without_attachments = origin != polylogue_model::bundle::FORMAT
+        && polylogue_sources::origin::by_name(origin).is_some_and(|origin| {
+            origin.support == polylogue_sources::Support::Parsed && origin.assets.is_none()
+        });
+    (!parsed_without_attachments || source_id.is_some() || sidecar.is_some())
+        .then_some((source_id, sidecar))
+}
+
 /// Installs into `writer`'s index the export associations it does not hold
 /// yet. They come from stored observations and sidecars, so an index is
 /// given them before it parses a message that names an asset.
@@ -34,31 +65,10 @@ pub(crate) fn refresh(
         let (members, through) = reads.reader()?.unindexed_import_members()?;
         let mut staged = ExportItems::new()?;
         for source in members {
-            let member = &source.membership.member;
-            let source_id = export_assets()
-                .find_map(|rules| (rules.member_id)(member))
-                .map(str::to_owned);
-            let sidecar = export_assets()
-                .filter(|rules| {
-                    rules
-                        .sidecar_origin
-                        .is_none_or(|origin| source.membership.format.as_deref() == Some(origin))
-                })
-                .find_map(|rules| (rules.sidecar_kind)(member))
-                .map(str::to_owned);
-            // Attachments resolve through their import's rows: a
-            // transcript's row names its import, and a kept file's row holds
-            // its path there. A transcript of an origin without attachments,
-            // other than a bundle, that names no attachment and no sidecar,
-            // has nothing to resolve: a folder of one-event files records no
-            // row per file.
-            let parsed_without_attachments = source.origin != polylogue_model::bundle::FORMAT
-                && polylogue_sources::origin::by_name(&source.origin).is_some_and(|origin| {
-                    origin.support == polylogue_sources::Support::Parsed && origin.assets.is_none()
-                });
-            if parsed_without_attachments && source_id.is_none() && sidecar.is_none() {
+            let Some((source_id, sidecar)) = member_projection(&source.origin, &source.membership)
+            else {
                 continue;
-            }
+            };
             stage(
                 &mut staged,
                 &AssetRow::Member {

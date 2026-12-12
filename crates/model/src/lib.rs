@@ -60,6 +60,7 @@ pub use route::{FieldGroup, FinishState, Route};
 mod alternate;
 mod session;
 pub mod settings;
+pub mod statement;
 mod usage;
 pub mod user;
 pub use alternate::{

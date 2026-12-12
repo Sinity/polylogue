@@ -46,18 +46,13 @@ pub enum Again {
     OriginWaiting(String),
 }
 
-/// The chains made pending by [`Again::Origin`]: no parser version is empty.
-const AGAIN: &str = "";
-
 impl IndexWriterThread {
     pub(super) fn again(&mut self, again: &Again) -> Result<u64> {
         let of_origin = "input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)";
         if let Again::OriginWaiting(origin) = again {
             return Ok(self.index.query_row(
-                &format!(
-                    "SELECT count(*) FROM parse_state WHERE parser_version = ?2 AND {of_origin}"
-                ),
-                params![origin, AGAIN],
+                &format!("SELECT count(*) FROM parse_state WHERE force_reparse=1 AND {of_origin}"),
+                [origin],
                 |row| row.get::<_, i64>(0),
             )? as u64);
         }
@@ -70,8 +65,8 @@ impl IndexWriterThread {
                 0
             }
             Again::Origin(origin) => tx.execute(
-                &format!("UPDATE parse_state SET parser_version = ?2 WHERE {of_origin}"),
-                params![origin, AGAIN],
+                &format!("UPDATE parse_state SET force_reparse=1 WHERE {of_origin}"),
+                [origin],
             )? as u64,
             Again::OriginWaiting(_) => unreachable!("answered above"),
         };
@@ -136,21 +131,25 @@ impl IndexWriterThread {
 /// is the most recent has changed. Every session they name is composed
 /// whole, and each input's place in the catch-up order is taken from its
 /// most recent chain.
-pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
+pub(crate) fn recompose_inputs(
+    tx: &Connection,
+    counter: i64,
+    input_pks: &[i64],
+    catalog: &polylogue_model::Catalog,
+) -> Result<()> {
+    let changes = crate::change_summary::ChangeSummary::default();
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        super::statements::Named::read(tx, &changes, super::statements::Scope::Input(*pk))?
-            .changed(tx, &mut touched)?;
+        super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched)?;
     }
     session_rows::compose(
         &session_rows::Context {
             tx,
             counter,
             changes: &changes,
+            catalog,
         },
         touched,
-        &std::collections::BTreeSet::new(),
     )?;
     for pk in input_pks {
         let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;

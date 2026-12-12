@@ -12,6 +12,7 @@ struct Key {
     message_pk: MessagePk,
     id: String,
     order: i64,
+    inherited: bool,
 }
 
 struct Prefix {
@@ -69,12 +70,29 @@ row! {
     }
 }
 
+/// A listed copy (`p`) can reach the canonical row (`m`) when the
+/// recorded parent owns it, states it, or itself has an exact copy from
+/// its owner.
+macro_rules! listed_copy_evidence {
+    () => {
+        "(m.session_pk=(SELECT pk FROM session WHERE id=p.parent_id)
+          OR (m.stated_session=p.parent_id AND m.stated_id IS NULL)
+          OR EXISTS(SELECT 1 FROM message_other_parse o
+                    WHERE o.message_pk=m.pk AND o.message_id=p.message_id AND o.session_id=p.parent_id)
+          OR EXISTS(SELECT 1 FROM shared_prefix_message prior JOIN session owner ON owner.pk=m.session_pk
+                    WHERE prior.child_id=p.parent_id AND prior.parent_id=owner.id
+                      AND prior.message_id=p.message_id))"
+    };
+}
+
 row! {
     /// A parent's message that a copy lists by name, at its stated place in
     /// the copying reading.
     struct ListedMessage {
         pk: MessagePk,
         id: String,
+        session_pk: SessionPk,
+        session: SessionId,
         record_order: i64,
         source_input: String,
         source_chain: i64,
@@ -84,13 +102,48 @@ row! {
     }
     statements {
         const OF_COPY = concat!(
-            super::order::record_ranks!(),
-            "SELECT DISTINCT m.pk, m.id, c.record_order, p.source_input, p.source_chain, p.source_version, p.position, p.record_position
-            FROM shared_prefix_message p JOIN message m ON m.id=p.message_id JOIN record_ranks c ON c.pk=m.pk
-            WHERE p.child_id=?2 AND p.parent_id=?3 AND m.session_pk=?1 AND m.duplicate_of IS NULL"
+            "WITH members AS (
+               SELECT DISTINCT p.message_id, m.pk, m.session_pk,
+                      p.source_input, p.source_chain, p.source_version, p.position, p.record_position
+               FROM shared_prefix_message p LEFT JOIN message m ON m.id=p.message_id
+                 AND m.duplicate_of IS NULL AND ",
+            listed_copy_evidence!(),
+            " WHERE p.child_id=?1 AND p.parent_id=?2),
+             ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
+                       FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
+                         AND duplicate_of IS NULL)
+             SELECT p.pk, p.message_id AS id, p.session_pk, s.id AS session, r.ordinal AS record_order,
+                    p.source_input,p.source_chain,p.source_version,p.position,p.record_position
+             FROM members p JOIN ranks r ON r.pk=p.pk JOIN session s ON s.pk=p.session_pk",
         );
+        const STATED_ELSEWHERE = "WITH members AS (
+            SELECT m.pk,m.id AS message_id,m.session_pk,m.input_pk,m.source_chain AS chain,m.position,m.record_position
+            FROM message m WHERE m.stated_session=?1 AND m.stated_id IS NULL AND m.session_pk<>?2
+              AND m.duplicate_of IS NULL
+            UNION ALL
+            SELECT m.pk,m.id,m.session_pk,o.input_pk,o.chain,o.position,o.record_position
+            FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
+            WHERE o.session_id=?1 AND o.message_id=m.id AND m.session_pk<>?2 AND m.duplicate_of IS NULL),
+          ranks AS (SELECT pk, row_number() OVER (PARTITION BY session_pk ORDER BY session_order,id)-1 AS ordinal
+                    FROM message WHERE session_pk IN (SELECT DISTINCT session_pk FROM members)
+                      AND duplicate_of IS NULL)
+          SELECT m.pk,m.message_id AS id,m.session_pk,s.id AS session,r.ordinal AS record_order,
+                 i.id AS source_input,m.chain AS source_chain,p.parser_version AS source_version,
+                 CAST(m.position AS TEXT) AS position,CAST(m.record_position AS TEXT) AS record_position
+          FROM members m JOIN ranks r ON r.pk=m.pk JOIN session s ON s.pk=m.session_pk
+          JOIN input_key i ON i.pk=m.input_pk JOIN parse_state p ON p.input_pk=m.input_pk AND p.chain=m.chain
+          WHERE NOT EXISTS(SELECT 1 FROM shared_prefix_message listed WHERE listed.child_id=?1
+            AND listed.message_id=m.message_id AND listed.input_pk=m.input_pk AND listed.chain=m.chain)";
     }
 }
+
+const MISSING_LISTED_MESSAGES: &str = concat!(
+    "SELECT DISTINCT p.message_id FROM shared_prefix_message p
+     WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(
+       SELECT 1 FROM message m WHERE m.id=p.message_id AND m.duplicate_of IS NULL AND ",
+    listed_copy_evidence!(),
+    ") ORDER BY p.message_id",
+);
 
 row! {
     /// A message's session and its place there.
@@ -110,6 +163,33 @@ struct CopiedKey {
     sequence: u64,
     position: u64,
     key: Key,
+}
+
+impl ListedMessage {
+    fn into_copy(self) -> Result<CopiedKey> {
+        let coordinate = |value: &str| -> Result<u64> {
+            value.parse().map_err(|_| {
+                StoreError::stored_data(format!(
+                    "a listed copy's coordinate {value:?} is not a number"
+                ))
+            })
+        };
+        Ok(CopiedKey {
+            input: self.source_input,
+            chain: self.source_chain,
+            version: self.source_version,
+            sequence: coordinate(&self.position)?,
+            position: coordinate(&self.record_position)?,
+            key: Key {
+                session_pk: self.session_pk,
+                session: self.session,
+                message_pk: self.pk,
+                id: self.id,
+                order: self.record_order,
+                inherited: true,
+            },
+        })
+    }
 }
 
 struct Frame {
@@ -152,6 +232,7 @@ pub struct MessageSelection<'r, 'a> {
     own: Option<(SessionPk, SessionId)>,
     with_parents: Option<Vec<Key>>,
     parents: Parents,
+    copied_path: CopiedPath,
     /// Whether tool results carry their structured data; a text read leaves
     /// it unread ([`Self::for_text`]).
     structured: bool,
@@ -175,8 +256,7 @@ impl<'a> Reader<'a> {
         // Resolve only inherited headers by key. The parent walk supplies
         // their order, including a copied prefix whose order differs from
         // its source session. Transcript bodies remain unread here.
-        let messages =
-            serde_json::to_string(&keys.iter().map(|key| key.message_pk.0).collect::<Vec<_>>())?;
+        let messages = key_list(&keys)?;
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
             "SELECT picked.key,
@@ -194,12 +274,23 @@ impl<'a> Reader<'a> {
         let spans =
             statement.query_map([messages], |row| <(usize, usize, usize)>::try_from(row))?;
         let mut parts: Vec<polylogue_model::read::CompositionPart> = Vec::new();
+        let path = CopiedPath::of(conn, pk, id)?;
         for span in spans {
             let (item, start, end) = span?;
-            let session = &keys[item].session;
+            let key = &keys[item];
+            let session = &key.session;
+            let inherited_branch = path.mark(key).map(|mark| match mark {
+                Some(true) => polylogue_model::read::BranchState::Active,
+                Some(false) => polylogue_model::read::BranchState::Abandoned {
+                    n: None,
+                    total: None,
+                },
+                None => polylogue_model::read::BranchState::default(),
+            });
             if let Some(last) = parts.last_mut()
                 && &last.session == session
                 && last.end == start
+                && last.inherited_branch == inherited_branch
             {
                 last.end = end;
             } else {
@@ -208,6 +299,7 @@ impl<'a> Reader<'a> {
                     start,
                     end,
                     inherited: true,
+                    inherited_branch,
                     joined_by: None,
                 });
             }
@@ -221,11 +313,18 @@ impl<'a> Reader<'a> {
         with_parents: bool,
     ) -> Result<MessageSelection<'r, 'a>> {
         let own = self.session_pk(id)?.map(|pk| (pk, id.clone()));
-        let has_parents = with_parents
-            && !crate::lineage::inherited_prefixes(self.conn()?, &id.to_string())?.is_empty();
+        let has_parents = if let Some((pk, _)) = own.as_ref().filter(|_| with_parents) {
+            has_parent_history(self.conn()?, *pk)?
+        } else {
+            false
+        };
         let (keys, issues, _) = match own.as_ref().filter(|_| has_parents) {
             Some((pk, _)) => parent_keys(self.conn()?, *pk, id, true)?,
             None => (Vec::new(), Vec::new(), false),
+        };
+        let copied_path = match own.as_ref().filter(|_| has_parents) {
+            Some((pk, _)) => CopiedPath::of(self.conn()?, *pk, id)?,
+            None => CopiedPath::default(),
         };
         self.check()?;
         Ok(MessageSelection {
@@ -233,10 +332,48 @@ impl<'a> Reader<'a> {
             own,
             with_parents: has_parents.then_some(keys),
             parents: Parents { issues },
+            copied_path,
             structured: true,
             visibility: None,
         })
     }
+}
+
+#[derive(Default)]
+struct CopiedPath {
+    chatgpt: bool,
+    members: HashSet<String>,
+    marked: bool,
+}
+
+impl CopiedPath {
+    fn of(conn: &Connection, pk: SessionPk, session: &SessionId) -> Result<Self> {
+        if session.origin().as_str() != "chatgpt" {
+            return Ok(Self::default());
+        }
+        let members: Vec<String> = conn.values(
+            "SELECT message_id FROM active_path_elsewhere WHERE session_pk=?1",
+            [pk],
+        )?;
+        let marked = !members.is_empty() || conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM message WHERE session_pk=?1 AND on_active_path IS NOT NULL)",
+            [pk],
+        )?;
+        Ok(Self {
+            chatgpt: true,
+            members: members.into_iter().collect(),
+            marked,
+        })
+    }
+
+    fn mark(&self, key: &Key) -> Option<Option<bool>> {
+        (self.chatgpt && key.inherited).then(|| self.marked.then(|| self.members.contains(&key.id)))
+    }
+}
+
+fn has_parent_history(conn: &Connection, pk: SessionPk) -> Result<bool> {
+    let test = crate::session_sql::may_inherit("s");
+    conn.exists(&format!("SELECT {test} FROM session s WHERE s.pk=?1"), [pk])
 }
 
 fn parent_frame(
@@ -311,6 +448,27 @@ fn parent_frame(
     })
 }
 
+fn key_list(keys: &[Key]) -> Result<String> {
+    Ok(serde_json::to_string(
+        &keys.iter().map(|key| key.message_pk.0).collect::<Vec<_>>(),
+    )?)
+}
+
+/// One bound SQL value for the complete transcript, independent of the
+/// number of keys. Usage and SQL fields need neither bodies nor branch marks.
+pub(crate) fn composed_keys(conn: &Connection, pk: SessionPk, id: &SessionId) -> Result<String> {
+    let (keys, issues, _) = parent_keys(conn, pk, id, true)?;
+    require_complete(&issues)?;
+    key_list(&keys)
+}
+
+fn require_complete(issues: &[ParentIssue]) -> Result<()> {
+    match issues.first() {
+        Some(issue) => Err(StoreError::IncompleteParents(Box::new(issue.clone()))),
+        None => Ok(()),
+    }
+}
+
 fn parent_keys(
     conn: &Connection,
     pk: SessionPk,
@@ -319,7 +477,10 @@ fn parent_keys(
 ) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
     let mut frames = vec![parent_frame(conn, pk, id.clone(), None)?];
     let mut active = HashSet::from([pk]);
+    // Short indexed lookups on a deep path can each finish before SQLite's
+    // progress handler runs.
     loop {
+        crate::cancellation::check_current()?;
         let frame = frames
             .last_mut()
             .expect("the root frame remains until return");
@@ -371,6 +532,7 @@ fn parent_keys(
                     message_pk,
                     id,
                     order,
+                    inherited: true,
                 };
                 for copied in conn.all(&CopiedMessage::OF_COPY, params)? {
                     frame.copied.push(CopiedKey {
@@ -382,8 +544,8 @@ fn parent_keys(
                         key: key(copied.pk, copied.id, copied.record_order),
                     });
                 }
-                let missing: Vec<MessageId> = conn.values("SELECT DISTINCT p.message_id FROM shared_prefix_message p WHERE p.child_id=?1 AND p.parent_id=?2 AND NOT EXISTS(SELECT 1 FROM message m WHERE m.id=p.message_id AND m.session_pk=?3 AND m.duplicate_of IS NULL) ORDER BY p.message_id",
-                    params![child_text, parent_text, parent_pk])?;
+                let missing: Vec<MessageId> =
+                    conn.values(MISSING_LISTED_MESSAGES, params![child_text, parent_text])?;
                 frame.issues.extend(missing.into_iter().map(|message| {
                     ParentIssue::MissingCopiedMessage {
                         child: frame.session.clone(),
@@ -391,22 +553,8 @@ fn parent_keys(
                         message,
                     }
                 }));
-                let coordinate = |value: &str| -> Result<u64> {
-                    value.parse().map_err(|_| {
-                        StoreError::stored_data(format!(
-                            "a listed copy's coordinate {value:?} is not a number"
-                        ))
-                    })
-                };
-                for listed in conn.all(&ListedMessage::OF_COPY, params)? {
-                    frame.copied.push(CopiedKey {
-                        input: listed.source_input,
-                        chain: listed.source_chain,
-                        version: listed.source_version,
-                        sequence: coordinate(&listed.position)?,
-                        position: coordinate(&listed.record_position)?,
-                        key: key(listed.pk, listed.id, listed.record_order),
-                    });
+                for listed in conn.all(&ListedMessage::OF_COPY, params![child_text, parent_text])? {
+                    frame.copied.push(listed.into_copy()?);
                 }
             } else if link.branch_point.is_none() {
                 frame.issues.push(ParentIssue::MissingBranchPoint {
@@ -427,6 +575,14 @@ fn parent_keys(
             continue;
         }
         let mut done = frames.pop().expect("the current frame exists");
+        if done.session.origin().as_str() == "chatgpt" {
+            for listed in conn.all(
+                &ListedMessage::STATED_ELSEWHERE,
+                params![done.session.to_string(), done.pk],
+            )? {
+                done.copied.push(listed.into_copy()?);
+            }
+        }
         let (copied, issue) = copied_order(&done.session, std::mem::take(&mut done.copied))?;
         done.keys.extend(copied);
         done.issues.extend(issue);
@@ -438,6 +594,7 @@ fn parent_keys(
                     message_pk: own.pk,
                     id: own.id,
                     order: own.record_order,
+                    inherited: false,
                 });
             }
         }
@@ -508,7 +665,7 @@ pub(crate) fn compare_session_messages(
     if left.1 == target_pk && right.1 == target_pk {
         return Ok((&left.2, &left.0).cmp(&(&right.2, &right.0)));
     }
-    if crate::lineage::inherited_prefixes(conn, &target.to_string())?.is_empty() {
+    if !has_parent_history(conn, target_pk)? {
         return Err(polylogue_model::Reason::NotInSession {
             item: "the seen items".into(),
             session: format!("session:{target}"),
@@ -663,40 +820,22 @@ impl MessageSelection<'_, '_> {
     /// Require the complete requested parent history before using its metadata
     /// as a strict content or source binding. No record bodies are loaded.
     pub fn require_complete(&self) -> Result<()> {
-        match self.parents.issues.first() {
-            Some(issue) => Err(StoreError::IncompleteParents(Box::new(issue.clone()))),
-            None => Ok(()),
-        }
+        require_complete(&self.parents.issues)
     }
 
+    /// Visit original source values with the selection's placement and
+    /// active path. Use `visit` for composed message fields.
     pub fn visit_with_sources(
         &self,
         start: MessagePosition,
         mut visit: impl FnMut(Message, MessageParse) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
-        let mut error = None;
-        let last =
-            self.visit_from_selected_blocks(start, true, |message, block_selection, arrival| {
-                match self.reader.conn().and_then(|conn| arrival.record(conn)) {
-                    Ok((committed, ordinal, on_active_path)) => visit(
-                        message,
-                        MessageParse {
-                            blocks: block_selection,
-                            committed,
-                            ordinal,
-                            on_active_path,
-                        },
-                    ),
-                    Err(err) => {
-                        error = Some(err);
-                        ControlFlow::Break(())
-                    }
-                }
-            })?;
-        match error {
-            Some(error) => Err(error),
-            None => Ok(last),
-        }
+        self.visit_from_rows(start, true, |message, parse| {
+            visit(
+                message,
+                parse.expect("a sourced visit selects the record order"),
+            )
+        })
     }
 
     /// Skip source messages before hydrating their blocks. With the start
@@ -707,37 +846,14 @@ impl MessageSelection<'_, '_> {
         start: MessagePosition,
         mut visit: impl FnMut(Message) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
-        self.visit_from_rows(start, false, |message, _, _| visit(message))
-    }
-
-    fn visit_from_selected_blocks(
-        &self,
-        start: MessagePosition,
-        ordered: bool,
-        mut visit: impl FnMut(Message, ShownBlocks, MessageArrival) -> ControlFlow<()>,
-    ) -> Result<Option<MessagePk>> {
-        let mut missing = false;
-        let last =
-            self.visit_from_rows(start, ordered, |message, block_selection, committed| {
-                match block_selection {
-                    Some(block_selection) => visit(message, block_selection, committed),
-                    None => {
-                        missing = true;
-                        ControlFlow::Break(())
-                    }
-                }
-            })?;
-        if missing {
-            return Err(StoreError::stored_data("the message has no source parse"));
-        }
-        Ok(last)
+        self.visit_from_rows(start, false, |message, _| visit(message))
     }
 
     fn visit_from_rows(
         &self,
         start: MessagePosition,
         ordered: bool,
-        mut visit: impl FnMut(Message, Option<ShownBlocks>, MessageArrival) -> ControlFlow<()>,
+        mut visit: impl FnMut(Message, Option<MessageParse>) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         if let Some(keys) = &self.with_parents {
             let mut last = None;
@@ -757,9 +873,18 @@ impl MessageSelection<'_, '_> {
                         visibility: self.visibility.as_ref(),
                     },
                     |pk| pk == key.message_pk,
-                    &mut |pk, message, block_selection, committed| {
+                    &mut |pk, message, mut parse| {
                         last = Some(pk);
-                        flow = visit(message, block_selection, committed);
+                        if let Some(parse) = &mut parse {
+                            parse.inherited = self
+                                .own
+                                .as_ref()
+                                .is_some_and(|(pk, _)| key.session_pk != *pk);
+                            if let Some(mark) = self.copied_path.mark(key) {
+                                parse.on_active_path = mark;
+                            }
+                        }
+                        flow = visit(message, parse);
                         ControlFlow::Break(())
                     },
                 )?;
@@ -791,12 +916,12 @@ impl MessageSelection<'_, '_> {
         from: Option<MessagePk>,
         ordered: bool,
         keep: impl FnMut(MessagePk) -> bool,
-        mut visit: impl FnMut(Message, Option<ShownBlocks>, MessageArrival) -> ControlFlow<()>,
+        mut visit: impl FnMut(Message, Option<MessageParse>) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         let mut last = None;
-        let mut visit = |pk, message, block_selection, committed| {
+        let mut visit = |pk, message, parse| {
             last = Some(pk);
-            visit(message, block_selection, committed)
+            visit(message, parse)
         };
         if let Some((pk, id)) = &self.own {
             let _ = self.reader.visit_messages_where(

@@ -209,7 +209,8 @@ fn demo_steps_run_through_rows() {
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let before = {
         let pool =
-            polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive)).unwrap();
+            polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
+                .unwrap();
         let reader = pool.reader().unwrap();
         reader.status(&[]).unwrap()
     };

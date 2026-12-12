@@ -294,7 +294,7 @@ fn images_and_uploads_keep_their_file_ids() {
 }
 
 #[test]
-fn a_chat_branched_into_a_new_conversation_keeps_only_its_tail() {
+fn a_chat_branched_into_a_new_conversation_states_its_copied_messages() {
     let shared = || {
         vec![
             node("n-q", None, msg("q", "user", 1.0, text(&["question"]))),
@@ -333,6 +333,8 @@ fn a_chat_branched_into_a_new_conversation_keeps_only_its_tail() {
         [
             ("orig".into(), "q".into()),
             ("orig".into(), "a".into()),
+            ("fork".into(), "q".into()),
+            ("fork".into(), "a".into()),
             ("fork".into(), "b".into())
         ]
     );
@@ -341,7 +343,7 @@ fn a_chat_branched_into_a_new_conversation_keeps_only_its_tail() {
     assert_eq!(link.parent.native().as_str(), "orig");
     assert_eq!(link.child.native().as_str(), "fork");
     assert_eq!(link.branch_point.as_ref().unwrap().native().as_str(), "a");
-    let tail = &step.output.messages[2].message;
+    let tail = &step.output.messages[4].message;
     assert_eq!(tail.parent.as_ref().unwrap().native().as_str(), "a");
     let [copy] = &step.output.prefix_copies[..] else {
         panic!("one copied prefix")
@@ -754,4 +756,125 @@ fn files_an_answer_links_in_its_sandbox_are_file_blocks_to_fetch() {
             "sandbox:/mnt/data/out/report.md"
         ]
     );
+}
+
+#[test]
+fn capture_recomputes_order_names_and_aliases_after_a_broken_frame() {
+    use polylogue_model::capture_log::{Header, MAGIC};
+
+    let mut answer = msg("answer", "assistant", 1.0, text(&["before tail"]));
+    answer["channel"] = json!("final");
+    answer["metadata"] = json!({"turn_exchange_id":"exchange"});
+    let mut copy = answer.clone();
+    copy["id"] = json!("copy");
+    copy["metadata"]["is_visually_hidden_from_conversation"] = json!(true);
+    copy["content"] = text(&["tail"]);
+    let mut raw = conv(
+        "example",
+        "c",
+        vec![
+            node(
+                "b",
+                Some("root"),
+                msg("sibling", "user", 1.0, text(&["other"])),
+            ),
+            node("c", Some("a"), copy),
+            node("root", None, Json::Null),
+            node("a", Some("root"), answer),
+        ],
+    );
+    raw["mapping"]["root"]["children"] = json!(["a", "b", "a", "missing"]);
+    raw["mapping"]["a"]["children"] = json!(["c"]);
+    raw["default_model_slug"] = json!("first");
+
+    let capture = |raw: &Json, rev: usize| {
+        serde_json::to_vec(&json!({
+            "provenance":{"revision":rev}, "session":{"provider":"chatgpt"},
+            "raw_provider_payload":raw
+        }))
+        .unwrap()
+    };
+    let first = capture(&raw, 1);
+    raw["mapping"]["root"]["children"] = json!(["b", "a"]);
+    raw["mapping"]["b"]["message"]["id"] = json!("answer");
+    raw["mapping"]["a"]["message"]["content"] = text(&["changed"]);
+    raw["default_model_slug"] = json!("second");
+    let second = capture(&raw, 2);
+
+    let mut log = MAGIC.to_vec();
+    let mut ranges = Vec::new();
+    for bytes in [first.as_slice(), b"{", second.as_slice()] {
+        log.extend(Header::of(bytes).encode());
+        let start = log.len() as u64;
+        log.extend(bytes);
+        ranges.push((start, log.len() as u64));
+    }
+    let open = || crate::browser_capture::open(Path::new("example.json")).unwrap();
+    let (steps, _) = open().steps(None, &log, 0, true).unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(ids(&steps[0]), ["answer", "sibling"]);
+    let alias = &steps[0].output.aliases[0];
+    assert_eq!((alias.offset, alias.end), ranges[0]);
+    assert_eq!(alias.target.as_ref().unwrap().native().as_str(), "answer");
+    assert_eq!(
+        steps[0].output.messages[0].message.model.as_deref(),
+        Some("first")
+    );
+    assert!(
+        steps[1]
+            .counts
+            .unreadable
+            .keys()
+            .any(|k| k.starts_with("capture: malformed JSON:"))
+    );
+    assert_eq!(
+        ids(&steps[2]),
+        ["node:6:answer:b", "node:6:answer:a", "copy"]
+    );
+    let output = &steps[2].output;
+    assert!(output.aliases.is_empty());
+    let tail = &output.messages[2].message;
+    assert_eq!(
+        tail.parent.as_ref().unwrap().native().as_str(),
+        "node:6:answer:a"
+    );
+    assert_eq!(tail.model.as_deref(), Some("second"));
+    assert!(
+        output
+            .messages
+            .iter()
+            .all(|m| (m.offset, m.end) == ranges[2])
+    );
+    let event = |kind| {
+        &output
+            .events
+            .iter()
+            .find(|e| e.event.kind == kind)
+            .unwrap()
+            .event
+    };
+    assert_eq!(event("browser_capture").data["provenance"]["revision"], 2);
+    assert_eq!(
+        event("active_leaf")
+            .after
+            .as_ref()
+            .unwrap()
+            .native()
+            .as_str(),
+        "copy"
+    );
+    assert!(
+        output
+            .events
+            .iter()
+            .all(|e| e.event.range == Some(ranges[2]))
+    );
+
+    // Reopening at the last complete frame needs no preceding decoder state.
+    let base = ranges[1].1;
+    let (reopened, _) = open()
+        .steps(None, &log[base as usize..], base, true)
+        .unwrap();
+    assert_eq!(reopened[0].output, *output);
+    assert_eq!(reopened[0].counts, steps[2].counts);
 }

@@ -170,6 +170,660 @@ fn replace(w: &TestArchive, mut read: Batch) {
         .unwrap();
 }
 
+#[test]
+fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
+    use polylogue_model::TimeQuality;
+
+    let native = |session: &str| SessionId::parse(&format!("chatgpt:{session}")).unwrap();
+    let shared = MessageId::parse("chatgpt:shared").unwrap();
+    let reading = |input: &str, session: &str, start: i64, offset: u64, model: Option<&str>| {
+        let mut message = said("shared", "identical text", 1_000);
+        message.id = shared.clone();
+        message.session = native(session);
+        message.model = model.map(str::to_owned);
+        let mut source = batch(input, Route::Live, 0, Vec::new(), &[]);
+        source.input.format = "chatgpt".into();
+        let mut record = row(offset, message);
+        record.end = offset + 5;
+        let mut facts = Session::new(native(session), SessionKind::Main);
+        facts.started = Timestamp::from_unix_ms(start);
+        facts.started_quality = TimeQuality::Intrinsic;
+        source.parse[0].output.messages.push(record);
+        source.parse[0].output.sessions.push(facts);
+        source
+    };
+    let first = reading("branch-capture", "branch", 3_000, 20, None);
+    let mut original = reading("original-capture", "original", 0, 45, Some("source-model"));
+    // A lower-ranked route still supplies the model and the owner evidence.
+    original.input.route = Route::Capture;
+    let w = test_archive();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let shown = |reader: &crate::Reader<'_>, session: &str| {
+        assert_eq!(
+            reader.message_session(&shared).unwrap(),
+            Some(native(session))
+        );
+        let messages = reader.messages(&native(session), false).unwrap();
+        let message = messages
+            .into_iter()
+            .find(|message| message.id == shared)
+            .unwrap();
+        assert_eq!(message.text(), "identical text");
+        message.model
+    };
+    let provenance = |reader: &crate::Reader<'_>| {
+        reader
+            .query(
+                "SELECT i.id AS input,m.source_start,m.source_length,
+                (SELECT k.id FROM message_route r JOIN input_key k ON k.pk=r.input_pk
+                 WHERE r.message_pk=m.pk AND r.field_group='model') AS model_source
+             FROM message m JOIN input_key i ON i.pk=m.input_pk WHERE m.id='chatgpt:shared'",
+                &[],
+            )
+            .unwrap()
+    };
+
+    w.store_reading(first.clone(), Some(&[b'b'; 100])).unwrap();
+    w.writer.flush().unwrap();
+    assert_eq!(shown(&pool.reader().unwrap(), "branch"), None);
+    w.store_reading(original, Some(&[b'o'; 100])).unwrap();
+    w.writer.flush().unwrap();
+    let before = pool.reader().unwrap();
+    assert_eq!(shown(&before, "original").as_deref(), Some("source-model"));
+    for (name, inherited) in [("original", false), ("branch", true)] {
+        let mut sources = Vec::new();
+        before
+            .select_messages(&native(name), true)
+            .unwrap()
+            .visit_with_sources(Default::default(), |message, parse| {
+                assert_eq!(message.content_hash().unwrap(), parse.blocks.source_version);
+                sources.push((message.session, message.model, parse.inherited));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(sources, [(native("branch"), None, inherited)]);
+    }
+    let branch_credit = json!({
+        "input":"branch-capture", "source_start":20, "source_length":5, "model_source":"original-capture"
+    });
+    assert_eq!(
+        provenance(&before).as_slice(),
+        std::slice::from_ref(&branch_credit)
+    );
+    let trace = before
+        .record_chain(&polylogue_model::Reference::Message(shared.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &trace.chain[1],
+        polylogue_model::read::TraceStep::InputRecord {
+            shown: true,
+            stated_session: Some(session),
+            ..
+        } if session == &native("branch")
+    ));
+    // A fresh copy of the branch beats its original on credit only.
+    // The original conversation still owns the node and supplies model.
+    let mut copy = reading("another-branch", "branch", 3_000, 65, None);
+    w.store_reading(copy.clone(), Some(&[b'x'; 100])).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    {
+        let current = pool.reader().unwrap();
+        assert_eq!(shown(&current, "original").as_deref(), Some("source-model"));
+        assert_eq!(
+            provenance(&current),
+            [json!({
+                "input":"another-branch", "source_start":65, "source_length":5, "model_source":"original-capture"
+            })]
+        );
+    }
+    copy.parse[0].output.messages.clear();
+    replace(&w, copy);
+    assert_eq!(
+        provenance(&pool.reader().unwrap()).as_slice(),
+        std::slice::from_ref(&branch_credit)
+    );
+    let mut branch_without_shared = first;
+    branch_without_shared.parse[0].output.messages.clear();
+    replace(&w, branch_without_shared);
+    let after = pool.reader().unwrap();
+    assert_eq!(shown(&after, "original").as_deref(), Some("source-model"));
+    assert_eq!(
+        provenance(&after),
+        [json!({
+            "input":"original-capture", "source_start":45, "source_length":5, "model_source":null
+        })]
+    );
+    assert_eq!(provenance(&before), [branch_credit]);
+}
+
+#[test]
+fn late_parent_of_the_displayed_claim_resolves_in_its_own_conversation() {
+    let session = |id: &str| SessionId::parse(&format!("chatgpt:{id}")).unwrap();
+    let shared = MessageId::parse("chatgpt:shared").unwrap();
+    let parent = MessageId::parse("chatgpt:parent").unwrap();
+    let reading = |owner: bool, start: u64, with_parent: bool| {
+        let name = if owner { "original" } else { "branch" };
+        let route = if owner { Route::Capture } else { Route::Live };
+        let mut source = batch(name, route, start, Vec::new(), &[]);
+        source.input.format = "chatgpt".into();
+        let output = &mut source.parse[0].output;
+        let mut facts = Session::new(session(name), SessionKind::Main);
+        facts.started = Timestamp::from_unix_ms(if owner { 0 } else { 3_000 });
+        facts.started_quality = polylogue_model::TimeQuality::Intrinsic;
+        output.sessions.push(facts);
+        if start == 0 {
+            let mut message = said("shared", "same words", 1_000);
+            message.session = session(name);
+            message.id = shared.clone();
+            message.parent = (!owner).then(|| parent.clone());
+            message.model = owner.then(|| "original-model".to_owned());
+            let mut record = row(if owner { 45 } else { 20 }, message);
+            record.end = record.offset + 5;
+            output.messages.push(record);
+        }
+        if with_parent {
+            let mut message = said("parent", "earlier", 500);
+            message.session = session("branch");
+            message.id = parent.clone();
+            output.messages.push(row(110, message));
+        }
+        source
+    };
+    let check = |reader: &crate::Reader<'_>, resolved: bool| {
+        let messages = reader.messages(&session("original"), false).unwrap();
+        let [message] = messages.as_slice() else {
+            panic!("expected the shared message")
+        };
+        assert_eq!(message.id, shared);
+        assert_eq!(message.text(), "same words");
+        assert_eq!(message.model.as_deref(), Some("original-model"));
+        assert_eq!(message.parent, resolved.then(|| parent.clone()));
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT i.id AS content, m.source_start, m.source_length, m.stated_session,
+                    k.id AS model, m.parent_id, p.input_pk AS other_parent
+             FROM message m JOIN input_key i ON i.pk=m.input_pk
+             JOIN message_route r ON r.message_pk=m.pk AND r.field_group='model'
+             JOIN input_key k ON k.pk=r.input_pk
+             LEFT JOIN message_route p ON p.message_pk=m.pk AND p.field_group='parent'
+             WHERE m.id='chatgpt:shared'",
+                    &[]
+                )
+                .unwrap(),
+            [
+                json!({"content":"branch", "source_start":20, "source_length":5,
+                "stated_session":"chatgpt:branch", "model":"original",
+                "parent_id":resolved.then_some("chatgpt:parent"), "other_parent":null})
+            ]
+        );
+    };
+    for parent_first in [true, false] {
+        let w = test_archive();
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let publish = |batch| {
+            w.store_reading(batch, Some(&SOURCE_RECORD)).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        };
+        publish(reading(false, 0, false));
+        if !parent_first {
+            publish(reading(true, 0, false));
+            check(&pool.reader().unwrap(), false);
+        }
+        publish(reading(false, 100, true));
+        if parent_first {
+            publish(reading(true, 0, false));
+        }
+        let pinned = pool.reader().unwrap();
+        check(&pinned, true);
+        let reparse = |with_parent| {
+            let mut branch = reading(false, 0, with_parent);
+            branch.length = 200;
+            branch.parse[0].parsed_upto = 200;
+            replace(&w, branch);
+        };
+        reparse(false);
+        check(&pool.reader().unwrap(), false);
+        check(&pinned, true);
+        reparse(true);
+        check(&pool.reader().unwrap(), true);
+
+        // An earlier intrinsic start makes both conversations eligible.
+        // Without a unique owner the content route supplies placement.
+        let mut correction = reading(false, 200, false);
+        correction.parse[0].output.sessions[0].started = Timestamp::from_unix_ms(0);
+        publish(correction);
+        assert_eq!(
+            pool.reader().unwrap().message_session(&shared).unwrap(),
+            Some(session("branch"))
+        );
+        // A source recording the copy last gives ownership back to the
+        // original conversation, without restating either message.
+        let mut copy = reading(false, 300, false);
+        copy.parse[0]
+            .output
+            .prefix_members
+            .push(polylogue_model::PrefixMember {
+                parent: session("original"),
+                child: session("branch"),
+                message: shared.clone(),
+                source: None,
+                position: [310, 0],
+            });
+        publish(copy);
+        check(&pool.reader().unwrap(), true);
+        check(&pinned, true);
+    }
+}
+
+#[test]
+fn a_joint_export_withdraws_each_conversation_claim_independently() {
+    let session = |name: &str| SessionId::parse(&format!("chatgpt:{name}")).unwrap();
+    let shared = MessageId::parse("chatgpt:shared").unwrap();
+    let reading = |keep: Option<&str>| {
+        let mut source = batch("both", Route::Live, 0, Vec::new(), &[]);
+        source.input.format = "chatgpt".into();
+        let output = &mut source.parse[0].output;
+        for (name, start, offset) in [("original", 0, 20), ("branch", 3_000, 45)] {
+            let mut header = Session::new(session(name), SessionKind::Main);
+            header.started = Timestamp::from_unix_ms(start);
+            header.started_quality = polylogue_model::TimeQuality::Intrinsic;
+            output.sessions.push(header);
+            if keep.is_none_or(|kept| kept == name) {
+                let mut message = said("shared", name, 1_000);
+                message.id = shared.clone();
+                message.session = session(name);
+                let mut claim = row(offset, message);
+                claim.end = offset + 5;
+                output.messages.push(claim);
+            }
+        }
+        source
+    };
+    let w = test_archive();
+    w.store_reading(reading(None), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let claims = "SELECT session_id,source_start,source_length FROM message_parse
+        WHERE message_id='chatgpt:shared' ORDER BY source_start";
+    for (name, offset) in [("branch", 45), ("original", 20)] {
+        let both = pool.reader().unwrap();
+        let sources = [
+            json!({"session_id":"chatgpt:original","source_start":20,"source_length":5}),
+            json!({"session_id":"chatgpt:branch","source_start":45,"source_length":5}),
+        ];
+        assert_eq!(both.query(claims, &[]).unwrap(), sources);
+        let before = crate::writer::record::record();
+        replace(&w, reading(Some(name)));
+        let after = crate::writer::record::record();
+        assert_eq!(
+            after.sessions_composed_whole,
+            before.sessions_composed_whole
+        );
+        assert_eq!(after.composed_messages - before.composed_messages, 1);
+        let one = pool.reader().unwrap();
+        assert_eq!(one.message_session(&shared).unwrap(), Some(session(name)));
+        assert_eq!(one.messages(&session(name), false).unwrap()[0].text(), name);
+        assert_eq!(
+            one.query(claims, &[]).unwrap(),
+            [json!({
+                "session_id":format!("chatgpt:{name}"), "source_start":offset,"source_length":5
+            })]
+        );
+        assert_eq!(both.query(claims, &[]).unwrap(), sources);
+        replace(&w, reading(None));
+        assert_eq!(pool.reader().unwrap().query(claims, &[]).unwrap(), sources);
+    }
+}
+
+fn joint_export(claims: Vec<MessageRow>) -> Batch {
+    let input = polylogue_model::BlobHash::of(&SOURCE_RECORD).to_string();
+    let mut source = batch(&input, Route::Export, 0, claims, &[]);
+    source.input.format = "chatgpt".into();
+    for session in ["chatgpt:original", "chatgpt:branch"] {
+        source.parse[0].output.sessions.push(Session::new(
+            SessionId::parse(session).unwrap(),
+            SessionKind::Main,
+        ));
+    }
+    source
+}
+
+fn joint_claim(session: &str, offset: u64, text: Option<&str>) -> MessageRow {
+    let mut message = text_message("shared", "s", Role::Assistant, "", None);
+    message.id = MessageId::parse("chatgpt:shared").unwrap();
+    message.session = SessionId::parse(&format!("chatgpt:{session}")).unwrap();
+    message
+        .set_time(None, polylogue_model::TimeAccuracy::UNKNOWN)
+        .unwrap();
+    message.blocks = text
+        .into_iter()
+        .map(|text| Block::Text { text: text.into() })
+        .collect();
+    let mut claim = row(offset, message);
+    claim.end = offset + 5;
+    claim
+}
+
+#[test]
+fn joint_export_lends_fields_without_changing_the_source_record() {
+    use polylogue_model::{Precision, TimeQuality, read::TraceStep};
+    let body = joint_claim("original", 10, Some("original answer"));
+    let id = &body.message.id;
+    let reading = |time: Option<i64>, model: &str| {
+        let mut claims = vec![body.clone()];
+        if let Some(time) = time {
+            let mut donor = joint_claim("branch", 50, None);
+            donor.message.at = Timestamp::from_unix_ms(time);
+            donor.message.at_quality = TimeQuality::Intrinsic;
+            donor.message.at_precision = Some(Precision::Second);
+            donor.message.model = Some(model.into());
+            donor.message.usage.output = Some(17);
+            claims.push(donor);
+        }
+        joint_export(claims)
+    };
+    let w = test_archive();
+    w.store_reading(reading(Some(1_000), "first"), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let check = |reader: &crate::Reader<'_>, time: Option<i64>, model: Option<&str>| {
+        let mut expected = body.message.clone();
+        if let Some(time) = time {
+            expected.at = Timestamp::from_unix_ms(time);
+            expected.at_quality = TimeQuality::Intrinsic;
+            expected.at_precision = Some(Precision::Second);
+            expected.model = model.map(str::to_owned);
+            expected.usage.output = Some(17);
+        }
+        assert_eq!(
+            reader.messages(&body.message.session, false).unwrap(),
+            [expected]
+        );
+        let trace = reader
+            .record_chain(&polylogue_model::Reference::Message(id.clone()))
+            .unwrap()
+            .unwrap();
+        let ranges: Vec<_> = trace
+            .chain
+            .into_iter()
+            .filter_map(|step| match step {
+                TraceStep::InputRecord {
+                    start, end, shown, ..
+                } => Some((start, end, shown)),
+                _ => None,
+            })
+            .collect();
+        let mut sources = vec![(10, 15, true)];
+        if time.is_some() {
+            sources.push((50, 55, false));
+        }
+        assert_eq!(ranges, sources);
+        let (source, blocks) = reader.message_with_block_selection(id).unwrap().unwrap();
+        assert_eq!(source, body.message);
+        assert_eq!(source.content_hash().unwrap(), blocks.source_version);
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT at FROM message_parse WHERE session_id='chatgpt:original'",
+                    &[]
+                )
+                .unwrap(),
+            [json!({"at":null})]
+        );
+        let groups = reader
+            .query(
+                "SELECT field_group FROM message_route ORDER BY field_group",
+                &[],
+            )
+            .unwrap();
+        if time.is_some() {
+            assert_eq!(
+                groups,
+                ["model", "time", "usage"].map(|field_group| json!({ "field_group": field_group }))
+            );
+        } else {
+            assert!(groups.is_empty());
+        }
+    };
+    let pinned = pool.reader().unwrap();
+    check(&pinned, Some(1_000), Some("first"));
+    replace(&w, reading(Some(2_000), "second"));
+    check(&pool.reader().unwrap(), Some(2_000), Some("second"));
+    replace(&w, reading(None, ""));
+    check(&pool.reader().unwrap(), None, None);
+    check(&pinned, Some(1_000), Some("first"));
+}
+
+#[test]
+fn joint_export_credits_each_field_to_its_stated_conversation() {
+    let reading = |model_from_branch: bool| {
+        let mut branch = joint_claim("branch", 30, None);
+        let mut sibling = joint_claim("sibling", 60, None);
+        let (model, usage) = if model_from_branch {
+            (&mut branch, &mut sibling)
+        } else {
+            (&mut sibling, &mut branch)
+        };
+        model.message.model = Some("fixture-model".into());
+        usage.message.usage.output = Some(17);
+        let mut source = joint_export(vec![
+            joint_claim("original", 10, Some("answer")),
+            branch,
+            sibling,
+        ]);
+        source.parse[0].output.sessions.push(Session::new(
+            SessionId::parse("chatgpt:sibling").unwrap(),
+            SessionKind::Main,
+        ));
+        source
+    };
+    let w = test_archive();
+    w.store_reading(reading(true), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let check = |reader: &crate::Reader<'_>, model_from_branch: bool| {
+        use polylogue_model::{FieldGroup, Reference, read::TraceStep};
+        let body = joint_claim("original", 10, Some("answer")).message;
+        let mut shown = body.clone();
+        shown.model = Some("fixture-model".into());
+        shown.usage.output = Some(17);
+        assert_eq!(reader.messages(&body.session, false).unwrap(), [shown]);
+        let card = reader
+            .record_chain(&Reference::Message(body.id.clone()))
+            .unwrap()
+            .unwrap();
+        let blob = polylogue_model::BlobHash::of(&SOURCE_RECORD);
+        let id = blob.to_string();
+        let sources: Vec<_> = card
+            .chain
+            .iter()
+            .filter_map(|step| match step {
+                TraceStep::InputRecord {
+                    input,
+                    chain,
+                    start,
+                    end,
+                    route,
+                    shown,
+                    stated_message,
+                    stated_session,
+                    field_groups,
+                } => {
+                    assert_eq!((input, *chain, *route), (&id, 1, Route::Export));
+                    assert_eq!(stated_message.as_ref(), Some(&body.id));
+                    Some((
+                        stated_session.as_ref().unwrap().to_string(),
+                        *start,
+                        *end,
+                        *shown,
+                        field_groups.as_slice(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let (branch, sibling) = if model_from_branch {
+            (FieldGroup::Model, FieldGroup::Usage)
+        } else {
+            (FieldGroup::Usage, FieldGroup::Model)
+        };
+        assert_eq!(
+            sources,
+            [
+                ("chatgpt:original".into(), 10, 15, true, &[][..]),
+                (
+                    "chatgpt:branch".into(),
+                    30,
+                    35,
+                    false,
+                    std::slice::from_ref(&branch)
+                ),
+                (
+                    "chatgpt:sibling".into(),
+                    60,
+                    65,
+                    false,
+                    std::slice::from_ref(&sibling)
+                ),
+            ]
+        );
+        assert_eq!(
+            card.chain
+                .iter()
+                .filter(|step| matches!(step,
+                    TraceStep::StoredBytes { blob: hash, offset: 0, .. } if *hash == blob
+                ))
+                .count(),
+            3
+        );
+    };
+    record_row_writes(&w);
+    let pinned = pool.reader().unwrap();
+    check(&pinned, true);
+    // Only the credits change. Neither the shown values nor their input and chain change.
+    replace(&w, reading(false));
+    check(&pool.reader().unwrap(), false);
+    check(&pinned, true);
+    let writes = row_writes(&w);
+    assert!(
+        !writes.iter().any(|write| write.contains(" block ")),
+        "{writes:?}"
+    );
+}
+
+#[test]
+fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
+    use polylogue_model::{Reference, bundle::ShownBlocks, read::TraceStep};
+    let mut full = joint_claim("original", 10, Some("first")).message;
+    full.blocks.push(Block::Text {
+        text: "second".into(),
+    });
+    let partial = |ordinal: usize| {
+        let mut claim = row(10, full.clone());
+        claim.end = 15;
+        claim.message.blocks = vec![full.blocks[ordinal].clone()];
+        claim.attributes.block_selection = Some(ShownBlocks {
+            source_version: full.content_hash().unwrap(),
+            block_count: 2,
+            block_ordinals: vec![ordinal as u64],
+        });
+        claim
+    };
+    let mut donor = joint_claim("branch", 50, Some("first"));
+    donor.message.model = Some("short-only".into());
+    donor.message.usage.output = Some(1);
+    let export = joint_export(vec![partial(1), donor.clone()]);
+    let mut capture = batch("capture", Route::Capture, 0, vec![partial(0)], &[]);
+    capture.input.format = "browser-capture".into();
+    capture.parse[0]
+        .output
+        .sessions
+        .push(Session::new(full.session.clone(), SessionKind::Main));
+    let w = test_archive();
+    w.store_reading(capture, Some(&[b'c'; 100])).unwrap();
+    w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let pinned = pool.reader().unwrap();
+    assert_eq!(
+        pinned.messages(&full.session, false).unwrap().as_slice(),
+        std::slice::from_ref(&full)
+    );
+    let trace = pinned
+        .record_chain(&Reference::parse("block:chatgpt:shared#1").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        trace
+            .missing
+            .iter()
+            .any(|item| item == "per-block origins for sparse content")
+    );
+    assert!(!trace.chain.iter().any(|step| matches!(
+        step, TraceStep::InputRecord { field_groups, .. } if !field_groups.is_empty()
+    )));
+    // The same-session exception for finished text must compare both
+    // recovered text blocks too, even if the first fragment agrees.
+    let mut short = joint_claim("original", 10, Some("first"));
+    short.message.model = Some("short-finished".into());
+    short.message.stop_reason = Some("end_turn".into());
+    let mut other = batch("other", Route::Recorded, 0, vec![short], &[]);
+    other.input.format = "chatgpt".into();
+    w.store_reading(other, Some(&[b'o'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&full.session, false)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&full)
+    );
+    donor.message.blocks.clone_from(&full.blocks);
+    replace(&w, joint_export(vec![partial(1), donor.clone()]));
+    let mut expected = full.clone();
+    expected.model = donor.message.model;
+    expected.usage = donor.message.usage;
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&full.session, false)
+            .unwrap(),
+        [expected]
+    );
+    // Removing the second fragment leaves a hole. The shorter complete
+    // message can no longer lend usage to this partial version.
+    let mut shorter = joint_claim("branch", 50, Some("first"));
+    shorter.message.usage.output = Some(1);
+    replace(&w, joint_export(vec![shorter]));
+    let now = pool.reader().unwrap();
+    assert_eq!(
+        now.messages(&full.session, false).unwrap()[0].usage.output,
+        None
+    );
+    let fragment = partial(0);
+    assert_eq!(
+        now.message_with_block_selection(&full.id).unwrap().unwrap(),
+        (
+            fragment.message,
+            fragment.attributes.block_selection.unwrap()
+        )
+    );
+    replace(&w, joint_export(vec![partial(1)]));
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&full.session, false)
+            .unwrap(),
+        [full]
+    );
+}
+
 fn with_call() -> Vec<Message> {
     let mut call = call_message("call", "c1");
     call.at = Timestamp::from_unix_ms(2_000);
@@ -407,4 +1061,908 @@ fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states()
         .unwrap();
     assert_eq!(composed() - before_composed, 2);
     assert_eq!((rows(&w, SHOWN), rows(&w, STATEMENTS)), before);
+}
+
+#[test]
+fn overlapping_routes_reduce_only_the_id_whose_votes_or_content_changed() {
+    let w = test_archive();
+    let claim = |id: &str, text: &str, at| {
+        let mut message = said(id, text, at);
+        message.parent = match id {
+            "b" => Some(MessageId::parse("claude-code:a").unwrap()),
+            "c" => Some(MessageId::parse("claude-code:b").unwrap()),
+            _ => None,
+        };
+        message
+    };
+    let live = |text| {
+        stating(
+            "live",
+            Route::Live,
+            vec![
+                claim("a", "first", 1_000),
+                claim("b", text, 2_000),
+                claim("c", "last", 3_000),
+            ],
+        )
+    };
+    w.store_reading(live("middle"), Some(&SOURCE_RECORD))
+        .unwrap();
+    // Distinct versions of three IDs. No statement changes membership
+    // or contributes a new parent, including the second route to each ID.
+    for (start, id, at) in [(0, "a", 1_000), (100, "b", 2_000), (200, "c", 3_000)] {
+        let before = crate::writer::record::record();
+        let capture = batch(
+            "capture",
+            Route::Capture,
+            start,
+            vec![row(start + 10, claim(id, "other version", at))],
+            &["s"],
+        );
+        w.store_reading(capture, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let after = crate::writer::record::record();
+        assert_eq!(after.messages - before.messages, 1);
+        assert_eq!(after.composed_messages - before.composed_messages, 1);
+        assert_eq!(
+            after.sessions_composed_whole,
+            before.sessions_composed_whole
+        );
+    }
+    let before = crate::writer::record::record();
+    replace(&w, live("corrected"));
+    let after = crate::writer::record::record();
+    assert_eq!(after.messages - before.messages, 1);
+    assert_eq!(after.composed_messages - before.composed_messages, 1);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    assert_eq!(texts(&w), ["first", "corrected", "last"]);
+    assert_eq!(rows(&w, STATEMENTS).len(), 6);
+
+    // Withdrawing the third claim from capture leaves the same edge on
+    // the live route. The competing versions of a and b stay untouched.
+    let mut capture = batch(
+        "capture",
+        Route::Capture,
+        0,
+        vec![
+            row(10, claim("a", "other version", 1_000)),
+            row(110, claim("b", "other version", 2_000)),
+        ],
+        &["s"],
+    );
+    capture.length = 300;
+    capture.parse[0].parsed_upto = 300;
+    let before = crate::writer::record::record();
+    replace(&w, capture);
+    let after = crate::writer::record::record();
+    assert_eq!(after.composed_messages - before.composed_messages, 1);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    assert_eq!(rows(&w, STATEMENTS).len(), 5);
+    assert_eq!(texts(&w), ["first", "corrected", "last"]);
+}
+
+#[test]
+fn replacement_changes_one_message_in_an_unshared_session() {
+    let w = test_archive();
+    let reading = |middle: &str| {
+        stating(
+            "chain",
+            Route::Live,
+            vec![
+                said("a", "first", 1_000),
+                said("b", middle, 2_000),
+                said("c", "third", 3_000),
+            ],
+        )
+    };
+    w.store_reading(reading("middle"), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.summarize().unwrap();
+    let ranges = rows(&w, STATEMENTS);
+    let composed = crate::writer::record::record().messages;
+
+    replace(&w, reading("corrected"));
+
+    assert_eq!(crate::writer::record::record().messages - composed, 1);
+    assert_eq!(texts(&w), ["first", "corrected", "third"]);
+    assert_eq!(rows(&w, STATEMENTS), ranges);
+    w.writer.summarize().unwrap();
+    assert_eq!(texts(&w), ["first", "corrected", "third"]);
+}
+
+#[test]
+fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
+    let w = test_archive();
+    let make = |input, body: Option<&str>, offset| {
+        let mut read = stating(
+            input,
+            Route::Live,
+            body.into_iter().map(|text| said("a", text, 1000)).collect(),
+        );
+        read.parse[0].parse_version = format!("synthetic={offset}");
+        if let Some(message) = read.parse[0].output.messages.first_mut() {
+            message
+                .message
+                .blocks
+                .push(message.message.blocks[0].clone());
+            message.offset = offset;
+            message.end = offset + 3;
+            read.parse[0].output.events.push(
+                Event {
+                    session: Some(sid("s")),
+                    kind: "marker".into(),
+                    at: None,
+                    at_quality: polylogue_model::TimeQuality::Unknown,
+                    at_precision: None,
+                    at_until: None,
+                    after: Some(MessageId::parse("claude-code:a").unwrap()),
+                    range: Some((offset + 4, offset + 5)),
+                    data: Json::Null,
+                }
+                .into(),
+            );
+        }
+        read
+    };
+    w.store_reading(make("owner", Some("original"), 1), Some(&SOURCE_RECORD))
+        .unwrap();
+    let second = w
+        .commit_source(make("second", Some("different"), 15), &SOURCE_RECORD)
+        .unwrap();
+    let third = w
+        .commit_source(make("third", Some("different"), 25), &SOURCE_RECORD)
+        .unwrap();
+    w.writer.flush_rows().unwrap();
+    let before = record();
+    for step in [
+        second,
+        third,
+        make("owner", Some("temporary"), 35),
+        make("owner", None, 0),
+        make("owner", Some("final"), 45),
+    ] {
+        let mut step = step;
+        step.change = Change::Reparse { chain: 1 };
+        step.observation = None;
+        admit_unit(&w.writer, step).unwrap();
+    }
+    let report = w.writer.flush_rows().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let after = record();
+    assert_eq!(
+        after.composed_messages - before.composed_messages,
+        after.batches - before.batches
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT i.id, p.source_start FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id"
+        ),
+        [
+            json!({"id":"owner", "source_start":45}),
+            json!({"id":"second","source_start":15}),
+            json!({"id":"third","source_start":25})
+        ]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT i.id, p.source_start FROM event_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id"
+        ),
+        [
+            json!({"id":"owner", "source_start":49}),
+            json!({"id":"second","source_start":19}),
+            json!({"id":"third","source_start":29})
+        ]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*) AS pieces FROM (SELECT DISTINCT content_group, content_start FROM message_parse)"
+        ),
+        [json!({"pieces":2})]
+    );
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+    replace(&w, make("second", None, 0));
+    replace(&w, make("third", None, 0));
+    assert_eq!(texts(&w), ["final\n\nfinal"]);
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+    assert_eq!(
+        rows(&w, "SELECT source_start FROM event"),
+        [json!({"source_start":49})]
+    );
+}
+
+#[test]
+fn joined_resets_withdraw_the_same_alternates_as_separate_batches() {
+    use crate::fault::{self, Action};
+    use crate::staging::PreparedBatch;
+
+    let alternate = |messages| {
+        let mut batch = stating("capture", Route::Capture, messages);
+        let output = &mut batch.parse[0].output;
+        output.events = output
+            .messages
+            .iter()
+            .map(|message| {
+                Event {
+                    session: Some(sid("s")),
+                    kind: "marker".into(),
+                    at: None,
+                    at_quality: polylogue_model::TimeQuality::Unknown,
+                    at_precision: None,
+                    at_until: None,
+                    after: Some(message.message.id.clone()),
+                    range: Some((message.offset + 1, message.offset + 2)),
+                    data: Json::Null,
+                }
+                .into()
+            })
+            .collect();
+        batch
+    };
+    let statement = |id, text| {
+        let mut message = said(id, text, 1_000);
+        message.blocks.push(message.blocks[0].clone());
+        message
+    };
+    let (first, last) = {
+        let mut first = alternate(vec![statement("a", "restated"), statement("b", "new")]);
+        let mut last = alternate(Vec::new());
+        for (batch, version) in [(&mut first, "synthetic=2"), (&mut last, "synthetic=3")] {
+            batch.change = Change::Reparse { chain: 1 };
+            batch.observation = None;
+            batch.parse[0].parse_version = version.into();
+        }
+        (first, last)
+    };
+    let setup = || {
+        let w = test_archive();
+        w.store_reading(
+            stating(
+                "live",
+                Route::Live,
+                vec![said("a", "first", 1_000), said("b", "second", 1_000)],
+            ),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        w.store_reading(
+            alternate(vec![statement("a", "restated")]),
+            Some(&[b'c'; 100]),
+        )
+        .unwrap();
+        assert_eq!(rows(&w, BESIDE).len(), 1);
+        w
+    };
+    let write = |w: &TestArchive, batches: &[Batch]| {
+        w.writer
+            .store_group(
+                batches
+                    .iter()
+                    .cloned()
+                    .map(|batch| PreparedBatch {
+                        batch,
+                        files: Vec::new(),
+                    })
+                    .collect(),
+            )
+            .unwrap()
+    };
+    let check = |w: &TestArchive, version, alternate_count| {
+        assert_eq!(texts(w), ["first", "second"]);
+        assert_eq!(
+            rows(
+                w,
+                "SELECT p.parser_version FROM parse_state p JOIN input_key i ON i.pk=p.input_pk
+                 WHERE i.id='capture'",
+            ),
+            [json!({"parser_version":version})]
+        );
+        assert_eq!(rows(w, BESIDE).len(), alternate_count);
+        assert_eq!(
+            rows(w, "SELECT count(*) AS n FROM event_parse"),
+            [json!({"n":alternate_count})]
+        );
+        assert_eq!(
+            rows(w, "SELECT parse_holds FROM text ORDER BY parse_holds"),
+            [
+                vec![json!({"parse_holds":0}); 2],
+                vec![json!({"parse_holds":1}); alternate_count],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            super::reparse::text_custody(w),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+        assert_eq!(
+            w.archive
+                .stored_chain("capture", 1, 100)
+                .unwrap()
+                .read_range(&w.archive.blobs().unwrap(), 0, 100)
+                .unwrap(),
+            [b'c'; 100]
+        );
+    };
+
+    let separate = setup();
+    for batch in [&first, &last] {
+        write(&separate, std::slice::from_ref(batch))
+            .pop()
+            .unwrap()
+            .unwrap();
+    }
+    check(&separate, "synthetic=3", 0);
+
+    let joined = setup();
+    let replacements = [first, last];
+    fault::arm("write.index_commit", "", Action::Record, 0, 2);
+    let answers = write(&joined, &replacements);
+    let units = fault::recorded("write.index_commit").len();
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.into_iter().all(|answer| answer.is_ok()));
+    assert_eq!(units, 1, "both resets were admitted in one unit");
+    check(&joined, "synthetic=3", 0);
+    assert_eq!(rows(&joined, STATEMENTS), rows(&separate, STATEMENTS));
+
+    let rolled_back = setup();
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let answers = write(&rolled_back, &replacements);
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.into_iter().all(|answer| {
+        answer
+            .unwrap_err()
+            .to_string()
+            .contains("write.batch_commit")
+    }));
+    check(&rolled_back, "synthetic=1", 1);
+
+    let retried = setup();
+    // Refuse the joined unit, then the second reset after it withdrew its
+    // alternates. Rolling back that savepoint must keep the first reset.
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    fault::arm("write.index_commit", "", Action::Fail, 1, 1);
+    let mut answers = write(&retried, &replacements).into_iter();
+    fault::clear();
+    answers.next().unwrap().unwrap();
+    assert!(
+        answers
+            .next()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("write.index_commit")
+    );
+    assert!(answers.next().is_none());
+    check(&retried, "synthetic=2", 2);
+    write(&retried, &replacements[1..]).pop().unwrap().unwrap();
+    check(&retried, "synthetic=3", 0);
+}
+
+#[test]
+fn alternate_holds_follow_successful_units_and_live_appends() {
+    use crate::fault::{self, Action};
+
+    let w = test_archive();
+    let live = stating("live", Route::Live, vec![said("a", "shown", 1_000)]);
+    w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
+    let alternate = |input, text| {
+        let mut message = said("a", text, 1_000);
+        message.blocks.push(message.blocks[0].clone());
+        stating(input, Route::Capture, vec![message])
+    };
+    w.store_reading(alternate("rejected", "kept"), Some(&SOURCE_RECORD))
+        .unwrap();
+    let first = w
+        .commit_source(alternate("first", "shared"), &SOURCE_RECORD)
+        .unwrap();
+    let mut rejected = alternate("rejected", "rolled back");
+    rejected.change = Change::Reparse { chain: 1 };
+    rejected.observation = None;
+    rejected.parse[0].parse_version = "synthetic=2".into();
+    let last = w
+        .commit_source(alternate("last", "shared"), &SOURCE_RECORD)
+        .unwrap();
+    w.writer.flush_rows().unwrap();
+
+    let group = [first, rejected, last]
+        .into_iter()
+        .map(|batch| crate::staging::PreparedBatch {
+            batch,
+            files: Vec::new(),
+        })
+        .collect();
+    // The joined write rolls back. The writer retries each file inside
+    // one transaction, with the middle savepoint failing after its writes.
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    fault::arm("write.index_commit", "", Action::Fail, 1, 1);
+    let before = record().batches;
+    let mut answers = w.writer.store_group(group).unwrap().into_iter();
+    fault::clear();
+    answers.next().unwrap().unwrap();
+    let error = answers.next().unwrap().unwrap_err();
+    assert!(error.to_string().contains("write.index_commit"), "{error}");
+    answers.next().unwrap().unwrap();
+    assert!(answers.next().is_none());
+    assert_eq!(record().batches - before, 1);
+    let counts = |expected| {
+        assert_eq!(
+            super::reparse::text_custody(&w),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+        assert_eq!(
+            rows(&w, "SELECT parse_holds FROM text ORDER BY parse_holds"),
+            expected
+        );
+    };
+    counts(vec![
+        json!({"parse_holds":0}),
+        json!({"parse_holds":1}),
+        json!({"parse_holds":2}),
+    ]);
+    assert_eq!(texts(&w), ["shown"]);
+    replace(&w, stating("rejected", Route::Capture, Vec::new()));
+
+    let mut appended = batch(
+        "first",
+        Route::Capture,
+        100,
+        vec![row(110, said("a", "appended", 2_000))],
+        &["s"],
+    );
+    appended.parse[0].repeats_whole_conversations = true;
+    w.store_reading(appended, Some(&[b'a'; 100])).unwrap();
+    counts(vec![
+        json!({"parse_holds":0}),
+        json!({"parse_holds":1}),
+        json!({"parse_holds":1}),
+    ]);
+    replace(&w, stating("last", Route::Capture, Vec::new()));
+    counts(vec![json!({"parse_holds":0}), json!({"parse_holds":1})]);
+    replace(&w, stating("live", Route::Live, Vec::new()));
+    counts(vec![json!({"parse_holds":0})]);
+    assert_eq!(texts(&w), ["appended"]);
+}
+
+/// The packed message stays the same when the pricing catalog changes.
+/// Its stored cost must follow the current catalog as soon as it is shown.
+#[test]
+fn an_identical_body_is_repriced_when_shown_again_before_the_summary_pass() {
+    let w = test_archive();
+    let store = |input| {
+        let mut m = text_message("m", "s", Role::Assistant, "same", Some("end_turn"));
+        m.model = Some("fixture-meter".into());
+        m.usage.input = Some(1_000_000);
+        m.usage.output = Some(1_000_000);
+        w.store_reading(stating(input, Route::Live, vec![m]), Some(&SOURCE_RECORD))
+            .unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    };
+    let cost = || rows(&w, "SELECT cost_nusd FROM message");
+    let pause = w.writer.sender().pause_summary_for_test();
+    store("first");
+    pause.wait().unwrap();
+    assert_eq!(cost(), [json!({"cost_nusd":null})]);
+    let prior = serde_json::from_value(json!({
+        "version":"prior", "models":{"fixture-meter":{"input":2,"output":3}}
+    }))
+    .unwrap();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    crate::summary::run_with_catalog(&mut index, &prior).unwrap();
+    assert_eq!(cost(), [json!({"cost_nusd":5_000_000_000_i64})]);
+    store("second");
+    assert_eq!(cost(), [json!({"cost_nusd":null})]);
+    drop(pause);
+}
+
+/// The best content source and the source which orders the messages can
+/// be different even when both state exactly the same complete bodies.
+#[test]
+fn identical_bodies_keep_source_ranges_and_independent_order_when_the_carrier_changes() {
+    let earlier = input_sorting_before("a", "z");
+    let reading = |input: &str, names: [&str; 2]| {
+        let mut read = stating(
+            input,
+            Route::Live,
+            names
+                .into_iter()
+                .map(|name| said(name, name, 1_000))
+                .collect(),
+        );
+        for row in &mut read.parse[0].output.messages {
+            row.end = row.offset + if input == "a" { 3 } else { 5 };
+            row.response = Some(format!("{input}-{}", row.message.id));
+        }
+        read
+    };
+    for reverse in [false, true] {
+        let w = test_archive();
+        let mut sources = [reading("a", ["x", "y"]), reading(&earlier, ["y", "x"])];
+        if reverse {
+            sources.reverse();
+        }
+        for source in sources {
+            w.store_reading(source, Some(&SOURCE_RECORD)).unwrap();
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        }
+        assert_eq!(texts(&w), ["y", "x"]);
+        assert_eq!(
+            rows(
+                &w,
+                "SELECT m.id,i.id AS input,m.source_start,m.source_length,
+            o.source_start AS other_start,o.source_length AS other_length,t.parse_holds AS separate_holds
+            FROM message m JOIN input_key i ON i.pk=m.input_pk
+            JOIN message_other_parse o ON o.message_pk=m.pk
+            JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id ORDER BY m.id"
+            ),
+            [
+                json!({"id":"claude-code:x","input":"a","source_start":10,"source_length":3,
+                    "other_start":20,"other_length":5,"separate_holds":1}),
+                json!({"id":"claude-code:y","input":"a","source_start":20,"source_length":3,
+                    "other_start":10,"other_length":5,"separate_holds":1}),
+            ]
+        );
+
+        assert!(
+            rows(
+                &w,
+                "SELECT 1 FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+             WHERE p.response_key IS NOT (i.id || '-' || p.message_id)"
+            )
+            .is_empty()
+        );
+
+        // The latest chain of the same input supersedes its order
+        // vote. Treating it as an independent repeat would keep y first.
+        let mut rewrite = reading(&earlier, ["x", "y"]);
+        rewrite.change = Change::Rewritten;
+        w.store_reading(rewrite, Some(&[b'w'; 100])).unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(texts(&w), ["x", "y"]);
+        assert_eq!(rows(&w, STATEMENTS).len(), 6);
+    }
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn a_failed_publication_restores_the_carrier_and_its_alternate_holds() {
+    use crate::fault::{self, Action};
+    let w = test_archive();
+    w.store_reading(stating("z", Route::Live, with_call()), Some(&SOURCE_RECORD))
+        .unwrap();
+    let next = w
+        .commit_source(stating("a", Route::Live, with_call()), &SOURCE_RECORD)
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let before = rows(&w, SHOWN);
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    w.writer.send(next.clone()).unwrap();
+    let report = w.writer.flush_rows().unwrap();
+    fault::clear();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(rows(&w, SHOWN), before);
+    assert!(rows(&w, BESIDE).is_empty());
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+    w.writer.send(next).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(rows(&w, BESIDE).len(), before.len());
+    assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+}
+
+/// Publish a cut with the same admission and composition as a writer batch.
+fn publish_statements(
+    w: &TestArchive,
+    whole: bool,
+    counter: i64,
+    parts: Vec<Batch>,
+    admitted: impl Fn(&ChangedNames, &Batch),
+) {
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    crate::source::attach(
+        &index,
+        &w.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let tx = index
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut pending = crate::writer::rows::Pending::default();
+    pending.names.counter = counter;
+    if whole {
+        pending.names.compose_whole(&tx, "claude-code:s").unwrap();
+    }
+    for part in parts {
+        write_test_rows_as_a_unit(&tx, &part, &part.parse[0], 1, counter, Some(&mut pending))
+            .unwrap();
+        admitted(&pending.names, &part);
+    }
+    pending
+        .finish(
+            &tx,
+            polylogue_model::Catalog::builtin(),
+            &mut Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+/// Force the ordinary whole-session reducer on the reference index even
+/// when only exact copies were added. Compare normalized rows, including
+/// claim coordinates, text custody, event placement, calls and summaries.
+#[test]
+fn repeated_inputs_across_commits_match_whole_composition_after_withdrawal_and_reopen() {
+    let earliest = ["a", "b", "c", "d", "e", "f"]
+        .into_iter()
+        .min_by_key(|name| *blake3::hash(name.as_bytes()).as_bytes())
+        .unwrap();
+    let earlier = input_sorting_before(earliest, "z");
+    let source = |input: &str, shift: u64| {
+        let mut messages = with_call();
+        let mut second = said("b", "second", 1_000);
+        second.parent = Some(MessageId::parse("claude-code:a").unwrap());
+        messages.insert(1, second);
+        if input == earlier {
+            messages.swap(0, 1);
+        }
+        let mut read = stating(input, Route::Live, messages);
+        for row in &mut read.parse[0].output.messages {
+            row.offset += shift;
+            row.end = row.offset + 3;
+        }
+        read.parse[0].output.events.push(
+            Event {
+                session: Some(sid("s")),
+                kind: "marker".into(),
+                at: None,
+                at_quality: polylogue_model::TimeQuality::Unknown,
+                at_precision: None,
+                at_until: None,
+                after: Some(MessageId::parse("claude-code:a").unwrap()),
+                range: None,
+                data: Json::Null,
+            }
+            .into(),
+        );
+        read
+    };
+    let mut incremental = test_archive();
+    let reference = test_archive();
+    let check = |w: &TestArchive| {
+        super::recompute::settled(w);
+        super::recompute::settled(&reference);
+        assert_eq!(super::arrival_orders::differences(w, &reference), "");
+        assert_eq!(
+            super::reparse::text_custody(w),
+            json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+    };
+    for (n, inputs) in [
+        vec!["f"],
+        vec!["e", "d"],
+        vec!["c", "b"],
+        vec!["a", &earlier],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (w, whole) in [(&incremental, false), (&reference, true)] {
+            let parts: Vec<_> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| {
+                    w.commit_source(source(input, (2 * n + i) as u64), &SOURCE_RECORD)
+                        .unwrap()
+                })
+                .collect();
+            publish_statements(w, whole, 100 + n as i64, parts, |_, _| {});
+        }
+        check(&incremental);
+        if n == 1 {
+            incremental.writer.stop();
+            incremental.writer = Writer::start(&incremental.archive).unwrap();
+        }
+    }
+    assert_eq!(&texts(&incremental)[..2], ["second", "first"]);
+    for (remove, winner) in [("a", "b"), (&earlier, "b"), ("b", "c")] {
+        for w in [&incremental, &reference] {
+            replace(w, stating(remove, Route::Live, Vec::new()));
+        }
+        check(&incremental);
+        assert_eq!(
+            rows(
+                &incremental,
+                "SELECT DISTINCT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk"
+            ),
+            [json!({"id":winner})]
+        );
+    }
+}
+
+#[test]
+fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
+    use polylogue_model::{FieldGroup, Reference, read::TraceStep};
+
+    let id = |name: &str| MessageId::parse(&format!("claude-code:{name}")).unwrap();
+    let claim = |parent: &str| {
+        let mut message = said("reply", "same reply", 1_000);
+        message.parent = Some(id(parent));
+        message.model = Some("fixture-model".into());
+        message.usage.output = Some(17);
+        message
+    };
+    let reading = |input, route, messages| {
+        let mut source = stating(input, route, messages);
+        for record in &mut source.parse[0].output.messages {
+            record.end = record.offset + 5;
+        }
+        source
+    };
+    let q = said("q", "second parent", 4_000);
+    let mut edge = q.clone();
+    edge.parent = Some(id("p"));
+    let incremental = test_archive();
+    let reference = test_archive();
+    let publish = |counter, sources: Vec<Batch>| {
+        for (w, whole) in [(&incremental, false), (&reference, true)] {
+            let parts = sources
+                .iter()
+                .map(|source| w.commit_source(source.clone(), &SOURCE_RECORD).unwrap())
+                .collect();
+            publish_statements(w, whole, counter, parts, |names, part| {
+                if part.input.id == "a-repeat" {
+                    let reply = id("reply").to_string();
+                    assert_eq!(names.repeats.contains_key(&reply), !whole);
+                    if !whole {
+                        assert!(!names.messages.contains_key(&reply));
+                    }
+                }
+            });
+        }
+    };
+    let record = |input: &str, start, route, shown, field_groups| TraceStep::InputRecord {
+        input: input.into(),
+        chain: 1,
+        start,
+        end: start + 5,
+        route,
+        shown,
+        stated_message: Some(id("reply")),
+        stated_session: Some(sid("s")),
+        field_groups,
+    };
+    let original = |shown| record("z-original", 30, Route::Live, shown, vec![]);
+    let repeat = || record("a-repeat", 10, Route::Live, true, vec![]);
+    let alternate = |owns_parent| {
+        record(
+            "competing",
+            20,
+            Route::Capture,
+            false,
+            if owns_parent {
+                vec![FieldGroup::Parent]
+            } else {
+                vec![]
+            },
+        )
+    };
+    let check = |order: [&str; 4], parent, records: Vec<TraceStep>| {
+        for w in [&incremental, &reference] {
+            super::recompute::settled(w);
+            let pool = ReadPool::open(&w.archive).unwrap();
+            let reader = pool.reader().unwrap();
+            assert_eq!(
+                reader.message_session(&id("reply")).unwrap(),
+                Some(sid("s"))
+            );
+            let messages = reader.messages(&sid("s"), false).unwrap();
+            assert_eq!(
+                messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                order.map(id)
+            );
+            assert_eq!(
+                messages.iter().find(|m| m.id == id("reply")),
+                Some(&claim(parent))
+            );
+            let trace = reader
+                .record_chain(&Reference::Message(id("reply")))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                trace
+                    .chain
+                    .into_iter()
+                    .filter(|step| matches!(step, TraceStep::InputRecord { .. }))
+                    .collect::<Vec<_>>(),
+                records
+            );
+        }
+        assert_eq!(
+            super::arrival_orders::differences(&incremental, &reference),
+            ""
+        );
+    };
+
+    publish(
+        100,
+        vec![
+            reading(
+                "z-original",
+                Route::Live,
+                vec![
+                    said("marker", "marker", 2_000),
+                    said("p", "first parent", 3_000),
+                    claim("p"),
+                ],
+            ),
+            reading("competing", Route::Capture, vec![q, claim("q")]),
+        ],
+    );
+    check(
+        ["marker", "p", "reply", "q"],
+        "p",
+        vec![original(true), alternate(false)],
+    );
+
+    // The repeat moves the carrier and its order vote before the edge
+    // arrives. The edge alone makes q the nearer parent at publication.
+    publish(
+        101,
+        vec![
+            reading("a-repeat", Route::Live, vec![claim("p")]),
+            reading("ancestry", Route::Recorded, vec![edge]),
+        ],
+    );
+    check(
+        ["reply", "marker", "p", "q"],
+        "q",
+        vec![repeat(), alternate(true), original(false)],
+    );
+
+    for w in [&incremental, &reference] {
+        replace(w, reading("a-repeat", Route::Live, vec![]));
+    }
+    publish_statements(&reference, true, 102, vec![], |_, _| {});
+    check(
+        ["marker", "p", "reply", "q"],
+        "q",
+        vec![original(true), alternate(true)],
+    );
+
+    // Removing just the ancestor edge must also remove the alternate's
+    // parent credit, although neither remaining reply claim changes.
+    for w in [&incremental, &reference] {
+        replace(w, reading("ancestry", Route::Recorded, vec![]));
+    }
+    publish_statements(&reference, true, 103, vec![], |_, _| {});
+    check(
+        ["marker", "p", "reply", "q"],
+        "p",
+        vec![original(true), alternate(false)],
+    );
 }

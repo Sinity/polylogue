@@ -445,7 +445,7 @@ fn only_a_request_that_ranked_nothing_may_lift_its_deadline() {
                 saved: Default::default(),
                 fields: vec![],
                 saved_results: Default::default(),
-                provider_catalog: None,
+                conversation_session: None,
             };
             for selection in selections {
                 let program = polylogue_store::query::compile(selection, &options).unwrap();

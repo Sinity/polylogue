@@ -77,6 +77,112 @@ fn child_relations(w: &TestArchive, parent: &str) -> Vec<crate::lineage::Session
 }
 
 #[test]
+fn replacing_a_non_copy_link_updates_both_ends_and_preserves_the_other_origin() {
+    use crate::lineage::SessionLink;
+
+    let w = test_archive();
+    let anchor = text_message("anchor", "parent", Role::User, "continue here", None);
+    let unrelated = text_message("unrelated", "other", Role::User, "still here", None);
+    let mut origin = batch(
+        "origin",
+        Route::Live,
+        0,
+        vec![row(0, anchor.clone())],
+        &["parent", "child", "new-parent", "new-child"],
+    );
+    origin.parse[0]
+        .output
+        .links
+        .push(relation("parent", "child"));
+    let stored_origin = w
+        .store_reading(origin.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    let source = batch(
+        "second-origin",
+        Route::Live,
+        0,
+        vec![row(0, unrelated.clone())],
+        &["other"],
+    );
+    let stored_source = w.store_reading(source.clone(), Some(&[b's'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let check = |old: &[SessionLink], new: &[SessionLink]| {
+        let reader = pool.reader().unwrap();
+        for (parent, child, expected) in
+            [("parent", "child", old), ("new-parent", "new-child", new)]
+        {
+            assert_eq!(reader.child_links(&sid(parent)).unwrap(), expected);
+            assert_eq!(reader.parent_links(&sid(child)).unwrap(), expected);
+        }
+        assert_eq!(
+            reader.messages(&sid("other"), false).unwrap(),
+            std::slice::from_ref(&unrelated)
+        );
+    };
+    let replace = |batch: &Batch, chain, links| {
+        let mut part = batch.parse[0].clone();
+        part.output.links = links;
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(&mut part).unwrap();
+        w.writer
+            .replace_chain(batch.input.clone(), chain, batch.length, replacement)
+            .unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+    };
+
+    let original = SessionLink {
+        parent: "claude-code:parent".into(),
+        child: "claude-code:child".into(),
+        kind: "continuation".into(),
+        reason: None,
+        copies_prefix: false,
+        branch_point: None,
+        spawning_call: None,
+    };
+    let original_only = std::slice::from_ref(&original);
+    check(original_only, &[]);
+
+    let mut refined = relation("parent", "child");
+    refined.branch_point = Some(anchor.id);
+    replace(&source, stored_source.chain, vec![refined]);
+    check(
+        &[SessionLink {
+            branch_point: Some("claude-code:anchor".into()),
+            ..original.clone()
+        }],
+        &[],
+    );
+
+    let before = record();
+    replace(
+        &source,
+        stored_source.chain,
+        vec![relation("new-parent", "new-child")],
+    );
+    let after = record();
+    assert_eq!(after.composed_messages, before.composed_messages);
+    assert_eq!(
+        after.sessions_composed_whole,
+        before.sessions_composed_whole
+    );
+    check(
+        original_only,
+        &[SessionLink {
+            parent: "claude-code:new-parent".into(),
+            child: "claude-code:new-child".into(),
+            ..original.clone()
+        }],
+    );
+
+    replace(&source, stored_source.chain, vec![]);
+    check(original_only, &[]);
+    replace(&origin, stored_origin.chain, vec![]);
+    check(&[], &[]);
+}
+
+#[test]
 fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     use polylogue_model::{
         Author, Reference,

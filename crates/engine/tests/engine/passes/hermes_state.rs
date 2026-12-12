@@ -276,7 +276,7 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
                 .count(),
             1
         );
-        let store = polylogue_store::Archive::at(&w.root).blobs().unwrap();
+        let store = polylogue_store::paths::HomePaths::of(&w.root).blobs();
         for (path, expected, origin) in [
             (&snapshot, bytes.as_slice(), "hermes-snapshot"),
             (&saved, saved_bytes.as_slice(), "hermes-snapshot"),

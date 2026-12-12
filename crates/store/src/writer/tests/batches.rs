@@ -70,6 +70,43 @@ fn positions(w: &TestArchive) -> (BTreeMap<String, i64>, BTreeMap<String, i64>) 
 }
 
 #[test]
+fn archive_admission_returns_while_the_index_commit_is_held() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let mut original = group(&w, &["accepted-input"]);
+    original[0].batch.parse.clear();
+
+    // In the same writer, hold the transaction of a different input.
+    fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+    let unrelated = sender
+        .enqueue_group(group(&w, &["unrelated"]), Waits::Nobody)
+        .unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    let ready = std::thread::spawn(move || sent.send(sender.admit_group(original)).unwrap());
+    let result = received.recv_timeout(Duration::from_secs(5));
+    let index_was_held = fault::held();
+    fault::release();
+    ready.join().unwrap();
+
+    let result = result
+        .expect("the archive receipt waited for the unrelated index commit")
+        .unwrap();
+    assert!(index_was_held);
+    assert!(result.position.inputs > 0);
+    assert_eq!(result.outcome.len(), 1);
+    let accepted = result.outcome.into_iter().next().unwrap().unwrap();
+    assert_eq!(accepted.input, "accepted-input");
+    let stored = w
+        .archive
+        .stored_chain(&accepted.input, accepted.chain, 100)
+        .unwrap();
+    assert_eq!(accepted.length, stored.length);
+    unrelated.recv_timeout(Duration::from_secs(30)).unwrap();
+    fault::clear();
+}
+
+#[test]
 fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
     let w = test_archive();
     let sender = w.writer.sender();
@@ -179,8 +216,7 @@ fn background_counts_read_committed_branch_marks() {
     let mut unrelated = Some(w.commit_source(unrelated, &SOURCE_RECORD).unwrap());
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
-    crate::summary::Pass::active()
-        .unwrap()
+    crate::summary::Pass::for_archive(&w.archive)
         .run(
             &read,
             &mut |write| {

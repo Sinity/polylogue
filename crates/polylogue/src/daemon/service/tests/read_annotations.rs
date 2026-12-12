@@ -963,6 +963,8 @@ pub(super) fn context_stream(
     let request = polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: target.into(),
         options,
         delivery: ReadDelivery::Stream,
@@ -1127,6 +1129,8 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
                 &polylogue_reading::ReadRequest {
                     start: Default::default(),
                     references: None,
+                    accepted_question: None,
+                    fixed_run: None,
                     target: "session:claude-code:s1".into(),
                     options: ReadOptions {
                         view: View::Context,
@@ -1188,4 +1192,45 @@ fn a_session_reading_shows_times_in_the_logical_day_zone() {
     let text = String::from_utf8(text).unwrap();
     // The record's 10:00 UTC is 11:00 in Warsaw, as listings show it.
     assert!(text.contains("started 2026-03-01 11:00 +01:00"), "{text}");
+}
+
+#[test]
+fn accepted_fixed_read_keeps_family_revision_and_population_identity() {
+    let mut d = test_daemon::start("Another captured message.");
+    d.pause_notices();
+    write(
+        &d.daemon,
+        "fixed-family",
+        note(
+            &"The accepted annotation before revision. ".repeat(16),
+            &["message:claude-code:u1"],
+        ),
+    );
+    let arguments = json!({
+        "references": ["annotation:fixed-family", "message:claude-code:u1"],
+        "steps": [{"verb":"read", "budget":16}]
+    });
+    let first = crate::test_answers::read(Call::new("rows", arguments).answer(&d.daemon));
+    let mut restart = first.document.footer.next.as_ref().unwrap().request.clone();
+    restart.arguments["steps"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cursor");
+
+    crate::test_answers::step(
+        Call::new(
+            "rows",
+            json!({
+                "selection": "annotation:fixed-family",
+                "steps": [{"verb":"edit","text":"A revised annotation."}]
+            }),
+        )
+        .answer(&d.daemon),
+    );
+    let repeated = crate::test_answers::read(Call::from_request(&restart).answer(&d.daemon));
+    assert_eq!(repeated.snapshot.query, first.snapshot.query);
+    assert_eq!(repeated.document.items, first.document.items);
+    let denied =
+        crate::test_answers::refusal(Call::from_request(&restart).by_operator().answer(&d.daemon));
+    assert_eq!(denied.code.as_deref(), Some("not_found"));
 }

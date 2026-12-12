@@ -300,7 +300,7 @@ pub fn outlook(
                 return Ok(());
             }
             let day = window.start + (at - window.start) / DAY * DAY;
-            let cost = polylogue_model::Catalog::active().cost_nusd(
+            let cost = reader.archive().price_catalog().cost_nusd(
                 report.model.as_deref(),
                 Some(at),
                 &report.usage,

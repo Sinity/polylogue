@@ -87,6 +87,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                 pk: (i as i64) * 10,
                 kind: "text".into(),
                 has_text: true,
+                layout: None,
             }];
             let calls = g
                 .calls
@@ -98,6 +99,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         pk: block_pk,
                         kind: "tool_call".into(),
                         has_text: false,
+                        layout: None,
                     });
                     let result = c
                         .result_after
@@ -143,6 +145,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                 blocks,
                 calls,
                 inputs: Vec::new(),
+                layout: None,
             }
         })
         .collect()

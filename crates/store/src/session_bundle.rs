@@ -38,6 +38,20 @@ row! {
     }
     statements {
         const OF_MESSAGE = "SELECT DISTINCT p.child_id,ir.id AS source_input,s.chain AS source_chain,ps.parser_version,s.position,s.record_position,p.parent_id FROM message m JOIN session_prefix p ON p.parent_id=?2 AND p.copies_prefix=1 AND p.branch_point IS NULL JOIN (SELECT own.pk, own.input_pk, own.source_chain AS chain, own.position, own.record_position FROM message own WHERE own.id=?1 UNION ALL SELECT o.message_pk, o.input_pk, o.chain, o.position, o.record_position FROM message_other_parse o WHERE o.message_pk=(SELECT pk FROM message WHERE id=?1)) s ON s.pk=m.pk JOIN input_key ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain WHERE m.id=?1 AND m.duplicate_of IS NULL AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0) AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)";
+        const CHATGPT_STATEMENTS = "WITH statements AS (
+            SELECT m.stated_session AS child_id,m.input_pk,m.source_chain AS chain,m.position,m.record_position
+            FROM message m WHERE m.id=?1 AND m.stated_session IS NOT NULL AND m.stated_id IS NULL
+            UNION ALL
+            SELECT o.session_id,o.input_pk,o.chain,o.position,o.record_position
+            FROM message m JOIN message_other_parse o ON o.message_pk=m.pk
+            WHERE m.id=?1 AND o.message_id=m.id)
+          SELECT s.child_id,i.id AS source_input,s.chain AS source_chain,p.parser_version,
+                 s.position,s.record_position,?2 AS parent_id
+          FROM statements s JOIN input_key i ON i.pk=s.input_pk
+          JOIN parse_state p ON p.input_pk=s.input_pk AND p.chain=s.chain
+          WHERE s.child_id<>?2 AND NOT EXISTS(
+            SELECT 1 FROM shared_prefix_message listed WHERE listed.child_id=s.child_id
+              AND listed.message_id=?1 AND listed.input_pk=s.input_pk AND listed.chain=s.chain)";
     }
 }
 
@@ -180,21 +194,29 @@ impl Reader<'_> {
                  WHERE m.id=?1 AND m.duplicate_of IS NULL",
             [id.to_string()],
         )?;
+        let mut add_copy = |row: InferredCopy| {
+            result.push(copied(
+                &row.parent_id,
+                &row.child_id,
+                row.source_input,
+                row.source_chain,
+                row.parser_version,
+                [row.position, row.record_position],
+            )?);
+            Ok(ControlFlow::Continue(()))
+        };
         let _ = conn.each(
             &InferredCopy::OF_MESSAGE,
             rusqlite::params![id.to_string(), session],
-            |row| {
-                result.push(copied(
-                    &row.parent_id,
-                    &row.child_id,
-                    row.source_input,
-                    row.source_chain,
-                    row.parser_version,
-                    [row.position, row.record_position],
-                )?);
-                Ok(ControlFlow::Continue(()))
-            },
+            &mut add_copy,
         )?;
+        if id.origin().as_str() == "chatgpt" {
+            let _ = conn.each(
+                &InferredCopy::CHATGPT_STATEMENTS,
+                rusqlite::params![id.to_string(), session],
+                &mut add_copy,
+            )?;
+        }
         result.sort();
         result.dedup();
         Ok(result)

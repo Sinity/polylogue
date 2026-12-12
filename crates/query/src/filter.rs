@@ -31,7 +31,7 @@ pub struct Binder<'a> {
     pub text: &'a str,
     pub origins: &'a [String],
     pub clock: &'a Clock,
-    pub provider_catalog: Option<&'a references::Catalog>,
+    pub conversation_session: Option<fn(&str) -> Option<polylogue_model::SessionId>>,
     /// The saved definitions this query resolved, by name and by hash.
     pub saved: &'a std::collections::BTreeMap<String, Vec<crate::SavedQuery>>,
     pub catalog: &'a query_language::catalog::Catalog,
@@ -673,18 +673,10 @@ impl Binder<'_> {
                 message: format!("{text} is not a conversation URL Polylogue recognizes"),
                 position: span.start,
             };
-            let parsed = self
-                .provider_catalog
-                .ok_or_else(invalid)?
-                .read_url(text)
-                .map_err(|_| invalid())?;
-            let references::Target::Object(object) = parsed.target() else {
-                return Err(invalid());
-            };
-            if object.product() != references::Product::Polylogue || object.kind() != "session" {
-                return Err(invalid());
-            }
-            let session = polylogue_model::SessionId::parse(object.id()).map_err(|_| invalid())?;
+            let session = self
+                .conversation_session
+                .and_then(|resolve| resolve(text))
+                .ok_or_else(invalid)?;
             return Ok(Filter::Session {
                 id: session.to_string(),
                 span,

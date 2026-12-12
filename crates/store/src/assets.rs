@@ -253,10 +253,53 @@ pub enum AssetRow {
     },
 }
 
+/// The attachment projection of one accepted import member.
+pub enum ImportAssetState {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
 impl Reader<'_> {
     pub fn asset_source(&self, input: &str) -> Result<Option<AssetSource>> {
         asset_source(self.conn()?, self.conn()?, input, None)
     }
+    /// Check the member in its receiving namespace and any sidecar read
+    /// against the member's current stored bytes.
+    pub fn import_asset_state(
+        &self,
+        input: &str,
+        import_id: &str,
+        member: &str,
+        sidecar: Option<&str>,
+    ) -> Result<ImportAssetState> {
+        let conn = self.conn()?;
+        let projected: bool = conn.scalar(
+            "SELECT EXISTS(SELECT 1 FROM import_member
+               WHERE input=?1 AND import_id=?2 AND member=?3 AND sidecar IS ?4)",
+            params![input, import_id, member, sidecar],
+        )?;
+        if !projected {
+            return Ok(ImportAssetState::Pending);
+        }
+        let Some(sidecar) = sidecar else {
+            return Ok(ImportAssetState::Ready);
+        };
+        let Some(source) = asset_source(conn, conn, input, None)? else {
+            return Ok(ImportAssetState::Pending);
+        };
+        let parsed: Option<Option<String>> = conn.scalar_optional(
+            "SELECT error FROM import_asset_sidecar
+             WHERE input=?1 AND sidecar=?2 AND version=?3 AND source_version=?4",
+            params![input, sidecar, RULES, source.version],
+        )?;
+        Ok(match parsed {
+            None => ImportAssetState::Pending,
+            Some(None) => ImportAssetState::Ready,
+            Some(Some(error)) => ImportAssetState::Failed(error),
+        })
+    }
+
     /// Only unseen import metadata is decoded. Content and observations
     /// remain separate: equal bytes can belong to several import members.
     pub fn unindexed_import_members(&self) -> Result<(Vec<ObservedMember>, Option<i64>)> {

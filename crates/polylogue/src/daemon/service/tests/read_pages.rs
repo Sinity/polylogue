@@ -20,6 +20,8 @@ fn request(
     crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: target.into(),
         options: ReadOptions {
             view,

@@ -21,6 +21,10 @@ every unimplemented design as a prerequisite or every discovery as a task.
   interruption. Do not add repair or reconciliation subsystems.
   `docs/archive.md` owns the actual storage contract. Existing file and
   transaction boundaries may be reconsidered on evidence, not by fiat.
+- Keep semantic rules and authority independent of physical execution.
+  Incremental updates and bulk construction use the same retained facts
+  and deterministic composition rules, with one native publication fence.
+  Prove the affected dependencies before reusing derived results.
 - Sessions and lineage use recorded relationships; compactions are context
   boundaries. Authorship follows actual source/channel evidence, not an
   arbitrary caller field. Keep missing, unknown, unavailable and encrypted
@@ -71,6 +75,13 @@ merely to pass. A removed mechanism needs no test that its spelling is gone.
 Measure performance on comparable inputs, cache state and resource limits;
 use `cargo xtask bench pair` when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
+
+Before releasing a change that can invalidate a large part of an installed
+archive or index, qualify ordinary convergence on a representative stored
+cut. Compare the actual release upgrade with fresh index construction, check
+the outputs and useful reads, and use the [documented budgets](docs/architecture.md#targets).
+Keep the release held if this workload misses acceptance. See
+[benchmarks](docs/testing.md#convergence-release-acceptance).
 
 ## Development and delivery
 

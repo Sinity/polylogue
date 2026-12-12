@@ -54,6 +54,8 @@ fn read(
         crate::test_daemon::read_call(polylogue_reading::ReadRequest {
             start: Default::default(),
             references: None,
+            accepted_question: None,
+            fixed_run: None,
             target: "session:claude-code:s1".into(),
             options: polylogue_model::read::ReadOptions {
                 view,
@@ -184,6 +186,8 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
     let originals = crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: "session:claude-code:s1".into(),
         options: polylogue_model::read::ReadOptions {
             alternate: Some("none".into()),
@@ -266,7 +270,7 @@ fn runtime_shutdown_wakes_signals_releases_lock_and_refuses_old_handles() {
     let root = dir.path().join("archive");
     let mut runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
-    assert!(daemon.archive.lock_held());
+    assert!(daemon.archive.paths().lock_held());
     let (done, stopped) = sync_channel(1);
     let thread = std::thread::spawn(move || {
         let result = runtime.shutdown();

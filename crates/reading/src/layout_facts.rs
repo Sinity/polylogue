@@ -158,7 +158,21 @@ fn segments(
     let mut folded_record = None;
     let mut attachment_indices = std::collections::BTreeMap::<String, u64>::new();
     for part in base {
-        let ReadPart::Item(item) = part else { continue };
+        let ReadPart::Item(mut item) = part else {
+            continue;
+        };
+        // The portable record retains its hashed source header. Presentation
+        // follows the fields credited by composition in this same snapshot.
+        if let ItemKind::MessageHeader { header } = &mut item.kind
+            && let Some(polylogue_model::bundle::Record::Message(row)) = record.record()
+            && let Some((time, model)) =
+                reader.message_header(&row.message.id, row.source_version)?
+        {
+            header.time = time;
+            header.model = model
+                .map(ValueState::known)
+                .unwrap_or(ValueState::NotRecorded);
+        }
         if folded_record.as_ref() == Some(&item.source.reference) {
             continue;
         }

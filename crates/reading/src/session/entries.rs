@@ -5,7 +5,7 @@
 //! in, not the entries before it.
 use super::compose::{ComposedSession, Runs, SessionIndex};
 use crate::Error;
-use polylogue_model::read::{IndexEntry, ItemCounts, ShowProfile};
+use polylogue_model::read::{BranchState, IndexEntry, ItemCounts, ShowProfile};
 use polylogue_store::Reader;
 
 /// One shown entry: its part, its place in the part's session, and itself.
@@ -65,10 +65,17 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             if start >= end {
                 continue;
             }
+            if matches!(
+                composed.parts[part].inherited_branch,
+                Some(BranchState::Abandoned { .. })
+            ) && !profile.branches
+            {
+                continue;
+            }
             let shown = composed
                 .counts_at(reader, part, end)?
                 .since(&composed.counts_at(reader, part, start)?)
-                .shown(&profile);
+                .shown(&out.part_profile(part));
             out.spans.push(Span {
                 part,
                 start,
@@ -85,6 +92,23 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
         self.total
     }
 
+    fn part_profile(&self, part: usize) -> ShowProfile {
+        let mut profile = self.profile;
+        profile.branches |= self.composed.parts[part].inherited_branch.is_some();
+        profile
+    }
+
+    fn entry(&self, part: usize, seq: usize, mut entry: IndexEntry) -> PageEntry {
+        if let Some(branch) = &self.composed.parts[part].inherited_branch {
+            entry.active_path = match branch {
+                BranchState::Active => Some(true),
+                BranchState::Abandoned { .. } => Some(false),
+                BranchState::Unknown { .. } => None,
+            };
+        }
+        PageEntry { part, seq, entry }
+    }
+
     /// The shown entries before a place.
     pub(super) fn position(&self, (part, seq): (usize, usize)) -> Result<u64, Error> {
         let Some(at) = self.span_at(part, seq) else {
@@ -98,7 +122,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             .composed
             .counts_at(self.reader, part, seq)?
             .since(&self.composed.counts_at(self.reader, part, span.start)?)
-            .shown(&self.profile);
+            .shown(&self.part_profile(part));
         Ok(span.before + shown)
     }
 
@@ -122,6 +146,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
         let mut window = FIRST_WINDOW;
         for span in &self.spans[first..] {
             let index = &self.composed.indexes[span.part];
+            let profile = self.part_profile(span.part);
             let mut seq = if span.part == from.0 {
                 from.1.max(span.start)
             } else {
@@ -133,17 +158,13 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                     seq as u64..span.end as u64,
                     true,
                     window,
-                    |class| self.profile.shows(class),
+                    |class| profile.shows(class),
                 )?;
                 window = window.saturating_mul(2);
                 let Some(last) = rows.last() else { break };
                 seq = last.seq as usize + 1;
                 for stored in rows {
-                    let entry = PageEntry {
-                        part: span.part,
-                        seq: stored.seq as usize,
-                        entry: stored.entry,
-                    };
+                    let entry = self.entry(span.part, stored.seq as usize, stored.entry);
                     if !more(&entry) {
                         return Ok(());
                     }
@@ -166,6 +187,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
         let mut window = FIRST_WINDOW;
         for span in self.spans[..last].iter().rev() {
             let index = &self.composed.indexes[span.part];
+            let profile = self.part_profile(span.part);
             let mut end = if span.part == before.0 {
                 before.1.min(span.end)
             } else if (span.part, span.start) >= before {
@@ -179,17 +201,13 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                     span.start as u64..end as u64,
                     false,
                     window,
-                    |class| self.profile.shows(class),
+                    |class| profile.shows(class),
                 )?;
                 window = window.saturating_mul(2);
                 let Some(last) = rows.last() else { break };
                 end = last.seq as usize;
                 for stored in rows {
-                    let entry = PageEntry {
-                        part: span.part,
-                        seq: stored.seq as usize,
-                        entry: stored.entry,
-                    };
+                    let entry = self.entry(span.part, stored.seq as usize, stored.entry);
                     if !more(&entry) {
                         return Ok(());
                     }

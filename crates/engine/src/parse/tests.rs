@@ -490,7 +490,7 @@ fn an_append_is_read(chunk: u64, between: bool) {
         saved: Default::default(),
         saved_results: Default::default(),
         fields: vec!["id".into()],
-        provider_catalog: None,
+        conversation_session: None,
     };
     // Select the message grain so the row's id names the resolved message.
     let program =

@@ -142,13 +142,11 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
 
     // The archive path cannot be opened. Unchanged file facts should finish
     // the interval before trying to open any archive reader.
+    let absent = dir.path().join("absent");
+    let (unavailable, _lock) = Archive::open_or_create(&absent).unwrap();
+    std::fs::rename(&absent, dir.path().join("detached")).unwrap();
     databases
-        .start(
-            vec![source()],
-            Archive::at(&dir.path().join("absent")),
-            writer.sender(),
-            None,
-        )
+        .start(vec![source()], unavailable, writer.sender(), None)
         .unwrap();
     let done = databases.completed(true);
     assert!(!done.changed);

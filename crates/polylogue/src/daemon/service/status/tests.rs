@@ -345,7 +345,7 @@ fn every_client_gets_the_headline_the_daemon_composed() {
     .unwrap();
     let socket = crate::test_answers::ok(answer);
     assert_eq!(socket["headline"], expected, "{socket}");
-    let archive = polylogue_store::Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
         &archive,
         "status",
@@ -834,7 +834,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let request = |details| {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
-    let mcp = crate::mcp::tests::call(&d.archive, "status", serde_json::Map::new()).unwrap();
+    let mcp = crate::mcp::tests::call(d.archive.paths(), "status", serde_json::Map::new()).unwrap();
     // On failure, the size of each part says what to shorten.
     let parts = || -> String {
         let value: serde_json::Value = serde_json::from_str(&mcp).unwrap_or_default();
@@ -902,7 +902,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
     let archive = root.path().join("archive");
     // A directory in place of the optional file makes its read fail even
     // under a privileged test user.
-    std::fs::create_dir_all(polylogue_store::Archive::at(&archive).paths().run_state()).unwrap();
+    std::fs::create_dir_all(polylogue_store::paths::HomePaths::of(&archive).run_state()).unwrap();
     let mut config = crate::test_daemon::engine_config(root.path().join("home"));
     config.captures = false;
     let runtime = crate::test_daemon::start_runtime(&archive, config).unwrap();

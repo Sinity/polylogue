@@ -25,8 +25,10 @@ fn records(
                  blocks: _,
                  committed: _,
                  ordinal: order,
+                 inherited,
                  on_active_path: _,
              }| {
+                assert_eq!(inherited, message.session != sid(session));
                 out.push((message.id.to_string(), order));
                 std::ops::ControlFlow::Continue(())
             },

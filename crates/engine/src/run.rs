@@ -753,16 +753,19 @@ impl Engine {
                             origin: format,
                             dry_run,
                         };
-                        self.import_with_options(&paths, &options)
+                        self.admit_import(&paths, &options)
                             .map_err(ImportFailure::Import)
                     });
                 summary.imports += 1;
                 match &imported {
                     Ok(imported) => {
-                        let mut counted = imported.work.clone();
+                        let mut counted = imported.report.work.clone();
                         counted.errors.clear();
                         report.add(counted);
-                        summary.work.errors.extend(imported.work.errors.clone());
+                        summary
+                            .work
+                            .errors
+                            .extend(imported.report.work.errors.clone());
                     }
                     Err(ImportFailure::Import(error)) => {
                         summary.work.errors.push(Failure::new("import", error));

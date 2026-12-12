@@ -126,3 +126,118 @@ fn oversized_background_duration_keeps_the_stored_result() {
         .collect();
     assert_eq!(results, [&messages(27).1.blocks[0]]);
 }
+
+#[test]
+fn a_batch_pairs_by_source_order_even_when_a_later_result_arrives_first() {
+    let w = test_archive();
+    let (call, first) = messages(27);
+    let (_, mut later) = messages(91);
+    later.id = MessageId::parse("claude-code:later").unwrap();
+    w.store_reading(
+        batch(
+            "duration",
+            Route::Live,
+            0,
+            vec![row(0, call), row(20, later), row(10, first)],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.summarize().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .query(
+                "SELECT result_message_id, reported_duration_ms FROM tool_call",
+                &[]
+            )
+            .unwrap(),
+        [serde_json::json!({"result_message_id":"claude-code:r","reported_duration_ms":27})]
+    );
+}
+
+#[test]
+fn withdrawing_a_background_outcome_restores_the_independent_result() {
+    let w = test_archive();
+    let (call, result) = messages(27);
+    w.store_reading(
+        batch(
+            "run",
+            Route::Live,
+            0,
+            vec![row(0, call), row(1, result)],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    let other = text_message("other", "other", Role::User, "unchanged", None);
+    let notices = batch(
+        "notices",
+        Route::Live,
+        0,
+        vec![row(0, other)],
+        &["s", "other"],
+    );
+    let stored = w
+        .store_reading(notices.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let check = |outcome: &str, duration: u64| {
+        w.writer.summarize().unwrap();
+        let rows = pool
+            .reader()
+            .unwrap()
+            .query(
+                "SELECT call_id,result_message_id,outcome,reported_duration_ms FROM tool_call",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({"call_id":"t1","result_message_id":"claude-code:r",
+                "outcome":outcome,"reported_duration_ms":duration})
+            ]
+        );
+        assert_eq!(texts(&w, "other"), ["unchanged"]);
+    };
+    check("ok", 27);
+    for duration in [Some(51), Some(83), None] {
+        let mut step = notices.parse[0].clone();
+        if let Some(ms) = duration {
+            step.counts.records += 1;
+            step.counts.add("notice", &RecordOutcome::Used);
+            step.output
+                .background
+                .push(polylogue_model::batch::BackgroundUpdate {
+                    result_at: None,
+                    result_at_evidence: Default::default(),
+                    reported_duration_ms: Some(ms),
+                    session: sid("s"),
+                    task_id: "native-task".into(),
+                    call_id: Some("t1".into()),
+                    outcome: ToolOutcome::Error { reason: None },
+                    output_file: None,
+                });
+        }
+        let mut parse = Replacement::new().unwrap();
+        parse.push(&mut step).unwrap();
+        let before = record();
+        w.writer
+            .replace_chain(notices.input.clone(), stored.chain, notices.length, parse)
+            .unwrap();
+        let after = record();
+        assert_eq!(after.composed_messages, before.composed_messages);
+        assert_eq!(
+            after.sessions_composed_whole,
+            before.sessions_composed_whole
+        );
+        match duration {
+            Some(ms) => check("error", ms),
+            None => check("ok", 27),
+        }
+    }
+}

@@ -19,6 +19,76 @@ fn a_shell_call_s_command_is_normalized_by_the_derive_step() {
 }
 
 #[test]
+fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
+    rename_command_and_fold(true);
+}
+
+#[test]
+fn changing_tool_failure_rules_does_not_hide_a_renamed_command() {
+    rename_command_and_fold(false);
+}
+
+fn rename_command_and_fold(interrupt: bool) {
+    let mut w = WriterArchive::new();
+    w.write("a", bash("a", 1, 1_000, "cargo test -p x", true, "ok"));
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // Establish a settled index and an end checkpoint under the old name.
+    index
+        .execute("UPDATE tool_call SET command_norm = 'legacy name'", [])
+        .unwrap();
+    super::mark_every_session(&index).unwrap();
+    assert_eq!(super::run(&mut index).unwrap(), 1);
+    let tool_time = "SELECT key, ms FROM session_party_time WHERE party = 'tool'";
+    assert_eq!(one(&w, tool_time), json!({"key": "legacy name", "ms": 1}));
+
+    index
+        .execute_batch(
+            "UPDATE summary_state SET version='1' WHERE name='command_norm';
+             UPDATE meta SET value=json_set(value,'$.command_norm','1') WHERE key='summary_versions';",
+        )
+        .unwrap();
+    let versions = super::builtin_versions();
+    if !interrupt {
+        index
+            .execute_batch(
+                "UPDATE summary_state SET version='0' WHERE name='tool_failures';
+                 UPDATE meta SET value=json_set(value,'$.tool_failures','0') WHERE key='summary_versions';",
+            )
+            .unwrap();
+        assert_eq!(super::run(&mut index).unwrap(), 1);
+        assert_eq!(one(&w, tool_time), json!({"key": "cargo test", "ms": 1}));
+        return;
+    }
+    super::mark_moved_versions(&mut index, &versions).unwrap();
+    let interrupted = super::Pass::new(polylogue_model::Catalog::builtin(), &versions).run(
+        &index,
+        &mut |write| {
+            if write.precedes_folds() {
+                super::apply(&index, &write, &versions)
+            } else {
+                Err(crate::StoreError::WriterGone)
+            }
+        },
+        &|| false,
+        &Vec::new,
+        true,
+    );
+    assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
+    assert_eq!(
+        one(&w, "SELECT command_norm FROM tool_call"),
+        json!({"command_norm": "cargo test"})
+    );
+    assert_eq!(one(&w, tool_time), json!({"key": "legacy name", "ms": 1}));
+    drop(index);
+
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(one(&w, tool_time), json!({"key": "cargo test", "ms": 1}));
+}
+
+#[test]
 fn a_call_left_behind_has_passed_without_result() {
     let mut w = WriterArchive::new();
     let mut msgs = call(
@@ -186,7 +256,7 @@ fn an_old_settled_message_count_uses_the_rows_until_it_is_recomputed() {
         one(&w, "SELECT count(*) AS n FROM summary_pending"),
         json!({"n": 0})
     );
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     let query = format!(
         "SELECT s.message_count AS stored, {} AS shown,
@@ -224,6 +294,14 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     let root = w.archive.index_db();
     let open = || crate::archive::open_write(&root, crate::archive::cache::SETUP).unwrap();
     let mut index = open();
+    let session = w.session_pk("claude-code:a");
+    let line_version = |conn: &rusqlite::Connection| {
+        crate::items::line_version(conn, session)
+            .unwrap()
+            .unwrap()
+            .versions
+    };
+    let old_cursor = line_version(&index);
     write_plain_checkpoints(&index, |state| state["title"] = Json::Null);
     index
         .execute_batch(
@@ -232,12 +310,12 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
              UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
-             UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
+             UPDATE transcript_line SET body=X'00';
              INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
         .unwrap();
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     assert_eq!(
         w.rows(
@@ -262,14 +340,17 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
             _ => Authorization::Allow,
         }))
         .unwrap();
-    super::mark_moved_versions(&mut index).unwrap();
+    super::mark_moved_versions(&mut index, &super::builtin_versions()).unwrap();
     drop(index);
     w.restart();
     w.writer.summarize().unwrap();
     assert_eq!((w.rows(titles), w.rows(lines)), expected);
+    let current_cursor = line_version(&open());
+    assert_eq!(current_cursor.append_seq, old_cursor.append_seq);
+    assert!(current_cursor.rewrite_version > old_cursor.rewrite_version);
     assert_eq!(w.writer.summarize().unwrap(), 0);
 
-    let versions = super::current_versions().unwrap();
+    let versions = super::builtin_versions();
     let prefix = format!(
         "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions pending (1 newly queued) in ",
         versions["title"], versions["transcript_lines"],

@@ -1,10 +1,9 @@
 //! The index's table groups. Each group's identity is its normalized SQL and
 //! its rule version, kept in meta `group_versions`. Opening compares them
 //! and drops and recreates a group whose identity differs, with the groups
-//! that depend on it, queueing their recompute in meta `recompute_queue`;
-//! a changed `base` or `parse` group starts an empty index instead.
-//! A stored index is never converted in place: what a group holds is
-//! computed again from the archive.
+//! that depend on it, queueing their recompute in meta `recompute_queue`.
+//! A changed `base` or `parse` group starts an empty generation. Ordinary
+//! catch-up fills it from admitted originals before publication.
 //!
 //! The session rows are in the `parse` group: the row of a message or event
 //! holds the statement it is shown from, so the rows cannot be made again
@@ -25,7 +24,7 @@ pub const BASE_VERSION: u32 = 1;
 /// the layout of parse rows and content groups, and how session rows are
 /// composed from them. A parser change for one origin moves that origin's
 /// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 8;
+pub const PARSE_ROWS_VERSION: u32 = 9;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/active_path.rs`: what a session's active path read outside its rows.

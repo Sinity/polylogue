@@ -2,7 +2,7 @@ use super::*;
 use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 fn message_parses(w: &ClaudeHome) -> Vec<polylogue_model::Json> {
-    let pool = ReadPool::open(&Archive::at(&w.root)).unwrap();
+    let pool = ReadPool::observe(&polylogue_store::paths::HomePaths::of(&w.root)).unwrap();
     pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
 }
 
@@ -384,7 +384,7 @@ fn register(root: &std::path::Path) -> Vec<String> {
 #[test]
 fn ai_studio_chunks_read_and_rebuild_from_stored_inputs_without_empty_sessions() {
     fn read(w: &ClaudeHome) -> serde_json::Value {
-        let pool = ReadPool::open(&Archive::at(&w.root)).unwrap();
+        let pool = ReadPool::observe(&polylogue_store::paths::HomePaths::of(&w.root)).unwrap();
         let reader = pool.reader().unwrap();
         let id =
             polylogue_model::SessionId::parse("ai-studio:content-c58928695e9edda481843ae08d4ef183")

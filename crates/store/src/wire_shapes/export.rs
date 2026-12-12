@@ -1,6 +1,5 @@
 //! One stored export cursor checks each callback before its parsed rows apply.
 use super::*;
-use crate::ConnExt as _;
 
 pub(crate) fn is_refusal(step: &ParsePart) -> bool {
     step.failure
@@ -8,45 +7,7 @@ pub(crate) fn is_refusal(step: &ParsePart) -> bool {
         .is_some_and(|failure| failure.kind == polylogue_model::ChainFailureKind::Refused)
 }
 
-/// The export control stored for the chain's parse at `version`. It counts
-/// only while the chain's parse state is of that version. A state of
-/// another version asks for the chain to be parsed again (the parser
-/// changed, or the parse was requested again): the next delivery is then
-/// the first of a new parse, whatever was delivered before.
-fn load_prefix(
-    conn: &Connection,
-    input: &str,
-    chain: i64,
-    version: &str,
-) -> Result<Option<ChainParse>> {
-    let previous: Option<String> = conn.scalar_optional(
-        "SELECT w.state FROM field_shape_parse w JOIN input_key i ON i.pk=w.input_pk
-         WHERE i.id=?1 AND w.chain=?2 AND w.parser_version=?3
-           AND NOT EXISTS (SELECT 1 FROM parse_state p
-                           WHERE p.input_pk=w.input_pk AND p.chain=w.chain
-                             AND p.parser_version<>?3)",
-        params![input, chain, version],
-    )?;
-    previous
-        .map(|json| Ok(serde_json::from_str(&json)?))
-        .transpose()
-}
-
-pub(crate) fn admit_export(
-    conn: &Connection,
-    input: &str,
-    chain: i64,
-    length: u64,
-    step: &ParsePart,
-) -> Result<bool> {
-    accept(
-        load_prefix(conn, input, chain, &step.parse_version)?.as_ref(),
-        length,
-        step,
-    )
-}
-
-fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePart) -> Result<bool> {
+pub(super) fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePart) -> Result<bool> {
     // A failure carries no records and moves no cursor, so it switches
     // neither an export parse nor a byte-range reading.
     if step.failure.is_some() && !is_refusal(step) {

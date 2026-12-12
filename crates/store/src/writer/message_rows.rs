@@ -17,6 +17,7 @@ pub struct MessageRows {
     /// The route the step's input came by, which decides whether an open
     /// message is in progress.
     pub(in crate::writer) route: Route,
+    pub(in crate::writer) price_hash: Arc<str>,
     /// By the message's place in the step's output; none for a message its
     /// own statement cannot show alone (one holding some of its version's
     /// blocks shows the blocks other statements of the version hold).
@@ -45,7 +46,11 @@ pub(in crate::writer) struct BlockRow {
 }
 
 /// The rows of each message of `part` as its own statement shows it.
-pub(in crate::writer) fn of_part(part: &super::ParsePart, route: Route) -> Result<MessageRows> {
+pub(in crate::writer) fn of_part(
+    part: &super::ParsePart,
+    route: Route,
+    prices: &crate::archive::Prices,
+) -> Result<MessageRows> {
     let mut messages = Vec::with_capacity(part.output.messages.len());
     for (index, row) in part.output.messages.iter().enumerate() {
         let prepared = &part.prepared.messages[index];
@@ -98,23 +103,36 @@ pub(in crate::writer) fn of_part(part: &super::ParsePart, route: Route) -> Resul
                 message,
                 prepared.time.clone(),
                 text_words(message),
+                &prices.catalog,
             ),
             blocks,
         }));
     }
-    Ok(MessageRows { route, messages })
+    Ok(MessageRows {
+        route,
+        price_hash: Arc::clone(&prices.hash),
+        messages,
+    })
 }
 
 /// Computes the message rows of the parts of `batch` that have none yet.
 /// It runs on the thread that hands the batch to the writer, once the
 /// batch's rows are prepared and its attachment references settled; a part
 /// left without them gets them on the writer.
-pub(in crate::writer) fn prepare(batch: &mut super::Batch) -> Result<()> {
+pub(in crate::writer) fn prepare(
+    batch: &mut super::Batch,
+    prices: &crate::archive::Prices,
+) -> Result<()> {
     let route = batch.input.route;
     for part in &mut batch.parse {
-        if part.message_rows.is_none() && part.prepared.released && !part.output.messages.is_empty()
+        if part
+            .message_rows
+            .as_ref()
+            .is_none_or(|rows| rows.price_hash != prices.hash)
+            && part.prepared.released
+            && !part.output.messages.is_empty()
         {
-            part.message_rows = Some(Arc::new(of_part(part, route)?));
+            part.message_rows = Some(Arc::new(of_part(part, route, prices)?));
         }
     }
     Ok(())

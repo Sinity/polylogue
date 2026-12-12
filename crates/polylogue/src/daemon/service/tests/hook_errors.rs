@@ -76,7 +76,7 @@ fn message_id(item: &ReadItem) -> polylogue_model::MessageId {
     assert_eq!(item.source.message, None, "{item:?}");
     id
 }
-fn mcp_page(archive: &Archive, arguments: serde_json::Value) -> ReadPage {
+fn mcp_page(archive: &polylogue_store::paths::HomePaths, arguments: serde_json::Value) -> ReadPage {
     let answer = crate::mcp::tests::structured_call_as(
         archive,
         "rows",
@@ -124,6 +124,8 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
     let ordinary = (crate::test_daemon::read_call(polylogue_reading::ReadRequest {
         start: Default::default(),
         references: None,
+        accepted_question: None,
+        fixed_run: None,
         target: "session:claude-code:s1".into(),
         options: ReadOptions {
             view: View::Transcript,
@@ -146,7 +148,7 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
         .collect();
     assert_eq!(headers.len(), 2);
     assert_eq!(message_id(headers[1]), stored_messages[1].id);
-    let archive = Archive::at(&daemon.daemon.archive.root);
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let full = mcp_page(
         &archive,
         json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read", "show":["harness:full"], "budget":10000}]}),

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn completion_route_uses_full_query_cursor_and_preserves_the_suffix() {
     let daemon = crate::test_daemon::start("MCP query completion");
-    let archive = &daemon.daemon.archive;
+    let archive = daemon.daemon.archive.paths();
     let reply = super::super::tests::Peer::initialized(archive).request(json!({
         "jsonrpc":"2.0","id":1,"method":"completion/complete",
         "params":{"ref":{"type":"ref/prompt","name":"query"},"argument":{"name":"query","value":"live: | measure count"},
@@ -60,7 +60,7 @@ fn completion_route_uses_full_query_cursor_and_preserves_the_suffix() {
 #[test]
 fn completion_route_rejects_a_cursor_inside_a_utf8_character() {
     let daemon = crate::test_daemon::start("MCP completion boundary");
-    let reply = super::super::tests::Peer::initialized(&daemon.daemon.archive).request(json!({
+    let reply = super::super::tests::Peer::initialized(daemon.daemon.archive.paths()).request(json!({
         "jsonrpc":"2.0","id":2,"method":"completion/complete",
         "params":{"ref":{"type":"ref/prompt","name":"query"},"argument":{"name":"query","value":"é"},"_meta":{"polylogue/position":1}}
     }));
@@ -71,7 +71,7 @@ fn completion_route_rejects_a_cursor_inside_a_utf8_character() {
 #[test]
 fn completion_without_a_position_completes_at_the_end_of_the_text() {
     let daemon = crate::test_daemon::start("MCP default completion position");
-    let archive = &daemon.daemon.archive;
+    let archive = daemon.daemon.archive.paths();
     let mut session = super::super::tests::Peer::initialized(archive);
     let text = "live:";
     let mut complete = |meta: Value| {

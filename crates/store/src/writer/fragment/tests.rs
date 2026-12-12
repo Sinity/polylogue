@@ -160,7 +160,9 @@ fn a_chain_of_fragments_alone_keeps_only_its_parse_record_when_replaced() {
                 &format!(
                     "SELECT count(*) FROM {} t WHERE {}",
                     declared.table,
-                    declared.in_scope()
+                    declared.in_scope(crate::writer::statements::Scope::ReplacedChain(
+                        input_pk, chain
+                    ))
                 ),
                 rusqlite::params![input_pk, Some(chain)],
                 |r| r.get(0),

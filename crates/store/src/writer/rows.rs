@@ -2,9 +2,10 @@
 //! reading ([`super::parses`]), the parse position they cover and the
 //! step's counts and field shapes, all in the transaction that commits them.
 //! The session rows of what the transaction's parses state are computed
-//! when it ends ([`finish`]).
+//! when it ends ([`Pending::finish`]).
 
 use super::parses::{self, ChangedNames};
+use super::statements::Scope;
 use super::*;
 use crate::change_summary::ChangeSummary;
 use polylogue_model::chain::ChainState;
@@ -20,6 +21,7 @@ pub(crate) enum AppendMode {
 
 /// How a step's rows are written.
 pub(crate) struct AppendWrite<'a> {
+    pub earlier: Option<&'a ChangedNames>,
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
@@ -30,6 +32,7 @@ pub(crate) struct AppendWrite<'a> {
     pub inputs: &'a Connection,
     pub mode: AppendMode,
     pub changes: &'a ChangeSummary,
+    pub prices: &'a crate::archive::Prices,
 }
 
 /// Writes a parse step's rows into its chain's parse, recording what they
@@ -46,23 +49,26 @@ pub(crate) fn write_append(
     p.prepared.validate(&p.output)?;
     let chain = w.chain;
     validate_range(b, p)?;
-    if !crate::wire_shapes::admit_export(tx, &b.input.id, chain, b.length, p)? {
+    let Some(admitted) = crate::wire_shapes::admit(tx, &b.input.id, chain, b.length, p)? else {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
-    }
-    let known: Option<(i64, bool)> = tx
-        .prepare_cached(
-            "SELECT pk, origin IS NOT ?2 OR route IS NOT ?3 FROM input_key WHERE id=?1",
-        )?
+    };
+    let known: Option<(i64, bool, bool)> = tx
+        .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
             params![b.input.id, b.input.format, b.input.route.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     let (input_pk, previous) = match known {
-        Some((pk, changed)) => {
-            if changed {
+        Some((pk, origin_changed, route_changed)) => {
+            if origin_changed || route_changed {
                 tx.prepare_cached("UPDATE input_key SET origin=?2,route=?3 WHERE pk=?1")?
                     .execute(params![pk, b.input.format, b.input.route.as_str()])?;
+            }
+            // Background outcomes take their rank from this input's route
+            // even when the chain being written states no outcome.
+            if route_changed {
+                Scope::Input(pk).affect_call_outcomes(tx, touched)?;
             }
             (pk, crate::parse_state::state(tx, pk, chain)?)
         }
@@ -91,17 +97,30 @@ pub(crate) fn write_append(
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {
         parses::start_replacement(tx, w.changes, input_pk, chain, touched)?;
+        if previous.version().is_some_and(|prior| {
+            prior != p.parse_version
+                && (b.input.format == "chatgpt"
+                    || (prior.is_empty()
+                        && matches!(
+                            b.input.format.as_str(),
+                            "browser-capture" | "polylogue-bundle"
+                        )))
+        }) {
+            recompose_shared_chatgpt(tx, input_pk, chain, touched)?;
+        }
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
     parses::write(
         tx,
         &parses::Chain {
+            earlier: w.earlier,
             input_pk,
             input: &b.input.id,
             route: b.input.route,
             chain,
             committed,
             changes: w.changes,
+            prices: w.prices,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
                 != matches!(next, ChainState::Parsed { .. }),
         },
@@ -109,12 +128,7 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    let apply_wire = if first_replacement {
-        crate::wire_shapes::replace
-    } else {
-        crate::wire_shapes::apply
-    };
-    apply_wire(
+    crate::wire_shapes::apply_admitted(
         tx,
         crate::wire_shapes::Source {
             input_pk,
@@ -128,6 +142,8 @@ pub(crate) fn write_append(
             observed_at_ms: source_commit.observed_at_ms,
         },
         p,
+        admitted,
+        first_replacement,
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
@@ -139,18 +155,28 @@ pub(crate) fn write_append(
     // conversation the same however their deliveries interleave. It is kept
     // with the chain's parse, so the catch-up order can be computed again
     // from the parses present.
-    if p.delivery.is_some() {
-        let stated = p.export_newest_at.map(|newest| {
+    // A scan can arrive on any route. A reset without deliveries must
+    // withdraw its clock, even if the new parse is a copy.
+    if p.delivery.is_some() || (p.reset && known.is_some()) {
+        let stated = p.delivery.and(p.export_newest_at).map(|newest| {
             source_commit
                 .observed_at_ms
                 .map_or(newest, |read| newest.min(read))
         });
-        tx.prepare_cached(
-            "UPDATE parse_state SET stated_activity_at = ?3
+        let changed = tx
+            .prepare_cached(
+                "UPDATE parse_state SET stated_activity_at = ?3
              WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT ?3",
-        )?
-        .execute(params![input_pk, chain, stated])?;
-        super::capture::take_in_stated_activity(tx, &b.input.id)?;
+            )?
+            .execute(params![input_pk, chain, stated])?;
+        // A correction anywhere in the export can change the winner of
+        // an unchanged message. Sole statements have no rival to outrank.
+        if changed != 0 && known.is_some() {
+            reselect_shared_messages(tx, input_pk, chain, touched)?;
+        }
+        if changed != 0 || p.delivery.is_some() {
+            super::capture::take_in_stated_activity(tx, &b.input.id)?;
+        }
     }
     let mut attachment_faults = std::collections::BTreeMap::new();
     for failure in p
@@ -180,127 +206,133 @@ pub(crate) fn write_append(
     ];
     for (prefix, map, counted_only) in groups {
         for (what, count) in map {
-            let changed = tx
-                .prepare_cached(concat!(
-                    "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
+            tx.prepare_cached(
+                "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count
-                 WHERE excluded.count <> 0 RETURNING ",
-                    crate::read::capture_count_item!()
-                ))?
-                .query_row(
-                    params![
-                        input_pk,
-                        chain,
-                        b.input.format,
-                        format!("{prefix}{what}"),
-                        *count as i64,
-                        counted_only,
-                    ],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false);
-            touched.capture_counts_changed |= changed;
+                 WHERE excluded.count <> 0",
+            )?
+            .execute(params![
+                input_pk,
+                chain,
+                b.input.format,
+                format!("{prefix}{what}"),
+                count,
+                counted_only,
+            ])?;
         }
     }
     Ok(next)
 }
 
-/// Ends a unit that wrote parses: computes the session rows of what they
-/// state and marks the sessions it touched pending their summaries.
-/// Returns the messages stated and the message rows written.
-///
-/// The sessions the unit names for whole composition are composed here
-/// when it is a transaction of its own. Inside the writer's open batch
-/// they are added to `batch_whole` instead and composed once when the
-/// batch ends ([`compose_whole`]), however many units of the batch named
-/// them; the unit composes what its own statements changed, and leaves
-/// those sessions' own rows to the batch's end.
-pub(crate) fn finish(
+fn reselect_shared_messages(
     tx: &Connection,
-    mut touched: ChangedNames,
-    changes: &ChangeSummary,
-    counter: i64,
-    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
-) -> Result<(u64, u64)> {
-    // A chain replaced in this transaction has made its new statements:
-    // what it stated before and not again leaves.
-    for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
-        let messages = super::session_rows::withdraw_unrestated_messages(
-            tx,
-            input_pk,
-            chain,
-            &restated,
-            &mut touched,
-        )?;
-        let events = super::session_rows::withdraw_unrestated_events(
-            tx,
-            input_pk,
-            chain,
-            &restated,
-            &mut touched,
-        )?;
-        parses::finish_replacement(
-            tx,
-            changes,
-            (input_pk, chain),
-            restated,
-            messages || events,
-            &mut touched,
-        )?;
-    }
-    if touched.capture_counts_changed {
-        crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
-    }
-    let inserted = touched.inserted;
-    super::record::inserted(inserted);
-    let none = std::collections::BTreeSet::new();
-    let waiting = match batch_whole {
-        Some(waiting) => {
-            waiting.append(&mut touched.whole);
-            &*waiting
-        }
-        None => &none,
-    };
-    let (composed, written) = super::session_rows::compose(
-        &super::session_rows::Context {
-            tx,
-            counter,
-            changes,
-        },
-        touched,
-        waiting,
+    input_pk: i64,
+    chain: i64,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(
+        "SELECT coalesce(m.stated_id, m.id) FROM message m
+         WHERE m.input_pk=?1 AND m.source_chain=?2
+           AND EXISTS (SELECT 1 FROM message_other_parse o WHERE o.message_pk=m.pk)
+         UNION ALL
+         SELECT message_id FROM message_other_parse WHERE input_pk=?1 AND chain=?2",
     )?;
-    finish_summaries(tx, changes, counter)?;
-    crate::meta_set(tx, "parsing_position", counter)?;
-    Ok((inserted + composed, written))
+    for id in query.query_map(params![input_pk, chain], |row| row.get::<_, String>(0))? {
+        touched.messages.entry(id?).or_default();
+    }
+    Ok(())
 }
 
-/// Composes whole the sessions the units of a batch named
-/// ([`ChangedNames::compose_whole`]), once, before the batch commits.
-/// Returns the messages composed.
-pub(crate) fn compose_whole(
+/// A parser-version transition can change which conversation owns a shared
+/// node even when both records state the same bytes as before. Name only
+/// nodes this chain already stated in more than one conversation's archive.
+fn recompose_shared_chatgpt(
     tx: &Connection,
-    whole: std::collections::BTreeSet<String>,
-    counter: i64,
-) -> Result<u64> {
-    let changes = ChangeSummary::start(tx)?;
-    let (composed, _) = super::session_rows::compose(
-        &super::session_rows::Context {
-            tx,
-            counter,
-            changes: &changes,
-        },
-        ChangedNames {
-            counter,
-            whole,
-            ..Default::default()
-        },
-        &std::collections::BTreeSet::new(),
+    input_pk: i64,
+    chain: i64,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    let mut query = tx.prepare_cached(
+        "SELECT m.id FROM message m JOIN session s ON s.pk=m.session_pk
+         WHERE m.input_pk=?1 AND m.source_chain=?2
+           AND m.id >= 'chatgpt:' AND m.id < 'chatgpt;' AND m.stated_id IS NULL
+           AND EXISTS(SELECT 1 FROM message_other_parse o
+                      WHERE o.message_pk=m.pk AND o.message_id=m.id
+                        AND o.session_id<>coalesce(m.stated_session,s.id))
+         UNION
+         SELECT m.id FROM message_other_parse o JOIN message m ON m.pk=o.message_pk
+         JOIN session s ON s.pk=m.session_pk
+         WHERE o.input_pk=?1 AND o.chain=?2
+           AND o.message_id >= 'chatgpt:' AND o.message_id < 'chatgpt;' AND o.message_id=m.id
+           AND o.session_id<>coalesce(m.stated_session,s.id)",
     )?;
-    finish_summaries(tx, &changes, counter)?;
-    Ok(composed)
+    for id in query.query_map(params![input_pk, chain], |row| row.get::<_, String>(0))? {
+        touched.messages.entry(id?).or_default();
+    }
+    Ok(())
+}
+
+/// A unit collects only its own changes. Once its savepoint succeeds
+/// they join the work of the enclosing transaction. All statement bytes
+/// stay in the ordinary index tables.
+#[derive(Default)]
+pub(super) struct Pending {
+    pub names: ChangedNames,
+    pub changes: ChangeSummary,
+    pub settling: Settling,
+}
+
+impl Pending {
+    /// Complete each chain inside its own savepoint. A refusal must leave
+    /// neither a withdrawn claim nor a pending change in the batch.
+    pub fn admit(&mut self, tx: &Connection, earlier: Option<&ChangedNames>) -> Result<()> {
+        let touched = &mut self.names;
+        for (source, prior) in std::mem::take(&mut touched.replaced) {
+            parses::finish_replacement(tx, source, prior, earlier, touched)?;
+        }
+        super::session_rows::validate_sparse(tx, earlier, touched)?;
+        crate::meta_set(tx, "parsing_position", touched.counter)
+    }
+
+    pub fn merge(&mut self, unit: Self) {
+        self.names.merge(unit.names);
+        self.changes.merge(unit.changes);
+        self.settling.settled.extend(unit.settling.settled);
+        self.settling.waiting.extend(unit.settling.waiting);
+        self.settling.background.extend(unit.settling.background);
+    }
+
+    /// Resolve the final names and dependencies together, before publication.
+    pub fn finish(
+        self,
+        tx: &Connection,
+        catalog: &polylogue_model::Catalog,
+        work: &mut record::MessageWork,
+        foreground: &HashSet<i64>,
+    ) -> Result<std::collections::BTreeSet<i64>> {
+        let counter = self.names.counter;
+        work.sessions_composed_whole = self.names.whole.len() as u64;
+        let (composed, written) = super::session_rows::compose(
+            &super::session_rows::Context {
+                tx,
+                counter,
+                changes: &self.changes,
+                catalog,
+            },
+            self.names,
+        )?;
+        work.composed_messages = composed;
+        work.written_messages += written;
+        finish_summaries(tx, &self.changes, counter)?;
+        crate::summary::settle(
+            tx,
+            &self.settling.settled,
+            &self.settling.waiting,
+            &self.settling.background,
+            foreground,
+        )
+    }
 }
 
 /// Marks the sessions a transaction's session rows changed due for their

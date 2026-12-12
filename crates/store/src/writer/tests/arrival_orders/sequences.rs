@@ -954,6 +954,62 @@ fn a_file_saved_back_to_earlier_contents_gives_its_calls_their_earlier_outcome()
     );
 }
 
+#[test]
+fn an_inputs_route_change_reselects_a_background_outcome_on_another_chain() {
+    let reports = |failed| Part {
+        outcomes: vec![outcome("t0", false, failed)],
+        ..Part::default()
+    };
+    let empty_chain = |route| reading("report", route, "s", false, 0, &Part::default());
+    let build = |route| {
+        let w = test_archive();
+        for (name, route, part) in [
+            (
+                "call",
+                Route::Live,
+                stating(vec![turn("t0", Some(1_000), Body::Call)]),
+            ),
+            ("rival", Route::Capture, reports(true)),
+            ("report", route, reports(false)),
+        ] {
+            w.store_reading(
+                reading(name, route, "s", false, 0, &part),
+                Some(&bytes(name, 0)),
+            )
+            .unwrap();
+        }
+        let mut sibling = empty_chain(route);
+        sibling.change = Change::Rewritten;
+        let stored = w
+            .store_reading(sibling, Some(&bytes("sibling", 0)))
+            .unwrap();
+        assert_eq!(stored.chain, 2);
+        flushed(&w);
+        (w, stored.chain)
+    };
+    let (incremental, sibling) = build(Route::Live);
+    assert_eq!(
+        query(&incremental, &calls()),
+        [json!({"call_id": "s~t0:code1", "outcome": "ok", "outcome_reason": null})]
+    );
+
+    // Only the sibling's empty parse arrives with the corrected route.
+    // Its older chain still reports the call and competes with the capture.
+    let mut replay = empty_chain(Route::Recorded);
+    replay.change = Change::Reparse { chain: sibling };
+    replay.observation = None;
+    incremental.store_reading(replay, None).unwrap();
+    super::super::recompute::settled(&incremental);
+
+    let (rebuilt, _) = build(Route::Recorded);
+    super::super::recompute::settled(&rebuilt);
+    assert_eq!(
+        query(&rebuilt, &calls()),
+        [json!({"call_id": "s~t0:code1", "outcome": "error", "outcome_reason": null})]
+    );
+    assert_eq!(differences(&rebuilt, &incremental), "");
+}
+
 /// A session's message makes a call the tool named; a copy's input reports
 /// its outcome; a third input records the copy as the session's alias.
 fn a_call_whose_outcome_a_copy_reports(claimed_twice: bool) -> World {
@@ -1655,6 +1711,44 @@ fn a_parse_that_fails_in_place_of_an_exports_leaves_no_stated_activity() {
     );
 }
 
+/// Export deliveries can also come from an origin whose route is Copy.
+/// A replacement without deliveries no longer states the scan's time.
+#[test]
+fn replacing_an_export_scan_with_a_copy_restores_file_activity() {
+    for route in [Route::Export, Route::Copy] {
+        let w = test_archive();
+        let mut read = batch("scan", route, 0, Vec::new(), &[]);
+        read.input.id = BlobHash::of(&SOURCE_RECORD).to_string();
+        read.observation.as_mut().unwrap().seen_at_ms = 1_000;
+        read.parse = delivered(read.parse.remove(0));
+        for step in &mut read.parse {
+            step.export_newest_at = Some(300);
+        }
+        let mut input = read.input.clone();
+        let stored = w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        flushed(&w);
+        let activity = || {
+            query(
+                &w,
+                "SELECT stated_activity_at AS stated, observed_at AS ordered
+                 FROM parse_state CROSS JOIN catch_up_order",
+            )
+        };
+        assert_eq!(activity(), [json!({"stated": 300, "ordered": 300})]);
+
+        input.route = Route::Copy;
+        let mut replacement = Replacement::new().unwrap();
+        let mut step = ParsePart::new(Output::default(), RecordCounts::default(), 0..100, true);
+        step.parse_version = "synthetic=2".into();
+        replacement.part(step).unwrap();
+        w.writer
+            .replace_chain(input, stored.chain, 100, replacement)
+            .unwrap();
+        flushed(&w);
+        assert_eq!(activity(), [json!({"stated": null, "ordered": 1_000})]);
+    }
+}
+
 /// A chain states which repository a directory is, and its parse is
 /// replaced by one that does not: the sessions that ran there are of no
 /// repository, as when the chain was only ever read that way.
@@ -1728,13 +1822,9 @@ fn fifty_chains(w: &TestArchive) -> Vec<String> {
     names
 }
 
-/// Fifty chains state one session, and each is parsed again to other
-/// statements as a unit of its own inside one batch: every unit names the
-/// session for whole composition and composes only its own four messages,
-/// and the session is composed once when the batch ends. Its two hundred
-/// messages are composed a small number of times, not once for each chain.
+/// Sharing a session alone creates no dependency between disjoint claims.
 #[test]
-fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
+fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     let w = test_archive();
     let names = fifty_chains(&w);
     let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
@@ -1747,7 +1837,7 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
     let tx = index
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let mut whole = BTreeSet::new();
+    let mut pending_rows = crate::writer::rows::Pending::default();
     let mut in_units = 0;
     for (n, input) in names.iter().enumerate() {
         let mut again = four_messages(input, "as parsed again");
@@ -1758,17 +1848,24 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
             &again.parse[0],
             1,
             1_000 + n as i64,
-            Some(&mut whole),
+            Some(&mut pending_rows),
         )
         .unwrap();
-        assert!(!whole.is_empty(), "the unit named its session");
     }
-    assert!(whole.len() <= 2, "one session under its names: {whole:?}");
-    let at_the_end = crate::writer::rows::compose_whole(&tx, whole, 1_050).unwrap();
+    assert!(pending_rows.names.whole.is_empty());
+    let mut at_the_end = crate::writer::record::MessageWork::default();
+    pending_rows
+        .finish(
+            &tx,
+            polylogue_model::Catalog::builtin(),
+            &mut at_the_end,
+            &Default::default(),
+        )
+        .unwrap();
     assert_eq!(
-        (in_units, at_the_end),
-        (200, 200),
-        "each unit composes its four messages, and the batch's end the session once"
+        (in_units, at_the_end.composed_messages),
+        (0, 200),
+        "each of the 200 disjoint messages is composed once at the commit"
     );
     assert_eq!(
         tx.query_row("SELECT count(*) FROM message WHERE words = 3", [], |row| {
@@ -1778,15 +1875,120 @@ fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
         200,
         "every message shows its new statement"
     );
-    let from: Vec<u8> = tx
-        .query_row("SELECT from_order FROM summary_pending", [], |row| {
+    let pending = |tx: &rusqlite::Transaction<'_>| {
+        let from: Vec<u8> = tx
+            .query_row("SELECT from_order FROM summary_pending", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        crate::summary::Key(from).message_id().unwrap().to_owned()
+    };
+    let first: String = tx
+        .query_row(
+            "SELECT id FROM message ORDER BY session_order,id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending(&tx), first);
+    tx.commit().unwrap();
+    w.writer.summarize().unwrap();
+
+    let tx = index
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut edit = four_messages(&names[0], "as parsed again");
+    edit.change = Change::Reparse { chain: 1 };
+    edit.parse[0].output.messages[2].message.blocks = vec![Block::Text {
+        text: "corrected".into(),
+    }];
+    assert_eq!(
+        super::super::write_test_rows(&tx, &edit, &edit.parse[0], 1, 1_051,).unwrap(),
+        1
+    );
+    assert_eq!(pending(&tx), "claude-code:s~i00-2");
+    let corrected: i64 = tx
+        .query_row("SELECT count(*) FROM message WHERE words=1", [], |row| {
             row.get(0)
         })
         .unwrap();
-    assert!(
-        from.is_empty(),
-        "the session is summarized again from its first row"
-    );
+    assert_eq!(corrected, 1);
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() {
+    use crate::fault::{self, Action};
+    let w = test_archive();
+    for input in ["gate", "first", "second"] {
+        w.store_reading(four_messages(input, "original"), Some(&bytes(input, 0)))
+            .unwrap();
+    }
+    flushed(&w);
+    w.writer.summarize().unwrap();
+    let send = |input, content| {
+        let mut batch = four_messages(input, content);
+        // A change of session kind affects the precedence of every
+        // claim from this chain. Exercise genuine deferred work, even
+        // in the batch that loses its outer commit.
+        if input != "gate" {
+            batch.parse[0].output.sessions[0].kind = SessionKind::Compaction;
+        }
+        let mut parse = Replacement::new().unwrap();
+        parse.push(&mut batch.parse[0]).unwrap();
+        let (reply, ready) = std::sync::mpsc::sync_channel(1);
+        w.writer
+            .sender()
+            .send_chain(batch.input, 1, batch.length, parse, reply)
+            .unwrap();
+        ready
+    };
+    let read = || crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let count = |conn: &rusqlite::Connection| {
+        conn.query_row("SELECT count(*) FROM message WHERE words=2", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    for (reject_commit, reject_first, old_rows, published_rows) in [
+        (true, false, 0, 0),
+        (false, true, 0, 4),
+        (false, false, 4, 8),
+    ] {
+        fault::clear();
+        fault::arm("reparse.commit", "gate", Action::Hold, 0, 1);
+        let gate = send("gate", "original");
+        fault::wait_held();
+        let first = send("first", "new text");
+        let second = send("second", "new text");
+        let pinned = read();
+        pinned.execute_batch("BEGIN").unwrap();
+        assert_eq!(count(&pinned), old_rows);
+        let before = crate::writer::record::record();
+        if reject_commit {
+            fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+        }
+        if reject_first {
+            fault::arm("reparse.commit", "first", Action::Fail, 0, 1);
+        }
+        fault::release();
+        gate.recv().unwrap().unwrap();
+        assert_eq!(
+            first.recv().unwrap().is_err(),
+            reject_commit || reject_first
+        );
+        assert_eq!(second.recv().unwrap().is_err(), reject_commit);
+        let after = crate::writer::record::record();
+        assert_eq!(
+            after.sessions_composed_whole - before.sessions_composed_whole,
+            1
+        );
+        // Whole-session work and the corrected keys overlap.
+        assert_eq!(after.composed_messages - before.composed_messages, 12);
+        assert_eq!(count(&pinned), old_rows);
+        assert_eq!(count(&read()), published_rows);
+    }
+    fault::clear();
 }
 
 /// A chain that recorded a copy as its session's alias is parsed again and
@@ -1908,4 +2110,100 @@ fn the_copy_sequences_give_the_same_rows_in_pages_of_one_and_two_events() {
         one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row();
         an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last();
     }
+}
+
+/// A new parser can find a later activity time elsewhere in the same
+/// export without changing the message it shares with another export.
+#[test]
+fn correcting_an_exports_activity_reselects_its_unchanged_competing_claims() {
+    let export = |input: &str, activity, version: &str| {
+        let mut read = batch(
+            input,
+            Route::Export,
+            0,
+            vec![
+                row(5, text_message("shared", "s", Role::User, input, None)),
+                // Activity must move credit for identical versions too.
+                row(10, text_message("copy", "s", Role::User, "same", None)),
+            ],
+            &["s"],
+        );
+        read.input.id = BlobHash::of(&bytes(input, 0)).to_string();
+        read.observation.as_mut().unwrap().seen_at_ms = 1000;
+        let mut item = read.parse.remove(0);
+        item.parse_version = version.into();
+        read.parse = delivered(item);
+        for part in &mut read.parse {
+            part.export_newest_at = activity;
+        }
+        read
+    };
+    let w = test_archive();
+    let a = w
+        .store_reading(
+            export("first", Some(100), "synthetic=1"),
+            Some(&bytes("first", 0)),
+        )
+        .unwrap();
+    let b = w
+        .store_reading(
+            export("second", Some(200), "synthetic=1"),
+            Some(&bytes("second", 0)),
+        )
+        .unwrap();
+    let check = |w: &TestArchive, expected: &str| {
+        flushed(w);
+        assert_eq!(texts(w, "s"), [expected, "same"]);
+        assert_eq!(
+            query(
+                w,
+                "SELECT k.id FROM message m JOIN input_key k ON k.pk=m.input_pk"
+            ),
+            vec![json!({"id":BlobHash::of(&bytes(expected, 0)).to_string()}); 2]
+        );
+    };
+    check(&w, "second");
+    for (version, activity, winner) in [
+        ("synthetic=2", Some(300), "first"),
+        ("synthetic=3", None, "second"),
+    ] {
+        let first = export("first", activity, version);
+        let mut changed = first.clone();
+        changed.observation = None;
+        changed.change = Change::Reparse { chain: a.chain };
+        w.store_reading(changed, None).unwrap();
+        let fresh = test_archive();
+        fresh
+            .store_reading(
+                export("second", Some(200), "synthetic=1"),
+                Some(&bytes("second", 0)),
+            )
+            .unwrap();
+        fresh
+            .store_reading(first, Some(&bytes("first", 0)))
+            .unwrap();
+        check(&fresh, winner);
+        check(&w, winner);
+    }
+    // Both prefixes match their stored seals. Rereading just the first
+    // one must already change the winner, before its rival is replayed.
+    assert_eq!(
+        w.writer.again(Again::Origin("claude-code".into())).unwrap(),
+        2
+    );
+    for (chain, mut read) in [
+        (a.chain, export("first", Some(300), "synthetic=3")),
+        (b.chain, export("second", Some(200), "synthetic=1")),
+    ] {
+        read.observation = None;
+        read.change = Change::Reparse { chain };
+        w.store_reading(read, None).unwrap();
+        check(&w, "first");
+    }
+    assert_eq!(
+        w.writer
+            .again(Again::OriginWaiting("claude-code".into()))
+            .unwrap(),
+        0
+    );
 }

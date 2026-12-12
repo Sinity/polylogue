@@ -1,15 +1,70 @@
-//! The shown value of an item seen through several routes: a pure function of
-//! each input's latest reading and the route precedence (docs/sessions.md, one
-//! conversation through several routes). [`super::shown`] gathers the
-//! parses and writes the result.
-use polylogue_model::{FieldGroup, FinishState, Message, MessageId, Route, Timestamp};
+//! How retained statements determine shown values and field provenance.
+//! A caller supplies the retained claims and looks up supporting facts on
+//! demand, from the same input cut. The rules do not depend on how the
+//! claims were stored or when the result is written.
+use crate::{
+    FieldGroup, FinishState, Message, MessageId, Precision, Route, TimeQuality, Timestamp,
+};
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque},
 };
 
+/// Evidence that a native ChatGPT node belongs in one conversation.
+pub struct ChatGptPlacement<'a> {
+    pub session: &'a str,
+    pub message: &'a Message,
+    pub start: Option<Timestamp>,
+}
+
+/// Infer ownership only if exactly one candidate survives recorded copy
+/// facts and intrinsic time. Chronology alone establishes no session link.
+pub fn chatgpt_owner<'a, E>(
+    claims: impl IntoIterator<Item = ChatGptPlacement<'a>>,
+    copies: impl IntoIterator<Item = Result<(String, String), E>>,
+) -> Result<Option<String>, E> {
+    let mut possible = BTreeMap::new();
+    for claim in claims {
+        let accuracy = claim.message.time_accuracy();
+        let before = claim
+            .message
+            .at
+            .zip(claim.start)
+            .is_some_and(|(at, start)| {
+                accuracy.quality == TimeQuality::Intrinsic
+                    && match accuracy.precision {
+                        Some(Precision::Instant) => at < start,
+                        Some(Precision::Second) => at.unix_ns() + 1_000_000_000 <= start.unix_ns(),
+                        _ => accuracy.until.is_some_and(|until| until <= start),
+                    }
+            });
+        *possible.entry(claim.session).or_insert(false) |= !before;
+    }
+    let eligible = |session: &str| possible.get(session) == Some(&true);
+    let mut by_child = BTreeMap::<String, BTreeSet<String>>::new();
+    for copy in copies {
+        let (child, parent) = copy?;
+        if eligible(&child) && eligible(&parent) {
+            by_child.entry(child).or_default().insert(parent);
+        }
+    }
+    let mut owners = possible
+        .iter()
+        .filter(|(session, eligible)| {
+            **eligible
+                && by_child
+                    .get(**session)
+                    .is_none_or(|parents| parents.len() != 1)
+        })
+        .map(|(&session, _)| session);
+    Ok(owners
+        .next()
+        .filter(|_| owners.next().is_none())
+        .map(str::to_owned))
+}
+
 /// One input's latest reading of a message.
-pub(super) struct ComposeMessageParse<'a> {
+pub struct MessageClaim<'a> {
     /// The input's ID: between parses with the same content, the main
     /// route is the one whose input ID sorts first, which changes nothing
     /// shown but where the message's parse is stored.
@@ -31,7 +86,7 @@ pub(super) struct ComposeMessageParse<'a> {
     pub message: &'a Message,
 }
 
-impl ComposeMessageParse<'_> {
+impl MessageClaim<'_> {
     /// Whether this parse states the content `main` shows: it holds the
     /// same blocks, or none. Only such a parse supplies another field group
     /// to the message `main` shows, so no shown message combines fields of
@@ -43,7 +98,7 @@ impl ComposeMessageParse<'_> {
 
 /// The shown message composed from several parses.
 #[derive(Debug, PartialEq)]
-pub(super) struct Composition {
+pub struct Composition {
     /// The parse whose content is shown: the main route.
     pub main: usize,
     /// Each other field group whose value comes from another parse.
@@ -51,15 +106,25 @@ pub(super) struct Composition {
     pub message: Message,
 }
 
-type FieldOrder<'a> = (
-    bool,
-    Reverse<bool>,
-    bool,
-    u8,
-    Reverse<Option<i64>>,
-    &'a [u8],
-    &'a str,
-);
+/// A source's tie-break order when its statement ranks a parent in the graph.
+/// Observation time never ranks parent identities.
+pub fn structural_source_order<'a>(hash: &'a [u8], input: &'a str) -> (&'a [u8], &'a str) {
+    (hash, input)
+}
+
+type CreditOrder<'a> = (Reverse<Option<i64>>, (&'a [u8], &'a str));
+
+/// A source's tie-break order when its statement receives field credit.
+/// A caller may use it to keep the best credit within equivalent statements.
+pub fn credited_source_order<'a>(
+    observed: Option<i64>,
+    hash: &'a [u8],
+    input: &'a str,
+) -> CreditOrder<'a> {
+    (Reverse(observed), structural_source_order(hash, input))
+}
+
+type FieldOrder<'a> = (bool, Reverse<bool>, bool, u8, CreditOrder<'a>);
 
 /// Source precedence after the content's explicit-session preference.
 /// A parse known to be in progress ranks after one that is not, ahead of
@@ -70,7 +135,7 @@ type FieldOrder<'a> = (
 /// yields to one that does. Between parses of equal rank the later export
 /// wins (a newer export of the conversation over an older one), and only
 /// then the content hash, so the result never depends on arrival order.
-fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldOrder<'a> {
+fn field_order<'a>(parse: &MessageClaim<'a>, group: FieldGroup) -> FieldOrder<'a> {
     let present = match group {
         FieldGroup::Content => parse.has_content,
         _ => group.present(parse.message),
@@ -80,9 +145,7 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
         Reverse(parse.main),
         parse.completion == FinishState::InProgress,
         group.rank(parse.route),
-        Reverse(parse.observed),
-        parse.hash,
-        parse.input,
+        credited_source_order(parse.observed, parse.hash, parse.input),
     )
 }
 
@@ -91,7 +154,7 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 /// not known to be in progress, then the route precedence, then the later
 /// observed input, and last the content hash. Each other field group comes
 /// from a parse that states the same content
-/// ([`ComposeMessageParse::agrees_with`]), by the same order; the parent
+/// ([`MessageClaim::agrees_with`]), by the same order; the parent
 /// also from any parse of the shown session,
 /// whatever its blocks, and from another session's parse of the same
 /// content only when its parent resolves in a session that states the
@@ -100,13 +163,14 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
 /// nearest one is shown ([`parent`]); `parents_of(session, id)` gives the
 /// parents the session's statements of message `id` state. `None` without
 /// parses.
-pub(super) fn message(
-    parses: &[ComposeMessageParse<'_>],
-    mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
-    mut parent_resolves: impl FnMut(usize) -> crate::Result<bool>,
-    mut same_texts: impl FnMut(usize, usize) -> crate::Result<bool>,
-    parents_of: impl FnMut(&str, &str) -> crate::Result<Vec<String>>,
-) -> crate::Result<Option<Composition>> {
+pub fn message<E>(
+    parses: &[MessageClaim<'_>],
+    owner: Option<&str>,
+    mut explicit_session: impl FnMut(usize) -> Result<bool, E>,
+    mut parent_resolves: impl FnMut(usize) -> Result<bool, E>,
+    mut same_texts: impl FnMut(usize, usize) -> Result<bool, E>,
+    parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
+) -> Result<Option<Composition>, E> {
     // Build in linear time, then inspect possible explicit winners only
     // until the first one is confirmed. The input index preserves stable ties.
     let mut order = BinaryHeap::from(
@@ -129,6 +193,7 @@ pub(super) fn message(
         }
     }
     let shown = &parses[main];
+    let parent_session = owner.unwrap_or(shown.session);
     let mut eligible = Vec::with_capacity(parses.len());
     let mut parent_eligible = Vec::with_capacity(parses.len());
     for (n, parse) in parses.iter().enumerate() {
@@ -140,8 +205,7 @@ pub(super) fn message(
         // when the parent resolves in a session that states the message, so
         // a path that runs through this row from that session finds it.
         parent_eligible.push(
-            n == main
-                || parse.session == shown.session
+            parse.session == parent_session
                 || (agrees && FieldGroup::Parent.present(parse.message) && parent_resolves(n)?),
         );
     }
@@ -172,18 +236,25 @@ pub(super) fn message(
             })
             .min_by_key(|&n| field_order(&parses[n], group))
     };
-    let parent_from = parent(parses, &parent_eligible, shown.session, parents_of)?;
+    let parent_from = parent(parses, &parent_eligible, parent_session, parents_of)?;
     let mut message = parses[main].message.clone();
+    if owner.is_some() {
+        message.parent = None;
+        if let Some(from) = parent_from {
+            message.parent.clone_from(&parses[from].message.parent);
+        }
+    }
     let mut groups = Vec::new();
     for &group in FieldGroup::ALL {
         if group == FieldGroup::Content {
             continue;
         }
-        let winner = match group {
+        let Some(winner) = (match group {
             FieldGroup::Parent => parent_from,
             _ => best(group),
-        }
-        .expect("the main parse is always allowed");
+        }) else {
+            continue;
+        };
         if winner != main && group.present(parses[winner].message) {
             group.take(&mut message, parses[winner].message);
             groups.push((group, winner));
@@ -211,12 +282,12 @@ pub(super) fn message(
 /// of the parent it shows; then route precedence and the content hash.
 /// Among the parses stating the chosen parent, the usual order picks the
 /// one recorded as its source, which changes nothing shown.
-fn parent(
-    parses: &[ComposeMessageParse<'_>],
+fn parent<E>(
+    parses: &[MessageClaim<'_>],
     eligible: &[bool],
     session: &str,
-    mut parents_of: impl FnMut(&str, &str) -> crate::Result<Vec<String>>,
-) -> crate::Result<Option<usize>> {
+    mut parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
+) -> Result<Option<usize>, E> {
     let group = FieldGroup::Parent;
     let credited = |n: usize| {
         (
@@ -225,36 +296,52 @@ fn parent(
             field_order(&parses[n], group),
         )
     };
-    // Each distinct parent the shown session's parses state, with the
-    // parse credited with it. All agreeing is the common case, and costs
-    // no walk.
-    let mut stated: Vec<(&MessageId, usize)> = Vec::new();
+    let structural = |n: usize| {
+        let claim = &parses[n];
+        (
+            group.rank(claim.route),
+            structural_source_order(claim.hash, claim.input),
+        )
+    };
+    struct StatedParent<'a> {
+        id: &'a MessageId,
+        credited: usize,
+        structural: usize,
+    }
+    // Keep the source credited with a parent separate from the claim that
+    // ranks it among other parents. Changing export dates can change the
+    // former while the candidate graph and its structural order stay fixed.
+    let mut stated: Vec<StatedParent<'_>> = Vec::new();
     for n in (0..parses.len()).filter(|&n| eligible[n] && parses[n].session == session) {
         let Some(id) = &parses[n].message.parent else {
             continue;
         };
-        match stated.iter_mut().find(|(other, _)| *other == id) {
-            Some((_, by)) if credited(n) < credited(*by) => *by = n,
-            Some(_) => {}
-            None => stated.push((id, n)),
+        match stated.iter_mut().find(|other| other.id == id) {
+            Some(parent) => {
+                if credited(n) < credited(parent.credited) {
+                    parent.credited = n;
+                }
+                if structural(n) < structural(parent.structural) {
+                    parent.structural = n;
+                }
+            }
+            None => stated.push(StatedParent {
+                id,
+                credited: n,
+                structural: n,
+            }),
         }
     }
+    // All agreeing is the common case, and costs no walk.
     if stated.len() < 2 {
         return Ok((0..parses.len())
             .filter(|&n| eligible[n])
             .min_by_key(|&n| credited(n)));
     }
-    // An order of the stated parents that no export date enters, so the
-    // result does not depend on which export is newer.
-    let unranked = |n: usize| {
-        let parse = &parses[stated[n].1];
-        (group.rank(parse.route), parse.hash, parse.input)
-    };
-    let mut order: Vec<usize> = (0..stated.len()).collect();
-    order.sort_by_key(|&n| unranked(n));
-    let mut chosen = order[0];
-    for &next in &order[1..] {
-        let (first, second) = (stated[chosen].0.to_string(), stated[next].0.to_string());
+    stated.sort_by_key(|parent| (structural(parent.structural), parent.id));
+    let mut chosen = &stated[0];
+    for next in &stated[1..] {
+        let (first, second) = (chosen.id.to_string(), next.id.to_string());
         match nearer(&first, &second, |id| parents_of(session, id))? {
             Nearer::First => {}
             Nearer::Second => chosen = next,
@@ -268,12 +355,12 @@ fn parent(
             }
         }
     }
-    Ok(Some(stated[chosen].1))
+    Ok(Some(chosen.credited))
 }
 
 /// Which of two parents stated for one message is nearer to it.
 #[derive(Debug, PartialEq)]
-pub(super) enum Nearer {
+enum Nearer {
     /// The second is an ancestor of the first.
     First,
     /// The first is an ancestor of the second.
@@ -292,11 +379,11 @@ pub(super) enum Nearer {
 /// the stated parents end the walk. When one parent lies `d` steps above
 /// the other, the walk reads about `2d` messages; only unrelated parents
 /// are walked to their roots.
-pub(super) fn nearer(
+fn nearer<E>(
     first: &str,
     second: &str,
-    mut parents_of: impl FnMut(&str) -> crate::Result<Vec<String>>,
-) -> crate::Result<Nearer> {
+    mut parents_of: impl FnMut(&str) -> Result<Vec<String>, E>,
+) -> Result<Nearer, E> {
     let starts = [first, second];
     let mut queues = starts.map(|start| VecDeque::from([start.to_owned()]));
     let mut seen = starts.map(|start| HashSet::from([start.to_owned()]));
@@ -330,7 +417,7 @@ pub(super) fn nearer(
 }
 
 /// One input's latest reading of a document.
-pub(super) struct DocumentParse<'a> {
+pub struct DocumentClaim<'a> {
     pub input: &'a str,
     pub source_order: Option<u64>,
     pub time: Option<Timestamp>,
@@ -341,7 +428,7 @@ pub(super) struct DocumentParse<'a> {
 /// The shown document follows reported source time, then the provider's
 /// order within that time, then route and hash. Later observations may
 /// arrive without an order or cursor.
-pub(super) fn document(parses: &[DocumentParse<'_>]) -> Option<usize> {
+pub fn document(parses: &[DocumentClaim<'_>]) -> Option<usize> {
     (0..parses.len()).min_by_key(|&n| {
         let r = &parses[n];
         (
@@ -356,7 +443,7 @@ pub(super) fn document(parses: &[DocumentParse<'_>]) -> Option<usize> {
 
 /// The shown reading of an event or link value: route precedence, then the
 /// value's hash; between equal values, the first input ID.
-pub(super) fn value(parses: &[(Route, &[u8], &str)]) -> Option<usize> {
+pub fn value(parses: &[(Route, &[u8], &str)]) -> Option<usize> {
     (0..parses.len()).min_by_key(|&n| {
         let (route, hash, input) = parses[n];
         (FieldGroup::Content.rank(route), hash, input)

@@ -191,7 +191,7 @@ impl LifecycleStage {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct StageInProgress {
     phase: LifecycleStage,
     what: &'static str,
@@ -203,7 +203,7 @@ struct StageInProgress {
 /// manager and, while a step runs long, to the journal.
 #[derive(Clone)]
 pub(crate) struct Progress(
-    Arc<watch::Sender<Option<StageInProgress>>>,
+    Arc<watch::Sender<Option<Arc<StageInProgress>>>>,
     /// Where each step is also published as the daemon's phase
     /// ([`super::phase`]), once the daemon knows its socket.
     Arc<std::sync::OnceLock<std::path::PathBuf>>,
@@ -241,7 +241,7 @@ impl Progress {
             current: None,
         }
     }
-    fn subscribe(&self) -> watch::Receiver<Option<StageInProgress>> {
+    fn subscribe(&self) -> watch::Receiver<Option<Arc<StageInProgress>>> {
         self.0.subscribe()
     }
 }
@@ -254,21 +254,31 @@ pub(crate) struct StageTracker {
     progress: Progress,
     phase: LifecycleStage,
     stage: polylogue_store::activity::StageHandle,
-    current: Option<(
-        polylogue_store::activity::StageHandle,
-        polylogue_store::activity::ActivityGuard,
-    )>,
+    current: Option<TrackedStep>,
 }
+
+struct TrackedStep {
+    published: Arc<StageInProgress>,
+    stage: polylogue_store::activity::StageHandle,
+    _doing: polylogue_store::activity::ActivityGuard,
+}
+
 impl StageTracker {
     /// Ends the step in progress and starts `what`.
     pub(crate) fn next(&mut self, what: &'static str) {
         self.finish();
-        let step = StageInProgress {
-            phase: self.phase,
-            what,
-            since: Instant::now(),
+        let step = TrackedStep {
+            published: Arc::new(StageInProgress {
+                phase: self.phase,
+                what,
+                since: Instant::now(),
+            }),
+            stage: self.stage.child(what),
+            _doing: polylogue_store::activity::doing(what),
         };
-        self.progress.0.send_replace(Some(step));
+        self.progress
+            .0
+            .send_replace(Some(Arc::clone(&step.published)));
         self.progress.publish(
             match self.phase {
                 LifecycleStage::Opening => super::phase::Phase::Opening,
@@ -276,15 +286,22 @@ impl StageTracker {
             },
             Some(what),
         );
-        self.current = Some((
-            self.stage.child(what),
-            polylogue_store::activity::doing(what),
-        ));
+        self.current = Some(step);
     }
     /// Ends the step in progress; its stage logs its time.
     pub(crate) fn finish(&mut self) {
-        if let Some((stage, _doing)) = self.current.take() {
-            stage.finish();
+        if let Some(step) = self.current.take() {
+            self.progress.0.send_if_modified(|published| {
+                if !published
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &step.published))
+                {
+                    return false;
+                }
+                *published = None;
+                true
+            });
+            step.stage.finish();
         }
     }
 }
@@ -642,8 +659,9 @@ async fn supervise(
 }
 
 /// A second signal ends the process at once; the line says what it cut short.
-fn end_at_once(signal: Signal, steps: &watch::Receiver<Option<StageInProgress>>) -> ! {
-    match *steps.borrow() {
+fn end_at_once(signal: Signal, steps: &watch::Receiver<Option<Arc<StageInProgress>>>) -> ! {
+    let step = steps.borrow().clone();
+    match step {
         Some(step) => polylogue_store::log!(
             warning,
             "{} again while {} ({}); ending at once",
@@ -659,9 +677,9 @@ fn end_at_once(signal: Signal, steps: &watch::Receiver<Option<StageInProgress>>)
 fn report_stage(
     notifications: Option<&Notifications>,
     phase: LifecycleStage,
-    steps: &mut watch::Receiver<Option<StageInProgress>>,
+    steps: &mut watch::Receiver<Option<Arc<StageInProgress>>>,
 ) {
-    let step = *steps.borrow_and_update();
+    let step = steps.borrow_and_update().clone();
     if let Some(notifications) = notifications
         && let Some(step) = step.filter(|step| step.phase == phase)
     {
@@ -669,8 +687,8 @@ fn report_stage(
     }
 }
 
-fn log_slow_stage(phase: LifecycleStage, steps: &watch::Receiver<Option<StageInProgress>>) {
-    let step = *steps.borrow();
+fn log_slow_stage(phase: LifecycleStage, steps: &watch::Receiver<Option<Arc<StageInProgress>>>) {
+    let step = steps.borrow().clone();
     if let Some(step) = step.filter(|step| step.phase == phase)
         && let Some(line) = slow_stage(
             &step,
@@ -840,6 +858,9 @@ fn drain(mut app: StartedServers, handoff: bool) -> io::Result<()> {
     if let Err(error) = app.runtime.shutdown() {
         failure.get_or_insert(error);
     }
+    steps.next("releasing daemon resources");
+    drop(app);
+    drop(steps);
     polylogue_store::log!(
         info,
         "stopped in {}",

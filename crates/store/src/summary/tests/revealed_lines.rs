@@ -42,7 +42,10 @@ fn hidden() -> (WriterArchive, Connection, i64, i64) {
         .unwrap();
     crate::summary::mark(&conn, session, &crate::summary::Key::start(), None).unwrap();
     let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
-    assert_eq!(crate::summary::apply(&conn, &hide).unwrap(), vec![true]);
+    assert_eq!(
+        crate::summary::apply(&conn, &hide, &super::super::builtin_versions()).unwrap(),
+        vec![true]
+    );
     (world, conn, session, message)
 }
 
@@ -142,7 +145,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     let first = Key::message(&order, &id);
     crate::summary::mark(&conn, session, &first, None).unwrap();
     let hide = duplicate_write(&conn, session, message, Some("synthetic-repeat"));
-    crate::summary::apply(&conn, &hide).unwrap();
+    crate::summary::apply(&conn, &hide, &super::super::builtin_versions()).unwrap();
     world.writer.summarize().unwrap();
     assert_ne!(message_count(), expected_count);
     assert_ne!(
@@ -153,12 +156,12 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     crate::summary::mark(&conn, session, &Key::past_every_row(), None).unwrap();
     crate::summary::invalidate_marks(&conn, session, true, false).unwrap();
     let committed = Cell::new(false);
-    let pass = Pass::active().unwrap();
+    let pass = Pass::for_archive(&world.archive);
     let result = pass.run(
         &conn,
         &mut |write| {
             assert!(!write.finish);
-            let applied = crate::summary::apply(&conn, &write)?;
+            let applied = crate::summary::apply(&conn, &write, &super::super::builtin_versions())?;
             assert_eq!(applied, [true]);
             committed.set(true);
             Ok(applied)
@@ -233,7 +236,10 @@ fn stale_reveal_cannot_restore_an_old_version_or_retracted_message() {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(crate::summary::apply(&conn, &reveal).unwrap(), vec![false]);
+        assert_eq!(
+            crate::summary::apply(&conn, &reveal, &super::super::builtin_versions()).unwrap(),
+            vec![false]
+        );
         let after: Vec<Vec<u8>> = conn
             .prepare("SELECT body FROM transcript_line ORDER BY position")
             .unwrap()

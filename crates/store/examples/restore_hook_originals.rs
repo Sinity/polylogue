@@ -51,7 +51,10 @@ fn replace_compaction(maps: &Path, selection: &Path, root: &Path) -> Result<(), 
         }
         None
     });
-    if !Archive::at(root).paths().inputs_db().is_file() {
+    if !polylogue_store::paths::HomePaths::of(root)
+        .inputs_db()
+        .is_file()
+    {
         return Err(format!("{} has no input catalog", root.display()).into());
     }
     let (archive, _lock) = Archive::open_or_create(root)?;
@@ -73,7 +76,10 @@ fn run(maps: &Path, target: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let originals = maps::originals(maps)?;
     let archive = target
         .map(|root| {
-            if !Archive::at(root).paths().inputs_db().is_file() {
+            if !polylogue_store::paths::HomePaths::of(root)
+                .inputs_db()
+                .is_file()
+            {
                 return Err(format!("{} has no input catalog", root.display()).into());
             }
             Ok::<_, Box<dyn Error>>(Archive::open_or_create(root)?)

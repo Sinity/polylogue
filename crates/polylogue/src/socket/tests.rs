@@ -86,7 +86,7 @@ fn a_socket_path_longer_than_an_address_is_bound_and_reached_through_its_directo
 /// The daemon address of the archive at `dir`, with its socket at `path`.
 fn address(dir: &std::path::Path, path: &std::path::Path) -> crate::client::Address {
     crate::client::Address {
-        archive: Archive::at(dir),
+        archive: polylogue_store::paths::HomePaths::of(dir),
         socket: path.to_owned(),
     }
 }

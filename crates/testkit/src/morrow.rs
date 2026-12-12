@@ -154,7 +154,7 @@ impl Morrow {
     }
 
     pub fn reads(&self) -> ReadPool {
-        ReadPool::open(&Archive::at(&self.root)).expect("open readers")
+        ReadPool::observe(&polylogue_store::paths::HomePaths::of(&self.root)).expect("open readers")
     }
 
     /// Every session as current bundle records, by ID: what tests
@@ -189,9 +189,7 @@ impl Morrow {
         let stored = r
             .stored_chain(&input.input_id, chain, input.stored)
             .map_err(|e| e.to_string())?;
-        let store = polylogue_store::Archive::at(&self.root)
-            .blobs()
-            .map_err(|e| e.to_string())?;
+        let store = polylogue_store::paths::HomePaths::of(&self.root).blobs();
         stored
             .read_range(&store, 0, input.stored)
             .map_err(|e| e.to_string())

@@ -1,7 +1,7 @@
 //! One selected call and its recorded counterpart, inside the Reader snapshot.
 //! The indexed foreign-key relation decides pairing; neither arrival order nor
 //! a matching name elsewhere in the archive supplies a result.
-use crate::row::{BlockPk, Rows as _, row};
+use crate::row::{BlockPk, Rows as _, Statement, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::{
     Block, ErrorReason, MessageId, Reference, SessionId, ToolOutcome,
@@ -35,7 +35,22 @@ pub(super) fn call_source(
     session: &SessionId,
     call: &str,
 ) -> Result<Option<CallSource>> {
-    let rows = conn.all(&CallSource::OF_CALL, params![session.to_string(), call])?;
+    let session_text = session.to_string();
+    let keys = params![session_text, call];
+    let rows = if session.origin().as_str() == "chatgpt" {
+        let members = crate::session_sql::tool_call_membership("?1", "?2", true);
+        conn.all(
+            &Statement::<CallSource>::built(format!(
+                "SELECT m.id AS message, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
+                 FROM ({members}) picked JOIN tool_call t ON t.pk=picked.pk
+                 JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk
+                 ORDER BY t.pk LIMIT 2"
+            )),
+            keys,
+        )?
+    } else {
+        conn.all(&CallSource::OF_CALL, keys)?
+    };
     if rows.len() > 1 {
         return Err(StoreError::Ambiguous {
             reference: Reference::ToolCall(session.clone(), call.into()).to_string(),

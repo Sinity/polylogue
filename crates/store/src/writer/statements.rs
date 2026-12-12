@@ -1,27 +1,26 @@
-//! What a chain can state, by the table that holds its statements, and what
-//! is composed again when the statements of an input or of a chain change
-//! other than by an append.
+//! What a chain can state and the names and keys affected by replacing
+//! a parse or changing which of an input's chains is most recent.
 //!
 //! Every table that holds rows of a chain is declared here once
 //! ([`TABLES`]): what its rows are, which columns name the input, the
 //! chain and the sessions a row is about, and whether a replaced parse's
-//! rows are removed. A change that is not an append to the end of a chain
-//! (its parse replaced by one that states something else, or which of an
-//! input's chains is the most recent changed) goes through [`Named`]:
-//! every session its statements name is composed whole, and what its
-//! statements state outside sessions is named for composition by kind. A
-//! replacement that states what the parse before it stated changes
-//! nothing ([`stated_outside_rows`]). The readers that ask which sessions an input
-//! states read the same declaration ([`sessions_of_selected_inputs`]). A
+//! rows are removed. A [`ReplacedChain`] keeps the previous message and
+//! event keys for withdrawal. The writer handles changes to these rows
+//! as they arrive, just as for an append. Old keys and changes of ownership
+//! feed the same affected names as new statements.
+//! Readers asking which sessions an input states use the same declaration
+//! ([`sessions_of_selected_inputs`]). A
 //! test reads the schema and fails for a table that refers to an input or
 //! to a declared table and is not declared.
 
 use super::parses::{ChangedNames, touch_copy};
 use crate::Result;
 use crate::change_summary::ChangeSummary;
+use polylogue_model::{Session, SessionKind, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What the rows of one table of chain rows are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +45,6 @@ pub(crate) enum StatementKind {
     CopiedPrefix,
     /// Which repository a directory is; the item is the directory.
     RepositoryLookup,
-    /// Counts of what a parse did not use, which capture diagnostics read.
-    UnusedCounts,
     /// Part of another statement, read where that statement is read.
     PartOf,
     /// Stated by a chain and read as stated: nothing shown is composed
@@ -128,6 +125,14 @@ const ON_ROW: &str =
 
 use StatementKind::{Computed, PartOf, ReadAsStated};
 
+const CALL_OUTCOMES: ChainTable = statements(
+    "background_outcome",
+    StatementKind::CallOutcome,
+    &["t.session_id"],
+    Some("t.call_id"),
+    true,
+);
+
 /// Every table of chain rows.
 pub(crate) const TABLES: &[ChainTable] = &[
     statements(
@@ -144,12 +149,17 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.alias"),
         true,
     ),
-    shown_rows("message", StatementKind::Message, &[ON_ROW], None),
+    shown_rows(
+        "message",
+        StatementKind::Message,
+        &[ON_ROW],
+        Some("coalesce(t.stated_id,t.id)"),
+    ),
     statements(
         "message_other_parse",
         StatementKind::Message,
         &["t.session_id"],
-        None,
+        Some("t.message_id"),
         false,
     ),
     shown_rows(
@@ -179,13 +189,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.document_id"),
         true,
     ),
-    statements(
-        "background_outcome",
-        StatementKind::CallOutcome,
-        &["t.session_id"],
-        None,
-        true,
-    ),
+    CALL_OUTCOMES,
     statements(
         "shared_prefix",
         StatementKind::CopiedPrefix,
@@ -200,7 +204,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
         Some("t.path"),
         true,
     ),
-    statements("parse_unused", StatementKind::UnusedCounts, &[], None, true),
+    statements("parse_unused", ReadAsStated, &[], None, true),
     statements(
         "shared_prefix_message",
         // The copied prefix whose members it lists.
@@ -292,7 +296,7 @@ pub(crate) const TABLES: &[ChainTable] = &[
 /// The statements whose change is being followed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Scope {
-    /// Which of the input's chains is the most recent has changed.
+    /// Every chain of the input, for changes to facts shared across chains.
     Input(i64),
     /// The chain's parse is being replaced. Its messages and events are
     /// compared with the new parse's as they arrive, and those not stated
@@ -311,10 +315,9 @@ impl Scope {
 }
 
 impl ChainTable {
-    /// The condition, over the table as `t`, that finds its rows in a
-    /// scope: `?1` is the input's row and `?2` the chain, or null for
-    /// every chain of the input.
-    pub(crate) fn in_scope(&self) -> String {
+    /// Uses the input and chain as a composite seek when replacing a chain.
+    /// An input-wide read binds a null chain and uses the input key alone.
+    pub(crate) fn in_scope(&self, scope: Scope) -> String {
         let input = if self.input_by_id {
             format!(
                 "t.{} = (SELECT id FROM input_key WHERE pk = ?1)",
@@ -323,7 +326,20 @@ impl ChainTable {
         } else {
             format!("t.{} = ?1", self.input)
         };
-        format!("{input} AND (?2 IS NULL OR t.{} = ?2)", self.chain)
+        match scope {
+            Scope::Input(_) => format!("{input} AND ?2 IS NULL"),
+            Scope::ReplacedChain(..) => format!("{input} AND t.{} = ?2", self.chain),
+        }
+    }
+
+    fn row_keys(&self, scope: Scope) -> String {
+        format!(
+            "SELECT {}, {} FROM {} t WHERE {}",
+            self.item.expect("a statement's item"),
+            self.sessions[0],
+            self.table,
+            self.in_scope(scope)
+        )
     }
 
     fn read(&self, tx: &Connection, scope: Scope, columns: &str) -> Result<Vec<(Value, Value)>> {
@@ -332,7 +348,7 @@ impl ChainTable {
             .prepare_cached(&format!(
                 "SELECT DISTINCT {columns} FROM {} t WHERE {}",
                 self.table,
-                self.in_scope()
+                self.in_scope(scope)
             ))?
             .query_map(params![input_pk, chain], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -345,7 +361,7 @@ impl ChainTable {
         tx.prepare_cached(&format!(
             "DELETE FROM {} AS t WHERE {}",
             self.table,
-            self.in_scope()
+            self.in_scope(Scope::ReplacedChain(input_pk, chain))
         ))?
         .execute(params![input_pk, chain])?;
         Ok(())
@@ -359,141 +375,282 @@ fn text(value: Value) -> Option<String> {
     }
 }
 
-/// What the statements in a scope name: the sessions to compose whole and
-/// what they state outside sessions, read before the statements change.
-#[derive(Debug, Default)]
-pub(crate) struct Named {
-    /// Sessions, as stated.
-    sessions: BTreeSet<String>,
-    /// Copies a session records as its alias.
-    copies: BTreeSet<String>,
-    /// Events about their input, by stated ID.
-    input_events: BTreeSet<String>,
-    links: BTreeSet<Vec<u8>>,
-    documents: BTreeSet<String>,
-    /// Texts the document statements list.
-    document_texts: BTreeSet<i64>,
-    /// Directories a repository lookup names.
-    directories: BTreeSet<String>,
-    /// Counts that capture diagnostics read.
-    capture_counts: bool,
+#[cfg(test)]
+pub(super) fn replacement_reads(kind: StatementKind) -> impl Iterator<Item = String> {
+    TABLES
+        .iter()
+        .filter(move |table| table.kind == kind)
+        .map(|table| table.row_keys(Scope::ReplacedChain(1, 1)))
 }
 
-impl Named {
-    /// Reads what the statements in `scope` name. The relations of the
-    /// sessions a copied prefix names as children are recorded in
-    /// `changes` as they stand, before the statements change.
-    pub(crate) fn read(tx: &Connection, changes: &ChangeSummary, scope: Scope) -> Result<Self> {
-        let mut named = Self::default();
-        let (input_pk, chain) = scope.key();
-        for declared in TABLES {
-            for session in declared.sessions {
-                for (session, _) in declared.read(tx, scope, &format!("{session}, NULL"))? {
-                    named.sessions.extend(text(session));
-                }
+/// ChatGPT exports and capture streams can state one native node in
+/// several conversations in the same chain.
+pub(in crate::writer) fn statement_session<'a>(id: &str, session: &'a str) -> &'a str {
+    if id.starts_with("chatgpt:") {
+        session
+    } else {
+        ""
+    }
+}
+
+/// A parse may restate the same rows under different names. Remember only
+/// the keys that can disappear and the facts used to interpret stable rows.
+#[derive(Debug)]
+pub(crate) struct ReplacedChain {
+    pub(super) rows: Restated,
+    owners: Owners,
+}
+
+impl ReplacedChain {
+    pub(super) fn start(
+        tx: &Connection,
+        changes: &ChangeSummary,
+        input_pk: i64,
+        chain: i64,
+        touched: &mut ChangedNames,
+    ) -> Result<()> {
+        // Each reset inventories the rows it replaces, including claims
+        // and text written since an earlier reset in this unit. The final
+        // ownership comparison still starts from the first reset.
+        let rows = Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
+        match touched.replaced.entry((input_pk, chain)) {
+            Entry::Occupied(mut prior) => prior.get_mut().rows = rows,
+            Entry::Vacant(entry) => {
+                entry.insert(Self {
+                    rows,
+                    owners: Owners::read(tx, input_pk, chain)?,
+                });
             }
-            let items = |tx: &Connection| -> Result<Vec<(Value, Value)>> {
-                let item = declared.item.expect("the kind's tables name their item");
-                let session = declared.sessions.first().copied().unwrap_or("NULL");
-                declared.read(tx, scope, &format!("{item}, {session}"))
-            };
-            match declared.kind {
-                StatementKind::SessionFacts
-                | StatementKind::Message
-                | StatementKind::CallOutcome => {}
-                StatementKind::SessionAlias => {
-                    for (alias, _) in items(tx)? {
-                        named.copies.extend(text(alias));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        self,
+        tx: &Connection,
+        input_pk: i64,
+        chain: i64,
+        touched: &mut ChangedNames,
+    ) -> Result<()> {
+        let mut before = self.owners;
+        let after = Owners::read(tx, input_pk, chain)?;
+        // Compare the completed parse, never the transient headers between parts.
+        for (id, rank) in after.sessions {
+            if before.sessions.remove(&id) != Some(rank) {
+                touched.compose_whole(tx, &id)?;
+            }
+        }
+        for id in before.sessions.keys() {
+            touched.compose_whole(tx, id)?;
+        }
+        for (recording, alias) in before.aliases.symmetric_difference(&after.aliases) {
+            // A withdrawn recording is no longer among the alias's current owners.
+            touched.compose_whole(tx, recording)?;
+            touch_copy(tx, alias, touched)?;
+        }
+        for (id, _, _) in before.copies.symmetric_difference(&after.copies) {
+            touched.messages.entry(id.clone()).or_default();
+        }
+        Ok(())
+    }
+}
+
+/// A row can keep its exact statement while its route or owner changes.
+/// Only these facts outside the row enter those choices.
+#[derive(Debug, Default)]
+struct Owners {
+    sessions: BTreeMap<String, (SessionKind, Option<Timestamp>)>,
+    aliases: BTreeSet<(String, String)>,
+    copies: BTreeSet<(String, String, String)>,
+}
+
+pub(super) fn rank(session: &Session) -> (SessionKind, Option<Timestamp>) {
+    let start = if session.id.origin().as_str() == "chatgpt" {
+        super::parses::intrinsic_start(session)
+    } else {
+        None
+    };
+    (session.kind, start)
+}
+
+impl Owners {
+    fn read(tx: &Connection, input: i64, chain: i64) -> Result<Self> {
+        let mut owners = Self::default();
+        let mut headers = tx.prepare_cached(
+            "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2",
+        )?;
+        let mut rows = headers.query(params![input, chain])?;
+        while let Some(row) = rows.next()? {
+            let session: Session = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let id = session.id.to_string();
+            for alias in &session.aliases {
+                owners.aliases.insert((id.clone(), alias.to_string()));
+            }
+            owners.sessions.insert(id, rank(&session));
+        }
+        // chatgpt_owner reads the relation, independent of occurrence
+        // position or multiplicity. A sole claim has no competing owner.
+        let mut members = tx.prepare_cached(
+            "SELECT message_id,child_id,parent_id FROM shared_prefix_message m
+             WHERE input_pk=?1 AND chain=?2 AND message_id >= 'chatgpt:' AND message_id < 'chatgpt;'
+               AND EXISTS (SELECT 1 FROM message_other_parse o WHERE o.message_id=m.message_id)",
+        )?;
+        for member in members.query_map(params![input, chain], |row| <(_, _, _)>::try_from(row))? {
+            owners.copies.insert(member?);
+        }
+        Ok(owners)
+    }
+}
+
+/// An old key starts absent from the incoming parse. Its first occurrence
+/// sets the flag, even for unchanged bytes. Later parts merge against that
+/// occurrence. Only keys still absent after the last part are withdrawn.
+#[derive(Debug, Default)]
+pub(super) struct Restated {
+    pub messages: HashMap<(String, String), bool>,
+    pub events: HashMap<String, bool>,
+}
+
+impl Restated {
+    /// Use the same source and session columns as the other chain reads.
+    /// Stream keys directly into the inventory, without reading row bodies.
+    fn remember(&mut self, tx: &Connection, scope: Scope, declared: &ChainTable) -> Result<()> {
+        let (input, chain) = scope.key();
+        let mut query = tx.prepare_cached(&declared.row_keys(scope))?;
+        let mut rows = query.query(params![input, chain])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let session: Option<String> = row.get(1)?;
+            if declared.kind == StatementKind::Message {
+                let session = session
+                    .ok_or_else(|| crate::StoreError::stored(1, "missing message session"))?;
+                let key = statement_session(&id, &session).to_owned();
+                self.messages.insert((id, key), false);
+            } else {
+                self.events.insert(id, false);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scope {
+    /// Schedule pairing for the calls whose outcome statements are in this scope.
+    pub(super) fn affect_call_outcomes(
+        self,
+        tx: &Connection,
+        touched: &mut ChangedNames,
+    ) -> Result<()> {
+        let (input, chain) = self.key();
+        let mut query = tx.prepare_cached(&CALL_OUTCOMES.row_keys(self))?;
+        for pair in query.query_map(params![input, chain], |row| Ok((row.get(1)?, row.get(0)?)))? {
+            touched.calls.insert(pair?);
+        }
+        Ok(())
+    }
+
+    /// Mark existing statements before they change. A replacement's writes
+    /// name their new keys in the ordinary append path. Its old keys are
+    /// needed here even if nothing in the new parse mentions them.
+    pub(super) fn affect(
+        self,
+        tx: &Connection,
+        changes: &ChangeSummary,
+        touched: &mut ChangedNames,
+    ) -> Result<Restated> {
+        let (input_pk, chain) = self.key();
+        let mut prior = Restated::default();
+        for declared in TABLES {
+            if matches!(declared.kind, StatementKind::Message | StatementKind::Event)
+                && chain.is_some()
+            {
+                prior.remember(tx, self, declared)?;
+                continue;
+            }
+            // Recency can change the choice among every chain of one input.
+            // A replacement instead compares only the facts that rank rows.
+            if matches!(self, Scope::Input(_)) {
+                for column in declared.sessions {
+                    for (session, _) in declared.read(tx, self, &format!("{column}, NULL"))? {
+                        if let Some(session) = text(session) {
+                            touched.compose_whole(tx, &session)?;
+                        }
                     }
                 }
+            }
+            let items = || {
+                let item = declared.item.expect("the kind's tables name their item");
+                let session = declared.sessions.first().copied().unwrap_or("NULL");
+                declared.read(tx, self, &format!("{item}, {session}"))
+            };
+            match declared.kind {
+                StatementKind::SessionFacts | StatementKind::Message => {}
+                StatementKind::SessionAlias => {
+                    if matches!(self, Scope::Input(_)) {
+                        for (alias, _) in items()? {
+                            if let Some(alias) = text(alias) {
+                                touch_copy(tx, &alias, touched)?;
+                            }
+                        }
+                    }
+                }
+                StatementKind::CallOutcome => self.affect_call_outcomes(tx, touched)?,
                 StatementKind::Event => {
-                    // An event about its input belongs to no session.
-                    for (event, session) in items(tx)? {
-                        if session == Value::Null {
-                            named.input_events.extend(text(event));
+                    for (event, session) in items()? {
+                        if session == Value::Null
+                            && let Some(id) = text(event)
+                        {
+                            touched.events.entry(id).or_default();
                         }
                     }
                 }
                 StatementKind::Link => {
-                    for (statement, _) in items(tx)? {
+                    for (statement, _) in items()? {
                         if let Value::Blob(statement) = statement {
-                            named.links.insert(statement);
+                            touched.links.insert(statement);
                         }
                     }
                 }
                 StatementKind::Document => {
-                    for (document, _) in items(tx)? {
-                        named.documents.extend(text(document));
+                    for (document, _) in items()? {
+                        touched.documents.extend(text(document));
                     }
                     for id in tx
                         .prepare_cached(&format!(
                             "SELECT k.value FROM {} t CROSS JOIN json_each(t.text_keys) k WHERE {}",
                             declared.table,
-                            declared.in_scope()
+                            declared.in_scope(self)
                         ))?
                         .query_map(params![input_pk, chain], |row| row.get::<_, i64>(0))?
                     {
-                        named.document_texts.insert(id?);
+                        touched.released_texts.insert(id?);
                     }
                 }
                 StatementKind::CopiedPrefix => {
-                    for (child, _) in items(tx)? {
-                        changes.link_child(tx, &text(child).expect("a child is a session ID"))?;
+                    for (child, parent) in items()? {
+                        let child = text(child).expect("a child is a session ID");
+                        changes.link_child(tx, &child)?;
+                        touched.sessions.insert(child);
+                        touched.sessions.extend(text(parent));
                     }
                 }
                 StatementKind::RepositoryLookup => {
-                    for (path, _) in items(tx)? {
-                        named.directories.extend(text(path));
+                    for (path, _) in items()? {
+                        if let Some(path) = text(path) {
+                            crate::repo_lookup::mark_sessions_under(tx, &path)?;
+                        }
                     }
-                }
-                StatementKind::UnusedCounts => {
-                    named.capture_counts |= tx
-                        .prepare_cached(&format!(
-                            concat!(
-                                "SELECT EXISTS(SELECT 1 FROM {} t WHERE {} AND ",
-                                crate::read::capture_count_item!(),
-                                ")"
-                            ),
-                            declared.table,
-                            declared.in_scope()
-                        ))?
-                        .query_row(params![input_pk, chain], |row| row.get::<_, bool>(0))?;
                 }
                 PartOf | ReadAsStated | Computed => {}
             }
         }
-        Ok(named)
-    }
-
-    /// Follows a change to the statements that named these, one that is
-    /// not an append: every session is composed whole, with every summary
-    /// of it computed again from its first row, and what was stated
-    /// outside sessions is composed by name.
-    pub(crate) fn changed(self, tx: &Connection, touched: &mut ChangedNames) -> Result<()> {
-        for session in &self.sessions {
-            touched.compose_whole(tx, session)?;
-        }
-        for copy in &self.copies {
-            touch_copy(tx, copy, touched)?;
-        }
-        for event in self.input_events {
-            touched.events.entry(event).or_default();
-        }
-        touched.links.extend(self.links);
-        touched.documents.extend(self.documents);
-        // The texts the statements listed are held by them no longer when
-        // they were removed.
-        touched.released_texts.extend(self.document_texts);
-        for directory in &self.directories {
-            crate::repo_lookup::mark_sessions_under(tx, directory)?;
-        }
-        touched.capture_counts_changed |= self.capture_counts;
-        Ok(())
+        Ok(prior)
     }
 }
 
 /// Whether the chain states anything: a row in any table of statements.
 pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Result<bool> {
+    let scope = Scope::ReplacedChain(input_pk, chain);
     for declared in TABLES {
         if matches!(declared.kind, Computed) {
             continue;
@@ -502,7 +659,7 @@ pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Res
             .prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM {} t WHERE {})",
                 declared.table,
-                declared.in_scope()
+                declared.in_scope(scope)
             ))?
             .query_row(params![input_pk, Some(chain)], |row| row.get(0))?
         {
@@ -510,56 +667,6 @@ pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Res
         }
     }
     Ok(false)
-}
-
-/// What a chain states now in the tables its replacement removes and
-/// writes again, and in the parts of its messages: a digest of the rows,
-/// in key order, without the commit they were read at. A replacement that
-/// leaves it as it was stated nothing else in them.
-pub(crate) fn stated_outside_rows(tx: &Connection, input_pk: i64, chain: i64) -> Result<[u8; 32]> {
-    let mut digest = blake3::Hasher::new();
-    for declared in TABLES {
-        let compared = match declared.kind {
-            // Compared statement by statement as the new parse arrives.
-            StatementKind::Message | StatementKind::Event => false,
-            // Kept by the writer or composed, or read by nothing shown.
-            Computed | ReadAsStated => false,
-            StatementKind::SessionFacts
-            | StatementKind::SessionAlias
-            | StatementKind::Link
-            | StatementKind::Document
-            | StatementKind::CallOutcome
-            | StatementKind::CopiedPrefix
-            | StatementKind::RepositoryLookup
-            | StatementKind::UnusedCounts
-            | PartOf => true,
-        };
-        if !compared {
-            continue;
-        }
-        let columns: Vec<String> = tx
-            .prepare_cached("SELECT name FROM pragma_table_info(?1) WHERE name <> 'commit_number'")?
-            .query_map([declared.table], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let quoted: Vec<String> = columns
-            .iter()
-            .map(|column| format!("quote(t.\"{column}\")"))
-            .collect();
-        digest.update(declared.table.as_bytes());
-        let mut statement = tx.prepare_cached(&format!(
-            "SELECT {} FROM {} t WHERE {} ORDER BY 1",
-            quoted.join(" || ',' || "),
-            declared.table,
-            declared.in_scope()
-        ))?;
-        let mut rows = statement.query(params![input_pk, Some(chain)])?;
-        while let Some(row) = rows.next()? {
-            let text: String = row.get(0)?;
-            digest.update(&(text.len() as u64).to_le_bytes());
-            digest.update(text.as_bytes());
-        }
-    }
-    Ok(*digest.finalize().as_bytes())
 }
 
 /// The sessions the inputs in `selected(pk, id)` state, as `(input ID,

@@ -142,6 +142,9 @@ impl Hits<'_> {
 /// Membership, rank and chosen-source expressions from shared hit relations.
 pub struct HitRelation {
     pub ctes: Vec<String>,
+    /// The hit relation used when only membership is read, under the
+    /// same name as the ranked relation tested by `condition`.
+    pub matching: Option<String>,
     pub condition: String,
     pub rank: String,
     pub source: Option<HitSource>,
@@ -163,6 +166,7 @@ fn documents_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     );
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!("EXISTS(SELECT 1 {from})"),
         rank: format!("(SELECT min(h.rank) {from})"),
         source: None,
@@ -172,6 +176,17 @@ fn documents_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     let sessions = format!("{}_sessions", h.cte);
     let (mut ctes, blocks) = h.blocks();
+    let eligible = format!(
+        "{}{} AND {}",
+        h.block_kind("xb"),
+        h.writer("xm"),
+        fields::own_messages("xm", None),
+    );
+    let parents = format!(
+        "CROSS JOIN session cs ON cs.pk=child.hit_session \
+         CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
+         CROSS JOIN session parent ON parent.id=l.parent_id"
+    );
     // Find the owning sessions from the hits, then their subagent ancestors.
     // A session's best own source suffices for every ancestor. UNION over
     // the session and kept score/source bounds cycles and shared descendants.
@@ -183,18 +198,12 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             "{sessions} AS MATERIALIZED (WITH RECURSIVE \
              candidates AS MATERIALIZED (SELECT xm.session_pk AS hit_session,xb.pk AS block,xm.at,xm.id AS message,h.rank \
                {blocks} \
-               CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{} AND {}), \
+               CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {eligible}), \
              owned AS MATERIALIZED ({own}), \
              ancestors(hit_session,block,at,message,rank) AS (\
                SELECT hit_session,block,at,message,rank FROM owned UNION \
-               SELECT parent.pk,child.block,child.at,child.message,child.rank FROM ancestors child \
-               CROSS JOIN session cs ON cs.pk=child.hit_session \
-               CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
-               CROSS JOIN session parent ON parent.id=l.parent_id) \
-             SELECT hit_session AS session_pk,block,at,rank FROM ({inherited}))",
-            h.block_kind("xb"),
-            h.writer("xm"),
-            fields::own_messages("xm", None),
+               SELECT parent.pk,child.block,child.at,child.message,child.rank FROM ancestors child {parents}) \
+             SELECT hit_session AS session_pk,block,at,rank FROM ({inherited}))"
         )
     } else {
         format!(
@@ -203,23 +212,26 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
            SELECT xm.session_pk, min(h.rank) FROM {texts} h \
            CROSS JOIN block xb ON xb.text_id=h.text_id \
            CROSS JOIN message xm ON xm.pk=xb.message_pk \
-           WHERE {}{} AND {} GROUP BY xm.session_pk), \
-         ancestors(session_pk, rank) AS (\
+           WHERE {eligible} GROUP BY xm.session_pk), \
+         ancestors(hit_session, rank) AS (\
            SELECT session_pk, rank FROM matched UNION \
-           SELECT parent.pk, child.rank FROM ancestors child \
-           CROSS JOIN session cs ON cs.pk=child.session_pk \
-           CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
-           CROSS JOIN session parent ON parent.id=l.parent_id) \
-         SELECT session_pk, min(rank) AS rank FROM ancestors GROUP BY session_pk)",
-            h.block_kind("xb"),
-            h.writer("xm"),
-            fields::own_messages("xm", None),
+           SELECT parent.pk, child.rank FROM ancestors child {parents}) \
+         SELECT hit_session AS session_pk, min(rank) AS rank FROM ancestors GROUP BY hit_session)",
             texts = h.cte
         )
     };
     ctes.push(rows);
     Some(HitRelation {
         ctes,
+        matching: h.source.then(|| {
+            format!(
+                "{sessions} AS (WITH RECURSIVE ancestors(hit_session) AS (\
+                 SELECT xm.session_pk {blocks} \
+                 CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {eligible} UNION \
+                 SELECT parent.pk FROM ancestors child {parents}) \
+                 SELECT hit_session AS session_pk FROM ancestors)"
+            )
+        }),
         // A missing related session has no hits, including under NOT.
         condition: format!(
             "({s}.pk IS NOT NULL AND {s}.pk IN (SELECT session_pk FROM {sessions}))",
@@ -248,19 +260,24 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
         let found = format!("{}_messages", h.cte);
         let sources = format!("{found}_sources");
         let best = crate::search::best_source(&found, "hit_message");
+        let eligible = format!(
+            "{blocks} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{}",
+            h.block_kind("xb"),
+            h.writer("xm"),
+        );
         let rows = format!(
             "{found} AS MATERIALIZED (\
               SELECT xm.pk AS hit_message,xb.pk AS block,xm.at,xm.id AS message,h.rank \
-              {blocks} \
-              CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{})",
-            h.block_kind("xb"),
-            h.writer("xm")
+              {eligible})"
         );
         ctes.extend([rows, format!("{sources} AS MATERIALIZED ({best})")]);
         return Some(HitRelation {
             // Membership reads candidates directly. Only ranked answers read
             // the winner window; SQLite can omit it from counts and set stages.
             ctes,
+            matching: Some(format!(
+                "{found} AS (SELECT xm.pk AS hit_message {eligible})"
+            )),
             condition: format!("{}.pk IN (SELECT hit_message FROM {found})", a.m),
             rank: format!(
                 "(SELECT rank FROM {sources} h WHERE h.hit_message={}.pk)",
@@ -294,6 +311,7 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     );
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!("({holding}{})", h.writer(&a.m)),
         rank: format!("(SELECT min(h.rank) {from})"),
         source: None,
@@ -303,6 +321,7 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 fn blocks_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!(
             "({b}.text_id IN (SELECT text_id FROM {cte}) AND {})",
             h.block_kind(&a.b),
@@ -329,6 +348,7 @@ fn tool_call_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     );
     Some(HitRelation {
         ctes: vec![],
+        matching: None,
         condition: format!("EXISTS (SELECT 1 {from})"),
         rank: format!("(SELECT min(h.rank) {from})"),
         source: None,

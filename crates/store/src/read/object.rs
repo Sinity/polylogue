@@ -96,6 +96,12 @@ impl Reader<'_> {
                         StoreError::NotFound(reference.to_string())
                     });
                 };
+                if matches!(
+                    run.binding,
+                    polylogue_model::query_objects::RunBinding::FixedRead { .. }
+                ) {
+                    return Err(StoreError::NotFound(reference.to_string()));
+                }
                 if &run.id != id {
                     return Err(StoreError::stored_data(
                         "stored run beginning names another run",

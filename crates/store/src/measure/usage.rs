@@ -221,7 +221,7 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
             api_cost: x.api,
         });
     }
-    let catalog = polylogue_model::Catalog::active();
+    let catalog = reader.archive().price_catalog();
     let unpriced_models =
         unpriced_responses(reader, &format!("{} AND {cond}", own_responses()), &params)?;
     let recorded_usage = recorded(reader, selection)?;
@@ -316,7 +316,7 @@ fn unpriced_responses(
     params: &[rusqlite::types::Value],
 ) -> Result<Vec<UnpricedModel>> {
     let conn = reader.conn()?;
-    let catalog = polylogue_model::Catalog::active();
+    let catalog = reader.archive().price_catalog();
     let mut tally = UnpricedTally::default();
     let mut measured = conn.prepare(&format!(
         "SELECT m.model, m.at, {} FROM message m
@@ -393,19 +393,20 @@ pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Sessio
     let (cond, params) = selection.condition();
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT s.pk, s.id FROM {SESSION_TIMES} m JOIN session s ON s.pk = m.session_pk
-         WHERE {cond} ORDER BY s.started_at, s.id"
+        "SELECT s.pk, s.id, {} FROM session s
+         WHERE s.pk IN (SELECT m.session_pk FROM {SESSION_TIMES} m WHERE {cond}) ORDER BY s.started_at, s.id",
+        crate::session_sql::may_inherit("s")
     ))?;
-    let sessions: Vec<(i64, polylogue_model::SessionId)> = stmt
+    let sessions: Vec<(crate::row::SessionPk, polylogue_model::SessionId, bool)> = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-            Ok((r.get(0)?, r.id(1)?))
+            Ok((r.get(0)?, r.id(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::with_capacity(sessions.len());
-    for (pk, sid) in sessions {
-        let mut own = totals(reader, &format!("m.session_pk = {pk}"))?;
+    for (pk, sid, may_inherit) in sessions {
+        let mut own = totals(reader, "m.session_pk = ?1", pk.0.into())?;
         let own_scope = Selection {
-            sessions: Some(vec![pk]),
+            sessions: Some(vec![pk.0]),
             ..Selection::default()
         };
         let observations = recorded(reader, &own_scope)?;
@@ -413,18 +414,21 @@ pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Sessio
             own.messages = None;
             mark_unknown(&mut own.tokens, &mut own.api_cost, true);
         }
-        own.recorded_usage = Some(observations);
-        let keys = reader.message_keys_with_parents(&sid)?;
-        let list = keys
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut with_parents = totals(reader, &format!("m.pk IN ({list})"))?;
+        let mut with_parents = if may_inherit {
+            let keys = crate::read::composed_keys(conn, pk, &sid)?;
+            totals(
+                reader,
+                "m.pk IN (SELECT value FROM json_each(?1))",
+                keys.into(),
+            )?
+        } else {
+            own.clone()
+        };
         if own.messages.is_none() {
             with_parents.messages = None;
             mark_unknown(&mut with_parents.tokens, &mut with_parents.api_cost, true);
         }
+        own.recorded_usage = Some(observations);
         out.push(SessionUsage {
             session: sid.to_string(),
             own,
@@ -434,18 +438,17 @@ pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Sessio
     Ok(out)
 }
 
-/// TokensByKind and cost over the model messages a condition on `m` selects. The
-/// condition holds only integer keys the store read itself.
-fn totals(reader: &Reader<'_>, cond: &str) -> Result<Totals> {
-    let mut x = reader.conn()?.query_row(
-        &format!(
+/// Token and cost totals over a session key or a composed list of message keys.
+fn totals(reader: &Reader<'_>, cond: &str, value: rusqlite::types::Value) -> Result<Totals> {
+    let params = [value];
+    let mut x = reader
+        .conn()?
+        .prepare_cached(&format!(
             "SELECT {TOKEN_SUMS} FROM message m WHERE {} AND {cond}",
             own_responses()
-        ),
-        [],
-        |r| row(r, 0),
-    )?;
-    let unknown = unknown_items(reader, cond, &[])? > 0;
+        ))?
+        .query_row(rusqlite::params_from_iter(&params), |r| row(r, 0))?;
+    let unknown = unknown_items(reader, cond, &params)? > 0;
     mark_unknown(&mut x.tokens, &mut x.api, unknown);
     Ok(Totals {
         messages: (!unknown).then_some(x.messages),
@@ -480,7 +483,7 @@ pub(super) fn unknown_items(
     Ok(reader.conn()?.query_row(
         &format!(
             "SELECT count(*) FROM message m
-        WHERE m.role='assistant' AND m.written_by='model' AND {cond} AND {}",
+        WHERE m.duplicate_of IS NULL AND m.role='assistant' AND m.written_by='model' AND {cond} AND {}",
             crate::session_sql::response_boundary_unknown("m")
         ),
         rusqlite::params_from_iter(params.iter()),
@@ -545,7 +548,7 @@ pub(super) fn recorded_with(
             add(&mut out.known_usage.cache_write, value.usage.cache_write)?;
             add(&mut out.known_usage.output, value.usage.output)?;
             add(&mut out.known_usage.reasoning, value.usage.reasoning)?;
-            let cost = polylogue_model::Catalog::active().price_response(
+            let cost = reader.archive().price_catalog().price_response(
                 value.model.as_deref(),
                 at,
                 &value.usage,

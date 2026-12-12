@@ -72,6 +72,8 @@ pub(crate) struct CatchUp {
     walk: Walk,
     /// The inputs commit number whose inputs have all been looked at.
     looked_through: u64,
+    /// Import membership changed since the last asset refresh.
+    pub(crate) import_assets_pending: bool,
     /// Chains whose parse failed for a cause other than their bytes.
     pub(crate) retries: Retries<(String, i64)>,
     results: (
@@ -115,6 +117,7 @@ impl CatchUp {
             uncommitted: HashSet::new(),
             walk: Walk::Wanted(through),
             looked_through: 0,
+            import_assets_pending: false,
             retries: Retries::default(),
             results: crossbeam_channel::unbounded(),
         })
@@ -253,6 +256,9 @@ impl CatchUp {
             self.read_later(input, false);
         }
         self.begin_walk(report)?;
+        if self.import_assets_pending && !matches!(self.walk, Walk::Wanted(_)) {
+            self.refresh_import_assets(report)?;
+        }
         self.read_set_aside(report)?;
         self.read_committed(report)?;
         if !hold_walk {
@@ -291,7 +297,7 @@ impl CatchUp {
         }
         // Export associations come from stored observations and sidecars:
         // the index has them before it parses a message that names one.
-        crate::import::assets::refresh(&self.reads, &self.writer, &self.blobs, &mut report.errors)?;
+        self.refresh_import_assets(report)?;
         let through = through.inputs;
         self.looked_through = self.looked_through.max(through);
         self.walk = Walk::Reading {
@@ -304,6 +310,12 @@ impl CatchUp {
             .unit(polylogue_store::activity::Unit::Files)
             .newest_first(),
         };
+        Ok(())
+    }
+
+    fn refresh_import_assets(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        crate::import::assets::refresh(&self.reads, &self.writer, &self.blobs, &mut report.errors)?;
+        self.import_assets_pending = false;
         Ok(())
     }
 
@@ -529,9 +541,9 @@ impl CatchUp {
         report.bytes_read += bytes_read;
         report.messages_written += messages;
         let failing = (input.clone(), chain.chain);
-        // What the walk hands over nobody waits for: it may still be in
-        // the writer's open batch.
-        if chain.walked {
+        // An append the walk handed over may still be in an open batch.
+        // A replacement answers only after its own transaction commits.
+        if chain.walked && !chain.reparse {
             self.uncommitted.insert(input.clone());
         }
         match end {

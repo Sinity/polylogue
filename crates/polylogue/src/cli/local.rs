@@ -574,20 +574,21 @@ fn install_drive(
     drive: &crate::auth::Drive,
 ) -> ExitCode {
     let result = (|| -> std::io::Result<()> {
-        let archive = polylogue_store::Archive::at(&startup.config.archive);
+        let archive = polylogue_store::paths::HomePaths::of(&startup.config.archive);
         let state = startup.engine.state_dir();
         let path = polylogue_engine::collectors::drive::token_path(&state);
         let (client_id, client_secret) =
-            if arguments.remove || path.exists() || !archive.root.exists() {
+            if arguments.remove || path.exists() || !archive.home().exists() {
                 (None, None)
             } else {
-                let pool = polylogue_store::ReadPool::with_budget(
+                let pool = polylogue_store::ReadPool::observe_with_budget(
                     &archive,
                     1,
                     startup
                         .engine
                         .reader_memory_per_connection()
                         .map_err(std::io::Error::other)?,
+                    startup.config.price_catalog(),
                 )
                 .map_err(std::io::Error::other)?;
                 let reader = pool.reader().map_err(std::io::Error::other)?;

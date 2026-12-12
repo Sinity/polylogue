@@ -227,7 +227,7 @@ pub(crate) fn execution_options(
         saved: Default::default(),
         saved_results: Default::default(),
         fields: ask.fields.to_vec(),
-        provider_catalog: Some(polylogue_sources::origin::conversation_catalog()),
+        conversation_session: Some(polylogue_sources::origin::conversation_query_session),
     })
 }
 

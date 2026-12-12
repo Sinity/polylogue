@@ -264,10 +264,10 @@ fn named(text: &str) -> Option<Reference> {
         return Some(Reference::Session(session));
     }
     parse_selection_reference(text).ok().filter(|reference| {
-        if matches!(reference, Reference::Result { row: None, .. }) {
+        if let Reference::Result { row, .. } = reference {
             // A whole result can also be a query source. An exact row address
             // already parsed above may contain query punctuation in its ID.
-            return query_language::parse::sole_result_source(
+            return row.is_some() || query_language::parse::sole_result_source(
                 text,
                 &polylogue_query::catalog::catalog(&[]),
             )
@@ -277,8 +277,7 @@ fn named(text: &str) -> Option<Reference> {
             || matches!(reference, Reference::Span { container, .. } if matches!(container.as_ref(), Reference::ToolCall(..)))
             || matches!(
                 reference,
-                Reference::Result { row: Some(_), .. }
-                    | Reference::Cwd(_)
+                Reference::Cwd(_)
                     | Reference::Repo(_)
                     | Reference::File { .. }
                     | Reference::Page(_)
@@ -496,6 +495,20 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
             "pages.md#reading",
         )
         .into());
+    }
+    if rows
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Read(read) if read.fixed_run.is_some()))
+    {
+        if *given != LineSubject::None
+            || !matches!(rows.steps.as_slice(), [Step::Read(read)] if !read.follow && !read.delivery.streams())
+        {
+            return Err(Failure::bad_request(
+                "--fixed-run requires a single paged read with no selection",
+            ));
+        }
+        return Ok(());
     }
     if *given == LineSubject::None {
         match rows.steps.as_slice() {
@@ -794,22 +807,24 @@ fn resolve(
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
                 || step.rows() == RowRule::One
         });
-    let resolved = match &given {
-        LineSubject::None => None,
-        LineSubject::Reference(reference) => Some(vec![reference.clone()]),
-        LineSubject::References(references) => Some(references.clone()),
-        LineSubject::Query(_) if !needed => None,
+    let (resolved, retained) = match &given {
+        LineSubject::None => (None, None),
+        LineSubject::Reference(reference) => (Some(vec![reference.clone()]), None),
+        LineSubject::References(references) => (Some(references.clone()), None),
+        LineSubject::Query(_) if !needed => (None, None),
         LineSubject::Query(text) => {
             let reader = call.reader()?;
             if selects_rows(call, &reader, text)? {
-                Some(query_targets(call.daemon, &reader, text, call.invocation)?)
+                let (targets, retained) =
+                    query_targets(call.daemon, &reader, text, call.invocation)?;
+                (Some(targets), retained)
             } else if let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any) {
                 return Err(Failure::bad_request(format!(
                     "{} needs archive rows; the selection is grouped or measured",
                     step.verb()
                 )));
             } else {
-                None
+                (None, None)
             }
         }
     };
@@ -817,7 +832,7 @@ fn resolve(
         given,
         resolved,
         query,
-        retained: None,
+        retained,
     })
 }
 

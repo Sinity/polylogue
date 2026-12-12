@@ -133,12 +133,21 @@ fn a_1030_session_chain_has_no_depth_or_call_stack_cutoff() {
                 } else {
                     vec![]
                 };
+                let mut rows = messages(&name, &[&format!("message {i}")]);
+                if i == 0 {
+                    // Only the far end of the chain carries a price.
+                    rows[0].role = Role::Assistant;
+                    rows[0].prompt_kind = None;
+                    rows[0].model = Some("claude-3-haiku-20240307".into());
+                    rows[0].usage.input = Some(4);
+                    rows[0].usage.output = Some(0);
+                }
                 (
                     polylogue_model::Session::new(
                         crate::fixture::writer::sid(&name),
                         polylogue_model::SessionKind::Main,
                     ),
-                    messages(&name, &[&format!("message {i}")]),
+                    rows,
                     links,
                 )
             })
@@ -156,6 +165,11 @@ fn a_1030_session_chain_has_no_depth_or_call_stack_cutoff() {
             .collect::<Vec<_>>()
     );
     assert_eq!(r.message_keys_with_parents(&id).unwrap().len(), 1030);
+    let sql = format!(
+        "SELECT {} AS cost FROM session s WHERE s.id='claude-code:s1029'",
+        crate::session_sql::cost_with_parents("s")
+    );
+    assert_eq!(r.query(&sql, &[]).unwrap()[0]["cost"], 1_000);
 }
 
 #[test]

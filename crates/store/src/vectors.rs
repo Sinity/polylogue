@@ -25,11 +25,11 @@
 //! text is paid for once and ranks with model calls off.
 
 use crate::ConnExt as _;
-use crate::archive::Archive;
+use crate::archive::{Archive, OpenState};
 use crate::row::{Rows as _, Statement, row};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
-use rusqlite::{Connection, ToSql, params};
+use rusqlite::{Connection, ToSql, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -308,8 +308,8 @@ impl ModelSent {
 
 /// One committed prefix of the append-only call record, shared by the
 /// vector handles of one open archive. Only the totals per model survive.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ProviderCalls(Arc<Mutex<CallTotals>>);
+#[derive(Debug, Default)]
+pub(crate) struct ProviderCalls(Mutex<CallTotals>);
 
 #[derive(Debug, Clone, Default)]
 struct CallTotals {
@@ -374,8 +374,8 @@ pub(crate) fn declared_rows(
 /// The embeddings database. One process writes it (the daemon's embedding
 /// fill); each reader owns its optional connection.
 pub struct Vectors {
-    calls: ProviderCalls,
     conn: Connection,
+    owner: Arc<OpenState>,
     writable: bool,
 }
 
@@ -386,6 +386,9 @@ impl Vectors {
         writable: bool,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> Result<Self> {
+        archive.stop().check()?;
+        let owner = Arc::clone(&archive.state);
+        let _lease = writable.then(|| owner.write_lease()).transpose()?;
         // Main is `:memory:` and the file is attached as `vectors`, as on
         // every connection that names an archive table.
         let conn = Connection::open_with_flags(
@@ -413,14 +416,30 @@ impl Vectors {
         }
         conn.pragma_update(Some("vectors"), "cache_size", -cache_kib)?;
         conn.pragma_update(Some("vectors"), "mmap_size", 0)?;
-        if !writable {
-            conn.execute_batch("BEGIN")?;
-        }
-        Ok(Self {
+        let vectors = Self {
             conn,
+            owner,
             writable,
-            calls: archive.provider_calls.clone(),
-        })
+        };
+        if !writable {
+            vectors.conn.execute_batch("BEGIN")?;
+            // A deferred transaction takes its cut at the first read of the
+            // attached database. Pin it before this archive owner can retire.
+            vectors.archive_id()?;
+            archive.stop().check()?;
+        }
+        Ok(vectors)
+    }
+
+    fn write<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        if !self.writable {
+            return Err(StoreError::invalid("a vector snapshot cannot write"));
+        }
+        let _lease = self.owner.write_lease()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let result = apply(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// A read-only handle on its own snapshot of the embeddings database,
@@ -480,20 +499,17 @@ impl Vectors {
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
         let bytes: Vec<u8> = values.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        tx.execute(
-            "INSERT INTO vectors.query_vector(embedding_key, text_hash, vector, embedded_at)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(embedding_key, text_hash) DO NOTHING",
-            params![key, query_text_hash(text), bytes, clock.now_ms()],
-        )?;
-        if let Some(call) = call {
-            record_call(&tx, &self.calls, call, clock)?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO vectors.query_vector(embedding_key, text_hash, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(embedding_key, text_hash) DO NOTHING",
+                params![key, query_text_hash(text), bytes, clock.now_ms()],
+            )?;
+            if let Some(call) = call {
+                record_call(tx, &self.owner.provider_calls, call, clock)?;
+            }
+            Ok(())
+        })
     }
 
     /// Records a request that bought nothing to store: one whose answer was
@@ -503,14 +519,11 @@ impl Vectors {
         call: &ProviderCall,
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        record_call(&tx, &self.calls, call, clock)?;
-        crate::fault::check("vectors.call", &call.model)?;
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            record_call(tx, &self.owner.provider_calls, call, clock)?;
+            crate::fault::check("vectors.call", &call.model)?;
+            Ok(())
+        })
     }
 
     /// What each model has been sent since the archive began, and since
@@ -518,7 +531,8 @@ impl Vectors {
     pub fn sent(&self, month_start: i64) -> Result<Vec<ModelSent>> {
         let _read = self.read_transaction()?;
         Ok(self
-            .calls
+            .owner
+            .provider_calls
             .totals(&self.conn, Some(month_start))?
             .models
             .into_values()
@@ -575,7 +589,7 @@ impl Vectors {
     // Writable handles end each read transaction before their next put or fail.
     // Read-only handles keep the read transaction their reader started.
     fn read_transaction(&self) -> Result<Option<rusqlite::Transaction<'_>>> {
-        let read = if self.writable {
+        let read = if self.writable() {
             Some(rusqlite::Transaction::new_unchecked(
                 &self.conn,
                 rusqlite::TransactionBehavior::Deferred,
@@ -700,52 +714,50 @@ impl Vectors {
         call: Option<&ProviderCall>,
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut stored = 0;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
-                 VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
-            )?;
-            let now = clock.now_ms();
-            for v in vectors {
-                let bytes: Vec<u8> = v.values.iter().flat_map(|f| f.to_le_bytes()).collect();
-                let known = tx.maybe(
-                    &VectorBytes::AT_ADDRESS,
-                    params![v.text_hash, key, v.chunk, CHUNK_CHARS as i64],
+        self.write(|tx| {
+            let mut stored = 0;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                     VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
                 )?;
-                match known {
-                    Some(known) if known.vector == bytes => {}
-                    Some(_) => {
-                        return Err(StoreError::internal(format!(
-                            "the embeddings store holds a different vector for chunk {} of this text under {key}",
-                            v.chunk
-                        )));
-                    }
-                    None => {
-                        insert.execute(params![
-                            v.text_hash,
-                            key,
-                            v.chunk,
-                            v.values.len() as i64,
-                            bytes,
-                            now,
-                            CHUNK_CHARS as i64
-                        ])?;
-                        stored += 1;
+                let now = clock.now_ms();
+                for v in vectors {
+                    let bytes: Vec<u8> = v.values.iter().flat_map(|f| f.to_le_bytes()).collect();
+                    let known = tx.maybe(
+                        &VectorBytes::AT_ADDRESS,
+                        params![v.text_hash, key, v.chunk, CHUNK_CHARS as i64],
+                    )?;
+                    match known {
+                        Some(known) if known.vector == bytes => {}
+                        Some(_) => {
+                            return Err(StoreError::internal(format!(
+                                "the embeddings store holds a different vector for chunk {} of this text under {key}",
+                                v.chunk
+                            )));
+                        }
+                        None => {
+                            insert.execute(params![
+                                v.text_hash,
+                                key,
+                                v.chunk,
+                                v.values.len() as i64,
+                                bytes,
+                                now,
+                                CHUNK_CHARS as i64
+                            ])?;
+                            stored += 1;
+                        }
                     }
                 }
             }
-        }
-        raise_revision(&tx, key, stored)?;
-        if let Some(call) = call {
-            record_call(&tx, &self.calls, call, clock)?;
-        }
-        crate::fault::check("vectors.put", key)?;
-        tx.commit()?;
-        Ok(())
+            raise_revision(tx, key, stored)?;
+            if let Some(call) = call {
+                record_call(tx, &self.owner.provider_calls, call, clock)?;
+            }
+            crate::fault::check("vectors.put", key)?;
+            Ok(())
+        })
     }
 
     /// Stores vectors bought for another archive exactly as they were: the
@@ -756,72 +768,70 @@ impl Vectors {
     /// values cannot be ordered and are also refused.
     /// Original source stores keep the earlier paid values.
     pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<VectorRestoreOutcome>> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut out = Vec::with_capacity(vectors.len());
-        // Rows written under each key, for its revision.
-        let mut changed: HashMap<&str, i64> = HashMap::new();
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
-                 VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
-            )?;
-            let mut update = tx
-                .prepare_cached("UPDATE vectors.vector SET vector=?2,embedded_at=?3 WHERE id=?1")?;
-            for v in vectors {
-                if v.dims.checked_mul(4).filter(|_| v.dims > 0)
-                    != i64::try_from(v.vector.len()).ok()
-                {
-                    out.push(VectorRestoreOutcome::Refused(format!(
-                        "it holds {} bytes, not {} four-byte values",
-                        v.vector.len(),
-                        v.dims
-                    )));
-                    continue;
-                }
-                let known = tx.maybe(
-                    &PurchasedVector::AT_ADDRESS,
-                    params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
+        self.write(|tx| {
+            let mut out = Vec::with_capacity(vectors.len());
+            // Rows written under each key, for its revision.
+            let mut changed: HashMap<&str, i64> = HashMap::new();
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                     VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
                 )?;
-                out.push(match known {
-                    Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
-                        "this address has another vector dimension under the same embedding key".into(),
-                    ),
-                    Some(row) if row.embedded_at > v.embedded_at => VectorRestoreOutcome::Present,
-                    Some(row) if row.embedded_at == v.embedded_at => {
-                        if row.vector == v.vector {
-                            VectorRestoreOutcome::Present
-                        } else {
-                            VectorRestoreOutcome::Refused("this address holds different vector values with the same purchase time".into())
+                let mut update = tx
+                    .prepare_cached("UPDATE vectors.vector SET vector=?2,embedded_at=?3 WHERE id=?1")?;
+                for v in vectors {
+                    if v.dims.checked_mul(4).filter(|_| v.dims > 0)
+                        != i64::try_from(v.vector.len()).ok()
+                    {
+                        out.push(VectorRestoreOutcome::Refused(format!(
+                            "it holds {} bytes, not {} four-byte values",
+                            v.vector.len(),
+                            v.dims
+                        )));
+                        continue;
+                    }
+                    let known = tx.maybe(
+                        &PurchasedVector::AT_ADDRESS,
+                        params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
+                    )?;
+                    out.push(match known {
+                        Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
+                            "this address has another vector dimension under the same embedding key".into(),
+                        ),
+                        Some(row) if row.embedded_at > v.embedded_at => VectorRestoreOutcome::Present,
+                        Some(row) if row.embedded_at == v.embedded_at => {
+                            if row.vector == v.vector {
+                                VectorRestoreOutcome::Present
+                            } else {
+                                VectorRestoreOutcome::Refused("this address holds different vector values with the same purchase time".into())
+                            }
                         }
-                    }
-                    Some(row) => {
-                        update.execute(params![row.id,v.vector,v.embedded_at])?;
-                        *changed.entry(v.model.as_str()).or_default() += 1;
-                        VectorRestoreOutcome::Stored
-                    },
-                    None => {
-                        insert.execute(params![
-                            v.text_hash,
-                            v.model,
-                            v.chunk,
-                            v.dims,
-                            v.vector,
-                            v.embedded_at,
-                            CHUNK_CHARS as i64
-                        ])?;
-                        *changed.entry(v.model.as_str()).or_default() += 1;
-                        VectorRestoreOutcome::Stored
-                    }
-                });
+                        Some(row) => {
+                            update.execute(params![row.id,v.vector,v.embedded_at])?;
+                            *changed.entry(v.model.as_str()).or_default() += 1;
+                            VectorRestoreOutcome::Stored
+                        },
+                        None => {
+                            insert.execute(params![
+                                v.text_hash,
+                                v.model,
+                                v.chunk,
+                                v.dims,
+                                v.vector,
+                                v.embedded_at,
+                                CHUNK_CHARS as i64
+                            ])?;
+                            *changed.entry(v.model.as_str()).or_default() += 1;
+                            VectorRestoreOutcome::Stored
+                        }
+                    });
+                }
             }
-        }
-        for (key, rows) in &changed {
-            raise_revision(&tx, key, *rows)?;
-        }
-        tx.commit()?;
-        Ok(out)
+            for (key, rows) in &changed {
+                raise_revision(tx, key, *rows)?;
+            }
+            Ok(out)
+        })
     }
 
     /// A text the provider permanently rejected, with its error as given.
@@ -832,20 +842,17 @@ impl Vectors {
         error: &str,
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        tx.execute(
-            "INSERT INTO vectors.vector_failure(text_hash, embedding_key, error, failed_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(text_hash, embedding_key) DO UPDATE SET error = excluded.error,
-                 failed_at = excluded.failed_at",
-            params![text_hash, key, error, clock.now_ms()],
-        )?;
-        raise_revision(&tx, key, 1)?;
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO vectors.vector_failure(text_hash, embedding_key, error, failed_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(text_hash, embedding_key) DO UPDATE SET error = excluded.error,
+                     failed_at = excluded.failed_at",
+                params![text_hash, key, error, clock.now_ms()],
+            )?;
+            raise_revision(tx, key, 1)?;
+            Ok(())
+        })
     }
 
     /// The space of the document keys that start with one of `beginnings`

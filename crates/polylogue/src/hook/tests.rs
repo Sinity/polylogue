@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Archive;
 
 /// The settings edit over a settings value.
 pub(super) fn merge_hooks(

@@ -1,7 +1,7 @@
 use super::*;
 
 fn mark_prepared_connection(archive: &Archive) {
-    let state = archive.index_build.inner.locked();
+    let state = archive.state.index.inner.locked();
     state
         .prepared_index
         .as_ref()
@@ -168,7 +168,7 @@ fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
         (&source, "claude-code:source-only", "claude-code:fork-only"),
         (&fork, "claude-code:fork-only", "claude-code:source-only"),
     ] {
-        let pool = crate::ReadPool::open(&Archive::at(paths.home())).unwrap();
+        let pool = crate::ReadPool::observe(paths).unwrap();
         let reader = pool.reader().unwrap();
         let rows = reader
             .query("SELECT id FROM session ORDER BY id", &[])
@@ -189,8 +189,14 @@ fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
     append(&source, "legitimate-tail");
     assert!(file::archive_position(&source).unwrap().inputs > cut.inputs);
 
-    let open =
-        |paths: &HomePaths| Archive::open_with_prepared_index(paths.home(), Some(name), |_| {});
+    let open = |paths: &HomePaths| {
+        Archive::open_with_prepared_index(
+            paths.home(),
+            Some(name),
+            polylogue_model::Catalog::builtin_shared(),
+            |_| {},
+        )
+    };
     let (opened, lock, candidate) = open(&source).unwrap();
     assert!(candidate.is_some());
     assert_eq!(opened.index_db().canonicalize().unwrap(), built);
@@ -209,13 +215,17 @@ fn a_prepared_index_requires_the_same_archive_history_at_its_cut() {
 }
 
 #[test]
-fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_selection() {
+fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_selection() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let old = archive.index_db().canonicalize().unwrap();
-    let pool = crate::ReadPool::open(&archive).unwrap();
-    let started = pool.reader().unwrap();
+    let serving = crate::ReadPool::open(&archive).unwrap();
+    let served = serving.reader().unwrap();
+    let delivery = served.scope_token();
+    let observer = crate::ReadPool::observe(archive.paths()).unwrap();
+    let started = observer.reader().unwrap();
     let before = started.read_position().unwrap();
+    assert_eq!(served.read_position().unwrap(), before);
     let replacement = archive.prepare_replacement().unwrap();
     let candidate = replacement
         .path
@@ -239,9 +249,25 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     drop(conn);
     drop(lock);
     drop(replacement);
+    assert!(matches!(
+        served.read_position(),
+        Err(crate::StoreError::Stopped)
+    ));
+    assert!(matches!(serving.reader(), Err(crate::StoreError::Stopped)));
+    assert!(matches!(
+        delivery.check(),
+        Err(crate::StoreError::ScopeChanged)
+    ));
+    drop(served);
+    drop(serving);
 
-    let (selected, lock, prepared) =
-        Archive::open_with_prepared_index(dir.path(), Some(&candidate), |_| {}).unwrap();
+    let (selected, lock, prepared) = Archive::open_with_prepared_index(
+        dir.path(),
+        Some(&candidate),
+        polylogue_model::Catalog::builtin_shared(),
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(selected.index_db().canonicalize().unwrap(), old);
     let writer = crate::Writer::start_prepared(&selected, prepared.unwrap()).unwrap();
     let replayed = writer.archive_position();
@@ -263,7 +289,7 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     );
     assert!(writer.publish_prepared(replayed).is_err());
     drop(writer);
-    let next = pool.reader().unwrap().read_position().unwrap();
+    let next = observer.reader().unwrap().read_position().unwrap();
     assert_eq!(
         selected.index_db().canonicalize().unwrap(),
         replacement_path
@@ -273,10 +299,18 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     assert!(old.exists());
 
     drop(lock);
-    let (again, _lock, prepared) =
-        Archive::open_with_prepared_index(dir.path(), Some(&candidate), |_| {}).unwrap();
+    let (again, _lock, prepared) = Archive::open_with_prepared_index(
+        dir.path(),
+        Some(&candidate),
+        polylogue_model::Catalog::builtin_shared(),
+        |_| {},
+    )
+    .unwrap();
     let writer = crate::Writer::start_prepared(&again, prepared.unwrap()).unwrap();
     assert!(writer.publish_prepared(writer.archive_position()).unwrap());
     assert_eq!(again.index_db().canonicalize().unwrap(), replacement_path);
-    assert_eq!(pool.reader().unwrap().read_position().unwrap(), next);
+    let renewed = crate::ReadPool::open(&again).unwrap();
+    assert_eq!(renewed.reader().unwrap().read_position().unwrap(), next);
+    assert_eq!(observer.reader().unwrap().read_position().unwrap(), next);
+    assert_eq!(started.read_position().unwrap(), before);
 }

@@ -165,7 +165,7 @@ fn the_archive_side_continues_across_an_index_rebuild() {
             saved: Default::default(),
             fields: Vec::new(),
             saved_results: Default::default(),
-            provider_catalog: None,
+            conversation_session: None,
         };
         let program = polylogue_store::query::compile(text, &opts).unwrap();
         reader.validate_selection(&program).unwrap();

@@ -235,7 +235,7 @@ fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
     ]});
     let submit = |pages: &Pages| {
         call_with_limit(
-            &pages.daemon.daemon.archive,
+            pages.daemon.daemon.archive.paths(),
             Tool::Write.name(),
             args(json!({"request_id":"multi","arguments":arguments})),
             None,
@@ -365,7 +365,7 @@ impl Pages {
 
     fn call(&self, tool: Tool, request: &str, selection: &str, step: Value) -> (String, Value) {
         let (text, answer, failed) = call_with_limit(
-            &self.daemon.daemon.archive,
+            self.daemon.daemon.archive.paths(),
             tool.name(),
             args(json!({
                 "request_id": request,
@@ -396,7 +396,7 @@ impl Pages {
 
     fn refused(&self, request: &str, selection: &str, step: Value) -> command_surface::Failure {
         let (_, answer, failed) = call_with_limit(
-            &self.daemon.daemon.archive,
+            self.daemon.daemon.archive.paths(),
             Tool::Write.name(),
             args(json!({
                 "request_id": request,
@@ -421,7 +421,7 @@ impl Pages {
 
     fn rows(&self, request: &str, query: &str) -> Vec<Value> {
         let (text, answer, failed) = call_with_limit(
-            &self.daemon.daemon.archive,
+            self.daemon.daemon.archive.paths(),
             Tool::Read.name(),
             args(json!({"request_id": request, "arguments": {"selection": query}})),
             None,

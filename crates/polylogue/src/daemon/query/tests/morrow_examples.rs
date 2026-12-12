@@ -504,7 +504,7 @@ fn a_query_on_an_absent_id_answers_empty() {
         "{printed}"
     );
     let over_mcp = crate::mcp::tests::structured_call_as(
-        &polylogue_store::Archive::at(&archive.root),
+        &polylogue_store::paths::HomePaths::of(&archive.root),
         "rows",
         serde_json::json!({ "selection": absent })
             .as_object()

@@ -120,6 +120,10 @@ pub struct ReparseArgs {
     /// version moves. Repeat for several; by default every chain is.
     #[arg(long = "origin", value_parser = origin_name)]
     pub origins: Vec<String>,
+    /// Measure a release upgrade from the copied index's actual parser
+    /// versions and schema. The binary alone determines what needs work.
+    #[arg(long, conflicts_with = "origins")]
+    pub upgrade: bool,
     #[command(flatten)]
     pub cold: ColdArgs,
 }
@@ -145,8 +149,8 @@ pub enum Start<'a> {
     Sample,
     /// A kept archive's stored record without its index.
     StoredRecord(&'a ReindexArgs),
-    /// A kept archive with its index, its chains marked as parsed by
-    /// another parser.
+    /// A kept archive with its index, optionally with selected parser
+    /// versions invalidated to measure replacement at the same revision.
     ParsedAgain(&'a ReparseArgs),
 }
 
@@ -1268,8 +1272,14 @@ pub fn run(
     let capture_sample = from_sample.then_some(&sample);
     let mut run = Run::prepare(workload, capture_sample, &out, binary, limits, wrapper)?;
     // A reindex and a reparse start from stored originals alone, including
-    // stored exports; a reparse keeps the index they were parsed into, every
-    // chain marked as parsed by another parser.
+    // stored exports. A reparse keeps the index they were parsed into.
+    let reparse = match start {
+        Start::ParsedAgain(from) => Some(json!({
+            "mode": if from.upgrade { "release_upgrade" } else { "forced_version_change" },
+            "origins": from.origins,
+        })),
+        _ => None,
+    };
     let mut removed_index = Vec::new();
     let mut reparsed_chains = None;
     let external_index = match start {
@@ -1292,10 +1302,12 @@ pub fn run(
                     .as_deref()
                     .map(|root| (root, run.id.as_str())),
             )?;
-            reparsed_chains = Some(mark_parsed_by_another_parser(
-                &run.archive.join("index/index.db"),
-                &from.origins,
-            )?);
+            if !from.upgrade {
+                reparsed_chains = Some(mark_parsed_by_another_parser(
+                    &run.archive.join("index/index.db"),
+                    &from.origins,
+                )?);
+            }
             index
         }
     };
@@ -1616,16 +1628,20 @@ pub fn run(
         );
     }
     figures.time("wall_seconds", Some(converged.unwrap_or(end_seconds)));
+    let mut conditions = run.conditions(json!({
+        "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
+        "index_root": args.index_root,
+        "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    }));
+    if let Some(reparse) = reparse {
+        conditions["reparse"] = reparse;
+    }
     let results = Results {
         workload,
         run: run.id.clone(),
         binary: binary_json,
         sample: sample.to_json(),
-        conditions: run.conditions(json!({
-            "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
-            "index_root": args.index_root,
-            "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        })),
+        conditions,
         outcome: outcome.into(),
         quiet: Some(quiet),
         figures,

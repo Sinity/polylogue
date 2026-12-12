@@ -3,7 +3,7 @@
 //! frames: zero or more events, then one `answer`. A reply that ends
 //! without its answer is reported as the daemon having gone away.
 use command_surface::{Answer, SseDecoder, SseEvent};
-use polylogue_store::Archive;
+use polylogue_store::paths::HomePaths;
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -23,14 +23,14 @@ pub(crate) fn is_down(e: &io::Error) -> bool {
 /// directory, and the archive whose lock says a daemon is still opening it.
 #[derive(Clone, Debug)]
 pub struct Address {
-    pub archive: Archive,
+    pub archive: HomePaths,
     pub socket: PathBuf,
 }
 
 impl Address {
     pub fn of(paths: &crate::config::Paths, archive: &Path) -> Self {
         Self {
-            archive: Archive::at(archive),
+            archive: HomePaths::of(archive),
             socket: paths.socket(archive),
         }
     }
@@ -39,12 +39,12 @@ impl Address {
 #[cfg(test)]
 impl Address {
     /// The address of a fixture daemon started with `Config::for_test`.
-    pub(crate) fn for_test(archive: &Archive) -> Self {
+    pub(crate) fn for_test(archive: &HomePaths) -> Self {
         Self {
             archive: archive.clone(),
-            socket: crate::config::test_runtime(&archive.root)
+            socket: crate::config::test_runtime(archive.home())
                 .join("polylogue")
-                .join(crate::runtime_dir::archive_path_hash(&archive.root))
+                .join(crate::runtime_dir::archive_path_hash(archive.home()))
                 .join("daemon.sock"),
         }
     }
@@ -68,7 +68,7 @@ pub(crate) fn wait_for_socket(
         crate::config::create_private_dir(directory)?;
     }
     let watch = crate::socket::Watch::new(path)?;
-    watch.add_lock(&daemon.archive.root)?;
+    watch.add_lock(daemon.archive.home())?;
     // Taken before the first look at whether the caller hung up, so a hang-up
     // after that look wakes the poll.
     let woken = hang_up.map(Connection::wake).transpose()?;

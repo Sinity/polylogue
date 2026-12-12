@@ -24,7 +24,7 @@
     "4249701c0bfbd4c253474ab21544d7436d80e76f66ec518d4cd7e4df3fcd456a"
   ],
   "chatgpt": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=6",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=6,chatgpt-export=1",
     "e66f93f141e5b9cd0d98750cf9c1d5be7f564006e0ab1c55cced15e730b2ec82"
   ],
   "chatgpt-space": [

@@ -1,6 +1,6 @@
 use super::*;
 use polylogue_model::bundle::ShownBlocks;
-use polylogue_model::read::EntryKind::{Call, Header, Other, Result as Output, Text};
+use polylogue_model::read::EntryKind::{Attachment, Call, Header, Other, Result as Output, Text};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 mod order;
 
@@ -119,8 +119,10 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
                  blocks: block_selection,
                  committed: _,
                  ordinal: _,
+                 inherited,
                  on_active_path: _,
              }| {
+                assert!(!inherited);
                 streamed.push((message, block_selection));
                 std::ops::ControlFlow::Continue(())
             },
@@ -363,6 +365,15 @@ fn sparse_unsigned_ordinals_are_not_renumbered_by_attachment_or_tool_reads() {
         reader.tool_outcomes(&message.id).unwrap()[0].0 as u64,
         ordinals[1]
     );
+    super::items::assert_entry_kinds(
+        &w,
+        "s",
+        &[
+            (None, Header),
+            (Some(ordinals[0]), Attachment),
+            (Some(ordinals[1]), Call),
+        ],
+    );
 }
 
 #[test]
@@ -407,4 +418,177 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
     );
     tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         .unwrap();
+}
+
+#[test]
+fn a_conflicting_partial_view_is_refused_inside_its_own_unit() {
+    let w = test_archive();
+    let message = original();
+    let part = |input, ordinals: &[u64], conflict| {
+        let (mut view, selection) = selected(&message, ordinals);
+        if conflict {
+            view.blocks[0] = Block::Text {
+                text: "different".into(),
+            };
+        }
+        w.commit_source(projected_batch(input, view, selection), &SOURCE_RECORD)
+            .unwrap()
+    };
+    let first = part("a", &[0], false);
+    let conflict = part("b", &[0], true);
+    let last = part("c", &[1, 2, 3], false);
+    w.writer.flush_rows().unwrap();
+    admit_unit(&w.writer, first).unwrap();
+    let refusal = admit_unit(&w.writer, conflict).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict"),
+        "{refusal}"
+    );
+    admit_unit(&w.writer, last).unwrap();
+    w.writer.flush_rows().unwrap();
+    assert_eq!(current(&w, &message.id), selected(&message, &[0, 1, 2, 3]));
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let sources = reader
+        .query(
+            "SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        sources,
+        [serde_json::json!({"id":"a"}), serde_json::json!({"id":"c"})]
+    );
+}
+
+#[test]
+fn a_completed_sparse_union_does_not_admit_a_later_conflicting_view() {
+    let w = test_archive();
+    let message = original();
+    let (first, first_selection) = selected(&message, &[0]);
+    write(
+        &w,
+        projected_batch("a", first.clone(), first_selection.clone()),
+    );
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let pinned = pool.reader().unwrap();
+    let old_commit = pinned.message_commit(&message.id).unwrap();
+    let (rest, rest_selection) = selected(&message, &[1, 2, 3]);
+    let rest = w
+        .commit_source(projected_batch("b", rest, rest_selection), &SOURCE_RECORD)
+        .unwrap();
+    let mut conflicting = first.clone();
+    conflicting.blocks[0] = Block::Text {
+        text: "contradicts the first block".into(),
+    };
+    let conflicting = w
+        .commit_source(
+            projected_batch("z", conflicting, first_selection.clone()),
+            &SOURCE_RECORD,
+        )
+        .unwrap();
+    w.writer.flush_rows().unwrap();
+    admit_unit(&w.writer, rest).unwrap();
+    let refusal = admit_unit(&w.writer, conflicting).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict")
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+
+    assert_eq!(
+        pinned.message_with_block_selection(&message.id).unwrap(),
+        Some((first, first_selection))
+    );
+    assert_eq!(pinned.message_commit(&message.id).unwrap(), old_commit);
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.message_with_block_selection(&message.id).unwrap(),
+        Some(selected(&message, &[0, 1, 2, 3]))
+    );
+    let conn = reader.conn().unwrap();
+    let completed = crate::source::committed_through(conn, "b", 1, 100).unwrap();
+    assert!(completed > old_commit);
+    assert_eq!(reader.message_commit(&message.id).unwrap(), completed);
+    assert_eq!(
+        reader
+            .query(
+                "SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id",
+                &[]
+            )
+            .unwrap(),
+        [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"})]
+    );
+}
+
+#[test]
+fn a_complete_witness_conflicts_with_a_sparse_view_in_either_arrival_order() {
+    let original = original();
+    let (mut partial, selection) = selected(&original, &[0]);
+    partial.blocks[0] = Block::Text {
+        text: "different block".into(),
+    };
+    let complete = |id| batch(id, Route::Live, 0, vec![row(0, original.clone())], &["s"]);
+    let sparse = |id| projected_batch(id, partial.clone(), selection.clone());
+    for complete_first in [true, false] {
+        let w = test_archive();
+        let (first, conflicting) = if complete_first {
+            (complete("a"), sparse("b"))
+        } else {
+            (sparse("a"), complete("b"))
+        };
+        write(&w, first);
+        let before = current(&w, &original.id);
+        let conflicting = w.commit_source(conflicting, &SOURCE_RECORD).unwrap();
+        w.writer.flush_rows().unwrap();
+
+        let refusal = admit_unit(&w.writer, conflicting).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("partial message observations conflict")
+        );
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(current(&w, &original.id), before);
+    }
+}
+
+#[test]
+fn a_retired_complete_witness_does_not_certify_reused_bytes() {
+    let w = test_archive();
+    let message = original();
+    let complete = |id, route, message| batch(id, route, 0, vec![row(0, message)], &["s"]);
+    let mut other = message.clone();
+    other.blocks[0] = Block::Text {
+        text: "earlier version".into(),
+    };
+    write(&w, complete("a", Route::Capture, other));
+    let commit = |part| w.commit_source(part, &SOURCE_RECORD).unwrap();
+    let witness = commit(complete("b", Route::Live, message.clone()));
+    let mut withdrawn = batch("b", Route::Live, 0, Vec::new(), &[]);
+    withdrawn.change = Change::Reparse { chain: 1 };
+    withdrawn.observation = None;
+    withdrawn.parse[0].parse_version = "synthetic=2".into();
+    let (mut partial, selection) = selected(&message, &[0]);
+    partial.blocks[0] = Block::Text {
+        text: "conflicting block".into(),
+    };
+    let sparse = commit(projected_batch("c", partial.clone(), selection.clone()));
+    let complete_again = commit(complete("d", Route::Live, message.clone()));
+    w.writer.flush_rows().unwrap();
+
+    for part in [witness, withdrawn, sparse] {
+        admit_unit(&w.writer, part).unwrap();
+    }
+    let refusal = admit_unit(&w.writer, complete_again).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict")
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(current(&w, &message.id), (partial, selection));
 }

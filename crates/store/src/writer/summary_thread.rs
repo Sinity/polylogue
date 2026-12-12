@@ -286,6 +286,17 @@ impl Worker {
         }
     }
 
+    /// The writer owns a submitted write. Stop before handing it work
+    /// computed during cancellation, even when this is the only step.
+    fn publish(&self, write: crate::summary::Write, waiting: bool) -> Result<Vec<bool>> {
+        if self.stopping.is_cancelled() {
+            return Err(StoreError::WriterGone);
+        }
+        let waited_for = waiting || write.reader_waits;
+        self.queue
+            .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), waited_for, reply))
+    }
+
     /// Computes the sessions readers wait for.
     fn answer(&mut self, asked: Vec<crate::summary::ask::SummaryRequest>) {
         if asked.is_empty() {
@@ -293,7 +304,7 @@ impl Worker {
         }
         let end_states = Arc::clone(&self.end_states);
         let pass = match self.open().and_then(|_| {
-            crate::summary::Pass::active()?
+            crate::summary::Pass::for_archive(&self.queue.location)
                 .keeping_end_states(self.conn.as_ref().expect("opened"), end_states)
         }) {
             Ok(pass) => pass,
@@ -306,19 +317,17 @@ impl Worker {
             }
         };
         let conn = self.conn.as_ref().expect("opened above");
-        let queue = &self.queue;
-        let stopping = &self.stopping;
         let result = pass.answer(
             conn,
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
-                queue
+                self.queue
                     .dispatch
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
                 // A reader waits to read these.
-                queue.ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), true, reply))
+                self.publish(write, true)
             },
-            &|| stopping.is_cancelled(),
+            &|| self.stopping.is_cancelled(),
             asked,
         );
         if let Err(e) = result {
@@ -374,32 +383,27 @@ impl Worker {
             self.cache_mib
         };
         conn.pragma_update(None, "cache_size", -(local_cache * 1024))?;
-        let pass = crate::summary::Pass::active()?
+        let pass = crate::summary::Pass::for_archive(&self.queue.location)
             .keeping_end_states(conn, Arc::clone(&self.end_states))?
             .with_fold_workers(workers);
-        let queue = &self.queue;
-        let stopping = &self.stopping;
         let result = pass.run(
             conn,
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
-                queue
+                self.queue
                     .dispatch
                     .reach(SUMMARY_COMPUTED, DispatchStage::Owned)?;
                 // Background folds can share the open batch. Any earlier
                 // step that the folds read is answered after it commits.
-                let waited_for = every || write.reader_waits;
-                queue.ask(|reply| {
-                    IndexWriterMessage::SummaryWrite(Box::new(write), waited_for, reply)
-                })
+                self.publish(write, every)
             },
-            &|| stopping.is_cancelled(),
+            &|| self.stopping.is_cancelled(),
             asked,
             every,
         );
         match result {
             Err(StoreError::Sqlite(error))
-                if stopping.is_cancelled()
+                if self.stopping.is_cancelled()
                     && error.sqlite_error_code()
                         == Some(rusqlite::ErrorCode::OperationInterrupted) =>
             {

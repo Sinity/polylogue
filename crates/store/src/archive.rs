@@ -11,10 +11,12 @@ pub use writer::Position;
 use crate::ConnExt as _;
 use crate::OptionExt as _;
 use crate::{Result, StoreError, schema};
+use polylogue_model::LockExt as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Raises the index's commit number (`main.meta.commit_number`); one value
 /// per transaction.
@@ -136,32 +138,74 @@ impl MemoryBudget {
 /// keeps its own setting. Blobs are checked with BLAKE3.
 #[derive(Debug, Clone)]
 pub struct Archive {
-    pub(crate) provider_calls: crate::vectors::ProviderCalls,
     memory: MemoryBudget,
     index_log: std::sync::Arc<IndexLogLimit>,
     pub root: PathBuf,
     /// Every path under the archive home ([`crate::paths`]).
     pub paths: crate::paths::HomePaths,
-    pub(crate) read_scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     /// The stop request of the process using this archive. Every reader the
     /// store hands out, the writer's long work and the engine's loop observe
     /// it; clones share it.
     stop: crate::cancellation::Cancellation,
-    /// The index's state, shared by every value for this root
-    /// ([`index_build`]).
-    pub(crate) index_build: std::sync::Arc<index_build::State>,
+    pub(crate) state: std::sync::Arc<OpenState>,
+}
+
+/// The state shared by handles from one open, independent of path aliases.
+#[derive(Debug)]
+pub(crate) struct OpenState {
+    pub(crate) provider_calls: crate::vectors::ProviderCalls,
+    pub(crate) scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
+    pub(crate) index: index_build::State,
+    pub(crate) prices: std::sync::Arc<Prices>,
+    owner: Mutex<Option<Arc<File>>>,
+}
+
+impl OpenState {
+    /// Pins the native owner lock through one writable operation. Paid writes
+    /// already in flight may finish while the daemon drains its workers.
+    pub(crate) fn write_lease(&self) -> Result<Arc<File>> {
+        self.owner.locked().clone().ok_or(StoreError::Stopped)
+    }
+}
+
+/// The catalog and summary versions fixed when this archive is opened.
+#[derive(Debug)]
+pub(crate) struct Prices {
+    pub(crate) catalog: std::sync::Arc<polylogue_model::Catalog>,
+    pub(crate) hash: std::sync::Arc<str>,
+    pub(crate) versions: crate::summary::Versions,
+}
+
+impl Prices {
+    pub(crate) fn builtin() -> Self {
+        Self::new(polylogue_model::Catalog::builtin_shared())
+    }
+
+    pub(crate) fn new(catalog: std::sync::Arc<polylogue_model::Catalog>) -> Self {
+        let hash: std::sync::Arc<str> = catalog.hash().into();
+        let versions = crate::summary::versions(&catalog, &hash);
+        Self {
+            catalog,
+            hash,
+            versions,
+        }
+    }
 }
 
 /// Held by the daemon for as long as it runs. Only the holder writes.
 #[derive(Debug)]
 pub struct ArchiveLock {
-    _file: File,
-    index_build: std::sync::Arc<index_build::State>,
+    state: std::sync::Arc<OpenState>,
+    stop: crate::cancellation::Cancellation,
 }
 
 impl Drop for ArchiveLock {
     fn drop(&mut self) {
-        drop(self.index_build.take_prepared_index());
+        let _file = self.state.owner.locked().take();
+        self.stop.cancel();
+        // Nothing can renew a scope after this owner's lock is released.
+        let _ = self.state.scope.begin_reset();
+        drop(self.state.index.take_prepared_index());
     }
 }
 
@@ -173,7 +217,15 @@ impl Archive {
 
     /// The latest recorded discovery walk per machine, outside any index read.
     pub fn source_walks(&self) -> Result<Vec<polylogue_model::capture::FileWalk>> {
-        crate::run_state::walks(&self.paths.run_state())
+        self.paths.source_walks()
+    }
+
+    pub fn price_catalog(&self) -> &polylogue_model::Catalog {
+        &self.state.prices.catalog
+    }
+
+    pub fn price_hash(&self) -> &str {
+        &self.state.prices.hash
     }
 
     pub fn memory_budget(&self) -> MemoryBudget {
@@ -205,20 +257,14 @@ impl Archive {
     pub fn reopened(&self) -> Self {
         Self {
             stop: crate::cancellation::Cancellation::stop_request(),
-            provider_calls: Default::default(),
             ..self.clone()
         }
-    }
-
-    /// Resolve existing ancestors even before this archive's directory exists.
-    pub fn resolved_root(root: &Path) -> PathBuf {
-        crate::read::scope::root_key(root)
     }
 
     /// A transition guard without SQL. Currentness still comes from a reader's
     /// confirmed checkpoint; this token alone cannot authorize cache activation.
     pub fn scope_token(&self) -> Result<crate::ReadScopeToken> {
-        self.read_scope.token()
+        self.state.scope.token()
     }
 
     /// Start a new index instance in synthetic transport tests.
@@ -227,48 +273,44 @@ impl Archive {
     pub fn advance_index_instance_for_test(&self) -> Result<()> {
         let mut index = open_write(&self.index_db(), cache::SETUP)?;
         index.pragma_update(None, "synchronous", 2)?;
-        self.read_scope.begin_reset()?;
+        self.state.scope.begin_reset()?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         index_instance::rotate(&tx)?;
         tx.commit()?;
-        self.read_scope.finish_reset();
+        self.state.scope.finish_reset();
         Ok(())
     }
 
     /// Resolve content hashes in the committed catalog (`inputs.blob`) and
     /// read the immutable segment extents with the shared reader.
     pub fn blobs(&self) -> Result<crate::blobs::Blobs> {
-        Ok(crate::blobs::Blobs::new(
-            self.paths.archive_dir(),
-            self.paths.inputs_db(),
-        ))
+        Ok(self.paths.blobs())
     }
 
-    /// The archive at `root` without opening it, for clients and readers.
-    pub fn at(root: &Path) -> Self {
+    /// Creates one state for an open. Only a locked owner exports the
+    /// resulting handle; local observers keep it inside their read pool.
+    #[cfg(test)]
+    pub(crate) fn with_paths(paths: crate::paths::HomePaths) -> Self {
+        Self::with_catalog(paths, polylogue_model::Catalog::builtin_shared())
+    }
+
+    pub(crate) fn with_catalog(
+        paths: crate::paths::HomePaths,
+        catalog: std::sync::Arc<polylogue_model::Catalog>,
+    ) -> Self {
         Self {
-            provider_calls: Default::default(),
             memory: MemoryBudget::default(),
             index_log: std::sync::Arc::default(),
-            root: root.to_path_buf(),
-            paths: crate::paths::HomePaths::of(root),
-            read_scope: crate::read::scope::state(root),
+            root: paths.home().to_path_buf(),
+            paths,
             stop: crate::cancellation::Cancellation::stop_request(),
-            index_build: index_build::state(root),
-        }
-    }
-
-    /// Whether a daemon holds this archive's writer lock. A daemon takes
-    /// the lock before it opens the archive and binds its socket, so a held
-    /// lock with no socket answering means a daemon is still starting.
-    pub fn lock_held(&self) -> bool {
-        let Ok(file) = OpenOptions::new().read(true).open(self.paths.lock()) else {
-            return false;
-        };
-        match file.try_lock_shared() {
-            Ok(()) => false,
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(std::fs::TryLockError::Error(_)) => false,
+            state: std::sync::Arc::new(OpenState {
+                provider_calls: Default::default(),
+                scope: Default::default(),
+                index: Default::default(),
+                prices: std::sync::Arc::new(Prices::new(catalog)),
+                owner: Mutex::default(),
+            }),
         }
     }
 
@@ -285,7 +327,12 @@ impl Archive {
         root: &Path,
         step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock)> {
-        let (archive, lock, _) = Self::open_with_prepared_index(root, None, step)?;
+        let (archive, lock, _) = Self::open_with_prepared_index(
+            root,
+            None,
+            polylogue_model::Catalog::builtin_shared(),
+            step,
+        )?;
         Ok((archive, lock))
     }
 
@@ -294,9 +341,10 @@ impl Archive {
     pub fn open_with_prepared_index(
         root: &Path,
         prepared: Option<&std::ffi::OsStr>,
+        catalog: std::sync::Arc<polylogue_model::Catalog>,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock, Option<index_build::PreparedReplacement>)> {
-        let archive = Self::at(root);
+        let archive = Self::with_catalog(crate::paths::HomePaths::of(root), catalog);
         step("locking the archive");
         metadata::check_layout(&archive.paths)?;
         let lock = archive.lock()?;
@@ -401,9 +449,10 @@ impl Archive {
         // The holder's pid, so a refused second start can name it.
         file.set_len(0)?;
         file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+        *self.state.owner.locked() = Some(Arc::new(file));
         Ok(ArchiveLock {
-            _file: file,
-            index_build: self.index_build.clone(),
+            state: std::sync::Arc::clone(&self.state),
+            stop: self.stop.clone(),
         })
     }
 
@@ -763,7 +812,10 @@ pub(crate) fn open_archive_writer(
     )?;
     conn.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
     conn.pragma_update(None, "mmap_size", 0)?;
-    crate::sql_functions::register(&conn)?;
+    crate::sql_functions::register_with_prices(
+        &conn,
+        std::sync::Arc::clone(&archive.state.prices),
+    )?;
     conn.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
@@ -776,10 +828,10 @@ pub(crate) fn open_archive_writer(
 
 /// A read-only connection.
 pub fn open_read(path: &Path) -> Result<Connection> {
-    open_read_connection(path)
+    open_read_connection(path, std::sync::Arc::new(Prices::builtin()))
 }
 
-fn open_read_connection(path: &Path) -> Result<Connection> {
+fn open_read_connection(path: &Path, prices: std::sync::Arc<Prices>) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -801,7 +853,7 @@ fn open_read_connection(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "mmap_size", 0)?;
     conn.pragma_update(None, "temp_store", "file")?;
     conn.pragma_update(Some("temp"), "cache_size", -1024)?;
-    crate::sql_functions::register(&conn)?;
+    crate::sql_functions::register_with_prices(&conn, prices)?;
     crate::search::files::attach(&conn)?;
     Ok(conn)
 }

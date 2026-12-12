@@ -837,6 +837,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             .map(|(path, text)| {
                 let captured = StagedImport::stream(&engine.archive, text.as_bytes()).unwrap();
                 ImportItem {
+                    classification: None,
                     path: PathBuf::from(path),
                     origin,
                     facts: None,
@@ -849,7 +850,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let mut report = ImportReport::default();
     for item in group(&reference) {
         reference
-            .store_import_group(vec![item], &[1], &mut report, &mut None)
+            .store_import_group(vec![item], &[1], &mut report, true)
             .unwrap();
     }
     reference.finish_catch_up(&mut report.work).unwrap();
@@ -865,7 +866,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         }
         let mut report = ImportReport::default();
         receiver
-            .store_import_group(items, &[1, 1], &mut report, &mut None)
+            .store_import_group(items, &[1, 1], &mut report, true)
             .unwrap();
         receiver.finish_catch_up(&mut report.work).unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
