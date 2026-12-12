@@ -30,6 +30,17 @@ pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> 
     })
 }
 
+pub(super) fn run_view(view: View, reference: &Reference) -> Result<(), ReadError> {
+    if matches!(view, View::Transcript | View::Raw) {
+        return Ok(());
+    }
+    Err(ReadError::UnsupportedTarget {
+        view,
+        target: reference.to_string(),
+        accepted_views: vec![View::Transcript, View::Raw],
+    })
+}
+
 fn execute<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
@@ -50,15 +61,8 @@ fn execute<T>(
     let format = reading.format;
     let budget = reading.budget;
     let delivery = request.delivery;
-    if matches!(&reference, Reference::Run(_))
-        && !matches!(options.view, View::Transcript | View::Raw)
-    {
-        return Err(ReadError::UnsupportedTarget {
-            view: options.view,
-            target: reference.to_string(),
-            accepted_views: vec![View::Transcript, View::Raw],
-        }
-        .into());
+    if matches!(&reference, Reference::Run(_)) {
+        run_view(options.view, &reference)?;
     }
     let prepared = reader.prepare_object_read(&reference)?;
     let content_hash = prepared.content_hash();

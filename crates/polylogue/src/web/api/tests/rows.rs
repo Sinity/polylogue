@@ -74,6 +74,18 @@ fn http_get_rows_refuses_write_step() {
             let command_surface::Outcome::Error(error) = answer.outcome else { panic!("GET write must refuse") };
             assert_eq!(error.message, message);
         }
+        let mixed = json!({
+            "selection":"session:claude-code:s1",
+            "steps":[{"verb":"read"}, {"verb":"note","text":"must not be written"}],
+        });
+        let url = format!("/api/v1/rows?arguments={}", web_shell::encode_url_component(&mixed.to_string()));
+        let (status, answer) = response(&daemon, axum::http::Method::GET, &url, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer:?}");
+        assert_eq!(answer.failure().unwrap().message, "use POST /api/v1/rows");
+        let (status, listed) = response(&daemon, axum::http::Method::GET,
+            "/api/v1/rows?selection=annotations%20where%20kind%3Anote", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed:?}");
+        assert!(listed.value().unwrap()["reply"]["rows"].as_array().unwrap().is_empty());
         let (status, answer) = response(&daemon, axum::http::Method::GET, "/api/v1/rows?selection=session%3Aclaude-code%3As1&steps=read&view=dialogue&around=1", Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{answer:?}");
         assert_eq!(answer.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["kind"], "read");

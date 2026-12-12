@@ -69,12 +69,7 @@ impl Reader<'_> {
                 }));
             }
             Reference::Block { n, .. } => (self.trace_message(reference)?, Some(*n)),
-            Reference::Span { container, .. }
-                if matches!(
-                    container.as_ref(),
-                    Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
-                ) =>
-            {
+            Reference::Span { .. } if reference.is_message_item() => {
                 let Some((message, block)) = self.span_start(reference)? else {
                     return Ok(None);
                 };

@@ -25,15 +25,7 @@ fn prepare(
         text: request.target.clone(),
         problem: error.to_string(),
     })?;
-    let supported = match &item {
-        Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..) => true,
-        Reference::Span { container, .. } => matches!(
-            container.as_ref(),
-            Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
-        ),
-        _ => false,
-    };
-    if !supported {
+    if !item.is_message_item() {
         return Err(Error::invalid_query(format!(
             "trace reads a message, block, tool call, text span or file line, not {item}"
         )));

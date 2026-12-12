@@ -200,7 +200,13 @@ fn query_request(
         (Some(_), None) => "read",
         (None, Some((_, verb))) if verbs.next().is_none() => verb.as_str(),
         (None, None) => return declarations.parse_http_query(c.name, pairs, id),
-        _ => return Err(bad("a GET carries one step".to_owned())),
+        (None, Some(_)) => {
+            return Err(bad(format!(
+                "a GET carries one step; use POST /api/v1{} for several",
+                c.http_path()
+            )));
+        }
+        (Some(_), Some(_)) => return Err(bad("the route already supplies the read step".into())),
     };
     let steps = declarations
         .steps(c.name, "steps")

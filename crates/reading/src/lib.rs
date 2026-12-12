@@ -138,12 +138,7 @@ pub fn resolve_start(
     request: &mut ReadRequest,
 ) -> Result<(), Error> {
     let from_seen = request.start.uses_seen();
-    if from_seen
-        && !matches!(
-            request.options.view,
-            View::Transcript | View::Dialogue | View::Context | View::Raw | View::Changes
-        )
-    {
+    if from_seen && !request.options.view.takes_message_range() {
         return Err(Reason::FromSeenNeedsContentView {}.into());
     }
     if let Some(cursor) = &request.cursor {
@@ -256,7 +251,7 @@ pub fn with_alternates(
 ) -> Result<ReadRequest, Error> {
     let named = request.options.alternate.as_deref();
     if request.options.view == View::Trace {
-        if named.is_some_and(|alternate| alternate != "none") {
+        if !trace_accepts_alternate(&request.options) {
             return Err(Reason::TraceTakesNoAlternates {}.into());
         }
         request.alternates.clear();
@@ -1111,6 +1106,72 @@ fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> 
     Ok(())
 }
 
+fn trace_accepts_alternate(options: &ReadOptions) -> bool {
+    matches!(options.alternate.as_deref(), None | Some("none"))
+}
+
+/// Views that keep the selected object. A session-wide view of the
+/// containing session would change the subject of a message read.
+pub fn views(page: &ReadPage, options: &ReadOptions) -> impl Iterator<Item = ReadOptions> {
+    let header = &page.document.header;
+    let target = Reference::parse(&header.target).ok();
+    let message = target.as_ref().is_some_and(Reference::is_message_item);
+    let passage = message || matches!(target, Some(Reference::MessageRange { .. }));
+    let fits = move |view: View| {
+        if view == header.view || view == View::Transcript {
+            return true;
+        }
+        if view == View::Trace {
+            return message && trace_accepts_alternate(options);
+        }
+        match &target {
+            Some(Reference::Session(_)) => true,
+            Some(Reference::MessageRange { first, last }) if view == View::Context => first == last,
+            _ if passage => view.takes_message_range() && view != View::Changes,
+            Some(Reference::Document(_)) => {
+                view != View::Context && document_view(view, &header.target).is_ok()
+            }
+            Some(run @ Reference::Run(_)) => {
+                matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "run")
+                    && object::run_view(view, run).is_ok()
+            }
+            _ if header.target.starts_with("root:") => {
+                view.takes_message_range() || view == View::Tree
+            }
+            _ => {
+                view == View::Dialogue
+                    && matches!(
+                        header.kind,
+                        HeaderKind::Query { .. } | HeaderKind::SavedQuery(_)
+                    )
+            }
+        }
+    };
+    View::ALL.into_iter().filter_map(move |view| {
+        if !fits(view) {
+            return None;
+        }
+        let mut switched = options.clone();
+        if view != header.view {
+            switched.set_view(view).ok()?;
+            // A neighborhood can continue past the selected message. Its page
+            // start is outside the context that ends at that message.
+            if view == View::Context && passage {
+                // An earlier switch within this neighborhood may already
+                // have copied its page start into the request.
+                if options.around.is_some_and(|n| n > 0) {
+                    switched.from = None;
+                }
+            } else if view.takes_message_range()
+                && let Some(place) = &page.document.footer.place
+            {
+                switched.from = Some(polylogue_model::message_reference(&place.to_string()));
+            }
+        }
+        Some(switched)
+    })
+}
+
 /// What a read reads, decided once from its target, view and delivery: a
 /// trace, a stored request or run, a session reading, the links tree of a
 /// session, or the rows of a selection.
@@ -1159,19 +1220,16 @@ fn reading_route(reader: &Reader<'_>, request: &ReadRequest) -> Result<Route, Er
     {
         return Ok(Route::Rows);
     }
-    if matches!(view, View::Overview | View::Live) {
-        return Ok(Route::Rows);
-    }
-    let Some(scope) = session::scope(reader, &request.target)? else {
-        return Ok(Route::Rows);
-    };
-    Ok(match view {
-        View::Transcript | View::Dialogue | View::Context | View::Raw | View::Changes => {
+    if (view.takes_message_range() || view == View::Tree)
+        && let Some(scope) = session::scope(reader, &request.target)?
+    {
+        return Ok(if view == View::Tree {
+            Route::Links(scope)
+        } else {
             Route::Session(scope)
-        }
-        View::Tree => Route::Links(scope),
-        View::Overview | View::Live | View::Trace => Route::Rows,
-    })
+        });
+    }
+    Ok(Route::Rows)
 }
 
 /// One page and its completed physical-session progress, from the same

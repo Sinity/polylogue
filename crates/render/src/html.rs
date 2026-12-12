@@ -198,22 +198,28 @@ pub fn reference_url(reference: &str) -> Option<String> {
         Reference::Document(id) => format!("/d/{}", encode_url_component(&id.to_string())),
         Reference::Message(id) => format!("/m/{}", encode_url_component(&id.to_string())),
         Reference::Annotation(_) => format!("/a/{}", encode_url_component(reference)),
-        Reference::MessageRange { .. }
-        | Reference::Block { .. }
-        | Reference::ToolCall(..)
-        | Reference::Event(_)
-        | Reference::Run(_)
-        | Reference::Request(_)
-        | Reference::Query { .. }
-        | Reference::Delivery(_) => format!(
-            "/rows?selection={}&steps=read",
-            encode_url_component(reference)
-        ),
         // A saved result is its rows: it lists, and has no reading of its own.
         result @ Reference::Result { .. } => {
             format!(
                 "/search?q={}",
                 encode_url_component(&result.selection_text())
+            )
+        }
+        item if item.is_message_item()
+            || matches!(
+                item,
+                Reference::MessageRange { .. }
+                    | Reference::Event(_)
+                    | Reference::Run(_)
+                    | Reference::Request(_)
+                    | Reference::Query { .. }
+                    | Reference::Page(_)
+                    | Reference::Delivery(_)
+            ) =>
+        {
+            format!(
+                "/rows?selection={}&steps=read",
+                encode_url_component(reference)
             )
         }
         _ => return None,

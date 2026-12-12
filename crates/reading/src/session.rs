@@ -107,15 +107,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
                 selected: None,
             })
         }
-        Reference::Block { .. } | Reference::ToolCall(..) | Reference::Span { .. } => {
-            if let Reference::Span { container, .. } = &reference
-                && !matches!(
-                    container.as_ref(),
-                    Reference::Message(_) | Reference::Block { .. } | Reference::ToolCall(..)
-                )
-            {
-                return Ok(None);
-            }
+        reference if reference.is_message_item() => {
             let source = reader
                 .reading_item(&reference)?
                 .ok_or_else(|| Error::not_found(format!("no item {reference}")))?;

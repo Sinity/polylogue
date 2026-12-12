@@ -67,6 +67,11 @@ stored_names! {
     }
 }
 impl View {
+    /// These views walk the selected session entries in order.
+    pub const fn takes_message_range(self) -> bool {
+        !self.block_kinds().is_empty()
+    }
+
     /// The metadata filter and layout consult this same rule.
     pub const fn block_kinds(self) -> &'static [BlockKind] {
         use BlockKind::*;
@@ -410,6 +415,15 @@ impl ReadOptions {
     /// Start a new view with the options it can display.
     pub fn set_view(&mut self, view: View) -> Result<(), ReadError> {
         self.view = view;
+        if !view.takes_message_range() {
+            self.from = None;
+            self.until = None;
+            self.first = None;
+            self.last = None;
+            self.around = None;
+        } else if view == View::Context {
+            self.around = None;
+        }
         loop {
             match self.validate() {
                 Ok(()) => return Ok(()),
@@ -465,20 +479,12 @@ impl ReadOptions {
             ),
             (self.turns() && !prose, "turns", "transcript, context"),
             (
-                self.inherited()
-                    && matches!(
-                        self.view,
-                        View::Overview | View::Tree | View::Live | View::Trace
-                    ),
+                self.inherited() && !self.view.takes_message_range(),
                 "inherited",
                 "transcript, dialogue, context, changes, raw",
             ),
             (
-                self.branches()
-                    && matches!(
-                        self.view,
-                        View::Overview | View::Tree | View::Live | View::Trace
-                    ),
+                self.branches() && !self.view.takes_message_range(),
                 "branches",
                 "transcript, dialogue, context, changes, raw",
             ),
@@ -488,11 +494,7 @@ impl ReadOptions {
                 "transcript, dialogue, changes, raw",
             ),
             (
-                self.context_meter()
-                    && matches!(
-                        self.view,
-                        View::Overview | View::Tree | View::Live | View::Trace
-                    ),
+                self.context_meter() && !self.view.takes_message_range(),
                 "context_meter",
                 "transcript, dialogue, context, changes, raw",
             ),

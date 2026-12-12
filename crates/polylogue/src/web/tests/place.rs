@@ -7,7 +7,7 @@ use super::*;
 fn link(html: &str, label: &str) -> Option<String> {
     let end = html.find(&format!("\">{label}</a>"))?;
     let (_, path) = html[..end].rsplit_once("href=\"")?;
-    Some(path.replace("&amp;", "&"))
+    Some(path.split('"').next()?.replace("&amp;", "&"))
 }
 
 /// The rows of a listing: a table's, or the hits of rows found by their text.
@@ -139,7 +139,8 @@ fn a_hit_opens_at_its_message_with_the_messages_around_it() {
         .unwrap();
     source
         .write_all(
-            polylogue_testkit::claude_assistant("a1", "s1", "a later synthetic reply").as_bytes(),
+            polylogue_testkit::claude_assistant("a1", "s1", &"a later synthetic reply. ".repeat(8))
+                .as_bytes(),
         )
         .unwrap();
     r.w.wait_for(|data| data["store"]["messages"] == 2);
@@ -162,6 +163,32 @@ fn a_hit_opens_at_its_message_with_the_messages_around_it() {
 
         let explicit = page(&r, "/m/claude-code%3Au1?view=context&around=3").await;
         assert!(explicit.contains("a later synthetic reply"), "{explicit}");
+
+        // Navigate to a page whose first entry follows the selected message.
+        let mut current = read_page(
+            &r,
+            "message:claude-code:u1",
+            &[("around", "3"), ("budget", "8")],
+        ).await;
+        let later = loop {
+            let next = current.document.footer.next.expect("a later reply");
+            current = follow_read(&r, &next).await;
+            if current.document.footer.place.as_ref().is_some_and(|id| id.to_string() == "claude-code:a1") {
+                break polylogue_render::ready::reader_url(
+                    crate::commands::declarations(), &next.request,
+                ).unwrap();
+            }
+        };
+        let continued = page(&r, &later).await;
+        let context = link(&continued, "context").unwrap();
+        let request = linked_request(&context);
+        let step = &request.arguments["steps"][0];
+        assert_eq!(step["view"], "context");
+        for field in ["from", "around", "cursor"] {
+            assert!(step.get(field).is_none(), "{request:?}");
+        }
+        let shown = page(&r, &context).await;
+        assert!(shown.contains(r#"aria-current="page">context"#), "{shown}");
     });
 }
 
@@ -577,5 +604,87 @@ fn alternate_views_use_the_named_place_even_when_the_payload_cites_another_messa
             .1
             .request;
         assert!(overview.arguments["steps"][0].get("from").is_none());
+    });
+}
+
+#[test]
+fn stale_listing_restarts_the_accepted_request_from_the_first_row() {
+    let r = reader_with(2);
+    rt().block_on(async {
+        let path = "/rows?selection=messages&fields=id&page_size=1&why=true&deadline=null&budget_tokens=0&request_id=listing";
+        let first = page(&r, path).await;
+        let next = link(&first, "Next").unwrap();
+        assert_eq!(range(&first), "Rows 1–1");
+        // The cursor is authentic but names a previous index generation.
+        let conn = rusqlite::Connection::open(r.w.daemon.archive.index_db()).unwrap();
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key='index_instance'",
+            [uuid::Uuid::now_v7().to_string()],
+        ).unwrap();
+        let (status, _, failed) = send_html(&r, &next).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+        assert!(failed.contains("stale_cursor"), "{failed}");
+        let retry = link(&failed, "this request").expect("restart the listing");
+        let request = linked_request(&retry);
+        assert_ne!(request.request_id, "listing");
+        assert!(request.cursor.is_none());
+        assert_eq!(request.arguments, serde_json::json!({
+            "selection":"messages", "fields":["id"], "page_size":1, "why":true
+        }));
+        assert_eq!(request.deadline, command_surface::Deadline::None);
+        assert_eq!(request.budget_tokens, command_surface::TokenBudget::Tokens(0));
+        let restarted = page(&r, &retry).await;
+        assert_eq!(rows(&restarted), rows(&first));
+        assert_eq!(range(&restarted), "Rows 1–1");
+        assert_eq!(range(&page(&r, &link(&restarted, "Next").unwrap()).await), "Rows 2–2");
+    });
+}
+
+#[test]
+fn changed_page_restarts_the_read_without_its_expired_step_cursor() {
+    use serde_json::json;
+    let r = reader();
+    let write = |step| {
+        crate::test_answers::step(
+            test_daemon::Call::new("rows", json!({"selection":"page:triage","steps":[step]}))
+                .answer(&r.web.daemon),
+        );
+    };
+    write(json!({"verb":"note","as":"page","text":"Triage"}));
+    write(json!({"verb":"note","as":"heading","text":"Review the evidence. ".repeat(120)}));
+    r.w.wait_for_notice_checkpoint();
+    rt().block_on(async {
+        let url = polylogue_render::html::reference_url("page:triage").unwrap();
+        assert_eq!(url, "/rows?selection=page%3Atriage&steps=read");
+        let first = page(
+            &r,
+            &format!("{url}&budget=16&budget_tokens=500&deadline=null"),
+        )
+        .await;
+        let next = link(&first, "Next").unwrap();
+        let mut expected = linked_request(&next);
+        assert!(
+            expected.arguments["steps"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("cursor")
+                .is_some()
+        );
+        write(json!({"verb":"note","as":"heading","text":"New slot"}));
+        r.w.wait_for_notice_checkpoint();
+        let (status, _, failed) = send_html(&r, &next).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{failed}");
+        assert!(failed.contains("stale_cursor"), "{failed}");
+        let retry = link(&failed, "this request").expect("restart the Page");
+        let request = linked_request(&retry);
+        assert_ne!(request.request_id, expected.request_id);
+        expected.request_id.clone_from(&request.request_id);
+        assert_eq!(request, expected);
+        assert_eq!(request.arguments["steps"][0]["budget"], 16);
+        let restarted = page(&r, &retry).await;
+        let next = link(&restarted, "Next").unwrap();
+        assert!(link(&restarted, "Previous").is_none());
+        let continued = page(&r, &next).await;
+        assert!(link(&continued, "Previous").is_some(), "{continued}");
     });
 }

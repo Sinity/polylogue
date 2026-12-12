@@ -71,8 +71,33 @@ pub(crate) fn read(
 ) -> Result<StepDone, Failure> {
     check(&step)?;
     let mut request = crate::daemon::verbs::read::request_for(step, printed(reference))?;
-    let reader = call.reader()?;
     let context = call.context()?;
+    let deadline = context
+        .invocation()
+        .accepted_request()
+        .map_or(Default::default(), |r| r.deadline);
+    match render(&mut request, reference, call, &context, deadline) {
+        Err(mut failure) if failure.code() == Code::StaleCursor.as_str() => {
+            // Restart just this read. Earlier steps may have changed the Page.
+            let restart =
+                crate::daemon::verbs::read::ready_read(&request, None, &context, deadline)?;
+            failure.error = failure
+                .error
+                .with_suggestion(command_surface::Suggestion::Request(restart.request));
+            Err(failure)
+        }
+        result => result,
+    }
+}
+
+fn render(
+    request: &mut polylogue_reading::ReadRequest,
+    reference: &RevisionReference,
+    call: &Call<'_>,
+    context: &Context,
+    deadline: command_surface::Deadline,
+) -> Result<StepDone, Failure> {
+    let reader = call.reader()?;
     let page = reader.page(reference)?.ok_or_else(|| {
         Failure::not_found(format!(
             "no page {0}; make it with `polylogue {0} note 'TITLE' --as page`",
@@ -246,10 +271,6 @@ pub(crate) fn read(
             break;
         }
     }
-    let deadline = context
-        .invocation()
-        .accepted_request()
-        .map_or(Default::default(), |r| r.deadline);
     let continue_at = |place: &ItemPlace, direction| {
         let cursor = PagePlace {
             input: input.clone(),
@@ -259,9 +280,9 @@ pub(crate) fn read(
             at,
         };
         crate::daemon::verbs::read::ready_read(
-            &request,
+            request,
             Some(seal.seal(CURSOR_DOMAIN, &cursor)),
-            &context,
+            context,
             deadline,
         )
         .map_err(|error| PageError::Serialization(error.to_string()))

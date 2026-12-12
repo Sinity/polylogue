@@ -172,21 +172,25 @@ fn assert_copy_command(html: &str, command: &str) {
 }
 
 fn code_contents(html: &str, id: &str) -> String {
-    html.split_once(&format!("<code id=\"{id}\">"))
+    let text = html
+        .split_once(&format!("<code id=\"{id}\">"))
         .expect("code block")
         .1
         .split_once("</code>")
         .unwrap()
-        .0
-        .replace("&quot;", "\"")
+        .0;
+    unescape(text)
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
 }
 
-fn assert_read_command(html: &str, selection: &str) {
-    let command = code_contents(html, "page-command");
+fn command_request(command: &str) -> RunnableRequest {
     let shell = std::process::Command::new("sh")
         .args(["-c", &format!("printf '%s\\0' {command}")])
         .output()
@@ -201,7 +205,11 @@ fn assert_read_command(html: &str, selection: &str) {
         .collect::<Vec<_>>();
     assert_eq!(words[0], "polylogue");
     let parsed = crate::cli::line::parse(&words[1..], false).unwrap();
-    let request = crate::cli::run_line::request(&parsed).unwrap();
+    crate::cli::run_line::request(&parsed).unwrap()
+}
+
+fn assert_read_command(html: &str, selection: &str) {
+    let request = command_request(&code_contents(html, "page-command"));
     assert_eq!(request.operation, "rows");
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
     assert_eq!(
@@ -557,8 +565,23 @@ fn search_renders_the_cli_answer_with_session_links() {
             serde_json::json!({"selection":"parser", "why":true,"fields":["+messages"]})
         );
         let req = authed(get(&href)).body(Body::empty()).unwrap();
-        let (_, _, explained) = send(&r, req).await;
-        assert_copy_command(&explained, "polylogue --fields '+messages' --why -- parser");
+        let (status, _, explained) = send(&r, req).await;
+        assert_eq!(status, StatusCode::OK, "{explained}");
+        assert_eq!(
+            command_request(&code_contents(&explained, "page-command")),
+            why
+        );
+        let tool = code_contents(&explained, "page-tool-call");
+        let (tool, arguments) = tool.split_once(' ').unwrap();
+        let arguments: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(arguments["request_id"], why.request_id);
+        assert_eq!(
+            crate::commands::declarations()
+                .parse_mcp_call(tool, arguments)
+                .unwrap()
+                .arguments,
+            why.arguments
+        );
         assert!(!explained.contains("Explain these rows"), "{explained}");
         // A query error shows its message with the failure status.
         let req = authed(get("/search?q=repo%3A%28"))
@@ -893,9 +916,32 @@ fn day_page_equals_month_day_query() {
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         let link = format!("/s/{}", web_shell::encode_url_component(&id));
-        let queries = crate::web::pages::day_queries(date.parse().unwrap());
-        for query in [&queries[0], &queries[3]] {
-            let listed = rows(query.clone());
+        assert_eq!(date, "2026-03-01");
+        let queries = [
+            "sessions where since:2026-03-01 until:2026-03-01",
+            "sessions where since:2026-03-01 until:2026-03-01 | measure usage",
+            "messages where since:2026-03-01 until:2026-03-31 active:* | group by day(at) | count",
+            "sessions where month_day:03-01",
+        ];
+        let commands = html_elements(&html, r#"<p class="meta"><code>"#, "</p>");
+        assert_eq!(commands.len(), queries.len(), "{html}");
+        for (element, query) in commands.iter().zip(queries) {
+            let command = element
+                .split_once("<code>")
+                .unwrap()
+                .1
+                .split_once("</code>")
+                .unwrap()
+                .0;
+            let command = unescape(command);
+            let request = command_request(&command);
+            uuid::Uuid::parse_str(&request.request_id).unwrap();
+            assert!(command.contains(&format!("--request-id {}", request.request_id)));
+            assert_eq!(request.operation, "rows");
+            assert_eq!(request.arguments, serde_json::json!({"selection": query}));
+        }
+        for query in [queries[0], queries[3]] {
+            let listed = rows(query.into());
             assert!(
                 listed["rows"]
                     .as_array()
@@ -904,16 +950,9 @@ fn day_page_equals_month_day_query() {
                     .any(|row| row["id"] == id.as_str()),
                 "{query}: {listed}"
             );
-            assert!(
-                html.contains(&polylogue_render::html::escape(&format!(
-                    "polylogue -- {}",
-                    polylogue_render::shell_quote(query)
-                ))),
-                "{html}"
-            );
         }
         assert!(html.matches(&link).count() >= 2, "{html}");
-        let usage = rows(queries[1].clone());
+        let usage = rows(queries[1].into());
         assert!(
             html.contains(&polylogue_render::html::escape(
                 &polylogue_render::measures::usage(&usage["data"])

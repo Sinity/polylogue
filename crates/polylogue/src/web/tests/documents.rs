@@ -145,28 +145,60 @@ fn links_follow_references_in_unit_and_grouped_rows() {
             html_elements(&messages, "<td>", "</td>")[0],
             "<td><a href=\"/m/claude-code%3Au1\">claude-code:u1</a></td>"
         );
-        for (query, linked) in [
-            ("annotations | fields key", false),
-            ("sessions | fields text(id) as id", false),
-            ("sessions | group by id", true),
-            ("sessions | agg min(id)", true),
-            ("result:web-kept-group-1", true),
+        // The projected text is identical in both listings. Only the row
+        // action names the source object, independently of that text.
+        for (query, reference, href) in [
+            (
+                "annotations | fields key",
+                "annotation:claude-code:s1@claude-code:s1",
+                "/a/annotation%3Aclaude-code%3As1%40claude-code%3As1",
+            ),
+            (
+                "sessions | fields text(id) as id",
+                "session:claude-code:s1",
+                "/s/claude-code%3As1",
+            ),
         ] {
             let path = format!("/search?q={}", web_shell::encode_url_component(query));
-            let (status, _, page) = send(&r, authed(get(&path)).body(Body::empty()).unwrap()).await;
+            let (status, _, page) = send_html(&r, &path).await;
             assert_eq!(status, StatusCode::OK, "{page}");
             assert_eq!(page.matches("role=\"alert\"").count(), 0, "{query}: {page}");
-            let cells = html_elements(&page, "<td>", "</td>");
-            if linked {
-                assert_eq!(session_hrefs(&page), ["/s/claude-code%3As1"], "{query}");
-                assert_eq!(
-                    cells[0], "<td><a href=\"/s/claude-code%3As1\">claude-code:s1</a></td>",
-                    "{query}"
-                );
-            } else {
-                assert_eq!(session_hrefs(&page), Vec::<&str>::new(), "{query}");
-                assert_eq!(cells, ["<td>claude-code:s1</td>"], "{query}");
-            }
+            let rows = html_elements(&page, "<tr class=\"hit\"", "</tr>");
+            assert_eq!(rows.len(), 1, "{query}: {page}");
+            assert!(
+                rows[0].contains(&format!(r#"data-row data-reference="{reference}""#)),
+                "{query}: {page}"
+            );
+            let cell = format!(
+                r#"<td><a data-open href="{href}" title="{reference}">Open</a> claude-code:s1</td>"#
+            );
+            assert_eq!(
+                html_elements(rows[0], "<td>", "</td>"),
+                [cell.as_str()],
+                "{query}"
+            );
+            let (status, _, opened) = send_html(&r, href).await;
+            assert_eq!(status, StatusCode::OK, "{opened}");
+            assert_read_command(&opened, reference);
+        }
+        for query in [
+            "sessions | group by id",
+            "sessions | agg min(id)",
+            "result:web-kept-group-1",
+        ] {
+            let path = format!("/search?q={}", web_shell::encode_url_component(query));
+            let (status, _, page) = send_html(&r, &path).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page.matches("role=\"alert\"").count(), 0, "{query}: {page}");
+            let rows = html_elements(&page, "<tr class=\"hit\"", "</tr>");
+            assert_eq!(rows.len(), 1, "{query}: {page}");
+            assert!(!rows[0].contains("data-row"), "{query}: {page}");
+            assert_eq!(session_hrefs(rows[0]), ["/s/claude-code%3As1"], "{query}");
+            assert_eq!(
+                html_elements(rows[0], "<td>", "</td>")[0],
+                r#"<td><a href="/s/claude-code%3As1">claude-code:s1</a></td>"#,
+                "{query}"
+            );
         }
     });
 }

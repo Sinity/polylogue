@@ -126,3 +126,60 @@ fn search_shows_a_measure_as_the_report_the_command_line_prints() {
         assert!(!body.contains("Use copy as CLI"), "{body}");
     });
 }
+
+#[test]
+fn reader_offers_raw_runs_and_traces_only_for_original_message_content() {
+    let r = reader();
+    rt().block_on(async {
+        let listing = crate::test_answers::listing(
+            test_daemon::Call::new("rows", serde_json::json!({"selection":"sessions"}))
+                .by_operator()
+                .answer(&r.web.daemon),
+        );
+        let run = listing.value().unwrap()["resolved"]["run"]
+            .as_str()
+            .unwrap();
+        let card = ok(&r, &read_url(run, &[])).await;
+        let raw = link(&card, "raw");
+        let request = linked_request(&raw);
+        assert_eq!(request.arguments["selection"], run);
+        assert_eq!(request.arguments["steps"][0]["view"], "raw");
+        let shown = ok(&r, &raw).await;
+        assert!(shown.contains(r#"aria-current="page">raw"#), "{shown}");
+
+        let span = "span:message:claude-code:u1#c=0-4";
+        let path = polylogue_render::html::reference_url(span).unwrap();
+        assert_eq!(
+            path,
+            "/rows?selection=span%3Amessage%3Aclaude-code%3Au1%23c%3D0-4&steps=read"
+        );
+        let body = ok(&r, &path).await;
+        let trace = link(&body, "trace");
+        let request = linked_request(&trace);
+        assert_eq!(request.arguments["selection"], span);
+        assert_eq!(request.arguments["steps"][0]["view"], "trace");
+        let shown = ok(&r, &trace).await;
+        assert!(shown.contains(r#"aria-current="page">trace"#), "{shown}");
+        assert!(
+            polylogue_render::html::reference_url("span:document:claude-ai:doc#c=0-4").is_none()
+        );
+
+        let named = "/m/claude-code:u1?alternate=translation%3Apl";
+        let body = ok(&r, named).await;
+        assert!(!body.contains(">trace</a>"), "{body}");
+        let dialogue = link(&body, "dialogue");
+        assert_eq!(
+            linked_request(&dialogue).arguments["steps"][0]["alternate"],
+            "translation:pl"
+        );
+        ok(&r, &dialogue).await;
+        let (status, _, refused) = send_html(&r, &format!("{named}&view=trace")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(
+            refused.contains("trace shows original source evidence; alternates are unsupported"),
+            "{refused}"
+        );
+        let original = ok(&r, "/m/claude-code:u1?alternate=none").await;
+        ok(&r, &link(&original, "trace")).await;
+    });
+}
