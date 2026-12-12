@@ -25,7 +25,7 @@ use polylogue_store::read::PendingChain;
 use polylogue_store::staging::{PreparedBatch, PreparedBytes};
 use polylogue_store::timing::{TimedStage, add, time};
 use polylogue_store::writer::{Committed, Replacement, Waits, WriterSender};
-use polylogue_store::{Batch, Change, InFlight, InputKey, NewBlob, ParsePart};
+use polylogue_store::{Batch, Change, InFlight, InputKey, ParsePart};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -416,9 +416,27 @@ enum Write {
 /// Rows parsed and not yet handed over.
 #[derive(Default)]
 struct Rows {
-    blobs: Vec<NewBlob>,
     files: Vec<PreparedBytes>,
     parts: Vec<ParsePart>,
+}
+
+impl Rows {
+    fn prepare_attachments(
+        &mut self,
+        context: &Context,
+        output: &mut polylogue_model::Output,
+    ) -> Result<(), Ended> {
+        for blob in std::mem::take(&mut output.blobs) {
+            let file = time(TimedStage::Store, || {
+                context.archive.prepare_bytes(blob.bytes.as_slice())
+            })?;
+            if file.hash() != blob.hash || file.len() != blob.size {
+                return Err(EngineError::Chain(ChainFailure::bytes_differ()).into());
+            }
+            self.files.push(file);
+        }
+        Ok(())
+    }
 }
 
 impl Write {
@@ -432,13 +450,9 @@ impl Write {
                     time(TimedStage::Store, || part.prepare());
                 }
                 let mut batch = batch(chain);
-                batch.blobs = rows.blobs;
                 batch.parse = rows.parts;
                 batch.release = charge;
-                let group = vec![PreparedBatch {
-                    batch,
-                    files: rows.files,
-                }];
+                let group = vec![PreparedBatch::new(batch, rows.files)];
                 *last = Some(if chain.export {
                     // An export's next delivery goes on from this one's
                     // commit.
@@ -450,18 +464,9 @@ impl Write {
                 });
             }
             Self::Reparse { staged, .. } => {
-                if !rows.blobs.is_empty() {
-                    // Decoded payloads are files. The re-parse keeps their
-                    // descriptors, a few hundred bytes each, until its
-                    // transaction; they are not counted with the bytes in
-                    // flight, which a task holds only while it runs.
-                    let mut batch = batch(chain);
-                    batch.blobs = rows.blobs;
-                    staged.decoded(PreparedBatch {
-                        batch,
-                        files: rows.files,
-                    });
-                }
+                // These are independent attachments. Only the replacement
+                // itself needs a chain check and an index transaction.
+                staged.decoded(rows.files);
                 for part in rows.parts {
                     time(TimedStage::Store, || staged.part(part))?;
                 }
@@ -981,14 +986,7 @@ impl Export {
         let scan = self.scan.as_mut().expect("scanned above");
         let whole = matches!(write, Write::Reparse { .. });
         while let Some(mut item) = scan.next(parser)? {
-            for blob in std::mem::take(&mut item.output.blobs) {
-                let (new, file) = context.archive.prepare_blob(&blob.bytes)?;
-                if new.hash != blob.hash || new.size != blob.size {
-                    return Err(EngineError::Chain(ChainFailure::bytes_differ()).into());
-                }
-                self.rows.files.extend(file);
-                self.rows.blobs.push(new);
-            }
+            self.rows.prepare_attachments(context, &mut item.output)?;
             let done = item.done;
             self.covered += item.source_bytes();
             self.stage.add(item.source_bytes());
@@ -1113,16 +1111,7 @@ fn read_part(
         if step.consumed == step.start && !range.at_end {
             continue;
         }
-        for blob in std::mem::take(&mut step.output.blobs) {
-            let (new, file) = time(TimedStage::Store, || {
-                context.archive.prepare_blob(&blob.bytes)
-            })?;
-            if new.hash != blob.hash || new.size != blob.size {
-                return Err(EngineError::Chain(ChainFailure::bytes_differ()).into());
-            }
-            out.files.extend(file);
-            out.blobs.push(new);
-        }
+        out.prepare_attachments(context, &mut step.output)?;
         parsed_to = range.from + step.consumed;
         // Names that belong to the chain are settled from its rows; a
         // record restating whole conversations starts from none.
@@ -1237,13 +1226,7 @@ fn record_failure(
     let mut part = failed(chain.version.clone(), at, failure);
     part.prepare();
     batch.parse = vec![part];
-    writer.enqueue_group(
-        vec![PreparedBatch {
-            batch,
-            files: Vec::new(),
-        }],
-        waits,
-    )
+    writer.enqueue_group(vec![PreparedBatch::new(batch, Vec::new())], waits)
 }
 
 /// Records `failure` as the state of a chain that is parsed again, in

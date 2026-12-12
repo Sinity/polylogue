@@ -48,8 +48,7 @@ fn writer_never_decodes_staged_input() {
     let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
     let bytes = b"source bytes the writer stores without decoding them\n";
-    let (new_blob, file) = archive.prepare_blob(bytes).unwrap();
-    let mut file = file.expect("a new blob has a staged file");
+    let mut file = archive.prepare_bytes(bytes.as_slice()).unwrap();
     let undecodable = vec![0xa5u8; usize::try_from(file.descriptor.stored_len).unwrap()];
     file.replace_encoding(&undecodable);
     file.descriptor.encoded_hash = hashed_blobs::Hash::of(&undecodable);
@@ -72,7 +71,7 @@ fn writer_never_decodes_staged_input() {
             database: None,
         }),
         continues: false,
-        new_blob: Some(new_blob),
+        new_blob: None,
         blobs: Vec::new(),
         length: bytes.len() as u64,
         parse: Vec::new(),
@@ -80,10 +79,7 @@ fn writer_never_decodes_staged_input() {
         release: Default::default(),
     };
     let results = writer
-        .store_group(vec![PreparedBatch {
-            batch,
-            files: vec![file],
-        }])
+        .store_group(vec![PreparedBatch::new(batch, vec![file])])
         .unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(

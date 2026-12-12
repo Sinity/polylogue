@@ -287,10 +287,7 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
     let first = commit_hooks(&w, first);
     for result in w
         .writer
-        .store_group(vec![PreparedBatch {
-            batch: first,
-            files: Vec::new(),
-        }])
+        .store_group(vec![PreparedBatch::new(first, Vec::new())])
         .unwrap()
     {
         result.unwrap();
@@ -310,10 +307,7 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
         next.parse[0].output.events[0].event.range = Some((from, from + 1));
         for result in w
             .writer
-            .store_group(vec![PreparedBatch {
-                batch: next,
-                files: Vec::new(),
-            }])
+            .store_group(vec![PreparedBatch::new(next, Vec::new())])
             .unwrap()
         {
             result.unwrap();
@@ -424,10 +418,7 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
 fn foreground_rows(w: &TestArchive, input: Batch) {
     for result in w
         .writer
-        .store_group(vec![PreparedBatch {
-            batch: input,
-            files: Vec::new(),
-        }])
+        .store_group(vec![PreparedBatch::new(input, Vec::new())])
         .unwrap()
     {
         result.unwrap();

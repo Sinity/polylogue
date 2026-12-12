@@ -7,7 +7,7 @@ pub struct Replacement {
     file: Option<BufWriter<std::fs::File>>,
     path: tempfile::TempPath,
     first: bool,
-    pub(crate) decoded: Vec<crate::staging::PreparedBatch>,
+    pub(crate) decoded: Vec<crate::staging::PreparedBytes>,
     /// The chain this replacement ends into, for [`Self::end`].
     target: Option<Target>,
     /// What its parts say, noted as each is pushed: the writer checks a
@@ -135,8 +135,8 @@ impl Replacement {
         }
         Ok(())
     }
-    pub fn decoded(&mut self, batch: crate::staging::PreparedBatch) {
-        self.decoded.push(batch);
+    pub fn decoded(&mut self, files: Vec<crate::staging::PreparedBytes>) {
+        self.decoded.extend(files);
     }
 
     pub(super) fn weight(&self) -> usize {

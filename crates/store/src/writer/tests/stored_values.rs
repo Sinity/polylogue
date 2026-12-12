@@ -64,12 +64,8 @@ fn stored_batch(w: &TestArchive) -> crate::staging::PreparedBatch {
     step.counts = counts(2);
     step.parsed_upto = bytes.len() as u64;
     batch.length = bytes.len() as u64;
-    let (blob, file) = w.archive.prepare_blob(&bytes).unwrap();
-    batch.new_blob = Some(blob);
-    crate::staging::PreparedBatch {
-        batch,
-        files: file.into_iter().collect(),
-    }
+    let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+    crate::staging::PreparedBatch::new(batch, vec![file])
 }
 
 #[test]
@@ -147,7 +143,7 @@ fn event_id(conn: &rusqlite::Connection) -> String {
 #[test]
 fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
     let w = test_archive();
-    let mut batch = stored_batch(&w).batch;
+    let mut batch = stored_batch(&w).into_batch();
     let step = &mut batch.parse[0];
     let history = step.output.events[0].event.data.clone();
     step.prepare();
@@ -187,7 +183,7 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
 fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
     let w = test_archive();
     let mut batch = stored_batch(&w);
-    let far = &mut batch.batch.parse[0].output.messages[0]
+    let far = &mut batch.batch_mut().parse[0].output.messages[0]
         .attributes
         .stored_fields[0];
     far.start = 9_999_999;
@@ -222,7 +218,7 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
 fn session_events_read_while_the_record_holding_a_value_is_not_at_hand() {
     let w = test_archive();
     let mut batch = stored_batch(&w);
-    let far = &mut batch.batch.parse[0].output.events[0].stored_fields[0];
+    let far = &mut batch.batch_mut().parse[0].output.events[0].stored_fields[0];
     far.start = 9_999_999;
     far.end = 99_999_999;
     let data = serde_json::json!({ "replacement_history": crate::content::stored_marker(far) });

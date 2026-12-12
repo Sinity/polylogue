@@ -759,10 +759,10 @@ impl Build<'_> {
                     let results = self
                         .w
                         .writer
-                        .store_group(vec![crate::staging::PreparedBatch {
-                            batch: again.clone(),
-                            files: Vec::new(),
-                        }])
+                        .store_group(vec![crate::staging::PreparedBatch::new(
+                            again.clone(),
+                            Vec::new(),
+                        )])
                         .unwrap();
                     assert!(results.iter().all(Result::is_ok), "{results:?}");
                     self.parsed.insert(input, vec![again]);
@@ -841,10 +841,7 @@ impl Build<'_> {
             let group = again
                 .into_iter()
                 .rev()
-                .map(|batch| crate::staging::PreparedBatch {
-                    batch,
-                    files: Vec::new(),
-                })
+                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
                 .collect();
             let results = self.w.writer.store_group(group).unwrap();
             assert!(results.iter().all(Result::is_ok), "{results:?}");

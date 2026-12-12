@@ -2,7 +2,7 @@ use super::*;
 use crate::staging::{PreparedBatch, StoredInput};
 
 fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Result<StoredInput> {
-    let (new_blob, file) = archive.prepare_blob(bytes)?;
+    let file = archive.prepare_bytes(bytes)?;
     let batch = Batch {
         input: InputKey {
             id: input.into(),
@@ -22,7 +22,7 @@ fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Resu
             database: None,
         }),
         continues: false,
-        new_blob: Some(new_blob),
+        new_blob: None,
         blobs: Vec::new(),
         length: bytes.len() as u64,
         parse: Vec::new(),
@@ -30,10 +30,7 @@ fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Resu
         release: Default::default(),
     };
     writer
-        .store_group(vec![PreparedBatch {
-            batch,
-            files: file.into_iter().collect(),
-        }])?
+        .store_group(vec![PreparedBatch::new(batch, vec![file])])?
         .into_iter()
         .next()
         .expect("one batch")
@@ -47,16 +44,14 @@ fn group_commits_one_sync_and_one_blob_for_equal_bytes() {
     let writer = Writer::start(&archive).unwrap();
     let mut group = Vec::new();
     for input in ["first", "second", "third"] {
-        let (new_blob, file) = archive.prepare_blob(b"the exact source bytes\n").unwrap();
+        let file = archive
+            .prepare_bytes(b"the exact source bytes\n".as_slice())
+            .unwrap();
         let mut batch = batch(input, Route::Live, 0, vec![], &[]);
         batch.input.format = "test-bytes".into();
-        batch.length = new_blob.size;
-        batch.new_blob = Some(new_blob);
+        batch.length = file.len();
         batch.parse.clear();
-        group.push(PreparedBatch {
-            batch,
-            files: file.into_iter().collect(),
-        });
+        group.push(PreparedBatch::new(batch, vec![file]));
     }
     let results = writer.store_group(group).unwrap();
     assert!(results.iter().all(Result::is_ok));

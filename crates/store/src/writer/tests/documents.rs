@@ -138,10 +138,7 @@ fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
         .store_group(
             [replacement, empty]
                 .into_iter()
-                .map(|batch| crate::staging::PreparedBatch {
-                    batch,
-                    files: Vec::new(),
-                })
+                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
                 .collect(),
         )
         .unwrap();

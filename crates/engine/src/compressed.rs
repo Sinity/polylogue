@@ -401,7 +401,6 @@ impl RolloutCapture {
                 &mut collected,
             )?;
         }
-        let mut group = Vec::new();
         if let Some((container, container_length)) = original {
             observation.container = Some(polylogue_store::InContainer {
                 container,
@@ -459,7 +458,7 @@ impl RolloutCapture {
         } else {
             polylogue_store::source_read::RawStreamRole::ProviderBytes
         };
-        group.push(Capture::rollout_batch(
+        let item = Capture::rollout_batch(
             change,
             observation,
             prepared,
@@ -473,14 +472,18 @@ impl RolloutCapture {
                     end: length,
                 },
             ),
-        ));
+        );
+        let item = match previous {
+            Some(head) => item.with_expected_head(head.revision, head.chain, head.stored),
+            None => item.expect_missing(),
+        };
         let queued_at = std::time::Instant::now();
         // The writer of the index that serves now, taken where the bytes
         // are handed over: the comparison above can take minutes, and an
         // index selected meanwhile has another writer.
         let writer = serving.writer();
         polylogue_store::fault::check("capture.writer_taken", &path.to_string_lossy())?;
-        let reply = writer.enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
+        let reply = writer.enqueue_group(vec![item], polylogue_store::writer::Waits::Sender)?;
         Ok(Some((
             RolloutCaptureState {
                 added,
@@ -607,7 +610,6 @@ impl Capture {
     ) -> PreparedBatch {
         let input = file_state.stream().input.clone();
         let length = file_state.window().end;
-        let body_only = matches!(change, Change::Unchanged | Change::Observed { .. });
         let source_read = bytes.as_ref().map(|bytes| {
             context.finish_observed(
                 polylogue_store::source_read::RawRange {
@@ -620,19 +622,8 @@ impl Capture {
         });
         let mut batch = crate::capture::batch(input, change, length);
         batch.observation = Some(observation);
-        let blob = bytes
-            .as_ref()
-            .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len()));
-        if body_only {
-            batch.blobs = blob.into_iter().collect();
-        } else {
-            batch.new_blob = blob;
-        }
         batch.capture_read = source_read;
-        PreparedBatch {
-            batch,
-            files: bytes.into_iter().collect(),
-        }
+        PreparedBatch::new(batch, bytes.into_iter().collect())
     }
 }
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! The capture thread's commits: groups that arrive while the index writer
+//! The inputs writer's commits: groups that arrive while the index writer
 //! has not taken in the groups stored before them share one segment sync
 //! and one `inputs.db` commit.
 use super::*;
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 fn group(w: &TestArchive, input: &str) -> Vec<PreparedBatch> {
-    let mut batch = batch(
+    let batch = batch(
         input,
         Route::Live,
         0,
@@ -16,12 +16,8 @@ fn group(w: &TestArchive, input: &str) -> Vec<PreparedBatch> {
         &[input],
     );
     let bytes: Vec<u8> = input.bytes().cycle().take(100).collect();
-    let (blob, file) = w.archive.prepare_blob(&bytes).unwrap();
-    batch.new_blob = Some(blob);
-    vec![PreparedBatch {
-        batch,
-        files: file.into_iter().collect(),
-    }]
+    let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+    vec![PreparedBatch::new(batch, vec![file])]
 }
 
 /// The `inputs.db` commit that stored each input's first revision.

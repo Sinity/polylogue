@@ -4,8 +4,8 @@ use crate::{CaptureTimes, EngineError, read};
 use polylogue_sources::{OriginSpec, Parse};
 use polylogue_store::blobs::Blobs;
 use polylogue_store::source_read::{RawRange, RawStreamRole};
-use polylogue_store::staging::PreparedBatch;
-use polylogue_store::{Archive, Change, FileFacts, InputKey, NewBlob, Observation};
+use polylogue_store::staging::PreparedBody;
+use polylogue_store::{Archive, Change, FileFacts, InputKey, Observation};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +20,8 @@ pub(crate) struct FileCapture {
     pub observation: Observation,
     pub stored: u64,
     pub chain: Option<i64>,
+    /// The point compared before reading, even when a rewrite starts at zero.
+    pub expected_head: Option<polylogue_store::read::RevisionPoint>,
     pub frozen: Option<read::FrozenFile>,
     pub chunk: u64,
     pub framing: Framing,
@@ -59,7 +61,6 @@ pub(crate) struct CapturedFile {
 }
 
 struct CaptureWrite {
-    through: u64,
     queued: std::time::Instant,
     reply: Answer,
 }
@@ -84,7 +85,15 @@ impl CaptureWrite {
             .ok_or_else(|| EngineError::internal("capture answered without its stored input"))??;
         times.write_ack_seconds += self.queued.elapsed().as_secs_f64();
         *stored += committed.stored.bytes_written;
-        file.stored = self.through;
+        file.stored = committed.stored.length;
+        file.expected_head = Some(polylogue_store::read::RevisionPoint {
+            number: committed
+                .stored
+                .revision
+                .ok_or_else(|| EngineError::internal("file admission did not name a revision"))?,
+            chain: committed.stored.chain,
+            length: committed.stored.length,
+        });
         file.chain = Some(committed.stored.chain);
         Ok(())
     }
@@ -283,7 +292,7 @@ impl FileCapture {
             if first {
                 batch.observation = Some(self.observation.clone());
             }
-            let (blob, files, record) = if matches!(self.framing, Framing::Export) {
+            let (body, record) = if matches!(self.framing, Framing::Export) {
                 let mut file = match &self.frozen {
                     Some(snapshot) => snapshot.open()?,
                     None => read::open_source(&self.path)?,
@@ -305,11 +314,10 @@ impl FileCapture {
                     .into());
                 }
                 *read += prepared.len();
-                let blob = NewBlob::whole(prepared.hash(), prepared.len());
                 let record = self
                     .context
                     .finish(RawRange { start: from, end }, prepared.hash());
-                (blob, vec![prepared], record)
+                (PreparedBody::from(prepared), record)
             } else {
                 let started = std::time::Instant::now();
                 let (bytes, observed) =
@@ -326,7 +334,7 @@ impl FileCapture {
                         &mut self.collected,
                     )?;
                 }
-                let (blob, files) = time(TimedStage::Store, || {
+                let body = time(TimedStage::Store, || {
                     if matches!(self.framing, Framing::Document)
                         && from == 0
                         && matches!(self.change, Change::First | Change::Rewritten)
@@ -334,27 +342,29 @@ impl FileCapture {
                         archive.prepare_chunked(bytes.as_slice())
                     } else {
                         archive
-                            .prepare_blob(&bytes)
-                            .map(|(blob, file)| (blob, file.into_iter().collect()))
+                            .prepare_bytes(bytes.as_slice())
+                            .map(PreparedBody::from)
                     }
                 })?;
-                let mut record = self.context.finish_file(
+                let record = self.context.finish_file(
                     RawRange { start: from, end },
-                    blob.hash,
+                    body.hash(),
                     self.input.clone(),
                     observed,
                     RawStreamRole::ProviderBytes,
                     RawRange { start, end: total },
                 );
-                record.chunks = blob.chunks.clone();
-                (blob, files, record)
+                (body, record)
             };
-            batch.new_blob = Some(blob);
             batch.capture_read = Some(record);
             if end == total {
                 batch.release = crate::pool::hold(hand, end - from);
             }
-            let group = vec![PreparedBatch { batch, files }];
+            let item = body.place(batch);
+            let group = vec![match self.expected_head {
+                Some(head) => item.with_expected_head(head.number, head.chain, head.length),
+                None => item.expect_missing(),
+            }];
             let queued = std::time::Instant::now();
             // The writer of the index that serves now, not of the one
             // that served when the file was compared.
@@ -373,11 +383,7 @@ impl FileCapture {
                     },
                 )?
             };
-            let pending = CaptureWrite {
-                through: end,
-                queued,
-                reply,
-            };
+            let pending = CaptureWrite { queued, reply };
             if end == total {
                 return Ok(Some(pending));
             }

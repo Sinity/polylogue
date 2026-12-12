@@ -24,7 +24,7 @@ fn unbound(input: &str, from: u64, events: Vec<Event>, prepared: bool) -> Batch 
     b
 }
 
-fn send(archive: &Archive, writer: &Writer, mut b: Batch) {
+fn send(archive: &Archive, writer: &Writer, b: Batch) {
     let files = if matches!(b.change, Change::Reparse { .. }) {
         Vec::new()
     } else {
@@ -34,12 +34,10 @@ fn send(archive: &Archive, writer: &Writer, mut b: Batch) {
         } else {
             SOURCE_RECORD
         };
-        let (blob, file) = archive.prepare_blob(&body).unwrap();
-        b.new_blob = Some(blob);
-        file.into_iter().collect()
+        vec![archive.prepare_bytes(body.as_slice()).unwrap()]
     };
     let mut stored = writer
-        .store_group(vec![crate::staging::PreparedBatch { batch: b, files }])
+        .store_group(vec![crate::staging::PreparedBatch::new(b, files)])
         .unwrap();
     stored.pop().expect("one source parse").unwrap();
     assert!(writer.flush().unwrap().errors.is_empty());

@@ -54,7 +54,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
             b.observation = None;
             b
         };
-        let mut b = replacement();
+        let b = replacement();
         let mut files = Vec::new();
         let decoded = if matches!(mode, "existing_asset" | "new_asset") {
             let bytes: &[u8] = if mode == "existing_asset" {
@@ -62,10 +62,8 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
             } else {
                 b"decoded inline asset"
             };
-            let (blob, prepared) = w.archive.prepare_blob(bytes).unwrap();
-            b.blobs.push(blob.clone());
-            files.extend(prepared);
-            Some(blob)
+            files.push(w.archive.prepare_bytes(bytes).unwrap());
+            Some((polylogue_model::BlobHash::of(bytes), bytes.len()))
         } else {
             None
         };
@@ -94,7 +92,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     }
                 }
                 "staged" | "existing_asset" | "new_asset" => sender
-                    .store_group(vec![crate::staging::PreparedBatch { batch: b, files }])
+                    .store_group(vec![crate::staging::PreparedBatch::new(b, files)])
                     .unwrap()
                     .into_iter()
                     .all(|result| matches!(result, Err(StoreError::Stopped))),
@@ -129,17 +127,17 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
         crate::fault::clear();
         let reads = ReadPool::open(&w.archive.reopened()).unwrap();
         let r = reads.reader().unwrap();
-        if let Some(blob) = decoded {
+        if let Some((hash, size)) = decoded {
             assert_eq!(
                 r.conn()
                     .unwrap()
                     .query_row(
                         "SELECT length FROM inputs.blob WHERE hash=?1",
-                        [blob.hash.0.as_slice()],
+                        [hash.0.as_slice()],
                         |row| row.get::<_, i64>(0),
                     )
                     .unwrap(),
-                i64::try_from(blob.size).unwrap()
+                i64::try_from(size).unwrap()
             );
         }
         assert_eq!(
@@ -297,14 +295,8 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
             let clean = if staged {
                 let results = sender
                     .store_group(vec![
-                        crate::staging::PreparedBatch {
-                            batch: normal,
-                            files: Vec::new(),
-                        },
-                        crate::staging::PreparedBatch {
-                            batch: diagnosis,
-                            files: Vec::new(),
-                        },
+                        crate::staging::PreparedBatch::new(normal, Vec::new()),
+                        crate::staging::PreparedBatch::new(diagnosis, Vec::new()),
                     ])
                     .unwrap();
                 matches!(results.first(), Some(Err(StoreError::Stopped)))

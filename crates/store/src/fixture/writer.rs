@@ -616,25 +616,21 @@ impl WriterArchive {
                 );
             }
             let records = batch.parse[0].counts.records;
-            let (blob, file) = source_bytes
+            let file = source_bytes
                 .entry(records)
                 .or_insert_with(|| {
                     let count = usize::try_from(records).expect("synthetic record count");
                     let mut bytes = vec![b'r'; count];
                     bytes.push(b'\n');
                     self.archive
-                        .prepare_blob(&bytes)
+                        .prepare_bytes(bytes.as_slice())
                         .expect("prepare source bytes")
                 })
                 .clone();
             let parse = std::mem::take(&mut batch.parse);
-            let mut raw = batch.clone();
+            let raw = batch.clone();
             batch.parse = parse;
-            raw.new_blob = Some(blob);
-            stores.push(crate::staging::PreparedBatch {
-                batch: raw,
-                files: file.into_iter().collect(),
-            });
+            stores.push(crate::staging::PreparedBatch::new(raw, vec![file]));
             parses.push(batch);
         }
         let stored = self
@@ -1004,17 +1000,17 @@ impl WriterArchive {
                 };
                 // A step of no new bytes (a file gone, seen again, or empty)
                 // has no blob.
-                let (new_blob, files) = if step.bytes.is_empty() {
-                    (None, vec![])
+                let files = if step.bytes.is_empty() {
+                    Vec::new()
                 } else {
-                    let (blob, file) = self
-                        .archive
-                        .prepare_blob(step.bytes)
-                        .expect("prepare source bytes");
-                    (Some(blob), file.into_iter().collect())
+                    vec![
+                        self.archive
+                            .prepare_bytes(step.bytes)
+                            .expect("prepare source bytes"),
+                    ]
                 };
-                crate::staging::PreparedBatch {
-                    batch: Batch {
+                crate::staging::PreparedBatch::new(
+                    Batch {
                         input: InputKey {
                             id: step.input.to_owned(),
                             format: step.format.into(),
@@ -1023,7 +1019,7 @@ impl WriterArchive {
                         change: step.change,
                         observation: step.observation,
                         continues: false,
-                        new_blob,
+                        new_blob: None,
                         blobs: vec![],
                         length: step.length,
                         capture_read: None,
@@ -1031,7 +1027,7 @@ impl WriterArchive {
                         parse: vec![],
                     },
                     files,
-                }
+                )
             })
             .collect();
         self.writer

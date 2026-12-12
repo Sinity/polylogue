@@ -169,10 +169,7 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
         .map(|(mut batch, chain)| {
             batch.change = Change::Reparse { chain };
             batch.observation = None;
-            crate::staging::PreparedBatch {
-                batch,
-                files: Vec::new(),
-            }
+            crate::staging::PreparedBatch::new(batch, Vec::new())
         })
         .collect();
     let results = w.writer.store_group(group).unwrap();

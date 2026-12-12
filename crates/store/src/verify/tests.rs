@@ -25,7 +25,7 @@ impl Stored {
     /// Stores `body` as the bytes of `input` from `from` on: its first
     /// revision at zero, an append after.
     fn store(&self, input: &str, from: u64, body: &[u8]) {
-        let (blob, file) = self.archive.prepare_blob(body).unwrap();
+        let file = self.archive.prepare_bytes(body).unwrap();
         let batch = Batch {
             input: InputKey {
                 id: input.into(),
@@ -49,7 +49,7 @@ impl Stored {
                 database: None,
             }),
             continues: false,
-            new_blob: Some(blob),
+            new_blob: None,
             blobs: Vec::new(),
             length: from + body.len() as u64,
             parse: Vec::new(),
@@ -57,10 +57,7 @@ impl Stored {
             release: InFlight::default(),
         };
         self.writer
-            .store_group(vec![PreparedBatch {
-                batch,
-                files: file.into_iter().collect(),
-            }])
+            .store_group(vec![PreparedBatch::new(batch, vec![file])])
             .unwrap()
             .pop()
             .unwrap()

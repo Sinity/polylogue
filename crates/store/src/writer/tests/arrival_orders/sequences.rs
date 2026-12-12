@@ -822,16 +822,12 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
         let mut back = batch("r", Route::Live, 0, Vec::new(), &[]);
         back.change = Change::Rewritten;
         back.parse.clear();
-        let (blob, file) = build
+        let file = build
             .w
             .archive
-            .prepare_blob(&[b'1' + contents; 100])
+            .prepare_bytes([b'1' + contents; 100].as_slice())
             .unwrap();
-        back.new_blob = Some(blob);
-        crate::staging::PreparedBatch {
-            batch: back,
-            files: file.into_iter().collect(),
-        }
+        crate::staging::PreparedBatch::new(back, vec![file])
     };
     let results = build
         .w

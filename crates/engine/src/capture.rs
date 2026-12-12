@@ -1151,15 +1151,17 @@ impl Capture {
             && path.starts_with(self.config.spool_dir(origin.name));
         let known = self.locations.get_mut(path).expect("a tracked location");
         let reader = self.reads.reader()?;
-        let progress = reader
-            .latest_stored_chain(&known.input_id)?
-            .filter(|progress| {
-                progress.stored > 0
-                    && progress.stored <= now.size
-                    // A chain behind this copy's length cannot prove the
-                    // bytes the capture would reuse.
-                    && progress.stored >= known.stored
-            });
+        let latest = reader.latest_stored_chain(&known.input_id)?;
+        let expected_head = latest.map(|head| polylogue_store::read::RevisionPoint {
+            number: head.revision,
+            chain: head.chain,
+            length: head.stored,
+        });
+        let progress = latest.filter(|progress| {
+            // A chain behind this copy's length cannot prove the bytes
+            // the capture would reuse.
+            progress.stored > 0 && progress.stored <= now.size && progress.stored >= known.stored
+        });
         let owned_tail = if owned_append {
             progress.as_ref().and_then(|progress| {
                 let tail = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
@@ -1202,8 +1204,15 @@ impl Capture {
             known.stored = progress.stored;
             known.chain = Some(progress.chain);
             if progress.stored == now.size {
-                let stored = known.stored;
-                return self.observe(path, now, Change::Unchanged, stored);
+                return self.observe(
+                    path,
+                    now,
+                    Change::Observed {
+                        revision: progress.revision,
+                        chain: progress.chain,
+                    },
+                    progress.stored,
+                );
             }
             change = Change::Appended {
                 from: progress.stored,
@@ -1211,7 +1220,9 @@ impl Capture {
         } else if grown {
             // An empty chain has no prefix to compare; its first bytes
             // extend it as long as the empty chain is already recorded.
-            change = if known.stored == 0 && known.chain.is_some() {
+            change = if known.stored == 0
+                && latest.is_some_and(|head| head.stored == 0 && Some(head.chain) == known.chain)
+            {
                 Change::Appended { from: 0 }
             } else {
                 Change::Rewritten
@@ -1232,6 +1243,7 @@ impl Capture {
             facts: now,
             stored,
             chain,
+            expected_head,
             at_once,
             chunk: self.config.chunk,
             frozen,

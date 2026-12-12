@@ -28,23 +28,23 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
     let original = "prefix λ🙂 suffix".as_bytes();
     let split = 8; // Inside the UTF-8 sequence; this API delivers bytes.
     for (start, end, continues) in [(0, split, false), (split, original.len(), true)] {
-        let (new_blob, file) = archive.prepare_blob(&original[start..end]).unwrap();
+        let file = archive.prepare_bytes(&original[start..end]).unwrap();
         let mut stored = sender
-            .store_group(vec![crate::staging::PreparedBatch {
-                batch: Batch {
+            .store_group(vec![crate::staging::PreparedBatch::new(
+                Batch {
                     input: input.clone(),
                     change: Change::First,
                     observation: Some(observation.clone()),
                     continues,
-                    new_blob: Some(new_blob),
+                    new_blob: None,
                     blobs: vec![],
                     length: end as u64,
                     parse: vec![],
                     capture_read: None,
                     release: Default::default(),
                 },
-                files: file.into_iter().collect(),
-            }])
+                vec![file],
+            )])
             .unwrap();
         stored.pop().expect("one captured source chunk").unwrap();
     }
@@ -87,10 +87,10 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
         asset
     };
     let replacement = b"replacement body";
-    let (new_blob, file) = archive.prepare_blob(replacement).unwrap();
+    let file = archive.prepare_bytes(replacement.as_slice()).unwrap();
     let mut stored = sender
-        .store_group(vec![crate::staging::PreparedBatch {
-            batch: Batch {
+        .store_group(vec![crate::staging::PreparedBatch::new(
+            Batch {
                 input: input.clone(),
                 change: Change::Rewritten,
                 observation: Some(Observation {
@@ -98,15 +98,15 @@ fn segmented_asset_ranges_and_hashes_match_and_old_selections_refuse_rewrites() 
                     ..observation
                 }),
                 continues: false,
-                new_blob: Some(new_blob),
+                new_blob: None,
                 blobs: vec![],
                 length: replacement.len() as u64,
                 parse: vec![],
                 capture_read: None,
                 release: Default::default(),
             },
-            files: file.into_iter().collect(),
-        }])
+            vec![file],
+        )])
         .unwrap();
     stored.pop().expect("one captured rewrite").unwrap();
     assert!(writer.flush().unwrap().errors.is_empty());
@@ -163,7 +163,7 @@ fn member_scan_fixture() -> Connection {
 fn member_discovery_replays_selected_inputs_without_borrowing_another_import_namespace() {
     let conn = member_scan_fixture();
     let mut all = Vec::new();
-    let through = visit_import_members(&conn, 0, None, None, |source| {
+    let through = visit_import_members(&conn, 0, None, |source| {
         all.push((
             source.observation,
             source.input,
@@ -199,14 +199,14 @@ fn member_discovery_replays_selected_inputs_without_borrowing_another_import_nam
         ]
     );
     assert_eq!(
-        visit_import_members(&conn, 5, None, None, |_| panic!(
+        visit_import_members(&conn, 5, None, |_| panic!(
             "nothing is newer than the scan cursor"
         ))
         .unwrap(),
         None
     );
     let mut replayed = Vec::new();
-    visit_import_members(&conn, 0, Some("archive"), None, |source| {
+    visit_import_members(&conn, 0, Some("archive"), |source| {
         replayed.push((source.observation, source.membership.import_id));
         Ok(())
     })
@@ -219,7 +219,7 @@ fn member_discovery_replays_selected_inputs_without_borrowing_another_import_nam
         ]
     );
     let mut replayed = Vec::new();
-    visit_import_members(&conn, 0, Some("asset"), None, |source| {
+    visit_import_members(&conn, 0, Some("asset"), |source| {
         replayed.push(source.observation);
         Ok(())
     })
@@ -236,18 +236,18 @@ fn member_discovery_filters_before_decoding_and_propagates_visitor_refusal() {
     )
     .unwrap();
     let mut selected = Vec::new();
-    visit_import_members(&conn, 0, Some("asset"), None, |source| {
+    visit_import_members(&conn, 0, Some("asset"), |source| {
         selected.push(source.observation);
         Ok(())
     })
     .unwrap();
     assert_eq!(selected, vec!["member-a"]);
     assert!(matches!(
-        visit_import_members(&conn, 0, Some("other"), None, |_| Ok(())),
+        visit_import_members(&conn, 0, Some("other"), |_| Ok(())),
         Err(StoreError::Internal(_))
     ));
     let mut visited = Vec::new();
-    let error = visit_import_members(&conn, 0, None, None, |source| {
+    let error = visit_import_members(&conn, 0, None, |source| {
         visited.push(source.observation);
         Err(StoreError::Conflict("synthetic visitor refusal".into()))
     });
