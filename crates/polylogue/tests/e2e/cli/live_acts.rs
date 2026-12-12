@@ -334,7 +334,19 @@ printf '%s\n' '{"type":"result"}'
 
 #[test]
 fn hosted_send_replays_the_receipt_and_submits_each_request_once() {
+    use std::io::Write as _;
+
     let root = tempfile::tempdir().unwrap();
+    let gate = root.path().join("release-first-prompt");
+    let created = Command::new("mkfifo").arg(&gate).output().unwrap();
+    assert!(created.status.success(), "{created:?}");
+    // Opening both ends lets the fixture signal even if the harness has
+    // not yet reached its read.
+    let mut release = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
     let (env, daemon) = fixture(
         root.path(),
         "gemini",
@@ -352,12 +364,7 @@ while IFS= read -r line; do
             printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"morrow","options":[{"optionId":"yes","kind":"allow_once"}]}}\n' "$n" ;;
         *'"optionId":"yes"'*)
             if [ "$n" -eq 1 ]; then
-                tries=0
-                while [ ! -f release-first-prompt ]; do
-                    tries=$((tries+1))
-                    [ "$tries" -lt 3000 ] || exit 4
-                    sleep 0.01
-                done
+                IFS= read -r release < release-first-prompt || exit 4
             fi
             printf '{"jsonrpc":"2.0","id":"%s","result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
     esac
@@ -417,36 +424,68 @@ done
         assert_eq!(row["outcome"], "not_sent", "{row}");
         row["reason"].clone()
     };
-    let release_prompt = || {
-        let result =
-            env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
+    let release_prompt = |n| {
+        // The host records "blocked" before forwarding the request to the
+        // daemon. After reattachment, wait for the protocol request itself.
+        wait_for("the permission request to reach the daemon", || {
+            let out = env.operator_output(&["--json", "--dry-run", exact, "answer", "allow"]);
+            assert!(out.status.success(), "{out:?}");
+            json(&out)["reply"]["steps"][0]["outcome"]["would"]
+                .as_str()
+                .is_some_and(|would| would.ends_with(": waiting on a permission"))
+        });
+        let result = env.operator_output(&["--json", exact, "answer", "allow"]);
         assert_eq!(result.status.code(), Some(0), "{result:?}");
+        let answer = json(&result);
+        assert_eq!(
+            step(&answer)[0]["request"],
+            format!("request:gemini-cli:morrow#{n}"),
+            "{answer}"
+        );
     };
     let log = root.path().join("prompts.jsonl");
     let prompt_count = || std::fs::read_to_string(&log).unwrap().lines().count();
-    let wait_for_state = |wanted: &str| {
+    let wait_for_state = |wanted: &str, prompts: usize| {
         wait_status(&env, |status| {
-            status["running"]["sessions"]
-                .as_array()
-                .is_some_and(|sessions| {
-                    sessions.iter().any(|session| {
-                        session["session"] == "gemini-cli:morrow" && session["state"] == wanted
+            prompt_count() == prompts
+                && status["pending_writes"]["delivery_outcomes"] == 0
+                && status["running"]["sessions"]
+                    .as_array()
+                    .is_some_and(|sessions| {
+                        sessions.iter().any(|session| {
+                            session["session"] == "gemini-cli:morrow" && session["state"] == wanted
+                        })
                     })
-                })
         });
-    };
-    let wait_for_prompt = |n| {
-        wait_status(&env, |status| {
-            prompt_count() == n && status["pending_writes"]["delivery_outcomes"] == 0
+        // Status can show "waiting" before the daemon has folded later
+        // process events for the hosted root. Use the read-only admission
+        // check before testing the actual submission and its receipt.
+        wait_for("the live state to settle for hosted admission", || {
+            let out = cli(
+                &env,
+                &[
+                    "--json",
+                    "--dry-run",
+                    exact,
+                    "send",
+                    "continue immediately",
+                    "--hosted-before",
+                    &before,
+                ],
+            );
+            assert!(out.status.success(), "{out:?}");
+            json(&out)["reply"]["steps"][0]["outcome"]["would"]
+                .as_str()
+                .is_some_and(|would| would.ends_with(": hosted (immediate submission required)"))
         });
-        wait_for_state("waiting");
     };
 
-    wait_for_prompt(1);
-    assert_eq!(
-        no_send(hosted("busy-immediate", exact, &before, 5))["message"],
-        "the hosted session cannot accept an immediate prompt"
-    );
+    wait_for_state("waiting", 1);
+    let busy = json!({
+        "kind": "failed",
+        "message": "the hosted session cannot accept an immediate prompt"
+    });
+    assert_eq!(no_send(hosted("busy-immediate", exact, &before, 5)), busy);
     assert_eq!(
         no_send(hosted(
             "expired-immediate",
@@ -488,7 +527,7 @@ done
     let lost = sent("lost", 0);
     assert_eq!(lost["outcome"], "prepared");
 
-    release_prompt();
+    release_prompt(1);
     // The relay can receive the queued prompt, but the daemon cannot commit
     // its outcome while this connection holds the archive's write lock.
     let mut archive =
@@ -496,7 +535,7 @@ done
     let locked = archive
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    std::fs::write(root.path().join("release-first-prompt"), "").unwrap();
+    writeln!(release, "continue").unwrap();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while prompt_count() != 2 {
         assert!(
@@ -526,8 +565,8 @@ done
     );
     assert_eq!(claim.status.code(), Some(3), "{claim:?}");
 
-    release_prompt();
-    wait_for_state("idle");
+    release_prompt(2);
+    wait_for_state("idle", 2);
     let completed = sent("queued", 0);
     assert_eq!(completed["outcome"], "delivered");
     assert_eq!(completed["delivery"], queued["delivery"]);
@@ -558,7 +597,7 @@ done
         String::from_utf8_lossy(&lost_response.stdout).contains("fixture lost the scoped outcome"),
         "{lost_response:?}"
     );
-    wait_for_prompt(3);
+    wait_for_state("waiting", 3);
     assert_eq!(prompt_count(), 3);
     drop(daemon);
     archive
@@ -592,13 +631,11 @@ done
         conflict.to_string().contains("\"kind\":\"conflict\""),
         "{conflict}"
     );
-    wait_for_prompt(3);
-    assert_eq!(
-        no_send(hosted("busy-immediate", exact, &before, 5))["message"],
-        "the hosted session cannot accept an immediate prompt"
-    );
-    release_prompt();
-    wait_for_state("idle");
+    wait_for_state("waiting", 3);
+    let repeated = hosted("busy-immediate", exact, &before, 5);
+    assert_eq!(no_send(repeated), busy);
+    release_prompt(3);
+    wait_for_state("idle", 3);
 
     let stopped = cli(
         &env,
@@ -610,6 +647,9 @@ done
         ],
     );
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    wait_status(&env, |_| {
+        query_rows(&env, &["--json", "events where kind:registry_hosted_ended"])["count"] == 1
+    });
 }
 
 /// Runs the Claude Code hook for `event` with `payload` and returns what it
