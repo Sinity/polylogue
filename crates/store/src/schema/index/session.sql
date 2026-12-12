@@ -64,6 +64,10 @@ CREATE INDEX session_repo_root ON session(repo_root) WHERE repo_root IS NOT NULL
 CREATE INDEX session_live_commit_number ON session(live_commit_number) WHERE live_commit_number IS NOT NULL;
 CREATE INDEX session_summary_commit_number ON session(summary_commit_number) WHERE summary_commit_number IS NOT NULL;
 CREATE INDEX session_last_active ON session(last_active_at, id);
+-- Directory briefs break activity ties by typed session ID. The resident
+-- set and latest-session queries need the reverse ID order above.
+CREATE INDEX session_directory_recency ON session(last_active_at DESC, origin, id)
+  WHERE kind = 'main' AND has_transcript = 1 AND cwd IS NOT NULL;
 CREATE INDEX session_started_period ON session(started_until - started_at) WHERE started_until IS NOT NULL;
 CREATE INDEX session_last_active_period ON session(last_active_until - last_active_at) WHERE last_active_until IS NOT NULL;
 

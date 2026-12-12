@@ -204,23 +204,6 @@ pub(crate) fn visit(
     Ok(())
 }
 
-/// Families whose current revisions can change when these newly committed facts arrive.
-/// Includes withdrawal/reinstatement targets through the owning link rules.
-pub(crate) fn changed_roots(conn: &Connection, after: i64) -> Result<BTreeSet<String>> {
-    let after = u64::try_from(after)
-        .map_err(|_| crate::StoreError::stored_data("negative commit position"))?;
-    let mut links = StoredLinks::new(conn)?;
-    let mut roots = BTreeSet::new();
-    visit(conn, Some(after), |annotation| {
-        roots.extend(authored::affected_roots(
-            &mut links,
-            &header(&annotation.fact),
-        )?);
-        Ok(())
-    })?;
-    Ok(annotation_roots(roots))
-}
-
 pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {
     fact.canonicalized().map_err(crate::StoreError::internal)
 }

@@ -37,6 +37,10 @@ fn an_idle_live_root_is_running_in_every_live_read() {
     let candidates = r.running_candidates(now).unwrap();
     assert_eq!(candidates.at(now)[0].state, live::LiveState::Idle);
     assert_eq!(candidates.roots()[0].session, "test:idle");
+    let peers = r.live_under(&["/a".into()], None, now).unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].state, live::LiveState::Idle);
+    assert_eq!(peers[0].session.session.id.to_string(), "test:idle");
     assert_eq!(candidates.edited_files(now)[0].files, ["src/main.rs"]);
     assert!(candidates.untils(now).is_empty());
     assert_eq!(
@@ -202,7 +206,6 @@ fn path_under_agrees_in_every_read() {
     }
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
-    let index = crate::SessionsByDirectory::new(r.scope_changes(None).unwrap());
     for (directory, expected) in [
         ("/", vec![0, 1, 2, 3, 4]),
         ("/a/b", vec![1, 2, 3]),
@@ -232,8 +235,9 @@ fn path_under_agrees_in_every_read() {
                 .collect::<Vec<_>>(),
             wanted
         );
-        let mut scoped: Vec<_> = index
-            .sessions_under(&[directory.into()], None)
+        let mut scoped: Vec<_> = r
+            .sessions_under(&[directory.into()], None, None)
+            .unwrap()
             .iter()
             .map(|s| s.session.id.to_string())
             .collect();

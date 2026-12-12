@@ -149,6 +149,18 @@ struct RunningCandidate {
 pub struct RunningCandidates(Vec<RunningCandidate>);
 
 impl RunningCandidates {
+    pub(crate) fn active_ids(&self, now: i64) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|candidate| {
+                live::view(candidate.facts.as_ref(), candidate.grew_at, now)
+                    .state
+                    .active()
+            })
+            .map(|candidate| candidate.session.as_str())
+            .collect()
+    }
+
     /// Every root that the live events still say is alive, including
     /// processes idle for longer than the live window.
     pub fn roots(&self) -> Vec<LiveRoot> {

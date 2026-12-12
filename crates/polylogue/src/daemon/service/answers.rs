@@ -9,7 +9,6 @@ use polylogue_reading::operation::{Context, Invocation};
 use polylogue_store::{StoreError, archive::writer::Committed, user_writes};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Instant;
 
 /// A query's answer over a snapshot missing `missing`: degraded, with the
 /// missing work's sentences, when the index has not caught up or a part is
@@ -165,6 +164,12 @@ pub(crate) fn advisory_silence() -> Answer<crate::brief::BriefReply> {
     })
 }
 
+pub(crate) struct ContextRead<'a> {
+    pub reader: polylogue_store::Reader<'a>,
+    pub pending: &'a [polylogue_model::user::UserRequest],
+    pub reserve: Option<&'a polylogue_store::read::limit::ReadLimit>,
+}
+
 /// Prepares context and writes nothing. For a hook (`for_hook`) the answer
 /// also carries the delivery the context becomes: its ID, chosen before
 /// the text is prepared and written into it, and the record the hook hands
@@ -179,10 +184,15 @@ pub(crate) fn context(
     for_hook: bool,
     budget_tokens: command_surface::TokenBudget,
     operation: &Arc<Context>,
+    read: ContextRead<'_>,
 ) -> Answer<crate::brief::BriefReply> {
     use polylogue_store::read::limit::ReadLimit;
     let is_advisory = matches!(ask, BriefRequest::Advisory { .. });
-    let is_compact = matches!(ask, BriefRequest::Compact { .. });
+    let ContextRead {
+        reader,
+        pending: pending_deliveries,
+        reserve: brief_limit,
+    } = read;
     // One advisory at a time per recipient session, and none within its
     // cooldown; other sessions' advisories go on beside it.
     let reservation = if let BriefRequest::Advisory { session, .. } = ask {
@@ -195,13 +205,6 @@ pub(crate) fn context(
         }
     } else {
         None
-    };
-    // Read pending records before opening the snapshot, so every accepted
-    // delivery is represented here or in the committed rows we read.
-    let pending_deliveries = if is_compact {
-        Vec::new()
-    } else {
-        d.writer().archive().pending_deliveries()
     };
     let pending_refs: Vec<_> = pending_deliveries
         .iter()
@@ -216,22 +219,10 @@ pub(crate) fn context(
         })
         .collect();
     let request_limit = ReadLimit::current();
-    let brief_limit = match (ask, &request_limit) {
-        (BriefRequest::SessionStart { .. }, Some(limit)) => limit.deadline().map(|deadline| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            ReadLimit::at(
-                deadline
-                    .checked_sub(answer_reserve(left))
-                    .unwrap_or(deadline),
-                limit.cancellation.child(),
-            )
-        }),
-        _ => None,
-    };
     let prepare = || -> Result<_, Box<Answer<crate::brief::BriefReply>>> {
-        let reader = d.reads.reader().map_err(|e| Box::new(store_error(&e)))?;
         // A settings error stays the reason similarity cannot rank.
-        let provider = if is_advisory || is_compact {
+        let search = matches!(ask, BriefRequest::Words { .. });
+        let provider = if !search {
             Ok(None)
         } else {
             let settings = reader
@@ -247,10 +238,14 @@ pub(crate) fn context(
             |q: &str| super::super::query::ranking_similarity(&reader, &d.warm, &provider, q);
         let near: Option<&crate::daemon::query::NearFn<'_>> =
             (!matches!(provider, Ok(None))).then_some(&near);
-        let ranking_identity = crate::embeddings::ranking_key(
-            &reader,
-            provider.as_ref().ok().and_then(Option::as_ref),
-        );
+        let ranking_identity = search
+            .then(|| {
+                crate::embeddings::ranking_key(
+                    &reader,
+                    provider.as_ref().ok().and_then(Option::as_ref),
+                )
+            })
+            .flatten();
         let position = reader
             .read_position()
             .map_err(|e| Box::new(store_error(&e)))?;
@@ -268,14 +263,13 @@ pub(crate) fn context(
         let prepared = brief::prepare(
             crate::brief::BriefContext {
                 reader: &reader,
-                pending_deliveries: &pending_deliveries,
+                pending_deliveries,
                 coverage: coverage.as_ref(),
                 delivery_id: &request_id,
                 context: operation,
                 ranking_identity: ranking_identity.as_deref(),
                 near,
             },
-            &d.scope,
             &pending_refs,
             ask,
             budget_tokens,
@@ -292,12 +286,17 @@ pub(crate) fn context(
             }
             _ => Box::new(store_error(&e)),
         })?;
+        reader
+            .scope_token()
+            .check()
+            .map_err(|e| Box::new(store_error(&e)))?;
         Ok((prepared, prepared_position, coverage))
     };
     let prepared = match &brief_limit {
         Some(limit) => limit.scope(prepare),
         None => prepare(),
     };
+    drop(reader);
     // An advisory never blocks and fails open: preparation that runs out of
     // its 20 ms cap (intersected with the caller's bound), or whose
     // selection changed under it, answers with nothing on every surface. A

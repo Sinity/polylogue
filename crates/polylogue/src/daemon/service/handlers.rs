@@ -799,22 +799,71 @@ pub(crate) fn prepare_context(
     call: &Call<'_>,
     ask: BriefRequest,
 ) -> Result<Answer<crate::brief::BriefReply>, Failure> {
+    use polylogue_store::read::limit::ReadLimit;
     let advisory = matches!(ask, BriefRequest::Advisory { .. });
-    match call.reader() {
-        Ok(reader) => drop(reader),
-        Err(failure) if failure.code() == "shutting_down" || !advisory => {
-            return Err(failure);
+    let reserve = matches!(
+        ask,
+        BriefRequest::SessionStart { .. } | BriefRequest::Compact { .. }
+    )
+    .then(ReadLimit::current)
+    .flatten()
+    .and_then(|limit| {
+        let deadline = limit.deadline()?;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        Some(ReadLimit::at(
+            deadline
+                .checked_sub(super::answer_reserve(left))
+                .unwrap_or(deadline),
+            limit.cancellation.child(),
+        ))
+    });
+    match selected_context(call, reserve.as_ref(), |_, _| Ok(ask)) {
+        Err(error)
+            if advisory
+                && matches!(
+                    error.code(),
+                    "cancelled" | "deadline_exceeded" | "scope_changed" | "busy" | "index_building"
+                ) =>
+        {
+            Ok(advisory_silence())
         }
-        Err(_) => return Ok(advisory_silence()),
+        result => result,
     }
-    let context_handle = call.context()?;
+}
+
+/// Capture accepted receipts before checkout, then keep this lane's pinned
+/// reader through selection, expansion and the delivery's supplying position.
+pub(crate) fn selected_context(
+    call: &Call<'_>,
+    reserve: Option<&polylogue_store::read::limit::ReadLimit>,
+    select: impl FnOnce(
+        &polylogue_store::Reader<'_>,
+        &std::sync::Arc<polylogue_reading::operation::Context>,
+    ) -> Result<BriefRequest, Failure>,
+) -> Result<Answer<crate::brief::BriefReply>, Failure> {
+    let pending = call.daemon.writer().archive().pending_deliveries();
+    let operation = call.context()?;
+    let read = || {
+        let reader = call.reader()?;
+        let ask = select(&reader, &operation)?;
+        Ok::<_, Failure>((reader, ask))
+    };
+    let (reader, ask) = match reserve {
+        Some(limit) => limit.scope(read),
+        None => read(),
+    }?;
     Ok(context(
         call.daemon,
         call.request_id.into(),
         &ask,
         call.invocation.authorship.via == Channel::Hook,
         call.budget,
-        &context_handle,
+        &operation,
+        super::ContextRead {
+            reader,
+            pending: &pending,
+            reserve,
+        },
     ))
 }
 

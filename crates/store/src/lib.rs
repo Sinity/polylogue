@@ -107,9 +107,7 @@ pub use read::{
     ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
     Reader, SqlValue, Status, scope::ReadScopeToken,
 };
-pub use sessions_by_directory::{
-    NearbySession, OpenBead, ScopeChanges, ScopeSession, ScopedLiveSession, SessionsByDirectory,
-};
+pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{
     ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
     InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,

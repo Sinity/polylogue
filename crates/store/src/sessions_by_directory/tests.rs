@@ -53,7 +53,7 @@ fn hook(f: &mut WriterArchive, id: &str, kind: &str, at: i64, data: serde_json::
     );
 }
 
-fn ids(sessions: Vec<&ScopeSession>) -> Vec<String> {
+fn ids(sessions: Vec<ScopeSession>) -> Vec<String> {
     sessions
         .into_iter()
         .map(|s| s.session.id.to_string())
@@ -88,22 +88,38 @@ fn sessions_under_a_directory_match_whole_path_components_newest_first() {
         NOW,
     );
     let pool = f.reads().unwrap();
-    let index = SessionsByDirectory::new(pool.reader().unwrap().scope_changes(None).unwrap());
+    let reader = pool.reader().unwrap();
     let dirs = |d: &[&str]| d.iter().map(|d| (*d).to_owned()).collect::<Vec<_>>();
     assert_eq!(
-        ids(index.sessions_under(&dirs(&["/work/proj"]), None)),
+        ids(reader
+            .sessions_under(
+                &dirs(&["/work/proj", "/work/proj/crates", "/work/proj/"]),
+                None,
+                None
+            )
+            .unwrap()),
         ["test:sub", "test:root"]
     );
     assert_eq!(
-        ids(index.sessions_under(&dirs(&["/work/proj/"]), Some("test:sub"))),
+        ids(reader
+            .sessions_under(&dirs(&["/work/proj/"]), Some("test:sub"), None)
+            .unwrap()),
         ["test:root"]
     );
     assert_eq!(
-        ids(index.sessions_under(&dirs(&["/"]), None)),
+        ids(reader.sessions_under(&dirs(&["/"]), None, None).unwrap()),
         ["test:other", "test:sub", "test:sibling", "test:root"]
     );
-    assert!(index.sessions_under(&dirs(&["/work/pro"]), None).is_empty());
-    assert_eq!(index.repos_under(&dirs(&["/work"])), ["proj", "old"]);
+    assert!(
+        reader
+            .sessions_under(&dirs(&["/work/pro"]), None, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader.repos_under(&dirs(&["/work"])).unwrap(),
+        ["proj", "old"]
+    );
 }
 
 #[test]
@@ -150,10 +166,11 @@ fn live_sessions_and_open_beads_come_from_the_held_facts() {
         tool,
     );
     let pool = f.reads().unwrap();
-    let index = SessionsByDirectory::new(pool.reader().unwrap().scope_changes(None).unwrap());
+    let reader = pool.reader().unwrap();
     let dirs = vec!["/work/proj".to_owned()];
-    let live: Vec<(String, &str)> = index
+    let live: Vec<(String, &str)> = reader
         .live_under(&dirs, Some("test:idle"), NOW)
+        .unwrap()
         .into_iter()
         .map(|l| (l.session.session.id.to_string(), l.state.as_str()))
         .collect();
@@ -164,54 +181,40 @@ fn live_sessions_and_open_beads_come_from_the_held_facts() {
             ("test:working".to_owned(), "working")
         ]
     );
-    assert_eq!(index.live_under(&dirs, None, NOW).len(), 3);
-    assert!(index.open_beads(&dirs).is_empty());
+    assert_eq!(reader.live_under(&dirs, None, NOW).unwrap().len(), 3);
+    assert!(reader.open_beads(&dirs).unwrap().is_empty());
 }
 
 #[test]
-fn the_index_follows_sessions_changed_after_its_position() {
+fn titles_and_membership_use_the_same_pinned_read() {
     let mut f = WriterArchive::new();
     session(&mut f, "test:first", "/work/proj", None, NOW - 2_000);
     let pool = f.reads().unwrap();
-    let mut index = SessionsByDirectory::new(pool.reader().unwrap().scope_changes(None).unwrap());
-    let held = index.position().cloned();
-    session(
-        &mut f,
-        "test:second",
-        "/work/proj/sub",
-        Some("proj"),
-        NOW - 1_000,
-    );
-    f.note("title", None, Some("Second"), "session:test:second");
-    let changes = pool.reader().unwrap().scope_changes(held.as_ref()).unwrap();
-    assert!(
-        !changes.full,
-        "a delta after a position of the same generation"
-    );
-    let changed_second = changes.rows.iter().filter(|row| row.id == "test:second");
-    assert_eq!(changed_second.count(), 1);
-    assert!(!index.is_newer_than(&changes));
-    index.apply(changes);
+    let held = pool.reader().unwrap();
     let dirs = vec!["/work/proj".to_owned()];
+    let before = held.sessions_under(&dirs, None, None).unwrap();
+    f.note("title", None, Some("New title"), "session:test:first");
+    assert_eq!(held.sessions_under(&dirs, None, None).unwrap(), before);
+    let pool2 = f.reads().unwrap();
+    let reader = pool2.reader().unwrap();
     assert_eq!(
-        ids(index.sessions_under(&dirs, None)),
-        ["test:second", "test:first"]
-    );
-    assert_eq!(
-        index.sessions_under(&dirs, None)[0]
+        reader.sessions_under(&dirs, None, None).unwrap()[0]
             .session
             .title
             .as_deref(),
-        Some("Second")
+        Some("New title")
     );
-    assert_eq!(index.repos_under(&dirs), ["proj"]);
+    assert_eq!(
+        held.read_position().unwrap().index,
+        reader.read_position().unwrap().index
+    );
+    assert!(held.read_position().unwrap().authored < reader.read_position().unwrap().authored);
 }
 
-/// The map of sessions by directory reads the same live facts as the query's live view.
 #[test]
 fn live_facts_are_read_from_the_session_live_columns() {
     let mut f = WriterArchive::new();
-    let pk = session(&mut f, "test:live", "/work/proj", None, NOW);
+    session(&mut f, "test:live", "/work/proj", None, NOW);
     hook(
         &mut f,
         "test:live",
@@ -220,8 +223,10 @@ fn live_facts_are_read_from_the_session_live_columns() {
         serde_json::json!({"notification_type": "elicitation_dialog"}),
     );
     let pool = f.reads().unwrap();
-    let index = SessionsByDirectory::new(pool.reader().unwrap().scope_changes(None).unwrap());
-    let held = &index.sessions[&pk];
+    let reader = pool.reader().unwrap();
+    let held = &reader
+        .sessions_under(&["/work".into()], None, None)
+        .unwrap()[0];
     assert_eq!(held.last_event_at(), Some(NOW - 1_000));
     assert_eq!(held.waiting_on_at(NOW), Some("question"));
     assert!(!held.open_tool_call());
@@ -229,42 +234,32 @@ fn live_facts_are_read_from_the_session_live_columns() {
 }
 
 #[test]
-fn equal_activity_orders_by_session_identity() {
+fn typed_order_in_global_prefix_and_path_fallback() {
     let mut f = WriterArchive::new();
-    session(&mut f, "test:a", "/work/proj", None, NOW);
-    session(&mut f, "test:b", "/work/proj", None, NOW);
+    for id in ["codex-database:y", "codex:z", "codex:x"] {
+        session(&mut f, id, "/work/proj", Some("repo"), NOW);
+    }
     let pool = f.reads().unwrap();
-    let index = SessionsByDirectory::new(pool.reader().unwrap().scope_changes(None).unwrap());
-    assert_eq!(
-        ids(index.sessions_under(&["/work/proj".into()], None)),
-        ["test:a", "test:b"]
-    );
-}
-
-#[test]
-fn a_written_title_lists_its_session_as_changed_after_the_held_position() {
-    let mut f = WriterArchive::new();
-    session(&mut f, "test:titled", "/work/proj", None, NOW - 2_000);
-    session(&mut f, "test:plain", "/work/proj", None, NOW - 1_000);
-    let pool = f.reads().unwrap();
-    let held = pool.reader().unwrap().scope_changes(None).unwrap().position;
     let reader = pool.reader().unwrap();
+    let dirs = ["/work/proj".into()];
+    for n in [2, 4] {
+        let selected = reader.recent_ids(&dirs, n).unwrap();
+        assert_eq!(
+            selected.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["codex:x", "codex:z", "codex-database:y"][..n.min(3)]
+        );
+    }
+    assert_eq!(reader.count_under(&dirs).unwrap(), 3);
+    assert!(reader.repo_under("/work", "repo").unwrap());
+    assert!(!reader.repo_under("/work/pro", "repo").unwrap());
+    assert_eq!(
+        ids(reader.sessions_under(&dirs, Some("codex:x"), None).unwrap()),
+        ["codex:z", "codex-database:y"]
+    );
     assert!(
-        crate::read::retitled_sessions(reader.conn().unwrap(), held.authored)
+        reader
+            .sessions_under(&dirs, None, Timestamp::from_unix_ms(NOW))
             .unwrap()
             .is_empty()
     );
-    f.note("title", None, Some("Authored"), "session:test:titled");
-    let pool = f.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    assert_eq!(
-        crate::read::retitled_sessions(reader.conn().unwrap(), held.authored)
-            .unwrap()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        ["test:titled"]
-    );
-    let changes = reader.scope_changes(Some(&held)).unwrap();
-    assert!(!changes.full);
-    assert!(changes.rows.iter().any(|row| row.id == "test:titled"));
 }

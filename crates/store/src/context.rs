@@ -1,4 +1,4 @@
-//! Reads that context assembly needs beyond the map of sessions by directory: what a listed
+//! Reads for context assembly: what a listed
 //! session did, whether sessions are hidden, a session's own prompts, what
 //! it left open, earlier deliveries and settings.
 
@@ -471,6 +471,47 @@ impl Reader<'_> {
     /// Deliveries prepared for a session, newest first.
     pub fn deliveries_to(&self, session: &str) -> Result<Vec<DeliveryRow>> {
         self.deliveries("WHERE d.recipient_id = ?1", session)
+    }
+
+    /// Newest committed handover of one of the requested kinds. Apply the
+    /// deciding outcome before limiting, and expand only the winning record.
+    pub fn last_handover(
+        &self,
+        session: &str,
+        events: &[polylogue_model::DeliveryEvent],
+    ) -> Result<Option<DeliveryRow>> {
+        let kinds = serde_json::to_string(
+            &events
+                .iter()
+                .map(|event| event.as_str())
+                .collect::<Vec<_>>(),
+        )?;
+        let handed_over = polylogue_model::DeliveryOutcome::ALL
+            .iter()
+            .filter(|outcome| outcome.handed_over())
+            .map(|outcome| format!("'{}'", outcome.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let id: Option<String> = self.conn()?.scalar_optional(
+            &format!(
+                "SELECT d.id FROM authored.delivery d WHERE d.recipient_id=?1
+             AND d.event IN (SELECT value FROM json_each(?2)) AND {} IN ({handed_over})
+             ORDER BY d.commit_number DESC LIMIT 1",
+                deciding_delivery_event("d", "outcome")
+            ),
+            [session, &kinds],
+        )?;
+        match id {
+            Some(id) => Ok(self.deliveries("WHERE d.id = ?1", &id)?.pop()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delivery_recorded_for(&self, id: &str, session: &str) -> Result<bool> {
+        self.conn()?.scalar(
+            "SELECT EXISTS(SELECT 1 FROM authored.delivery WHERE id=?1 AND recipient_id=?2)",
+            [id, session],
+        )
     }
 
     pub fn delivery(&self, id: &str) -> Result<Option<(DeliveryRow, String)>> {
