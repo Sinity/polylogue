@@ -790,8 +790,10 @@ cache state. Two different starting points matter.
   where it overlaps other work.
 
 Stop both clocks when the expected messages are visible, search covers the
-population and session summaries have settled. Identify any failures or
-exclusions. Make recent sessions readable within the first minutes,
+population and session summaries have settled. Ten-minute evaluations are
+obsolete as full-convergence targets. An early cutoff records the elapsed
+time and work observed at that boundary. Identify any failures or exclusions.
+Make recent sessions readable within the first minutes,
 measure foreground latency and verify that new arrivals remain
 safe and catch up. Report the live tail separately from the frozen population.
 

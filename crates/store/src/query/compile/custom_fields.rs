@@ -154,12 +154,12 @@ impl Compiler<'_> {
                  WHERE xb.message_pk {messages} AND pl_has_vector(xt.hash))"
             )
         };
-        let has_vector = match scope.unit {
-            Unit::Sessions => holds_vector(&format!(
+        let member_messages = match scope.unit {
+            Unit::Sessions => format!(
                 "IN (SELECT xm.pk FROM message xm WHERE xm.session_pk IN ({}))",
                 fields::descendants(&a.s)
-            )),
-            _ => holds_vector(&format!("= {}.pk", a.m)),
+            ),
+            _ => format!("= {}.pk", a.m),
         };
         let (expression, join, prefix) = match scope.unit {
             Unit::Sessions => {
@@ -229,7 +229,8 @@ impl Compiler<'_> {
         ranking::Similarity {
             expression,
             join,
-            has_vector,
+            member_score: format!("-{}", best(&member_messages)),
+            has_vector: holds_vector(&member_messages),
             prefix,
         }
     }

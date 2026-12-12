@@ -142,16 +142,6 @@ pub(crate) struct FullTextPart {
 }
 
 impl FullTextPart {
-    /// The `(text_id, rank)` CTE over the whole index, or its best `limit`
-    /// texts.
-    pub fn indexed(&self, limit: Option<&str>) -> String {
-        format!(
-            "{} AS MATERIALIZED ({})",
-            self.name,
-            crate::search::ranked_texts(self.index, &self.parameter, None, limit)
-        )
-    }
-
     pub fn candidates(&self) -> String {
         format!("{}_scope_candidates", self.name)
     }
@@ -163,6 +153,8 @@ impl FullTextPart {
 pub(super) struct Similarity {
     pub expression: String,
     pub join: Option<String>,
+    /// Similarity of a selected member, read directly in the membership scan.
+    pub member_score: String,
     /// Whether a row has a vector to rank by, without scoring it.
     pub has_vector: String,
     /// How the rows holding a given set of texts are read, so the best

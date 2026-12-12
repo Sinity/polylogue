@@ -27,6 +27,8 @@ pub struct KeyedRows {
     pub rows: String,
     /// The count of selected rows and of those without a similarity.
     pub count: String,
+    /// The selected `_pk` and `_near`, without relevance or presentation.
+    pub members: String,
     /// Text-selection alternatives before row hydration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<TextSearch>,
@@ -149,7 +151,7 @@ impl Statements {
     pub fn members(&self, counts_near: bool) -> String {
         let near = if counts_near { "_near" } else { "1" };
         match self {
-            Statements::Keyed(keyed) => format!("SELECT _pk, _near FROM ({})", keyed.keys),
+            Statements::Keyed(keyed) => keyed.members.clone(),
             Statements::Derived(DerivedRows {
                 members: Some(members),
                 ..

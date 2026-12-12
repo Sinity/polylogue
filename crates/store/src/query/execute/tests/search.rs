@@ -347,6 +347,169 @@ fn session_hits_and_ranks_follow_subagent_ancestors_including_cycles() {
 }
 
 #[test]
+fn boolean_search_counts_inherited_sessions_and_the_non_text_branch() {
+    let fixture = archive(20, true);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(1);
+    for (query, expected) in [
+        (
+            "sessions where kind:main (needle OR id:test:harness-only) NOT elsewhere | sort by id",
+            ["test:harness-only", "test:root-a", "test:root-b"].as_slice(),
+        ),
+        (
+            "sessions where kind:main needle (needle OR missing) NOT elsewhere | sort by id",
+            ["test:root-a", "test:root-b"].as_slice(),
+        ),
+    ] {
+        let program = crate::query::compile(query, &options).unwrap();
+        let rows = pages(&reader, &program);
+        assert_eq!(ids(&rows), expected, "{query}");
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((expected.len() as u64, 0))
+        );
+        let mut members = reader
+            .query_keys(&program, QueryPopulation::Answer)
+            .unwrap();
+        members.sort_unstable();
+        let mut page_keys: Vec<_> = rows
+            .iter()
+            .map(|row| row["_pk"].as_i64().unwrap())
+            .collect();
+        page_keys.sort_unstable();
+        assert_eq!(members, page_keys, "{query}");
+    }
+}
+
+#[test]
+fn fused_search_counts_and_pages_the_same_population() {
+    let fixture = archive_of(vec![(
+        "test:fusion",
+        [
+            ("test:strong", "needle needle needle"),
+            ("test:middle", "needle near report"),
+            (
+                "test:vector",
+                "a long synthetic report that contains just one needle",
+            ),
+            ("test:outside", "a separate report"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (id, text))| said("test:fusion", id, Role::User, Some(n as i64 + 1), text))
+        .collect(),
+    )]);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let key = "local/fusion-test/2/document/unit";
+    let hash = |id| {
+        reader.conn().unwrap().query_row(
+            "SELECT t.hash FROM message m JOIN block b ON b.message_pk=m.pk JOIN text t ON t.id=b.text_id WHERE m.id=?1",
+            [id],
+            |row| row.get(0),
+        ).unwrap()
+    };
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &["test:vector", "test:outside"].map(|id| crate::vectors::Vector {
+                text_hash: hash(id),
+                chunk: 0,
+                values: vec![1.0, 0.0],
+            }),
+            &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
+        )
+        .unwrap();
+    let reader = pool.reader().unwrap();
+    let vectors = Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    let similarity = || Arc::new(vectors.similarity(&[1.0, 0.0]).unwrap());
+    let near = |_: &str| Ok(similarity());
+    let mut options = options_for_search();
+    options.page_size = Some(1);
+    let query = "messages where needle similar:report";
+    let program = crate::query::compile(query, &options).unwrap();
+    reader
+        .with_query_context(&program, Some(&near), || -> Result<_, SelectionError> {
+            let rows = pages(&reader, &program);
+            assert_eq!(ids(&rows), ["test:vector", "test:strong", "test:middle"]);
+            let before: Vec<_> = program
+                .order
+                .iter()
+                .map(|key| rows[2][&key.column].clone())
+                .collect();
+            assert_eq!(
+                ids(&reader.query_page_before(&program, &before)?.rows),
+                ["test:strong"]
+            );
+            assert_eq!(reader.query_count(&program)?, Some((3, 2)));
+            let mut members = reader.query_keys(&program, QueryPopulation::Answer)?;
+            members.sort_unstable();
+            let mut page_keys: Vec<_> = rows
+                .iter()
+                .map(|row| row["_pk"].as_i64().unwrap())
+                .collect();
+            page_keys.sort_unstable();
+            assert_eq!(members, page_keys);
+            Ok(())
+        })
+        .unwrap();
+    let limited = crate::query::compile(
+        &format!("{query} | first 2 | where id:test:middle"),
+        &options,
+    )
+    .unwrap();
+    reader
+        .with_query_context(&limited, Some(&near), || -> Result<_, SelectionError> {
+            assert!(pages(&reader, &limited).is_empty());
+            assert!(
+                reader
+                    .query_keys(&limited, QueryPopulation::Answer)?
+                    .is_empty()
+            );
+            assert_eq!(reader.query_count(&limited)?, Some((0, 0)));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn fused_members_avoid_relevance_work() {
+    let fixture = many_hits(2048, false);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let program = crate::query::compile(
+        "messages where needle similar:report",
+        &options_for_search(),
+    )
+    .unwrap();
+    let crate::query::Statements::Keyed(keyed) = &program.statements else {
+        panic!("expected keyed search");
+    };
+    // Both statements answer the same request. The reference enumerates
+    // members from the ranked page keys, as keyed member reads used to.
+    let ranked = format!("SELECT _pk, _near FROM ({})", keyed.keys);
+    let members = program.statements.members(true);
+    let params = crate::selection::values(&program.params);
+    let read = |sql| {
+        let (mut rows, steps) = counted(&reader, || reader.query(sql, &params).unwrap());
+        rows.sort_unstable_by_key(|row| row["_pk"].as_i64().unwrap());
+        (rows, steps)
+    };
+    let (expected, ranked_steps) = read(&ranked);
+    let (rows, member_steps) = read(&members);
+    assert_eq!(rows.len(), 2049);
+    assert_eq!(rows, expected);
+    eprintln!(
+        "fused search member work: {ranked_steps} ranked-key steps, {member_steps} membership steps"
+    );
+    assert!(member_steps < ranked_steps / 2);
+}
+
+#[test]
 fn rare_word_steps_stay_flat_as_unrelated_history_grows_with_or_without_statistics() {
     let small = archive(100, false);
     let large = archive(2000, false);
