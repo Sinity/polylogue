@@ -492,7 +492,9 @@ version, or the index is being built again. There is no second builder.
   with the one function: the inputs the archive committed after the commit
   number it has looked through, and a walk of every input. A chain made
   pending by a new parser version needs no signal: its state row names the
-  version it was parsed under, and the walk meets it.
+  version it was parsed under, and the walk meets it. Catch-up sets the
+  walk's archive cutoff when it requests the walk. New captures can commit
+  while the index reaches that cutoff and still enter through the commit path.
 - **Capture and catch-up share only the archive.** Catch-up never reads a
   source. A capture that commits is found by its commit; a lost wake-up loses
   nothing. Capture reads the serving index in one place: repository lookups

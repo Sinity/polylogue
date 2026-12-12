@@ -83,6 +83,15 @@ fn known_inputs_choose_the_latest_usable_observation() {
         });
     }
     fixture.store_step(rollout(&manual, Change::First, import, &[b'r'; 5], 5));
+    // A later observation of the imported bytes is 'back'. The input is
+    // still an import and must not hide the watched disappearance.
+    fixture.store_step(rollout(
+        &manual,
+        Change::Unchanged,
+        observed("m", SESSION, 301, Some((5, 6, 5, 7, 8))),
+        b"",
+        5,
+    ));
     fixture.store_step(rollout(
         "watched",
         Change::Unchanged,
@@ -129,6 +138,13 @@ fn known_inputs_choose_the_latest_usable_observation() {
     assert!(gone.facts.is_none());
     assert_eq!(gone.chain, Some(1));
     assert_eq!(gone.stored, 20);
+    assert_eq!(
+        reader
+            .known_watched_input_at("m", SESSION.as_bytes())
+            .unwrap()
+            .as_ref(),
+        Some(gone)
+    );
     let state = reader
         .chain_state(&gone.input_id, gone.chain.unwrap())
         .unwrap();
@@ -267,4 +283,100 @@ fn known_point_lookup_only_visits_its_paths_revision_histories() {
         unrelated <= small + 1000,
         "base: {small} VM steps; unrelated history: {unrelated}"
     );
+}
+
+#[test]
+fn startup_reads_fewer_pages_than_the_archive_even_with_scattered_paths() {
+    // Every round visits the same files. Reversing the bits scatters
+    // adjacent paths across the observation table in commit order.
+    let fixture = WriterArchive::new();
+    let inputs: Vec<_> = (0..1024).map(|i| format!("input-{i}")).collect();
+    for n in 1..=4 {
+        let steps = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                let path = format!("/project/{:016x}/session.jsonl", i.reverse_bits());
+                let change = if n == 1 {
+                    Change::First
+                } else {
+                    Change::Unchanged
+                };
+                rollout(
+                    input,
+                    change,
+                    observed("m", &path, 5 - n, Some((1, n as u64, 0, 1, 2))),
+                    b"",
+                    0,
+                )
+            })
+            .collect();
+        fixture.store_steps(steps);
+    }
+    // A 64 KiB cache per database cannot hide repeated random fetches.
+    let pool = crate::ReadPool::with_budget(&fixture.archive, 1, 6 * 64 * 1024).unwrap();
+    let reader = pool.reader().unwrap();
+    let total: u64 = reader
+        .conn()
+        .unwrap()
+        .pragma_query_value(Some("inputs"), "page_count", |row| row.get(0))
+        .unwrap();
+    reader.take_page_reads().unwrap();
+    let known = reader.known_watched_inputs("m").unwrap();
+    let pages = reader.take_page_reads().unwrap();
+    assert_eq!(known.len(), inputs.len());
+    assert!(known.iter().all(|input| input.facts.unwrap().inode == 4));
+    assert!(
+        pages <= total,
+        "read {pages} pages from a {total}-page archive"
+    );
+}
+
+#[test]
+fn watched_positions_keep_byte_paths_and_apply_appends_at_the_same_inode() {
+    let fixture = WriterArchive::new();
+    let old = b"/source-\xfe";
+    let new = b"/source-\xff";
+    let at = |path: &[u8], size: u64| {
+        let mut o = seen("m", &String::from_utf8_lossy(path), 100 - size as i64);
+        o.path_bytes = path.to_vec();
+        o.facts = Some(crate::FileFacts {
+            device: 1,
+            inode: 2,
+            size,
+            mtime_ns: 10 + i128::from(size),
+            ctime_ns: 20 + i128::from(size),
+        });
+        Some(o)
+    };
+    fixture.store_step(rollout("a", Change::First, at(old, 3), b"abc", 3));
+    fixture.store_step(rollout("a", Change::Disappeared, at(old, 3), b"", 3));
+    fixture.store_step(rollout("a", Change::Unchanged, at(new, 3), b"", 3));
+    fixture.store_step(rollout(
+        "a",
+        Change::Appended { from: 3 },
+        at(new, 5),
+        b"de",
+        5,
+    ));
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let known = reader.known_watched_inputs("m").unwrap();
+    assert_eq!(known.len(), 2);
+    let appended = crate::FileFacts {
+        device: 1,
+        inode: 2,
+        size: 5,
+        mtime_ns: 15,
+        ctime_ns: 25,
+    };
+    for (path, facts) in [(old, None), (new, Some(appended))] {
+        let input = known.iter().find(|i| i.path_bytes == path).unwrap();
+        assert_eq!(input.facts, facts);
+        assert_eq!((input.chain, input.stored), (Some(1), 5));
+        assert_eq!(
+            reader.known_watched_input_at("m", path).unwrap().as_ref(),
+            Some(input)
+        );
+    }
 }
