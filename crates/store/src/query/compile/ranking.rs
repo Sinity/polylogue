@@ -118,7 +118,8 @@ impl TopLevel {
 pub(crate) struct TextRank {
     pub expression: String,
     pub source: Option<units::HitSource>,
-    pub leg: Option<FullTextPart>,
+    pub leg: FullTextPart,
+    pub plans: bool,
 }
 
 /// A ranked text term that search plans can read: the statements that
@@ -133,6 +134,8 @@ pub(crate) struct FullTextPart {
     /// The CTE of `(text_id, rank)`; its hit CTEs are named after it.
     pub name: String,
     pub ctes: std::ops::Range<usize>,
+    /// The same membership relation without scores or chosen sources.
+    pub matching: Vec<String>,
     /// The hit CTEs reading the scope's candidate blocks, when the scope
     /// may drive.
     pub scoped: Option<Vec<String>>,
@@ -236,7 +239,7 @@ impl Ranking {
 
     pub fn leg(&self) -> Option<&FullTextPart> {
         match self {
-            Ranking::Text(text) => text.leg.as_ref(),
+            Ranking::Text(text) if text.plans => Some(&text.leg),
             _ => None,
         }
     }

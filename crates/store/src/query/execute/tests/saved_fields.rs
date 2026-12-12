@@ -746,7 +746,13 @@ fn alternate_true_admits_alternate_text() {
         opts.fields = vec!["id".into()];
         let program = crate::query::compile(text, &opts).unwrap();
         let pool = crate::ReadPool::open(&archive.archive).unwrap();
-        let mut rows = pool.reader().unwrap().query_rows(&program).unwrap();
+        let reader = pool.reader().unwrap();
+        let mut rows = reader.query_rows(&program).unwrap();
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((rows.len() as u64, 0)),
+            "{text}"
+        );
         for row in &mut rows {
             present(&program, row).unwrap();
         }
