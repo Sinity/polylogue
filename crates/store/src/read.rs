@@ -1340,8 +1340,9 @@ impl Reader<'_> {
         self.restarts.get()
     }
 
-    /// Ends the read in progress; the next access starts a new one.
-    pub(crate) fn restart(&self) -> Result<()> {
+    /// End the current snapshot. The daemon uses this between independent
+    /// status queries. Composed reads must retry as a unit across a restart.
+    pub fn restart(&self) -> Result<()> {
         if let Some(started) = self.started.get()
             && !self.ended.get()
         {
