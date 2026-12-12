@@ -525,13 +525,13 @@ impl Unit {
 /// header and the spans of its blocks from the same row as the folds.
 pub(super) struct MessageFields {
     role: String,
-    version: Option<Vec<u8>>,
+    version: Vec<u8>,
     tokens: [Option<i64>; 3],
     place: MessagePlace,
 }
 
 impl MessageFields {
-    pub(super) const COLUMNS: &str = "m.role, m.version_hash,
+    pub(super) const COLUMNS: &str = ", m.role, s.hash,
         m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.on_active_path,
         CASE WHEN m.duplicate_of IS NULL THEN EXISTS(
             SELECT 1 FROM message c INDEXED BY message_parent
@@ -556,20 +556,7 @@ impl MessageFields {
         digest.update(b"message\0");
         digest.update(message.id.as_bytes());
         digest.update(b"\0");
-        match &self.version {
-            Some(version) => {
-                digest.update(version);
-            }
-            None => {
-                let last = message
-                    .blocks
-                    .iter()
-                    .map(|block| block.pk)
-                    .max()
-                    .unwrap_or(0);
-                digest.update(format!("{}:{last}", message.blocks.len()).as_bytes());
-            }
-        }
+        digest.update(&self.version);
         for value in [
             Some(self.role.as_str()),
             message.prompt_kind.as_deref(),
@@ -739,22 +726,23 @@ pub(crate) mod counted {
 fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     #[cfg(any(test, feature = "fixture"))]
     counted::add(&counted::EVENT_ROWS, 1);
+    let data_length: i64 = row.get(6)?;
     Ok(EventRow {
         pk: row.get(0)?,
         id: row.get(1)?,
         at: row.get(3)?,
-        anchor: row.get(5)?,
-        seq: row.get(6)?,
-        order: row.get(10)?,
+        anchor: row.get(4)?,
+        seq: row.get(5)?,
+        order: row.get(9)?,
         body: EventBody::Read {
             kind: row.get(2)?,
-            data_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+            data_bytes: data_length.max(0) as u64,
             data: None,
             data_at: match row.get::<_, Option<i64>>(7)? {
                 Some(group) => Some(crate::content::ContentRange {
                     group,
                     start: row.get(8)?,
-                    length: row.get(9)?,
+                    length: data_length,
                 }),
                 None => None,
             },
@@ -791,16 +779,20 @@ fn events_from(
     extra: &BTreeSet<i64>,
 ) -> Result<Vec<EventRow>> {
     // Read the data only for the event kinds whose line holds it.
-    let columns = format!(
-        "e.pk, e.id, e.kind, e.at, e.data_length, {EVENT_ANCHOR}, e.position,
-         CASE WHEN e.kind IN ('compaction','microcompaction') THEN e.content_group END,
-         e.content_start + e.content_length, e.data_length, e.session_order"
-    );
+    let columns = |anchor: &str| {
+        format!(
+            "e.pk, e.id, e.kind, e.at, {anchor}, e.position, s.data_length,
+             CASE WHEN e.kind IN ('compaction','microcompaction') THEN s.content_group END,
+             s.content_start + s.content_length, e.session_order"
+        )
+    };
+    const SOURCE: &str = "JOIN event_parse s ON s.pk = e.statement_pk";
     let Some(point) = point else {
         let mut events: Vec<EventRow> = conn
             .prepare_cached(&format!(
-                "SELECT {columns} FROM event e INDEXED BY event_session
-                 WHERE e.session_pk = ?1 ORDER BY e.position, e.id"
+                "SELECT {} FROM event e INDEXED BY event_session {SOURCE}
+                 WHERE e.session_pk = ?1 ORDER BY e.position, e.id",
+                columns(EVENT_ANCHOR),
             ))?
             .query_map([session_pk], event_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -812,11 +804,13 @@ fn events_from(
     // be loaded here: the message body and its layout fields follow in the
     // shared ordered stream.
     let mut following = conn.prepare_cached(&format!(
-        "SELECT {columns}
+        "SELECT {}
          FROM message m INDEXED BY message_session
          CROSS JOIN event e INDEXED BY event_after_id ON e.after_message_id = m.id
+         {SOURCE}
          WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND e.session_pk = ?1
-           AND (m.session_order, m.id) >= (?2, ?3)"
+           AND (m.session_order, m.id) >= (?2, ?3)",
+        columns("m.pk"),
     ))?;
     for event in following.query_map(
         params![session_pk, point.key.order(), point.key.message_id()],
@@ -826,7 +820,8 @@ fn events_from(
         found.insert(event.pk, event);
     }
     let mut by_pk = conn.prepare_cached(&format!(
-        "SELECT {columns} FROM event e WHERE e.pk = ?1 AND e.session_pk = ?2"
+        "SELECT {} FROM event e {SOURCE} WHERE e.pk = ?1 AND e.session_pk = ?2",
+        columns(EVENT_ANCHOR),
     ))?;
     for &pk in extra {
         if found.contains_key(&pk) {

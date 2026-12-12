@@ -74,12 +74,14 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Walk> {
              SELECT m.id, e.kind, e.at, e.id AS event_id, r.id AS input_id, r.origin,
                     row_number() OVER (
                       PARTITION BY r.id ORDER BY
-                        (SELECT coalesce(p.latest_revision, p.chain) FROM parse_state p
-                         WHERE p.input_pk = e.input_pk AND p.chain = e.source_chain) DESC,
+                        coalesce(p.latest_revision, p.chain) DESC,
                         e.position DESC, e.id
                     ) AS newest
-             FROM event e LEFT JOIN message m ON m.id = e.after_message_id
-             JOIN input_key r ON r.pk = e.input_pk
+             FROM event e
+             JOIN event_parse s ON s.pk = e.statement_pk
+             JOIN input_key r ON r.pk = s.input_pk
+             LEFT JOIN parse_state p ON p.input_pk = s.input_pk AND p.chain = s.chain
+             LEFT JOIN message m ON m.id = e.after_message_id
              WHERE e.session_pk = ?1
                AND e.kind IN ('active_leaf','active_path_empty','active_path_unknown')
                AND ((e.kind = 'active_leaf' AND m.pk IS NOT NULL)
@@ -93,14 +95,16 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Walk> {
              SELECT m.parent_id FROM message m JOIN path ON m.id = path.id
              WHERE m.parent_id IS NOT NULL),
            marked(pk, was, v) AS (
-             SELECT pk, on_active_path,
+             SELECT m.pk, m.on_active_path,
                     CASE WHEN EXISTS (SELECT 1 FROM marker WHERE kind <> 'active_path_unknown') THEN
-                      CASE WHEN id IN (SELECT id FROM path) THEN 1
+                      CASE WHEN m.id IN (SELECT id FROM path) THEN 1
                            WHEN (SELECT origin FROM marker) = 'hermes'
-                             AND (SELECT origin FROM input_key WHERE pk=message.input_pk) = 'hermes-snapshot'
+                             AND EXISTS (
+                               SELECT 1 FROM message_parse s JOIN input_key r ON r.pk = s.input_pk
+                               WHERE s.pk = m.statement_pk AND r.origin = 'hermes-snapshot')
                            THEN NULL ELSE 0 END
                     END
-             FROM message WHERE session_pk = ?1)
+             FROM message m WHERE m.session_pk = ?1)
          SELECT pk, v, NULL, NULL, NULL FROM marked WHERE was IS NOT v
          UNION ALL
          SELECT NULL, NULL, path.id, m.session_pk, m.parent_id

@@ -251,33 +251,18 @@ pub(crate) fn relations(statements: &[LinkStatement]) -> Vec<Relation> {
 /// them, in its order: each parent with a branch point and whether the
 /// child's file copies the prefix. A fork, continuation or resume link
 /// gives one, and so does any link or recorded copy that says the prefix is
-/// copied. Read from the session's links in one pass ([`links_where`]).
+/// copied.
 pub(crate) fn inherited_prefixes(
     conn: &Connection,
     child: &str,
 ) -> Result<Vec<(String, Option<String>, bool)>> {
-    let mut prefixes: std::collections::BTreeSet<(String, Option<String>, bool)> =
-        links_where(conn, End::Child, child)?
-            .into_iter()
-            .filter(|link| {
-                !link.is_reference()
-                    && (matches!(link.kind.as_str(), "fork" | "continuation" | "resume")
-                        || link.copies_prefix)
-            })
-            .map(|link| (link.parent, link.branch_point, link.copies_prefix))
-            .collect();
-    let linked: std::collections::HashSet<String> =
-        prefixes.iter().map(|prefix| prefix.0.clone()).collect();
-    let copied: Vec<String> = conn.values(
-        "SELECT DISTINCT parent_id FROM shared_prefix WHERE child_id = ?1",
-        [child],
-    )?;
-    for parent in copied {
-        if !linked.contains(&parent) {
-            prefixes.insert((parent, None, true));
-        }
-    }
-    Ok(prefixes.into_iter().collect())
+    Ok(conn
+        .prepare_cached(
+            "SELECT parent_id, branch_point, copies_prefix FROM session_prefix
+             WHERE child_id = ?1 ORDER BY parent_id, branch_point, copies_prefix",
+        )?
+        .query_map([child], |row| <(_, _, _)>::try_from(row))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The walk advances only when all recorded structural edges name one parent.
