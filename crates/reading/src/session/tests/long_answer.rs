@@ -163,7 +163,7 @@ impl ReadServices for Services {
     }
 }
 
-fn read(
+pub(super) fn read(
     reader: &Reader<'_>,
     services: &Services,
     conversation: &str,

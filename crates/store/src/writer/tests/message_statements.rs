@@ -230,6 +230,19 @@ fn late_chatgpt_owner_and_retracted_content_keep_exact_field_sources() {
     w.writer.flush().unwrap();
     let before = pool.reader().unwrap();
     assert_eq!(shown(&before, "original").as_deref(), Some("source-model"));
+    for (name, inherited) in [("original", false), ("branch", true)] {
+        let mut sources = Vec::new();
+        before
+            .select_messages(&native(name), true)
+            .unwrap()
+            .visit_with_sources(Default::default(), |message, parse| {
+                assert_eq!(message.content_hash().unwrap(), parse.blocks.source_version);
+                sources.push((message.session, message.model, parse.inherited));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(sources, [(native("branch"), None, inherited)]);
+    }
     let branch_credit = json!({
         "input":"branch-capture", "source_start":20, "source_length":5, "model_source":"original-capture"
     });
@@ -430,6 +443,221 @@ fn a_joint_export_withdraws_each_conversation_claim_independently() {
         replace(&w, reading(None));
         assert_eq!(pool.reader().unwrap().query(claims, &[]).unwrap(), sources);
     }
+}
+
+fn joint_export(claims: Vec<MessageRow>) -> Batch {
+    let input = polylogue_model::BlobHash::of(&SOURCE_RECORD).to_string();
+    let mut source = batch(&input, Route::Export, 0, claims, &[]);
+    source.input.format = "chatgpt".into();
+    for session in ["chatgpt:original", "chatgpt:branch"] {
+        source.parse[0].output.sessions.push(Session::new(
+            SessionId::parse(session).unwrap(),
+            SessionKind::Main,
+        ));
+    }
+    source
+}
+
+fn joint_claim(session: &str, offset: u64, text: Option<&str>) -> MessageRow {
+    let mut message = text_message("shared", "s", Role::Assistant, "", None);
+    message.id = MessageId::parse("chatgpt:shared").unwrap();
+    message.session = SessionId::parse(&format!("chatgpt:{session}")).unwrap();
+    message
+        .set_time(None, polylogue_model::TimeAccuracy::UNKNOWN)
+        .unwrap();
+    message.blocks = text
+        .into_iter()
+        .map(|text| Block::Text { text: text.into() })
+        .collect();
+    let mut claim = row(offset, message);
+    claim.end = offset + 5;
+    claim
+}
+
+#[test]
+fn joint_export_lends_fields_without_changing_the_source_record() {
+    use polylogue_model::{Precision, TimeQuality, read::TraceStep};
+    let body = joint_claim("original", 10, Some("original answer"));
+    let id = &body.message.id;
+    let reading = |time: Option<i64>, model: &str| {
+        let mut claims = vec![body.clone()];
+        if let Some(time) = time {
+            let mut donor = joint_claim("branch", 50, None);
+            donor.message.at = Timestamp::from_unix_ms(time);
+            donor.message.at_quality = TimeQuality::Intrinsic;
+            donor.message.at_precision = Some(Precision::Second);
+            donor.message.model = Some(model.into());
+            donor.message.usage.output = Some(17);
+            claims.push(donor);
+        }
+        joint_export(claims)
+    };
+    let w = test_archive();
+    w.store_reading(reading(Some(1_000), "first"), Some(&SOURCE_RECORD))
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let check = |reader: &crate::Reader<'_>, time: Option<i64>, model: Option<&str>| {
+        let mut expected = body.message.clone();
+        if let Some(time) = time {
+            expected.at = Timestamp::from_unix_ms(time);
+            expected.at_quality = TimeQuality::Intrinsic;
+            expected.at_precision = Some(Precision::Second);
+            expected.model = model.map(str::to_owned);
+            expected.usage.output = Some(17);
+        }
+        assert_eq!(
+            reader.messages(&body.message.session, false).unwrap(),
+            [expected]
+        );
+        let trace = reader
+            .record_chain(&polylogue_model::Reference::Message(id.clone()))
+            .unwrap()
+            .unwrap();
+        let ranges: Vec<_> = trace
+            .chain
+            .into_iter()
+            .filter_map(|step| match step {
+                TraceStep::InputRecord {
+                    start, end, shown, ..
+                } => Some((start, end, shown)),
+                _ => None,
+            })
+            .collect();
+        let mut sources = vec![(10, 15, true)];
+        if time.is_some() {
+            sources.push((50, 55, false));
+        }
+        assert_eq!(ranges, sources);
+        let (source, blocks) = reader.message_with_block_selection(id).unwrap().unwrap();
+        assert_eq!(source, body.message);
+        assert_eq!(source.content_hash().unwrap(), blocks.source_version);
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT at FROM message_parse WHERE session_id='chatgpt:original'",
+                    &[]
+                )
+                .unwrap(),
+            [json!({"at":null})]
+        );
+        let groups = reader
+            .query(
+                "SELECT field_group FROM message_route ORDER BY field_group",
+                &[],
+            )
+            .unwrap();
+        if time.is_some() {
+            assert_eq!(
+                groups,
+                ["model", "time", "usage"].map(|field_group| json!({ "field_group": field_group }))
+            );
+        } else {
+            assert!(groups.is_empty());
+        }
+    };
+    let pinned = pool.reader().unwrap();
+    check(&pinned, Some(1_000), Some("first"));
+    replace(&w, reading(Some(2_000), "second"));
+    check(&pool.reader().unwrap(), Some(2_000), Some("second"));
+    replace(&w, reading(None, ""));
+    check(&pool.reader().unwrap(), None, None);
+    check(&pinned, Some(1_000), Some("first"));
+}
+
+#[test]
+fn joint_export_fields_must_agree_with_the_whole_sparse_union() {
+    use polylogue_model::bundle::ShownBlocks;
+    let mut full = joint_claim("original", 10, Some("first")).message;
+    full.blocks.push(Block::Text {
+        text: "second".into(),
+    });
+    let partial = |ordinal: usize| {
+        let mut claim = row(10, full.clone());
+        claim.end = 15;
+        claim.message.blocks = vec![full.blocks[ordinal].clone()];
+        claim.attributes.block_selection = Some(ShownBlocks {
+            source_version: full.content_hash().unwrap(),
+            block_count: 2,
+            block_ordinals: vec![ordinal as u64],
+        });
+        claim
+    };
+    let mut donor = joint_claim("branch", 50, Some("first"));
+    donor.message.model = Some("short-only".into());
+    donor.message.usage.output = Some(1);
+    let export = joint_export(vec![partial(1), donor.clone()]);
+    let mut capture = batch("capture", Route::Capture, 0, vec![partial(0)], &[]);
+    capture.input.format = "browser-capture".into();
+    capture.parse[0]
+        .output
+        .sessions
+        .push(Session::new(full.session.clone(), SessionKind::Main));
+    let w = test_archive();
+    w.store_reading(capture, Some(&[b'c'; 100])).unwrap();
+    w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let pinned = pool.reader().unwrap();
+    assert_eq!(
+        pinned.messages(&full.session, false).unwrap().as_slice(),
+        std::slice::from_ref(&full)
+    );
+    // The same-session exception for finished text must compare both
+    // recovered text blocks too, even if the first fragment agrees.
+    let mut short = joint_claim("original", 10, Some("first"));
+    short.message.model = Some("short-finished".into());
+    short.message.stop_reason = Some("end_turn".into());
+    let mut other = batch("other", Route::Recorded, 0, vec![short], &[]);
+    other.input.format = "chatgpt".into();
+    w.store_reading(other, Some(&[b'o'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&full.session, false)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&full)
+    );
+    donor.message.blocks.clone_from(&full.blocks);
+    replace(&w, joint_export(vec![partial(1), donor.clone()]));
+    let mut expected = full.clone();
+    expected.model = donor.message.model;
+    expected.usage = donor.message.usage;
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&full.session, false)
+            .unwrap(),
+        [expected]
+    );
+    // Removing the second fragment leaves a hole. The shorter complete
+    // message can no longer lend usage to this partial version.
+    let mut shorter = joint_claim("branch", 50, Some("first"));
+    shorter.message.usage.output = Some(1);
+    replace(&w, joint_export(vec![shorter]));
+    let now = pool.reader().unwrap();
+    assert_eq!(
+        now.messages(&full.session, false).unwrap()[0].usage.output,
+        None
+    );
+    let fragment = partial(0);
+    assert_eq!(
+        now.message_with_block_selection(&full.id).unwrap().unwrap(),
+        (
+            fragment.message,
+            fragment.attributes.block_selection.unwrap()
+        )
+    );
+    replace(&w, joint_export(vec![partial(1)]));
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&full.session, false)
+            .unwrap(),
+        [full]
+    );
 }
 
 fn with_call() -> Vec<Message> {

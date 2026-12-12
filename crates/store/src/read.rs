@@ -84,36 +84,12 @@ pub struct MessageParse {
     pub blocks: ShownBlocks,
     pub committed: Option<u64>,
     pub ordinal: u64,
+    /// Membership in the selected history is independent of the session
+    /// named by the content statement.
+    pub inherited: bool,
     /// Whether the message is on its session's active path; unknown when
     /// the session marks no active leaf.
     pub on_active_path: Option<bool>,
-}
-
-/// Where a shown message sits, and the version its commit is read for.
-struct MessageArrival {
-    order: Option<i64>,
-    /// The message's ID and shown version, when it has one.
-    version: Option<(String, Vec<u8>)>,
-    on_active_path: Option<bool>,
-}
-
-impl MessageArrival {
-    /// The commit, the snapshot ordinal and the active-path state.
-    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64, Option<bool>)> {
-        let order =
-            order::checked(self.order.ok_or_else(|| {
-                StoreError::stored(0, "message snapshot ordinal was not selected")
-            })?)?;
-        let on_active_path = self.on_active_path;
-        Ok((self.resolve(conn)?, order, on_active_path))
-    }
-
-    fn resolve(self, conn: &Connection) -> Result<Option<u64>> {
-        let Some((id, hash)) = self.version else {
-            return Ok(None);
-        };
-        version_commit(conn, &id, &hash)
-    }
 }
 
 row! {
@@ -188,10 +164,23 @@ row! {
 row! {
     /// A shown message's version.
     struct MessageCommit {
+        stated_id: String,
         version_hash: Vec<u8>,
     }
     statements {
-        const OF_MESSAGE = "SELECT m.version_hash FROM message m WHERE m.id=?1 AND m.version_hash IS NOT NULL";
+        const OF_MESSAGE = "SELECT coalesce(m.stated_id,m.id) AS stated_id, m.version_hash FROM message m WHERE m.id=?1 AND m.version_hash IS NOT NULL";
+    }
+}
+
+row! {
+    /// The composed fields shown on a transcript header for a source record.
+    struct ShownHeader {
+        at_time: Json<(Option<polylogue_model::Timestamp>, polylogue_model::TimeAccuracy)>,
+        model: Option<String>,
+    }
+    statements {
+        const OF_VERSION = "SELECT at_time, model FROM message
+            WHERE (id=?1 OR stated_id=?1) AND version_hash=?2";
     }
 }
 
@@ -215,7 +204,7 @@ macro_rules! message_columns {
             m.cache_write_1h_tokens, m.speed, m.version_hash, m.original_blocks,
             CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
             CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
-            m.on_active_path,
+            m.on_active_path, m.content_group, m.content_start, m.content_length,
             "
     };
 }
@@ -246,6 +235,9 @@ row! {
         source_input: Option<String>,
         source_chain: Option<i64>,
         on_active_path: Option<bool>,
+        content_group: i64,
+        content_start: i64,
+        content_length: i64,
         record_order: Option<i64>,
     }
     statements {
@@ -1036,6 +1028,7 @@ impl rusqlite::ToSql for SqlValue {
 }
 
 struct MessageContent<'a> {
+    /// A portable source record carries its order. A composed visit skips both.
     order: RecordOrder,
     structured: bool,
     visibility: Option<&'a parents::Visibility>,
@@ -1473,7 +1466,9 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    /// The shown reading and its original block positions in this snapshot.
+    /// The content statement and its original block positions in this snapshot.
+    /// Its header belongs to the source version, even when the session shows
+    /// fields supplied by another statement.
     pub fn message_with_block_selection(
         &self,
         id: &MessageId,
@@ -1510,6 +1505,28 @@ impl Reader<'_> {
         Ok(Some((message, selection)))
     }
 
+    /// Display time and model for the selected source version. A different
+    /// version under the same name cannot supply its presentation.
+    pub fn message_header(
+        &self,
+        id: &MessageId,
+        version: polylogue_model::BlobHash,
+    ) -> Result<Option<(polylogue_model::read::TimeValue, Option<String>)>> {
+        Ok(self
+            .conn()?
+            .maybe(
+                &ShownHeader::OF_VERSION,
+                params![id.to_string(), version.0.as_slice()],
+            )?
+            .map(|header| {
+                let Json((at, evidence)) = header.at_time;
+                (
+                    polylogue_model::read::TimeValue { at, evidence },
+                    header.model,
+                )
+            }))
+    }
+
     /// Commit of the shown stored rows, including all contributing sparse
     /// parses. A parse of a source file uses its source extent commit; an
     /// older record without one stays unknown.
@@ -1517,12 +1534,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
         match conn.maybe(&MessageCommit::OF_MESSAGE, [id.to_string()])? {
-            Some(commit) => MessageArrival {
-                order: None,
-                version: Some((id.to_string(), commit.version_hash)),
-                on_active_path: None,
-            }
-            .resolve(conn),
+            Some(commit) => version_commit(conn, &commit.stated_id, &commit.version_hash),
             None => Ok(None),
         }
     }
@@ -1560,14 +1572,6 @@ impl Reader<'_> {
         parents::own_keys(self.conn()?, session)
     }
 
-    /// A message's blocks; without `structured`, tool results lack their
-    /// structured data (`block.data`), which is then neither read nor decoded.
-    fn message_blocks(&self, message: MessagePk, structured: bool) -> Result<Vec<Block>> {
-        let conn = self.conn()?;
-        let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
-        crate::ordered_blocks::message(conn, message.0, structured, &mut reader)
-    }
-
     fn resident_groups(&self) -> &Arc<crate::content::ResidentGroups> {
         &self
             .started
@@ -1588,12 +1592,7 @@ impl Reader<'_> {
         from: Option<MessagePk>,
         content: MessageContent<'_>,
         mut keep: impl FnMut(MessagePk) -> bool,
-        visit: &mut impl FnMut(
-            MessagePk,
-            Message,
-            Option<ShownBlocks>,
-            MessageArrival,
-        ) -> std::ops::ControlFlow<()>,
+        visit: &mut impl FnMut(MessagePk, Message, Option<MessageParse>) -> std::ops::ControlFlow<()>,
     ) -> Result<std::ops::ControlFlow<()>> {
         use rusqlite::types::Value;
         let start = match from {
@@ -1646,14 +1645,6 @@ impl Reader<'_> {
             if !keep(pk) {
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
-            let named = row.id.to_string();
-            let unreadable =
-                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
-            let attrs: Option<serde_json::Value> = row
-                .attrs_json
-                .map(|attrs| serde_json::from_str(&attrs))
-                .transpose()
-                .map_err(|_| unreadable("unparseable attributes"))?;
             let (role, kind) = (row.role, row.prompt_kind);
             let visible = match content.visibility {
                 None => true,
@@ -1670,8 +1661,9 @@ impl Reader<'_> {
                     )?
                     .unwrap_or(false),
             };
+            let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
             let mut blocks = if visible {
-                self.message_blocks(pk, content.structured)?
+                crate::ordered_blocks::message(self.conn()?, pk.0, content.structured, &mut reader)?
             } else {
                 Vec::new()
             };
@@ -1682,6 +1674,45 @@ impl Reader<'_> {
             {
                 self.resolve_stored_blocks(input, chain, &mut blocks)?;
             }
+            // Sourced visits emit portable records. The content version
+            // identifies its own header, even when placement or fields differ.
+            if let Some(ordinal) = record_order {
+                let bytes = reader.bytes(self.conn()?, crate::content::ContentRange {
+                    group: row.content_group,
+                    start: row.content_start,
+                    length: row.content_length,
+                })?;
+                let (mut original, _) = crate::encoding::read_message_fields(bytes)?;
+                let hash = row.version_hash.ok_or_else(|| StoreError::stored_data("the message has no source parse"))?;
+                let stored = match (visible, &row.original_blocks) {
+                    (true, _) => blocks.len(),
+                    (false, Some(_)) => 0,
+                    (false, None) => self.conn()?.query_row(
+                        "SELECT count(*) FROM block WHERE message_pk=?1",
+                        [pk],
+                        |row| row.get(0),
+                    )?,
+                };
+                original.blocks = blocks;
+                let parse = MessageParse {
+                    blocks: crate::ordered_blocks::selection(
+                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
+                    )?,
+                    committed: version_commit(self.conn()?, &original.id.to_string(), &hash)?,
+                    ordinal: order::checked(ordinal)?,
+                    on_active_path: row.on_active_path,
+                    inherited: false,
+                };
+                return Ok(visit(pk, original, Some(parse)));
+            }
+            let named = row.id.to_string();
+            let unreadable =
+                |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
+            let attrs: Option<serde_json::Value> = row
+                .attrs_json
+                .map(|attrs| serde_json::from_str(&attrs))
+                .transpose()
+                .map_err(|_| unreadable("unparseable attributes"))?;
             let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
@@ -1725,30 +1756,7 @@ impl Reader<'_> {
                     .map_err(|_| unreadable("an unparseable production record"))?
                     .unwrap_or_default(),
             };
-            let version = row.version_hash.clone().map(|hash| (named.clone(), hash));
-            let block_selection = row
-                .version_hash
-                .map(|hash| {
-                    let stored = match (visible, &row.original_blocks) {
-                        (true, _) => message.blocks.len(),
-                        (false, Some(_)) => 0,
-                        (false, None) => self.conn()?.query_row(
-                            "SELECT count(*) FROM block WHERE message_pk=?1",
-                            [pk],
-                            |row| row.get(0),
-                        )?,
-                    };
-                    crate::ordered_blocks::selection(
-                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
-                    )
-                })
-                .transpose()?;
-            let commit = MessageArrival {
-                order: record_order,
-                version,
-                on_active_path: row.on_active_path,
-            };
-            Ok(visit(pk, message, block_selection, commit))
+            Ok(visit(pk, message, None))
         })
     }
 
@@ -2236,6 +2244,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ReadPosition>();
     check.row::<SessionMessageSource>();
     check.row::<MessageCommit>();
+    check.row::<ShownHeader>();
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();

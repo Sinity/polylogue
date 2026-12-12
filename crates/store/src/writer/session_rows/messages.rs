@@ -2010,14 +2010,35 @@ impl MessageHeaders {
 
 enum MessageCandidate {
     Fields(Rc<MessageHeader>),
-    Sparse(Box<ParsedMessage>),
+    Sparse {
+        value: Box<ParsedMessage>,
+        blocks: Option<[u8; 32]>,
+    },
 }
 
 impl MessageCandidate {
+    fn sparse(value: ParsedMessage) -> Result<Self> {
+        // The stored block hash covers just the fragment. Compare what this
+        // version would show, including the positions of any remaining holes.
+        let blocks = if value.selection.block_count == value.message.blocks.len() as u64 {
+            value.message.blocks_hash()?.map(|hash| hash.0)
+        } else {
+            Some(crate::encoding::value_hash(&(
+                value.selection.block_count,
+                &value.selection.block_ordinals,
+                &value.message.blocks,
+            ))?)
+        };
+        Ok(Self::Sparse {
+            value: Box::new(value),
+            blocks,
+        })
+    }
+
     fn fields(&self) -> (&Message, bool) {
         match self {
             Self::Fields(header) => (&header.message, header.blocks > 0),
-            Self::Sparse(value) => (&value.message, !value.message.blocks.is_empty()),
+            Self::Sparse { value, .. } => (&value.message, !value.message.blocks.is_empty()),
         }
     }
 }
@@ -2034,6 +2055,15 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
+    fn texts(&self, tx: &Connection) -> Result<Vec<i64>> {
+        match &self.value {
+            MessageCandidate::Fields(_) => text_sequence(tx, self.statement),
+            MessageCandidate::Sparse { value, .. } => {
+                Ok(value.text_ids.iter().flatten().copied().collect())
+            }
+        }
+    }
+
     fn parse(&self) -> compose::MessageClaim<'_> {
         let (message, has_content) = self.value.fields();
         compose::MessageClaim {
@@ -2044,7 +2074,12 @@ impl Candidate<'_> {
             observed: self.observed,
             completion: self.statement.completion,
             hash: &self.statement.hash,
-            blocks: self.statement.blocks_hash.as_deref(),
+            blocks: match &self.value {
+                MessageCandidate::Fields(_) => self.statement.blocks_hash.as_deref(),
+                MessageCandidate::Sparse { blocks, .. } => {
+                    blocks.as_ref().map(|hash| hash.as_slice())
+                }
+            },
             has_content,
             message,
         }
@@ -2413,7 +2448,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     held.layout.check_count(header.blocks)?;
                     MessageCandidate::Fields(header)
                 } else {
-                    MessageCandidate::Sparse(Box::new(self.value(held, &keys[i], standing, keys)?))
+                    MessageCandidate::sparse(self.value(held, &keys[i], standing, keys)?)?
                 };
                 candidates.push(Candidate {
                     position: i,
@@ -2462,9 +2497,8 @@ impl<'c> CompositionWork<'_, 'c> {
                     },
                     |n, main| {
                         // Two statements without text say nothing alike.
-                        let texts = text_sequence(tx, candidates[n].statement)?;
-                        Ok(!texts.is_empty()
-                            && texts == text_sequence(tx, candidates[main].statement)?)
+                        let texts = candidates[n].texts(tx)?;
+                        Ok(!texts.is_empty() && texts == candidates[main].texts(tx)?)
                     },
                     |session, id| {
                         let key = (session.to_owned(), id.to_owned());
@@ -2497,7 +2531,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 MessageCandidate::Fields(..) => {
                     self.value(content.statement, &keys[main], standing, keys)?
                 }
-                MessageCandidate::Sparse(value) => *value,
+                MessageCandidate::Sparse { value, .. } => *value,
             };
             composed.message.blocks = std::mem::take(&mut value.message.blocks);
             value.message = composed.message;

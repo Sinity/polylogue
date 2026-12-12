@@ -797,34 +797,19 @@ impl MessageSelection<'_, '_> {
         }
     }
 
+    /// Visit original source values with the selection's placement and
+    /// active path. Use `visit` for composed message fields.
     pub fn visit_with_sources(
         &self,
         start: MessagePosition,
         mut visit: impl FnMut(Message, MessageParse) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
-        let mut error = None;
-        let last =
-            self.visit_from_selected_blocks(start, true, |message, block_selection, arrival| {
-                match self.reader.conn().and_then(|conn| arrival.record(conn)) {
-                    Ok((committed, ordinal, on_active_path)) => visit(
-                        message,
-                        MessageParse {
-                            blocks: block_selection,
-                            committed,
-                            ordinal,
-                            on_active_path,
-                        },
-                    ),
-                    Err(err) => {
-                        error = Some(err);
-                        ControlFlow::Break(())
-                    }
-                }
-            })?;
-        match error {
-            Some(error) => Err(error),
-            None => Ok(last),
-        }
+        self.visit_from_rows(start, true, |message, parse| {
+            visit(
+                message,
+                parse.expect("a sourced visit selects the record order"),
+            )
+        })
     }
 
     /// Skip source messages before hydrating their blocks. With the start
@@ -835,37 +820,14 @@ impl MessageSelection<'_, '_> {
         start: MessagePosition,
         mut visit: impl FnMut(Message) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
-        self.visit_from_rows(start, false, |message, _, _| visit(message))
-    }
-
-    fn visit_from_selected_blocks(
-        &self,
-        start: MessagePosition,
-        ordered: bool,
-        mut visit: impl FnMut(Message, ShownBlocks, MessageArrival) -> ControlFlow<()>,
-    ) -> Result<Option<MessagePk>> {
-        let mut missing = false;
-        let last =
-            self.visit_from_rows(start, ordered, |message, block_selection, committed| {
-                match block_selection {
-                    Some(block_selection) => visit(message, block_selection, committed),
-                    None => {
-                        missing = true;
-                        ControlFlow::Break(())
-                    }
-                }
-            })?;
-        if missing {
-            return Err(StoreError::stored_data("the message has no source parse"));
-        }
-        Ok(last)
+        self.visit_from_rows(start, false, |message, _| visit(message))
     }
 
     fn visit_from_rows(
         &self,
         start: MessagePosition,
         ordered: bool,
-        mut visit: impl FnMut(Message, Option<ShownBlocks>, MessageArrival) -> ControlFlow<()>,
+        mut visit: impl FnMut(Message, Option<MessageParse>) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         if let Some(keys) = &self.with_parents {
             let mut last = None;
@@ -885,12 +847,18 @@ impl MessageSelection<'_, '_> {
                         visibility: self.visibility.as_ref(),
                     },
                     |pk| pk == key.message_pk,
-                    &mut |pk, message, block_selection, mut committed| {
+                    &mut |pk, message, mut parse| {
                         last = Some(pk);
-                        if let Some(mark) = self.copied_path.mark(key) {
-                            committed.on_active_path = mark;
+                        if let Some(parse) = &mut parse {
+                            parse.inherited = self
+                                .own
+                                .as_ref()
+                                .is_some_and(|(pk, _)| key.session_pk != *pk);
+                            if let Some(mark) = self.copied_path.mark(key) {
+                                parse.on_active_path = mark;
+                            }
                         }
-                        flow = visit(message, block_selection, committed);
+                        flow = visit(message, parse);
                         ControlFlow::Break(())
                     },
                 )?;
@@ -922,12 +890,12 @@ impl MessageSelection<'_, '_> {
         from: Option<MessagePk>,
         ordered: bool,
         keep: impl FnMut(MessagePk) -> bool,
-        mut visit: impl FnMut(Message, Option<ShownBlocks>, MessageArrival) -> ControlFlow<()>,
+        mut visit: impl FnMut(Message, Option<MessageParse>) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         let mut last = None;
-        let mut visit = |pk, message, block_selection, committed| {
+        let mut visit = |pk, message, parse| {
             last = Some(pk);
-            visit(message, block_selection, committed)
+            visit(message, parse)
         };
         if let Some((pk, id)) = &self.own {
             let _ = self.reader.visit_messages_where(

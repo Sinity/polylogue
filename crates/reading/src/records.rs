@@ -306,6 +306,7 @@ fn session(
                      blocks: block_selection,
                      committed: commit,
                      ordinal: order,
+                     inherited,
                      on_active_path,
                  }| {
                     ReadLimit::set_stage("read records: messages");
@@ -314,7 +315,7 @@ fn session(
                         // The view filter hides an abandoned branch unless
                         // `--show branches`, as a session reading does.
                         let facts = LayoutFacts {
-                            inherited: message.session != *id,
+                            inherited,
                             branch: match on_active_path {
                                 Some(true) => BranchState::Active,
                                 Some(false) => BranchState::Abandoned {

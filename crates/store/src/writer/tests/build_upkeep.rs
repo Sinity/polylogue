@@ -251,10 +251,18 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     for (id, _, _) in found {
+        let shown = MessageId::parse(&id).unwrap();
         let (message, selection) = reader
-            .message_with_block_selection(&MessageId::parse(&id).unwrap())
+            .message_with_block_selection(&shown)
             .unwrap()
             .unwrap();
+        assert_eq!(message.content_hash().unwrap(), selection.source_version);
+        assert!(reader.message_commit(&shown).unwrap().is_some());
+        let (time, _) = reader
+            .message_header(&message.id, selection.source_version)
+            .unwrap()
+            .unwrap();
+        assert_eq!(time.at, Timestamp::from_unix_ms(1_000));
         let expected = if id.ends_with("#scoped") {
             "scoped form"
         } else {
