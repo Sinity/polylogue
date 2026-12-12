@@ -553,13 +553,11 @@ fn a_suffix_cannot_hide_an_overlap_behind_its_predecessor() {
 fn releasing_a_fragmented_reader_discards_its_prefetched_extents() {
     let bytes: Vec<_> = (0..1024u32).flat_map(u32::to_le_bytes).collect();
     let w = Fixture::new(bytes.len() as u64);
-    let rows: Vec<_> = bytes
-        .chunks_exact(4)
-        .enumerate()
-        .map(|(n, bytes)| (n as u64 * 4, 4, 0, bytes))
-        .collect();
-    for group in rows.chunks(128) {
-        w.add_group(group.iter().copied());
+    for (page, group) in bytes.chunks(128 * 4).enumerate() {
+        w.add_group(group.chunks(4).enumerate().map(|(n, part)| {
+            let offset = (page * 128 + n) as u64 * 4;
+            (offset, 4, 0, part)
+        }));
     }
     let chain = w.load(bytes.len() as u64);
     let mut reader = chain.reader(Arc::clone(&w.store));
