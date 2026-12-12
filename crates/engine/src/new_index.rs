@@ -1,61 +1,83 @@
-//! A new index: an empty index catching up with the same archive beside
-//! the serving one, through the same catch-up and the same workers, which
-//! serves once it holds the archive. It has its own writer and its own
-//! results, so nothing parsed for one index can reach the other. Capture,
-//! the archive writers and the pool stay as they are.
+//! Prepared startup and online replacement settle the same private index.
+//! Only the latter has a serving generation to retire. Original acquisition
+//! belongs to the archive throughout.
 
 use crate::catch_up::CatchUp;
 use crate::run::Phases;
 use crate::{Engine, EngineError, Report};
-use polylogue_store::archive::index_build::Selection;
+use polylogue_store::archive::index_build::{ReadyIndex, Selection};
 use polylogue_store::archive::writer::Position;
 use polylogue_store::{StoreError, Writer, WriterSender, activity};
-use std::sync::{Arc, RwLock, mpsc::SyncSender};
-use std::thread::JoinHandle;
+use std::sync::{
+    Arc, RwLock,
+    mpsc::{self, SyncSender},
+};
 
 type Reply = SyncSender<Result<Position, EngineError>>;
 type ServingWriter = Arc<RwLock<WriterSender>>;
-
 type Parent = Option<Arc<polylogue_store::writer::ParentLifetime>>;
+type Pending<T> = mpsc::Receiver<Result<T, EngineError>>;
+
+/// Publish the result before sending the coalescing wake. The loop never
+/// joins a still-running thread, even if the requester goes away.
+fn background<T: Send + 'static>(
+    wake: crossbeam_channel::Sender<()>,
+    work: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+) -> Result<Pending<T>, EngineError> {
+    let (reply, ready) = mpsc::sync_channel(1);
+    polylogue_model::spawn_named("polylogue-new-index", move || {
+        let result =
+            polylogue_model::caught(work).unwrap_or_else(|panic| Err(EngineError::internal(panic)));
+        let _ = reply.send(result);
+        let _ = wake.try_send(());
+    })?;
+    Ok(ready)
+}
+
+fn take<T>(pending: &Pending<T>) -> Result<Option<T>, EngineError> {
+    match pending.try_recv() {
+        Ok(result) => result.map(Some),
+        Err(mpsc::TryRecvError::Empty) => Ok(None),
+        Err(mpsc::TryRecvError::Disconnected) => Err(EngineError::Stopped),
+    }
+}
 
 pub(super) struct NewIndex {
-    serving: ServingWriter,
-    /// The request that asked for it.
     parent: Parent,
     reply: Option<Reply>,
     _stage: activity::StageHandle,
     state: State,
+    /// No candidate dispatch, including retries at the same archive cut,
+    /// between starting final derivation and the selector's decision.
+    settling: Option<Pending<Option<ReadyIndex>>>,
 }
 
 enum State {
-    /// The empty index's files and writer are being made, off the loop.
-    Starting(JoinHandle<Result<Writer, EngineError>>),
-    CatchingUp {
-        writer: Box<Writer>,
-        catch_up: Box<CatchUp>,
-        /// The archive position the index must hold to serve.
-        through: Position,
-        /// Summaries and search of what was parsed finish, off the loop.
-        finishing: Option<JoinHandle<Result<(), EngineError>>>,
-        /// How many times the index was finished and the archive had moved
-        /// meanwhile. After the first, capture is held until it serves:
-        /// what is left is small, and live commits could otherwise keep
-        /// the index from ever holding the archive.
-        moved: u32,
-    },
-    /// Answered: it serves, or was given up.
-    Ended,
+    /// The engine itself owns the candidate. No other index is serving.
+    Prepared,
+    Starting(Pending<Writer>, ServingWriter),
+    Online(Box<Online>),
+}
+
+struct Online {
+    writer: Writer,
+    catch_up: CatchUp,
+    import_reads: polylogue_store::ReadPool,
+    serving: ServingWriter,
 }
 
 impl NewIndex {
-    /// The chains whose parse into this index is failing, for `status`:
-    /// the index would serve without them.
-    pub(crate) fn failing(&self) -> impl Iterator<Item = polylogue_model::Failure> + '_ {
-        let State::CatchingUp { catch_up, .. } = &self.state else {
+    pub(super) fn prepared(&self) -> bool {
+        matches!(self.state, State::Prepared)
+    }
+
+    pub(super) fn failing(&self) -> impl Iterator<Item = polylogue_model::Failure> + '_ {
+        let State::Online(index) = &self.state else {
             return None.into_iter().flatten();
         };
         Some(
-            catch_up
+            index
+                .catch_up
                 .retries
                 .failures()
                 .map(|failure| failure.clone().doing("in the index being built")),
@@ -69,6 +91,111 @@ impl NewIndex {
             let _ = reply.send(result);
         }
     }
+
+    /// A moved cut releases the dispatch freeze. The next step observes
+    /// the delta through ordinary catch-up before choosing a fresh target.
+    fn step(
+        &mut self,
+        engine: &mut Engine,
+        went_idle: bool,
+    ) -> Result<Option<Position>, EngineError> {
+        if let Some(parent) = &self.parent {
+            parent.check()?;
+        }
+        if let State::Starting(starting, serving) = &self.state {
+            let Some(writer) = take(starting)? else {
+                return Ok(None);
+            };
+            let memory = engine.config.reader_memory_per_connection()?;
+            let catch_up = CatchUp::new(
+                writer.sender(),
+                Arc::clone(&engine.blobs),
+                memory,
+                engine.config.chunk,
+                engine.catch_up.wake.clone(),
+            )?;
+            engine.pool.lend_to(&catch_up.writer);
+            self.state = State::Online(Box::new(Online {
+                import_reads: writer.read_pool(1, memory)?,
+                writer,
+                catch_up,
+                serving: Arc::clone(serving),
+            }));
+        }
+
+        let Some(pending) = &self.settling else {
+            let catch_up = match &mut self.state {
+                State::Prepared => &mut engine.catch_up,
+                State::Online(index) => &mut index.catch_up,
+                State::Starting(..) => unreachable!(),
+            };
+            catch_up.step(
+                &engine.pool,
+                false,
+                false,
+                went_idle,
+                &mut Report::default(),
+                &mut Phases::unseen(),
+            )?;
+            let through = engine.writer.archive_position();
+            if catch_up.caught_up(through.inputs)
+                && catch_up.writer.followed_position().index_covers(&through)
+            {
+                let writer = catch_up.writer.clone();
+                self.settling = Some(background(catch_up.wake.clone(), move || {
+                    let ready =
+                        writer.prepare_selection(through, crate::run::RECOMPUTE_STEP_ROWS)?;
+                    if ready.is_some() {
+                        polylogue_store::fault::check("index.new.finished", "")?;
+                    }
+                    Ok(ready)
+                })?);
+            }
+            return Ok(None);
+        };
+        let Some(result) = take(pending)? else {
+            return Ok(None);
+        };
+        self.settling = None;
+        let Some(ready) = result else {
+            return Ok(None);
+        };
+        let through = ready.position();
+        let selected = match &mut self.state {
+            State::Prepared => engine.writer.publish_prepared(ready)?,
+            State::Online(index) => engine.writer.publish_replacement(
+                &mut index.writer,
+                ready,
+                self.parent.as_deref(),
+                |writer| {
+                    *index
+                        .serving
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = writer;
+                },
+            )?,
+            State::Starting(..) => unreachable!(),
+        };
+        let Selection::Selected(sync) = selected else {
+            return Ok(None);
+        };
+        // The rename is irreversible even when its directory sync failed.
+        // Switch every reader and the retry state before answering.
+        engine.collect_indexes = sync.is_ok();
+        if let State::Online(index) = &mut self.state {
+            std::mem::swap(&mut engine.catch_up, &mut index.catch_up);
+            engine.catch_up.serve(engine.writer.sender());
+            engine.reads = Arc::clone(&engine.catch_up.reads);
+            engine
+                .capture
+                .serve(engine.writer.sender(), Arc::clone(&engine.reads));
+            std::mem::swap(&mut engine.import_reads, &mut index.import_reads);
+            engine.recompute_stage = None;
+        }
+        engine.recomputing = false;
+        sync?;
+        Ok(Some(through))
+    }
 }
 
 impl Drop for NewIndex {
@@ -77,24 +204,8 @@ impl Drop for NewIndex {
     }
 }
 
-/// Recomputes, summarizes and indexes for search what `writer`'s index
-/// holds, so it serves complete.
-fn finish(writer: &WriterSender) -> Result<(), EngineError> {
-    if let Some(error) = writer.flush_rows()?.errors.into_iter().next() {
-        return Err(StoreError::Failed(error).into());
-    }
-    while writer
-        .recompute_step(crate::run::RECOMPUTE_STEP_ROWS)?
-        .is_some()
-    {}
-    writer.summarize()?;
-    Ok(())
-}
-
 impl Engine {
-    /// Starts the writers on an index prepared before the daemon opened
-    /// the archive, brings it to the archive and selects it, before the
-    /// daemon accepts requests or captures.
+    /// The daemon accepts requests only after this generation serves.
     pub fn open_prepared_index(
         config: super::Config,
         archive: polylogue_store::Archive,
@@ -102,38 +213,24 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let writer = Writer::start_prepared(&archive, prepared)?;
         let mut engine = Self::with_writer(config, archive, writer)?;
-        let captures = std::mem::replace(&mut engine.config.captures, false);
         let stop = engine.archive.stop().clone();
         polylogue_store::cancellation::under(&stop, || {
             let mut report = Report::default();
             engine.resume_bundle_imports(&mut report)?;
-            loop {
-                let through = engine.writer.archive_position();
-                polylogue_store::fault::check(
-                    "index.new.before_reading",
-                    &engine.archive.root.to_string_lossy(),
-                )?;
-                engine.drive(&mut report, None, |engine| {
-                    engine.catch_up.caught_up(through.inputs)
-                })?;
-                finish(&engine.catch_up.writer)?;
-                if let Selection::Selected(sync) = engine.writer.publish_prepared(through)? {
-                    sync?;
-                    return Ok::<(), EngineError>(());
-                }
-            }
+            polylogue_store::fault::check(
+                "index.new.before_reading",
+                &engine.archive.root.to_string_lossy(),
+            )?;
+            engine.new_index = Some(NewIndex {
+                parent: None,
+                reply: None,
+                _stage: activity::StageHandle::start("rebuilding the index"),
+                state: State::Prepared,
+                settling: None,
+            });
+            engine.drive_catch_up(&mut report, None, |engine| Ok(engine.new_index.is_none()))
         })?;
-        engine.phases = Phases::default();
-        engine.config.captures = captures;
-        engine.collect_indexes = true;
         Ok(engine)
-    }
-
-    /// Whether capture starts nothing now ([`State::CatchingUp::moved`]).
-    pub(super) fn new_index_holds_capture(&self) -> bool {
-        self.new_index.as_ref().is_some_and(
-            |new_index| matches!(new_index.state, State::CatchingUp { moved, .. } if moved > 0),
-        )
     }
 
     pub(super) fn build_new_index(&mut self, serving: ServingWriter, parent: Parent, reply: Reply) {
@@ -146,203 +243,44 @@ impl Engine {
         }
         let sender = self.writer.sender();
         let root = self.archive.root.clone();
-        let started = polylogue_model::spawn_named("polylogue-new-index", move || {
+        let started = background(self.catch_up.wake.clone(), move || {
             let writer = sender.start_replacement()?;
             polylogue_store::fault::check("index.new.before_reading", &root.to_string_lossy())?;
             Ok(writer)
         });
         match started {
             Ok(starting) => {
+                // A cancelled or failed candidate also leaves private files.
+                self.collect_indexes = true;
                 self.new_index = Some(NewIndex {
-                    serving,
                     parent,
                     reply: Some(reply),
                     _stage: activity::StageHandle::start("rebuilding the index"),
-                    state: State::Starting(starting),
+                    state: State::Starting(starting, serving),
+                    settling: None,
                 });
             }
             Err(error) => {
-                let _ = reply.send(Err(error.into()));
+                let _ = reply.send(Err(error));
             }
         }
     }
 
-    /// Steps the new index: its catch-up reads what is pending, and once
-    /// it holds the archive it is selected and serves.
-    pub(super) fn step_new_index(
-        &mut self,
-        stopping: bool,
-        went_idle: bool,
-    ) -> Result<(), EngineError> {
-        let Some(new_index) = &mut self.new_index else {
+    pub(super) fn step_new_index(&mut self, went_idle: bool) -> Result<(), EngineError> {
+        let Some(mut index) = self.new_index.take() else {
             return Ok(());
         };
-        // The request that asked is gone: nobody waits for this index. Its
-        // files are collected with the other unused ones.
-        if let Some(gone) = new_index
-            .parent
-            .as_ref()
-            .and_then(|parent| parent.check().err())
-        {
-            if let Some(mut new_index) = self.new_index.take() {
-                polylogue_store::log!(info, "index rebuild given up: {gone}");
-                new_index.answer(Err(gone.into()));
-            }
-            self.collect_indexes = true;
-            return Ok(());
-        }
-        let worker_died =
-            || EngineError::from(std::io::Error::other("the index rebuild worker panicked"));
-        let stepped = match &mut new_index.state {
-            State::Starting(starting) if !starting.is_finished() => return Ok(()),
-            State::Starting(_) => {
-                let State::Starting(starting) =
-                    std::mem::replace(&mut new_index.state, State::Ended)
-                else {
-                    unreachable!("matched above");
-                };
-                starting
-                    .join()
-                    .unwrap_or_else(|_| Err(worker_died()))
-                    .and_then(|writer| {
-                        let catch_up = CatchUp::new(
-                            writer.sender(),
-                            Arc::clone(&self.blobs),
-                            self.config.reader_memory_per_connection()?,
-                            self.config.chunk,
-                            self.catch_up.wake.clone(),
-                        )?;
-                        self.pool.lend_to(&catch_up.writer);
-                        new_index.state = State::CatchingUp {
-                            through: self.writer.archive_position(),
-                            writer: Box::new(writer),
-                            catch_up: Box::new(catch_up),
-                            finishing: None,
-                            moved: 0,
-                        };
-                        Ok(false)
-                    })
-            }
-            State::CatchingUp {
-                writer,
-                catch_up,
-                through,
-                finishing,
-                moved,
-            } => (|| {
-                let capture = &self.capture;
-                // No new parse may invalidate the candidate's summary and
-                // search drain. Serving work continues on the shared pool.
-                if let Some(running) = finishing.as_ref()
-                    && !running.is_finished()
-                {
-                    return Ok(false);
-                }
-                if let Some(finished) = finishing.take() {
-                    finished.join().unwrap_or_else(|_| Err(worker_died()))?;
-                    polylogue_store::fault::check("index.new.finished", "")?;
-                    if stopping {
-                        return Ok(false);
-                    }
-                    if !capture.in_flight.is_empty()
-                        || capture.captures.pending()
-                        || !catch_up.caught_up(through.inputs)
-                    {
-                        *through = self.writer.archive_position();
-                        *moved += 1;
-                        return Ok(false);
-                    }
-                    return Ok(true);
-                }
-                catch_up.step(
-                    &self.pool,
-                    false,
-                    stopping,
-                    went_idle,
-                    &mut Report::default(),
-                    &mut Phases::unseen(),
-                )?;
-                if !stopping && catch_up.caught_up(through.inputs) && !capture.captures.pending() {
-                    let sender = writer.sender();
-                    *finishing = Some(polylogue_model::spawn_named(
-                        "polylogue-new-index",
-                        move || finish(&sender),
-                    )?);
-                }
-                Ok(false)
-            })(),
-            State::Ended => Ok(false),
-        };
-        match stepped {
-            Ok(false) => Ok(()),
-            Ok(true) => self.select_new_index(),
+        match index.step(self, went_idle) {
+            Ok(None) => self.new_index = Some(index),
+            Ok(Some(through)) => index.answer(Ok(through)),
+            Err(error) if index.prepared() => return Err(error),
             Err(error) => {
-                if let Some(mut new_index) = self.new_index.take() {
-                    new_index.answer(Err(error));
-                }
-                Ok(())
+                index.answer(Err(error));
             }
         }
-    }
-
-    /// Selects the new index. Its catch-up becomes the serving one and
-    /// capture reads through its files; the earlier index's writer stops.
-    fn select_new_index(&mut self) -> Result<(), EngineError> {
-        let Some(mut new_index) = self.new_index.take() else {
-            return Ok(());
-        };
-        let serving = Arc::clone(&new_index.serving);
-        let State::CatchingUp {
-            writer, through, ..
-        } = &mut new_index.state
-        else {
-            return Ok(());
-        };
-        let through = *through;
-        // What the workers' tasks take their writer from is set in the
-        // selection itself, before the earlier index's writer stops: a
-        // capture under way goes on through the index that serves now.
-        let tasks_serving = &self.pool.context().serving;
-        let published = self.writer.publish_replacement(writer, through, |writer| {
-            *tasks_serving
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = writer.clone();
-            *serving
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = writer;
-        });
-        let sync = match published {
-            Ok(Selection::Selected(sync)) => sync,
-            Ok(Selection::Moved) => {
-                if let State::CatchingUp { through, moved, .. } = &mut new_index.state {
-                    *through = self.writer.archive_position();
-                    *moved += 1;
-                }
-                self.new_index = Some(new_index);
-                return Ok(());
-            }
-            Err(error) => {
-                new_index.answer(Err(error.into()));
-                self.collect_indexes = true;
-                return Ok(());
-            }
-        };
-        let State::CatchingUp { mut catch_up, .. } =
-            std::mem::replace(&mut new_index.state, State::Ended)
-        else {
-            unreachable!("matched above");
-        };
-        catch_up.serve(self.writer.sender());
-        self.catch_up = *catch_up;
-        self.reads = Arc::clone(&self.catch_up.reads);
-        self.import_reads = self
-            .writer
-            .read_pool(1, self.config.reader_memory_per_connection()?)?;
-        self.capture
-            .serve(self.writer.sender(), Arc::clone(&self.reads));
-        self.recomputing = true;
-        self.collect_indexes = sync.is_ok();
-        new_index.answer(sync.map(|_| through).map_err(EngineError::from));
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "faults"))]
+mod tests;

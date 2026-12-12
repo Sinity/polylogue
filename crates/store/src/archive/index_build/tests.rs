@@ -80,14 +80,26 @@ fn a_replaced_index_file_never_uses_the_stale_connection() {
             ..replayed
         },
     ] {
-        assert!(matches!(
-            archive.try_select(&files, incomplete, || {}).unwrap(),
-            Selection::Moved
-        ));
+        assert!(
+            archive
+                .prepare_selection(Arc::clone(&files), incomplete)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(archive.index_db().canonicalize().unwrap(), old);
     }
     assert!(matches!(
-        archive.try_select(&files, replayed, || {}).unwrap(),
+        archive
+            .select_ready(
+                &files,
+                archive
+                    .prepare_selection(Arc::clone(&files), replayed)
+                    .unwrap()
+                    .unwrap(),
+                None,
+                || {}
+            )
+            .unwrap(),
         Selection::Selected(Ok(()))
     ));
 
@@ -269,7 +281,11 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
         0,
         1,
     );
-    assert!(writer.publish_prepared(replayed).is_err());
+    assert!(
+        writer
+            .publish_prepared(writer.prepare_selection(replayed, 100).unwrap().unwrap())
+            .is_err()
+    );
     assert_eq!(selected.index_db().canonicalize().unwrap(), old);
     crate::fault::arm(
         "index.install.after_rename",
@@ -279,7 +295,7 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
         1,
     );
     assert!(matches!(
-        writer.publish_prepared(replayed),
+        writer.publish_prepared(writer.prepare_selection(replayed, 100).unwrap().unwrap()),
         Ok(Selection::Selected(Err(_)))
     ));
     drop(writer);
@@ -302,7 +318,14 @@ fn selecting_a_prepared_index_keeps_external_snapshots_and_accepts_a_restarted_s
     .unwrap();
     let writer = crate::Writer::start_prepared(&again, prepared.unwrap()).unwrap();
     assert!(matches!(
-        writer.publish_prepared(writer.archive_position()).unwrap(),
+        writer
+            .publish_prepared(
+                writer
+                    .prepare_selection(writer.archive_position(), 100)
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
         Selection::Selected(Ok(()))
     ));
     assert_eq!(again.index_db().canonicalize().unwrap(), replacement_path);
@@ -502,11 +525,12 @@ fn a_tail_between_sync_and_rename_leaves_routing_untouched_until_replay() {
         1,
     );
     let sender = fixture.writer.archive().clone();
+    let ready = candidate.prepare_selection(through, 100).unwrap().unwrap();
     std::thread::scope(|scope| {
         let selection = scope.spawn(|| {
             fixture
                 .writer
-                .publish_replacement(&mut candidate, through, |_| {
+                .publish_replacement(&mut candidate, ready, None, |_| {
                     panic!("switched before replay")
                 })
         });
@@ -539,6 +563,7 @@ fn a_tail_between_sync_and_rename_leaves_routing_untouched_until_replay() {
     let now = fixture.writer.archive_position();
     assert!(now.authored > through.authored);
     candidate.followed(now, None).unwrap();
+    let ready = candidate.prepare_selection(now, 100).unwrap().unwrap();
     let mut routed = false;
     crate::fault::arm(
         "index.install.after_rename",
@@ -550,7 +575,7 @@ fn a_tail_between_sync_and_rename_leaves_routing_untouched_until_replay() {
     assert!(matches!(
         fixture
             .writer
-            .publish_replacement(&mut candidate, now, |_| routed = true),
+            .publish_replacement(&mut candidate, ready, None, |_| routed = true),
         Ok(Selection::Selected(Err(_)))
     ));
     assert!(routed);
@@ -561,4 +586,79 @@ fn a_tail_between_sync_and_rename_leaves_routing_untouched_until_replay() {
         pool.reader().unwrap().conn().unwrap().path().map(Path::new),
         Some(new.as_path())
     );
+}
+
+#[test]
+fn cancellation_at_the_selector_preserves_the_old_generation_and_its_readers() {
+    use crate::fixture::writer::WriterArchive;
+    let mut fixture = WriterArchive::new();
+    let serving = fixture.writer.sender();
+    let reads = serving.read_pool(1, 8 << 20).unwrap();
+    let old = reads.reader().unwrap();
+    let position = old.read_position().unwrap();
+    let mut candidate = serving.start_replacement().unwrap();
+    let through = fixture.writer.archive_position();
+    candidate.followed(through, None).unwrap();
+    let ready = candidate.prepare_selection(through, 100).unwrap().unwrap();
+    let request = fixture.archive.stop().child();
+    let parent = crate::writer::ParentLifetime::capture(None, request.clone());
+    crate::fault::arm(
+        "index.install.before_rename",
+        &fixture.archive.root.to_string_lossy(),
+        crate::fault::Action::Hold,
+        0,
+        1,
+    );
+    std::thread::scope(|scope| {
+        let switching = scope.spawn(|| {
+            fixture
+                .writer
+                .publish_replacement(&mut candidate, ready, Some(&parent), |_| {
+                    panic!("routed after cancellation")
+                })
+        });
+        assert!(crate::fault::wait_held_within(
+            std::time::Duration::from_secs(30)
+        ));
+        request.cancel();
+        crate::fault::release();
+        assert!(matches!(
+            switching.join().unwrap(),
+            Err(StoreError::ReadCancelled)
+        ));
+    });
+    assert!(fixture.writer.same_index(&serving));
+    assert_eq!(old.read_position().unwrap(), position);
+    let selected = crate::ReadPool::open(&fixture.archive).unwrap();
+    assert_eq!(
+        selected
+            .reader()
+            .unwrap()
+            .read_position()
+            .unwrap()
+            .index_instance,
+        position.index_instance
+    );
+    crate::fault::clear();
+}
+
+#[test]
+fn readiness_of_a_sibling_at_the_same_cut_cannot_switch_the_writer() {
+    use crate::fixture::writer::WriterArchive;
+    let mut fixture = WriterArchive::new();
+    let serving = fixture.writer.sender();
+    let mut other = serving.start_replacement().unwrap();
+    let candidate = serving.start_replacement().unwrap();
+    let through = fixture.writer.archive_position();
+    candidate.followed(through, None).unwrap();
+    let ready = candidate.prepare_selection(through, 100).unwrap().unwrap();
+    assert!(matches!(
+        fixture
+            .writer
+            .publish_replacement(&mut other, ready, None, |_| panic!(
+                "selected a different writer"
+            )),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(fixture.writer.same_index(&serving));
 }

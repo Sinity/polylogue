@@ -25,7 +25,7 @@ pub(crate) struct FileCapture {
     pub frozen: Option<read::FrozenFile>,
     pub chunk: u64,
     pub framing: Framing,
-    /// The serving writer, whose archive half commits the bytes.
+    /// Source facts sampled before reading.
     pub context: crate::source_read::SourceReadContext,
     /// For an origin whose records name local files: they are collected
     /// from each range before its commit.
@@ -62,12 +62,8 @@ pub(crate) struct CapturedFile {
 
 struct CaptureWrite {
     queued: std::time::Instant,
-    reply: Answer,
+    reply: std::sync::mpsc::Receiver<polylogue_store::writer::Admission>,
 }
-
-/// The writer's answer to a group handed over: one outcome per batch.
-type Answer =
-    std::sync::mpsc::Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 
 impl CaptureWrite {
     fn answer(
@@ -80,21 +76,21 @@ impl CaptureWrite {
             .reply
             .recv()
             .map_err(|_| polylogue_store::StoreError::WriterGone)?
+            .outcome
             .into_iter()
             .next()
             .ok_or_else(|| EngineError::internal("capture answered without its stored input"))??;
         times.write_ack_seconds += self.queued.elapsed().as_secs_f64();
-        *stored += committed.stored.bytes_written;
-        file.stored = committed.stored.length;
+        *stored += committed.bytes_written;
+        file.stored = committed.length;
         file.expected_head = Some(polylogue_store::read::RevisionPoint {
             number: committed
-                .stored
                 .revision
                 .ok_or_else(|| EngineError::internal("file admission did not name a revision"))?,
-            chain: committed.stored.chain,
-            length: committed.stored.length,
+            chain: committed.chain,
+            length: committed.length,
         });
-        file.chain = Some(committed.stored.chain);
+        file.chain = Some(committed.chain);
         Ok(())
     }
 }
@@ -366,23 +362,9 @@ impl FileCapture {
                 None => item.expect_missing(),
             }];
             let queued = std::time::Instant::now();
-            // The writer of the index that serves now, not of the one
-            // that served when the file was compared.
-            let writer = context.writer();
+            let writer = &context.originals;
             polylogue_store::fault::check("capture.writer_taken", &self.path.to_string_lossy())?;
-            let reply = if self.at_once {
-                writer.enqueue_live_group(group)?
-            } else {
-                use polylogue_store::writer::Waits;
-                writer.enqueue_group(
-                    group,
-                    if end == total {
-                        Waits::Nobody
-                    } else {
-                        Waits::Sender
-                    },
-                )?
-            };
+            let reply = writer.enqueue_originals(vec![group], self.at_once)?;
             let pending = CaptureWrite { queued, reply };
             if end == total {
                 return Ok(Some(pending));

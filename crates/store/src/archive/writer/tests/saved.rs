@@ -247,13 +247,16 @@ fn reset_after_query_ack_leaves_only_the_closed_batch_until_retry() {
 fn replacement_without_an_epoch_reset_invalidates_the_supplying_index() {
     let store = Store::new(0, 0);
     let replacement = store.archive.prepare_replacement().unwrap();
+    let ready = store
+        .archive
+        .prepare_selection(replacement.clone(), Position::default())
+        .unwrap()
+        .unwrap();
     let scope = store.archive.scope_token().unwrap();
     fault::arm("write.before_definitions", "kept", Action::Hold, 0, 1);
     let reply = store.queue(store.save());
     fault::wait_held();
-    let selection = store
-        .archive
-        .try_select(&replacement, Position::default(), || {});
+    let selection = store.archive.select_ready(&replacement, ready, None, || {});
     fault::release();
     assert!(matches!(
         selection.unwrap(),

@@ -3,12 +3,8 @@
 //! names), compares each with the archive's last observation of its
 //! location, and commits what differs: new bytes, an append, a rewrite, a
 //! file seen back or gone. It writes no index row, and it tells catch-up
-//! nothing: the archive's commit is the fact catch-up reads. It reads the
-//! serving index in three places and nowhere else: a tool database's row
-//! hashes and whether its stored rows are parsed (`databases`),
-//! where a rollout's parse stands when its local references are collected
-//! again after a restart (`local_files`), and the directories
-//! the indexed sessions name, for repository lookups.
+//! nothing: the archive's commit is the fact catch-up reads. Repository
+//! lookups use the directories named by the selected index's sessions.
 //!
 //! The comparison needs the archive's last facts for every location at
 //! each walk, so capture keeps them in memory, loaded once
@@ -399,12 +395,11 @@ impl Capture {
         }
     }
 
-    /// Another index serves: the facts are read through its files, and
-    /// what a tool-database reader compared with the earlier one is gone.
+    /// Refresh generation-bound reads and coverage. Database comparisons
+    /// and in-flight acquisitions belong to the archive across selection.
     pub(crate) fn serve(&mut self, writer: WriterSender, reads: Arc<ReadPool>) {
         self.writer = writer;
         self.reads = reads;
-        self.captures = Databases::default();
         self.lookups.forget();
         self.lookups_at = None;
         self.walk_wanted = true;

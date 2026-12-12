@@ -105,7 +105,7 @@ fn archive_admission_returns_while_the_index_commit_is_held() {
 }
 
 #[test]
-fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
+fn a_group_with_a_waiting_reader_commits_the_catch_up_batch_it_arrives_in() {
     let w = test_archive();
     let sender = w.writer.sender();
     // Hold the writer after the catch-up rows have been written into its
@@ -120,11 +120,13 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
         BTreeMap::new(),
         "a reader sees nothing of the open batch"
     );
-    // A live group arrives behind them while catch-up groups keep coming,
+    // A reader waiting on parsed rows arrives behind them while catch-up groups keep coming,
     // which would hold the batch open for more. Its answer means its rows
     // are readable, and it brings the catch-up groups written before it
     // along.
-    let live = sender.enqueue_live_group(group(&w, &["live"])).unwrap();
+    let live = sender
+        .enqueue_group(group(&w, &["live"]), Waits::Reader)
+        .unwrap();
     sender.archive.flush().unwrap();
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {

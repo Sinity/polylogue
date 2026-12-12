@@ -57,7 +57,7 @@ impl Databases {
         &mut self,
         inputs: Vec<DatabaseInput>,
         archive: Archive,
-        writer: polylogue_store::WriterSender,
+        writer: polylogue_store::archive::writer::ArchiveSender,
         wake: Option<crossbeam_channel::Sender<LoopMsg>>,
     ) -> Result<(), EngineError> {
         if self.pending() || inputs.is_empty() {
@@ -258,10 +258,10 @@ impl Drop for Databases {
     }
 }
 
-type Acknowledgment = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
+type Acknowledgment = Receiver<polylogue_store::writer::Admission>;
 struct InputWriter<'a> {
     archive: &'a Archive,
-    writer: &'a polylogue_store::WriterSender,
+    writer: &'a polylogue_store::archive::writer::ArchiveSender,
     source: &'a DatabaseInput,
     length: u64,
     head: Option<polylogue_store::read::ArchivedChain>,
@@ -271,7 +271,7 @@ struct InputWriter<'a> {
 impl<'a> InputWriter<'a> {
     fn new(
         archive: &'a Archive,
-        writer: &'a polylogue_store::WriterSender,
+        writer: &'a polylogue_store::archive::writer::ArchiveSender,
         source: &'a DatabaseInput,
     ) -> Result<Self, DatabaseError> {
         let reads = ReadPool::open(archive)?;
@@ -364,10 +364,7 @@ impl<'a> InputWriter<'a> {
             }
             group.push(item);
         }
-        self.acknowledgment = Some(
-            self.writer
-                .enqueue_group(group, polylogue_store::writer::Waits::Sender)?,
-        );
+        self.acknowledgment = Some(self.writer.enqueue_originals(vec![group], false)?);
         Ok(())
     }
     fn finish(&mut self) -> Result<Option<StoredDatabase>, DatabaseError> {
@@ -378,8 +375,8 @@ impl<'a> InputWriter<'a> {
             .recv()
             .map_err(|_| polylogue_store::StoreError::WriterGone)?;
         let mut input = None;
-        for result in results {
-            input = Some(result?.stored);
+        for result in results.outcome {
+            input = Some(result?);
         }
         let input = input.ok_or_else(|| {
             polylogue_store::StoreError::internal("a database commit returned no input")
@@ -496,7 +493,7 @@ impl Capture {
         self.captures.start(
             databases,
             self.archive.clone(),
-            self.writer.clone(),
+            self.writer.archive().clone(),
             self.wake.clone(),
         )
     }

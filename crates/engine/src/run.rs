@@ -14,8 +14,8 @@ pub(crate) const RECOMPUTE_STEP_ROWS: usize = 2_000;
 /// How often `status` is told of work still going on.
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How often the loop looks again while something is in hand that sends
-/// no event when it is ready: an index taking in the archive, a
-/// tool-database read with no loop to wake.
+/// no event, such as request expiry or a tool-database read with no
+/// loop to wake. Workers also signal the bounded results inbox.
 const POLL: Duration = Duration::from_millis(20);
 
 /// What the loop thread is doing between two idle points: one phase at a
@@ -163,10 +163,7 @@ impl Engine {
         stopping: bool,
     ) -> Result<bool, EngineError> {
         let mut again = false;
-        // While a new index is being selected, capture starts nothing: the
-        // archive stands still until the index holds all of it.
-        let held = self.new_index_holds_capture();
-        if stopping || (captures && held) {
+        if stopping {
             self.capture.take_results(report);
         } else if captures {
             again = self.capture.step(&self.pool, report, &mut self.phases)?;
@@ -176,6 +173,15 @@ impl Engine {
         let idle = self.pool.idle();
         let went_idle = idle && !self.pool_idle;
         self.pool_idle = idle;
+        if !stopping
+            && self
+                .new_index
+                .as_ref()
+                .is_some_and(new_index::NewIndex::prepared)
+        {
+            self.step_new_index(went_idle)?;
+            return Ok(false);
+        }
         self.catch_up.step(
             &self.pool,
             self.new_index.is_some(),
@@ -184,7 +190,9 @@ impl Engine {
             report,
             &mut self.phases,
         )?;
-        self.step_new_index(stopping, went_idle)?;
+        if !stopping {
+            self.step_new_index(went_idle)?;
+        }
         let waiting = !stopping
             && (!captures || self.capture.quiet())
             && self.catch_up.quiet()

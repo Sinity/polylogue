@@ -133,11 +133,8 @@ pub(crate) enum RolloutStep {
     Capture(Box<RolloutCapture>),
 }
 
-/// The writer's answer to a stored group.
-type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
-
 struct RolloutReply {
-    receiver: GroupReply,
+    receiver: Receiver<polylogue_store::writer::Admission>,
     queued_at: std::time::Instant,
 }
 
@@ -196,7 +193,7 @@ impl CapturedRollout {
                 return;
             }
         };
-        for outcome in outcomes {
+        for outcome in outcomes.outcome {
             if let Err(error) = outcome {
                 self.outcome = Err(error.into());
                 return;
@@ -256,7 +253,7 @@ impl RolloutCapture {
 
     fn store(
         &self,
-        serving: &crate::pool::Context,
+        worker: &crate::pool::Context,
         frozen: Option<&read::FrozenFile>,
         work: &mut crate::CaptureTimes,
     ) -> Result<Option<(RolloutCaptureState, RolloutReply)>, EngineError> {
@@ -268,7 +265,7 @@ impl RolloutCapture {
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
-        let (archive, blobs) = (&serving.archive, &serving.blobs);
+        let (archive, blobs) = (&worker.archive, &worker.blobs);
         let (mut source, observed) = match frozen {
             Some(frozen) => {
                 let source = frozen.open()?;
@@ -334,7 +331,7 @@ impl RolloutCapture {
                 read::Prefix::Shorter(_) | read::Prefix::Different => {
                     // An exact historical revision takes precedence over a
                     // prefix ending between revisions.
-                    let reads = serving.writer().read_pool(1, serving.read_memory)?;
+                    let reads = ReadPool::with_budget(archive, 1, worker.read_memory)?;
                     historical =
                         matching_revision(&reads.reader()?, blobs, id, &source, compressed)?;
                     if historical.is_none()
@@ -393,7 +390,7 @@ impl RolloutCapture {
             let carry = prefix.reader_from(Arc::clone(blobs), record_start)?;
             let new = prepared.as_ref().expect("new bytes").reader()?;
             references.collect_from(
-                serving,
+                worker,
                 id,
                 Some(&prefix),
                 record_start,
@@ -478,12 +475,9 @@ impl RolloutCapture {
             None => item.expect_missing(),
         };
         let queued_at = std::time::Instant::now();
-        // The writer of the index that serves now, taken where the bytes
-        // are handed over: the comparison above can take minutes, and an
-        // index selected meanwhile has another writer.
-        let writer = serving.writer();
+        let writer = &worker.originals;
         polylogue_store::fault::check("capture.writer_taken", &path.to_string_lossy())?;
-        let reply = writer.enqueue_group(vec![item], polylogue_store::writer::Waits::Sender)?;
+        let reply = writer.enqueue_originals(vec![vec![item]], false)?;
         Ok(Some((
             RolloutCaptureState {
                 added,

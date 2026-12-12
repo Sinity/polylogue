@@ -7,11 +7,9 @@
 //!
 //! The two share the archive and a pool of workers. [`catch_up`] never
 //! reads a source, and is told only that the archive committed.
-//! [`capture`] reads the serving index in three places, listed in
-//! docs/architecture.md (One path): what a tool database's rows are
-//! compared with, where a rollout's parse stands when its local references
-//! are collected again after a restart, and the directories the indexed
-//! sessions name. What is pending is computed
+//! [`capture`] hands originals to the archive independently of the
+//! selected index. It keeps selected readers for derived facts such as
+//! the directories indexed sessions name. What is pending is computed
 //! from the archive and the index each time it is needed, by the comparison
 //! `status` reports, so there is no repair path and nothing to resume: a
 //! restart reads the difference again. [`parse`] is the one way stored
@@ -850,7 +848,7 @@ impl Engine {
                 blobs: Arc::clone(&blobs),
                 chunk: config.chunk,
                 read_memory,
-                serving: std::sync::RwLock::new(writer.sender()),
+                originals: writer.archive().clone(),
             },
             answer.clone(),
         );
@@ -922,7 +920,7 @@ impl Engine {
             blobs: Arc::clone(&self.blobs),
             chunk: self.config.chunk,
             read_memory: self.config.reader_memory_per_connection().unwrap(),
-            serving: std::sync::RwLock::new(self.writer.sender()),
+            originals: self.writer.archive().clone(),
         }
     }
 

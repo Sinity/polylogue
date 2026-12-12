@@ -65,6 +65,22 @@ pub enum Selection {
     Selected(Result<()>),
 }
 
+/// A checked, synced candidate. Keep its files pinned until selection and
+/// bind the result to the writer that settled this generation.
+pub struct ReadyIndex {
+    files: Arc<IndexFiles>,
+    checked: IndexState,
+    selection: Option<PathBuf>,
+    replayed: Position,
+}
+
+impl ReadyIndex {
+    /// The input and authored history this candidate settled.
+    pub fn position(&self) -> Position {
+        self.replayed
+    }
+}
+
 pub(crate) fn same_cut(left: Position, right: Position) -> bool {
     (left.inputs, left.authored) == (right.inputs, right.authored)
 }
@@ -190,6 +206,10 @@ impl Archive {
 
     /// Makes a second index to read and write without selecting it.
     pub(crate) fn prepare_replacement(&self) -> Result<Arc<IndexFiles>> {
+        // Cancellation may resume collection before the creating thread
+        // has handed its directory over to the normal generation pin.
+        let admission = File::open(self.paths.index_dir())?;
+        admission.lock_shared()?;
         let archive = super::metadata::read(&self.paths)?
             .ok_or_else(|| StoreError::internal("the archive has no metadata"))?;
         let directory = create_empty(self, &IndexStart::NoIndex, &archive.archive_id, |_| {})?;
@@ -204,14 +224,13 @@ impl Archive {
         Ok(files)
     }
 
-    /// Installs a replacement only if the archive still matches the replayed
-    /// position. The callback switches writer routing before new reads start.
-    pub(crate) fn try_select(
+    /// Check history and make the files durable outside the publication
+    /// lock. The archive can move during this work.
+    pub(crate) fn prepare_selection(
         &self,
-        files: &IndexFiles,
+        files: Arc<IndexFiles>,
         replayed: Position,
-        on_selected: impl FnOnce(),
-    ) -> Result<Selection> {
+    ) -> Result<Option<ReadyIndex>> {
         let index = super::open_read(&files.path)?;
         let checked = IndexState::check(&self.paths, Some(&index))?;
         let InstalledIndex::Current { position, .. } = &checked.installed else {
@@ -220,7 +239,7 @@ impl Archive {
             ));
         };
         if !same_cut(*position, replayed) || crate::writer::taking_in(&index)?.is_some() {
-            return Ok(Selection::Moved);
+            return Ok(None);
         }
         crate::search::files::verify_identity(&index)?;
         files.sync(&index)?;
@@ -230,14 +249,49 @@ impl Archive {
         } else {
             Some(prepare_selector(&self.paths, &files.path)?)
         };
-        let selected = select(self, selection.as_deref(), false, Some(replayed), || {
-            {
-                let mut state = self.state.index.inner.locked();
-                state.files = Some(checked);
-                state.prepared_index = None;
-            }
-            on_selected();
-        })?;
+        Ok(Some(ReadyIndex {
+            files,
+            checked,
+            selection,
+            replayed,
+        }))
+    }
+
+    /// Switch routing before new reads start. A candidate from another
+    /// generation cannot authorize a switch, even at an identical cut.
+    pub(crate) fn select_ready(
+        &self,
+        files: &Arc<IndexFiles>,
+        ready: ReadyIndex,
+        parent: Option<&crate::writer::ParentLifetime>,
+        on_selected: impl FnOnce(),
+    ) -> Result<Selection> {
+        if !Arc::ptr_eq(files, &ready.files) {
+            return Err(StoreError::invalid(
+                "another index was prepared for selection",
+            ));
+        }
+        let ReadyIndex {
+            checked,
+            selection,
+            replayed,
+            ..
+        } = ready;
+        let selected = select(
+            self,
+            selection.as_deref(),
+            false,
+            Some(replayed),
+            parent,
+            || {
+                {
+                    let mut state = self.state.index.inner.locked();
+                    state.files = Some(checked);
+                    state.prepared_index = None;
+                }
+                on_selected();
+            },
+        )?;
         Ok(if selected {
             Selection::Selected(finish_selection(&self.paths))
         } else {
@@ -494,7 +548,7 @@ fn install_empty(
     step("installing the empty index");
     // The archive is unchanged when only its index schema changes.
     let reset_scope = !matches!(start, IndexStart::TablesChanged);
-    select(archive, Some(&selection), reset_scope, None, || {})?;
+    select(archive, Some(&selection), reset_scope, None, None, || {})?;
     // On a sync failure the selector still names this directory.
     let _ = generation.keep();
     finish_selection(paths)?;
@@ -529,6 +583,7 @@ fn select(
     selection: Option<&Path>,
     reset_scope: bool,
     replayed: Option<Position>,
+    parent: Option<&crate::writer::ParentLifetime>,
     on_selected: impl FnOnce(),
 ) -> Result<bool> {
     let paths = &archive.paths;
@@ -542,6 +597,10 @@ fn select(
         && !same_cut(file::position(&sources)?, position)
     {
         return Ok(false);
+    }
+    archive.stop().check()?;
+    if let Some(parent) = parent {
+        parent.check()?;
     }
     if reset_scope {
         archive.state.scope.begin_reset()?;

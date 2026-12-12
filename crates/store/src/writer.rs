@@ -19,7 +19,7 @@
 
 use crate::ConnExt as _;
 use crate::OptionExt as _;
-use crate::archive::index_build::{IndexFiles, Selection, same_cut};
+use crate::archive::index_build::{IndexFiles, ReadyIndex, Selection, same_cut};
 pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
 #[cfg(any(test, feature = "fixture"))]
@@ -73,7 +73,7 @@ pub use batch::{
     InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome, Receipt, WriteReport,
 };
 use capture::ParsedBatch;
-pub use capture::Waits;
+pub use capture::{Admission, Waits};
 use search::*;
 
 enum IndexWriterMessage {
@@ -428,8 +428,11 @@ impl Writer {
 
     /// Selects this writer's prepared index once it has read the archive
     /// through the same position the writer has committed.
-    pub fn publish_prepared(&self, replayed: Position) -> Result<Selection> {
-        self.sender.try_select(&self.index.files, replayed, || {})
+    pub fn publish_prepared(&self, ready: ReadyIndex) -> Result<Selection> {
+        self.index
+            .queue
+            .location
+            .select_ready(&self.index.files, ready, None, || {})
     }
 
     /// A cheap handle the parse pool's threads send through.
@@ -449,21 +452,32 @@ impl Writer {
 }
 
 impl WriterSender {
-    /// Drain in-flight capture before the potentially expensive file sync.
-    /// The selector rechecks the actual archive under the publication lock.
-    fn try_select(
+    /// Whether both handles send derived work to the same index writer.
+    pub fn same_index(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.index, &other.index)
+    }
+
+    /// Once candidate dispatch has stopped, settle only this generation.
+    /// A capture still being prepared or queued need not finish. A commit
+    /// that wins the publication race requires another pass instead.
+    pub fn prepare_selection(
         &self,
-        files: &IndexFiles,
         replayed: Position,
-        on_selected: impl FnOnce(),
-    ) -> Result<Selection> {
-        self.archive.flush()?;
+        recompute_rows: usize,
+    ) -> Result<Option<ReadyIndex>> {
+        if let Some(error) = self.flush_index(None, None)?.errors.into_iter().next() {
+            return Err(StoreError::Failed(error));
+        }
+        while self.recompute_step(recompute_rows)?.is_some() {}
+        self.summarize_index()?;
         if !same_cut(self.archive.committed_position(), replayed)
             || !same_cut(self.followed_position(), replayed)
         {
-            return Ok(Selection::Moved);
+            return Ok(None);
         }
-        self.index.location.try_select(files, replayed, on_selected)
+        self.index
+            .location
+            .prepare_selection(self.index.files()?, replayed)
     }
 
     /// Starts a private index writer using the same capture resources.
@@ -496,7 +510,8 @@ impl Writer {
     pub fn publish_replacement(
         &mut self,
         replacement: &mut Self,
-        replayed: crate::archive::writer::Position,
+        ready: ReadyIndex,
+        parent: Option<&ParentLifetime>,
         on_selected: impl FnOnce(WriterSender),
     ) -> Result<Selection> {
         if self.archive.is_none()
@@ -507,17 +522,16 @@ impl Writer {
                 "the serving writer needs a private replacement",
             ));
         }
-        replacement
-            .sender()
-            .try_select(&Arc::clone(&replacement.index.files), replayed, || {
-                let commits = self.index.queue.commits.locked().clone();
-                *replacement.index.queue.commits.locked() = commits.clone();
-                std::mem::swap(&mut self.index, &mut replacement.index);
-                self.sender.index = self.index.queue.clone();
-                replacement.sender.index = replacement.index.queue.clone();
-                on_selected(self.sender());
-                commits.committed(crate::completion::CommittedParts::CONTENT);
-            })
+        let location = self.index.queue.location.clone();
+        location.select_ready(&Arc::clone(&replacement.index.files), ready, parent, || {
+            let commits = self.index.queue.commits.locked().clone();
+            *replacement.index.queue.commits.locked() = commits.clone();
+            std::mem::swap(&mut self.index, &mut replacement.index);
+            self.sender.index = self.index.queue.clone();
+            replacement.sender.index = replacement.index.queue.clone();
+            on_selected(self.sender());
+            commits.committed(crate::completion::CommittedParts::CONTENT);
+        })
     }
 }
 
@@ -859,6 +873,10 @@ impl WriterSender {
         // A prior send can still be crossing from the archive queue to
         // this index. Do not let the summary and search fence pass it.
         self.archive.flush()?;
+        self.summarize_index()
+    }
+
+    fn summarize_index(&self) -> Result<u64> {
         let (search, wait) = sync_channel(1);
         let summarized = self
             .index
@@ -927,10 +945,18 @@ impl WriterSender {
     /// write handed over before the flush.
     fn flush_at(&self, search: Option<SearchReply>) -> Result<WriteReport> {
         self.archive.flush()?;
+        self.flush_index(search, self.archive_report.clone())
+    }
+
+    fn flush_index(
+        &self,
+        search: Option<SearchReply>,
+        archive_report: Option<Arc<Mutex<WriteReport>>>,
+    ) -> Result<WriteReport> {
         self.index.ask(|reply| IndexWriterMessage::Flush {
             reply,
             search,
-            archive_report: self.archive_report.clone(),
+            archive_report,
         })
     }
 }

@@ -164,11 +164,11 @@ impl ReferenceCapture {
     }
 }
 
-/// The archive and serving writer for one scan.
+/// The archive and its inputs writer for one scan.
 pub(crate) struct Collector<'a> {
     capture: &'a ReferenceCapture,
     archive: &'a Archive,
-    writer: polylogue_store::WriterSender,
+    writer: &'a polylogue_store::archive::writer::ArchiveSender,
 }
 
 impl<'a> Collector<'a> {
@@ -176,8 +176,22 @@ impl<'a> Collector<'a> {
         Self {
             capture,
             archive: &context.archive,
-            writer: context.writer(),
+            writer: &context.originals,
         }
+    }
+
+    fn store(
+        &self,
+        prepared: polylogue_store::staging::PreparedBytes,
+        batch: polylogue_store::Batch,
+    ) -> Result<polylogue_store::staging::StoredInput, EngineError> {
+        let item = polylogue_store::staging::PreparedBatch::new(batch, vec![prepared]);
+        Ok(self
+            .writer
+            .admit_group(vec![item])?
+            .outcome
+            .pop()
+            .ok_or_else(|| EngineError::internal("local file admission returned no input"))??)
     }
 
     /// Reads the records of `source`, which starts at byte `start` of
@@ -281,7 +295,7 @@ impl<'a> Collector<'a> {
             Path::new(&format!("codex-local-references/{transcript}.jsonl")),
             None,
         ));
-        self.writer.store_bytes(prepared, batch)?;
+        self.store(prepared, batch)?;
         Ok(())
     }
 
@@ -350,7 +364,7 @@ impl<'a> Collector<'a> {
         ));
         // The receiving transaction checks the content identity and
         // records the observed path even when it already has the bytes.
-        let stored = self.writer.store_bytes(prepared, batch)?;
+        let stored = self.store(prepared, batch)?;
         if !stored.already_stored {
             counts.stored += stored.length;
         }

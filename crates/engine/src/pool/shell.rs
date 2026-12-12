@@ -265,10 +265,6 @@ impl<C: Send + Sync + 'static> Shell<C> {
         })
     }
 
-    pub(crate) fn context(&self) -> &C {
-        &self.context
-    }
-
     fn state(&self) -> MutexGuard<'_, State<C>> {
         locked(&self.state)
     }

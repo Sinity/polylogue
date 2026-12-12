@@ -810,10 +810,10 @@ fn a_loop_told_to_stop_begins_nothing_more() {
     );
 }
 
-/// A capture held between two ranges while a new index is ready to serve
-/// goes on, the new index serves once it has ended, and nothing fails.
+/// The installed index covers the committed prefix before the worker
+/// resumes. Later ranges must feed that generation through the live tail.
 #[test]
-fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_after_it() {
+fn a_new_index_serves_between_ranges_of_an_active_capture() {
     fault::clear();
     let w = ClaudeHome::new();
     w.append("kept.jsonl", &user("k1", "kept", "kept"));
@@ -823,7 +823,8 @@ fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_af
     }
     w.append("long.jsonl", &long_session("long", 40));
     fault::arm("read.source_range", "long.jsonl", Action::Hold, 2, 1);
-    let mut config = w.config(256);
+    let chunk = long_session("long", 1).len() as u64;
+    let mut config = w.config(chunk);
     config.workers = 2;
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let stop = archive.stop().clone();
@@ -843,7 +844,8 @@ fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_af
         fault::wait_held_within(Duration::from_secs(60)),
         "the long file's third range was never read"
     );
-    fault::arm("index.new.finished", "", Action::Record, 0, u32::MAX);
+    let before = w.read(|reader| reader.read_position()).index_instance;
+    let prefix = 2 * chunk;
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
     tx.send(LoopMsg::NewIndex {
         serving,
@@ -851,20 +853,17 @@ fn a_capture_under_way_when_a_new_index_is_ready_goes_on_and_the_index_serves_af
         reply,
     })
     .unwrap();
-    // The new index is finished, and finished again, while the capture is
-    // under way: it does not serve before the capture has ended.
-    until("the new index finished twice", || {
-        fault::recorded("index.new.finished").len() >= 2
-    });
-    assert!(
-        answer.try_recv().is_err(),
-        "the new index served with a capture under way"
-    );
+    let result = answer.recv_timeout(Duration::from_secs(60));
+    let selected = w.read(|reader| reader.read_position()).index_instance;
+    let covered = parsed_of(&w, "long.jsonl");
+    let visible = w.texts("long");
     fault::release();
-    answer
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the request is answered")
-        .expect("the new index serves");
+    result
+        .expect("selection waited for an uncommitted range")
+        .unwrap();
+    assert_ne!(selected, before);
+    assert_eq!(covered, (prefix, prefix));
+    assert_eq!(visible, ["line 0 ".repeat(24), "line 1 ".repeat(24)]);
     until("the whole file", || w.texts("long").len() == 40);
     stop.cancel();
     let summary = looping.join().unwrap().unwrap();

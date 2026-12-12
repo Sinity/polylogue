@@ -19,9 +19,13 @@ fn owner_pools_share_scope_across_a_replacement_but_local_observation_is_separat
     assert!(local.vectors_writer().is_err());
 
     let replacement = archive.prepare_replacement().unwrap();
+    let ready = archive
+        .prepare_selection(replacement.clone(), Default::default())
+        .unwrap()
+        .unwrap();
     assert!(matches!(
         archive
-            .try_select(&replacement, Default::default(), || {})
+            .select_ready(&replacement, ready, None, || {})
             .unwrap(),
         Selection::Selected(Ok(()))
     ));

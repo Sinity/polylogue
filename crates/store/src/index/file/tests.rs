@@ -154,10 +154,14 @@ fn selecting_a_fresh_index_keeps_file_counts_and_walks_from_run_state() {
     assert_eq!(archive.source_walks().unwrap(), std::slice::from_ref(&walk));
 
     let replacement = archive.prepare_replacement().unwrap();
+    let ready = archive
+        .prepare_selection(replacement.clone(), Position::default())
+        .unwrap()
+        .unwrap();
     assert_eq!(pool.reader().unwrap().index_identity().unwrap(), original);
     assert!(matches!(
         archive
-            .try_select(&replacement, Position::default(), || {})
+            .select_ready(&replacement, ready, None, || {})
             .unwrap(),
         Selection::Selected(Ok(()))
     ));

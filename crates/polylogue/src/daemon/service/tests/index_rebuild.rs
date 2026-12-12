@@ -171,8 +171,11 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
     let mut d = test_daemon::start("original replacement marker");
     let installed = d.daemon.archive.index_db();
     let old_files = installed.canonicalize().unwrap();
-    let suffix = d.daemon.archive.root.to_string_lossy();
-    fault::arm("index.new.before_reading", &suffix, Action::Hold, 0, 1);
+    // Let the candidate finish its first cut, then advance both histories
+    // while its dispatch is frozen. The serving tail must remain live.
+    fault::clear();
+    fault::arm("index.new.finished", "", Action::Hold, 0, 1);
+    fault::arm("index.new.finished", "", Action::Record, 0, 1);
     let daemon = Arc::clone(&d.daemon);
     let rebuild = std::thread::spawn(move || {
         let mut request = test_daemon::Call::new("rebuild-index", serde_json::json!({}));
@@ -202,6 +205,8 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
 
     crate::test_answers::ok(rebuild.join().unwrap());
     drop(resume);
+    assert_eq!(fault::recorded("index.new.finished").len(), 2);
+    fault::clear();
     let new_files = installed.canonicalize().unwrap();
     assert_ne!(new_files, old_files);
     let next = d.daemon.reads.reader().unwrap();
@@ -242,4 +247,49 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
     d.restart();
     d.wait_for(|status| status["store"]["messages"] == 3);
     assert_eq!(installed.canonicalize().unwrap(), new_files);
+}
+
+#[test]
+fn reparse_waiting_on_the_retiring_index_is_stale_after_selection() {
+    use polylogue_store::{
+        fault::{self, Action},
+        writer::Again,
+    };
+    use std::time::{Duration, Instant};
+
+    let d = test_daemon::start("reparse during replacement");
+    let old = d.daemon.writer();
+    fault::arm("index.new.finished", "", Action::Hold, 0, 1);
+    let resume = d.daemon.archive.stop().on_cancel(fault::release);
+    let daemon = Arc::clone(&d.daemon);
+    let rebuild = std::thread::spawn(move || {
+        let mut request = test_daemon::Call::new("rebuild-index", serde_json::json!({}));
+        request.deadline = command_surface::Deadline::None;
+        request.answer(&daemon)
+    });
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+
+    // While the candidate is settling, the old sweep is paused. The old
+    // writer must actually accept a force flag before the switch.
+    let daemon = Arc::clone(&d.daemon);
+    let reparse = std::thread::spawn(move || {
+        test_daemon::Call::new("dev reparse", serde_json::json!({"origin":"claude-code"}))
+            .answer(&daemon)
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while old
+        .again(Again::OriginWaiting("claude-code".into()))
+        .unwrap()
+        == 0
+    {
+        assert!(Instant::now() < deadline && !reparse.is_finished());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fault::release();
+    crate::test_answers::ok(rebuild.join().unwrap());
+    let failure = crate::test_answers::refusal(reparse.join().unwrap());
+    assert_eq!(failure.code.as_deref(), Some("stale"));
+    assert!(!old.same_index(&d.daemon.writer()));
+    drop(resume);
+    fault::clear();
 }

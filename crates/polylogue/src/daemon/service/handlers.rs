@@ -1096,8 +1096,22 @@ impl Operation for Reparse {
         }
         let d = call.daemon;
         // Subscribed before the chains go pending, so no commit is missed.
-        let commits = super::wait::Commits::every(d);
-        let total = d.writer().again(Again::Origin(origin.clone()))?;
+        let writer = d.writer();
+        let commits = super::wait::Commits::of(writer.completion_commits());
+        // A replacement has its own force flags. A zero count there says
+        // nothing about work accepted here. Check after each writer reply,
+        // including retirement while a request was in the queue.
+        let again = |request| -> Result<u64, Failure> {
+            let result = writer.again(request);
+            if !writer.same_index(&d.writer()) {
+                return Err(Failure::new(
+                    polylogue_model::Code::Stale,
+                    format!("the index changed during reparse. Run `dev reparse {origin}` again"),
+                ));
+            }
+            Ok(result?)
+        };
+        let total = again(Again::Origin(origin.clone()))?;
         if let Ok(loop_tx) = d.loop_tx.lock() {
             // The loop's catch-up sweep parses the pending chains.
             let _ = loop_tx.send(polylogue_engine::LoopMsg::WalkAgain);
@@ -1109,7 +1123,7 @@ impl Operation for Reparse {
                 stage.total(total);
                 loop {
                     commits.check(d)?;
-                    let waiting = d.writer().again(Again::OriginWaiting(origin.clone()))?;
+                    let waiting = again(Again::OriginWaiting(origin.clone()))?;
                     stage.set_done(total - waiting.min(total));
                     if waiting == 0 {
                         return Ok(total);
