@@ -341,7 +341,6 @@ fn saved_rows(
     describe_saved(
         reader,
         text,
-        &plan,
         &program,
         CapturedRows { rows, identities },
         matches,
@@ -368,7 +367,7 @@ fn capture_matches(
         return Ok(None);
     };
     let program = reader.lower_plan(&match_plan, opts)?;
-    let schema = match_plan.output_schema_for_columns(&program.columns)?;
+    let schema = program.output_schema().clone();
     let mut rows = reader.with_query_context(&program, ask.near, || reader.query_rows(&program))?;
     for row in &mut rows {
         present(&program, row)?;
@@ -383,7 +382,6 @@ fn capture_matches(
 fn describe_saved(
     reader: &Reader<'_>,
     text: &str,
-    plan: &polylogue_query::plan::Plan,
     program: &Program,
     CapturedRows { rows, identities }: CapturedRows,
     matches: Option<CapturedMatches>,
@@ -393,7 +391,7 @@ fn describe_saved(
     } else {
         program.unit.name()
     };
-    let schema = plan.output_schema_for_columns(&program.columns)?;
+    let schema = program.output_schema().clone();
     let (matches, match_columns, match_schema) = match matches {
         Some(matches) => (Some(matches.rows), Some(matches.columns), matches.schema),
         None => (None, None, None),
@@ -538,7 +536,6 @@ pub(crate) fn capture_selection(
                 let saved = describe_saved(
                     reader,
                     ask.text,
-                    plan,
                     program,
                     CapturedRows { rows, identities },
                     matches,

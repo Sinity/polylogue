@@ -189,26 +189,25 @@ impl<'a> Compiler<'a> {
             "1 AS position".into(),
             format!("{child_ref} AS step"),
         ];
-        let mut columns = match_columns();
+        let mut columns = match_columns(parent.unit, unit);
         let catalog = self.opts.catalog();
         if catalog.field(unit.name(), "position").is_some() {
             let (position, kind) = self.expr("position", &child, span.start)?;
             select.push(format!("{position} AS {}", column_sql("step.position")));
-            columns.push(Column {
-                name: "step.position".into(),
-                kind,
-                reference: None,
-            });
+            columns.push(RelationColumn::new(
+                Column {
+                    name: "step.position".into(),
+                    kind,
+                    reference: None,
+                },
+                "step.position".into(),
+            ));
         }
-        for (name, expression, kind, reference) in child_cols {
+        for (name, expression, kind, reference, field) in child_cols {
             if catalog.field(unit.name(), &name).is_some() {
                 let name = format!("step.{name}");
                 select.push(format!("{expression} AS {}", column_sql(&name)));
-                columns.push(Column {
-                    name,
-                    kind,
-                    reference,
-                });
+                columns.push(match_step_column(name, kind, reference, child.unit, &field));
             }
         }
         let (hidden, order) = hidden_order(&[parent_order, child_order].concat(), "_m");
@@ -225,6 +224,7 @@ impl<'a> Compiler<'a> {
             sql,
             columns,
             order,
+            step_unit: child.unit,
             recursive: false,
         })
     }
@@ -355,21 +355,20 @@ impl<'a> Compiler<'a> {
             "q.n AS \"step.position\"".into(),
             format!("{} AS step", row_reference(&child)?),
         ];
-        let mut columns = match_columns();
-        columns.push(Column {
-            name: "step.position".into(),
-            kind: ColKind::Number,
-            reference: None,
-        });
-        for (name, expression, kind, reference) in child_cols {
+        let mut columns = match_columns(parent.unit, child.unit);
+        columns.push(RelationColumn::new(
+            Column {
+                name: "step.position".into(),
+                kind: ColKind::Number,
+                reference: None,
+            },
+            "step.position".into(),
+        ));
+        for (name, expression, kind, reference, field) in child_cols {
             if catalog.field(child.unit.name(), &name).is_some() {
                 let name = format!("step.{name}");
                 select.push(format!("{expression} AS {}", column_sql(&name)));
-                columns.push(Column {
-                    name,
-                    kind,
-                    reference,
-                });
+                columns.push(match_step_column(name, kind, reference, child.unit, &field));
             }
         }
         // A recursive prefix is exposed only after its final step exists.
@@ -390,37 +389,64 @@ impl<'a> Compiler<'a> {
                 OrderKey::ascending("match"),
                 OrderKey::ascending("position"),
             ],
+            step_unit: child.unit,
             recursive: true,
         })
     }
 }
 
-fn match_columns() -> Vec<Column> {
-    // These reference values already carry their natural prefixes. Their
-    // shared declarations keep the targets; raw-ID wire hints stay absent.
-    vec![
-        Column {
-            name: "parent".into(),
-            kind: ColKind::Text,
-            reference: None,
-        },
-        Column {
-            name: "match".into(),
-            kind: ColKind::Number,
-            reference: None,
-        },
-        Column {
-            name: "position".into(),
-            kind: ColKind::Number,
-            reference: None,
-        },
-        Column {
-            name: "step".into(),
-            kind: ColKind::Text,
-            reference: None,
-        },
+fn match_columns(parent: Unit, step: Unit) -> Vec<RelationColumn> {
+    use query_language::catalog::FieldKind;
+    [
+        ("parent", ColKind::Text, Some(parent)),
+        ("match", ColKind::Number, None),
+        ("position", ColKind::Number, None),
+        ("step", ColKind::Text, Some(step)),
     ]
+    .into_iter()
+    .map(|(name, kind, unit)| {
+        let mut column = RelationColumn::new(
+            Column {
+                name: name.into(),
+                kind,
+                reference: None,
+            },
+            name.into(),
+        );
+        if let Some(unit) = unit {
+            // The SQL value already includes its reference prefix.
+            column.declaration.kind = FieldKind::Reference;
+            column.declaration.unit = Some(unit.name().into());
+        } else {
+            column.declaration.kind = FieldKind::Integer;
+        }
+        column
+    })
+    .collect()
 }
+
+fn match_step_column(
+    name: String,
+    kind: ColKind,
+    reference: Option<ColumnReference>,
+    unit: Unit,
+    field: &str,
+) -> RelationColumn {
+    let mut column = RelationColumn::native(
+        Column {
+            name,
+            kind,
+            reference,
+        },
+        unit,
+        field,
+    );
+    if let Some(evidence) = &mut column.evidence {
+        evidence.source.prefix = "step.".into();
+    }
+    column
+}
+
 fn row_reference(scope: &RowContext) -> Result<String, QueryError> {
     let a = &scope.a;
     Ok(match scope.unit {
@@ -439,22 +465,75 @@ fn row_reference(scope: &RowContext) -> Result<String, QueryError> {
 /// Matches keep the entering relation's visible values under `parent.`.
 /// Reuse those values and metadata, including projected aliases, rather than
 /// reading unit fields with the same names from a different row scope.
-pub(super) fn project_match_parent(result: &mut Program, parent: &Program) {
+pub(super) fn project_match_parent(
+    compiler: &Compiler<'_>,
+    result: &mut Relation,
+    parent: &Relation,
+    input: &str,
+) {
     let mut select_list = vec!["matched.*".to_owned()];
+    let remapped: Vec<_> = parent
+        .sources
+        .iter()
+        .map(|source| {
+            let key = if source.key == "_pk" {
+                "_match_parent_pk".into()
+            } else {
+                let key = compiler.slot();
+                select_list.push(format!(
+                    "parent_values.{} AS {}",
+                    column_sql(&source.key),
+                    column_sql(&key)
+                ));
+                key
+            };
+            relations::RowSource {
+                prefix: format!("parent.{}", source.prefix),
+                unit: source.unit,
+                key,
+            }
+        })
+        .collect();
     for column in &parent.columns {
         let name = format!("parent.{}", column.name);
+        let slot = compiler.slot();
         select_list.push(format!(
             "parent_values.{} AS {}",
-            column_sql(parent.column_slot(&column.name)),
-            column_sql(&name)
+            column_sql(&column.slot),
+            column_sql(&slot)
         ));
-        if parent.time_text_columns.contains(&column.name) {
-            result.time_text_columns.insert(name.clone());
+        let mut output = column.clone();
+        output.declaration.name = name;
+        output.slot = slot;
+        output.native_value = false;
+        if let Some(evidence) = &mut output.evidence {
+            evidence.source = match parent
+                .sources
+                .iter()
+                .position(|source| *source == evidence.source)
+            {
+                Some(index) => remapped[index].clone(),
+                None => {
+                    let slot = compiler.slot();
+                    select_list.push(format!(
+                        "parent_values.{} AS {}",
+                        column_sql(&evidence.source.key),
+                        column_sql(&slot)
+                    ));
+                    relations::RowSource {
+                        prefix: format!("parent.{}", evidence.source.prefix),
+                        unit: evidence.source.unit,
+                        key: slot,
+                    }
+                }
+            };
         }
-        let mut column = column.clone();
-        column.name = name;
-        result.columns.push(column);
+        result.columns.push(output);
     }
+    result
+        .sources
+        .retain(|source| !source.prefix.starts_with("parent."));
+    result.sources.extend(remapped);
     let mut order = Vec::new();
     for (index, key) in parent.order.iter().enumerate() {
         let column = format!("_match_parent_order{index}");
@@ -470,13 +549,13 @@ pub(super) fn project_match_parent(result: &mut Program, parent: &Program) {
     }
     order.extend(result.order.iter().cloned());
     result.order = order;
-    result.derived_mut().rows = format!(
-        "SELECT {} FROM ({}) matched JOIN ({}) parent_values ON parent_values._pk = matched._match_parent_pk ORDER BY {}",
+    let sql = format!(
+        "SELECT {} FROM ({}) matched JOIN {input} parent_values ON parent_values._pk = matched._match_parent_pk ORDER BY {}",
         select_list.join(", "),
-        result.rows(),
-        parent.rows(),
+        result.sql(),
         order_by(&result.order)
     );
+    result.rows = RowSql::Derived(sql);
 }
 
 /// The conditions that put step `o` after the step before it (`prev_n`,

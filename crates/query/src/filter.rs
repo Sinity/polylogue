@@ -510,15 +510,16 @@ impl Binder<'_> {
             *implicit = false;
         }
         if let Some(typing) = typing {
-            return QueryBinding::of(query, Some(typing), self);
+            return QueryBinding::of(query, typing, self);
         }
         let bound = crate::reads::bind(&query, self.catalog)
             .map_err(|error| QueryError::language(error, self.text))?;
+        let (query, typing) = bound.into_parts();
         let typing = crate::bound::TypingAt {
-            typing: bound.typing(),
+            typing: &typing,
             base: Default::default(),
         };
-        QueryBinding::of(bound.query().clone(), Some(typing), self)
+        QueryBinding::of(query, typing, self)
     }
 
     /// `query:NAME` over `unit`'s rows: a relation (a unit and conditions,

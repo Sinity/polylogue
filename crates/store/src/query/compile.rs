@@ -50,6 +50,7 @@ mod statements;
 use conditions::unknown_field;
 use polylogue_query::filter::{bind_unit, value_text};
 use ranking::{LoweringContext, Ranking, RowPurpose};
+use relations::{Relation, RelationColumn, RowSql};
 pub use statements::{
     DerivedRows, KeyedRows, PageColumns, RecentSearch, ScopedSearch, SimilarSearch, Statements,
     TextSearch, page_of,
@@ -141,9 +142,7 @@ pub struct Program {
     /// slots never share the namespace of a user alias.
     pub column_slots: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
-    row_sources: Option<Vec<relations::RowSource>>,
-    #[serde(skip)]
-    time_text_columns: std::collections::BTreeSet<String>,
+    output_schema: query_language::catalog::OutputSchema,
     /// A relevance score is available, even when another key orders the rows.
     pub ranked: bool,
     /// Relevance participates in the ordering used to select or page rows.
@@ -364,18 +363,9 @@ impl Program {
         self.column_slots.get(name).map_or(name, String::as_str)
     }
 
-    /// The rows of a stage's or combination's input, in order.
-    fn rows(&self) -> &str {
-        &self.statements.derived().rows
-    }
-
-    fn derived_mut(&mut self) -> &mut DerivedRows {
-        match &mut self.statements {
-            Statements::Derived(rows) => rows,
-            Statements::Keyed(_) => {
-                unreachable!("a relation's input is lowered to a derived statement")
-            }
-        }
+    /// Logical declarations in the order emitted, including empty answers.
+    pub fn output_schema(&self) -> &query_language::catalog::OutputSchema {
+        &self.output_schema
     }
 }
 
@@ -425,10 +415,12 @@ pub fn lower_bound(
             &owned
         }
     };
-    let compiler = Compiler::new(plan.diagnostic_text(), opts);
-    let mut program = compiler
-        .program(bound, RowPurpose::answer())
+    let mut compiler = Compiler::new(plan.diagnostic_text(), opts);
+    compiler.explain = true;
+    let relation = compiler
+        .lower_relation(bound, RowPurpose::answer())
         .map_err(|error| plan.locate_diagnostic(error))?;
+    let mut program = compiler.finish_answer(relation);
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()
@@ -490,8 +482,9 @@ impl RowContext {
 /// `WITH RECURSIVE`.
 struct MatchRel {
     sql: String,
-    columns: Vec<Column>,
+    columns: Vec<RelationColumn>,
     order: Vec<OrderKey>,
+    step_unit: Unit,
     recursive: bool,
 }
 
@@ -499,7 +492,9 @@ pub(crate) struct Compiler<'a> {
     resolved_times: std::cell::RefCell<Vec<query_language::time::ResolvedTime>>,
     text: &'a str,
     opts: &'a Options,
-    params: Vec<Param>,
+    // A statement and its embedded operands share one positional namespace.
+    // Attachments use a separate compiler and parameter list.
+    params: std::rc::Rc<std::cell::RefCell<Vec<Param>>>,
     ctes: Vec<String>,
     notes: Vec<String>,
     incomplete: Vec<String>,
@@ -515,10 +510,11 @@ pub(crate) struct Compiler<'a> {
     definitions: Vec<Definition>,
     /// Top-level `since:`/`until:` bounds on the sessions, for measures.
     session_window: (Option<i64>, Option<i64>),
-    /// The programs of the `in (…)` queries this compiler lowered, by the
-    /// bound query, so a query a filter and its `--why` clause share is
-    /// lowered once.
-    lowered_queries: std::collections::HashMap<*const QueryBinding, Program>,
+    /// Membership and its isolated explanation read the same lowered operand.
+    lowered_queries: std::collections::HashMap<*const QueryBinding, Relation>,
+    explain: bool,
+    why: (Vec<WhyClause>, String, Vec<WhyClause>),
+    attach: Vec<AttachedRowsPlan>,
     /// The last relation slot or step number given out, shared by every
     /// compiler of one query, so no two slots or steps share a name.
     slots: std::rc::Rc<std::cell::Cell<usize>>,
@@ -529,7 +525,7 @@ impl<'a> Compiler<'a> {
         Self {
             text,
             opts,
-            params: vec![],
+            params: Default::default(),
             ctes: vec![],
             notes: vec![],
             incomplete: vec![],
@@ -543,6 +539,9 @@ impl<'a> Compiler<'a> {
             definitions: vec![],
             session_window: (None, None),
             lowered_queries: Default::default(),
+            explain: false,
+            why: Default::default(),
+            attach: Vec::new(),
             slots: Default::default(),
         }
     }
@@ -580,9 +579,20 @@ impl<'a> Compiler<'a> {
         self.slots.get()
     }
 
+    fn parameter_count(&self) -> usize {
+        self.params.borrow().len()
+    }
+
     fn bind(&mut self, p: Param) -> String {
-        self.params.push(p);
-        format!("?{}", self.params.len())
+        let mut params = self.params.borrow_mut();
+        params.push(p);
+        format!("?{}", params.len())
+    }
+
+    fn operand(&self) -> Self {
+        let mut inner = self.nested(self.text);
+        inner.params = self.params.clone();
+        inner
     }
 
     fn text_param(&mut self, s: &str) -> String {
@@ -594,23 +604,85 @@ impl<'a> Compiler<'a> {
         Aliases::suffixed(self.aliases)
     }
 
-    fn program(self, bound: &QueryBinding, purpose: RowPurpose) -> Result<Program, QueryError> {
-        if matches!(bound.query.source, Source::Result { .. }) {
-            self.saved_result_program(bound)
+    fn lower_relation(
+        &mut self,
+        bound: &QueryBinding,
+        purpose: RowPurpose,
+    ) -> Result<Relation, QueryError> {
+        let mut relation = if matches!(bound.query().source, Source::Result { .. }) {
+            let relation = self.saved_result_relation(bound)?;
+            let stages = polylogue_query::transform_spans::stages(&bound.query().transforms, 0)?;
+            self.lower_stages(bound, &stages, relation, None)?
         } else {
-            self.program_with(bound, None, purpose)
+            self.lower_selection(bound, purpose)?
+        };
+        for column in &mut relation.columns {
+            if !column.native_value
+                && let Some(declaration) = bound.output_field(&column.name)
+            {
+                column.use_declaration(&declaration);
+            }
         }
+        Ok(relation)
     }
 
-    /// The stages of `bound` over stored rows, its source ignored.
-    fn program_over(
-        mut self,
-        bound: &QueryBinding,
-        mut program: Program,
-    ) -> Result<Program, QueryError> {
-        self.params = std::mem::take(&mut program.params);
-        let stages = polylogue_query::transform_spans::stages(&bound.query.transforms, 0)?;
-        self.finish_relations(bound, &stages, relations::Relation::new(program), None)
+    fn finish_answer(self, relation: Relation) -> Program {
+        let output_schema = relation.output_schema();
+        let column_slots = relation
+            .columns
+            .iter()
+            .filter(|column| !column.native_value || column.name != column.slot)
+            .map(|column| (column.name.clone(), column.slot.clone()))
+            .collect();
+        let statements = match relation.rows {
+            RowSql::Keyed(rows) => Statements::Keyed(*rows),
+            RowSql::Derived(rows) => Statements::Derived(DerivedRows {
+                rows,
+                count: relation.count,
+                members: relation.members,
+            }),
+            RowSql::Step(_) => unreachable!("the final relation has a statement"),
+        };
+        let (why, why_of, why_defaults) = self.why;
+        Program {
+            query: self.text.to_owned(),
+            row_kind: relation.row_kind,
+            unit: relation.unit,
+            shape: relation.shape,
+            session_rows: relation.session_rows,
+            statements,
+            params: self.params.take(),
+            columns: relation
+                .columns
+                .into_iter()
+                .map(RelationColumn::public_column)
+                .collect(),
+            column_slots,
+            output_schema,
+            ranked: relation.ranked,
+            order_uses_rank: relation.order_uses_rank,
+            snippet_terms: self.snippet_terms,
+            id_checks: self.id_checks,
+            annotation_cutoffs: self.annotation_cutoffs,
+            attach: self.attach,
+            notes: self.notes,
+            incomplete: self.incomplete,
+            why,
+            why_of,
+            why_defaults,
+            page_size: self
+                .opts
+                .page_size
+                .unwrap_or(default_page_size(relation.unit, relation.shape)),
+            window: relation.window,
+            near: self.similar_text,
+            counts_near: relation.counts_near,
+            definitions: self.definitions,
+            clock: self.opts.clock.clone(),
+            resolved_times: self.resolved_times.into_inner(),
+            measure: relation.measure,
+            order: relation.order,
+        }
     }
 }
 
@@ -652,7 +724,7 @@ fn child_session_column(unit: Unit, a: &Aliases) -> String {
     a.expand(units::spec(unit).session_pk)
 }
 
-type RowColumn = (String, String, ColKind, Option<ColumnReference>);
+type RowColumn = (String, String, ColKind, Option<ColumnReference>, String);
 
 /// The key and default columns of each unit's rows.
 fn row_columns(unit: Unit, a: &Aliases, now: i64) -> (String, Vec<RowColumn>) {
@@ -670,6 +742,7 @@ fn row_columns(unit: Unit, a: &Aliases, now: i64) -> (String, Vec<RowColumn>) {
                 } else {
                     None
                 },
+                (*name).to_owned(),
             )
         })
         .collect();

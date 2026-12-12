@@ -111,7 +111,7 @@ impl Compiler<'_> {
         search_scope: Option<&SearchScope>,
         keys: impl Fn(&str, Option<&str>, Option<&str>) -> String,
     ) -> TextSearch {
-        let input = format!("?{}", self.params.len() + 1);
+        let input = format!("?{}", self.parameter_count() + 1);
         let mut indexed = self.ctes.clone();
         // Rank through one extra text so the page can prove its score
         // boundary without a second ranked scan.

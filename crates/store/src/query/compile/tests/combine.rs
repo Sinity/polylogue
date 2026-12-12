@@ -297,7 +297,7 @@ fn compatible_projected_sets_keep_plain_text_and_matching_reference_metadata() {
     assert_eq!(program.columns.len(), 1);
     assert_eq!(program.columns[0].kind, ColKind::Text);
     assert_eq!(program.columns[0].reference, None);
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Text
@@ -323,7 +323,7 @@ fn compatible_projected_sets_keep_plain_text_and_matching_reference_metadata() {
     .unwrap();
     let program = lower(&plan, &options).unwrap();
     assert_eq!(program.columns[0].reference, Some(ColumnReference::Message));
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Reference
@@ -366,7 +366,7 @@ fn compatible_duration_operands_normalize_real_values_in_both_directions() {
         let plan = polylogue_query::compile(&text, &opts(&[])).unwrap();
         let program = lower(&plan, &opts(&[])).unwrap();
         assert_eq!(program.columns[0].kind, kind);
-        let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+        let schema = program.output_schema();
         assert_eq!(
             schema.fields[0].kind,
             query_language::catalog::FieldKind::Duration
@@ -423,7 +423,7 @@ fn equivalent_message_targets_bind_and_keep_their_reference_metadata() {
     let plan = polylogue_query::compile(text, &opts(&[])).unwrap();
     let program = lower(&plan, &opts(&[])).unwrap();
     assert_eq!(program.columns[0].reference, Some(ColumnReference::Message));
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Reference

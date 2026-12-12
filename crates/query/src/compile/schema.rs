@@ -2,7 +2,7 @@
 use super::*;
 use query_language::catalog::{Catalog, Field, FieldKind, OutputSchema};
 // A daemon's origin choices validate queries; saved fields describe output types.
-fn output_field(info: &query_language::scope::FieldInfo) -> Field {
+pub(crate) fn output_field(info: &query_language::scope::FieldInfo) -> Field {
     use query_language::scope::{FieldInfo, Origin, TypeRule};
     fn origin_choices(info: &FieldInfo) -> bool {
         match &info.origin {

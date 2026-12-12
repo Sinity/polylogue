@@ -171,6 +171,12 @@ A transform is a step after `|` inside a query. Transforms apply in the order wr
 - `| measure WHAT` hands the selection to a measure ([measures.md](measures.md)); it is the last transform.
 - Further transforms are part of the language and are refused `not_built` until built: derived keys (`program(command)`, `fingerprint(text)`), `| series`, `| extract number before "MB/s" as rate`, `| cluster by similar [k:20]`, and `let` names within one query.
 
+The compiler carries each relation's ordered output declarations with their SQL
+slots and source evidence. A projected alias can share a name with a private
+coordinate without changing row identity. A kept result can retain native row
+identities while exposing only the values it captured. Empty results still
+carry the declared columns in order.
+
 ### Attached rows
 
 `QUERY with messages(id, role, text)[role:assistant, last:2], tool_calls(…)` returns each parent row with one list per child spec. Inside the brackets, conditions filter first, then `first:` and `last:` take that many per parent in the child's order. An empty field list, `with messages()`, attaches the child unit's own columns. A page's attached rows are read in one statement per child spec over that page's parents. Attaching never changes which parents are returned. A parent row repeated by a join carries the same list on each copy, and a column named like an attached list (`fields title as messages`) is refused. There is no page-wide ceiling, and attached text is never cut.

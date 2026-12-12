@@ -10,6 +10,24 @@ struct PairOrder {
     outer_unknown: String,
 }
 
+pub(super) struct MatchColumns {
+    columns: Vec<RelationColumn>,
+    sources: Vec<RowSource>,
+}
+
+impl MatchColumns {
+    pub(super) fn install(self, relation: &mut Relation) {
+        relation
+            .columns
+            .retain(|column| !column.name.starts_with("match."));
+        relation.columns.extend(self.columns);
+        relation
+            .sources
+            .retain(|source| !source.prefix.starts_with("match."));
+        relation.sources.extend(self.sources);
+    }
+}
+
 impl Compiler<'_> {
     #[allow(
         clippy::too_many_arguments,
@@ -17,7 +35,8 @@ impl Compiler<'_> {
     )]
     pub(super) fn rel_order_pair(
         &mut self,
-        outer: &mut Relation,
+        outer: &Relation,
+        outer_input: &str,
         mut inner: Relation,
         relation: OrderRelation,
         within: Option<&Distance>,
@@ -25,7 +44,7 @@ impl Compiler<'_> {
         scope: Option<&str>,
         pick: &MatchChoice,
         at: usize,
-    ) -> Result<String, QueryError> {
+    ) -> Result<(String, String, MatchColumns), QueryError> {
         let pair = self.pair_order(outer, &inner, relation, within, point, scope, at)?;
         let index = self.slot();
         let chosen = self.slot();
@@ -75,15 +94,14 @@ impl Compiler<'_> {
                                 "match.id" => {
                                     inner.field_on(compiler, "id", at, "i").or_else(|_| {
                                         let columns = identity_columns(&inner);
-                                        let identity = if matches!(
-                                            inner.program.row_kind,
-                                            RowKind::UnitRows { .. }
-                                        ) && columns.len() == 1
-                                        {
-                                            format!("i.{}", column_sql(&columns[0]))
-                                        } else {
-                                            format!("json_array({})", identity_sql(&inner, "i"))
-                                        };
+                                        let identity =
+                                            if matches!(inner.row_kind, RowKind::UnitRows { .. })
+                                                && columns.len() == 1
+                                            {
+                                                format!("i.{}", column_sql(&columns[0]))
+                                            } else {
+                                                format!("json_array({})", identity_sql(&inner, "i"))
+                                            };
                                         Ok((identity, ColKind::Text))
                                     })
                                 }
@@ -103,8 +121,7 @@ impl Compiler<'_> {
             }
         };
         let mut select_list = vec!["r.*".into()];
-        self.project_match(
-            outer,
+        let projected = self.project_match(
             &inner,
             &mut select_list,
             within.map(|_| {
@@ -125,14 +142,13 @@ impl Compiler<'_> {
             column_sql(&matched)
         ));
         let inner_input = self.input(&mut inner);
-        let outer_input = self.input(outer);
         let sql = format!(
             "WITH {ctes}{inner_name} AS MATERIALIZED (SELECT i.*, row_number() OVER (ORDER BY {}) AS {} FROM {inner_input} i), \
              {outer_name} AS MATERIALIZED (SELECT r.*, \
              (SELECT i.{} FROM {inner_name} i WHERE ({}) ORDER BY {matching_row_order} LIMIT 1) AS {}, \
              (({}) OR EXISTS (SELECT 1 FROM {inner_name} i WHERE ({}) IS NULL)) AS {} FROM {outer_input} r) \
              SELECT {} FROM {outer_name} r LEFT JOIN {inner_name} i ON i.{} = r.{} ORDER BY {}",
-            qualified_order(&inner.program.order, "i"),
+            qualified_order(&inner.order, "i"),
             column_sql(&index),
             column_sql(&index),
             pair.predicate,
@@ -143,12 +159,13 @@ impl Compiler<'_> {
             select_list.join(", "),
             column_sql(&index),
             column_sql(&chosen),
-            qualified_order(&outer.program.order, "r")
+            qualified_order(&outer.order, "r")
         );
-        self.set_rows(outer, sql);
-        outer.program.derived_mut().count = None;
-        outer.program.derived_mut().members = None;
-        Ok(format!("r.{}", column_sql(&matched)))
+        Ok((
+            self.step(sql),
+            format!("r.{}", column_sql(&matched)),
+            projected,
+        ))
     }
 
     pub(super) fn rel_join_pair(
@@ -187,8 +204,7 @@ impl Compiler<'_> {
             }
         };
         let mut select_list = vec!["r.*".into()];
-        self.project_match(
-            outer,
+        let projected = self.project_match(
             &inner,
             &mut select_list,
             matches!(
@@ -223,13 +239,13 @@ impl Compiler<'_> {
             for value in [&pair.coarse, &pair.distance_key] {
                 let slot = self.slot();
                 select_list.push(format!("{value} AS {}", column_sql(&slot)));
-                outer.program.order.push(OrderKey::ascending(&slot));
+                outer.order.push(OrderKey::ascending(&slot));
             }
         }
         for key in identity_columns(&inner) {
             let slot = self.slot();
             select_list.push(format!("i.{} AS {}", column_sql(&key), column_sql(&slot)));
-            outer.program.order.push(OrderKey::ascending(&slot));
+            outer.order.push(OrderKey::ascending(&slot));
         }
         let ctes = if pair.ctes.is_empty() {
             String::new()
@@ -242,81 +258,93 @@ impl Compiler<'_> {
             "{ctes}SELECT {} FROM {outer_input} r JOIN {inner_input} i ON ({}) ORDER BY {}",
             select_list.join(", "),
             pair.predicate,
-            relation_order(&outer.program.order)
+            relation_order(&outer.order)
         );
         self.set_rows(outer, sql);
-        outer.program.row_kind = RowKind::Distinct { columns: identity };
-        outer.program.derived_mut().count = None;
-        outer.program.derived_mut().members = None;
+        projected.install(outer);
+        outer.row_kind = RowKind::Distinct { columns: identity };
+        outer.count = None;
+        outer.members = None;
         Ok(())
     }
 
     fn project_match(
         &mut self,
-        outer: &mut Relation,
         inner: &Relation,
         select_list: &mut Vec<String>,
         distance: Option<(&str, ColKind)>,
-    ) {
-        outer
-            .program
-            .columns
-            .retain(|column| !column.name.starts_with("match."));
-        outer
-            .program
-            .column_slots
-            .retain(|name, _| !name.starts_with("match."));
-        outer
-            .program
-            .time_text_columns
-            .retain(|name| !name.starts_with("match."));
-        for column in &inner.program.columns {
-            let slot = self.slot();
-            select_list.push(format!(
-                "i.{} AS {}",
-                column_sql(inner.program.column_slot(&column.name)),
-                column_sql(&slot)
-            ));
-            let name = format!("match.{}", column.name);
-            if inner.program.time_text_columns.contains(&column.name) {
-                outer.program.time_text_columns.insert(name.clone());
-            }
-            outer.program.columns.retain(|prior| prior.name != name);
-            outer.program.columns.push(Column {
-                name: name.clone(),
-                kind: column.kind,
-                reference: column.reference,
-            });
-            outer.program.column_slots.insert(name, slot);
-        }
-        outer
+    ) -> MatchColumns {
+        let sources: Vec<_> = inner
             .sources
-            .retain(|source| !source.prefix.starts_with("match."));
-        for source in &inner.sources {
-            let slot = self.slot();
-            select_list.push(format!(
-                "i.{} AS {}",
-                column_sql(&source.key),
-                column_sql(&slot)
-            ));
-            outer.sources.push(RowSource {
-                prefix: format!("match.{}", source.prefix),
-                unit: source.unit,
-                key: slot,
-            });
-        }
+            .iter()
+            .map(|source| {
+                let slot = self.slot();
+                select_list.push(format!(
+                    "i.{} AS {}",
+                    column_sql(&source.key),
+                    column_sql(&slot)
+                ));
+                RowSource {
+                    prefix: format!("match.{}", source.prefix),
+                    unit: source.unit,
+                    key: slot,
+                }
+            })
+            .collect();
+        let mut columns: Vec<_> = inner
+            .columns
+            .iter()
+            .map(|column| {
+                let slot = self.slot();
+                select_list.push(format!(
+                    "i.{} AS {}",
+                    column_sql(&column.slot),
+                    column_sql(&slot)
+                ));
+                let mut output = column.clone();
+                output.declaration.name = format!("match.{}", column.name);
+                output.slot = slot;
+                output.native_value = false;
+                if let Some(evidence) = &mut output.evidence {
+                    evidence.source = match inner
+                        .sources
+                        .iter()
+                        .position(|source| *source == evidence.source)
+                    {
+                        Some(index) => sources[index].clone(),
+                        None => {
+                            let slot = self.slot();
+                            select_list.push(format!(
+                                "i.{} AS {}",
+                                column_sql(&evidence.source.key),
+                                column_sql(&slot)
+                            ));
+                            RowSource {
+                                prefix: format!("match.{}", evidence.source.prefix),
+                                unit: evidence.source.unit,
+                                key: slot,
+                            }
+                        }
+                    };
+                }
+                output
+            })
+            .collect();
         if let Some((distance, kind)) = distance {
             let slot = self.slot();
             select_list.push(format!("{distance} AS {}", column_sql(&slot)));
-            let name = "match.distance".to_owned();
-            outer.program.columns.retain(|prior| prior.name != name);
-            outer.program.columns.push(Column {
-                name: name.clone(),
-                kind,
-                reference: None,
-            });
-            outer.program.column_slots.insert(name, slot);
+            let name = "match.distance";
+            columns.retain(|column| column.name != name);
+            columns.push(RelationColumn::new(
+                Column {
+                    name: name.into(),
+                    kind,
+                    reference: None,
+                },
+                slot,
+            ));
         }
+        MatchColumns { columns, sources }
     }
 
     #[allow(
@@ -518,7 +546,7 @@ fn order_invalid(message: &str, position: usize) -> QueryError {
     }
 }
 fn identity_columns(relation: &Relation) -> Vec<String> {
-    match &relation.program.row_kind {
+    match &relation.row_kind {
         RowKind::UnitRows { columns, .. }
         | RowKind::Group { columns }
         | RowKind::Distinct { columns }

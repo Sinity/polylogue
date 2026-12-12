@@ -118,9 +118,7 @@ pub enum PageColumns {
 }
 
 impl Statements {
-    /// The rows a relation over this answer reads in order. Only an
-    /// answer's own rows are read key first; a stage or combination reads
-    /// the derived statement its inner query was lowered to.
+    #[cfg(test)]
     pub(super) fn derived(&self) -> &DerivedRows {
         match self {
             Statements::Derived(rows) => rows,
@@ -237,13 +235,8 @@ impl Statements {
     }
 }
 
-impl super::Program {
-    /// The same answer holding only the rows `window` cuts from its order:
-    /// `limit`, `first` and `offset` stages over rows read key first. The
-    /// keys statement selects just those rows, read as a page is (in index
-    /// order where the order has one), so the count, the members and every
-    /// later page agree on them. A relation's input is cut the same way.
-    pub(super) fn windowed(mut self, window: super::RowWindow) -> Self {
+impl super::Relation {
+    pub(super) fn cut(&mut self, window: super::RowWindow) {
         let cut = |source: &str, order: &[OrderKey]| {
             // The rows up to the window's end, then those after its start.
             let through = window
@@ -268,8 +261,8 @@ impl super::Program {
             ));
             rest
         };
-        match &mut self.statements {
-            Statements::Keyed(keyed) => {
+        match &mut self.rows {
+            super::RowSql::Keyed(keyed) => {
                 keyed.keys = cut(&keyed.keys, &self.order);
                 keyed.members = None;
                 // The cut holds the selection's rows from its offset on, so
@@ -286,18 +279,15 @@ impl super::Program {
                      max(0, {end} - max({offset}, c - w)) FROM whole",
                     keyed.count
                 );
-                // The executor stops the search plans at the cut.
                 self.window = Some(window);
             }
-            // The selection's rows as later stages read them: still one
-            // statement over the unit's tables, so it is cut the same way.
-            Statements::Derived(derived) => {
-                derived.rows = cut(&derived.rows, &self.order);
-                derived.count = None;
-                derived.members = None;
+            super::RowSql::Derived(rows) => {
+                *rows = cut(rows, &self.order);
+                self.count = None;
+                self.members = None;
             }
+            super::RowSql::Step(_) => unreachable!("the native prefix is cut before stages"),
         }
-        self
     }
 }
 

@@ -411,7 +411,7 @@ fn match_parent_text_alias_keeps_explicit_absence_of_reference_metadata() {
     assert_eq!(program.columns[0].name, "parent.source");
     assert_eq!(program.columns[0].kind, ColKind::Text);
     assert_eq!(program.columns[0].reference, None);
-    let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+    let schema = program.output_schema();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Text
@@ -474,7 +474,7 @@ fn catalog_and_compiled_reference_targets_agree() {
         let plan = polylogue_query::compile(&text, &options).unwrap();
         let program = lower(&plan, &options).unwrap();
         assert_eq!(program.columns[0].reference, Some(reference), "{text}");
-        let schema = plan.output_schema_for_columns(&program.columns).unwrap();
+        let schema = program.output_schema();
         assert_eq!(schema.fields[0].kind, FieldKind::Reference, "{text}");
         assert_eq!(
             schema.fields[0].unit.as_deref(),

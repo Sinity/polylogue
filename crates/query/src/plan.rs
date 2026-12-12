@@ -27,8 +27,8 @@ pub struct ResolvedDefinition {
 #[derive(Clone, Debug)]
 pub struct Plan {
     saved_object: Option<polylogue_model::query_objects::QueryObject>,
-    original: BoundQuery,
-    expanded: BoundQuery,
+    original: Arc<BoundQuery>,
+    expanded: Arc<BoundQuery>,
     expanded_text: String,
     diagnostics: Diagnostics,
     text: String,
@@ -45,57 +45,6 @@ impl Plan {
     pub fn output_schema(&self) -> Result<query_language::catalog::OutputSchema, QueryError> {
         crate::compile::schema::bound_output_metadata(&self.expanded, &self.catalog)
             .map(|(produced, _)| produced)
-    }
-    /// Declarations of the physical columns this producer emits.
-    pub fn output_schema_for_columns(
-        &self,
-        columns: &[crate::Column],
-    ) -> Result<query_language::catalog::OutputSchema, QueryError> {
-        use query_language::catalog::{Field, FieldKind};
-        let (mut produced, scope) =
-            crate::compile::schema::bound_output_metadata(&self.expanded, &self.catalog)?;
-        let mut fields = Vec::with_capacity(columns.len());
-        for column in columns {
-            let mut field = produced
-                .fields
-                .iter()
-                .find(|field| field.name == column.name)
-                .or_else(|| scope.fields.iter().find(|field| field.name == column.name))
-                .or_else(|| {
-                    let mut candidates = scope
-                        .fields
-                        .iter()
-                        .filter(|field| column_name(&field.name) == column.name);
-                    let field = candidates.next()?;
-                    candidates.next().is_none().then_some(field)
-                })
-                .cloned();
-            if field.is_none() && column.kind != crate::ColKind::Text {
-                field = Some(Field {
-                    kind: crate::compile::source::column_kind(column.kind),
-                    ..Field::default()
-                });
-            }
-            let mut field = field.ok_or_else(|| QueryError::Unavailable {
-                reason: format!(
-                    "producer has no logical declaration for column {:?}",
-                    column.name
-                ),
-            })?;
-            field.name = column.name.clone();
-            if column.reference.is_some() {
-                // The producer's column fixes the reference target. Filter-only
-                // catalog matching rules need not describe its emitted value.
-                field.kind = FieldKind::Reference;
-                field.unit = column.reference.map(|reference| reference.unit().into());
-            }
-            fields.push(field);
-        }
-        produced.fields = fields;
-        produced.main_time = produced
-            .main_time
-            .filter(|name| produced.fields.iter().any(|field| &field.name == name));
-        Ok(produced)
     }
     /// Queryable fields of this resolved relation, separate from columns.
     pub fn relation_scope(&self) -> Result<query_language::catalog::OutputSchema, QueryError> {
@@ -125,15 +74,8 @@ impl Plan {
             fields: &options.fields,
             saved_results: &self.bindings.saved_results,
         };
-        crate::bound::QueryBinding::of(
-            self.expanded.query().clone(),
-            Some(crate::bound::TypingAt {
-                typing: self.expanded.typing(),
-                base: Default::default(),
-            }),
-            &binder,
-        )
-        .map_err(|error| self.locate_diagnostic(error))
+        crate::bound::QueryBinding::of_bound(&self.expanded, &binder)
+            .map_err(|error| self.locate_diagnostic(error))
     }
     pub fn expanded_query(&self) -> &BoundQuery {
         &self.expanded
@@ -307,8 +249,9 @@ fn prepare_inner(
         // spans of the text the caller wrote, where refusals are placed.
         query_language::format::canonicalize(&mut query, &catalog)
             .map_err(|e| QueryError::language(e, text))?;
-        let original =
-            crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
+        let original = Arc::new(
+            crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?,
+        );
         values::check(&mut original.query().clone(), original.typing())?;
         let original_text = text.to_owned();
         let mut identity = original.query().clone();
@@ -416,7 +359,7 @@ fn prepare_inner(
             let expanded = expand_bound(original.query(), &catalog, options, &mut diagnostics)?;
             let presentation = crate::reads::render_bound(&expanded, &catalog)
                 .map_err(|error| QueryError::language(error, text))?;
-            (expanded, presentation)
+            (Arc::new(expanded), presentation)
         } else {
             (original.clone(), original_text)
         };

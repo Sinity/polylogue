@@ -171,16 +171,18 @@ impl Compiler<'_> {
                 own = fields::own_messages("m", None),
             )
         };
-        relation.program.derived_mut().rows = sql;
-        relation.program.derived_mut().count = None;
-        relation.program.derived_mut().members = None;
-        relation.program.columns = vec![Column {
-            name: "tool".into(),
-            kind: ColKind::Text,
-            reference: None,
-        }];
-        relation.program.column_slots.clear();
-        relation.program.time_text_columns.clear();
+        relation.rows = RowSql::Derived(sql);
+        relation.count = None;
+        relation.members = None;
+        relation.columns = vec![RelationColumn::native(
+            Column {
+                name: "tool".into(),
+                kind: ColKind::Text,
+                reference: None,
+            },
+            Unit::ToolCalls,
+            "tool",
+        )];
         relation.sources = vec![
             RowSource {
                 prefix: String::new(),

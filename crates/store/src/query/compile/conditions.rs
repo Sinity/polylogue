@@ -310,7 +310,7 @@ impl<'a> Compiler<'a> {
         };
         let plans = rank == units::HitRank::Source && top.is_some_and(|top| top.plans);
         let scoped = plans && matches!(scope.unit, Unit::Sessions | Unit::Messages);
-        let parameter_start = self.params.len();
+        let parameter_start = self.parameter_count();
         let param = self.text_param(&match_text);
         let cte = format!("h{}", self.ctes.len() + 1);
         let candidates = format!("{cte}_scope_candidates");
@@ -326,7 +326,7 @@ impl<'a> Compiler<'a> {
             )
         };
         let Some(hits_relation) = hits(None) else {
-            self.params.truncate(parameter_start);
+            self.params.borrow_mut().truncate(parameter_start);
             return Err(refuse(scope.unit));
         };
         let scoped_ctes = scoped
@@ -920,9 +920,9 @@ impl<'a> Compiler<'a> {
         reference: Option<ColumnReference>,
     ) {
         let n = column_name(name);
-        if !self.shown.iter().any(|(x, _, _, _)| *x == n) {
+        if !self.shown.iter().any(|(x, _, _, _, _)| *x == n) {
             let e = Self::display_value(expr, kind);
-            self.shown.push((n, e, kind, reference));
+            self.shown.push((n, e, kind, reference, name.to_owned()));
         }
     }
 

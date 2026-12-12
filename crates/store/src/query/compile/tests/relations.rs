@@ -94,6 +94,14 @@ fn projected_time_comparisons_keep_the_source_period() {
             "claude-code:late",
         ),
         (
+            "messages | fields id as left_id | join (messages | fields id as right_id, at as stamp) on left_id = right_id | fields left_id as id, match.stamp as recorded | where recorded < 1970-01-01T00:00:01.500Z | fields id",
+            "claude-code:early",
+        ),
+        (
+            "messages | fields id as left_id | join (messages | fields id as right_id, at as stamp) on left_id = right_id | fields left_id as id, match.stamp as recorded | where NOT (recorded < 1970-01-01T00:00:01.500Z) | fields id",
+            "claude-code:late",
+        ),
+        (
             "messages | fields id, at as stamp | where stamp:unknown | fields id",
             "claude-code:unknown",
         ),
@@ -152,6 +160,73 @@ fn aliases_keep_row_identity_and_order_slots() {
         ),
         [json!({"_pk":"claude-code:b", "_id":3, "_o0":"east"})]
     );
+}
+
+#[test]
+fn nested_membership_keeps_positional_bindings_and_empty_output_declarations() {
+    use query_language::catalog::FieldKind;
+
+    let fixture = fixture();
+    let reads = fixture.reads().unwrap();
+    let reader = reads.reader().unwrap();
+    let options = Options {
+        page_size: Some(1),
+        ..opts(&[])
+    };
+    let query = |conditions| {
+        format!(
+            "sessions where repo:east AND id in (sessions where {conditions} | group by id) \
+             | fields input_tokens as _pk, id as session_ref | sort by _pk"
+        )
+    };
+    let run = |text: &str| {
+        let plan = polylogue_query::compile(text, &options).unwrap();
+        let program = lower(&plan, &options).unwrap();
+        let mut page = reader.query_page(&program, None).unwrap();
+        if page.more {
+            let first = &page.rows[0];
+            let after: Vec<_> = program
+                .order
+                .iter()
+                .map(|key| first[&key.column].clone())
+                .collect();
+            let next = reader.query_page(&program, Some(&after)).unwrap();
+            assert!(!next.more);
+            page.rows.extend(next.rows);
+        }
+        for row in &mut page.rows {
+            crate::query::execute::present(&program, row).unwrap();
+        }
+        (plan.query_id(), program.output_schema().clone(), page.rows)
+    };
+
+    let (original, schema, rows) = run(&query("repo:east AND input_tokens > 0"));
+    let (reordered, reordered_schema, reordered_rows) =
+        run(&query("input_tokens > 0 AND repo:east"));
+    assert_eq!(original, reordered);
+    assert_eq!(schema, reordered_schema);
+    assert_eq!(
+        rows,
+        [
+            json!({"_pk":1,"session_ref":"claude-code:a"}),
+            json!({"_pk":3,"session_ref":"claude-code:b"})
+        ]
+    );
+    assert_eq!(rows, reordered_rows);
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["_pk", "session_ref"]
+    );
+    assert_eq!(schema.fields[1].kind, FieldKind::Reference);
+    assert_eq!(schema.fields[1].unit.as_deref(), Some("sessions"));
+
+    let (_, empty_schema, empty) = run(&query("repo:west AND input_tokens > 0"));
+    assert!(empty.is_empty());
+    assert_eq!(empty_schema, schema);
 }
 
 #[test]
