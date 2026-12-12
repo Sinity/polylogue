@@ -186,36 +186,20 @@ fn a_prepared_step_gives_complete_rows_with_the_values_the_index_leaves_out() {
 #[test]
 fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
     let w = test_archive();
-    for result in w.writer.store_group(vec![stored_batch(&w)]).unwrap() {
-        result.unwrap();
-    }
-    w.writer.flush().unwrap();
-    // The parse names a record beyond its chain's stored bytes.
-    let far = polylogue_model::StoredField {
-        block: Some(0),
-        field: "/signature".into(),
-        start: 9_999_999,
-        end: 99_999_999,
-        pointer: "/payload/encrypted_content".into(),
-    };
-    let gone = crate::content::stored_marker(&far);
-    {
-        let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-        let mut message = text_message("rs", "s", Role::Assistant, "", None);
-        message.blocks = vec![Block::Thinking {
-            text: None,
-            signature: Some(SIGNATURE.into()),
-            redacted: true,
-        }];
-        let (content, _) = crate::encoding::message_content(&mut message, &[far]).unwrap();
-        let piece = crate::content::store_piece(&conn, &content, None).unwrap();
-        conn.execute(
-            "UPDATE message_parse SET content_group=?1,content_start=?2,content_length=?3
-             WHERE pk=(SELECT statement_pk FROM message WHERE id='claude-code:rs')",
-            rusqlite::params![piece.group, piece.start, piece.length],
-        )
+    let mut batch = stored_batch(&w);
+    let far = &mut batch.batch.parse[0].output.messages[0]
+        .attributes
+        .stored_fields[0];
+    far.start = 9_999_999;
+    far.end = 99_999_999;
+    let gone = crate::content::stored_marker(far);
+    w.writer
+        .store_group(vec![batch])
+        .unwrap()
+        .pop()
+        .unwrap()
         .unwrap();
-    }
+    w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     let (message, _) = reader
@@ -237,42 +221,18 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
 #[test]
 fn session_events_read_while_the_record_holding_a_value_is_not_at_hand() {
     let w = test_archive();
-    for result in w.writer.store_group(vec![stored_batch(&w)]).unwrap() {
-        result.unwrap();
-    }
+    let mut batch = stored_batch(&w);
+    let far = &mut batch.batch.parse[0].output.events[0].stored_fields[0];
+    far.start = 9_999_999;
+    far.end = 99_999_999;
+    let data = serde_json::json!({ "replacement_history": crate::content::stored_marker(far) });
+    w.writer
+        .store_group(vec![batch])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
     w.writer.flush().unwrap();
-    let mut event = ReadPool::open(&w.archive)
-        .unwrap()
-        .reader()
-        .unwrap()
-        .events(&sid("s"))
-        .unwrap()
-        .remove(0);
-    let far = polylogue_model::StoredField {
-        block: None,
-        field: "/replacement_history".into(),
-        start: 9_999_999,
-        end: 99_999_999,
-        pointer: "/payload/replacement_history".into(),
-    };
-    let gone = crate::content::stored_marker(&far);
-    let data = serde_json::json!({ "replacement_history": gone });
-    event.data = serde_json::Value::Null;
-    {
-        let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
-        let piece = crate::content::store_piece(
-            &conn,
-            &serde_json::to_vec(&event).unwrap(),
-            Some(&serde_json::to_vec(&data).unwrap()),
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE event_parse SET content_group=?1,content_start=?2,content_length=?3,data_length=?4
-             WHERE pk=(SELECT statement_pk FROM event)",
-            rusqlite::params![piece.group, piece.start, piece.length, piece.data_length],
-        )
-        .unwrap();
-    }
     let pool = ReadPool::open(&w.archive).unwrap();
     let events = pool.reader().unwrap().events(&sid("s")).unwrap();
     assert_eq!(events[0].data, data);

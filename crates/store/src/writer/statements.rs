@@ -651,8 +651,16 @@ mod tests {
     /// hold no statement of a chain themselves.
     const NOT_CHAIN_ROWS: &[(&str, &str)] = &[
         (
-            "block",
-            "a shown message's blocks: written and removed with its row",
+            "message",
+            "a projection selecting its source by statement key",
+        ),
+        (
+            "message_route",
+            "a field donor belonging to a displayed message",
+        ),
+        (
+            "event",
+            "a projection selecting its source by statement key",
         ),
         ("document_block", "a shown document's blocks"),
         (

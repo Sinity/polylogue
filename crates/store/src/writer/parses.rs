@@ -878,6 +878,7 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
 /// (sparse exports) together hold every block any of them holds, and each
 /// block is named in the content of a statement that holds it. `ids` are
 /// the message's IDs as its statements name it.
+#[cfg(test)]
 pub(crate) fn read_version_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,

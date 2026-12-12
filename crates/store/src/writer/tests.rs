@@ -295,6 +295,10 @@ fn active_path_follows_the_selected_statement_of_an_unchanged_message() {
 
     let mut database = batch("database", Route::Live, 0, vec![], &[]);
     database.input.format = "hermes".into();
+    database.parse[0]
+        .output
+        .sessions
+        .push(Session::new(session.clone(), SessionKind::Main));
     database.parse[0].output.events.push(
         polylogue_model::Event {
             session: Some(session),

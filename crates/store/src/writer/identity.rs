@@ -10,14 +10,9 @@ use polylogue_model::{Event, MessageId, SessionId};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
-struct SessionName {
-    shown: String,
-    unaliased: bool,
-}
-
 pub(crate) struct Identities<'c> {
     conn: &'c Connection,
-    shown: HashMap<String, SessionName>,
+    shown: HashMap<String, String>,
     copies: HashMap<String, Vec<String>>,
 }
 
@@ -33,7 +28,7 @@ impl<'c> Identities<'c> {
     /// The session a stated session ID is shown as.
     pub(crate) fn session(&mut self, stated: &str) -> Result<String> {
         if let Some(shown) = self.shown.get(stated) {
-            return Ok(shown.shown.clone());
+            return Ok(shown.clone());
         }
         let recorded = self
             .conn
@@ -42,28 +37,12 @@ impl<'c> Identities<'c> {
             )?
             .query_map([stated], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let unaliased = recorded.is_empty();
         let shown = match <[String; 1]>::try_from(recorded) {
             Ok([session]) => session,
             Err(_) => stated.to_owned(),
         };
-        self.shown.insert(
-            stated.to_owned(),
-            SessionName {
-                shown: shown.clone(),
-                unaliased,
-            },
-        );
+        self.shown.insert(stated.to_owned(), shown.clone());
         Ok(shown)
-    }
-
-    /// No other session claims this ID as a copy. An ambiguous claim is
-    /// shown under its original ID but cannot certify an unaliased session.
-    pub(crate) fn session_unaliased(&mut self, stated: &str) -> Result<bool> {
-        if !self.shown.contains_key(stated) {
-            self.session(stated)?;
-        }
-        Ok(self.shown[stated].unaliased)
     }
 
     /// The copies shown as `session`: the IDs it records that no other
