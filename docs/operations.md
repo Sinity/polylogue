@@ -203,7 +203,7 @@ The JSON reply carries the same: `caught_up` (true once actionable work for ever
 
 ### Stages and time left
 
-A piece of long work is a **stage**, named in plain words: "reading stored files" (catch-up, newest first), "computing titles, counts and transcript lines" (session summaries), "filling search, newest first", "putting every session together again" and the other recomputes of a table group after an upgrade, an "import of" a file, the daemon's "opening" and "stopping". The same record feeds `status`, the log (one line when a stage starts, one when it ends with its time, count and rate, and for stages over a minute one progress line a minute to the journal) and the benchmark.
+A piece of long work is a **stage**, named in plain words: "reading stored files" (catch-up, newest first), "computing titles and counts" (session summaries), "filling search, newest first", "putting every session together again" and the other recomputes of a table group after an upgrade, an "import of" a file, the daemon's "opening" and "stopping". The same record feeds `status`, the log (one line when a stage starts, one when it ends with its time, count and rate, and for stages over a minute one progress line a minute to the journal) and the benchmark.
 
 Routine watched-folder checks keep their timings in status. Checks that run for a minute report progress and completion to the journal. Set `POLYLOGUE_LOG_PERFORMANCE=1` for detailed timings from these checks.
 

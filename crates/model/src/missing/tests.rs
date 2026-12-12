@@ -38,7 +38,7 @@ fn every_kind_has_one_plain_sentence() {
         ),
         (
             left(Missing::counted(SessionDetails, 9_400, false), [300, 420]),
-            "titles, message counts and transcript lines of 9,400 sessions are still being computed; those sessions show without them (5 to 7 min left)",
+            "titles and message counts of 9,400 sessions are still being computed (5 to 7 min left)",
         ),
         (
             Missing::counted(SearchText, 10_000, true),
@@ -148,7 +148,7 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
             "42,220 files are stored but not parsed yet; they are being parsed now, newest first (1 h 51 min to 4 h 18 min left)",
             "3 files have new lines not parsed yet; they are being parsed (1 h 48 min to 2 h 35 min left)",
             "26 gemini-cli files are being parsed again by the updated gemini-cli reader; until then they show what the earlier reader found (1 to 2 min left)",
-            "titles, message counts and transcript lines of 4,311 sessions are still being computed; those sessions show without them",
+            "titles and message counts of 4,311 sessions are still being computed",
             "more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
         ]
     );
@@ -166,7 +166,7 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
             "watched folders are still being checked for new files since the start; files not reached yet are not in this reply",
             "the index is being filled from the stored files, newest first: sessions last active before 2 Dec 2026 11:53 UTC are not all in it yet (42,223 files left to parse; 1 h 51 min to 4 h 18 min left)",
             "26 gemini-cli files are being parsed again by the updated gemini-cli reader; until then they show what the earlier reader found (1 to 2 min left)",
-            "titles, message counts and transcript lines of 4,311 sessions are still being computed; those sessions show without them",
+            "titles and message counts of 4,311 sessions are still being computed",
             "more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
         ]
     );

@@ -477,10 +477,13 @@ store's module documentation, not of this page.
   whatever order they arrived: with every message composed from its
   statements, the same inputs give the same index, row for row
   ([testing](testing.md#properties)).
-- **Composition writes the session rows and nothing else.** What follows
-  from them (search membership, the trigram index on tool calls) is kept by
-  the index schema as they change ([search](search.md#index-maintenance));
-  session summaries are computed by their own worker.
+- **A session and its transcript commit together.** Once the writer has
+  composed the transaction's rows it resolves duplicates and active paths,
+  including any paths through changed messages in other sessions. It writes
+  the affected [lines](transcripts.md#transcript-lines), counts and cursor
+  versions before commit. A reader can page through that snapshot while
+  delayed figures are pending. The schema maintains search membership and
+  the tool-call trigram index ([search](search.md#index-maintenance)).
 - **Session summaries use declared dependencies.** Each has one versioned
   definition over the session's rows. An exact aggregate can update from
   the removed and added contributions when its saved state supports both
@@ -775,9 +778,8 @@ open path does only that work:
 | Group | Holds | Depends on |
 |---|---|---|
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
-| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses | `base` |
-| `summary` | session summaries, transcript lines | `parse` |
-| `active_path` | the messages outside a session that its active path walked through | `parse` |
+| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
+| `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `parse` |
 | `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members | `base` |

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// the log and the stage record spell them.
 pub mod stages {
     pub const PARSING: &str = "parsing stored files";
-    pub const SESSION_DETAILS: &str = "computing titles, counts and transcript lines";
+    pub const SESSION_DETAILS: &str = "computing titles and counts";
     pub const SEARCH: &str = "filling search";
     pub const SESSIONS_AGAIN: &str = "putting sessions together again";
     pub const LIVE_STATES: &str = "replaying live session states";
@@ -36,7 +36,7 @@ stored_names! {
         /// first count of this run is not in yet. A note, never a degraded
         /// reply.
         CountFromPreviousRun => "count_from_previous_run",
-        /// Titles, message counts and transcript lines not computed yet.
+        /// Titles and message counts not computed yet.
         SessionDetails => "session_details",
         /// Texts not in the search index yet.
         SearchText => "search_text",
@@ -165,7 +165,7 @@ impl Missing {
             ),
             CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),
             SessionDetails => format!(
-                "titles, message counts and transcript lines of {} are still being computed; those sessions show without them{left}",
+                "titles and message counts of {} are still being computed{left}",
                 many("sessions")
             ),
             SearchText => format!(

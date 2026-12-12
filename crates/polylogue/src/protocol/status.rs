@@ -548,7 +548,7 @@ pub struct Store {
     pub search_pending: u64,
     /// The count stopped at its bound. More texts are waiting when this is true.
     pub search_pending_is_minimum: bool,
-    /// Sessions whose titles, counts and transcript lines are not computed yet.
+    /// Sessions whose titles and counts are not computed yet.
     pub summaries_pending: u64,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -4,13 +4,11 @@
 -- version (meta `summary_versions`, summary.rs); the group identity covers
 -- the SQL below.
 
--- One session summary of one session: the rule version it was computed
--- under and the state it keeps beside its rows.
+-- The rule version used for each session summary.
 CREATE TABLE summary_state (
   name              TEXT NOT NULL,
   session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
   version           TEXT NOT NULL,
-  state             BLOB,
   PRIMARY KEY (name, session_pk)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX summary_state_session ON summary_state(session_pk);
@@ -97,30 +95,6 @@ CREATE TABLE session_lineage (
   issue             TEXT
 ) STRICT;
 CREATE INDEX session_lineage_root ON session_lineage(root, session_pk);
-
--- One line a transcript of a session can show, in reading order.
-CREATE TABLE transcript_line (
-  session_pk        INTEGER NOT NULL REFERENCES session(pk),
-  position          INTEGER NOT NULL,
-  source_key        BLOB,
-  message_pk        INTEGER,
-  event_pk          INTEGER,
-  time_bound        INTEGER,
-  row_key           BLOB,
-  body              BLOB NOT NULL,
-  class             INTEGER NOT NULL,
-  call_id           TEXT,
-  counts            BLOB,
-  PRIMARY KEY (session_pk, position)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE message_pk IS NOT NULL;
-CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
-CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
-  WHERE call_id IS NOT NULL;
-CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
-CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
-CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
-CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;
 
 -- One git commit a session's records link it to.
 CREATE TABLE commit_link (

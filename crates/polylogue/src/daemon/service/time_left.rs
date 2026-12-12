@@ -57,7 +57,7 @@ impl WorkKind {
         match self {
             Self::Parsing => "parsing conversation files",
             Self::ParsingHooks => "parsing hook event files",
-            Self::SessionDetails => "titles, counts and transcript lines",
+            Self::SessionDetails => "titles and counts",
             Self::Search => "search",
             Self::Recompute => "recomputing tables",
         }

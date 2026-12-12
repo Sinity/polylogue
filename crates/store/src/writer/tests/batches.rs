@@ -363,7 +363,12 @@ fn transcript_rows_and_versions_publish_together_while_summaries_are_pending() {
     let messages: Vec<_> = history.iter().map(|row| row.message.id.clone()).collect();
     let mut copy = batch("copy", Route::Capture, 0, history[..128].to_vec(), &[]);
     let anchor = timed("anchor", 2_000);
-    let mut hook = event(session.as_str(), "hook_run", 500, Some(anchor.id.as_str()));
+    let mut hook = event(
+        &session.to_string(),
+        "hook_run",
+        500,
+        Some(&anchor.id.to_string()),
+    );
     hook.range = Some((90, 91));
     let mut hook: polylogue_model::EventRow = hook.into();
     hook.id = Some("hook".into());

@@ -94,13 +94,11 @@ fn a_replaced_chain_recomputes_only_the_marks_its_changes_affect() {
     assert_eq!(path(), [Some(1), Some(1), Some(0)]);
     conn.execute_batch(
         "CREATE TABLE recomputed_marks(name TEXT NOT NULL);
-         CREATE TRIGGER inserted_mark AFTER INSERT ON summary_state
-         WHEN new.name IN ('duplicates','active_path') BEGIN
-           INSERT INTO recomputed_marks(name) VALUES (new.name);
+         CREATE TRIGGER path_mark AFTER UPDATE OF on_active_path ON message BEGIN
+           INSERT INTO recomputed_marks(name) VALUES ('active_path');
          END;
-         CREATE TRIGGER updated_mark AFTER UPDATE OF version ON summary_state
-         WHEN new.name IN ('duplicates','active_path') BEGIN
-           INSERT INTO recomputed_marks(name) VALUES (new.name);
+         CREATE TRIGGER duplicate_mark AFTER UPDATE OF duplicate_of ON message BEGIN
+           INSERT INTO recomputed_marks(name) VALUES ('duplicates');
          END;",
     )
     .unwrap();
@@ -134,7 +132,7 @@ fn a_replaced_chain_recomputes_only_the_marks_its_changes_affect() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        1
+        3
     );
     assert_eq!(
         conn.query_row(
@@ -344,7 +342,7 @@ fn empty_and_nonempty_path_markers_replace_each_other_in_both_replay_orders() {
 }
 
 #[test]
-fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path() {
+fn absent_or_malformed_leaf_is_unknown_and_an_explicit_empty_path_applies_immediately() {
     for invalid in [
         None,
         Some(("active_leaf", None)),
@@ -389,23 +387,9 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
             data: Json::Null,
         });
         w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+        assert_eq!(activity(), 0);
         w.writer.summarize().unwrap();
         assert_eq!(activity(), 0);
-        let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-        // As after a rule change: the last pass derived at the earlier version.
-        conn.execute_batch("UPDATE message SET on_active_path=NULL; UPDATE summary_state SET version='6' WHERE name='active_path'; UPDATE meta SET value=json_set(value,'$.active_path','6') WHERE key='summary_versions';").unwrap();
-        w.writer.summarize().unwrap();
-        assert_eq!(activity(), 0);
-        assert_eq!(
-            pool.reader()
-                .unwrap()
-                .query(
-                    "SELECT version FROM summary_state WHERE name='active_path'",
-                    &[]
-                )
-                .unwrap()[0]["version"],
-            "7"
-        );
     }
 }
 

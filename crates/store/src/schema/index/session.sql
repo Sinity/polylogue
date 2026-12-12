@@ -481,3 +481,45 @@ FROM shared_prefix p
 WHERE p.mode <> 'restated' AND NOT EXISTS (
   SELECT 1 FROM session_link l
   WHERE l.parent_id = p.parent_id AND l.child_id = p.child_id AND l.kind <> 'reference');
+
+-- A message ID that a session's active path walked through, or ended at
+-- without finding its row, that is not a row of that session: when that
+-- message's row arrives, goes, moves or changes its parent, the session's
+-- path is computed again.
+CREATE TABLE active_path_elsewhere (
+  message_id        TEXT NOT NULL,
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  PRIMARY KEY (message_id, session_pk)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX active_path_elsewhere_session ON active_path_elsewhere(session_pk);
+
+-- One line a transcript of a session can show, in reading order.
+CREATE TABLE transcript_line (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk),
+  position          INTEGER NOT NULL,
+  source_key        BLOB,
+  message_pk        INTEGER,
+  event_pk          INTEGER,
+  time_bound        INTEGER,
+  row_key           BLOB,
+  body              BLOB NOT NULL,
+  class             INTEGER NOT NULL,
+  call_id           TEXT,
+  counts            BLOB,
+  PRIMARY KEY (session_pk, position)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE message_pk IS NOT NULL;
+CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
+CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
+  WHERE call_id IS NOT NULL;
+CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
+CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
+CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
+CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;
+
+-- A session with visible lines publishes its counts and cursor versions
+-- in the same transaction as those lines.
+CREATE TABLE transcript_state (
+  session_pk        INTEGER PRIMARY KEY REFERENCES session(pk) ON DELETE CASCADE,
+  state             BLOB NOT NULL
+) STRICT;

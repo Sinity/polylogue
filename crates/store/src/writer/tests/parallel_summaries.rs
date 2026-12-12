@@ -47,7 +47,7 @@ fn pending_transcript_does_not_wait_for_an_unrelated_background_summary() {
 }
 
 #[test]
-fn pending_transcript_joins_an_in_flight_summary() {
+fn committed_transcript_is_readable_during_its_own_summary() {
     use crate::read::limit::ReadLimit;
 
     let mut fixture = WriterArchive::new();
@@ -60,12 +60,11 @@ fn pending_transcript_joins_an_in_flight_summary() {
 
     let pool = fixture.reads().unwrap();
     let limit = ReadLimit::new(Duration::from_millis(500), fixture.archive.stop().child());
-    let result = limit.scope(|| pool.reader()?.item_index(&sid("shared")));
-    assert!(
-        matches!(result, Err(StoreError::ReadDeadlineExceeded)),
-        "the read got its own fold while the first output was held: {:?}",
-        result.map(|index| index.map(|index| index.entries.len())),
-    );
+    let index = limit
+        .scope(|| pool.reader()?.item_index(&sid("shared")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(index.entries.len(), 256);
     background.release();
     assert_eq!(
         pool.reader()
@@ -116,8 +115,15 @@ fn oversized_requests_wait_for_the_background_lane_while_small_reads_finish() {
         .summaries
         .ask(sid("second"))
         .unwrap();
+    let request = reader
+        .index_files()
+        .unwrap()
+        .summaries
+        .ask(sid("small"))
+        .unwrap();
     drop(reader);
     let limit = ReadLimit::new(Duration::from_secs(2), fixture.archive.stop().child());
+    assert!(request.wait(Some(&limit), fixture.archive.stop()).unwrap());
     let small = limit
         .scope(|| pool.reader()?.item_index(&sid("small")))
         .unwrap()
@@ -142,7 +148,7 @@ fn oversized_requests_wait_for_the_background_lane_while_small_reads_finish() {
 }
 
 #[test]
-fn pending_transcript_still_observes_its_deadline_before_publication() {
+fn import_can_time_out_while_its_transcript_is_readable() {
     use crate::read::limit::ReadLimit;
 
     let mut fixture = WriterArchive::new();
@@ -152,24 +158,27 @@ fn pending_transcript_still_observes_its_deadline_before_publication() {
     fixture.write_underived("session", prose("session", 0, 1, "current source"));
     let pool = fixture.reads().unwrap();
     let limit = ReadLimit::new(Duration::from_millis(500), fixture.archive.stop().child());
-    std::thread::scope(|scope| {
-        let requested = requested;
-        let reader = scope.spawn(|| limit.scope(|| pool.reader()?.item_index(&sid("session"))));
-        requested.wait().unwrap();
-        assert!(matches!(
-            reader.join().unwrap(),
-            Err(StoreError::ReadDeadlineExceeded)
-        ));
-        assert_eq!(limit.stage(), Some("waiting for transcript summary"));
-        requested.release();
-    });
+    let request = pool
+        .reader()
+        .unwrap()
+        .index_files()
+        .unwrap()
+        .summaries
+        .ask(sid("session"))
+        .unwrap();
+    requested.wait().unwrap();
+    assert!(matches!(
+        request.wait(Some(&limit), fixture.archive.stop()),
+        Err(StoreError::ReadDeadlineExceeded)
+    ));
     let reader = pool.reader().unwrap();
     let stored = reader.item_index(&sid("session")).unwrap().unwrap();
     assert_eq!(stored.entries.len(), 2);
+    requested.release();
 }
 
 #[test]
-fn pending_transcript_wakes_when_its_request_is_dropped() {
+fn waiting_import_wakes_when_its_request_is_dropped() {
     use crate::cancellation::Cancellation;
     use crate::read::limit::ReadLimit;
     use crate::summary::ask::SummaryWorkerHandle;
@@ -239,7 +248,7 @@ fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle()
 }
 
 #[test]
-fn only_changed_fold_inputs_publish_before_the_fold() {
+fn branch_marks_are_current_before_the_worker_starts_the_fold() {
     let mut fixture = WriterArchive::new();
     let sender = fixture.writer.sender();
     let pause = sender.pause_summary_for_test();
@@ -265,17 +274,22 @@ fn only_changed_fold_inputs_publish_before_the_fold() {
     fixture.write_underived("branch", vec![active, abandoned]);
     let branch = fixture.session_pk("claude-code:branch");
     let read = fixture.archive.open_index_read().unwrap();
+    assert_eq!(
+        read.scalar::<i64>(
+            "SELECT count(*) FROM message WHERE session_pk = ?1 AND on_active_path = 1",
+            [branch]
+        )
+        .unwrap(),
+        1
+    );
     let mut writes = 0;
     let done = Pass::for_archive(&fixture.archive)
         .run(
             &read,
             &mut |write| {
                 writes += 1;
-                if write.precedes_folds() {
-                    assert_eq!(write.session_rows().collect::<Vec<_>>(), [branch]);
-                } else {
-                    assert_eq!(write.session_rows().count(), ordinary_sessions + 1);
-                }
+                assert!(!write.precedes_folds());
+                assert_eq!(write.session_rows().count(), ordinary_sessions + 1);
                 send_step(&sender, write)
             },
             &|| false,
@@ -283,7 +297,7 @@ fn only_changed_fold_inputs_publish_before_the_fold() {
             &mut || Ok(()),
         )
         .unwrap();
-    assert_eq!(writes, 2);
+    assert_eq!(writes, 1);
     assert_eq!(done, (ordinary_sessions + 1) as u64);
     let counts: (i64, i64, i64) = read
         .query_row(
@@ -380,7 +394,7 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
             &mut || Ok(()),
         )
         .unwrap();
-    assert_eq!(unordered, 2);
+    assert_eq!(unordered, 0);
     assert_eq!(done, 4);
     assert_eq!(offers.load(std::sync::atomic::Ordering::Relaxed), 2);
     pause.release();

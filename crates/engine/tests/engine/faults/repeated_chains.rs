@@ -225,7 +225,7 @@ const WRITE_ORDER: &[(&str, &str)] = &[
     ("document", "pk"),
     ("text", "id"),
     ("input_ref", "pk"),
-    ("summary_state", "state"),
+    ("transcript_state", "state"),
     ("parse_state", "incarnation"),
     ("transcript_line", "row_key"),
 ];

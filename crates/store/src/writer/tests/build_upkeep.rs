@@ -294,8 +294,8 @@ fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
         let items = r.item_index(&sid("x")).unwrap().map(|items| items.entries);
         let state = r
             .query(
-                "SELECT d.state IS NULL AS empty FROM summary_state d JOIN session s ON s.pk = d.session_pk
-                 WHERE s.id = 'claude-code:x' AND d.name = 'transcript_lines'",
+                "SELECT NOT EXISTS(SELECT 1 FROM transcript_state d WHERE d.session_pk = s.pk) AS empty
+                 FROM session s WHERE s.id = 'claude-code:x'",
                 &[],
             )
             .unwrap();

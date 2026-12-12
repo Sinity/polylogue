@@ -1,6 +1,5 @@
-//! How a reader asks the summary worker of its process for one session's
-//! summary and waits for it before reopening its read snapshot
-//! ([`crate::Reader::item_index`]).
+//! An import receipt can wait for the worker to publish a session summary.
+//! Transcript reads already have their layout in the committed snapshot.
 
 use crate::Result;
 use crate::StoreError;

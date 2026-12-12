@@ -52,7 +52,7 @@ fn a_known_rate_gives_the_expected_range() {
     assert_eq!(left.left_seconds, Some([600, 600]));
     assert_eq!(
         kind.words,
-        "about 10 min left for titles, counts and transcript lines (6,000 sessions, 10/s)"
+        "about 10 min left for titles and counts (6,000 sessions, 10/s)"
     );
     assert_eq!(left.words, "about 10 min left for queued work");
 }
@@ -103,7 +103,7 @@ fn a_growing_summary_queue_has_no_drain_estimate() {
     assert!(
         summaries
             .words
-            .starts_with("the queue for titles, counts and transcript lines has not shrunk"),
+            .starts_with("the queue for titles and counts has not shrunk"),
         "{summaries:?}"
     );
 }
@@ -129,7 +129,7 @@ fn a_rate_that_halves_widens_the_range() {
     assert_eq!((soonest, latest), (600, 1_200));
     assert!(
         kind.words
-            .starts_with("about 10 to 20 min left for titles, counts and transcript lines"),
+            .starts_with("about 10 to 20 min left for titles and counts"),
         "{}",
         kind.words
     );
@@ -144,7 +144,7 @@ fn no_history_gives_no_number() {
     assert_eq!(only(&left).left_seconds, None);
     assert_eq!(
         only(&left).words,
-        "not enough yet to say how long titles, counts and transcript lines will take (100 sessions)"
+        "not enough yet to say how long titles and counts will take (100 sessions)"
     );
     assert_eq!(left.left_seconds, None);
     assert_eq!(left.words, "not enough yet to estimate the queued work");
@@ -183,7 +183,7 @@ fn no_progress_says_so_instead_of_a_number() {
     assert_eq!(kind.left_seconds, None);
     assert_eq!(
         kind.words,
-        "the queue for titles, counts and transcript lines has not shrunk for 5 min (50 sessions)"
+        "the queue for titles and counts has not shrunk for 5 min (50 sessions)"
     );
 }
 

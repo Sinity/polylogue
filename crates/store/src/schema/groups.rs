@@ -22,13 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const BASE_VERSION: u32 = 1;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
 /// the layout of parse rows and content groups, and how session rows are
-/// composed from them. A parser change for one origin moves that origin's
-/// parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 10;
+/// composed, including active paths, duplicates and transcript layout.
+/// A change to a single parser moves its origin's version instead.
+pub const PARSE_ROWS_VERSION: u32 = 11;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
-pub const SUMMARY_TABLES_VERSION: u32 = 2;
-/// `summary/active_path.rs`: what a session's active path read outside its rows.
-pub const ACTIVE_PATH_VERSION: u32 = 1;
+pub const SUMMARY_TABLES_VERSION: u32 = 3;
 /// `summary/live.rs`: what live events make of running sessions.
 pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
@@ -70,12 +68,6 @@ pub const GROUPS: &[Group] = &[
         name: "summary",
         sql: include_str!("index/summary.sql"),
         rule: SUMMARY_TABLES_VERSION,
-        depends_on: &["parse"],
-    },
-    Group {
-        name: "active_path",
-        sql: include_str!("index/active_path.sql"),
-        rule: ACTIVE_PATH_VERSION,
         depends_on: &["parse"],
     },
     Group {

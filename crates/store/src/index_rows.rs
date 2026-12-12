@@ -83,9 +83,7 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         ("import_member", "observation") => None,
         // The transcript lines' state counts how often lines were added and
         // rewritten; its totals are compared as `transcript totals`.
-        ("summary_state", "state") => {
-            Some("(CASE WHEN t.name = 'transcript_lines' THEN NULL ELSE t.state END)".to_owned())
-        }
+        ("transcript_state", "state") => None,
         // How often and when a session was marked follows the transactions.
         ("summary_pending", "marked" | "waiting_since") => None,
         ("message" | "message_route", "statement_pk") => named(
@@ -225,7 +223,7 @@ impl Opened {
     fn transcript_totals(&self, mut each: impl FnMut(&str)) -> Result<()> {
         let mut statement = self.conn.prepare(
             "SELECT (SELECT id FROM session WHERE pk = t.session_pk), t.state
-             FROM summary_state t WHERE t.name = 'transcript_lines' AND t.state IS NOT NULL",
+             FROM transcript_state t",
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {

@@ -125,11 +125,8 @@ fn tables(group: &str) -> Vec<&'static str> {
 /// commit numbers a row was written at are left out, and a column naming a
 /// session, message, event, document or block row names its ID. What the
 /// summary worker keeps to continue later runs depends on how the rows
-/// arrived, not on what they are, and is left out too: its fold checkpoints
-/// (`summary_resume`, one per run's end) and the state a summary keeps beside
-/// its rows (`summary_state.state`, with the transcript lines' cursor
-/// versions, which count appends and rewrites). The summaries' outputs are
-/// compared whole.
+/// arrived. Omit its fold checkpoints (`summary_resume`, one per run's end)
+/// and compare the summaries' outputs whole.
 fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     crate::search::files::attach(&conn).unwrap();
@@ -152,7 +149,6 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
                     *c != "pk"
                         && *c != "marked"
                         && !c.ends_with("commit_number")
-                        && !(table == "summary_state" && *c == "state")
                 })
                 .map(|c| match c.as_str() {
                     "session_pk" => "(SELECT id FROM session WHERE pk=t.session_pk)".to_owned(),
@@ -329,13 +325,29 @@ fn a_summary_recompute_equals_a_fresh_fill() {
 }
 
 #[test]
-fn an_active_path_recompute_equals_a_fresh_fill() {
+fn rebuilding_summaries_preserves_path_dependencies_and_transcript_versions() {
     let fresh = branched();
-    assert_eq!(
-        rows(&fresh, &["active_path"]),
-        [r#"active_path_elsewhere ["claude-code:shared","claude-code:first"]"#]
-    );
-    check_over(fresh, "active_path", &["active_path"]);
+    let layout = |w: &TestArchive| {
+        let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let paths = conn.prepare("SELECT p.message_id, s.id FROM active_path_elsewhere p JOIN session s ON s.pk = p.session_pk")
+            .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            paths,
+            [(
+                "claude-code:shared".to_owned(),
+                "claude-code:first".to_owned()
+            )]
+        );
+        conn.prepare("SELECT s.id, t.state, l.position, l.body FROM transcript_state t JOIN session s ON s.pk = t.session_pk JOIN transcript_line l ON l.session_pk = s.pk ORDER BY s.id, l.position")
+            .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?,row.get::<_, Vec<u8>>(1)?,row.get::<_, i64>(2)?,row.get::<_, Vec<u8>>(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let expected = layout(&fresh);
+    assert!(expected.iter().any(|row| row.0 == "claude-code:first"));
+    let (w, queued) = recomputed(fresh, "summary");
+    assert_eq!(queued, ["summary"]);
+    assert_eq!(layout(&w), expected);
 }
 
 #[test]
