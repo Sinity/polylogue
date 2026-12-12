@@ -4,15 +4,6 @@ use polylogue_model::SessionId;
 use polylogue_store::fault::{self, Action};
 use std::time::{Duration, Instant};
 
-/// Lets the runtime join a deliberately held worker if an assertion fails.
-struct ReleaseFault;
-
-impl Drop for ReleaseFault {
-    fn drop(&mut self) {
-        fault::release();
-    }
-}
-
 /// One session is parsed, then five more are written together and the
 /// parse of the first of them is held. A stop then discards the held
 /// parse's private reading, keeps its stored bytes and starts no queued
@@ -354,7 +345,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         &Default::default(),
     )
     .unwrap();
-    let release = ReleaseFault;
+    let release = fault::ReleaseOnDrop;
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     // What the worker handed over before the held parse is stored and
     // committed by the writer's own threads; wait for them, not the pool.
@@ -754,7 +745,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
         &Default::default(),
     )
     .unwrap();
-    let release_walk = ReleaseFault;
+    let release_walk = fault::ReleaseOnDrop;
     assert!(
         fault::wait_held_within(Duration::from_secs(30)),
         "the walk did not reach the last file"

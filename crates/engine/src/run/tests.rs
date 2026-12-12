@@ -10,13 +10,6 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-struct Release;
-impl Drop for Release {
-    fn drop(&mut self) {
-        fault::release();
-    }
-}
-
 /// A file that appears while the loop is working is captured without a
 /// further event: the watcher's one wake-up may be taken while the loop is
 /// busy with something else.
@@ -28,7 +21,7 @@ fn a_change_seen_while_the_loop_works_is_captured_without_another_event() {
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     std::fs::write(home.file("first.jsonl"), claude_user("f", "first", "one")).unwrap();
     fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
-    let release = Release;
+    let release = fault::ReleaseOnDrop;
     let (tx, rx) = crossbeam_channel::unbounded();
     let stop = tx.clone();
     let run = std::thread::spawn(move || {

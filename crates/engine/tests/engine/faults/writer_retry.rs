@@ -35,7 +35,7 @@ fn a_new_input_retries_without_a_source_change_or_restart() {
         let w = ClaudeHome::new();
         w.append("new.jsonl", &user("one", "new", "new stored body"));
         let (mut engine, _lock) = w.engine(256);
-        // Upkeep stores and reads the new input in one write.
+        // A lost archive receipt must not hide the commit from its follower.
         polylogue_testkit::install_empty_index(&mut engine);
         fault::arm(point, "", Action::Fail, 0, 64);
         let failed = engine.run_until_idle().unwrap();
@@ -46,7 +46,17 @@ fn a_new_input_retries_without_a_source_change_or_restart() {
                 .contains(&format!("injected fault at {point}"))),
             "{point}: {failed:?}"
         );
-        assert!(w.texts("new").is_empty(), "{point}");
+        if point == "capture.after_commit" {
+            assert_eq!(w.texts("new"), ["new stored body"]);
+            exactly_stored(&w, "new.jsonl");
+        } else {
+            assert!(w.texts("new").is_empty(), "{point}");
+        }
+        assert_eq!(
+            w.count("SELECT count(*) AS n FROM inputs.revision"),
+            i64::from(point != "write.archive_commit"),
+            "{point}"
+        );
         fault::clear();
         let retry = engine.run_until_idle().unwrap();
         assert!(retry.errors.is_empty(), "{point}: {retry:?}");
@@ -54,6 +64,11 @@ fn a_new_input_retries_without_a_source_change_or_restart() {
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         assert_eq!(w.texts("new"), ["new stored body"]);
         exactly_stored(&w, "new.jsonl");
+        assert_eq!(
+            w.count("SELECT count(*) AS n FROM inputs.revision"),
+            1,
+            "{point}"
+        );
     }
 }
 

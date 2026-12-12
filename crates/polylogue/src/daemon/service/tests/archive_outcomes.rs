@@ -210,13 +210,7 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
         fault::arm("parse", "", Action::Hold, 0, 1);
     });
     // The restarted parser stays behind until the first page has been read.
-    struct ReleaseParser;
-    impl Drop for ReleaseParser {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
-    let release = ReleaseParser;
+    let release = fault::ReleaseOnDrop;
     fault::wait_held();
 
     let selection = "sessions where id:claude-code:absent";

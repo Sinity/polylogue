@@ -223,14 +223,8 @@ fn background_counts_read_committed_branch_marks() {
                 if let Some(catch_up) = unrelated.take() {
                     // The writer takes this step next, after writing the
                     // catch-up group into its still-open transaction.
-                    struct Release;
-                    impl Drop for Release {
-                        fn drop(&mut self) {
-                            fault::release();
-                        }
-                    }
                     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
-                    let release = Release;
+                    let release = fault::ReleaseOnDrop;
                     sender.send(catch_up)?;
                     assert!(fault::wait_held_within(Duration::from_secs(30)));
                     let (reply, received) = std::sync::mpsc::sync_channel(1);

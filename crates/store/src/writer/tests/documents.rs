@@ -557,7 +557,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
 
     let w = test_archive();
     fault::clear();
-    let _release = ReleaseSearch;
+    let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.before_apply", "background", Action::Hold, 0, 1);
     let write = |name, text| {
         w.store_reading(
@@ -657,14 +657,6 @@ fn search_matches(reader: &crate::Reader<'_>, word: &str) -> u64 {
         .unwrap()
 }
 
-struct ReleaseSearch;
-
-impl Drop for ReleaseSearch {
-    fn drop(&mut self) {
-        crate::fault::release();
-    }
-}
-
 /// If search stops after the FTS commit and before retiring pending work,
 /// the same generation has work to resume when opened again.
 #[test]
@@ -673,7 +665,7 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 
     let mut w = test_archive();
     fault::clear();
-    let _release = ReleaseSearch;
+    let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
     w.store_reading(
         doc_batch("resumable", document("resumable", "dolphin", 1)),
@@ -742,7 +734,7 @@ fn superseded_search_entry(pause: &str) {
 
     let w = test_archive();
     fault::clear();
-    let _release = ReleaseSearch;
+    let _release = crate::fault::ReleaseOnDrop;
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
     w.store_reading(
         doc_batch("changing", document("changing", "walrus", 1)),

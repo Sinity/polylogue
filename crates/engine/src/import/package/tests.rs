@@ -825,13 +825,6 @@ fn zip_export(home: &polylogue_testkit::ClaudeHome, attachments: u64) -> PathBuf
     source
 }
 
-struct ResumeImport;
-impl Drop for ResumeImport {
-    fn drop(&mut self) {
-        polylogue_store::fault::release();
-    }
-}
-
 fn wait_for_conversation(home: &polylogue_testkit::ClaudeHome) {
     assert!(
         polylogue_store::fault::wait_held_within(Duration::from_secs(30)),
@@ -863,7 +856,7 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
     fault::arm("import.member", "", Action::Hold, 99, 1);
     let report = std::thread::scope(|scope| {
         let importing = scope.spawn(|| engine.import(std::slice::from_ref(&source)));
-        let resume = ResumeImport;
+        let resume = polylogue_store::fault::ReleaseOnDrop;
         wait_for_conversation(&home);
         let attachments =
             home.count("SELECT count(*) AS n FROM inputs.input WHERE origin = 'export-file'");
@@ -928,7 +921,7 @@ fn a_held_import_allows_live_capture_and_retry_after_a_committed_group() {
         });
         let stop = StopLoop(tx.clone());
         let importing = scope.spawn(&submit);
-        let resume = ResumeImport;
+        let resume = polylogue_store::fault::ReleaseOnDrop;
         wait_for_conversation(&home);
         std::fs::write(
             home.file("live.jsonl"),

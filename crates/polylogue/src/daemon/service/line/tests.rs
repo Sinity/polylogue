@@ -1088,20 +1088,19 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
 
 #[test]
 fn ordered_read_stream_preserves_degraded_read_outcome() {
+    use polylogue_store::fault::{self, Action};
+
     let d = test_daemon::start("readable session beside an incomplete source");
-    let bytes = polylogue_testkit::claude_user("u-pending", "s-pending", "not parsed yet");
-    let mut batch = polylogue_store::fixture::writer::step(
-        "pending-completeness",
-        "claude-code",
-        "/home/op/pending.jsonl",
-        Default::default(),
-        0,
-        0,
-    );
-    batch.length = bytes.len() as u64;
-    batch.parse.clear();
-    let prepared = d.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-    d.daemon.writer().store_bytes(prepared, batch).unwrap();
+    // Hold this one parse across both requests. A normal archive commit
+    // wakes the parser even when the source never changes again.
+    fault::arm("parse", "pending.jsonl", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    std::fs::write(
+        d.home.join(".claude/projects/-p/pending.jsonl"),
+        polylogue_testkit::claude_user("u-pending", "s-pending", "not parsed yet"),
+    )
+    .unwrap();
+    fault::wait_held();
     let missing = d
         .daemon
         .reads
@@ -1147,6 +1146,14 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     for note in notes {
         assert!(streamed_notes.contains(&note), "{streamed_notes:?}");
     }
+    drop(release);
+    d.wait_for(|status| status["caught_up"] == true);
+    crate::test_answers::ok(line(
+        &d,
+        "finite-complete",
+        json!({"selection":"session:claude-code:s-pending", "steps":[{"verb":"read"}]}),
+    ));
+    fault::clear();
 }
 
 fn listing_value(d: &TestDaemon, selection: &str) -> Value {

@@ -92,13 +92,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     });
     // A failed assertion below still lets the held parse go, so the
     // daemon can stop.
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
-    let _release = Release;
+    let _release = fault::ReleaseOnDrop;
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
     let filling = status_when(&d, |status| {
         status["store"]["messages"] == 1

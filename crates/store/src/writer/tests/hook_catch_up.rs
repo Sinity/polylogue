@@ -361,16 +361,10 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     let live = ParsedBatch::prepare(&sender, live, &[]).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
     // Put both groups next to each other before the writer can take
     // either. Their rows are combined, but their summary timing differs.
     fault::arm("write.index_commit", "", Action::Hold, 0, 1);
-    let release = Release;
+    let release = fault::ReleaseOnDrop;
     sender.send(blocker).unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     for (batch, held) in [(background, true), (live, false)] {

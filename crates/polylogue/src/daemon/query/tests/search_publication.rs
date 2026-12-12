@@ -2,13 +2,6 @@ use super::*;
 use polylogue_store::fault::{self, Action};
 use std::time::{Duration, Instant};
 
-struct Release;
-impl Drop for Release {
-    fn drop(&mut self) {
-        fault::release();
-    }
-}
-
 #[test]
 fn search_publication_separates_pinned_and_fresh_counts_before_settlement() {
     let mut archive = WriterArchive::new();
@@ -40,7 +33,7 @@ fn search_publication_separates_pinned_and_fresh_counts_before_settlement() {
     fault::arm("search.before_queue", "", Action::Hold, 0, 1);
     let (fresh, pinned_again) = std::thread::scope(|scope| {
         let finish = scope.spawn(|| archive.writer.finish_search());
-        let release = Release;
+        let release = fault::ReleaseOnDrop;
         fault::wait_held();
         let after = pool.reader().unwrap();
         assert_eq!(
@@ -89,7 +82,7 @@ fn removing_postings_cannot_cross_a_read_opening_between_files() {
             let result = run(&reader, ask(text)).unwrap();
             (result, reader.status(&[]).unwrap().search_pending)
         });
-        let release = Release;
+        let release = fault::ReleaseOnDrop;
         fault::wait_held();
         // This only reparses stored bytes and therefore need not take the
         // archive publication lock. The later shard publish needs it.
