@@ -584,6 +584,7 @@ fn plain_and_compressed_appends_prove_every_prior_rollout_extent() {
         assert!(pass.errors.is_empty(), "{pass:?}");
         assert_eq!(pass.file_capture.prefix_bytes, whole.len() as u64);
         assert_eq!(pass.file_capture.prefix_stored_bytes, 0);
+        assert!(pass.file_capture.prefix_encoded_bytes > 0);
         assert_eq!(pass.bytes_stored, suffix.len() as u64);
         assert_eq!(e.blobs.bytes_read() - before, suffix.len() as u64);
         whole.push_str(&suffix);
@@ -595,8 +596,19 @@ fn plain_and_compressed_appends_prove_every_prior_rollout_extent() {
 }
 
 #[test]
-fn a_missing_segment_or_corrupt_partial_blob_cannot_confirm_a_rollout() {
-    for missing in [true, false] {
+fn an_unavailable_blob_cannot_confirm_a_rollout() {
+    enum Damage {
+        Missing,
+        Truncated,
+        Corrupt,
+        CorruptPartial,
+    }
+    for damage in [
+        Damage::Missing,
+        Damage::Truncated,
+        Damage::Corrupt,
+        Damage::CorruptPartial,
+    ] {
         let w = ClaudeHome::new();
         let dir = w.home.join(".codex/sessions");
         std::fs::create_dir_all(&dir).unwrap();
@@ -615,15 +627,20 @@ fn a_missing_segment_or_corrupt_partial_blob_cannot_confirm_a_rollout() {
         let segment = e.blobs.root().join(&blob.segment);
         let held = w.root.join("aside");
         std::fs::rename(&segment, &held).unwrap();
-        if missing {
-            std::fs::write(&path, first.clone() + &answer("b", "later")).unwrap();
-        } else {
-            // A shorter copy must consult the stored frame. Damage it
-            // without changing the size or removing the segment.
-            let mut bytes = std::fs::read(&held).unwrap();
-            bytes[(blob.offset + blob.len - 1) as usize] ^= 1;
-            std::fs::write(&segment, bytes).unwrap();
+        let mut bytes = std::fs::read(&held).unwrap();
+        let end = blob.end() as usize;
+        match damage {
+            Damage::Missing => (),
+            Damage::Truncated => std::fs::write(&segment, &bytes[..end - 1]).unwrap(),
+            Damage::Corrupt | Damage::CorruptPartial => {
+                bytes[end - 1] ^= 1;
+                std::fs::write(&segment, bytes).unwrap();
+            }
+        }
+        if matches!(damage, Damage::CorruptPartial) {
             std::fs::write(&path, &head).unwrap();
+        } else {
+            std::fs::write(&path, first.clone() + &answer("b", "later")).unwrap();
         }
         let pass = e.run_until_idle().unwrap();
         std::fs::rename(&held, &segment).unwrap();

@@ -7,7 +7,7 @@ mod growing;
 use crate::CaptureTimes;
 pub(crate) use growing::FrozenFile;
 use growing::GrowingFile;
-use polylogue_store::blobs::{Blobs, StoredChain};
+use polylogue_store::blobs::{Blobs, ChainExtent, StoredChain};
 use polylogue_store::{FileFacts, StoreError, source_read::FileSnapshot};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -121,9 +121,9 @@ pub(crate) fn compare_stream(
     chain: &StoredChain,
     blobs: &Arc<Blobs>,
     work: &mut CaptureTimes,
+    mut check_whole: impl FnMut(&ChainExtent) -> polylogue_store::Result<u64>,
 ) -> io::Result<Prefix> {
     let extents = chain.extents().map_err(io::Error::other)?;
-    let mut present = std::collections::HashSet::new();
     let mut bytes = vec![0; 1 << 16];
     let mut at = 0;
     let mut after_newline = 0;
@@ -132,18 +132,6 @@ pub(crate) fn compare_stream(
             return Ok(Prefix::Unavailable(StoreError::stored_data(
                 "stored extent gap",
             )));
-        }
-        if present.insert(&extent.segment) {
-            match blobs.root().join(&extent.segment).metadata() {
-                Ok(meta) if meta.is_file() && meta.len() > 0 => {}
-                Ok(_) => {
-                    return Ok(Prefix::Unavailable(StoreError::stored_data(format!(
-                        "invalid segment {}",
-                        extent.segment
-                    ))));
-                }
-                Err(error) => return Ok(Prefix::Unavailable(error.into())),
-            }
         }
         let mut hash = blake3::Hasher::new();
         let mut part = source.take(extent.length);
@@ -168,7 +156,16 @@ pub(crate) fn compare_stream(
             return Ok(Prefix::Shorter(at));
         }
         let expected = match extent.blob {
-            Some(blob) if held == extent.length => blob.0,
+            Some(blob) if held == extent.length => {
+                match check_whole(extent) {
+                    Ok(n) => work.prefix_encoded_bytes += n,
+                    Err(error) => {
+                        polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
+                        return Ok(Prefix::Unavailable(error));
+                    }
+                }
+                blob.0
+            }
             _ => {
                 let mut prior = chain
                     .reader_from(Arc::clone(blobs), extent.offset)
@@ -211,7 +208,21 @@ fn compare_stored(
     work: &mut CaptureTimes,
 ) -> io::Result<bool> {
     file.rewind()?;
-    match compare_stream(file, chain, blobs, work)? {
+    let mut lengths = std::collections::HashMap::new();
+    let present = |extent: &ChainExtent| {
+        if !lengths.contains_key(extent.segment()) {
+            let meta = blobs.root().join(extent.segment()).metadata()?;
+            if !meta.is_file() {
+                return Err(StoreError::stored_data("invalid blob segment"));
+            }
+            lengths.insert(extent.segment().to_owned(), meta.len());
+        }
+        if lengths[extent.segment()] < extent.stored_end() {
+            return Err(StoreError::stored_data("truncated blob segment"));
+        }
+        Ok(0)
+    };
+    match compare_stream(file, chain, blobs, work, present)? {
         Prefix::Matches { .. } => Ok(true),
         Prefix::Different | Prefix::Unavailable(_) => Ok(false),
         Prefix::Shorter(_) => Err(io::ErrorKind::UnexpectedEof.into()),

@@ -301,13 +301,18 @@ fn check(
                 let storage = hashed_blobs::Extent::decode(
                     &storage.or_stored("missing blob storage descriptor")?,
                 )?;
+                if storage.hash.0 != blob || storage.decoded_len != size {
+                    return Err(StoreError::stored_data(
+                        "blob descriptor differs from its catalog entry",
+                    ));
+                }
                 let within = len.min(length - offset);
                 extents.push(ChainExtent {
                     offset,
                     length: within,
                     blob: (blob_offset == 0 && len == size && within == len)
                         .then_some(BlobHash(blob)),
-                    segment: storage.segment,
+                    storage,
                 });
             }
             previous_end = Some(offset + len);

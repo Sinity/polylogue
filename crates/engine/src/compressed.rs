@@ -318,7 +318,8 @@ impl RolloutCapture {
                     path.display().to_string(),
                 );
                 let started = Instant::now();
-                let result = read::compare_stream(&mut stream, chain, blobs, work);
+                let result =
+                    read::compare_stream(&mut stream, chain, blobs, work, blobs.check_encoded());
                 work.prefix_seconds += started.elapsed().as_secs_f64();
                 chain.release();
                 result?

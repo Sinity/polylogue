@@ -25,8 +25,52 @@ pub struct ChainExtent {
     /// The BLAKE3 hash of exactly these bytes, when they are stored as one
     /// whole blob.
     pub blob: Option<BlobHash>,
-    /// The segment file under the blob store's root that holds the bytes.
-    pub segment: String,
+    storage: hashed_blobs::Extent,
+}
+
+impl ChainExtent {
+    pub fn segment(&self) -> &str {
+        &self.storage.segment
+    }
+    pub fn stored_end(&self) -> u64 {
+        self.storage.end()
+    }
+}
+
+impl Blobs {
+    /// Check a sequence of immutable whole blobs without decoding them.
+    /// The catalog names both the plain bytes and their stored encoding.
+    /// Retain only the last segment, even for a highly fragmented input.
+    pub fn check_encoded(&self) -> impl FnMut(&ChainExtent) -> Result<u64> + '_ {
+        use std::fs::File;
+        use std::os::unix::fs::FileExt as _;
+        let mut opened: Option<(String, File)> = None;
+        let mut bytes = vec![0; 64 << 10];
+        move |extent| {
+            let stored = &extent.storage;
+            if opened
+                .as_ref()
+                .is_none_or(|(name, _)| name != &stored.segment)
+            {
+                let file = File::open(self.root().join(&stored.segment))?;
+                opened = Some((stored.segment.clone(), file));
+            }
+            let file = &opened.as_ref().expect("opened segment").1;
+            let mut hash = blake3::Hasher::new();
+            let mut at = stored.offset;
+            while at < stored.end() {
+                crate::cancellation::check_current()?;
+                let n = (stored.end() - at).min(bytes.len() as u64) as usize;
+                file.read_exact_at(&mut bytes[..n], at)?;
+                hash.update(&bytes[..n]);
+                at += n as u64;
+            }
+            if hash.finalize().as_bytes() != &stored.encoded_hash.0 {
+                return Err(StoreError::BlobCorrupt(BlobHash(stored.hash.0)));
+            }
+            Ok(stored.len)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
