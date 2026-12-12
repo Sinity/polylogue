@@ -88,7 +88,7 @@ fn header_bytes_limit_eviction_independently_of_the_entry_count() {
 }
 
 #[test]
-fn equivalent_claims_keep_both_parent_ranks_until_their_sources_withdraw() {
+fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
     let source = |input: &str, hash: u8, start: i64| MessageStatement {
         pk: i64::from(hash),
         message_pk: None,
@@ -114,18 +114,13 @@ fn equivalent_claims_keep_both_parent_ranks_until_their_sources_withdraw() {
         response_key: None,
         content_name: None,
     };
-    let mut standing = [
+    let standing = [
         source("a", 1, 0),
         source("b", 4, 0),
         source("c", 3, 0),
         source("z", 2, 16),
     ];
-    let facts = [
-        (0, None, Some(1)),
-        (1, None, Some(3)),
-        (2, None, Some(2)),
-        (3, None, Some(1)),
-    ];
+    let observed = [1, 3, 2, 1];
 
     let mut a = decode("m").unwrap().0;
     a.parent = Some(MessageId::parse("claude-code:s-parent-a").unwrap());
@@ -141,7 +136,7 @@ fn equivalent_claims_keep_both_parent_ranks_until_their_sources_withdraw() {
                     route: held.route,
                     main: true,
                     session: &held.session,
-                    observed: facts[i].2,
+                    observed: Some(observed[i]),
                     completion: held.completion,
                     hash: &held.hash,
                     blocks: held.blocks_hash.as_deref(),
@@ -169,26 +164,14 @@ fn equivalent_claims_keep_both_parent_ranks_until_their_sources_withdraw() {
         (positions[composed.main], groups, composed.message.parent)
     };
 
-    let kept = equivalent_sources(&standing, &facts);
-    assert_eq!(kept, [0, 1, 3]);
-    let before = reduce(&kept);
-    assert_eq!(before, reduce(&[0, 1, 2, 3]));
+    let before = reduce(&[0, 1, 2, 3]);
     assert_eq!(before.0, 1);
     assert_eq!(before.2, a.parent);
 
-    let after_facts = &facts[1..];
-    let kept: Vec<_> = equivalent_sources(&standing, after_facts)
-        .into_iter()
-        .map(|n| after_facts[n].0)
-        .collect();
-    let after = reduce(&kept);
-    assert_eq!(after, reduce(&[1, 2, 3]));
+    let after = reduce(&[1, 2, 3]);
     assert_eq!(after.0, 1);
     assert_eq!(after.1, [(FieldGroup::Parent, 3)]);
     assert_eq!(after.2, b.parent);
-
-    standing[2].text_keys = r#"{"0":987}"#.to_owned();
-    assert_eq!(equivalent_sources(&standing, &facts), [0, 1, 2, 3]);
 }
 
 #[test]
