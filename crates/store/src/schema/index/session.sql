@@ -124,7 +124,7 @@ CREATE TABLE message_parse (
 CREATE INDEX message_parse_id ON message_parse(message_id);
 CREATE INDEX message_parse_sparse ON message_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE UNIQUE INDEX message_parse_message ON message_parse(message_pk, pk);
-CREATE INDEX message_parse_session ON message_parse(session_id);
+CREATE INDEX message_parse_session ON message_parse(session_id,input_pk,chain,position,record_position);
 CREATE INDEX message_parse_source ON message_parse(input_pk, chain, source_start);
 CREATE INDEX message_parse_group ON message_parse(content_group);
 CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;

@@ -768,12 +768,12 @@ impl Build<'_> {
                     self.parsed.insert(input, vec![again]);
                     return;
                 }
-                let mut parts: Vec<Batch> = (0..of.parts.len())
+                let parts: Vec<Batch> = (0..of.parts.len())
                     .map(|part| self.part(input, part, false))
                     .collect();
                 let mut parse = Replacement::new().unwrap();
-                for step in parts.iter_mut().flat_map(|part| &mut part.parse) {
-                    parse.push(step).unwrap();
+                for step in parts.iter().flat_map(|part| &part.parse) {
+                    parse.push(step.clone()).unwrap();
                 }
                 self.w
                     .writer

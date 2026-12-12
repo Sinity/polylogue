@@ -473,15 +473,14 @@ fn whole(piece: ContentPiece) -> crate::content::ContentRange {
 /// its imported source references.
 fn event_statement(
     chain: &parses::Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     index: usize,
     id: &str,
     piece: ContentPiece,
     mut sources: Vec<polylogue_model::bundle::StatedSource>,
 ) -> Result<EventStatement> {
-    let row = &step.output.events[index];
-    let event = &row.event;
-    let imported = row.imported.as_ref();
+    let (event, prepared) = &step.rows.events[index];
+    let imported = event.imported.as_ref();
     let position = step
         .order_from
         .map(|n| n as i64)
@@ -517,7 +516,7 @@ fn event_statement(
         length: Some(range.1 as i64 - range.0 as i64),
         kind: event.kind.clone(),
         at: event.at.map(Timestamp::unix_ms),
-        hash: step.prepared.events[index].hash.to_vec(),
+        hash: prepared.hash.to_vec(),
         imported: serde_json::to_string(&sources)?,
         piece,
     })
@@ -555,16 +554,15 @@ fn affected_session(
     Ok(())
 }
 
-/// Writes every statement under its source key. An unclaimed display ID
-/// can be projected immediately with the statement already in hand.
+/// Retain source claims. Placement reads the final message anchors.
 pub(in crate::writer) fn write(
     tx: &Connection,
     chain: &parses::Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     groups: &mut crate::content::StoredGroupRows<'_>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    if step.output.events.is_empty() {
+    if step.rows.events.is_empty() {
         return Ok(());
     }
     let stated_ids = step.event_identities(chain.input, chain.chain)?;
@@ -575,8 +573,6 @@ pub(in crate::writer) fn write(
             repeated.insert(id.as_str());
         }
     }
-    let wanted: Vec<_> = unique.into_iter().map(str::as_bytes).collect();
-    let shown = crate::row_keys::written(tx, Keyed::Event, &wanted)?;
     let mut stored = HashMap::new();
     each(
         tx,
@@ -591,26 +587,10 @@ pub(in crate::writer) fn write(
             Ok(())
         },
     )?;
-    let mut inserted = HashSet::new();
     let mut reader = crate::content::Reader::with_group_cache();
     let mut decoded = None;
     let mut ids = Identities::new(tx);
-    let mut sessions = BTreeMap::new();
-    let mut rows = EventRows {
-        tx,
-        changes: chain.changes,
-        counter: touched.counter,
-        ids: &mut ids,
-        sessions: &mut sessions,
-    };
-    for (i, (row, prepared)) in step
-        .output
-        .events
-        .iter()
-        .zip(&step.prepared.events)
-        .enumerate()
-    {
-        let event = &row.event;
+    for (i, (_, prepared)) in step.rows.events.iter().enumerate() {
         let id = &stated_ids[i];
         let replaces = touched
             .replaced
@@ -639,7 +619,7 @@ pub(in crate::writer) fn write(
             {
                 decoded = Some((
                     place.group,
-                    crate::content::decode(&step.prepared.content.get(place.group)?.body)?,
+                    crate::content::decode(&step.rows.content.get(place.group)?.body)?,
                 ));
             }
             let incoming = decoded
@@ -688,43 +668,11 @@ pub(in crate::writer) fn write(
             if let Some((pk, _)) = held.shown {
                 chain.changes.event(tx, pk)?;
             }
-            touch(rows.ids, &held.source, touched)?;
+            touch(&mut ids, &held.source, touched)?;
         }
         let pk = store(tx, &statement)?;
-        let projection = if let Some(held) = held {
-            touch(rows.ids, &statement, touched)?;
-            held.shown
-        } else {
-            let shown_id = rows.shown_id(&statement, || -> Result<Event> {
-                let mut event = event.clone();
-                if row.stored_fields.is_empty() {
-                    event.data = step.prepared.event_data(i)?;
-                }
-                Ok(event)
-            })?;
-            let taken = inserted.contains(&shown_id)
-                || if shown_id == *id {
-                    shown.contains_key(id.as_bytes())
-                } else {
-                    crate::row_keys::written_rows(tx, Keyed::Event, &shown_id)? != "[]"
-                };
-            if taken {
-                touch(rows.ids, &statement, touched)?;
-                None
-            } else {
-                let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
-                rows.show(
-                    None,
-                    &shown_id,
-                    pk,
-                    &statement,
-                    (time.at, time.until, time.precision_name()),
-                )?;
-                inserted.insert(shown_id.clone());
-                touched.sessions.extend(statement.session.clone());
-                Some((tx.last_insert_rowid(), shown_id))
-            }
-        };
+        touch(&mut ids, &statement, touched)?;
+        let projection = held.and_then(|held| held.shown);
         if repeated.contains(id.as_str()) {
             stored.insert(id.clone(), stored_event(pk, statement, projection));
         }

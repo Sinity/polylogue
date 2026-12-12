@@ -76,8 +76,8 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .collect();
     let before = record();
 
-    // Fail the joined unit after its two direct inserts, leaving the individual
-    // retries to run inside the reopened batch.
+    // The failed unit wrote claims inside its savepoint. Only the
+    // successful retries can reach projection at the outer commit.
     crate::fault::arm("write.index_commit", "", crate::fault::Action::Fail, 0, 1);
     let answers = w.writer.store_group(group).unwrap();
     let report = w.writer.flush_rows().unwrap();
@@ -88,9 +88,9 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
     assert_eq!(report.messages, 2);
     let after = record();
     assert_eq!(after.units - before.units, 3);
-    assert_eq!(after.inserted_messages - before.inserted_messages, 4);
+    assert_eq!(after.inserted_messages - before.inserted_messages, 2);
     assert_eq!(after.composed_messages - before.composed_messages, 0);
-    assert_eq!(after.messages - before.messages, 4);
+    assert_eq!(after.messages - before.messages, 2);
     assert!(after.parse_statements > before.parse_statements);
 }
 
@@ -214,6 +214,8 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     assert!(writer.flush_rows().unwrap().errors.is_empty());
     let before = record();
     let reads = record::MESSAGE_READS.load(Relaxed);
+    let witnesses = record::WITNESS_READS.load(Relaxed);
+    let prefixes = record::PUBLISHED_PREFIXES.load(Relaxed);
     let events = record::EVENT_READS.load(Relaxed);
     let settled = record::SETTLED.load(Relaxed);
     for (i, batch) in parts.into_iter().enumerate() {
@@ -230,10 +232,12 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     let events = record::EVENT_READS.load(Relaxed) - events;
     let settled = record::SETTLED.load(Relaxed) - settled;
     let batches = after.batches - before.batches;
+    let witnesses = record::WITNESS_READS.load(Relaxed) - witnesses;
+    let prefixes = record::PUBLISHED_PREFIXES.load(Relaxed) - prefixes - batches * before.units;
     let composed = after.composed_messages - before.composed_messages;
     let shown = if shared { WIDTH } else { inputs * WIDTH };
     eprintln!(
-        "private={private} shared={shared} distinct={distinct} inputs={inputs} batches={batches} composed={composed} reads={reads} events={events} settled={settled} steps={} rows={} pages={} writer={:?}",
+        "private={private} shared={shared} distinct={distinct} inputs={inputs} batches={batches} composed={composed} prefixes={prefixes} witnesses={witnesses} reads={reads} events={events} settled={settled} steps={} rows={} pages={} writer={:?}",
         after.vm_steps - before.vm_steps,
         after.rows - before.rows,
         after.pages_written - before.pages_written,
@@ -241,16 +245,31 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     );
     assert_eq!(after.units - before.units, inputs);
     assert_eq!(settled, batches);
-    if shared && inputs > 1 {
-        assert!((WIDTH..=WIDTH * batches).contains(&composed));
-        // Exact repeats previously read one statement per addition.
-        // Different versions include reduction and parent membership reads.
-        let passes = if distinct { 2 } else { 0 };
-        assert!(reads <= WIDTH * (inputs - 1 + passes * batches * inputs));
-        assert!(events <= inputs * (1 + 2 * batches) + batches);
-    } else {
-        assert_eq!((composed, reads, events), (0, 0, 0));
+    // Every unit introduces WIDTH claims. Admission reads just one
+    // independent witness for an overlap. Each publication visits every
+    // current candidate once for a changed key, including the first
+    // publication. Repeated bodies still have independent votes.
+    assert!((inputs..=inputs * (inputs + 1) / 2).contains(&prefixes));
+    let candidates = if shared { prefixes } else { inputs };
+    let decisions = if shared { batches } else { inputs };
+    assert_eq!(witnesses, if shared { WIDTH * (inputs - 1) } else { 0 });
+    assert_eq!(reads, WIDTH * candidates);
+    if shared && !distinct {
+        // After the first candidate of each key, every vote can reuse
+        // that exact piece's decoded header for this publication.
+        assert_eq!(
+            after.message_reads.header_hits - before.message_reads.header_hits,
+            WIDTH * (prefixes - batches)
+        );
     }
+    assert_eq!(after.messages - before.messages, WIDTH * decisions);
+    assert_eq!(composed, WIDTH * decisions - shown);
+    assert_eq!(
+        after.message_reads.full_values - before.message_reads.full_values,
+        WIDTH * decisions
+    );
+    // Event discovery and election each traverse the affected claims.
+    assert_eq!(events, 2 * candidates);
     let pool = writer.read_pool(1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -287,7 +306,7 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
 
 /// Replay the same population with one input per publication and with
 /// several. Include opposite arrival orders, unrelated versions of every
-/// key, and entirely disjoint keys (no reduction).
+/// key, and entirely disjoint keys (one candidate each).
 #[test]
 #[ignore = "writer cost measurement"]
 fn overlapping_writer_cost() {
@@ -336,8 +355,7 @@ fn overlapping_writer_cost() {
             let mut part = batch(&input, Route::Live, 0, rows, &["shared"]);
             part.length = bytes.len() as u64;
             part.parse[0].parsed_upto = part.length;
-            let mut part = w.commit_source(part, &bytes).unwrap();
-            part.parse[0].prepare();
+            let part = w.commit_source(part, &bytes).unwrap();
             parts.push(part);
         }
         if reverse {
@@ -455,7 +473,7 @@ fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
     let mut step = header.parse[0].clone();
     step.output.sessions[0].cwd = vec![path.into()];
     let mut replacement = Replacement::new().unwrap();
-    replacement.push(&mut step).unwrap();
+    replacement.push(step).unwrap();
     let before = record();
     w.writer
         .replace_chain(

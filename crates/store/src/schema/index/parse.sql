@@ -57,19 +57,6 @@ CREATE TABLE session_alias (
 CREATE INDEX session_alias_name ON session_alias(alias, session_id);
 CREATE INDEX session_alias_session ON session_alias(session_id);
 
--- Where a chain's messages of one session end: the place of the last one
--- and the order time it carries, which the chain's next message of the
--- session continues from.
-CREATE TABLE chain_session_end (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  session_id        TEXT NOT NULL,
-  position          INTEGER NOT NULL,
-  record_position   INTEGER NOT NULL,
-  order_time        INTEGER,
-  PRIMARY KEY (input_pk, chain, session_id)
-) STRICT, WITHOUT ROWID;
-
 -- One record that stands in a chain of parents without being a message.
 CREATE TABLE message_alias (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),

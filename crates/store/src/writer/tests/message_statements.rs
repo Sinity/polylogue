@@ -183,7 +183,7 @@ fn row_writes(w: &TestArchive) -> Vec<String> {
 /// Replaces the first chain of `read`'s input with its parse.
 fn replace(w: &TestArchive, mut read: Batch) {
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut read.parse[0]).unwrap();
+    parse.push(read.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(read.input, 1, read.length, parse)
         .unwrap();
@@ -1327,9 +1327,9 @@ fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states()
     // last one does not. So the session is not composed whole: `a` and
     // `b`, whose statements moved on the way, are composed again; `c`,
     // stated once as before, and the other input's `d` are not.
-    let mut again = restating_records();
+    let again = restating_records();
     let mut parse = Replacement::new().unwrap();
-    for step in &mut again.parse {
+    for step in again.parse {
         parse.push(step).unwrap();
     }
     let composed = || crate::writer::record::record().messages;
@@ -2244,4 +2244,270 @@ fn a_promoted_repeat_and_changed_ancestry_match_whole_composition() {
         "p",
         vec![original(true), alternate(false)],
     );
+}
+
+fn ordered(id: &str, offset: u64, position: u64, time: Option<i64>) -> MessageRow {
+    let mut message = said(id, id, time.unwrap_or_default());
+    if time.is_none() {
+        message.at = None;
+        message.at_quality = polylogue_model::TimeQuality::Unknown;
+        message.at_precision = None;
+    }
+    let mut claim = row(offset, message);
+    claim.attributes.order = Some(position);
+    claim
+}
+
+#[test]
+fn equal_positions_cross_pages_and_an_insert_changes_the_surviving_suffix() {
+    let w = test_archive();
+    let mut messages: Vec<_> = (0..270)
+        .rev()
+        .map(|i| {
+            ordered(
+                &format!("m{i:03}"),
+                10,
+                7,
+                match i {
+                    1 => Some(0),
+                    267 => Some(20),
+                    _ => None,
+                },
+            )
+        })
+        .collect();
+    messages.push(ordered("tail", 20, 8, None));
+    let read = batch("source", Route::Live, 0, messages, &["s"]);
+    w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+    let clocks = || {
+        rows(
+            &w,
+            "SELECT order_time AS t,count(*) AS n FROM message_parse
+        GROUP BY order_time ORDER BY order_time",
+        )
+    };
+    assert_eq!(
+        clocks(),
+        [
+            json!({"t":null,"n":1}),
+            json!({"t":0,"n":266}),
+            json!({"t":20,"n":4})
+        ]
+    );
+    let append = batch(
+        "source",
+        Route::Live,
+        100,
+        vec![ordered("m001a", 110, 7, Some(9))],
+        &["s"],
+    );
+    w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(
+        clocks(),
+        [
+            json!({"t":null,"n":1}),
+            json!({"t":0,"n":1}),
+            json!({"t":9,"n":266}),
+            json!({"t":20,"n":4})
+        ]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*) AS n FROM message m JOIN message_parse p ON m.statement_pk=p.pk
+        WHERE m.session_order=(SELECT session_order FROM message WHERE id='claude-code:m001a')"
+        ),
+        [json!({"n":266})]
+    );
+}
+
+#[test]
+fn grouped_replacement_withdraws_maximum_and_repairs_both_sides_of_a_move() {
+    let w = test_archive();
+    let mut transfer = ordered("transfer", 20, 2, Some(50));
+    let zero = ordered("zero", 10, 1, Some(0));
+    let after = ordered("after", 60, 3, None);
+    let mut other = ordered("other", 70, 4, None);
+    other.message.session = sid("other");
+    let before = batch(
+        "source",
+        Route::Live,
+        0,
+        vec![
+            zero.clone(),
+            transfer.clone(),
+            ordered("gone", 30, 2, Some(80)),
+            after.clone(),
+            other.clone(),
+        ],
+        &["s", "other"],
+    );
+    w.store_reading(before, Some(&SOURCE_RECORD)).unwrap();
+    let clocks = || {
+        rows(
+            &w,
+            "SELECT message_id AS id,order_time AS t FROM message_parse ORDER BY message_id",
+        )
+    };
+    assert_eq!(clocks()[0], json!({"id":"claude-code:after","t":80}));
+    transfer.message.session = sid("other");
+    let mut replacement = Replacement::new().unwrap();
+    for (range, messages, end) in [
+        (0..50, vec![zero, transfer], false),
+        (50..100, vec![after, other], true),
+    ] {
+        let mut step = ParsePart::new(
+            Output {
+                messages,
+                sessions: vec![
+                    Session::new(sid("s"), SessionKind::Main),
+                    Session::new(sid("other"), SessionKind::Main),
+                ],
+                ..Default::default()
+            },
+            counts(2),
+            range,
+            end,
+        );
+        step.parse_version = "synthetic=2".into();
+        replacement.push(step).unwrap();
+    }
+    let input = batch("source", Route::Live, 0, vec![], &[]).input;
+    w.writer.replace_chain(input, 1, 100, replacement).unwrap();
+    assert_eq!(
+        clocks(),
+        [
+            json!({"id":"claude-code:after","t":0}),
+            json!({"id":"claude-code:other","t":50}),
+            json!({"id":"claude-code:transfer","t":50}),
+            json!({"id":"claude-code:zero","t":0}),
+        ]
+    );
+}
+
+#[test]
+fn same_slot_selects_the_version_before_union_and_rejects_equal_layout_conflicts() {
+    let mut full = said("same", "one", 200);
+    full.blocks.push(Block::Text { text: "two".into() });
+    let fragment = |offset, ordinal: usize| {
+        let mut part = row(offset, full.clone());
+        part.message.blocks = vec![full.blocks[ordinal].clone()];
+        part.attributes.block_selection = Some(polylogue_model::bundle::ShownBlocks {
+            source_version: full.content_hash().unwrap(),
+            block_count: 2,
+            block_ordinals: vec![ordinal as u64],
+        });
+        part
+    };
+    let original = said("same", "original", 100);
+    for restates in [false, true] {
+        let w = test_archive();
+        let mut read = batch(
+            "source",
+            Route::Live,
+            0,
+            vec![row(10, original.clone()), fragment(20, 0), fragment(30, 1)],
+            &["s"],
+        );
+        read.parse[0].repeats_whole_conversations = restates;
+        w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        let expected = if restates { &full } else { &original };
+        let pool = ReadPool::open(&w.archive).unwrap();
+        assert_eq!(
+            pool.reader()
+                .unwrap()
+                .messages(&sid("s"), false)
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(expected)
+        );
+        assert_eq!(
+            rows(&w, STATEMENTS)[0]["source_start"],
+            if restates { 30 } else { 10 }
+        );
+    }
+    let w = test_archive();
+    // A new parse cannot inherit the other ordinal, or the old
+    // dictionary text at the same ordinal of a partial observation.
+    let mut mistaken = fragment(10, 0);
+    mistaken.message.blocks = vec![Block::Text {
+        text: "mistaken".into(),
+    }];
+    w.store_reading(
+        stating("source", Route::Live, vec![full.clone()]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    for part in [mistaken, fragment(10, 0)] {
+        replace(
+            &w,
+            batch("source", Route::Live, 0, vec![part.clone()], &["s"]),
+        );
+        let pool = ReadPool::open(&w.archive).unwrap();
+        assert_eq!(
+            pool.reader()
+                .unwrap()
+                .message_with_block_selection(&full.id)
+                .unwrap()
+                .unwrap(),
+            (part.message, part.attributes.block_selection.unwrap())
+        );
+    }
+
+    let w = test_archive();
+    let mut conflict = fragment(30, 0);
+    conflict.message.blocks = vec![Block::Text {
+        text: "disagreement".into(),
+    }];
+    let read = batch(
+        "source",
+        Route::Live,
+        0,
+        vec![fragment(10, 0), conflict],
+        &["s"],
+    );
+    let queued = w.commit_source(read, &SOURCE_RECORD).unwrap();
+    let refusal = admit_unit(&w.writer, queued).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("partial message observations conflict"),
+        "{refusal}"
+    );
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert!(rows(&w, STATEMENTS).is_empty());
+}
+
+#[test]
+fn withdrawn_before_publication_never_creates_display_rows_or_text_holds() {
+    let w = test_archive();
+    let first = w
+        .commit_source(
+            stating("source", Route::Live, vec![said("transient", "one", 10)]),
+            &SOURCE_RECORD,
+        )
+        .unwrap();
+    let mut empty = first.clone();
+    empty.parse[0].output.messages.clear();
+    empty.parse[0].counts = counts(0);
+    empty.parse[0].parse_version = "synthetic=2".into();
+    record_row_writes(&w);
+    publish_statements(&w, false, 100, vec![first, empty]);
+    let writes = row_writes(&w);
+    assert!(
+        writes
+            .iter()
+            .any(|write| write.starts_with("INSERT message_parse "))
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|write| write.starts_with("DELETE message_parse "))
+    );
+    assert!(
+        writes.iter().all(|write| write.contains(" message_parse ")),
+        "{writes:?}"
+    );
+    assert!(rows(&w, STATEMENTS).is_empty());
+    assert!(rows(&w, "SELECT id FROM text").is_empty());
 }

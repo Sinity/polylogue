@@ -197,40 +197,47 @@ fn to_i64(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| StoreError::internal("a piece lies beyond SQLite's range"))
 }
 
-/// A prepared group packed without the pieces whose stored bytes will be
-/// shared. The original positions still identify the other prepared pieces.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RepackedGroup {
-    group: Group,
+/// Pieces left out of a mixed frame. Only the first surviving piece
+/// compresses and stores it. A frame with no survivors costs no write.
+#[derive(Default, Clone)]
+struct StoredFrame {
+    row: Option<i64>,
     omitted: Vec<Range<u64>>,
 }
 
-impl RepackedGroup {
-    pub(crate) fn new(group: &Group, mut omitted: Vec<Range<u64>>) -> Result<Self> {
-        omitted.sort_unstable_by_key(|range| range.start);
-        let decoded = decode(&group.body)?;
-        let mut retained = Vec::new();
-        let mut cursor = 0;
-        for range in &omitted {
-            let start = usize::try_from(range.start)
-                .map_err(|_| StoreError::internal("piece offset is too large"))?;
-            let end = usize::try_from(range.end)
-                .map_err(|_| StoreError::internal("piece offset is too large"))?;
-            retained.extend(
-                decoded
-                    .get(cursor..start)
-                    .ok_or_else(|| StoreError::internal("omitted pieces overlap"))?,
-            );
-            if end < start || end > decoded.len() {
-                return Err(StoreError::internal("omitted piece is outside its group"));
-            }
-            cursor = end;
+impl StoredFrame {
+    fn store(&mut self, conn: &Connection, group: &Group) -> Result<i64> {
+        if let Some(row) = self.row {
+            return Ok(row);
         }
-        retained.extend(&decoded[cursor..]);
-        Ok(Self {
-            group: Group::compress(&retained)?,
-            omitted,
-        })
+        let row = if self.omitted.is_empty() {
+            store(conn, group)?
+        } else {
+            let omitted = &mut self.omitted;
+            omitted.sort_unstable_by_key(|range| range.start);
+            let decoded = decode(&group.body)?;
+            let mut retained = Vec::new();
+            let mut cursor = 0;
+            for range in omitted.iter() {
+                let start = usize::try_from(range.start)
+                    .map_err(|_| StoreError::internal("piece offset is too large"))?;
+                let end = usize::try_from(range.end)
+                    .map_err(|_| StoreError::internal("piece offset is too large"))?;
+                retained.extend(
+                    decoded
+                        .get(cursor..start)
+                        .ok_or_else(|| StoreError::internal("omitted pieces overlap"))?,
+                );
+                if end < start || end > decoded.len() {
+                    return Err(StoreError::internal("omitted piece is outside its group"));
+                }
+                cursor = end;
+            }
+            retained.extend(&decoded[cursor..]);
+            store(conn, &Group::compress(&retained)?)?
+        };
+        self.row = Some(row);
+        Ok(row)
     }
 
     fn start(&self, piece: PieceLocation) -> Result<u64> {
@@ -494,24 +501,22 @@ pub(crate) fn register_group_body(conn: &Connection) -> rusqlite::Result<()> {
 /// names it.
 pub(crate) struct StoredGroupRows<'g> {
     groups: &'g Groups,
-    rows: Vec<Option<i64>>,
-    repacked: Option<&'g std::collections::HashMap<usize, RepackedGroup>>,
+    frames: Vec<StoredFrame>,
 }
 
 impl<'g> StoredGroupRows<'g> {
     pub(crate) fn new(groups: &'g Groups) -> Self {
         Self {
             groups,
-            rows: vec![None; groups.0.len()],
-            repacked: None,
+            frames: vec![StoredFrame::default(); groups.0.len()],
         }
     }
 
-    pub(crate) fn use_repacked(
-        &mut self,
-        groups: &'g std::collections::HashMap<usize, RepackedGroup>,
-    ) {
-        self.repacked = Some(groups);
+    /// Finish selection before the first piece of this frame is placed.
+    pub(crate) fn omit(&mut self, piece: PieceLocation) {
+        let frame = &mut self.frames[piece.group];
+        debug_assert!(frame.row.is_none());
+        frame.omitted.push(piece.start..piece.start + piece.length);
     }
 
     /// The stored row of a prepared piece's group, and where the piece lies.
@@ -520,18 +525,9 @@ impl<'g> StoredGroupRows<'g> {
         conn: &Connection,
         placed: PieceLocation,
     ) -> Result<ContentRange> {
-        let (group, start) = match self.repacked.and_then(|groups| groups.get(&placed.group)) {
-            Some(group) => (&group.group, group.start(placed)?),
-            None => (self.groups.get(placed.group)?, placed.start),
-        };
-        let row = match self.rows[placed.group] {
-            Some(row) => row,
-            None => {
-                let row = store(conn, group)?;
-                self.rows[placed.group] = Some(row);
-                row
-            }
-        };
+        let frame = &mut self.frames[placed.group];
+        let row = frame.store(conn, self.groups.get(placed.group)?)?;
+        let start = frame.start(placed)?;
         Ok(ContentRange {
             group: row,
             start: to_i64(start)?,

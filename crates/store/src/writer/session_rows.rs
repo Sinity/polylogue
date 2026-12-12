@@ -38,8 +38,8 @@ pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messa
 pub(crate) use messages::statements_of as message_statements;
 pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(in crate::writer) use messages::{
-    read as read_messages_of_step, validate_sparse,
-    withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
+    OrderChanges, fold_order, validate_sparse, withdraw_unrestated as withdraw_unrestated_messages,
+    write as write_messages_of_step,
 };
 #[cfg(test)]
 pub(crate) use {
@@ -117,15 +117,17 @@ pub(crate) fn text_words(message: &Message) -> i64 {
         .sum()
 }
 
-/// Writes the session rows of everything `touched` names; returns the number
-/// of messages composed and the number of message rows written, changed or
-/// removed.
-pub(crate) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<(u64, u64)> {
+/// Reduce the affected destinations once at the publication fence.
+pub(super) fn compose(
+    context: &Context<'_>,
+    touched: ChangedNames,
+) -> Result<super::record::MessageWork> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
+    work.counts.sessions_composed_whole = touched.whole.len() as u64;
     let result = work.run(touched);
     super::record::message_reads(work.headers.work);
     result?;
-    Ok((work.composed, work.written))
+    Ok(work.counts)
 }
 
 /// The row of a shown session, when it has one.
@@ -289,8 +291,7 @@ struct CompositionWork<'a, 'c> {
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
     headers: messages::MessageHeaders,
-    composed: u64,
-    written: u64,
+    counts: super::record::MessageWork,
     reader: crate::content::Reader,
 }
 
@@ -399,8 +400,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             displaced: Vec::new(),
             stated_parents: HashMap::new(),
             headers: messages::MessageHeaders::default(),
-            composed: 0,
-            written: 0,
+            counts: Default::default(),
             reader: crate::content::Reader::with_group_cache(),
         }
     }
@@ -423,14 +423,12 @@ impl<'c> CompositionWork<'_, 'c> {
             links,
             documents,
             calls,
-            unpaired,
+            order: _,
             released_texts,
             released_groups,
             replaced: _,
-            inserted: _,
             counter: _,
         } = touched;
-        self.calls.extend(unpaired);
         self.released_texts = released_texts;
         // Sessions composed whole, by the names given when each was named
         // and by the sessions those names are shown as now: every message,
@@ -496,12 +494,17 @@ impl<'c> CompositionWork<'_, 'c> {
             .map(|(message, ())| message)
             .collect();
         while !pending.is_empty() {
+            let mut fresh = Vec::new();
             for message in pending.drain(..) {
                 if !composed.contains(&message) {
-                    session_work.extend(self.compose_message(&message)?);
+                    session_work.extend(self.compose_message(&message, &mut fresh)?);
+                    if fresh.len() == 256 {
+                        self.insert_page(&mut fresh)?;
+                    }
                     composed.insert(message);
                 }
             }
+            self.insert_page(&mut fresh)?;
             std::mem::swap(&mut pending, &mut self.displaced);
         }
         self.pair_calls(calls)?;

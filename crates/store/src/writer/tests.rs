@@ -78,10 +78,18 @@ fn write_test_rows_as_a_unit(
     counter: i64,
     pending: Option<&mut rows::Pending>,
 ) -> Result<u64> {
-    let mut batch = batch.clone();
-    batch.parse = vec![step.clone()];
-    batch.parse[0].prepare();
-    normalize_attachments_with(tx, &mut batch)?;
+    let prepared = step.clone().prepare(|hash| {
+        if let Some(blob) = batch
+            .new_blob
+            .iter()
+            .chain(&batch.blobs)
+            .find(|b| b.hash == hash)
+        {
+            Ok(Some(blob.size))
+        } else {
+            super::attachments::size(tx, hash)
+        }
+    })?;
     let mut unit = rows::Pending {
         names: ChangedNames {
             counter,
@@ -92,22 +100,18 @@ fn write_test_rows_as_a_unit(
     let prices = crate::archive::Prices::builtin();
     rows::write_append(
         tx,
-        &batch,
-        &batch.parse[0],
+        batch,
+        &prepared,
         rows::AppendWrite {
             chain,
             source_commit: &fixture_commit(),
             inputs: tx,
             mode: rows::AppendMode::Step,
             changes: &unit.changes,
-            prices: &prices,
         },
         &mut unit.names,
     )?;
-    let mut work = record::MessageWork {
-        inserted_messages: unit.names.inserted,
-        ..Default::default()
-    };
+    let mut work = record::MessageWork::default();
     unit.admit(tx)?;
     if let Some(batch) = pending {
         batch.merge(unit);
@@ -125,18 +129,6 @@ fn admit_unit(writer: &Writer, batch: Batch) -> Result<()> {
         .recv()
         .unwrap();
     answers.into_iter().next().unwrap().map(|_| ())
-}
-
-/// Attachment references in a test step name only bytes the index's
-/// attached register holds, as the sending thread settles them.
-fn normalize_attachments_with(tx: &Connection, batch: &mut Batch) -> Result<()> {
-    let pending: HashMap<_, _> = batch
-        .new_blob
-        .iter()
-        .chain(&batch.blobs)
-        .map(|blob| (blob.hash, blob.size))
-        .collect();
-    super::attachments::normalize(batch, tx, &pending)
 }
 
 fn fixture_commit() -> crate::wire_shapes::ParseCommit {
@@ -865,18 +857,9 @@ fn a_step_whose_counts_do_not_add_up_is_refused_alone() {
     bad.parse.first_mut().unwrap().counts.records = 5;
     w.store_reading(good, Some(&SOURCE_RECORD)).unwrap();
     let bad = w.commit_source(bad, &SOURCE_RECORD).unwrap();
-    let refused_before_queue = match w.writer.send(bad) {
-        Ok(()) => false,
-        Err(StoreError::Counts(_)) => true,
-        Err(error) => panic!("unexpected count refusal: {error}"),
-    };
+    assert!(matches!(w.writer.send(bad), Err(StoreError::Counts(_))));
     let report = w.writer.flush().unwrap();
-    assert_eq!(
-        report.errors.len(),
-        usize::from(!refused_before_queue),
-        "{:?}",
-        report.errors
-    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(texts(&w, "s"), ["ok"]);
     assert!(texts(&w, "t").is_empty());
 }
@@ -1419,7 +1402,7 @@ fn a_replaced_reading_leaves_an_unanswered_calls_row_and_reason_as_they_were() {
     let before = stored(&w);
     let mut replacement = batch("i1", Route::Live, 0, rows("other words"), &["s"]);
     let mut parse = Replacement::new().unwrap();
-    parse.push(&mut replacement.parse[0]).unwrap();
+    parse.push(replacement.parse.remove(0)).unwrap();
     w.writer
         .replace_chain(replacement.input, 1, replacement.length, parse)
         .unwrap();

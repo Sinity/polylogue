@@ -17,7 +17,13 @@ use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 pub(super) static MESSAGE_READS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
+pub(super) static WITNESS_READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 pub(super) static EVENT_READS: AtomicU64 = AtomicU64::new(0);
+/// Sum of the parse-unit counters at publication. The construction
+/// fixture submits one input per unit, including across idle commits.
+#[cfg(test)]
+pub(super) static PUBLISHED_PREFIXES: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static SETTLED: AtomicU64 = AtomicU64::new(0);
 
@@ -36,11 +42,9 @@ pub struct WriterRecord {
     pub batches_ended: [u64; 7],
     /// Parse units attempted, including units that rolled back.
     pub units: u64,
-    /// Messages inserted as stated or composed, including work later rolled back.
+    /// Destinations evaluated at publication, including work rolled back.
     pub messages: u64,
-    /// Messages composed from every statement of them on the writer
-    /// thread: those something else also states, or whose own statement
-    /// changed.
+    /// Destinations reconsidered without creating a new display row.
     pub composed_messages: u64,
     /// Session names taken up for whole composition in a unit or at batch end.
     pub sessions_composed_whole: u64,
@@ -62,7 +66,7 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
-    /// Messages inserted directly from their statements, with nothing read back.
+    /// New display rows inserted after reduction.
     pub inserted_messages: u64,
     /// Content groups decompressed on the writer thread and on the summary
     /// workers: mostly reading back content a transaction just wrote, which
@@ -171,7 +175,7 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as stated, {} composed on the writer), {} rows, \
+            "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} new, {} reconsidered), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message), {} sessions composed whole; parse rows {:.3} s, compose {:.3} s, \
@@ -244,12 +248,12 @@ impl WriterRecord {
     }
 }
 
-/// Work done on message rows during a parse unit or deferred composition.
+/// Work done on message rows at publication.
 #[derive(Default)]
 pub(super) struct MessageWork {
     pub(super) inserted_messages: u64,
     pub(super) composed_messages: u64,
-    /// Shown message rows changed, including direct inserts and removals.
+    /// Shown message rows changed, including inserts and removals.
     /// This contributes to published totals only if the enclosing transaction commits.
     pub(super) written_messages: u64,
     pub(super) sessions_composed_whole: u64,
@@ -337,6 +341,10 @@ impl Drop for WorkMeter<'_> {
             record.parse_rows += parse_end.at - self.started.at;
             record.parse_statements += parse_end.sql.statements - self.started.sql.statements;
             record.parse_vm_steps += parse_end.sql.vm_steps - self.started.sql.vm_steps;
+        }
+        #[cfg(test)]
+        if self.composition.is_some() {
+            PUBLISHED_PREFIXES.fetch_add(record.units, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(start) = self.composition {
             record.compose += self.compose_time.unwrap_or(end.at - start.at);

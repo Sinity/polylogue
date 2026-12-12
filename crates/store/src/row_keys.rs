@@ -468,16 +468,6 @@ pub(crate) fn read(
     rows_found(conn, kind, wanted, false)
 }
 
-/// As [`written`], as a JSON array of the rows holding `found_by`, for a
-/// statement that then reads them (`... WHERE rowid IN (SELECT value FROM
-/// json_each(?1))`).
-pub(crate) fn written_rows(conn: &Connection, kind: Keyed, found_by: &str) -> Result<String> {
-    let rows = written(conn, kind, &[found_by.as_bytes()])?
-        .remove(found_by.as_bytes())
-        .unwrap_or_default();
-    Ok(integers(&rows))
-}
-
 /// As [`read`], as a JSON array.
 pub(crate) fn read_rows(conn: &Connection, kind: Keyed, found_by: &str) -> Result<String> {
     let rows = read(conn, kind, &[found_by.as_bytes()])?

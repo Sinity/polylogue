@@ -2,10 +2,9 @@
 //! they are inserted. A message goes in whole, with multi-row inserts and
 //! row IDs assigned here.
 //!
-//! Messages a parse step states that nothing else states go in as their own
-//! statements show them. A call among them is paired with its result here
-//! when both are among them and their session holds no other block of that
-//! call ID; any other call is left for composition's pairing.
+//! New single-source rows can be inserted together at publication.
+//! A call and its first result can pair here if their session holds no
+//! other block of that call ID. Composition handles the remaining calls.
 
 use super::*;
 use crate::content::ContentPiece;
@@ -87,8 +86,8 @@ fn for_keys<T>(
     Ok(found)
 }
 
-/// Writes `messages`. With `alone` they are new messages of sessions shown
-/// under their own IDs, each shown from its own statement: what their
+/// Writes `messages`. With `alone` they are new messages with one
+/// statement, already bound to their final sessions: what their
 /// sessions hold for their calls and parents is read once for all of them,
 /// calls are paired among them, and the events that were waiting for one of
 /// them are named in `dependents`. Otherwise every call is left to

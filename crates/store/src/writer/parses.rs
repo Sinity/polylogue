@@ -39,9 +39,8 @@ pub(crate) struct ChangedNames {
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
-    /// Calls written whose pairing reads stored rows: (session row, call
-    /// ID).
-    pub unpaired: BTreeSet<(i64, String)>,
+    /// Source coordinates changed inside the current savepoint.
+    pub order: super::session_rows::OrderChanges,
     /// Text rows a withdrawn statement listed; those nothing holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
@@ -49,9 +48,6 @@ pub(crate) struct ChangedNames {
     /// nothing names any more leave before the commit, once the session
     /// rows name the statements present.
     pub released_groups: BTreeSet<i64>,
-    /// Messages inserted as their own statements show them; they are not
-    /// among `messages`.
-    pub inserted: u64,
 }
 
 impl ChangedNames {
@@ -74,7 +70,7 @@ impl ChangedNames {
         self.links.extend(unit.links);
         self.documents.extend(unit.documents);
         self.calls.extend(unit.calls);
-        self.unpaired.extend(unit.unpaired);
+        debug_assert!(unit.order.is_empty());
         self.released_texts.extend(unit.released_texts);
         self.released_groups.extend(unit.released_groups);
     }
@@ -105,7 +101,6 @@ pub(crate) struct Chain<'a> {
     /// The transaction's change summary: relations named by copied-prefix
     /// facts are recorded before they change.
     pub changes: &'a crate::change_summary::ChangeSummary,
-    pub prices: &'a crate::archive::Prices,
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,
@@ -129,7 +124,7 @@ pub(crate) fn link_statement(link: &Link) -> Result<Vec<u8>> {
 pub(crate) fn event_id(
     input: &str,
     chain: i64,
-    event: &Event,
+    event: &EventFacts,
     content_id: &str,
     occurrence: u64,
     record_identity: bool,
@@ -233,18 +228,15 @@ pub(crate) fn write(
     tx: &Connection,
     chain: &Chain<'_>,
     batch: &Batch,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     write_sessions(tx, chain, step, touched)?;
-    let mut messages = super::session_rows::read_messages_of_step(tx, chain, step, touched)?;
-    let repacked = std::mem::take(&mut messages.repacked);
-    let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
-    groups.use_repacked(&repacked);
-    super::session_rows::write_messages_of_step(tx, chain, step, messages, &mut groups, touched)?;
+    let mut groups = crate::content::StoredGroupRows::new(&step.rows.content);
+    super::session_rows::write_messages_of_step(tx, chain, step, &mut groups, touched)?;
     write_documents(tx, chain, step, touched)?;
     super::session_rows::write_events(tx, chain, step, &mut groups, touched)?;
-    for alias in &step.output.aliases {
+    for alias in &step.rows.aliases {
         tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
              ON CONFLICT(input_pk,chain,name) DO UPDATE SET target=excluded.target,source_start=excluded.source_start,source_length=excluded.source_length",
@@ -266,8 +258,8 @@ pub(crate) fn write(
         .lists_every_conversation(&batch.input.format)
     {
         let mut latest = HashMap::<&str, i64>::new();
-        for row in &step.output.messages {
-            if let Some(at) = row.message.at.map(Timestamp::unix_ms) {
+        for (row, _) in &step.rows.messages {
+            if let Some(at) = row.at.map(Timestamp::unix_ms) {
                 let origin = latest.entry(row.session().origin().as_str()).or_insert(at);
                 *origin = (*origin).max(at);
             }
@@ -280,7 +272,7 @@ pub(crate) fn write(
             .execute(params![chain.input_pk, chain.chain, origin, at])?;
         }
     }
-    for lookup in &step.output.repo_lookups {
+    for lookup in &step.rows.repo_lookups {
         crate::repo_lookup::upsert_lookup(tx, lookup, chain.input_pk, chain.chain)?;
     }
     write_background_outcomes(tx, chain, step, touched)?;
@@ -309,11 +301,11 @@ pub(crate) fn write(
 fn write_background_outcomes(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let mut named = step
-        .output
+        .rows
         .background
         .iter()
         .enumerate()
@@ -354,12 +346,12 @@ fn write_background_outcomes(
 fn write_copies(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     use polylogue_model::{CopyMode, CopyObservation};
     let mut runs = HashMap::new();
-    for observation in &step.output.copies {
+    for observation in &step.rows.copies {
         let (run, expected) = match observation {
             CopyObservation::Source {
                 run,
@@ -447,13 +439,13 @@ pub(super) fn intrinsic_start(session: &Session) -> Option<Timestamp> {
 fn write_sessions(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let replacing = touched
         .replaced
         .contains_key(&(chain.input_pk, chain.chain));
-    for session in &step.output.sessions {
+    for session in &step.rows.sessions {
         let id = session.id.to_string();
         let stored: Option<String> = tx.scalar_optional(
             "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
@@ -513,7 +505,7 @@ fn write_sessions(
             // cost a build its length for every chain that states it.
             if stored.is_none()
                 && !tx.exists(
-                    "SELECT EXISTS(SELECT 1 FROM chain_session_end
+                    "SELECT EXISTS(SELECT 1 FROM message_parse
                      WHERE input_pk=?1 AND chain=?2 AND session_id=?3)",
                     params![chain.input_pk, chain.chain, id],
                 )?
@@ -528,9 +520,9 @@ fn write_sessions(
     Ok(())
 }
 
-/// Resolves a document body's text keys in local block order. Positions
+/// Resolves a body's text keys in local block order. Positions
 /// with no separate text need no entry.
-fn resolve_text_keys(
+pub(super) fn resolve_text_keys(
     tx: &Connection,
     texts: &[Option<[u8; 32]>],
     packed: &crate::text_rows::PreparedTexts,
@@ -580,11 +572,10 @@ pub(crate) fn insert_rows<T: rusqlite::ToSql>(
 
 /// Writes the hook fields a step's message states, replacing those its
 /// chain stated of it before.
-pub(super) fn write_hook_fields(
+pub(super) fn write_hook_fields<'a>(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
-    index: usize,
+    facts: impl Iterator<Item = &'a MessageFacts>,
     message: &str,
     replaces: bool,
 ) -> Result<()> {
@@ -604,25 +595,27 @@ pub(super) fn write_hook_fields(
         .execute(params![chain.input_pk, chain.chain, message, block.to_string(), serde_json::to_string(&field)?])?;
         Ok(())
     };
-    let attributes = &step.output.messages[index].attributes;
-    for stated_field in &attributes.hook_fields {
-        insert(
-            stated_field.block,
-            StatedHookField {
-                input: chain.input.into(),
-                chain: chain.chain,
-                start: stated_field.start,
-                end: stated_field.end,
-                pointer: stated_field.pointer.clone(),
-            },
-        )?;
-    }
-    for injection in &attributes.declared_injections {
-        // A forged observed member stays a declaration from another source
-        // even if an importer skipped its into_declared conversion.
-        let declared = injection.clone().into_declared();
-        for field in declared.declared {
-            insert(declared.block, field)?;
+    for fact in facts {
+        let attributes = &fact.attributes;
+        for stated_field in &attributes.hook_fields {
+            insert(
+                stated_field.block,
+                StatedHookField {
+                    input: chain.input.into(),
+                    chain: chain.chain,
+                    start: stated_field.start,
+                    end: stated_field.end,
+                    pointer: stated_field.pointer.clone(),
+                },
+            )?;
+        }
+        for injection in &attributes.declared_injections {
+            // A forged observed member stays a declaration from another source
+            // even if an importer skipped its into_declared conversion.
+            let declared = injection.clone().into_declared();
+            for field in declared.declared {
+                insert(declared.block, field)?;
+            }
         }
     }
     Ok(())
@@ -631,12 +624,12 @@ pub(super) fn write_hook_fields(
 fn write_documents(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    for (row, prepared) in step.output.documents.iter().zip(&step.prepared.documents) {
-        let id = row.document.id.to_string();
-        let time = row.document.source_time;
+    for (row, prepared) in &step.rows.documents {
+        let id = row.id.to_string();
+        let time = row.source_time;
         let stored: Option<(String, Vec<u8>, String, Vec<u8>)> = tx
             .prepare_cached(
                 "SELECT route,hash,text_keys,body FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
@@ -659,10 +652,7 @@ fn write_documents(
                 },
                 compose::DocumentClaim {
                     input: chain.input,
-                    source_order: row
-                        .document
-                        .source_sequence
-                        .or(row.document.source_revision),
+                    source_order: row.source_sequence.or(row.source_revision),
                     time,
                     route: chain.route,
                     hash: &prepared.hash,
@@ -672,7 +662,7 @@ fn write_documents(
                 continue;
             }
         }
-        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.prepared.texts)?;
+        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.rows.texts)?;
         if let Some((_, _, old, _)) = &stored
             && *old != text_keys
         {
@@ -706,10 +696,10 @@ fn write_documents(
 fn write_links(
     tx: &Connection,
     chain: &Chain<'_>,
-    step: &ParsePart,
+    step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    for link in &step.output.links {
+    for link in &step.rows.links {
         let statement = link_statement(link)?;
         let stored: Option<Vec<u8>> = tx.scalar_optional(
             "SELECT link_json FROM link_parse WHERE input_pk=?1 AND chain=?2 AND statement=?3",

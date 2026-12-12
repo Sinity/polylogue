@@ -1744,7 +1744,7 @@ fn replacing_an_export_scan_with_a_copy_restores_file_activity() {
         let mut replacement = Replacement::new().unwrap();
         let mut step = ParsePart::new(Output::default(), RecordCounts::default(), 0..100, true);
         step.parse_version = "synthetic=2".into();
-        replacement.part(step).unwrap();
+        replacement.push(step).unwrap();
         w.writer
             .replace_chain(input, stored.chain, 100, replacement)
             .unwrap();
@@ -1939,7 +1939,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
             batch.parse[0].output.sessions[0].kind = SessionKind::Compaction;
         }
         let mut parse = Replacement::new().unwrap();
-        parse.push(&mut batch.parse[0]).unwrap();
+        parse.push(batch.parse.remove(0)).unwrap();
         let (reply, ready) = std::sync::mpsc::sync_channel(1);
         w.writer
             .sender()

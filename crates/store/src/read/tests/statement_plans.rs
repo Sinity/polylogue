@@ -123,10 +123,8 @@ fn the_statements_of_one_shown_message_are_found_by_its_row() {
     ));
 }
 
-/// The writer's own reads of statements: a chain's, a session's, those
-/// under a step's stated IDs, and where a chain's messages of a session
-/// end. A step appended to a long session reads that end by its key, and
-/// nothing reads a chain's or a session's statements by walking a table.
+/// Lookups use the source order index in both directions. SQLite can
+/// sort the last component within a tied position.
 #[test]
 fn the_writer_finds_statements_by_chain_session_and_stated_id() {
     let archive = WriterArchive::new();
@@ -138,7 +136,12 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             .replace("json_each(?1)", "json_each('[1]')")
             .replace("?1", "1")
             .replace("?2", "1")
-            .replace("?3", "'s'");
+            .replace("?3", "'s'")
+            .replace("?4", "9")
+            .replace("?5", "0")
+            .replace("?6", "'m'")
+            .replace("?7", "NULL")
+            .replace("?8", "256");
         let plan = explain(&archive, &sql);
         assert!(
             !plan
@@ -147,14 +150,20 @@ fn the_writer_finds_statements_by_chain_session_and_stated_id() {
             "{sql}\n{plan:#?}"
         );
     }
-    let end = explain(
-        &archive,
-        "SELECT position FROM chain_session_end WHERE input_pk=1 AND chain=1 AND session_id='s'",
-    );
-    assert!(
-        end.iter()
-            .any(|step| step.starts_with("SEARCH chain_session_end ")
-                && step.contains("(input_pk=? AND chain=? AND session_id=?)")),
-        "{end:#?}"
-    );
+    for seek in ["<", ">="] {
+        let plan = explain(
+            &archive,
+            &format!(
+                "SELECT order_time FROM message_parse
+            WHERE input_pk=1 AND chain=1 AND session_id='s'
+            AND (position,record_position,message_id){seek}(9,0,'m')
+            ORDER BY position,record_position,message_id LIMIT 1"
+            ),
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("message_parse_session") && step.contains("position")),
+            "{plan:#?}"
+        );
+    }
 }

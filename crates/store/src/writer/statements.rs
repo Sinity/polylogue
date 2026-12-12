@@ -215,14 +215,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
         None,
         false,
     ),
-    statements(
-        "chain_session_end",
-        // Where a chain's messages of a session end.
-        Computed,
-        &[],
-        None,
-        true,
-    ),
     projection("session_link"),
     projection("document"),
     statements(

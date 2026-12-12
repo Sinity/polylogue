@@ -31,7 +31,6 @@ pub(crate) struct AppendWrite<'a> {
     pub inputs: &'a Connection,
     pub mode: AppendMode,
     pub changes: &'a ChangeSummary,
-    pub prices: &'a crate::archive::Prices,
 }
 
 /// Writes a parse step's rows into its chain's parse, recording what they
@@ -39,13 +38,10 @@ pub(crate) struct AppendWrite<'a> {
 pub(crate) fn write_append(
     tx: &Connection,
     b: &Batch,
-    p: &ParsePart,
+    p: &PreparedPart,
     w: AppendWrite<'_>,
     touched: &mut ChangedNames,
 ) -> Result<ChainState> {
-    p.counts.check()?;
-    // Also validates the stated hook fields against the prepared messages.
-    p.prepared.validate(&p.output)?;
     let chain = w.chain;
     validate_range(b, p)?;
     let Some(admitted) = crate::wire_shapes::admit(tx, &b.input.id, chain, b.length, p)? else {
@@ -118,7 +114,6 @@ pub(crate) fn write_append(
             chain,
             committed,
             changes: w.changes,
-            prices: w.prices,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
                 != matches!(next, ChainState::Parsed { .. }),
         },
@@ -177,28 +172,9 @@ pub(crate) fn write_append(
             super::capture::take_in_stated_activity(tx, w.inputs, &b.input.id)?;
         }
     }
-    let mut attachment_faults = std::collections::BTreeMap::new();
-    for failure in p
-        .output
-        .messages
-        .iter()
-        .flat_map(|row| &row.message.blocks)
-        .chain(
-            p.output
-                .documents
-                .iter()
-                .flat_map(|row| &row.document.blocks),
-        )
-        .flat_map(polylogue_model::Block::attachments)
-        .filter_map(|attachment| attachment.failure)
-    {
-        *attachment_faults
-            .entry(failure.describe().to_owned())
-            .or_default() += 1;
-    }
     let a = &p.counts;
     let groups = [
-        ("fault:attachment: ", &attachment_faults, 0),
+        ("fault:attachment: ", &p.rows.attachment_faults, 0),
         ("skipped:", &a.skipped, 1),
         ("unreadable:", &a.unreadable, 0),
         ("field:", &a.unread_fields, 0),
@@ -284,6 +260,7 @@ impl Pending {
         for (source, prior) in std::mem::take(&mut touched.replaced) {
             parses::finish_replacement(tx, source, prior, touched)?;
         }
+        super::session_rows::fold_order(tx, touched)?;
         super::session_rows::validate_sparse(tx, touched)?;
         crate::meta_set(tx, "parsing_position", touched.counter)
     }
@@ -305,8 +282,7 @@ impl Pending {
         foreground: &HashSet<i64>,
     ) -> Result<std::collections::BTreeSet<i64>> {
         let counter = self.names.counter;
-        work.sessions_composed_whole = self.names.whole.len() as u64;
-        let (composed, written) = super::session_rows::compose(
+        *work = super::session_rows::compose(
             &super::session_rows::Context {
                 tx,
                 counter,
@@ -315,8 +291,6 @@ impl Pending {
             },
             self.names,
         )?;
-        work.composed_messages = composed;
-        work.written_messages += written;
         finish_summaries(tx, &self.changes, counter)?;
         crate::summary::settle(
             tx,
@@ -339,7 +313,7 @@ pub(crate) fn finish_summaries(
     changes.finish_links(tx)
 }
 
-fn validate_range(batch: &Batch, step: &ParsePart) -> Result<()> {
+fn validate_range(batch: &Batch, step: &PreparedPart) -> Result<()> {
     if step.start > step.parsed_upto
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()
