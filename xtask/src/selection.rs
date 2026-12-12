@@ -150,6 +150,18 @@ pub(crate) struct Selection {
     /// Write nextest's JUnit report here, also when tests fail.
     #[arg(long, value_name = "PATH")]
     junit: Option<std::path::PathBuf>,
+    /// Limit parallel compilation without changing the package selection.
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    build_jobs: Option<String>,
+    /// Limit the tests nextest runs at once.
+    #[arg(
+        short = 'j',
+        long,
+        visible_alias = "jobs",
+        value_name = "N",
+        allow_negative_numbers = true
+    )]
+    test_threads: Option<String>,
     #[command(flatten)]
     targets: Targets,
     /// Cargo's spelling of the default: every package's tests.
@@ -304,6 +316,14 @@ impl Selection {
         arguments.extend(self.targets.arguments());
         if let Some(partition) = &self.partition {
             arguments.extend(["--partition".to_owned(), partition.clone()]);
+        }
+        for (flag, value) in [
+            ("--build-jobs", &self.build_jobs),
+            ("--test-threads", &self.test_threads),
+        ] {
+            if let Some(value) = value {
+                arguments.extend([flag.to_owned(), value.clone()]);
+            }
         }
         arguments.extend(rest);
         Ok(Some(arguments))
