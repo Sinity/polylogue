@@ -338,7 +338,6 @@ pub struct ReadPool {
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
     input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
-    activity_counts: snapshot_cache::SnapshotCache<status_totals::SessionTotalsAt>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
     /// The writer's file set, or none for reads that follow publication.
@@ -696,7 +695,6 @@ impl ReadPool {
             side_files: Default::default(),
             input_totals: Default::default(),
             session_counts: Default::default(),
-            activity_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
             #[cfg(any(test, feature = "fixture"))]

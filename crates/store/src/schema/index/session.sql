@@ -71,6 +71,67 @@ CREATE INDEX session_directory_recency ON session(last_active_at DESC, origin, i
 CREATE INDEX session_started_period ON session(started_until - started_at) WHERE started_until IS NOT NULL;
 CREATE INDEX session_last_active_period ON session(last_active_until - last_active_at) WHERE last_active_until IS NOT NULL;
 
+CREATE INDEX session_origin_activity ON session(origin, last_active_at) WHERE has_transcript = 1;
+CREATE INDEX session_live_root ON session(id)
+  WHERE json_extract(live_facts, '$.root') IS NOT NULL
+    AND json_extract(live_facts, '$.root_gone_at') IS NULL
+    AND json_extract(live_facts, '$.ended_at') IS NULL;
+
+-- Status counts include the summaries already present on stubs. Count all
+-- rows separately so removing the last stub also removes its origin.
+CREATE TABLE session_totals (
+  origin       TEXT PRIMARY KEY,
+  sessions     INTEGER NOT NULL CHECK (sessions >= 0),
+  transcripts  INTEGER NOT NULL CHECK (transcripts BETWEEN 0 AND sessions),
+  messages     INTEGER NOT NULL CHECK (messages >= 0),
+  tool_calls   INTEGER NOT NULL CHECK (tool_calls >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER session_totals_added AFTER INSERT ON session BEGIN
+  INSERT INTO session_totals VALUES
+    (NEW.origin, 1, NEW.has_transcript, coalesce(NEW.message_count,0), coalesce(NEW.tool_call_count,0))
+  ON CONFLICT(origin) DO UPDATE SET
+    sessions = sessions + 1,
+    transcripts = transcripts + excluded.transcripts,
+    messages = messages + excluded.messages,
+    tool_calls = tool_calls + excluded.tool_calls;
+END;
+
+CREATE TRIGGER session_totals_removed AFTER DELETE ON session BEGIN
+  UPDATE session_totals SET
+    sessions = sessions - 1,
+    transcripts = transcripts - OLD.has_transcript,
+    messages = messages - coalesce(OLD.message_count,0),
+    tool_calls = tool_calls - coalesce(OLD.tool_call_count,0)
+  WHERE origin = OLD.origin;
+  SELECT raise(ABORT, 'missing session totals') WHERE changes() <> 1;
+  DELETE FROM session_totals WHERE origin = OLD.origin AND sessions = 0;
+END;
+
+CREATE TRIGGER session_totals_changed
+AFTER UPDATE OF origin, has_transcript, message_count, tool_call_count ON session
+WHEN (OLD.origin, OLD.has_transcript, coalesce(OLD.message_count,0), coalesce(OLD.tool_call_count,0))
+  IS NOT (NEW.origin, NEW.has_transcript, coalesce(NEW.message_count,0), coalesce(NEW.tool_call_count,0))
+BEGIN
+  -- The common case updates just one origin, by the net change.
+  UPDATE session_totals SET
+    sessions = sessions - (OLD.origin <> NEW.origin),
+    transcripts = transcripts - OLD.has_transcript + (OLD.origin = NEW.origin) * NEW.has_transcript,
+    messages = messages - coalesce(OLD.message_count,0) + (OLD.origin = NEW.origin) * coalesce(NEW.message_count,0),
+    tool_calls = tool_calls - coalesce(OLD.tool_call_count,0) + (OLD.origin = NEW.origin) * coalesce(NEW.tool_call_count,0)
+  WHERE origin = OLD.origin;
+  SELECT raise(ABORT, 'missing session totals') WHERE changes() <> 1;
+  DELETE FROM session_totals WHERE OLD.origin <> NEW.origin AND origin = OLD.origin AND sessions = 0;
+  INSERT INTO session_totals
+    SELECT NEW.origin, 1, NEW.has_transcript, coalesce(NEW.message_count,0), coalesce(NEW.tool_call_count,0)
+    WHERE OLD.origin <> NEW.origin
+  ON CONFLICT(origin) DO UPDATE SET
+    sessions = sessions + 1,
+    transcripts = transcripts + excluded.transcripts,
+    messages = messages + excluded.messages,
+    tool_calls = tool_calls + excluded.tool_calls;
+END;
+
 -- One working directory a session recorded, kept equal to the session row
 -- by the triggers below so `cwd:` is a key range.
 CREATE TABLE session_directory (

@@ -263,30 +263,11 @@ impl crate::Reader<'_> {
     /// enters the window later does so through a new commit.
     pub fn running_candidates(&self, now: i64) -> Result<RunningCandidates> {
         let conn = self.conn()?;
-        let mut statement;
-        let mut rows = if let Some(roots) = self.status_roots()? {
-            statement = conn.prepare_cached(
-                "WITH candidate(id) AS (
-                     SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= ?1
-                     UNION ALL SELECT id FROM session INDEXED BY session_last_active
-                         WHERE last_active_at >= ?2 AND live_last_at IS NULL
-                     UNION ALL SELECT value FROM json_each(?3)
-                 ) SELECT s.id,s.live_facts,s.last_active_at,s.cwd
-                   FROM (SELECT DISTINCT id FROM candidate) c
-                   CROSS JOIN session s ON s.id=c.id",
-            )?;
-            statement.query(params![
-                now.saturating_sub(live::STALE_FOR_MS + live::LIVE_WINDOW_MS),
-                now.saturating_sub(live::LIVE_WINDOW_MS + 1),
-                serde_json::to_string(&roots)?,
-            ])?
-        } else {
-            statement = conn.prepare_cached(&format!(
-                "SELECT id, live_facts, last_active_at, cwd FROM session s WHERE {}",
-                crate::session_sql::live_candidates("s", "?1")
-            ))?;
-            statement.query([now])?
-        };
+        let mut statement = conn.prepare_cached(&crate::session_sql::LIVE_CANDIDATES)?;
+        let mut rows = statement.query([
+            now.saturating_sub(live::STALE_FOR_MS + live::LIVE_WINDOW_MS),
+            now.saturating_sub(live::LIVE_WINDOW_MS + 1),
+        ])?;
         let mut sessions = Vec::new();
         while let Some(row) = rows.next()? {
             let (session, facts, grew_at, cwd) =

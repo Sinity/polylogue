@@ -1,104 +1,18 @@
-//! Message and tool-call totals follow the session change feed.
-//! Hidden notes are read separately from the pinned snapshot.
+//! Session counts and authored visibility at the reader's pinned position.
 
 use super::Reader;
 use crate::{Result, StoreError};
-use rusqlite::Connection;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Counts(u64, u64, u64);
-
-/// A transcript's contribution to the per-origin count and newest activity.
-/// Sessions may have equal times, or no recorded time.
-struct Transcript {
-    origin: String,
-    active: Option<i64>,
-    pk: i64,
-}
-
-/// Every session's totals at the index commit number `index`.
-pub(super) struct SessionTotalsAt {
-    index: i64,
-    rows: HashMap<String, (Counts, Option<Transcript>)>,
-    by_origin: BTreeMap<String, BTreeSet<(Option<i64>, i64)>>,
-    all: Counts,
-    roots: BTreeSet<String>,
-}
-
-impl SessionTotalsAt {
-    fn replace(
-        &mut self,
-        id: String,
-        new: Counts,
-        running_root: bool,
-        transcript: Option<Transcript>,
-    ) {
-        if running_root {
-            self.roots.insert(id.clone());
-        } else {
-            self.roots.remove(&id);
-        }
-        let (old, previous) = self.rows.remove(&id).unwrap_or_default();
-        if let Some(previous) = previous
-            && let Some(sessions) = self.by_origin.get_mut(&previous.origin)
-        {
-            sessions.remove(&(previous.active, previous.pk));
-            if sessions.is_empty() {
-                self.by_origin.remove(&previous.origin);
-            }
-        }
-        self.all = Counts(
-            self.all.0 - old.0 + new.0,
-            self.all.1 - old.1 + new.1,
-            self.all.2 - old.2 + new.2,
-        );
-        if new != Counts::default() {
-            if let Some(row) = &transcript {
-                self.by_origin
-                    .entry(row.origin.clone())
-                    .or_default()
-                    .insert((row.active, row.pk));
-            }
-            self.rows.insert(id, (new, transcript));
-        }
-    }
-
-    fn origins(&self) -> Vec<OriginSessions> {
-        self.by_origin
-            .iter()
-            .map(|(origin, sessions)| OriginSessions {
-                origin: origin.clone(),
-                sessions: sessions.len() as u64,
-                newest_active: sessions
-                    .last()
-                    .and_then(|(at, _)| *at)
-                    .and_then(polylogue_model::Timestamp::from_unix_ms),
-            })
-            .collect()
-    }
-}
-
-fn recount(conn: &Connection) -> Result<Counts> {
-    Ok(conn
-        .prepare_cached("SELECT coalesce(sum(message_count),0),coalesce(sum(tool_call_count),0),coalesce(sum(has_transcript),0) FROM main.session")?
-        .query_row([], |row| Ok(Counts(row.get(0)?, row.get(1)?, row.get(2)?)))?)
-}
-
 impl Reader<'_> {
-    /// Open roots follow the same changed sessions as the totals. Either
-    /// the live worker or status may be first to observe a commit.
-    pub(crate) fn status_roots(&self) -> Result<Option<Vec<String>>> {
-        self.activity_at_position(|held| held.roots.iter().cloned().collect())
-    }
-
     pub(super) fn visible_activity_counts(&self) -> Result<(u64, u64, u64)> {
         let conn = self.conn()?;
-        let all = match self.activity_at_position(|held| held.all)? {
-            Some(counts) => counts,
-            None => recount(conn)?,
-        };
+        let (messages, tools, transcripts) = conn
+            .prepare_cached(
+                "SELECT coalesce(sum(messages),0), coalesce(sum(tool_calls),0), coalesce(sum(transcripts),0)
+                 FROM main.session_totals",
+            )?
+            .query_row([], |row| <(u64, u64, u64)>::try_from(row))?;
         static HIDDEN: LazyLock<String> = LazyLock::new(|| {
             let hidden = crate::query::fields::hidden_session_ids();
             format!(
@@ -117,114 +31,12 @@ impl Reader<'_> {
         };
         self.check()?;
         Ok((
-            difference(all.0, hidden.0)?,
-            difference(all.1, hidden.1)?,
-            all.2,
+            difference(messages, hidden.0)?,
+            difference(tools, hidden.1)?,
+            transcripts,
         ))
     }
-
-    /// Status restarts the reader between parts. Any part can be the first
-    /// at a new commit, so advance and take its answer under the same lock.
-    /// If a newer snapshot is already held, read from the pinned transaction.
-    fn activity_at_position<T>(&self, read: impl Fn(&SessionTotalsAt) -> T) -> Result<Option<T>> {
-        use std::ops::ControlFlow::{Break, Continue};
-
-        let position = self.read_position()?;
-        let conn = self.conn()?;
-        let scope = self.scope_token();
-        let cache = &self.pool.activity_counts;
-        let after = match cache.with(&scope, &position.index_instance, |held| match held {
-            Some(held) if held.index == position.index => Break(Some(read(held))),
-            Some(held) if held.index > position.index => Break(None),
-            _ => Continue(held.map(|held| held.index)),
-        }) {
-            Break(answer) => return Ok(answer),
-            Continue(after) => after,
-        };
-        let mut statement;
-        let mut rows = if let Some(after) = after {
-            static DELTA: LazyLock<String> = LazyLock::new(|| {
-                format!(
-                "WITH changed(id) AS (
-                  SELECT id FROM main.session INDEXED BY session_commit_number WHERE commit_number > ?1
-                  UNION ALL SELECT id FROM main.session INDEXED BY session_summary_commit_number WHERE summary_commit_number > ?1
-                  UNION ALL SELECT id FROM main.session INDEXED BY session_live_commit_number WHERE live_commit_number > ?1
-                  UNION ALL SELECT session_id FROM main.vanished_session INDEXED BY vanished_session_commit_number WHERE commit_number > ?1
-                ) SELECT c.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{},s.origin,s.last_active_at,s.pk
-                  FROM (SELECT DISTINCT id FROM changed) c LEFT JOIN main.session s ON s.id=c.id", crate::session_sql::live_root("s"),
-            )
-            });
-            statement = conn.prepare_cached(&DELTA)?;
-            statement.query([after])?
-        } else {
-            static ALL: LazyLock<String> = LazyLock::new(|| {
-                format!(
-                    "SELECT id,message_count,tool_call_count,has_transcript,{},s.origin,s.last_active_at,s.pk FROM main.session s",
-                    crate::session_sql::live_root("s"),
-                )
-            });
-            statement = conn.prepare_cached(&ALL)?;
-            statement.query([])?
-        };
-        let mut updates = Vec::new();
-        while let Some(row) = rows.next()? {
-            let counts = Counts(row.get(1)?, row.get(2)?, row.get(3)?);
-            let transcript = if counts.2 == 0 {
-                None
-            } else {
-                Some(Transcript {
-                    origin: row.get(5)?,
-                    active: row.get(6)?,
-                    pk: row.get(7)?,
-                })
-            };
-            updates.push((row.get(0)?, counts, row.get(4)?, transcript));
-        }
-        self.check()?;
-        if after.is_none() {
-            let mut candidate = SessionTotalsAt {
-                index: position.index,
-                rows: HashMap::with_capacity(updates.len()),
-                all: Counts::default(),
-                roots: BTreeSet::new(),
-                by_origin: BTreeMap::new(),
-            };
-            for (id, counts, root, transcript) in updates {
-                candidate.replace(id, counts, root, transcript);
-            }
-            self.check()?;
-            let answer = read(&candidate);
-            let index = position.index;
-            cache.store(scope, position.index_instance, candidate, |held| {
-                held.index >= index
-            });
-            return Ok(Some(answer));
-        }
-        let advanced = cache.with(&scope, &position.index_instance, |held| {
-            let current = held?;
-            if current.index == position.index {
-                return Some(Ok(read(current)));
-            }
-            if Some(current.index) != after {
-                // A concurrent reader advanced the cache. Its totals may name
-                // different rows than this pinned reader.
-                return None;
-            }
-            if let Err(error) = self.check() {
-                return Some(Err(error));
-            }
-            for (id, counts, root, transcript) in updates {
-                current.replace(id, counts, root, transcript);
-            }
-            current.index = position.index;
-            Some(Ok(read(current)))
-        });
-        advanced.transpose()
-    }
 }
-
-#[cfg(test)]
-mod tests;
 
 /// Side files of one origin and kind, and how many of them are linked to
 /// the session their path names (index table `side_file`).
@@ -295,18 +107,17 @@ impl Reader<'_> {
 
     /// Each origin's sessions with a transcript and its newest activity.
     pub fn origin_sessions(&self) -> Result<Vec<OriginSessions>> {
-        if let Some(origins) = self.activity_at_position(SessionTotalsAt::origins)? {
-            return Ok(origins);
-        }
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
-            "SELECT origin, count(*), max(last_active_at) FROM main.session
-             WHERE has_transcript <> 0 GROUP BY origin ORDER BY origin",
+            "SELECT t.origin, t.transcripts,
+                    (SELECT max(s.last_active_at) FROM main.session s INDEXED BY session_origin_activity
+                      WHERE s.origin = t.origin AND s.has_transcript = 1)
+               FROM main.session_totals t WHERE t.transcripts > 0 ORDER BY t.origin",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(OriginSessions {
                 origin: row.get(0)?,
-                sessions: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                sessions: row.get(1)?,
                 newest_active: row
                     .get::<_, Option<i64>>(2)?
                     .and_then(polylogue_model::Timestamp::from_unix_ms),
@@ -350,3 +161,6 @@ impl Reader<'_> {
         Ok(runs)
     }
 }
+
+#[cfg(test)]
+mod tests;

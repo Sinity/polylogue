@@ -300,6 +300,83 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
 }
 
 #[test]
+fn status_totals_subtract_overlapping_hides_once_until_the_last_withdrawal() {
+    use crate::fixture::writer::{bash, prose};
+    use polylogue_model::{Reference, RevisionReference, user::UserWrite};
+
+    let mut w = test_archive();
+    w.write("shown", prose("shown", 0, 1, "visible"));
+    w.write("other", bash("other", 0, 10, "true", true, ""));
+    w.writer.summarize().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let counts = |r: &crate::Reader<'_>| {
+        let s = r.status(&[]).unwrap();
+        (s.sessions, s.sessions_physical, s.messages, s.tool_calls)
+    };
+    let target = "session:claude-code:other";
+    let before = pool.reader().unwrap();
+    let index = before.read_position().unwrap().index;
+    assert_eq!(counts(&before), (2, 2, 3, 1));
+    let a = w.note("hidden", None, None, target);
+    // Two independent heads. A second local assertion would revise the first.
+    let b = w.restore_note("hidden", None, None, target);
+    let hidden = pool.reader().unwrap();
+    assert_eq!(counts(&hidden), (1, 1, 1, 0));
+    assert_eq!(hidden.origin_sessions().unwrap()[0].sessions, 2);
+    assert_eq!(counts(&before), (2, 2, 3, 1));
+    drop(before);
+    let withdraw = |id: String| {
+        w.user(UserWrite::WithdrawAnnotations {
+            targets: vec![Reference::Annotation(RevisionReference::exact(
+                id.clone(),
+                id,
+            ))],
+            reason: None,
+        })
+        .unwrap();
+        let r = pool.reader().unwrap();
+        assert_eq!(r.read_position().unwrap().index, index);
+        counts(&r)
+    };
+    assert_eq!(withdraw(a), (1, 1, 1, 0));
+    assert_eq!(withdraw(b), (2, 2, 3, 1));
+    assert_eq!(counts(&hidden), (1, 1, 1, 0));
+}
+
+#[test]
+fn status_totals_retraction_still_publishes_removed_sessions_in_the_feed() {
+    let w = test_archive();
+    let mut source = batch("source", Route::Live, 0, vec![], &["gone"]);
+    let stored = w
+        .store_reading(source.clone(), Some(&SOURCE_RECORD))
+        .unwrap();
+    w.writer.flush().unwrap();
+    w.writer.summarize().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let before = pool.reader().unwrap();
+    let position = before.read_position().unwrap();
+    assert_eq!(before.status(&[]).unwrap().sessions_physical, 1);
+    source.parse[0].output.sessions.clear();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(source.parse.remove(0)).unwrap();
+    w.writer
+        .replace_chain(source.input, stored.chain, source.length, replacement)
+        .unwrap();
+    let after = pool.reader().unwrap();
+    assert_eq!(after.status(&[]).unwrap().sessions_physical, 0);
+    assert!(after.origin_sessions().unwrap().is_empty());
+    let mut options =
+        crate::fixture::options::query_options("2026-01-01T00:00:00Z", "UTC", 0, &["claude-code"]);
+    options.fields = vec!["kind".into(), "ref".into()];
+    let feed = crate::query::compile(&format!("feed where after:{position}"), &options).unwrap();
+    let rows = after.query_rows(&feed).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"], "removed");
+    assert_eq!(rows[0]["ref"], "claude-code:gone");
+    assert_eq!(before.status(&[]).unwrap().sessions_physical, 1);
+}
+
+#[test]
 fn copied_prefix_enrichment_changes_visible_relations_and_the_cursor_version() {
     let w = test_archive();
     let mut original = batch("edge", Route::Live, 0, vec![], &["parent", "child"]);

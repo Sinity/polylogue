@@ -63,16 +63,20 @@ pub fn live_root(s: &str) -> String {
     )
 }
 
-/// Candidates include live roots regardless of the age of their last event.
-pub fn live_candidates(s: &str, now: &str) -> String {
-    use polylogue_model::live;
+/// Keep the two time ranges and the open roots independently seekable.
+/// A recently active open root occurs in both sets.
+pub static LIVE_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "({} OR {s}.live_last_at >= {now}-{} OR ({s}.live_last_at IS NULL AND {s}.last_active_at >= {now}-{}))",
-        live_root(s),
-        live::STALE_FOR_MS + live::LIVE_WINDOW_MS,
-        live::LIVE_WINDOW_MS + 1
+        "WITH candidate(id) AS (
+              SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= ?1
+              UNION SELECT id FROM session INDEXED BY session_last_active
+                  WHERE last_active_at >= ?2 AND live_last_at IS NULL
+              UNION SELECT id FROM session r INDEXED BY session_live_root WHERE {}
+          ) SELECT s.id, s.live_facts, s.last_active_at, s.cwd
+            FROM candidate c CROSS JOIN session s ON s.id = c.id ORDER BY c.id",
+        live_root("r")
     )
-}
+});
 
 pub fn unanswered_prompt(session_pk: &str) -> String {
     format!(
