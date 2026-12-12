@@ -454,6 +454,89 @@ pub(crate) fn query_object_on(conn: &Connection, key: &str) -> Result<Option<Que
 }
 
 impl Reader<'_> {
+    /// Visit the names that were supplied, without executing the question
+    /// again or decoding its request envelope, dependencies and presentation.
+    pub(crate) fn visit_recent_names(
+        &self,
+        since: i64,
+        mut visit: impl FnMut(i64, &polylogue_model::Reference) -> Result<()>,
+    ) -> Result<()> {
+        use polylogue_model::query_objects::{FixedReadPopulation, QueryExecutionOptions};
+        use serde::Deserialize;
+
+        // Project the begin record. A query's syntax is shared across runs,
+        // but each accepted population belongs to just one execution.
+        #[derive(Deserialize)]
+        struct Begin<'a> {
+            query_id: Option<QueryId>,
+            #[serde(borrow)]
+            binding: Binding<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Binding<'a> {
+            population: Option<FixedReadPopulation>,
+            #[serde(borrow)]
+            execution: Option<Execution<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct Execution<'a> {
+            query_options: QueryExecutionOptions,
+            #[serde(borrow)]
+            replay: Replay<'a>,
+        }
+        #[derive(Deserialize)]
+        struct Replay<'a> {
+            #[serde(borrow)]
+            bound_ast: &'a serde_json::value::RawValue,
+        }
+
+        // Check the cutoff in the covering index before fetching a body.
+        // Object reads address the stored request or run, not its contents.
+        let mut runs = self.conn()?.prepare(
+            "SELECT recent.started_at, r.begin_record
+             FROM queries.query_run recent INDEXED BY query_run_query
+             CROSS JOIN queries.query_run r ON r.id=recent.id
+             WHERE recent.started_at >= ?1 AND r.query_reference IS NULL
+             ORDER BY recent.query DESC, recent.started_at DESC",
+        )?;
+        let mut rows = runs.query([since])?;
+        let mut previous = None;
+        while let Some(row) = rows.next()? {
+            self.check()?;
+            let at = row.get(0)?;
+            let packed = row.get_ref(1)?.as_blob().map_err(StoreError::stored_data)?;
+            let bytes = crate::encoding::unpack_bytes(packed)?;
+            let begin: Begin<'_> = serde_json::from_slice(&bytes)?;
+            let references = match (
+                begin.query_id,
+                begin.binding.population,
+                begin.binding.execution,
+            ) {
+                (None, Some(population), None) => population.references,
+                (Some(query_id), None, Some(execution)) => {
+                    if let Some(references) = execution.query_options.references {
+                        references
+                    } else {
+                        if previous == Some(query_id) {
+                            continue;
+                        }
+                        previous = Some(query_id);
+                        let query = crate::encoding::read_json(
+                            execution.replay.bound_ast.get().as_bytes(),
+                        )?;
+                        polylogue_query::plan::named_references(query)
+                    }
+                }
+                _ => return Err(StoreError::stored_data("invalid query run binding")),
+            };
+            for reference in &references {
+                self.check()?;
+                visit(at, reference)?;
+            }
+        }
+        self.check()
+    }
+
     pub fn query_object(&self, key: &str) -> Result<Option<QueryObject>> {
         let found = query_object_on(self.conn()?, key)?;
         self.check()?;

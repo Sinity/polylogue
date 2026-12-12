@@ -92,7 +92,7 @@ fn map_spans(query: &mut Query, map: impl Fn(&mut Span)) {
             }
             Ok(())
         },
-        &mut |condition| {
+        &mut |condition, _| {
             map(&mut condition.span);
             Ok(())
         },

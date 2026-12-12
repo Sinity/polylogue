@@ -90,6 +90,123 @@ fn order_of(reads: &ReadPool, session: &SessionId) -> ResidentOrder {
 }
 
 #[test]
+fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() {
+    use crate::query_objects::tests::{run, sample_object};
+    use polylogue_model::{
+        Reference,
+        query_objects::{ExecutionPresentation, FixedReadPopulation, RunBinding},
+        read::{Format, ReadDelivery},
+    };
+
+    let mut fixture = WriterArchive::new();
+    let by_id = "claude-code:by-id";
+    let by_message = "claude-code:by-message";
+    let fixed = "claude-code:fixed";
+    let incidental = "claude-code:incidental";
+    for session in [by_id, by_message, fixed, incidental] {
+        write_messages(&mut fixture, session, 0, 2);
+    }
+    let reads = fixture.reads().unwrap();
+    let position = reads.reader().unwrap().read_position().unwrap();
+    let writer = fixture.writer.archive();
+    let question = sample_object("sessions where id:claude-code:by-id since:7d");
+    let words = sample_object(r#"sessions where title:"session:claude-code:incidental""#);
+    for (label, at, object) in [
+        ("first", 200, &question),
+        ("latest", 400, &question),
+        ("title", 600, &words),
+    ] {
+        let mut begin = run(object, label, at, position.clone());
+        begin
+            .binding
+            .original_mut()
+            .unwrap()
+            .query_options
+            .self_session = Some(SessionId::parse(incidental).unwrap());
+        writer
+            .begin_query_run(Some(object.clone()), begin, None)
+            .unwrap();
+    }
+    let mut accepted = run(&words, "accepted", 300, position.clone());
+    let inputs = accepted.binding.original_mut().unwrap();
+    inputs.presentation = ExecutionPresentation::Read {
+        options: Box::default(),
+        delivery: ReadDelivery::Page,
+        format: Format::Json,
+        page_budget: Some(Default::default()),
+    };
+    inputs.query_options.references = Some(vec![
+        Reference::parse("span:message:claude-code:by-message-m0#c=1-3").unwrap(),
+    ]);
+    writer
+        .begin_query_run(Some(words.clone()), accepted, None)
+        .unwrap();
+
+    let session = |id| Reference::Session(SessionId::parse(id).unwrap());
+    for (label, at, references) in [
+        ("outside", 99, vec![session(incidental)]),
+        (
+            "boundary",
+            100,
+            vec![session(fixed), session(by_id), session(fixed)],
+        ),
+    ] {
+        let mut begin = run(&words, label, at, position.clone());
+        begin.query_id = None;
+        begin.binding = RunBinding::FixedRead {
+            population: FixedReadPopulation {
+                identity: FixedReadPopulation::identity(&references).unwrap(),
+                references,
+            },
+        };
+        writer.begin_query_run(None, begin.clone(), None).unwrap();
+        assert_eq!(
+            reads
+                .reader()
+                .unwrap()
+                .query_run(&begin.id)
+                .unwrap()
+                .unwrap(),
+            begin
+        );
+    }
+
+    let order = reads.resident_order(700, 100, &limit()).unwrap();
+    assert_eq!(
+        order.named,
+        [by_id, by_message, fixed].map(|id| fixture.session_pk(id))
+    );
+    assert!(
+        reads
+            .resident_order(700, 401, &limit())
+            .unwrap()
+            .named
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_message_id_names_its_own_session_even_when_another_session_has_that_id() {
+    use crate::query_objects::tests::{run, sample_object};
+    let mut fixture = WriterArchive::new();
+    write_messages(&mut fixture, "claude-code:thread", 0, 2);
+    write_messages(&mut fixture, "claude-code:thread-m0", 0, 1);
+    let reads = fixture.reads().unwrap();
+    let position = reads.reader().unwrap().read_position().unwrap();
+    let object = sample_object(r#"sessions where exists messages(id:"claude-code:thread-m0")"#);
+    let begin = run(&object, "message", 300, position);
+    fixture
+        .writer
+        .archive()
+        .begin_query_run(Some(object), begin, None)
+        .unwrap();
+    assert_eq!(
+        reads.resident_order(700, 100, &limit()).unwrap().named,
+        [fixture.session_pk("claude-code:thread")]
+    );
+}
+
+#[test]
 fn held_lines_answer_every_window_as_the_table_does() {
     let (fixture, session) = archive_with(9);
     let reads = fixture.reads().unwrap();
