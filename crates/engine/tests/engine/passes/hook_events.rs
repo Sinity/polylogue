@@ -284,7 +284,7 @@ fn bundle_hook_fields_keep_sparse_ordinals_and_local_custody_across_replay() {
                 selection: SelectionProof::fixed(vec![reference.clone()]).unwrap(),
                 selector: reference.to_string(),
                 execution: None,
-                ran_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                ran_at: polylogue_model::Timestamp::from_unix_ms(1_767_225_600_000).unwrap(),
                 read_position: polylogue_model::ReadPosition::parse("synthetic-source:1:1:0:0")
                     .unwrap(),
                 missing: Vec::new(),

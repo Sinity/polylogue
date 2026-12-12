@@ -224,7 +224,7 @@ fn frame(id: &DocumentId) -> Frame {
                 identity: BlobHash::of(b"document"),
             },
             execution: None,
-            ran_at: polylogue_model::Timestamp::from_unix_ms(0),
+            ran_at: polylogue_model::Timestamp::from_unix_ms(0).unwrap(),
             read_position: polylogue_model::ReadPosition::new("test".into(), 1, 2, 3, 4).unwrap(),
             missing: vec![],
             incomplete: vec![],
@@ -419,15 +419,17 @@ fn document_views_without_a_document_form_refuse_unsupported_target() {
                 .unwrap()
                 .unwrap();
         assert_eq!(
-            item(&omitted),
-            ReadItem {
-                source: Source::record("document:claude-ai:doc"),
-                kind: ItemKind::Omission {
-                    count: ValueState::known(1),
-                    unit: "document".into(),
-                    why: reason,
-                    continue_call: None,
-                },
+            omitted,
+            ReadRecord::Presentation {
+                parts: vec![ReadPart::Item(ReadItem {
+                    source: Source::record("document:claude-ai:doc"),
+                    kind: ItemKind::Omission {
+                        count: ValueState::known(1),
+                        unit: "document".into(),
+                        why: reason,
+                        continue_call: None,
+                    },
+                })]
             }
         );
         output::document_omission("document:claude-ai:other", &options, true, &mut footer)

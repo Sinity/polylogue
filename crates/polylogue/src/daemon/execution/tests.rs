@@ -191,7 +191,12 @@ fn write_requests_do_not_enter_a_read_scope_even_with_an_expired_cancelled_limit
         crate::test_daemon::Call::new("embed", serde_json::json!({"yes":true})),
     ] {
         let policy = policy(&request);
-        assert_eq!(policy.bound, ReadTimeLimit::None, "{}", request.operation);
+        assert_eq!(
+            policy.bound,
+            ReadTimeLimit::None,
+            "{}",
+            request.request.operation
+        );
         let response = within_limit(&limit, false, false, "write", &|| None, || {
             assert!(ReadLimit::current().is_none());
             super::super::service::ok(serde_json::json!({"done": true}))

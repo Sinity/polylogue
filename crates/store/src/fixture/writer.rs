@@ -1007,8 +1007,8 @@ impl WriterArchive {
         self.store_steps(vec![step]).pop().expect("one stored step")
     }
 
-    /// Stores `steps` in order as one commit, as one capture group is; where
-    /// each is stored.
+    /// Store the group, then make its catch-up order visible to the next reader.
+    /// The original receipt alone promises custody but no index progress.
     pub fn store_steps(&self, steps: Vec<SourceStep<'_>>) -> Vec<crate::staging::StoredInput> {
         let group = steps
             .into_iter()
@@ -1055,10 +1055,15 @@ impl WriterArchive {
                 )
             })
             .collect();
-        self.writer
+        let admission = self
+            .writer
             .archive()
             .admit_group(group)
-            .expect("commit source bytes")
+            .expect("commit source bytes");
+        self.writer
+            .followed(admission.position, None)
+            .expect("publish the stored input order");
+        admission
             .outcome
             .into_iter()
             .map(|stored| stored.expect("store the step"))

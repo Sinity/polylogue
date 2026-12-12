@@ -2,7 +2,7 @@ use super::*;
 use crate::protocol::line::StepAnswer;
 use crate::test_answers::{listing, ok, read, step};
 use crate::test_daemon::{self, Call, TestDaemon};
-use polylogue_model::read::{SlotQueryEvaluation, SlotRow, SlotTable};
+use polylogue_model::read::{ReadPage, SlotQueryEvaluation, SlotRow, SlotTable};
 use serde_json::{Value, json};
 use std::path::Path;
 

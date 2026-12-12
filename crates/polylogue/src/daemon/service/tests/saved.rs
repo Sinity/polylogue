@@ -260,7 +260,7 @@ fn a_kept_read_continues_by_exact_address_after_a_saved_name_moves() {
         Some("kept-name"),
         "messages | sort by id",
     );
-    keep.arguments["all"] = json!(true);
+    keep.request.arguments["all"] = json!(true);
     let kept = report(keep.answer(&d.daemon)).saved_rows;
     let read = |selection: &str, budget| {
         Call::new(

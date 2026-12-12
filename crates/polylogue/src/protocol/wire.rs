@@ -94,7 +94,7 @@ pub fn revision() -> Option<&'static str> {
 /// The fingerprint of daemon operations, socket envelopes and native events.
 /// The socket schema test checks this value against the current declarations.
 pub const fn identity() -> &'static str {
-    "52da070771e83cd1"
+    "2b790e1bc94b0d99"
 }
 
 /// Reads one request line. The protocol is compared before the rest is

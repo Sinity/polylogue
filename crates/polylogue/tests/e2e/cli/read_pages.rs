@@ -181,7 +181,7 @@ fn printed_kept_read_resumes_the_same_ordinal_after_resave_and_restart() {
     original.extend(&second.items);
     if let Some(mut rest) = second.footer.next {
         rest.request.arguments["steps"][0]["budget"] = 4000.into();
-        original.push(&followed_page(&env, &rest));
+        original.extend(&followed_page(&env, &rest).document.items);
     }
     assert_eq!(read_text(&original.finish()), "second marker beta");
     let back = followed_page(&env, &second.footer.previous.unwrap());

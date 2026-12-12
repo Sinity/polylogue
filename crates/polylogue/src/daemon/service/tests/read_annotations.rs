@@ -1034,7 +1034,7 @@ fn historical_context_refuses_around_and_fresh_physical_message_options() {
         100000,
         View::Context,
     );
-    around.arguments["steps"][0]["around"] = json!(1);
+    around.request.arguments["steps"][0]["around"] = json!(1);
     let error = crate::test_answers::refusal(around.answer(&d.daemon));
     assert_eq!(error.code.as_deref(), Some("bad_request"));
     assert_eq!(
@@ -1047,7 +1047,7 @@ fn historical_context_refuses_around_and_fresh_physical_message_options() {
         100000,
         View::Context,
     );
-    physical.arguments["steps"][0]["physical"] = json!(true);
+    physical.request.arguments["steps"][0]["physical"] = json!(true);
     let error = crate::test_answers::refusal(physical.answer(&d.daemon));
     assert_eq!(error.code.as_deref(), Some("bad_request"));
     assert_eq!(

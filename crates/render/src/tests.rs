@@ -699,7 +699,7 @@ fn frame() -> pager::Frame {
                 identity: polylogue_model::BlobHash::of(b"selection"),
             },
             execution: None,
-            ran_at: polylogue_model::Timestamp::from_unix_ms(0),
+            ran_at: polylogue_model::Timestamp::from_unix_ms(0).unwrap(),
             read_position: polylogue_model::ReadPosition::new("test".into(), 1, 2, 3, 4).unwrap(),
             missing: vec![],
             incomplete: vec![],

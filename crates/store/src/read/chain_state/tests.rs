@@ -24,7 +24,7 @@ fn stored(bytes: &[u8]) -> Stored {
         "/synthetic/state.jsonl",
         Default::default(),
         0,
-        length,
+        length - 1, // step includes the trailing byte after its records
     );
     let mut raw = batch.clone();
     raw.parse.clear();
