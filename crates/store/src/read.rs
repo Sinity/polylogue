@@ -260,15 +260,6 @@ row! {
     }
 }
 
-/// Stored item kinds read by capture diagnostics. Writer invalidation uses
-/// the same predicate, including newly stored zero-count rows.
-macro_rules! capture_count_item {
-    () => {
-        "(item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*')"
-    };
-}
-pub(crate) use capture_count_item;
-
 row! {
     /// A count kept under a name.
     struct NamedCount {
@@ -276,11 +267,10 @@ row! {
         n: u64,
     }
     statements {
-        const CAPTURE = concat!(
-            "SELECT item AS name, sum(count) AS n FROM parse_unused WHERE ",
-            capture_count_item!(),
-            " GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item"
-        );
+        const FIELDS = "SELECT item AS name, count AS n FROM capture_total
+            WHERE is_field = 1 ORDER BY count DESC, item LIMIT 20";
+        const FAULTS = "SELECT item AS name, count AS n FROM capture_total
+            WHERE is_field = 0 ORDER BY count DESC, item";
     }
 }
 
@@ -310,9 +300,6 @@ pub struct ReadPool {
     max_readers: usize,
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
-    /// Capture counts change only when a chain is parsed: held with the
-    /// parsing position they were read at.
-    capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
     input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
@@ -488,13 +475,11 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     Ok((found.min(bound), found > bound))
 }
 
-/// The parse transaction that last changed stored rows read by capture diagnostics.
-pub(crate) const CAPTURE_COUNTS_POSITION: &str = "capture_counts_position";
 /// Changes in the transaction that inserts or reclassifies side files.
 pub(crate) const SIDE_FILES_POSITION: &str = "side_files_position";
 
 /// The capture counts as status shows them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CaptureCounts {
     top: Vec<(String, u64)>,
     fields: u64,
@@ -668,7 +653,6 @@ impl ReadPool {
             max_readers,
             cache_kib,
             counts: Mutex::default(),
-            capture_counts: Default::default(),
             side_files: Default::default(),
             input_totals: Default::default(),
             session_counts: Default::default(),
@@ -1807,30 +1791,25 @@ impl Reader<'_> {
         })
     }
 
-    /// Capture counts, read once for each change to their stored evidence.
-    fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
-        self.pool
-            .capture_counts
-            .at_position(self, CAPTURE_COUNTS_POSITION, || self.read_capture_counts())
-    }
-
-    fn read_capture_counts(&self) -> Result<Arc<CaptureCounts>> {
-        let mut counts = CaptureCounts::default();
+    fn read_capture_counts(&self) -> Result<CaptureCounts> {
+        let conn = self.conn()?;
+        // SQLite can count the whole tree without visiting each field.
+        // Subtract each non-field as we read it, before grouping reasons.
+        let mut fields: u64 = conn.scalar("SELECT count(*) FROM capture_total", [])?;
+        let top = conn
+            .all(&NamedCount::FIELDS, [])?
+            .into_iter()
+            .map(|row| (row.name, row.n))
+            .collect();
         let mut faults = BTreeMap::new();
-        let _ = self.conn()?.each(&NamedCount::CAPTURE, [], |row| {
+        let _ = conn.each(&NamedCount::FAULTS, [], |row| {
             use std::ops::ControlFlow::Continue;
 
+            fields -= 1;
             let Some((category, item)) = row.name.split_once(':') else {
                 return Ok(Continue(()));
             };
             let category = match category {
-                "field" => {
-                    counts.fields += 1;
-                    if counts.top.len() < 20 {
-                        counts.top.push((row.name, row.n));
-                    }
-                    return Ok(Continue(()));
-                }
                 "fault" => CaptureFaultCategory::FieldFault,
                 "unreadable" => CaptureFaultCategory::UnreadableRecord,
                 _ => return Ok(Continue(())),
@@ -1845,7 +1824,7 @@ impl Reader<'_> {
             }
             Ok(Continue(()))
         })?;
-        counts.faults = faults
+        let faults = faults
             .into_iter()
             .map(
                 |((category, kind), (count, most_common_reason))| CaptureFault {
@@ -1856,7 +1835,11 @@ impl Reader<'_> {
                 },
             )
             .collect();
-        Ok(Arc::new(counts))
+        Ok(CaptureCounts {
+            top,
+            fields,
+            faults,
+        })
     }
 
     /// Totals for `status`, with every chain shown as the model judges it
@@ -1868,7 +1851,7 @@ impl Reader<'_> {
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
         let (sessions, sessions_physical) = self.session_counts(transcripts)?;
-        let capture = self.capture_counts_at_position()?;
+        let capture = self.read_capture_counts()?;
         let inputs = self.input_totals()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
@@ -1885,9 +1868,9 @@ impl Reader<'_> {
             revisions: inputs.revisions,
             stored_bytes: inputs.stored_bytes,
             parse_states,
-            unused: capture.top.clone(),
+            unused: capture.top,
             unused_fields: capture.fields,
-            capture_faults: capture.faults.clone(),
+            capture_faults: capture.faults,
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
