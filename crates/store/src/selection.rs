@@ -187,6 +187,7 @@ enum Cells {
 
 #[derive(Debug, Clone)]
 pub struct SelectionRow {
+    pub hit: Option<Reference>,
     pub target: Option<ReadTarget>,
     pub values: Value,
     pub position: OrderPosition,
@@ -647,6 +648,7 @@ impl Reader<'_> {
             self.check().map_err(E::from)?;
             selection.scope.check().map_err(E::from)?;
             if visit(SelectionRow {
+                hit: None,
                 target: Some(target.clone()),
                 values: Value::Null,
                 identity: None,
@@ -727,7 +729,7 @@ impl Reader<'_> {
         selection.check_owner(self).map_err(E::from)?;
         // The enclosing selection context has validated the program once.
         let program = &selection.program;
-        let mut emit = |mut row: Value| {
+        let mut emit = |mut row: Value, hit| {
             selection.scope.check().map_err(E::from)?;
             let order = program
                 .order
@@ -752,6 +754,7 @@ impl Reader<'_> {
                 crate::query::execute::present(program, &mut row).map_err(E::from)?;
             }
             visit(SelectionRow {
+                hit,
                 target,
                 values: row,
                 identity,
@@ -763,13 +766,13 @@ impl Reader<'_> {
             })
         };
         if !matches!(cells, Cells::Capture) || !program.needs_enrichment() {
-            return self.visit_page(program, after, None, reverse, -1, emit);
+            return self.visit_page(program, after, None, reverse, -1, |row| emit(row, None));
         }
         let mut batch = Vec::new();
         let mut flush = |rows: &mut Vec<Value>| {
-            crate::query::execute::enrich(self, program, rows)?;
-            for row in rows.drain(..) {
-                if emit(row)?.is_break() {
+            let mut hits = crate::query::execute::enrich(self, program, rows)?;
+            for (index, row) in rows.drain(..).enumerate() {
+                if emit(row, hits.remove(&index))?.is_break() {
                     return Ok::<_, E>(ControlFlow::Break(()));
                 }
             }

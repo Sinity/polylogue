@@ -5,24 +5,24 @@ fn row_number_ranges_and_hits_resolve() {
         selection: "clock".into(),
         shown_at: 0,
         rows: vec![
-            Row {
+            Some(Row {
                 reference: "session:codex:first".into(),
                 hits: vec![
                     "message:codex:first#1".into(),
                     "message:codex:first#2".into(),
                 ],
                 title: None,
-            },
-            Row {
+            }),
+            Some(Row {
                 reference: "session:codex:second".into(),
                 hits: vec![],
                 title: None,
-            },
-            Row {
+            }),
+            Some(Row {
                 reference: "session:codex:third".into(),
                 hits: vec![],
                 title: None,
-            },
+            }),
         ],
     };
     assert_eq!(
@@ -97,11 +97,11 @@ fn failed_row_write_leaves_no_stale_listing() {
     let listing = |reference: &str| ShownRows {
         selection: "clock".into(),
         shown_at: 0,
-        rows: vec![Row {
+        rows: vec![Some(Row {
             reference: reference.into(),
             hits: vec![],
             title: Some("Back off on 429".into()),
-        }],
+        })],
     };
     replace_listing(&path, &listing("session:codex:older"), |path, bytes| {
         polylogue_engine::atomic_write::write_atomic(path, bytes, None)
@@ -122,10 +122,12 @@ fn failed_row_write_leaves_no_stale_listing() {
 
 #[test]
 fn at_completes_the_rows_of_the_last_list_with_their_titles() {
-    let row = |reference: &str, title: Option<&str>| Row {
-        reference: reference.into(),
-        hits: vec![],
-        title: title.map(str::to_owned),
+    let row = |reference: &str, title: Option<&str>| {
+        Some(Row {
+            reference: reference.into(),
+            hits: vec![],
+            title: title.map(str::to_owned),
+        })
     };
     let shown = ShownRows {
         selection: "repo:sinex since:7d".into(),
@@ -153,4 +155,42 @@ fn at_completes_the_rows_of_the_last_list_with_their_titles() {
         rows: vec![],
     };
     assert!(offered(&empty, "@").is_empty());
+}
+
+#[test]
+fn unaddressable_rows_keep_their_place_and_refuse_whole_ranges() {
+    let row = |hit: &str| {
+        Some(Row {
+            reference: "session:codex:a".into(),
+            hits: vec![hit.into()],
+            title: None,
+        })
+    };
+    let shown = ShownRows {
+        selection: "sessions".into(),
+        shown_at: 0,
+        rows: vec![
+            row("message:codex:first"),
+            None,
+            row("message:codex:second"),
+        ],
+    };
+    assert_eq!(
+        select("@3.1,1.1,3.1", &shown).unwrap(),
+        [
+            "message:codex:second",
+            "message:codex:first",
+            "message:codex:second"
+        ]
+    );
+    for word in ["@all", "@2", "@1-3", "@1,2", "@2.1"] {
+        assert!(select(word, &shown).is_err(), "{word}");
+    }
+    assert_eq!(
+        offered(&shown, "@")
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect::<Vec<_>>(),
+        ["@1", "@3"]
+    );
 }

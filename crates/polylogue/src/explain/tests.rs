@@ -230,7 +230,7 @@ fn help_capabilities_lists_unlisted_arguments() {
     };
     let rows = entry("command", "rows");
     assert_eq!(rows["tool"], "polylogue_read");
-    assert_eq!(rows["unlisted"], json!(["references", "return_selection"]));
+    assert_eq!(rows["unlisted"], json!(["references", "picked"]));
     assert!(rows["arguments"]["properties"]["steps"].is_object());
     assert!(rows["answer"].is_object());
     assert_eq!(

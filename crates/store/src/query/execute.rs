@@ -960,13 +960,21 @@ impl Program {
 }
 
 /// Attach the evidence of this page while its raw hit and parent keys exist.
-pub fn enrich(reader: &Reader<'_>, program: &Program, rows: &mut [Value]) -> crate::Result<()> {
-    if program.needs_enrichment() {
-        snippets(reader, program, rows)?;
-        attach(reader, program, rows)?;
+pub fn enrich(
+    reader: &Reader<'_>,
+    program: &Program,
+    rows: &mut [Value],
+) -> crate::Result<PageHits> {
+    if !program.needs_enrichment() {
+        return Ok(PageHits::new());
     }
-    Ok(())
+    let hits = snippets(reader, program, rows)?;
+    attach(reader, program, rows)?;
+    Ok(hits)
 }
+
+/// Native evidence by page index, independent of projected column names.
+pub type PageHits = std::collections::BTreeMap<usize, polylogue_model::Reference>;
 
 /// One snippet per row when the query has positive text terms, ranked or
 /// not (an `OR` of words selects without ranking).
@@ -974,7 +982,8 @@ pub fn snippets(
     reader: &Reader<'_>,
     program: &Program,
     rows: &mut [Value],
-) -> Result<(), StoreError> {
+) -> Result<PageHits, StoreError> {
+    let mut hits = PageHits::new();
     let queries = [SnippetIndex::Prose, SnippetIndex::Output]
         .into_iter()
         .filter(|&index| {
@@ -989,12 +998,12 @@ pub fn snippets(
         })
         .collect::<Vec<_>>();
     if queries.is_empty() {
-        return Ok(());
+        return Ok(hits);
     }
     let scope: fn(i64) -> HitScope = match program.unit {
         polylogue_query::ast::Unit::Sessions => HitScope::Session,
         polylogue_query::ast::Unit::Messages => HitScope::Message,
-        _ => return Ok(()),
+        _ => return Ok(hits),
     };
     let reuse = match &program.statements {
         super::compile::Statements::Keyed(keyed) => keyed.search.as_ref().is_some_and(|search| {
@@ -1002,6 +1011,12 @@ pub fn snippets(
                 && queries[0].fts().as_deref() == Some(search.expression.as_str())
         }),
         _ => false,
+    };
+    let mut supply = |row: &mut Value, index: usize, snippet: crate::search::Snippet| {
+        if let Ok(message) = polylogue_model::MessageId::parse(&snippet.message) {
+            hits.insert(index, polylogue_model::Reference::Message(message));
+        }
+        row["snippet"] = serde_json::to_value(snippet).unwrap_or(Value::Null);
     };
     let mut supplied = vec![false; rows.len()];
     if reuse {
@@ -1015,7 +1030,7 @@ pub fn snippets(
             .zip(reader.snippets_from_blocks(&queries[0], &blocks)?)
         {
             if let Some(snippet) = snippet {
-                rows[index]["snippet"] = serde_json::to_value(snippet).unwrap_or(Value::Null);
+                supply(&mut rows[index], index, snippet);
                 supplied[index] = true;
             }
         }
@@ -1033,10 +1048,10 @@ pub fn snippets(
         .unzip();
     for (index, snippet) in indices.into_iter().zip(reader.snippets(&queries, &scopes)?) {
         if let Some(snippet) = snippet {
-            rows[index]["snippet"] = serde_json::to_value(snippet).unwrap_or(Value::Null);
+            supply(&mut rows[index], index, snippet);
         }
     }
-    Ok(())
+    Ok(hits)
 }
 
 /// Each attachment's child rows, read for the whole page in one statement

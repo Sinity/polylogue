@@ -69,27 +69,14 @@ fn page_of(answer: &command_surface::Answer<serde_json::Value>) -> Result<ReadPa
 pub(crate) fn line_page(
     client: &crate::config::Client,
     page: &ReadPage,
-    display: (Arc<Connection>, usize),
+    state: &mut super::run_line::OutputState,
+    index: usize,
     last_step: bool,
     destination: Option<&super::line::Destination>,
     step_format: Option<&str>,
 ) -> Result<(), command_surface::Failure> {
     use super::line::Destination;
-    use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome, StepReport, StepsAnswer};
-    let line = LineAnswer::Steps(StepsAnswer {
-        resolved: None,
-        steps: vec![StepReport {
-            verb: "read".into(),
-            request_id: None,
-            outcome: StepOutcome::Done {
-                reply: StepAnswer::Read(Box::new(page.clone())),
-                undo: vec![],
-            },
-        }],
-    });
-    let answer = command_surface::Answer::ok(
-        serde_json::to_value(line).expect("a typed reading serializes"),
-    );
+    let display = (state.connection.clone(), index);
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let format = step_format
         .map(polylogue_render::Format::parse)
@@ -104,30 +91,30 @@ pub(crate) fn line_page(
                 "file destination requires a streamed reading",
             ));
         }
-        Some(Destination::Pager) => through_pager(&daemon, client, answer, format, display),
+        Some(Destination::Pager) => through_pager(&daemon, client, page, format, display, state),
         None if last_step && client.output.stdout_terminal => {
-            through_pager(&daemon, client, answer, format, display)
+            through_pager(&daemon, client, page, format, display, state)
         }
         _ => {
             let terminal = client.output.stdout_terminal
                 && matches!(destination, None | Some(Destination::Stdout));
             one_page(
                 client,
-                answer,
+                page,
                 format,
                 step_format.is_none(),
                 terminal.then_some(display),
             )
         }
     };
-    result.map(|_| ()).map_err(|error| {
-        crate::protocol::failure(
-            polylogue_model::Code::ReadOutput,
-            match error {
-                OutputError::Text(text) => text,
-                OutputError::Answer(answer) => serde_json::to_string(&answer).unwrap_or_default(),
-            },
-        )
+    result.map_err(|error| match error {
+        OutputError::Text(text) => {
+            crate::protocol::failure(polylogue_model::Code::ReadOutput, text)
+        }
+        OutputError::Answer(answer) => answer
+            .failure()
+            .cloned()
+            .unwrap_or_else(|| crate::protocol::protocol_mismatch("rows", "missing reading")),
     })
 }
 pub(crate) fn line_stream(
@@ -191,27 +178,78 @@ pub(crate) fn line_stream(
         }
     }
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let connection = state.connection.clone();
-    let result = write_read_stream(client, delivery, state, &mut io::stdout(), |callback| {
-        crate::client::Exchange {
-            connection: Some(&connection),
-            ..crate::client::Exchange::new(&call)
+    // Reconnect at most once, using the exact admitted request. The daemon
+    // journal owns the resolution and every completed effect. Suppress only
+    // reports already delivered, and never splice two candidate transfers.
+    let mut retry = state.spool.is_some()
+        && serde_json::from_value::<crate::protocol::line::Rows>(call.arguments.clone())
+            .is_ok_and(|rows| rows.access() > crate::commands::ToolAccess::Read);
+    let result = loop {
+        let connection = state.connection.clone();
+        let mut delivered = state.offset;
+        let result = write_read_stream(client, delivery, state, &mut io::stdout(), |callback| {
+            crate::client::Exchange {
+                connection: Some(&connection),
+                ..crate::client::Exchange::new(&call)
+            }
+            .stream(&daemon, |frame| {
+                if delivered > 0 {
+                    if frame.event != "steps" {
+                        if matches!(
+                            frame.event.as_str(),
+                            "begin" | "record" | "blob" | "complete"
+                        ) {
+                            return Ok(false);
+                        }
+                        return Err(invalid("missing replayed step receipts"));
+                    }
+                    let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
+                    let crate::protocol::line::LineAnswer::Steps(batch) =
+                        super::run_line::decoded(&answer)
+                            .map_err(|error| invalid(error.message))?
+                    else {
+                        return Err(invalid("invalid replayed step receipts"));
+                    };
+                    delivered = delivered
+                        .checked_sub(batch.steps.len())
+                        .ok_or_else(|| invalid("unexpected replayed step count"))?;
+                    return Ok(false);
+                }
+                callback(frame)
+            })
+        });
+        if retry
+            && state.local_exit.is_none()
+            && matches!(&result, Err(OutputError::Answer(answer))
+            if answer.failure().and_then(|error| error.code.as_deref()) == Some(polylogue_model::Code::NotRunning.as_str()))
+        {
+            retry = false;
+            state.connection = Arc::default();
+            state.spool =
+                match super::picker::Spool::new(&client.paths.runtime_dir(&client.archive)) {
+                    Ok(spool) => Some(spool),
+                    Err(error) => break Err(OutputError::Text(error.to_string())),
+                };
+            continue;
         }
-        .stream(&daemon, callback)
-    });
+        break result;
+    };
     match result {
         Ok(code) => code,
-        Err(error) => output_failure(error, client, delivery.json),
+        Err(error) => {
+            let code = output_failure(error, client, delivery.json);
+            state.local_exit.get_or_insert(code);
+            code
+        }
     }
 }
 
 /// One page as `format`, the first line bold on a colour terminal.
 fn encode_page(
     client: &crate::config::Client,
-    answer: &command_surface::Answer<serde_json::Value>,
+    page: &ReadPage,
     format: polylogue_render::Format,
 ) -> Result<(Vec<u8>, Option<ReadyCall>), OutputError> {
-    let page = page_of(answer)?;
     let mut encoded = Vec::new();
     polylogue_render::encode_document(
         &page.document,
@@ -228,7 +266,7 @@ fn encode_page(
         encoded = polylogue_render::terminal::bold_first_line(&text, client.output.stdout_color())
             .into_bytes();
     }
-    Ok((encoded, page.document.footer.next))
+    Ok((encoded, page.document.footer.next.clone()))
 }
 
 /// Notes and degraded parts of an answer, on standard error.
@@ -248,12 +286,12 @@ fn page_notes(client: &crate::config::Client, answer: &command_surface::Answer<s
 /// JSON for an absent format, the format its cursor was sealed with).
 fn one_page(
     client: &crate::config::Client,
-    answer: command_surface::Answer<serde_json::Value>,
+    page: &ReadPage,
     format: polylogue_render::Format,
     format_unnamed: bool,
     display: Option<(Arc<Connection>, usize)>,
-) -> Result<u8, OutputError> {
-    let (encoded, mut next) = encode_page(client, &answer, format)?;
+) -> Result<(), OutputError> {
+    let (encoded, mut next) = encode_page(client, page, format)?;
     if format_unnamed
         && let Some(next) = next.as_mut()
         && let Some(steps) = next.request.arguments["steps"].as_array_mut()
@@ -274,7 +312,6 @@ fn one_page(
     if let Some((connection, index)) = display {
         connection.displayed(Displayed::Step(index));
     }
-    page_notes(client, &answer);
     if let Some(next) = next {
         eprintln!(
             "continue: {}",
@@ -285,7 +322,7 @@ fn one_page(
             )
         );
     }
-    Ok(answer.exit_code())
+    Ok(())
 }
 
 /// On a terminal: every page of the reading, following each page's `next`,
@@ -294,11 +331,11 @@ fn one_page(
 fn through_pager(
     daemon: &crate::client::Address,
     client: &crate::config::Client,
-    mut answer: command_surface::Answer<serde_json::Value>,
+    first: &ReadPage,
     format: polylogue_render::Format,
     (mut connection, mut index): (Arc<Connection>, usize),
-) -> Result<u8, OutputError> {
-    let first = page_of(&answer)?;
+    state: &mut super::run_line::OutputState,
+) -> Result<(), OutputError> {
     let (mut pager, out) = start_pager(client).map_err(|e| e.to_string())?;
     let mut input = BoldFirstLine {
         out,
@@ -308,11 +345,9 @@ fn through_pager(
             FirstLineBold::Done
         },
     };
-    let mut code = answer.exit_code();
     let shown = (|| -> Result<bool, OutputError> {
         // A pager closed before the end has shown what its reader wanted.
         let closed = |error: &io::Error| error.kind() == io::ErrorKind::BrokenPipe;
-        page_notes(client, &answer);
         let mut encoder = match polylogue_render::Encoder::new(
             &first.document.header,
             format,
@@ -327,6 +362,7 @@ fn through_pager(
             Err(error) => return Err(error.to_string().into()),
         };
         let mut page = first;
+        let mut continued;
         loop {
             for item in &page.document.items {
                 match encoder.push(item) {
@@ -347,12 +383,13 @@ fn through_pager(
             connection.displayed(Displayed::Step(index));
             index = 0;
             connection = Arc::default();
-            answer = connection
+            let answer = connection
                 .call(daemon, &next.request)
                 .map_err(|e| e.to_string())?;
-            code = code.max(answer.exit_code());
+            state.accept(&answer);
             page_notes(client, &answer);
-            page = page_of(&answer)?;
+            continued = page_of(&answer)?;
+            page = &continued;
         }
     })();
     drop(input);
@@ -364,7 +401,7 @@ fn through_pager(
     if finished {
         connection.displayed(Displayed::Step(index));
     }
-    Ok(code)
+    Ok(())
 }
 
 /// Starts the configured pager (`$PAGER`, default `less -FRX`) with its
@@ -372,7 +409,13 @@ fn through_pager(
 pub(crate) fn start_pager(
     client: &crate::config::Client,
 ) -> io::Result<(std::process::Child, std::process::ChildStdin)> {
-    let mut pager = std::process::Command::new("sh")
+    let mut command = std::process::Command::new("sh");
+    if !client.output.stdout_terminal && std::io::IsTerminal::is_terminal(&io::stderr()) {
+        // An interactive picker's standard output may be a shell capture.
+        use std::os::fd::AsFd as _;
+        command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
+    }
+    let mut pager = command
         .arg("-c")
         .arg(&client.pager)
         .stdin(std::process::Stdio::piped())
@@ -477,6 +520,14 @@ fn write_read_stream(
                 .steps
                 .get(state.offset)
                 .is_some_and(|step| step["follow"] == true);
+        if frame.event == "candidate" {
+            state
+                .spool
+                .as_mut()
+                .ok_or_else(|| invalid("unexpected picker transfer"))?
+                .append(&frame.data)?;
+            return Ok(false);
+        }
         if frame.event == "steps" {
             let answer = serde_json::from_str(&frame.data).map_err(invalid)?;
             reports(client, delivery, state, json_output, &answer, "steps")?;
@@ -695,6 +746,12 @@ fn write_read_stream(
     };
     let result = match run(&mut on_frame) {
         Ok(Some(mut answer)) => {
+            if state.spool.is_some()
+                && answer.failure().and_then(|error| error.code.as_deref())
+                    == Some(polylogue_model::Code::NotRunning.as_str())
+            {
+                return Err(OutputError::Answer(Box::new(answer)));
+            }
             if let Some(pending) = sink.as_mut() {
                 if answer.is_error() {
                     if let Sink::Directory(bundle) = pending {
@@ -761,6 +818,19 @@ fn write_read_stream(
             }
             OutputError::Answer(Box::new(answer))
         }
+        Err(error)
+            if state.spool.is_some()
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+        {
+            OutputError::Answer(Box::new(command_surface::Answer::error(
+                crate::protocol::failure(polylogue_model::Code::NotRunning, error.to_string()),
+            )))
+        }
         Err(error) => OutputError::Text(match sink.as_mut() {
             Some(Sink::Directory(bundle)) => bundle.error(error.to_string()).to_string(),
             _ => error.to_string(),
@@ -806,6 +876,12 @@ fn reports(
     let LineAnswer::Steps(steps) = &line else {
         return Err(invalid("expected step reports"));
     };
+    if event == crate::protocol::stream::ANSWER_EVENT
+        && !answer.is_error()
+        && let Some(spool) = state.spool.as_mut()
+    {
+        spool.confirm(steps.resolved.as_ref().map(|summary| summary.count))?;
+    }
     if delivery.json {
         state.accept(answer);
         if client.output.stdout_terminal {

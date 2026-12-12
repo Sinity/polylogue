@@ -56,14 +56,15 @@ fn offered(shown: &ShownRows, prefix: &str) -> Vec<(String, String)> {
         .rows
         .iter()
         .enumerate()
-        .map(|(index, row)| {
-            (
+        .filter_map(|(index, row)| {
+            let row = row.as_ref()?;
+            Some((
                 format!("@{}", index + 1),
                 row.title.clone().unwrap_or_else(|| row.reference.clone()),
-            )
+            ))
         })
         .collect();
-    if !shown.rows.is_empty() {
+    if !shown.rows.is_empty() && shown.rows.iter().all(Option::is_some) {
         candidates.push(("@all".into(), format!("every row of '{}'", shown.selection)));
     }
     candidates.retain(|(value, _)| value.starts_with(prefix));
@@ -73,7 +74,7 @@ fn offered(shown: &ShownRows, prefix: &str) -> Vec<(String, String)> {
 pub(crate) struct ShownRows {
     pub selection: String,
     pub shown_at: i64,
-    pub rows: Vec<Row>,
+    pub rows: Vec<Option<Row>>,
 }
 /// Row selections are rewritten only in the selection position.
 pub(crate) fn is_selection(word: &str) -> bool {
@@ -92,7 +93,17 @@ pub(crate) fn select(word: &str, shown: &ShownRows) -> Result<Vec<String>, Strin
         if shown.rows.is_empty() {
             return Err("@all: the last list has 0 rows".into());
         }
-        return Ok(shown.rows.iter().map(|row| row.reference.clone()).collect());
+        return shown
+            .rows
+            .iter()
+            .map(|row| {
+                row.as_ref()
+                    .map(|row| row.reference.clone())
+                    .ok_or_else(|| {
+                        "@all: the list contains a row without a native reference".to_owned()
+                    })
+            })
+            .collect();
     }
     let row = |number: &str| -> Result<&Row, String> {
         if number == "0" {
@@ -103,7 +114,9 @@ pub(crate) fn select(word: &str, shown: &ShownRows) -> Result<Vec<String>, Strin
             .ok()
             .and_then(|n| n.checked_sub(1))
             .and_then(|n| shown.rows.get(n))
-            .ok_or_else(|| format!("@{number}: the last list has {} rows", shown.rows.len()))
+            .ok_or_else(|| format!("@{number}: the last list has {} rows", shown.rows.len()))?
+            .as_ref()
+            .ok_or_else(|| format!("@{number}: this row has no native reference"))
     };
     let mut references = Vec::new();
     for part in word
@@ -138,22 +151,22 @@ pub(crate) fn select(word: &str, shown: &ShownRows) -> Result<Vec<String>, Strin
                     shown.rows.len()
                 ));
             }
-            references.extend(
-                shown.rows[first - 1..last]
-                    .iter()
-                    .map(|row| row.reference.clone()),
-            );
+            for number in first..=last {
+                references.push(row(&number.to_string())?.reference.clone());
+            }
         } else {
             references.push(row(part)?.reference.clone());
         }
     }
     Ok(references)
 }
-pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown: &ShownRows) {
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return;
+pub(crate) fn invalidate(paths: &crate::config::Paths, root: &Path) {
+    if let Some(path) = rows_file(paths, root) {
+        let _ = fs::remove_file(path);
     }
+}
+
+pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown: &ShownRows) {
     let Some(path) = rows_file(paths, root) else {
         return;
     };

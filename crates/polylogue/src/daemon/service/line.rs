@@ -9,7 +9,7 @@ use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy, ReadTimeLimit};
 use crate::daemon::verbs::{self, LineSubject, RowRule, Selection, StepDone, refused_pick};
 use crate::protocol::line::{
-    LineAnswer, LineExplanation, ResolvedRows, Rows, SelectionForm, Step, StepAnswer,
+    Candidate, LineAnswer, LineExplanation, ResolvedRows, Rows, SelectionForm, Step, StepAnswer,
     StepExplanation, StepOutcome, StepReport, StepsAnswer,
 };
 use command_surface::{Answer, Envelope, Outcome, TextStyle};
@@ -31,7 +31,7 @@ impl Operation for Line {
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::line;
     /// Each read pages instead of streaming or following.
     fn without_stream(rows: &Rows) -> Option<Rows> {
-        if !streams(rows) {
+        if !streams(rows) || picking(rows) {
             return None;
         }
         let mut paged = rows.clone();
@@ -51,7 +51,7 @@ impl Operation for Line {
             changes_archive: rows.access() > ToolAccess::Read,
             // A waiting listing is bounded by its wait, like a stream by
             // its caller: the default read deadline would end it early.
-            bound: if streams(rows) || rows.wait.is_some() {
+            bound: if streams_read(rows) || rows.wait.is_some() {
                 ReadTimeLimit::CallerOnly
             } else {
                 ReadTimeLimit::Whole
@@ -116,7 +116,25 @@ impl Operation for Line {
             let given = expand_sessions(given, exact_send, call)?;
             return explain(&rows, given, saved, call);
         }
+        if picking(&rows) && call.caller.channel() != Channel::Cli {
+            return Err(refused_pick());
+        }
         check(&rows, &given)?;
+        if picking(&rows) {
+            match (&given, rows.steps.as_slice()) {
+                (LineSubject::None, [Step::Resume(step), Step::Pick(_)]) => {
+                    let mut output = call.events();
+                    let count = verbs::resume::candidates(step, call, |candidate| {
+                        emit(&mut output, candidate)
+                    })?;
+                    return Ok(gathered(count));
+                }
+                (LineSubject::Query(text), [Step::Pick(_)]) => {
+                    return gather(&rows, text, call);
+                }
+                _ => {}
+            }
+        }
         if rows.steps.is_empty() {
             let given = expand_sessions(given, exact_send, call)?;
             return listing(rows, given, call);
@@ -142,8 +160,13 @@ impl Operation for Line {
         if streams(&rows) {
             let context = call.context()?;
             let mut events = call.events();
+            let pick = picking(&rows);
+            let mut steps = rows.steps;
+            if pick {
+                steps.pop();
+            }
             let mut answer = execute_steps(
-                rows.steps,
+                steps,
                 &selection,
                 call,
                 limit.as_ref(),
@@ -153,8 +176,17 @@ impl Operation for Line {
                     progress: call.progress,
                 }),
             )?;
-            if rows.return_selection {
-                attach_population(&mut answer, &selection, call);
+            if pick
+                && let Outcome::Ok(steps)
+                | Outcome::Empty(steps)
+                | Outcome::Degraded { value: steps, .. } = &mut answer.outcome
+            {
+                let reader = call.reader()?;
+                steps.resolved = summary(&selection);
+
+                crate::daemon::query::picked_rows(&reader, &context, &selection, |candidate| {
+                    emit(&mut events, candidate)
+                })?;
             }
             return Ok(answer.map(LineAnswer::Steps));
         }
@@ -189,19 +221,13 @@ impl Operation for Line {
                 steps,
             })));
         }
-        let mut answer = execute_steps(rows.steps, &selection, call, limit.as_ref(), None)?;
-        if rows.return_selection {
-            attach_population(&mut answer, &selection, call);
-        }
+        let answer = execute_steps(rows.steps, &selection, call, limit.as_ref(), None)?;
         Ok(answer.map(LineAnswer::Steps))
     }
 }
 
 fn standalone_brief(rows: &Rows) -> bool {
-    !rows.explain
-        && !rows.dry_run
-        && !rows.return_selection
-        && matches!(rows.steps.as_slice(), [Step::Brief(_)])
+    !rows.explain && !rows.dry_run && matches!(rows.steps.as_slice(), [Step::Brief(_)])
 }
 
 fn expand_sessions(
@@ -260,8 +286,64 @@ fn expand_named(
     })
 }
 
+fn picking(rows: &Rows) -> bool {
+    !rows.dry_run && !rows.explain && matches!(rows.steps.last(), Some(Step::Pick(_)))
+}
+
+fn emit(output: &mut dyn Write, candidate: Candidate) -> Result<(), Failure> {
+    crate::protocol::stream::event(output, "candidate", &candidate).map_err(Failure::io)
+}
+
+fn gathered(count: usize) -> Answer<LineAnswer> {
+    Answer::ok(LineAnswer::Steps(StepsAnswer {
+        resolved: Some(ResolvedRows {
+            query: None,
+            count: count as u64,
+            named: false,
+            first: Vec::new(),
+        }),
+        steps: vec![],
+    }))
+}
+
+/// A nonblank filter needs the entire population in one reader scope.
+/// It never follows the cursors of an ordinary live listing.
+fn gather(rows: &Rows, text: &str, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
+    use crate::daemon::query::{QueryRequest, SelectionUse, accept_selection, with_ranking};
+    crate::daemon::query::prefetch_ranking(call, text);
+    let reader = call.reader()?;
+    let daemon = call.daemon;
+    let mut output = call.events();
+    with_ranking(
+        &reader,
+        &daemon.warm,
+        &daemon.config,
+        call.invocation.allows_model_calls(),
+        |identity, near| {
+            let mut ask = QueryRequest::new(text, call.context()?).ranked(identity, near);
+            ask.fields = &rows.fields;
+            let mut count = 0;
+            accept_selection(
+                &reader,
+                &ask,
+                Some(daemon),
+                SelectionUse::Gather(&mut |candidate| {
+                    emit(&mut output, candidate)?;
+                    count += 1;
+                    Ok(())
+                }),
+            )?;
+            Ok(gathered(count))
+        },
+    )
+}
+
 /// One streamed read makes the line an ordered stream; a follow remains last.
 pub(crate) fn streams(rows: &Rows) -> bool {
+    picking(rows) || streams_read(rows)
+}
+
+fn streams_read(rows: &Rows) -> bool {
     !rows.explain
         && !rows.dry_run
         && rows.steps.iter().any(|step| {
@@ -531,7 +613,20 @@ fn refused_surface(rows: &Rows, call: &Call<'_>) -> Result<Option<Failure>, Fail
 
 /// The refusals of a line's shape, before anything resolves.
 fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
-    if !rows.dry_run && rows.steps.iter().any(|step| matches!(step, Step::Pick(_))) {
+    if rows.picked.is_some()
+        && (!matches!(given, LineSubject::References(_)) || rows.steps.is_empty() || picking(rows))
+    {
+        return Err(Failure::bad_request(
+            "picked positions need a suffix over named references",
+        ));
+    }
+    if !rows.dry_run
+        && rows
+            .steps
+            .iter()
+            .enumerate()
+            .any(|(index, step)| matches!(step, Step::Pick(_)) && index + 1 != rows.steps.len())
+    {
         return Err(refused_pick());
     }
     if let Some(position) = rows
@@ -570,6 +665,8 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),
             [Step::Brief(_) | Step::Resume(_)] => {}
+            [Step::Resume(step), Step::Pick(_)]
+                if step.harness.is_none() && step.cursor.is_none() => {}
             [Step::Read(_)] => {
                 return Err(Failure::bad_request(
                     "read needs rows: name a selection; on a terminal the command line opens the picker",
@@ -686,8 +783,11 @@ fn prepare<'a>(
             }),
         ));
     }
-    let given = expand_sessions(given, exact_send, call)?;
-    let selection = resolve(given, &rows.steps, rows.return_selection, call)?;
+    let selection = if let Some(picked) = &rows.picked {
+        chosen(picked, given, call)?
+    } else {
+        resolve(expand_sessions(given, exact_send, call)?, rows, call)?
+    };
     if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
@@ -760,12 +860,9 @@ fn live_page_slots(steps: &[Step]) -> bool {
 /// Resolves the rows when the line has two or more steps, a step that
 /// writes or acts, or a one-row step. A single read-only step is not
 /// resolved: it reads the selection as it streams.
-fn resolve(
-    given: LineSubject,
-    steps: &[Step],
-    return_selection: bool,
-    call: &Call<'_>,
-) -> Result<Selection, Failure> {
+fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection, Failure> {
+    let steps = rows.steps.as_slice();
+    let pick = picking(rows);
     // An exact saved name with withdrawal denotes its authored record. Query
     // expressions (including parameters, revisions and pipelines) denote results.
     if steps.iter().any(|step| matches!(step, Step::Withdraw(_)))
@@ -792,12 +889,7 @@ fn resolve(
         let target = call.reader()?.saved_query_target(name)?.ok_or_else(|| {
             Failure::not_found(format!("no current authored saved query query:{name}"))
         })?;
-        let mut selection = resolve(
-            LineSubject::Reference(target),
-            steps,
-            return_selection,
-            call,
-        )?;
+        let mut selection = resolve(LineSubject::Reference(target), rows, call)?;
         selection.query = Some(text.clone());
         selection.given = given;
         return Ok(selection);
@@ -805,7 +897,7 @@ fn resolve(
     // This is a new resolution. A journaled line has already chosen its
     // rows and cannot request another vector for that selection.
     if let LineSubject::Query(text) = &given
-        && (return_selection || !live_page_slots(steps))
+        && (pick || !live_page_slots(steps))
     {
         crate::daemon::query::prefetch_ranking(call, text);
     }
@@ -826,7 +918,7 @@ fn resolve(
     let keeps_rows = steps
         .iter()
         .any(|step| matches!(step, Step::Save(save) if !save.places()));
-    let capture = return_selection || result_rows || keeps_rows;
+    let capture = pick || result_rows || keeps_rows;
     let needed = steps.len() > 1
         || steps.iter().any(|step| {
             (step.access() > ToolAccess::Read
@@ -868,7 +960,14 @@ fn resolve(
     )
     .then_some(daemon);
     let usage = if capture {
-        SelectionUse::Capture(fixed)
+        if pick {
+            SelectionUse::Pick {
+                fixed,
+                save: keeps_rows,
+            }
+        } else {
+            SelectionUse::Capture(fixed)
+        }
     } else {
         SelectionUse::Targets
     };
@@ -878,12 +977,15 @@ fn resolve(
         &daemon.config,
         call.invocation.allows_model_calls(),
         |identity, near| {
-            let ask = QueryRequest::new(&text, call.context()?).ranked(identity, near);
+            let mut ask = QueryRequest::new(&text, call.context()?).ranked(identity, near);
+            if pick {
+                ask.fields = &rows.fields;
+            }
             accept_selection(&reader, &ask, history, usage)
         },
     )?;
     if accepted.references.is_none() {
-        if return_selection {
+        if pick {
             return Err(Failure::bad_request(
                 "pick needs archive rows with native identities",
             ));
@@ -918,34 +1020,78 @@ fn named_rows(resolved: &[Reference]) -> ResolvedRows {
         count: resolved.len() as u64,
         named: true,
         first: resolved.iter().take(20).map(ToString::to_string).collect(),
-        population: None,
     }
 }
 
-/// A requested full population is auxiliary data on the same line response.
-/// Its failure preserves all committed step reports and their undo lines.
-fn attach_population(answer: &mut Answer<StepsAnswer>, selection: &Selection, call: &Call<'_>) {
-    let population = (|| {
-        let reader = call.reader()?;
-        let text = selection
-            .query
-            .clone()
-            .or_else(|| selection.query_text())
-            .ok_or_else(|| Failure::bad_request("pick needs a selection"))?;
-        let context = call.context()?;
-        crate::daemon::query::accepted_population(&reader, &text, &context, selection)
-    })()
-    .unwrap_or_else(|error: Failure| error.answer());
-    let steps = match &mut answer.outcome {
-        Outcome::Ok(value)
-        | Outcome::Empty(value)
-        | Outcome::Degraded { value, .. }
-        | Outcome::ErrorAfter { value, .. } => value,
-        Outcome::Error(_) => return,
+/// A position is meaningful only for the caller's accepted prefix. Check
+/// the ordered references as well, before admitting any suffix effect.
+fn chosen(
+    picked: &crate::protocol::line::Picked,
+    given: LineSubject,
+    call: &Call<'_>,
+) -> Result<Selection, Failure> {
+    let invalid = || Failure::conflict("the choices do not match the accepted picker line");
+    let LineSubject::References(ref named) = given else {
+        return Err(invalid());
     };
-    if let Some(resolved) = &mut steps.resolved {
-        resolved.population = Some(Box::new(population));
+    let original = call
+        .reader()?
+        .user_request(&picked.line)?
+        .ok_or_else(invalid)?;
+    if original.machine != call.invocation.machine
+        || original.authorship != call.invocation.authorship
+    {
+        return Err(invalid());
     }
+    let UserWrite::ResolveLine {
+        request,
+        resolved: Some(targets),
+        retained: Some(mut retained),
+    } = original.write
+    else {
+        return Err(invalid());
+    };
+    if !request["arguments"]["steps"]
+        .as_array()
+        .and_then(|steps| steps.last())
+        .is_some_and(|step| step["verb"] == "pick")
+        || picked.ordinals.len() != named.len()
+        || picked
+            .ordinals
+            .iter()
+            .zip(named)
+            .any(|(index, reference)| targets.get(*index) != Some(reference))
+    {
+        return Err(invalid());
+    }
+    let relation = retained
+        .relation
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(invalid)?;
+    // The parent match table describes the whole original question. It
+    // cannot be attached to a subset of its occurrences.
+    retained.matches = None;
+    relation.remove("hits");
+    for key in ["rows", "identities"] {
+        if let Some(values) = relation
+            .get_mut(key)
+            .and_then(serde_json::Value::as_array_mut)
+            && !values.is_empty()
+        {
+            *values = picked
+                .ordinals
+                .iter()
+                .map(|&index| values.get(index).cloned().ok_or_else(invalid))
+                .collect::<Result<_, _>>()?;
+        }
+    }
+    Ok(Selection {
+        resolved: Some(named.clone()),
+        retained: Some(retained),
+        given,
+        query: None,
+    })
 }
 
 fn step_request(line: &str, index: usize) -> String {
@@ -1192,16 +1338,36 @@ fn rows_page<'daemon>(
                     crate::daemon::handler::hand_over("optional query count")?;
                     prepared.complete_within(call.limit)?
                 };
-                let next = answer
-                    .value
-                    .next()
-                    .zip(context.invocation().accepted_request())
-                    .map(|(cursor, request)| {
-                        let mut request = request.clone();
-                        request.cursor = Some(cursor.to_owned());
+                use crate::protocol::query::{Answer as Listing, Navigation};
+                let mut next = None;
+                if let Some(accepted) = context.invocation().accepted_request() {
+                    let ready = |cursor: Option<&str>, toggle| {
+                        let mut request = accepted.clone();
+                        request.cursor = cursor.map(str::to_owned);
+                        if toggle {
+                            request.arguments["why"] = serde_json::Value::Bool(!rows.why);
+                        }
                         d.ready_call(&request).map_err(|error| Failure { error })
-                    })
-                    .transpose()?;
+                    };
+                    next = answer
+                        .value
+                        .next()
+                        .map(|cursor| ready(Some(cursor), false))
+                        .transpose()?;
+                    let (destination, previous) = match &mut answer.value {
+                        Listing::Rows(page) => (&mut page.navigation, page.previous.as_deref()),
+                        Listing::PagedMeasure(page) => (&mut page.navigation, None),
+                        Listing::Measure(page) => (&mut page.navigation, None),
+                    };
+                    *destination = Some(Box::new(Navigation {
+                        first: ready(None, false)?,
+                        previous: previous
+                            .map(|cursor| ready(Some(cursor), false))
+                            .transpose()?,
+                        next: next.clone(),
+                        why: ready(None, true)?,
+                    }));
+                }
                 let count = answer.value.count();
                 let exact = answer.value.count_exact().unwrap_or_else(|| {
                     count.is_some()

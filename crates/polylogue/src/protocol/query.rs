@@ -1,5 +1,6 @@
 //! The listing's reply. Result rows follow the columns selected by the query.
 use command_surface::JsonSchema;
+use polylogue_model::read::ReadyCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -44,7 +45,25 @@ pub enum Answer {
     PagedMeasure(PagedMeasure),
     Measure(Measure),
 }
+/// Links derived from the admitted operation, including its execution options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Navigation {
+    pub first: ReadyCall,
+    pub previous: Option<ReadyCall>,
+    pub next: Option<ReadyCall>,
+    pub why: ReadyCall,
+}
+
 impl Answer {
+    pub fn navigation(&self) -> Option<&Navigation> {
+        match self {
+            Self::Rows(page) => page.navigation.as_deref(),
+            Self::PagedMeasure(page) => page.navigation.as_deref(),
+            Self::Measure(page) => page.navigation.as_deref(),
+        }
+    }
+
     #[cfg(test)]
     pub fn rows(&self) -> Option<&[Map<String, Value>]> {
         match self {
@@ -110,11 +129,16 @@ impl Answer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rows {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<Box<Navigation>>,
     pub read_position: Position,
     pub unit: String,
     pub shape: polylogue_query::Shape,
     pub columns: Vec<polylogue_query::Column>,
     pub rows: Vec<Map<String, Value>>,
+    /// Message that supplied each actual snippet, keyed by zero-based page index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hits: BTreeMap<String, polylogue_model::Reference>,
     /// Native row identities in the same order, independent of displayed columns
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<polylogue_model::Reference>>,
@@ -147,8 +171,11 @@ pub struct Rows {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PagedMeasure {
+    pub offset: u64,
     pub measure: String,
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<Box<Navigation>>,
     pub read_position: Position,
     pub resolved: ResolvedQuery,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -167,6 +194,8 @@ pub struct PagedMeasure {
 pub struct Measure {
     pub measure: String,
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<Box<Navigation>>,
     pub read_position: Position,
     pub resolved: ResolvedQuery,
 }

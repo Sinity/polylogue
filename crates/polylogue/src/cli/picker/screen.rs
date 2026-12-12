@@ -65,10 +65,14 @@ impl Screen {
         // viewport rather than moving above the current terminal height.
         self.lines = self.lines.min(height.saturating_sub(1));
         self.clear().map_err(Failure::io)?;
-        let start = lines
-            .len()
-            .saturating_sub(height.saturating_sub(1) as usize);
-        for line in &lines[start..] {
+        // A resize between layout and flush must never publish row numbers
+        // for a slice that fell outside the viewport.
+        if lines.len() > usize::from(height.saturating_sub(1)) || width < 7 {
+            return Err(Failure::bad_request(
+                "terminal resized during picker display",
+            ));
+        }
+        for line in lines {
             queue!(
                 self.output,
                 cursor::MoveToColumn(0),

@@ -124,31 +124,10 @@ fn resume(
             Err(e) => crate::daemon::service::store_error(&e),
         });
     }
-    let cwd = call.directory(step.cwd.as_deref())?;
-    if !cwd.is_dir() {
-        return Err(missing_directory(&cwd.display().to_string()));
-    }
-    let context = call.context()?;
-    let caller = step
-        .for_session
-        .as_deref()
-        .or_else(|| {
-            step.cursor
-                .is_none()
-                .then(|| context.invocation().calling_session())
-                .flatten()
-        })
-        .map(|text| {
-            SessionId::parse(text).map_err(|error| {
-                Failure::refusal(Reason::BadReference {
-                    text: text.into(),
-                    problem: error.to_string(),
-                })
-            })
-        })
-        .transpose()?;
+    let (cwd, caller, context) = scope(step, call)?;
     let reader = call.reader()?;
-    let (sessions, cursor) = crate::resume::resumable(
+    let mut sessions = Vec::new();
+    let cursor = crate::resume::resumable(
         &reader,
         &cwd,
         caller.as_ref(),
@@ -157,6 +136,10 @@ fn resume(
         }),
         step.cursor.as_deref(),
         &context,
+        |session| {
+            sessions.push(session);
+            Ok(())
+        },
     )?;
     let next = cursor
         .map(|cursor| {
@@ -190,6 +173,72 @@ fn resume(
     } else {
         Answer::ok(page)
     })
+}
+
+fn scope(
+    step: &ResumeStep,
+    call: &Call<'_>,
+) -> Result<
+    (
+        std::path::PathBuf,
+        Option<SessionId>,
+        std::sync::Arc<polylogue_reading::operation::Context>,
+    ),
+    Failure,
+> {
+    let cwd = call.directory(step.cwd.as_deref())?;
+    if !cwd.is_dir() {
+        return Err(missing_directory(&cwd.display().to_string()));
+    }
+    let context = call.context()?;
+    let caller = step
+        .for_session
+        .as_deref()
+        .or_else(|| {
+            step.cursor
+                .is_none()
+                .then(|| context.invocation().calling_session())
+                .flatten()
+        })
+        .map(|text| {
+            SessionId::parse(text).map_err(|error| {
+                Failure::refusal(Reason::BadReference {
+                    text: text.into(),
+                    problem: error.to_string(),
+                })
+            })
+        })
+        .transpose()?;
+    Ok((cwd, caller, context))
+}
+
+pub(crate) fn candidates(
+    step: &ResumeStep,
+    call: &Call<'_>,
+    mut emit: impl FnMut(crate::protocol::line::Candidate) -> Result<(), Failure>,
+) -> Result<usize, Failure> {
+    let (cwd, caller, context) = scope(step, call)?;
+    let reader = call.reader()?;
+    if polylogue_model::missing::degrades(&call.daemon.missing(&reader)?) {
+        return Err(Failure::not_yet_available(
+            "the picker needs a complete population",
+        ));
+    }
+    let mut count = 0;
+    crate::resume::resumable(
+        &reader,
+        &cwd,
+        caller.as_ref(),
+        usize::MAX,
+        None,
+        &context,
+        |session| {
+            emit(crate::protocol::line::Candidate::resume(count, &session))?;
+            count += 1;
+            Ok(())
+        },
+    )?;
+    Ok(count)
 }
 
 fn missing_directory(cwd: &str) -> Failure {

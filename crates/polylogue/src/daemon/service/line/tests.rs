@@ -79,6 +79,52 @@ fn rows_listing_preserves_fields_and_pages() {
 }
 
 #[test]
+fn listing_navigation_retains_the_accepted_envelope_and_hit_positions() {
+    let d = two_sessions();
+    let mut original = command_surface::RunnableRequest::new(
+        "rows",
+        json!({
+            "selection":"sessions where prompt | sort by id", "fields":["title"], "page_size":1
+        }),
+        "navigation",
+    );
+    original.deadline = command_surface::Deadline::None;
+    original.budget_tokens = command_surface::TokenBudget::Unlimited;
+    let answer = Call::from_request(&original).answer(&d.daemon);
+    let crate::protocol::line::LineAnswer::Listing(listing) =
+        crate::cli::run_line::decoded(&answer).unwrap()
+    else {
+        panic!()
+    };
+    let navigation = listing.navigation().unwrap();
+    assert_eq!(navigation.first.request, original);
+    let mut toggle = original.clone();
+    toggle.arguments["why"] = json!(true);
+    assert_eq!(navigation.why.request, toggle);
+    let next = &navigation.next.as_ref().unwrap().request;
+    original.cursor = listing.next().map(str::to_owned);
+    assert_eq!(next, &original);
+    let second = Call::from_request(next).answer(&d.daemon);
+    let crate::protocol::line::LineAnswer::Listing(listing) =
+        crate::cli::run_line::decoded(&second).unwrap()
+    else {
+        panic!()
+    };
+    let back = &listing
+        .navigation()
+        .unwrap()
+        .previous
+        .as_ref()
+        .unwrap()
+        .request;
+    let first = crate::test_answers::ok(Call::from_request(back).answer(&d.daemon));
+    assert_eq!(
+        first["reply"]["references"],
+        json!(["session:claude-code:s1"])
+    );
+}
+
+#[test]
 fn malformed_line_shapes_are_refused_before_anything_resolves() {
     let d = two_sessions();
     for (rows, message) in [
@@ -1369,38 +1415,138 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
 }
 
 #[test]
-fn requested_picker_population_retains_order_and_retry_after_prefix_changes_predicate() {
+fn picker_prefix_reconnects_to_the_original_occurrences_after_a_lost_reply() {
     let mut d = two_sessions();
     let request = json!({
         "selection":"sessions where NOT tag:prefix | sort by id",
-        "all":true,"return_selection":true,
-        "steps":[{"verb":"tag","name":"prefix"}]
+        "all":true,
+        "steps":[{"verb":"tag","name":"prefix"},{"verb":"pick"}]
     });
-    for restart in [false, true] {
-        if restart {
-            d.restart();
-        }
-        let answer = crate::test_answers::ok(line(&d, "accepted-picker-prefix", request.clone()));
-        let population = &answer["reply"]["resolved"]["population"]["value"];
-        assert_eq!(
-            population["references"],
-            json!(["session:claude-code:s1", "session:claude-code:s2"]),
-            "{answer}"
-        );
-        assert_eq!(population["rows"].as_array().unwrap().len(), 2, "{answer}");
-        assert_eq!(population["count"], 2, "{answer}");
-        assert_eq!(count(&d, "sessions where NOT tag:prefix"), 0);
-        assert_eq!(count(&d, "annotations where kind:tag"), 2);
-    }
-    let conflict = refusal(line(
+    let id = "accepted-picker-prefix";
+    let original = command_surface::RunnableRequest::new("rows", request.clone(), id);
+    let stopped = crate::client::call_streaming(
+        &d.daemon.address(),
+        &original,
+        Some(std::time::Duration::from_secs(10)),
+        |event| Ok(event.event == "steps"),
+    )
+    .unwrap();
+    assert!(stopped.is_none());
+    d.restart();
+    let events = socket_events(&d, id, request);
+    let rows = events
+        .iter()
+        .filter(|(event, _)| event == "candidate")
+        .map(|(_, row)| (row["ordinal"].clone(), row["reference"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (json!(0), json!("session:claude-code:s1")),
+            (json!(1), json!("session:claude-code:s2"))
+        ],
+        "{events:?}"
+    );
+    assert_eq!(
+        events.last().unwrap().1["value"]["reply"]["resolved"]["count"],
+        2
+    );
+    assert_eq!(count(&d, "sessions where NOT tag:prefix"), 0);
+    assert_eq!(count(&d, "annotations where kind:tag"), 2);
+    let conflict = socket_events(
         &d,
-        "accepted-picker-prefix",
+        id,
         json!({
-            "selection":"sessions","all":true,"return_selection":true,
-            "steps":[{"verb":"tag","name":"prefix"}]
+            "selection":"sessions","all":true,
+            "steps":[{"verb":"tag","name":"prefix"},{"verb":"pick"}]
         }),
-    ));
-    assert_eq!(conflict.code.as_deref(), Some("conflict"));
+    );
+    assert_eq!(conflict.last().unwrap().1["error"]["code"], "conflict");
+}
+
+#[test]
+fn picker_suffix_checks_the_original_ordinal_before_any_effect() {
+    let d = two_sessions();
+    let events = socket_events(
+        &d,
+        "named-picker",
+        json!({
+            "references":["session:claude-code:s1","session:claude-code:s2","session:claude-code:s1"],
+            "steps":[{"verb":"tag","name":"prefix"},{"verb":"pick"}]
+        }),
+    );
+    let rows = events
+        .iter()
+        .filter(|(event, _)| event == "candidate")
+        .map(|(_, row)| row["reference"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            json!("session:claude-code:s1"),
+            json!("session:claude-code:s2"),
+            json!("session:claude-code:s1")
+        ],
+        "{events:?}"
+    );
+    let suffix = |index| {
+        json!({
+            "references":["session:claude-code:s1"],
+            "picked":{"line":"named-picker","ordinals":[index]},
+            "steps":[{"verb":"tag","name":"chosen"}]
+        })
+    };
+    let invalid = socket_events(&d, "wrong-occurrence", suffix(1));
+    assert_eq!(invalid.last().unwrap().1["error"]["code"], "conflict");
+    assert_eq!(count(&d, "sessions where tag:chosen"), 0);
+    for _ in 0..2 {
+        let selected = socket_events(&d, "second-a", suffix(2));
+        assert!(
+            selected.last().unwrap().1["error"].is_null(),
+            "{selected:?}"
+        );
+    }
+    assert_eq!(count(&d, "sessions where tag:chosen"), 1);
+}
+
+#[test]
+fn picker_global_stream_supplies_native_targets_and_hits() {
+    let d = two_sessions();
+    let events = socket_events(
+        &d,
+        "rank-picker",
+        json!({
+            "selection":"sessions where prompt | sort by id", "page_size":1,
+            "steps":[{"verb":"pick"}]
+        }),
+    );
+    let candidates = events
+        .iter()
+        .filter(|(event, _)| event == "candidate")
+        .map(|(_, row)| row)
+        .collect::<Vec<_>>();
+    assert_eq!(candidates.len(), 2, "{events:?}");
+    assert_eq!(candidates[1]["reference"], "session:claude-code:s2");
+    assert_eq!(candidates[1]["ordinal"], 1);
+    assert_eq!(candidates[1]["hit"], "message:claude-code:u2");
+    let listing = line(
+        &d,
+        "rank-opening",
+        json!({"selection":"sessions where prompt | sort by id","page_size":1}),
+    );
+    let decoded = crate::cli::run_line::decoded(&listing).unwrap();
+    let crate::protocol::line::LineAnswer::Listing(page) = decoded else {
+        panic!()
+    };
+    let rows = page.into_rows().unwrap();
+    assert_eq!(
+        rows.hits["0"].to_string(),
+        candidates[0]["hit"].as_str().unwrap()
+    );
+    assert_eq!(
+        rows.navigation.unwrap().next.unwrap().request.cursor,
+        rows.next
+    );
 }
 
 #[test]
