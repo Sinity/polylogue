@@ -1035,6 +1035,25 @@ fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
             .any(|error| error.to_string().contains("kept as a file, not expanded")),
         "{report:?}"
     );
+    // A refusal belongs to the retained import, not to a synthetic parse.
+    // It remains visible without a parser, with its actual name and reason.
+    let accepted = said.accepted.as_ref().unwrap();
+    let read = engine.reads.reader().unwrap();
+    let stored = read.imported_input(&accepted.input).unwrap().unwrap();
+    assert_eq!(stored.origin, KEPT);
+    assert_eq!(stored.not_expanded, said.reason);
+    assert!(matches!(
+        stored.chain.state,
+        polylogue_model::chain::ChainState::Unparsed
+    ));
+    let failures = read.failed_chains(10).unwrap();
+    let [failure] = failures.as_slice() else {
+        panic!("{failures:?}")
+    };
+    assert_eq!(failure.input, accepted.input);
+    assert_eq!(Some(&failure.detail), said.reason.as_ref());
+    assert_eq!(failure.path.as_ref(), Some(&said.path));
+    drop(read);
     // Status counts it with the inputs refused, with the reader's reason.
     let status = engine
         .reads

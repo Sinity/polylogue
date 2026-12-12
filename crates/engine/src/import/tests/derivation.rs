@@ -159,7 +159,9 @@ fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
         pause.release();
     });
     unrelated_reading(&engine, &home);
+    let first_input = polylogue_model::BlobHash::of(first.as_bytes()).to_string();
     let changed_bytes = first + &claude_user("two", "selected", "second");
+    let second_input = polylogue_model::BlobHash::of(changed_bytes.as_bytes()).to_string();
     std::fs::write(&path, &changed_bytes).unwrap();
     let changed = import(&mut engine, &path);
     slow_wave.join().unwrap();
@@ -169,7 +171,34 @@ fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
         changed_bytes.len() as u64,
         "{changed:?}"
     );
-    assert_eq!(changed.work.messages_written, 1, "{changed:?}");
+    // The second file supplies a new message and restates the first. Equal
+    // bodies select the lexically first input, even if it arrived later.
+    // Moving the source rewrites that row without adding another message.
+    let winner = std::cmp::min(&first_input, &second_input);
+    let owners = home.read(|reader| {
+        reader.query(
+            "SELECT m.id,i.id AS source FROM message m
+         JOIN message_parse p ON p.pk=m.statement_pk JOIN input_key i ON i.pk=p.input_pk
+         ORDER BY m.id",
+            &[],
+        )
+    });
+    assert_eq!(
+        owners,
+        [
+            serde_json::json!({"id":"claude-code:one","source":winner}),
+            serde_json::json!({"id":"claude-code:two","source":second_input}),
+        ]
+    );
+    assert_eq!(
+        home.count("SELECT count(*) AS n FROM message_parse WHERE message_pk IS NOT NULL"),
+        3
+    );
+    assert_eq!(
+        changed.work.messages_written,
+        1 + u64::from(winner != &first_input),
+        "{changed:?}"
+    );
     assert_eq!(changed.readable, crate::Readable::Now);
     // The import's own session is summarized when it returns.
     assert_eq!(

@@ -332,8 +332,8 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
-    /// Up to `limit` chains whose state in the index is failed, with the
-    /// reason each state holds, in no particular order. A failed chain
+    /// Up to `limit` failed parses and current import refusals, each with
+    /// its recorded reason, in no particular order. A failed chain
     /// whose bytes or parser changed since is pending, and is listed until
     /// its new parse replaces the state.
     pub fn failed_chains(&self, limit: usize) -> Result<Vec<FailedChain>> {
@@ -348,9 +348,11 @@ impl Reader<'_> {
                  FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
                  WHERE p.state = 'failed'
                  UNION ALL
-                 SELECT m.input, m.not_expanded, o.path_bytes
-                 FROM inputs.import_reading m JOIN inputs.observation o ON o.id = m.id
-                 WHERE m.not_expanded IS NOT NULL
+                 SELECT r.id, r.not_expanded, r.path_bytes
+                 FROM inputs.observation o INDEXED BY observation_not_expanded
+                 CROSS JOIN inputs.input_reading r ON r.id = o.input AND r.observation = o.id
+                 WHERE o.kind = 'imported' AND json_valid(o.details_json)
+                   AND json_extract(o.details_json, '$.import.not_expanded') IS NOT NULL
                  LIMIT ?1",
             )?
             .query_map([limit as i64], |row| {
@@ -423,7 +425,6 @@ impl Reader<'_> {
                  SELECT r.input, r.chain, r.number, r.length, r.kind, r.commit_number, r.seen_at
                  FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
              ),
-
              observations AS MATERIALIZED (
                  SELECT o.input, o.path_bytes, o.id,
                      o.seen_at
@@ -451,21 +452,19 @@ impl Reader<'_> {
                  SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
              )
              SELECT c.input, c.chain, c.length, s.current_chain = c.chain, s.imported,
-                 COALESCE(f.format, i.origin),
+                 i.format,
                  CASE WHEN h.input IS NOT NULL OR carrier.input IS NOT NULL THEN (
                      SELECT o.path_bytes FROM inputs.observation o
                      WHERE o.input=c.input AND o.commit_number<=c.commit_number
                      ORDER BY o.commit_number DESC, o.id DESC LIMIT 1
-                 ) ELSE COALESCE(chosen_path.path_bytes, fp.path_bytes) END,
+                 ) ELSE COALESCE(i.path_bytes, fp.path_bytes) END,
                  CASE WHEN w.observed_at > se.seen_at THEN se.seen_at ELSE w.observed_at END,
                  h.input IS NOT NULL, carrier.commit_number, carrier.excluded_ranges,
                  {state}
-             FROM chains c JOIN inputs.input i ON i.id = c.input
+             FROM chains c JOIN inputs.input_reading i ON i.id = c.input
              JOIN latest s ON s.input = c.input
              LEFT JOIN catch_up_order w ON w.input = c.input
              LEFT JOIN seen se ON se.input = c.input
-             LEFT JOIN inputs.import_reading f ON f.input = c.input
-             LEFT JOIN inputs.observation chosen_path ON chosen_path.id = f.id
              LEFT JOIN first_paths fp ON fp.input = c.input
              LEFT JOIN inputs.hook_original_admission h ON h.input=c.input AND c.chain=1 AND h.commit_number<=?2
              LEFT JOIN inputs.hook_carrier_selection carrier ON carrier.input=c.input AND c.chain=1 AND carrier.commit_number<=?2
@@ -538,11 +537,10 @@ impl Reader<'_> {
         };
         let state = crate::parse_state::PLANNED_COLUMNS;
         let revisions_sql = format!(
-            "SELECT r.input, r.chain, r.length, coalesce(m.format,i.origin), h.input IS NOT NULL,
-                    hcs.commit_number, r.kind = 'imported', m.not_expanded, {state}
+            "SELECT r.input, r.chain, r.length, i.format, h.input IS NOT NULL,
+                    hcs.commit_number, r.kind = 'imported', i.not_expanded, {state}
              FROM inputs.revision r
-             CROSS JOIN inputs.input i ON i.id = r.input
-             LEFT JOIN inputs.import_reading m ON r.kind = 'imported' AND m.input = r.input
+             CROSS JOIN inputs.input_reading i ON i.id = r.input
              LEFT JOIN inputs.hook_original_admission h ON h.input=r.input AND r.chain=1
              LEFT JOIN inputs.hook_carrier_selection hcs ON hcs.input=r.input AND r.chain=1
              LEFT JOIN input_key ir ON ir.id = r.input

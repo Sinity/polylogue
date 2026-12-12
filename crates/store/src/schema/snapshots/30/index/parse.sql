@@ -26,6 +26,8 @@ CREATE TABLE parse_state (
   -- activity time of its input in the catch-up order once it is parsed,
   -- which is its file's time until then.
   stated_activity_at   INTEGER,
+  -- Index unit that supplied this chain's names and parser checkpoint.
+  incarnation       INTEGER NOT NULL DEFAULT 0,
   -- A requested reread does not change which parser produced the visible rows.
   force_reparse     INTEGER NOT NULL DEFAULT 0 CHECK (force_reparse IN (0, 1)),
   PRIMARY KEY (input_pk, chain),
@@ -54,19 +56,6 @@ CREATE TABLE session_alias (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX session_alias_name ON session_alias(alias, session_id);
 CREATE INDEX session_alias_session ON session_alias(session_id);
-
--- Where a chain's messages of one session end: the place of the last one
--- and the order time it carries, which the chain's next message of the
--- session continues from.
-CREATE TABLE chain_session_end (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  session_id        TEXT NOT NULL,
-  position          INTEGER NOT NULL,
-  record_position   INTEGER NOT NULL,
-  order_time        INTEGER,
-  PRIMARY KEY (input_pk, chain, session_id)
-) STRICT, WITHOUT ROWID;
 
 -- One record that stands in a chain of parents without being a message.
 CREATE TABLE message_alias (
@@ -482,7 +471,7 @@ CREATE TABLE session (
   live_commit_number INTEGER,                -- index commit of the last change to its live columns
   live_facts        TEXT,                    -- model LiveFacts as JSON
   live_last_at      INTEGER,
-  tool_error_counts TEXT,                    -- [tool or null, count] pairs from the tool failures summary
+  tool_error_counts TEXT,                    -- [tool or null, count] pairs from the counts summary
   CHECK ((title IS NULL) = (title_source IS NULL)),
   CHECK ((started_at IS NULL) = (started_precision IS NULL)),
   CHECK (started_until IS NULL OR started_until > started_at),
@@ -558,7 +547,7 @@ CREATE TABLE message_parse (
 CREATE INDEX message_parse_id ON message_parse(message_id);
 CREATE INDEX message_parse_sparse ON message_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE UNIQUE INDEX message_parse_message ON message_parse(message_pk, pk);
-CREATE INDEX message_parse_session ON message_parse(session_id);
+CREATE INDEX message_parse_session ON message_parse(session_id,input_pk,chain,position,record_position);
 CREATE INDEX message_parse_source ON message_parse(input_pk, chain, source_start);
 CREATE INDEX message_parse_group ON message_parse(content_group);
 CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;

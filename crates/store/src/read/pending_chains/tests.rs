@@ -154,6 +154,94 @@ fn sweep(
 }
 
 #[test]
+fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
+    let fixture = WriterArchive::new();
+    let bytes = b"stored at the source";
+    let input = polylogue_model::BlobHash::of(bytes).to_string();
+    let observe =
+        |path: &[u8], format: &str, at_ms: i64, why: Option<&str>, change, body: &[u8]| {
+            let mut observation = at(path, at_ms, Some(Some(format))).unwrap();
+            observation.import.as_mut().unwrap().not_expanded = why.map(str::to_owned);
+            store(
+                &fixture,
+                &input,
+                "export-file",
+                change,
+                Some(observation),
+                body,
+                bytes.len() as u64,
+            )
+        };
+    observe(
+        b"/first",
+        "export-file",
+        101,
+        Some("bad container"),
+        Change::First,
+        bytes,
+    );
+    let pool = fixture.reads().unwrap();
+    let pinned = pool.reader().unwrap();
+    let before = pinned.imported_input(&input).unwrap().unwrap();
+    assert_eq!(before.not_expanded.as_deref(), Some("bad container"));
+    assert_eq!(
+        pinned.failed_chains(1).unwrap(),
+        [FailedChain {
+            input: input.clone(),
+            path: Some("/first".into()),
+            detail: "bad container".into()
+        }]
+    );
+    let contracts = [
+        ParserContract::Kept {
+            origin: "export-file".into(),
+        },
+        ParserContract::Expected {
+            origin: "codex-rollout".into(),
+            version: "v".into(),
+        },
+    ];
+    assert_eq!(
+        pinned
+            .chain_census(&contracts)
+            .unwrap()
+            .chains
+            .get(&("export-file".into(), ChainStatusName::Refused)),
+        Some(&1)
+    );
+    observe(b"/read", "codex-rollout", 100, None, Change::Unchanged, b"");
+    observe(
+        b"/last",
+        "export-file",
+        102,
+        Some("still opaque here"),
+        Change::Unchanged,
+        b"",
+    );
+    let reader = pool.reader().unwrap();
+    let stored = reader.imported_input(&input).unwrap().unwrap();
+    assert_eq!(stored.origin, "codex-rollout");
+    assert!(stored.not_expanded.is_none());
+    assert!(reader.failed_chains(4).unwrap().is_empty());
+    let chains = sweep(&reader, &versions(&["codex-rollout"]), ALL, 1);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].format, stored.origin);
+    assert_eq!(
+        chains[0].path.as_deref(),
+        Some(std::path::Path::new("/read"))
+    );
+    assert_eq!(
+        reader
+            .chain_census(&contracts)
+            .unwrap()
+            .chains
+            .get(&("codex-rollout".into(), ChainStatusName::Parsing)),
+        Some(&1)
+    );
+    assert_eq!(pinned.imported_input(&input).unwrap(), Some(before));
+}
+
+#[test]
 fn pending_chains_preserve_revision_import_and_parser_choices() {
     let fixture = WriterArchive::new();
     // `b`: a file rewritten, then rewritten back to its first bytes, which

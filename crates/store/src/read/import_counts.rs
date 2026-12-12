@@ -69,11 +69,7 @@ impl Reader<'_> {
         };
         let (origin, not_expanded) = self
             .conn()?
-            .prepare_cached(
-                "SELECT coalesce(m.format, i.origin), m.not_expanded
-             FROM inputs.input i LEFT JOIN inputs.import_reading m ON m.input = i.id
-             WHERE i.id = ?1",
-            )?
+            .prepare_cached("SELECT format, not_expanded FROM inputs.input_reading WHERE id = ?1")?
             .query_row([input], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(Some(ImportedInput {
             origin,

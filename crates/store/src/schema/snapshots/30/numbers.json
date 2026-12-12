@@ -1,7 +1,7 @@
 {
   "formats": {
     "authored": 6,
-    "inputs": 5,
+    "inputs": 6,
     "queries": 1,
     "vectors": 2
   },
@@ -16,7 +16,7 @@
     ],
     [
       "summary",
-      1
+      2
     ],
     [
       "active_path",

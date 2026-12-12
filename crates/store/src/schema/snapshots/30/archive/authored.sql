@@ -317,3 +317,15 @@ VALUES (coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key='commit_numb
 CREATE INDEX annotation_link_base ON annotation_link(
   substr(CAST(ref AS BLOB),instr(CAST(ref AS BLOB),x'40'))
 ) WHERE role='revises';
+CREATE INDEX alternate_base ON alternate(base,root,id);
+CREATE TABLE revision_standing (
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  root TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY(kind,id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX revision_standing_root ON revision_standing(kind,root,state,id);
+INSERT INTO revision_standing(kind,id,root,state)
+  SELECT 'annotation',id,root,state FROM annotation_current;
+DROP TABLE annotation_current;
