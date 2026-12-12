@@ -33,7 +33,11 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
         order,
         ..turn(name, at, Body::Text(text))
     };
-    let doc = |id, time| Doc { id, text: 1, time: Some(time) };
+    let doc = |id, time| Doc {
+        id,
+        text: 1,
+        time: Some(time),
+    };
     let world = World {
         inputs: vec![
             Input {
@@ -42,58 +46,74 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
                     turns: vec![parent("t2", None, 0, false, None, false, 0)],
                     ..Part::default()
                 }]),
-                ..input("a", Route::Live, vec![Part {
-                    turns: vec![parent("t3", None, 0, false, None, false, 0)],
-                    ..Part::default()
-                }])
+                ..input(
+                    "a",
+                    Route::Live,
+                    vec![Part {
+                        turns: vec![parent("t3", None, 0, false, None, false, 0)],
+                        ..Part::default()
+                    }],
+                )
             },
-            input("b", Route::Capture, vec![Part {
-                turns: vec![Turn {
-                    output_tokens: Some(1),
-                    call_elsewhere: true,
-                    order: 6,
-                    ..blocks("t3", &[0, 1, 2, 3])
+            input(
+                "b",
+                Route::Capture,
+                vec![Part {
+                    turns: vec![Turn {
+                        output_tokens: Some(1),
+                        call_elsewhere: true,
+                        order: 6,
+                        ..blocks("t3", &[0, 1, 2, 3])
+                    }],
+                    header: Some(Header {
+                        subagent: true,
+                        title: None,
+                        records_copy: true,
+                        in_directory: true,
+                    }),
+                    events: vec![StatedEvent {
+                        after_elsewhere: true,
+                        ..event_after(Some("t0"), false, None, 0)
+                    }],
+                    documents: vec![doc(1, 1_000)],
+                    ..Part::default()
                 }],
-                header: Some(Header {
-                    subagent: true,
-                    title: None,
-                    records_copy: true,
-                    in_directory: true,
-                }),
-                events: vec![StatedEvent {
-                    after_elsewhere: true,
-                    ..event_after(Some("t0"), false, None, 0)
-                }],
-                documents: vec![doc(1, 1_000)],
-                ..Part::default()
-            }]),
+            ),
             Input {
                 reparsed: true,
-                ..input("b3", Route::Capture, vec![Part {
-                    turns: vec![
-                        parent("t0", Some(2_000), 0, true, None, true, 0),
-                        parent("t2", None, 0, true, Some(1), false, 7),
-                    ],
-                    events: vec![event_after(Some("t1"), false, Some(1_500), 0)],
-                    documents: vec![doc(0, 2_000)],
-                    ..Part::default()
-                }])
+                ..input(
+                    "b3",
+                    Route::Capture,
+                    vec![Part {
+                        turns: vec![
+                            parent("t0", Some(2_000), 0, true, None, true, 0),
+                            parent("t2", None, 0, true, Some(1), false, 7),
+                        ],
+                        events: vec![event_after(Some("t1"), false, Some(1_500), 0)],
+                        documents: vec![doc(0, 2_000)],
+                        ..Part::default()
+                    }],
+                )
             },
             Input {
                 session: "c",
                 reparsed: true,
                 delivered: true,
-                ..input("x", Route::Export, vec![Part {
-                    turns: vec![parent("t3", Some(3_000), 1, true, None, true, 1)],
-                    documents: vec![doc(0, 2_000)],
-                    outcomes: vec![Outcome {
-                        name: "t0".into(),
-                        native_call: true,
-                        failed: false,
-                        result_at: None,
+                ..input(
+                    "x",
+                    Route::Export,
+                    vec![Part {
+                        turns: vec![parent("t3", Some(3_000), 1, true, None, true, 1)],
+                        documents: vec![doc(0, 2_000)],
+                        outcomes: vec![Outcome {
+                            name: "t0".into(),
+                            native_call: true,
+                            failed: false,
+                            result_at: None,
+                        }],
+                        ..Part::default()
                     }],
-                    ..Part::default()
-                }])
+                )
             },
         ],
         ..World::default()
@@ -108,13 +128,18 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
         Op::Replace { input: 0 },
     ];
     let reference = built_once(&world);
-    let candidate = stored(&world, &order, &Schedule {
-        flush: vec![false],
-        derive: vec![false],
-        recompute: None,
-    });
+    let candidate = stored(
+        &world,
+        &order,
+        &Schedule {
+            flush: vec![false],
+            derive: vec![false],
+            recompute: None,
+        },
+    );
     let parent_route = |archive| {
-        query(archive,
+        query(
+            archive,
             "SELECT m.parent_id, i.route, i.id AS input
              FROM message m JOIN message_route r ON r.message_pk=m.pk
              JOIN input_key i ON i.pk=r.input_pk
@@ -123,10 +148,13 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
     };
     // Both raw parents render as s~t2. Their source credit must come from
     // the export, whose parent alone has a retained ancestor in this cut.
-    assert_eq!(parent_route(&reference), [json!({
-        "parent_id":"claude-code:s~t2", "route":"export",
-        "input":polylogue_model::BlobHash::of(&bytes("x", 0)).to_string(),
-    })]);
+    assert_eq!(
+        parent_route(&reference),
+        [json!({
+            "parent_id":"claude-code:s~t2", "route":"export",
+            "input":polylogue_model::BlobHash::of(&bytes("x", 0)).to_string(),
+        })]
+    );
     assert_eq!(parent_route(&candidate), parent_route(&reference));
     assert_eq!(differences(&reference, &candidate), "");
 }
