@@ -11,15 +11,16 @@
 //! parser version and an index being rebuilt differ only in what the
 //! comparison finds.
 //!
-//! Chains read as pending wait in one order, newest activity first, and
-//! one chain of an input is parsed at a time. Catch-up holds only what
+//! Pending chains wait in worker rank order: new commits before the walk,
+//! newest activity first within each. Only one chain of an input is
+//! parsed at a time. Catch-up holds only what
 //! schedules that, all of it rebuildable: the chains read and not yet
 //! handed to a worker, the inputs with a parse in flight or not yet
 //! committed, where the walk stands, and the chains that failed for a
 //! cause other than their bytes, with when they are tried again.
 
 use crate::parse::{End, Outcome, Parsed, Pending};
-use crate::pool::Pool;
+use crate::pool::{Pool, Rank};
 use crate::retry::Retries;
 use crate::run::Phases;
 use crate::{EngineError, Report, parser_versions};
@@ -39,23 +40,13 @@ const PAGE_INPUTS_PER_WORKER: usize = 4;
 /// waits before it is read again.
 use crate::retry::RETRY_AFTER;
 
-/// Where a pending chain stands among the others: one the archive
-/// committed while catch-up ran before any the walk found (somebody may
-/// wait for it); then its input's activity, newest first and an unknown
-/// time last, then its input, then the input's latest chain before its
-/// older ones.
-type Place = (
-    bool,
-    Reverse<Option<i64>>,
-    Reverse<String>,
-    bool,
-    Reverse<i64>,
-);
+/// Break ties in worker rank by descending input ID, then the current
+/// chain before older ones.
+type Place = (Rank, Reverse<String>, bool, Reverse<i64>);
 
 fn place(chain: &Pending) -> Place {
     (
-        chain.walked,
-        Reverse(chain.active_at),
+        chain.rank(),
         Reverse(chain.input.id.clone()),
         !chain.current,
         Reverse(chain.chain),
@@ -576,13 +567,7 @@ impl CatchUp {
             }
         }
     }
-
-    /// Queues a chain a test read as pending itself.
-    #[cfg(test)]
-    pub(crate) fn queue(&mut self, chain: Pending) {
-        self.ready.insert(place(&chain), chain);
-    }
 }
 
-#[cfg(all(test, feature = "faults"))]
+#[cfg(test)]
 mod tests;

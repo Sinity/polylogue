@@ -25,7 +25,8 @@ impl Engine {
         report: &mut ImportReport,
     ) -> Result<(), EngineError> {
         if let Some(due) = self.import_pending(path, origin, captured, facts, report)? {
-            self.execute(vec![due], &mut report.work)?;
+            self.catch_up.judge([due.input.id]);
+            self.finish_catch_up(&mut report.work)?;
         }
         Ok(())
     }
@@ -79,15 +80,8 @@ impl Engine {
             .and_then(|chain| crate::parse::Pending::of(chain, false, self.config.chunk)))
     }
 
-    /// Hands chains read as pending to catch-up and waits for their parses.
-    pub(crate) fn execute(
-        &mut self,
-        pending: Vec<crate::parse::Pending>,
-        report: &mut Report,
-    ) -> Result<(), EngineError> {
-        for chain in pending {
-            self.catch_up.queue(chain);
-        }
+    /// Lets catch-up discover and parse the archive's pending chains.
+    pub(crate) fn finish_catch_up(&mut self, report: &mut Report) -> Result<(), EngineError> {
         self.drive_catch_up(report, None, |engine| {
             engine.catch_up.walked() && engine.catch_up.quiet()
         })?;
@@ -858,7 +852,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             .store_import_group(vec![item], &[1], &mut report, &mut None)
             .unwrap();
     }
-    reference.execute(Vec::new(), &mut report.work).unwrap();
+    reference.finish_catch_up(&mut report.work).unwrap();
     assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     let expected = serial.texts("session");
     assert_eq!(expected.len(), 2);
@@ -873,7 +867,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         receiver
             .store_import_group(items, &[1, 1], &mut report, &mut None)
             .unwrap();
-        receiver.execute(Vec::new(), &mut report.work).unwrap();
+        receiver.finish_catch_up(&mut report.work).unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         assert_eq!(batched.texts("session"), expected);
         assert_eq!(

@@ -1,35 +1,50 @@
 use super::*;
-use crate::{Engine, import::tests::engine_with_workers};
-use polylogue_model::SessionId;
-use polylogue_store::fault::{self, Action};
+use crate::Engine;
 use polylogue_testkit::{ClaudeHome, claude_user};
 use std::time::{Duration, UNIX_EPOCH};
 
-fn capture_file(engine: &mut Engine, home: &ClaudeHome, id: &str, modified: u64) {
-    let path = home.file(&format!("{id}.jsonl"));
-    std::fs::write(&path, claude_user(id, id, "a source message")).unwrap();
-    std::fs::File::open(&path)
-        .unwrap()
-        .set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-        .unwrap();
-    engine.capture.walk();
-    let mut report = Report::default();
-    while engine
-        .capture
-        .step(&engine.pool, &mut report, &mut engine.phases)
-        .unwrap()
-    {}
-    engine
-        .answered
-        .recv_timeout(Duration::from_secs(30))
-        .unwrap();
-    engine.capture.take_results(&mut report);
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_ne!(report.bytes_stored, 0, "{id} was not stored");
+impl Engine {
+    /// Capture one change and let the index follow its archive commit
+    /// before catch-up chooses among the pending chains.
+    pub(crate) fn capture_line(
+        &mut self,
+        home: &ClaudeHome,
+        session: &str,
+        message: &str,
+        modified: u64,
+    ) {
+        let file = format!("{session}.jsonl");
+        home.append(&file, &claude_user(message, session, message));
+        std::fs::File::open(home.file(&file))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(modified))
+            .unwrap();
+        self.capture.walk();
+        let mut report = Report::default();
+        while !self.capture.quiet() {
+            let again = self
+                .capture
+                .step(&self.pool, &mut report, &mut self.phases)
+                .unwrap();
+            if !again && !self.capture.in_flight.is_empty() {
+                self.answered.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        }
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_ne!(report.bytes_stored, 0);
+        self.writer
+            .followed(self.writer.archive().committed_position(), None)
+            .unwrap();
+    }
 }
 
+#[cfg(feature = "faults")]
 #[test]
 fn a_capture_before_the_walk_opens_keeps_its_priority() {
+    use crate::import::tests::engine_with_workers;
+    use polylogue_model::SessionId;
+    use polylogue_store::fault::{self, Action};
+
     struct Release;
     impl Drop for Release {
         fn drop(&mut self) {
@@ -41,10 +56,10 @@ fn a_capture_before_the_walk_opens_keeps_its_priority() {
     let home = ClaudeHome::new();
     let (mut engine, _lock) = engine_with_workers(&home, 1 << 20, 1);
     // Open the stored walk between the two startup captures' commits.
-    capture_file(&mut engine, &home, "startup-newer", 2);
+    engine.capture_line(&home, "startup-newer", "newer", 2);
     let mut report = Report::default();
     engine.catch_up.begin_walk(&mut report).unwrap();
-    capture_file(&mut engine, &home, "startup-older", 1);
+    engine.capture_line(&home, "startup-older", "older", 1);
 
     fault::arm("parse", "startup-older.jsonl", Action::Hold, 0, 1);
     let release = Release;
