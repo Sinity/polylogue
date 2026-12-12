@@ -46,4 +46,4 @@ if [[ $fixtures == --memory-fixtures ]] ||
     )
 fi
 
-exec "$(dirname -- "$0")/shell" "${runner[@]}" cargo run --locked --quiet -p xtask -- "$task" "$@"
+exec "${runner[@]}" "$(dirname -- "$0")/shell" cargo run --locked --quiet -p xtask -- "$task" "$@"
