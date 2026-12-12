@@ -118,5 +118,9 @@
   "polylogue-repo-lookup": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,repo-lookup=1",
     "8448c4cabe1dac0d91f9d82d170e3e996fb7b87968bb77b6fd9fcf64a9c2c632"
+  ],
+  "shell-assistant": [
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,shell-assistant=1",
+    "c231a6abd0b091839be41f7a51cf2a88abee9ea38dcbd8d998d2a099e179bf81"
   ]
 }

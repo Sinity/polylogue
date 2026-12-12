@@ -1,0 +1,37 @@
+{
+  "sessions": [
+    {
+      "id": "shell-assistant:fixture-scope:shell-example",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "shell-assistant:fixture-scope:shell-example:turn-1:attempt-1:0",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "Propose a command that prints a sample word."
+        },
+        {
+          "id": "shell-assistant:fixture-scope:shell-example:turn-1:attempt-1:2",
+          "role": "assistant",
+          "at": "2026-01-01T10:00:00Z",
+          "parent": "shell-assistant:fixture-scope:shell-example:turn-1:attempt-1:0",
+          "text": "printf '%s\\n' sample"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {"session": "shell-assistant:fixture-scope:shell-example", "kind": "assistant_request", "at": null},
+    {"session": "shell-assistant:fixture-scope:shell-example", "kind": "assistant_chunk", "at": null},
+    {"session": "shell-assistant:fixture-scope:shell-example", "kind": "assistant_outcome", "at": "2026-01-01T10:00:00Z"},
+    {"session": "shell-assistant:fixture-scope:shell-example", "kind": "assistant_proposal_accepted", "at": "2026-01-01T10:00:00Z"},
+    {"session": "shell-assistant:fixture-scope:shell-example", "kind": "assistant_escalated", "at": "2026-01-01T10:00:01Z"}
+  ],
+  "counts": {
+    "records": 5,
+    "used": {"shell-assistant": 5},
+    "skipped": {},
+    "unreadable": {}
+  }
+}
