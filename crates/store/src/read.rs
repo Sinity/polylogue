@@ -367,6 +367,7 @@ pub struct Reader<'a> {
     /// Sessions whose resident lines this read checked, and what it found.
     pub(crate) resident_seen:
         std::cell::RefCell<HashMap<i64, Option<Arc<crate::resident::ResidentSession>>>>,
+    pub(crate) transcript: crate::items::TranscriptAttempt,
     /// How many times the read was ended for a newer one ([`Self::restarts`]).
     restarts: std::cell::Cell<u64>,
     /// The read was ended ([`Self::restart`]); the next access starts a new
@@ -912,6 +913,7 @@ impl ReadPool {
             calendar: crate::sql_functions::CalendarContext::new(),
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
             resident_seen: Default::default(),
+            transcript: Default::default(),
             restarts: std::cell::Cell::new(0),
             ended: std::cell::Cell::new(false),
         };
@@ -1339,7 +1341,7 @@ impl Reader<'_> {
     }
 
     /// Ends the read in progress; the next access starts a new one.
-    pub fn restart(&self) -> Result<()> {
+    pub(crate) fn restart(&self) -> Result<()> {
         if let Some(started) = self.started.get()
             && !self.ended.get()
         {
@@ -1365,6 +1367,11 @@ impl Reader<'_> {
     /// The index file this reader's read transaction started on.
     pub fn index_identity(&self) -> Result<(u64, u64)> {
         Ok(self.index_files()?.identity)
+    }
+
+    /// The file this pool would open for its next read.
+    pub(crate) fn selected_index_identity(&self) -> Result<(u64, u64)> {
+        self.pool.index_identity()
     }
 
     pub(crate) fn index_files(&self) -> Result<&Arc<IndexFiles>> {

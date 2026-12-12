@@ -171,3 +171,4 @@ fn transcript_and_store_compose_the_same_copied_prefix() {
 
 mod long_answer;
 mod recorded_request;
+mod snapshot;
