@@ -342,6 +342,195 @@ fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
     }
 }
 
+#[test]
+fn transcript_rows_and_versions_publish_together_while_summaries_are_pending() {
+    use crate::fixture::writer::event;
+    use crate::read::limit::ReadLimit;
+    use polylogue_model::read::EntryKey;
+
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let summary = sender.pause_summary_for_test();
+    let session = sid("overlap");
+    let timed = |id: &str, at| {
+        let mut message = text_message(id, "overlap", Role::User, id, None);
+        message.at = Timestamp::from_unix_ms(at);
+        message
+    };
+    let history: Vec<_> = (0..256)
+        .map(|n| row(n / 3, timed(&format!("turn-{n}"), 1_000 + n as i64)))
+        .collect();
+    let messages: Vec<_> = history.iter().map(|row| row.message.id.clone()).collect();
+    let mut copy = batch("copy", Route::Capture, 0, history[..128].to_vec(), &[]);
+    let anchor = timed("anchor", 2_000);
+    let mut hook = event(session.as_str(), "hook_run", 500, Some(anchor.id.as_str()));
+    hook.range = Some((90, 91));
+    let mut hook: polylogue_model::EventRow = hook.into();
+    hook.id = Some("hook".into());
+    copy.parse[0].output.events.push(hook);
+    let opening = batch("live", Route::Live, 0, history, &["overlap"]);
+    w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
+    w.store_reading(copy, Some(&[b'c'; 100])).unwrap();
+    summary.wait().unwrap();
+
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let checkout = || {
+        let limit = ReadLimit::new(Duration::from_secs(5), w.archive.stop().child());
+        limit.scope(|| pool.reader()).unwrap()
+    };
+    let observe = |reader: &crate::Reader<'_>| {
+        let state = reader.item_state(&session).unwrap().unwrap();
+        let lines = reader
+            .item_window(state.session_pk, 0..state.entries, true, usize::MAX, |_| {
+                true
+            })
+            .unwrap();
+        let rows: Vec<_> = reader
+            .messages(&session, false)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.id)
+            .collect();
+        let pending: bool = reader
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?1)",
+                [state.session_pk],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            pending,
+            "the transcript read must leave summary work pending"
+        );
+        assert_eq!(state.entries, lines.len() as u64);
+        assert_eq!(state.counts.count(|_| true), state.entries);
+        (state, lines, rows)
+    };
+    let message_lines = |id: &MessageId| {
+        [
+            EntryKey::header(id),
+            EntryKey::Message {
+                message: id.clone(),
+                block: Some(0),
+            },
+        ]
+    };
+    let line_keys = |lines: &[crate::items::StoredEntry]| -> Vec<_> {
+        lines.iter().map(|line| line.entry.key.clone()).collect()
+    };
+    let hook = EntryKey::Event {
+        event: "hook".into(),
+    };
+    let history_lines: Vec<_> = messages.iter().flat_map(message_lines).collect();
+    let before = observe(&checkout());
+    assert_eq!(before.2, messages);
+    assert_eq!(
+        line_keys(&before.1),
+        [std::slice::from_ref(&hook), &history_lines].concat()
+    );
+
+    // Revealing the anchor moves the first line to the far end, even
+    // though the only new message was appended to the source.
+    let catch_up = batch(
+        "live",
+        Route::Live,
+        100,
+        vec![row(110, anchor.clone())],
+        &[],
+    );
+    let catch_up = w.commit_source(catch_up, &SOURCE_RECORD).unwrap();
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    sender.send(catch_up.clone()).unwrap();
+    let report = w.writer.flush_rows().unwrap();
+    assert_eq!(fault::recorded("write.batch_commit").len(), 1);
+    fault::clear();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert_eq!(
+        observe(&checkout()),
+        before,
+        "a failed commit leaks no rows, lines or versions"
+    );
+
+    // At the hold, the writer has composed the batch but has not committed it.
+    fault::arm("write.batch_commit", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    sender.send(catch_up).unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    let old_snapshot = checkout();
+    assert_eq!(observe(&old_snapshot), before);
+    drop(release);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    fault::clear();
+    assert_eq!(observe(&old_snapshot), before);
+    drop(old_snapshot);
+
+    let mut expected_lines = history_lines;
+    expected_lines.extend(message_lines(&anchor.id));
+    expected_lines.push(hook);
+    let mut expected_messages = messages;
+    expected_messages.push(anchor.id);
+    let mut committed = observe(&checkout());
+    assert_eq!(line_keys(&committed.1), expected_lines);
+    assert_eq!(committed.2, expected_messages);
+    assert!(committed.0.versions.rewrite_version > before.0.versions.rewrite_version);
+    assert_eq!(
+        committed.0.versions.append_seq,
+        before.0.versions.append_seq
+    );
+
+    // The same continuation resumes through both pure appends.
+    let continuation = committed.1.last().unwrap().clone();
+    let mut resumed_keys = vec![continuation.entry.key.clone()];
+    for (n, at) in [(2, 3_000), (3, 4_000)] {
+        let next = timed(&format!("next-{n}"), at);
+        let next_lines = message_lines(&next.id);
+        resumed_keys.extend(next_lines.clone());
+        expected_messages.push(next.id.clone());
+        w.store_reading(
+            batch(
+                "live",
+                Route::Live,
+                n * 100,
+                vec![row(n * 100 + 10, next)],
+                &[],
+            ),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        let appended = observe(&checkout());
+        assert_eq!(appended.2, expected_messages);
+        assert_eq!(
+            appended.0.versions.rewrite_version,
+            committed.0.versions.rewrite_version
+        );
+        assert_eq!(
+            appended.0.versions.append_seq,
+            committed.0.versions.append_seq + 1
+        );
+        assert_eq!(&appended.1[..committed.1.len()], committed.1.as_slice());
+        assert_eq!(line_keys(&appended.1[committed.1.len()..]), next_lines);
+        committed = appended;
+    }
+    let reader = checkout();
+    let place = reader
+        .item_place(committed.0.session_pk, &continuation.entry.key)
+        .unwrap();
+    assert_eq!(place, Some(continuation.seq));
+    let resumed = reader
+        .item_window(
+            committed.0.session_pk,
+            continuation.seq..committed.0.entries,
+            true,
+            resumed_keys.len(),
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(line_keys(&resumed), resumed_keys);
+    summary.release();
+}
+
 /// An archive whose index writer copies its log after every commit of 4 KiB
 /// or more and holds its work back past `bytes` of log for at most `hold`.
 fn archive_with_log_limit(bytes: u64, hold: Duration) -> TestArchive {
