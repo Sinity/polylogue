@@ -1,56 +1,16 @@
 use super::long_answer::Services;
 use crate::operation::{Context, Invocation};
 use crate::{Error, ReadRequest};
-use polylogue_model::{Code, LinkKind, MessageId, Session, SessionId, SessionKind, read::*};
+use polylogue_model::missing::{Missing, MissingKind};
+use polylogue_model::{Code, LinkKind, MessageId, Session, SessionKind, read::*};
 use polylogue_store::fixture::writer::{WriterArchive, link, prose, sid};
 use polylogue_store::read::limit::ReadLimit;
-use polylogue_store::{ReadPool, Reader, StoreError, archive::open_write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use polylogue_store::{Reader, archive::open_write};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-type Reply = Box<dyn FnOnce(polylogue_store::Result<bool>) + Send>;
-
-fn summary_requests(reader: &Reader<'_>) -> mpsc::Receiver<(SessionId, Reply)> {
-    let (send, recv) = mpsc::channel();
-    reader
-        .serve_summaries_for_test(move |session, reply| {
-            let _ = send.send((session, reply));
-        })
-        .unwrap();
-    recv
-}
-
-fn request_summary(requests: &mpsc::Receiver<(SessionId, Reply)>) -> (SessionId, Reply) {
-    requests.recv_timeout(Duration::from_secs(5)).unwrap()
-}
-
-fn pending(path: &Path, from: Option<&SessionId>, to: Option<&SessionId>) {
-    let db = open_write(path, 8).unwrap();
-    let tx = db.unchecked_transaction().unwrap();
-    if let Some(from) = from {
-        tx.execute(
-            "DELETE FROM summary_pending WHERE session_pk = (SELECT pk FROM session WHERE id = ?1)",
-            [from.to_string()],
-        )
-        .unwrap();
-    }
-    if let Some(to) = to {
-        assert_eq!(
-            tx.execute(
-                "INSERT INTO summary_pending(session_pk, from_order)
-                 SELECT pk, X'' FROM session WHERE id = ?1",
-                [to.to_string()],
-            )
-            .unwrap(),
-            1
-        );
-    }
-    tx.commit().unwrap();
-}
-
-fn read(pool: &ReadPool, target: &str, cursor: Option<String>) -> Result<ReadPage, Error> {
-    let reader = pool.reader()?;
+fn read(reader: &Reader<'_>, target: &str, cursor: Option<String>) -> Result<ReadPage, Error> {
     let services = Services {
         requests: polylogue_model::user::RequestMetadata::new(
             "test-machine".into(),
@@ -72,83 +32,98 @@ fn read(pool: &ReadPool, target: &str, cursor: Option<String>) -> Result<ReadPag
         },
     );
     request.cursor = cursor;
-    crate::resolve_start(&reader, &operation, &mut request)?;
-    let request = crate::with_alternates(&reader, &services, request)?;
-    crate::page(&reader, &services, &request, &operation, None).map(|(page, _)| page)
+    crate::resolve_start(reader, &operation, &mut request)?;
+    let request = crate::with_alternates(reader, &services, request)?;
+    crate::page(reader, &services, &request, &operation, None).map(|(page, _)| page)
 }
 
 #[test]
-fn snapshot_read_bounds_repeatedly_invalidated_composition() {
+fn snapshot_read_keeps_an_inherited_cursor_across_appends_but_rejects_a_parent_rewrite() {
     let mut archive = WriterArchive::new();
-    let parent = sid("parent");
-    let child = sid("child");
-    archive.write("parent", prose("parent", 0, 1, "parent text"));
-    let mut fork = link(LinkKind::Fork, &parent.to_string(), &child.to_string());
+    let background = archive.writer.sender().pause_summary_for_test();
+    archive.write_underived("parent", prose("parent", 0, 1, "parent text"));
+    background.wait().unwrap();
+    let mut fork = link(LinkKind::Fork, "claude-code:parent", "claude-code:child");
     fork.branch_point = Some(MessageId::parse("claude-code:parent-p0").unwrap());
     archive.links.push(fork);
-    archive.write("child", prose("child", 0, 2, "child text"));
-    archive.writer.stop();
-    let path = archive.archive.index_db().canonicalize().unwrap();
-    let pool = archive.reads().unwrap();
-    let serving = pool.reader().unwrap();
-    pending(&path, None, Some(&parent));
-    let (asked, count) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), 20);
-    let calls = Arc::clone(&asked);
-    serving
-        .serve_summaries_for_test(move |session, answer| {
-            let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let next = if session == parent { &child } else { &parent };
-            pending(&path, Some(&session), (call + 1 < count).then_some(next));
-            answer(Ok(true));
-        })
-        .unwrap();
-    let result = read(&pool, "session:claude-code:child", None);
-    assert_eq!(
-        result.expect_err("churn ends the read").code(),
-        Code::NotYetAvailable
+    archive.write_underived(
+        "child",
+        (0..55)
+            .flat_map(|n| prose("child", n, i64::from(n) + 2, "child text"))
+            .collect(),
     );
-    assert!(asked.load(std::sync::atomic::Ordering::Relaxed) < count);
+
+    let pool = archive.reads().unwrap();
+    let limit = ReadLimit::new(Duration::from_secs(5), archive.archive.stop().child());
+    limit.scope(|| {
+        let target = "session:claude-code:child";
+        let pinned = pool.reader().unwrap();
+        let before = pinned.read_position().unwrap();
+        let page = read(&pinned, target, None).unwrap();
+        assert_eq!(page.snapshot.read_position, before);
+        let cursor = page.document.footer.next.unwrap().request.cursor.unwrap();
+        for n in 55..57 {
+            archive.write_underived("child", prose("child", n, i64::from(n) + 2, "later"));
+            let fresh = pool.reader().unwrap();
+            let position = fresh.read_position().unwrap();
+            assert!(position.index > before.index);
+            let continued = read(&fresh, target, Some(cursor.clone())).unwrap();
+            assert_eq!(continued.snapshot.read_position, position);
+        }
+
+        // The cursor now points inside the child, but also binds its inherited prefix.
+        archive.reparse_session_underived(
+            "input-parent",
+            Session::new(sid("parent"), SessionKind::Main),
+            prose("parent", 0, 1, "revised parent text"),
+        );
+        let fresh = pool.reader().unwrap();
+        assert_eq!(
+            read(&fresh, target, Some(cursor.clone()))
+                .unwrap_err()
+                .code(),
+            Code::StaleCursor
+        );
+        let parent = read(&fresh, "session:claude-code:parent", None).unwrap();
+        assert!(parent.document.items.iter().any(
+            |item| matches!(&item.kind, ItemKind::Text { text } if text == "revised parent text")
+        ));
+        let continued = read(&pinned, target, Some(cursor)).unwrap();
+        assert_eq!(continued.snapshot.read_position, before);
+        assert_eq!(pinned.read_position().unwrap(), before);
+    });
+    background.release();
 }
 
 #[test]
-fn snapshot_read_can_wait_for_more_than_eight_distinct_sessions() {
+fn snapshot_read_composes_a_whole_continuation_chain_with_summaries_held() {
     let mut archive = WriterArchive::new();
+    let background = archive.writer.sender().pause_summary_for_test();
     let names: Vec<_> = (0..12).map(|n| format!("part-{n}")).collect();
-    archive.write_many_linked(
-        names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let id = sid(name);
-                let links = i.checked_sub(1).map(|parent| {
-                    link(
-                        LinkKind::Continuation,
-                        &sid(&names[parent]).to_string(),
-                        &id.to_string(),
-                    )
-                });
-                (
-                    Session::new(id, SessionKind::Main),
-                    prose(name, 0, i as i64 + 1, name),
-                    links.into_iter().collect(),
-                )
-            })
-            .collect(),
-    );
-    archive.writer.stop();
-    let path = archive.archive.index_db().canonicalize().unwrap();
-    let pool = archive.reads().unwrap();
-    let serving = pool.reader().unwrap();
-    for name in &names {
-        pending(&path, None, Some(&sid(name)));
+    for (i, name) in names.iter().enumerate() {
+        if let Some(parent) = i.checked_sub(1) {
+            archive.links.push(link(
+                LinkKind::Continuation,
+                &sid(&names[parent]).to_string(),
+                &sid(name).to_string(),
+            ));
+        }
+        archive.write_underived(name, prose(name, 0, i as i64 + 1, name));
+        if i == 0 {
+            background.wait().unwrap();
+        }
     }
-    serving
-        .serve_summaries_for_test(move |session, answer| {
-            pending(&path, Some(&session), None);
-            answer(Ok(true));
-        })
-        .unwrap();
-    let page = read(&pool, "root:claude-code:part-0", None).unwrap();
+
+    let pool = archive.reads().unwrap();
+    let limit = ReadLimit::new(Duration::from_secs(5), archive.archive.stop().child());
+    let page = limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let before = reader.read_position().unwrap();
+        let page = read(&reader, "root:claude-code:part-0", None).unwrap();
+        assert_eq!(page.snapshot.read_position, before);
+        assert_eq!(reader.read_position().unwrap(), before);
+        page
+    });
     let messages: Vec<_> = page
         .document
         .items
@@ -163,15 +138,16 @@ fn snapshot_read_can_wait_for_more_than_eight_distinct_sessions() {
             .map(|name| polylogue_model::message_reference(&format!("claude-code:{name}-p0")))
             .collect::<Vec<_>>()
     );
-    assert_eq!(
-        archive.rows("SELECT count(*) AS pending FROM summary_pending")[0]["pending"],
-        0
-    );
+    assert!(page.snapshot.missing.contains(&Missing::counted(
+        MissingKind::SessionDetails,
+        names.len() as u64,
+        false
+    )));
+    background.release();
 }
 
 struct Swap {
     archive: WriterArchive,
-    old: PathBuf,
     new: PathBuf,
 }
 
@@ -200,7 +176,7 @@ impl Swap {
             [uuid::Uuid::now_v7().to_string()],
         )
         .unwrap();
-        Self { archive, old, new }
+        Self { archive, new }
     }
 
     fn publish(&self) {
@@ -209,91 +185,60 @@ impl Swap {
         std::os::unix::fs::symlink(&self.new, &staged).unwrap();
         std::fs::rename(staged, selector).unwrap();
     }
-
-    fn read_during_swap(
-        &self,
-        pool: &ReadPool,
-        cursor: Option<String>,
-        answer: polylogue_store::Result<bool>,
-    ) -> Result<ReadPage, Error> {
-        let serving = pool.reader().unwrap();
-        let summaries = summary_requests(&serving);
-        pending(&self.old, None, Some(&sid("page")));
-        std::thread::scope(|scope| {
-            let target = "session:claude-code:page";
-            let page = scope.spawn(|| read(pool, target, cursor));
-            let (session, reply) = request_summary(&summaries);
-            assert_eq!(session, sid("page"));
-            self.publish();
-            reply(answer);
-            page.join().unwrap()
-        })
-    }
 }
+
+const PAGE: &str = "session:claude-code:page";
 
 #[test]
 fn snapshot_read_seals_the_cursor_with_the_index_it_read() {
     let swap = Swap::new();
     let pool = swap.archive.reads().unwrap();
-    let original = pool.reader().unwrap().read_position().unwrap();
-    let page = swap.read_during_swap(&pool, None, Ok(true)).unwrap();
+    let pinned = pool.reader().unwrap();
+    let original = pinned.read_position().unwrap();
+    // A checked out reader has no snapshot until its first statement.
+    let unopened = pool.reader().unwrap();
+    swap.publish();
+    let page = read(&pinned, PAGE, None).unwrap();
+    assert_eq!(page.snapshot.read_position, original);
+    let cursor = page.document.footer.next.unwrap().request.cursor.unwrap();
+    let next = read(&pinned, PAGE, Some(cursor.clone())).unwrap();
+    assert_eq!(next.snapshot.read_position, original);
+    assert_eq!(
+        read(&unopened, PAGE, Some(cursor)).unwrap_err().code(),
+        Code::StaleCursor
+    );
+    let replacement = read(&unopened, PAGE, None).unwrap();
     assert_ne!(
-        page.snapshot.read_position.index_instance,
+        replacement.snapshot.read_position.index_instance,
         original.index_instance
     );
-    let next = page.document.footer.next.unwrap().request.cursor;
-    assert!(next.is_some());
-    read(&pool, "session:claude-code:page", next).unwrap();
+    let next = replacement
+        .document
+        .footer
+        .next
+        .unwrap()
+        .request
+        .cursor
+        .unwrap();
+    let current = read(&pool.reader().unwrap(), PAGE, Some(next)).unwrap();
+    assert_eq!(
+        current.snapshot.read_position,
+        replacement.snapshot.read_position
+    );
 }
 
 #[test]
 fn snapshot_read_refuses_an_incoming_cursor_after_handoff() {
     let swap = Swap::new();
     let pool = swap.archive.reads().unwrap();
-    let page = read(&pool, "session:claude-code:page", None).unwrap();
-    let cursor = page.document.footer.next.unwrap().request.cursor;
-    assert!(cursor.is_some());
+    let reader = pool.reader().unwrap();
+    let page = read(&reader, PAGE, None).unwrap();
+    let cursor = page.document.footer.next.unwrap().request.cursor.unwrap();
+    swap.publish();
+    reader.restart().unwrap();
     assert_eq!(
-        swap.read_during_swap(&pool, cursor, Ok(true))
-            .expect_err("the cursor belongs to the retired index")
-            .code(),
+        read(&reader, PAGE, Some(cursor)).unwrap_err().code(),
         Code::StaleCursor
-    );
-}
-
-fn interrupted_summary(path: &Path) -> StoreError {
-    let db = open_write(path, 8).unwrap();
-    db.progress_handler(1, Some(|| true)).unwrap();
-    let error = StoreError::from(
-        db.query_row("SELECT sum(pk) FROM session", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap_err(),
-    );
-    StoreError::Failed(polylogue_model::Failure::new("summary", &error))
-}
-
-#[test]
-fn snapshot_read_moves_past_the_retired_workers_interrupted_scan() {
-    let swap = Swap::new();
-    let pool = swap.archive.reads().unwrap();
-    let error = interrupted_summary(&swap.old);
-    swap.read_during_swap(&pool, None, Err(error)).unwrap();
-}
-
-#[test]
-fn snapshot_read_preserves_a_real_summary_failure_across_handoff() {
-    let swap = Swap::new();
-    let pool = swap.archive.reads().unwrap();
-    let error = StoreError::Failed(polylogue_model::Failure::new(
-        "summary",
-        &StoreError::internal("synthetic summary failure"),
-    ));
-    assert_eq!(
-        swap.read_during_swap(&pool, None, Err(error))
-            .unwrap_err()
-            .code(),
-        Code::Internal
     );
 }
 
@@ -302,15 +247,12 @@ fn snapshot_read_preserves_cancellation_and_deadline_during_handoff() {
     for cancel in [true, false] {
         let swap = Swap::new();
         let pool = swap.archive.reads().unwrap();
-        let serving = pool.reader().unwrap();
-        let summaries = summary_requests(&serving);
-        pending(&swap.old, None, Some(&sid("page")));
         let cancellation = swap.archive.archive.stop().child();
         let limit = ReadLimit::without_deadline(cancellation.clone());
-        std::thread::scope(|scope| {
-            let page =
-                scope.spawn(|| limit.scope(|| read(&pool, "session:claude-code:page", None)));
-            let (_, reply) = request_summary(&summaries);
+        limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let page = read(&reader, PAGE, None).unwrap();
+            let cursor = page.document.footer.next.unwrap().request.cursor.unwrap();
             swap.publish();
             let expected = if cancel {
                 cancellation.cancel();
@@ -319,8 +261,10 @@ fn snapshot_read_preserves_cancellation_and_deadline_during_handoff() {
                 limit.stop_by(std::time::Instant::now());
                 Code::DeadlineExceeded
             };
-            reply(Err(interrupted_summary(&swap.old)));
-            assert_eq!(page.join().unwrap().unwrap_err().code(), expected);
+            assert_eq!(
+                read(&reader, PAGE, Some(cursor)).unwrap_err().code(),
+                expected
+            );
         });
     }
 }

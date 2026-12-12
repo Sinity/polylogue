@@ -1,13 +1,9 @@
-//! Reading transcript lines (`transcript_line`), which the
-//! session summary writes ([`crate::summary::lines`]): a session's lines in
-//! a range either way, their counts before a place, the lines of one kind,
-//! and a call's lines. A read of a session whose summary is pending asks the
-//! summary worker for that session first and waits for it, so a read made
-//! right after a commit shows what the commit wrote.
+//! Read transcript lines and counters in the same snapshot as their source
+//! rows. Composition publishes them together, independently of pending
+//! session figures.
 use crate::ConnExt as _;
 use crate::read::SessionMessageSource;
 use crate::row::Rows as _;
-use crate::summary::ask::Answer;
 use crate::summary::lines::LineState;
 use crate::{Reader, Result, StoreError};
 use entry_bytes::{EntryOf, decode};
@@ -16,8 +12,7 @@ use polylogue_model::{
     read::{EntryClass, IndexEntry, ItemCounts},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) mod entry_bytes;
 
@@ -101,44 +96,6 @@ pub(crate) fn line_version(conn: &Connection, session_pk: i64) -> Result<Option<
             })
         })
         .transpose()
-}
-
-// Seeking the first summary of another session is progress. Repeated waits
-// and changes of index consume the read's allowance for restarting.
-const UNPRODUCTIVE_RESTARTS: usize = 8;
-const SUMMARY_PENDING: &str = "its transcript summary is pending in this snapshot";
-
-#[derive(Default)]
-pub(crate) struct TranscriptAttempt {
-    active: Cell<bool>,
-    wait_for: RefCell<Option<SummaryWait>>,
-}
-
-struct ActiveTranscript<'a>(&'a TranscriptAttempt);
-
-impl Drop for ActiveTranscript<'_> {
-    fn drop(&mut self) {
-        self.0.wait_for.borrow_mut().take();
-        self.0.active.set(false);
-    }
-}
-
-struct SummaryWait {
-    session: SessionId,
-    index: (u64, u64),
-    answer: Option<Answer>,
-}
-
-fn summary_worker_stopped(error: &StoreError) -> bool {
-    match error {
-        StoreError::WriterGone => true,
-        StoreError::Failed(failure) => {
-            failure.subject == "summary"
-                && failure.code == polylogue_model::Code::Store
-                && failure.cause == polylogue_model::Cause::Stopping
-        }
-        _ => false,
-    }
 }
 
 /// The stored entries of a session from `from` on.
@@ -446,21 +403,6 @@ pub struct StoredRecord {
 }
 
 impl Reader<'_> {
-    /// Substitutes a controlled summary responder on this synthetic index.
-    #[cfg(feature = "fixture")]
-    pub fn serve_summaries_for_test(
-        &self,
-        respond: impl Fn(SessionId, Box<dyn FnOnce(Result<bool>) + Send>) + Send + 'static,
-    ) -> Result<()> {
-        self.index_files()?.summaries.serve(move |request| {
-            respond(
-                request.session.clone(),
-                Box::new(|answer| request.answer(answer)),
-            );
-        });
-        Ok(())
-    }
-
     /// A session's own message count, as derived, when it is stored and
     /// counted.
     pub fn own_message_count(&self, id: &SessionId) -> Result<Option<u64>> {
@@ -526,12 +468,10 @@ impl Reader<'_> {
         Ok(Some(StoredRecord { input, bytes }))
     }
 
-    /// A session's lines, or `None` when the session is not stored. One
-    /// range scan, after the session's summary when it is pending. A stored
-    /// session with no lines (none summarized, or its last line moved to
-    /// another session) reads as empty.
+    /// A stored session with no lines reads as empty. Only a missing
+    /// session returns `None`.
     pub fn item_index(&self, id: &SessionId) -> Result<Option<StoredItems>> {
-        let Some(pk) = self.summarized(id)? else {
+        let Some(crate::row::SessionPk(pk)) = self.session_pk(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
@@ -552,10 +492,9 @@ impl Reader<'_> {
     }
 
     /// What a session parse needs of a session before reading any of its
-    /// lines, or `None` when the session is not stored: read after the
-    /// session's summary when it is pending.
+    /// lines, or `None` when the session is not stored.
     pub fn item_state(&self, id: &SessionId) -> Result<Option<ItemState>> {
-        let Some(pk) = self.summarized(id)? else {
+        let Some(crate::row::SessionPk(pk)) = self.session_pk(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
@@ -575,115 +514,6 @@ impl Reader<'_> {
             entries: counter(state.entries)?,
             counts: decode_counts(&state.counts)?,
         }))
-    }
-
-    /// Runs a read against one snapshot at a time. A pending transcript
-    /// summary ends the attempt before any data from a newer snapshot can
-    /// enter it. Only the summary request that ended the attempt is retried.
-    /// Use this while preparing a reply, before any output has been sent.
-    pub fn with_transcript<T, E: From<StoreError>>(
-        &self,
-        mut read: impl FnMut() -> std::result::Result<T, E>,
-        store_error: impl Fn(&E) -> Option<&StoreError>,
-    ) -> std::result::Result<T, E> {
-        if self.transcript.active.replace(true) {
-            return read();
-        }
-        let _active = ActiveTranscript(&self.transcript);
-        let mut asked = HashSet::new();
-        let mut remaining = UNPRODUCTIVE_RESTARTS;
-        loop {
-            let result = read();
-            let Some(wait) = self.transcript.wait_for.borrow_mut().take() else {
-                return result;
-            };
-            let reference = format!("session:{}", wait.session);
-            if !matches!(result.as_ref().err().and_then(&store_error),
-                Some(StoreError::ReferenceUnavailable { reference: failed, reason })
-                    if failed == &reference && reason == SUMMARY_PENDING)
-            {
-                return result;
-            }
-            self.check()?;
-            let repeated = !asked.insert(wait.session.clone());
-            if repeated {
-                remaining =
-                    remaining
-                        .checked_sub(1)
-                        .ok_or_else(|| StoreError::ReferenceUnavailable {
-                            reference: reference.clone(),
-                            reason: "its transcript kept changing during the read".into(),
-                        })?;
-            }
-            let moved = self.wait_for_summary(wait)?;
-            if moved && !repeated {
-                remaining =
-                    remaining
-                        .checked_sub(1)
-                        .ok_or_else(|| StoreError::ReferenceUnavailable {
-                            reference,
-                            reason: "the index kept changing during the read".into(),
-                        })?;
-            }
-        }
-    }
-
-    fn wait_for_summary(&self, wait: SummaryWait) -> Result<bool> {
-        self.restart()?;
-        let answer =
-            crate::read::limit::ReadLimit::during_stage("waiting for transcript summary", || {
-                wait.answer.map_or(Ok(false), |answer| {
-                    answer.wait(self.limit(), self.archive().stop())
-                })
-            });
-        self.check()?;
-        match answer {
-            Ok(_) => Ok(self.index_identity()? != wait.index),
-            Err(error) => {
-                if summary_worker_stopped(&error)
-                    && self
-                        .selected_index_identity()
-                        .is_ok_and(|index| index != wait.index)
-                    && self.index_identity()? != wait.index
-                {
-                    return Ok(true);
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Reads the session's key once its summary is current in the snapshot.
-    /// With no worker on the selected index, reads its materialized lines.
-    pub(crate) fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
-        self.with_transcript(|| self.summarized_in_snapshot(session), |error| Some(error))
-    }
-
-    fn summarized_in_snapshot(&self, session: &SessionId) -> Result<Option<i64>> {
-        let Some(crate::row::SessionPk(session_pk)) = self.session_pk(session)? else {
-            return Ok(None);
-        };
-        let pending: bool = self
-            .conn()?
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?1)")?
-            .query_row([session_pk], |row| row.get(0))?;
-        if !pending {
-            return Ok(Some(session_pk));
-        }
-        let files = self.index_files()?;
-        let answer = files.summaries.ask(session.clone());
-        if answer.is_none() && self.selected_index_identity()? == files.identity {
-            return Ok(Some(session_pk));
-        }
-        self.transcript.wait_for.replace(Some(SummaryWait {
-            session: session.clone(),
-            index: files.identity,
-            answer,
-        }));
-        Err(StoreError::ReferenceUnavailable {
-            reference: format!("session:{session}"),
-            reason: SUMMARY_PENDING.into(),
-        })
     }
 
     /// Entries in `from..until`, forward from `from` or backward from

@@ -1,6 +1,7 @@
 //! Reading a transcript while the index still owes derived work.
 use crate::operation::{Context, Invocation};
 use crate::{CompileInput, Error, ReadRequest, ReadServices};
+use polylogue_model::missing::{Missing, MissingKind};
 use polylogue_model::read::*;
 use polylogue_store::Reader;
 use serde_json::json;
@@ -15,11 +16,8 @@ impl ReadServices for Services {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.requests
     }
-    fn missing(
-        &self,
-        _: &Reader<'_>,
-    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
-        Ok(Vec::new())
+    fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>> {
+        reader.missing(&[])
     }
     fn compiled<T>(
         &self,
@@ -64,20 +62,23 @@ impl ReadServices for Services {
 }
 
 #[test]
-fn pending_transcript_stream_has_its_parent_and_the_final_snapshot() {
+fn snapshot_read_page_and_stream_keep_parent_and_child_while_summaries_are_held() {
     use polylogue_model::{LinkKind, MessageId, bundle::Record};
-    use polylogue_store::fixture::writer::{WriterArchive, link, prose};
+    use polylogue_store::fixture::writer::{WriterArchive, link, prose, sid};
     use polylogue_store::read::limit::ReadLimit;
     use std::time::Duration;
 
     let mut archive = WriterArchive::new();
     let background = archive.writer.sender().pause_summary_for_test();
-    archive.write_underived("background", prose("background", 0, 1, "unrelated"));
+    let mut parent = prose("parent", 0, 1, "before the fork");
+    parent.extend(prose("parent", 1, 2, "outside the inherited prefix"));
+    archive.write_underived("parent", parent);
     background.wait().unwrap();
     archive.mid_parse = true;
-    archive.write_underived("parent", prose("parent", 0, 2, "before the fork"));
+    let parent_id = MessageId::parse("claude-code:parent-p0").unwrap();
+    let child_id = MessageId::parse("claude-code:child-p0").unwrap();
     let mut fork = link(LinkKind::Fork, "claude-code:parent", "claude-code:child");
-    fork.branch_point = Some(MessageId::parse("claude-code:parent-p0").unwrap());
+    fork.branch_point = Some(parent_id.clone());
     archive.links.push(fork);
     archive.write_underived("child", prose("child", 0, 3, "after the fork"));
 
@@ -99,18 +100,64 @@ fn pending_transcript_stream_has_its_parent_and_the_final_snapshot() {
             ..ReadOptions::default()
         },
     );
-    request.delivery = ReadDelivery::Stream;
-
     let pool = archive.reads().unwrap();
     let limit = ReadLimit::new(Duration::from_secs(5), archive.archive.stop().child());
     let mut output = Vec::new();
-    let (before, after) = limit.scope(|| {
-        let reader = pool.reader().unwrap();
-        let before = reader.read_position().unwrap();
-        crate::stream(&reader, &services, &request, &operation, &mut output).unwrap();
-        (before, reader.read_position().unwrap())
-    });
-    assert!(after.index > before.index);
+    let page =
+        limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let before = reader.read_position().unwrap();
+            crate::resolve_start(&reader, &operation, &mut request).unwrap();
+            let mut request = crate::with_alternates(&reader, &services, request).unwrap();
+            let (page, _) = crate::page(&reader, &services, &request, &operation, None).unwrap();
+            assert_eq!(page.snapshot.read_position, before);
+            assert!(page.snapshot.missing.contains(&Missing::counted(
+                MissingKind::SessionDetails,
+                2,
+                false
+            )));
+
+            // A fresh transaction can see the append. Streaming the accepted read
+            // must still return both the original prefix and the original tail.
+            archive.write_underived("child", prose("child", 1, 4, "new tail"));
+            let fresh = pool.reader().unwrap();
+            let advanced = fresh.read_position().unwrap();
+            assert!(advanced.index > before.index);
+            let (latest, _) = crate::page(&fresh, &services, &request, &operation, None).unwrap();
+            assert_eq!(latest.snapshot.read_position, advanced);
+            assert!(
+                latest.document.items.iter().any(
+                    |item| matches!(&item.kind, ItemKind::Text { text } if text == "new tail")
+                )
+            );
+            request.delivery = ReadDelivery::Stream;
+            crate::stream(&reader, &services, &request, &operation, &mut output).unwrap();
+            assert_eq!(reader.read_position().unwrap(), before);
+            assert_eq!(pool.reader().unwrap().read_position().unwrap(), advanced);
+            page
+        });
+    let text: Vec<_> = page
+        .document
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Text { text } => Some((text.as_str(), item.source.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            (
+                "before the fork",
+                Source::block(&parent_id, &sid("parent"), 0, true)
+            ),
+            (
+                "after the fork",
+                Source::block(&child_id, &sid("child"), 0, false)
+            ),
+        ]
+    );
     let output = std::str::from_utf8(&output).unwrap();
     let header: ReadHeader = serde_json::from_str(
         output
@@ -121,17 +168,38 @@ fn pending_transcript_stream_has_its_parent_and_the_final_snapshot() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(header.snapshot.unwrap().read_position, after);
-    let originals: Vec<_> = output
+    assert_eq!(
+        ReadPageSnapshot::from(header.snapshot.as_deref().unwrap()),
+        page.snapshot
+    );
+    let records: Vec<_> = output
         .split("\n\n")
         .filter_map(|event| event.strip_prefix("event: record\ndata: "))
         .map(|record| serde_json::from_str::<ReadRecord>(record).unwrap())
+        .collect();
+    let originals: Vec<_> = records
+        .iter()
         .filter_map(|record| match record.record()? {
-            Record::Message(message) => Some(message.message.id.to_string()),
+            Record::Message(message) => {
+                message.validate().unwrap();
+                Some((message.owner.clone(), message.message.id.clone()))
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(originals, ["claude-code:parent-p0", "claude-code:child-p0"]);
+    assert_eq!(
+        originals,
+        [(sid("parent"), parent_id), (sid("child"), child_id)]
+    );
+    let items: Vec<_> = records
+        .iter()
+        .flat_map(ReadRecord::parts)
+        .filter_map(|part| match part {
+            ReadPart::Item(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items, page.document.items);
     background.release();
 }
 

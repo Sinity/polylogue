@@ -351,7 +351,7 @@ fn make_header(
 
 /// A session reading composed from one pinned reader, before any of its
 /// entries is laid out.
-pub(super) struct SessionReading {
+struct SessionReading {
     /// The request as accepted: its seen marks bound to every physical owner.
     request: ReadRequest,
     /// An explicit start in the prefix makes that prefix part of the layout.
@@ -376,41 +376,11 @@ struct PositionedItem {
     item: ReadItem,
 }
 
-/// Retry before using a snapshot that had to be released for a summary.
-/// The cursor and the accepted start are checked again before reading from
-/// the new snapshot.
-pub(super) fn with_snapshot<T>(
-    reader: &Reader<'_>,
-    request: &ReadRequest,
-    operation: &crate::operation::Context,
-    scope: Scope,
-    mut read: impl FnMut(&ReadRequest, Scope) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let mut first_scope = Some(scope);
-    reader.with_transcript(
-        || {
-            if let Some(scope) = first_scope.take() {
-                return read(request, scope);
-            }
-            let mut request = request.clone();
-            super::resolve_start(reader, operation, &mut request)?;
-            super::validate_at(reader, &request)?;
-            let scope = self::scope(reader, &request.target)?
-                .ok_or_else(|| Error::not_found(&request.target))?;
-            read(&request, scope)
-        },
-        |error| match error {
-            Error::Store(error) => Some(error),
-            _ => None,
-        },
-    )
-}
-
 impl SessionReading {
     /// Compose, bind to the accepted start, choose the shown runs, and
     /// prepare the header and lead lines. `opened` is the verified cursor
     /// of a continuation page.
-    pub(super) fn open(
+    fn open(
         reader: &Reader<'_>,
         request: &ReadRequest,
         operation: &crate::operation::Context,
@@ -752,9 +722,10 @@ pub(super) fn stream(
     services: &impl ReadServices,
     request: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
-    mut reading: SessionReading,
+    scope: Scope,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
+    let mut reading = SessionReading::open(reader, request, operation, scope, None)?;
     let attribution = reading.runs.request.take();
     let shown = reading.shown(reader)?;
     let check = || still_wanted(reader);

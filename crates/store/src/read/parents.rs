@@ -94,21 +94,10 @@ impl<'a> Reader<'a> {
         &self,
         id: &SessionId,
     ) -> Result<(Vec<polylogue_model::read::CompositionPart>, Parents, bool)> {
-        let (pk, keys, issues, unstored) = loop {
-            let restarts = self.restarts();
-            let Some(pk) = self.session_pk(id)? else {
-                return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
-            };
-            let mut sources = HashSet::new();
-            let (keys, issues, unstored) =
-                parent_keys(self.conn()?, pk, id, KeyScope::Inherited(&mut sources))?;
-            for session in &sources {
-                self.summarized(session)?;
-            }
-            if self.restarts() == restarts {
-                break (pk, keys, issues, unstored);
-            }
+        let Some(pk) = self.session_pk(id)? else {
+            return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
         };
+        let (keys, issues, unstored) = parent_keys(self.conn()?, pk, id, KeyScope::Inherited)?;
         let parents = Parents { issues };
         if keys.is_empty() {
             return Ok((Vec::new(), parents, unstored));
@@ -242,7 +231,6 @@ fn parent_frame(
     pk: SessionPk,
     session: SessionId,
     active: &HashSet<SessionPk>,
-    scope: &mut KeyScope<'_>,
 ) -> Result<Frame> {
     let mut frame = Frame {
         pk,
@@ -322,9 +310,6 @@ fn parent_frame(
             frame.issues.push(ParentIssue::Cycle { session: parent });
             continue;
         }
-        if let KeyScope::Inherited(sources) = scope {
-            sources.insert(parent.clone());
-        }
         if let Some(point) = point {
             frame.through = Some((parent_pk, parent, point.clone()));
         } else {
@@ -356,41 +341,32 @@ fn require_complete(issues: &[ParentIssue]) -> Result<()> {
     }
 }
 
-enum KeyScope<'a> {
+enum KeyScope {
     Complete,
-    /// Track every source of the prefix, even when its previous summary
-    /// hides the branch point and the walk retains none of its keys.
-    Inherited(&'a mut HashSet<SessionId>),
+    Inherited,
 }
 
 fn parent_keys(
     conn: &Connection,
     pk: SessionPk,
     id: &SessionId,
-    mut scope: KeyScope<'_>,
+    scope: KeyScope,
 ) -> Result<(Vec<Key>, Vec<ParentIssue>, bool)> {
     let mut active = HashSet::from([pk]);
     let mut frames = Vec::new();
-    let mut frame = parent_frame(conn, pk, id.clone(), &active, &mut scope)?;
+    let mut frame = parent_frame(conn, pk, id.clone(), &active)?;
     // At most one undisputed cut per child. Direct copies add no recursion.
     while let Some((parent_pk, parent, point)) = frame.through.take() {
         crate::cancellation::check_current()?;
         active.insert(parent_pk);
         frames.push((frame, point));
-        frame = parent_frame(conn, parent_pk, parent, &active, &mut scope)?;
+        frame = parent_frame(conn, parent_pk, parent, &active)?;
     }
 
     // Reuse one composed prefix as cuts are applied on the way back down.
     let mut keys = Vec::new();
     loop {
         crate::cancellation::check_current()?;
-        if let KeyScope::Inherited(sources) = &mut scope {
-            for item in &frame.copied {
-                if !sources.contains(&item.key.session) {
-                    sources.insert(item.key.session.clone());
-                }
-            }
-        }
         let (copied, issue) = copied_order(&frame.session, frame.copied)?;
         frame.issues.extend(issue);
         // A through-prefix can reach a row now owned here. Keep its own
