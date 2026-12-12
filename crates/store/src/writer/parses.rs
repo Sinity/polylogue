@@ -906,58 +906,37 @@ pub(crate) fn read_version_parse(
     for id in ids {
         for held in super::session_rows::message_statements(conn, id)? {
             if held.hash == hash {
-                found.push((
-                    (held.input, held.chain, held.session, id),
-                    (held.text_keys, held.layout, held.stored),
-                ));
+                found.push(held);
             }
         }
     }
-    found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    merge_version(
-        conn,
-        reader,
-        hash,
-        found.into_iter().map(|(_, version)| version).collect(),
-    )
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.sort_unstable_by(|a, b| a.source_order().cmp(&b.source_order()));
+    merge_version(conn, reader, &found.iter().collect::<Vec<_>>()).map(Some)
 }
 
-/// One version of a message from the statements that hold it, each given
-/// as its text keys, block layout and content: statements that each hold
-/// some of the version's blocks together hold every block any of them
-/// holds.
-pub(crate) fn merge_version(
+/// Read all suppliers of one version in stable source order. The first
+/// supplier of each ordinal owns its piece and text together. Every later
+/// supplier still has to agree, including complete views.
+pub(super) fn merge_version(
     conn: &Connection,
     reader: &mut crate::content::Reader,
-    hash: &[u8],
-    versions: Vec<(
-        String,
-        crate::encoding::ParseLayout,
-        crate::content::ContentRange,
-    )>,
-) -> Result<Option<StoredParse>> {
-    if versions.iter().all(|(_, layout, _)| layout.is_complete()) {
-        return versions
-            .into_iter()
-            .next()
-            .map(|(keys, layout, content)| {
-                read_known_parse(conn, reader, &keys, &layout, hash, content)
-            })
-            .transpose();
-    }
-    let mut merged: Option<(Message, polylogue_model::bundle::ShownBlocks)> = None;
-    let mut blocks = HashMap::new();
-    for (keys, layout, content) in versions {
-        // Another complete statement of this hash supplies no new blocks.
-        // A sparse statement can still disagree after the union is complete.
-        if layout.is_complete()
-            && merged.as_ref().is_some_and(|(message, selection)| {
-                selection.block_count == message.blocks.len() as u64
-            })
-        {
-            continue;
-        }
-        let stored = read_known_parse(conn, reader, &keys, &layout, hash, content)?;
+    sources: &[&super::session_rows::MessageStatement],
+) -> Result<StoredParse> {
+    use polylogue_model::bundle::BlockUnion;
+    let mut merged: Option<BlockUnion> = None;
+    let mut locations = HashMap::new();
+    for held in sources {
+        let stored = read_known_parse(
+            conn,
+            reader,
+            &held.text_keys,
+            &held.layout,
+            &held.hash,
+            held.stored,
+        )?;
         for ((&ordinal, piece), text_id) in stored
             .selection
             .block_ordinals
@@ -965,35 +944,26 @@ pub(crate) fn merge_version(
             .zip(stored.pieces)
             .zip(stored.text_ids)
         {
-            blocks.entry(ordinal).or_insert((piece, text_id));
+            locations.entry(ordinal).or_insert((piece, text_id));
         }
-        let (message, selection) = (stored.message, stored.selection);
-        merged = Some(match merged {
-            None => (message, selection),
-            Some((held, held_selection)) => held_selection
-                .merge(&held, &selection, &message)?
-                .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?,
-        });
+        if let Some(union) = &mut merged {
+            union.add(stored.message, stored.selection)?;
+        } else {
+            merged = Some(BlockUnion::new(stored.message, stored.selection)?);
+        }
     }
-    merged
-        .map(|(message, selection)| {
-            let mut pieces = Vec::with_capacity(selection.block_ordinals.len());
-            let mut text_ids = Vec::with_capacity(selection.block_ordinals.len());
-            for ordinal in &selection.block_ordinals {
-                let (piece, text_id) = blocks.get(ordinal).ok_or_else(|| {
-                    StoreError::Invalid("a merged block has no stored piece".into())
-                })?;
-                pieces.push(*piece);
-                text_ids.push(*text_id);
-            }
-            Ok(StoredParse {
-                message,
-                selection,
-                pieces,
-                text_ids,
-            })
-        })
-        .transpose()
+    let (message, selection) = merged.expect("a version has a supplier").finish()?;
+    let (pieces, text_ids) = selection
+        .block_ordinals
+        .iter()
+        .map(|ordinal| locations[ordinal])
+        .unzip();
+    Ok(StoredParse {
+        message,
+        selection,
+        pieces,
+        text_ids,
+    })
 }
 
 /// An event as a stored piece holds it: its fields, then its data.

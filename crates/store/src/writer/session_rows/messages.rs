@@ -6,6 +6,8 @@ use super::*;
 use crate::content::ContentRange;
 use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
+use polylogue_model::bundle::BlockUnion;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -48,6 +50,10 @@ pub(crate) struct MessageStatement {
 }
 
 impl MessageStatement {
+    pub(in crate::writer) fn source_order(&self) -> (&str, i64, &str, &str) {
+        (&self.input, self.chain, &self.id, &self.session)
+    }
+
     fn session_key(&self) -> (String, String) {
         (
             self.id.clone(),
@@ -608,10 +614,9 @@ pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames
                 }
             }
         }
-        let mut checked = BTreeSet::new();
-        for held in &standing {
-            if standing.len() > 1 && !held.layout.is_complete() && checked.insert(&held.hash) {
-                merge_sparse(tx, &mut reader, &held.hash, &standing)?;
+        for suppliers in sparse_versions(&standing).values() {
+            if suppliers.len() > 1 {
+                parses::merge_version(tx, &mut reader, suppliers)?;
             }
         }
     }
@@ -1233,21 +1238,20 @@ pub(in crate::writer) fn write(
                         &old.hash,
                         old.stored,
                     )?;
-                    Some((value.message, value.selection))
+                    Some(BlockUnion::new(value.message, value.selection)?)
                 } else {
                     None
                 };
                 for index in fragments {
                     let incoming = step.rows.message_value(index)?;
                     let view = step.rows.messages[index].1.selection();
-                    union = Some(match union {
-                        Some((message, selection)) => selection
-                            .merge(&message, &view, &incoming)?
-                            .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?,
-                        None => (incoming, view),
-                    });
+                    if let Some(union) = &mut union {
+                        union.add(incoming, view)?;
+                    } else {
+                        union = Some(BlockUnion::new(incoming, view)?);
+                    }
                 }
-                let (mut message, selection) = union.expect("at least one fragment");
+                let (mut message, selection) = union.expect("at least one fragment").finish()?;
                 let mut packer = crate::content::Packer::default();
                 // Each decoded block already carries its source markers.
                 // The merged local indices can differ from either input's.
@@ -1460,47 +1464,77 @@ impl MessageHeaders {
     }
 }
 
-enum MessageCandidate {
-    Fields(Rc<MessageHeader>),
-    Sparse {
-        value: Box<ParsedMessage>,
-        blocks: Option<[u8; 32]>,
-    },
+/// Group all standing suppliers, including those without a vote. Only
+/// versions with sparse observations need a union. A complete candidate
+/// still reads its own piece and keeps its own statement credit.
+type SparseVersions<'a> = BTreeMap<&'a [u8], Vec<&'a MessageStatement>>;
+
+fn sparse_versions(standing: &[MessageStatement]) -> SparseVersions<'_> {
+    let mut versions = SparseVersions::new();
+    for held in standing {
+        if !held.layout.is_complete() {
+            versions.entry(&held.hash).or_default();
+        }
+    }
+    if !versions.is_empty() {
+        for held in standing {
+            if let Some(sources) = versions.get_mut(held.hash.as_slice()) {
+                sources.push(held);
+            }
+        }
+        for sources in versions.values_mut() {
+            sources.sort_unstable_by(|a, b| a.source_order().cmp(&b.source_order()));
+        }
+    }
+    versions
 }
 
-impl MessageCandidate {
-    fn sparse(value: ParsedMessage) -> Result<Self> {
-        // The stored block hash covers just the fragment. Compare what this
-        // version would show, including the positions of any remaining holes.
-        let blocks = if value.selection.block_count == value.message.blocks.len() as u64 {
-            value.message.blocks_hash()?.map(|hash| hash.0)
+/// Evidence for ranking a version at one destination in this publication.
+/// No block payload survives the comparison with the next version.
+struct SparseSummary {
+    header: Rc<MessageHeader>,
+    blocks: Option<[u8; 32]>,
+    texts: Vec<i64>,
+}
+
+impl SparseSummary {
+    fn of(value: parses::StoredParse) -> Result<Self> {
+        let parses::StoredParse {
+            mut message,
+            selection,
+            text_ids,
+            ..
+        } = value;
+        let count = message.blocks.len();
+        // The fragment's stored hash cannot establish agreement. Holes and
+        // their original positions distinguish otherwise identical views.
+        let blocks = if selection.block_count == count as u64 {
+            message.blocks_hash()?.map(|hash| hash.0)
         } else {
             Some(crate::encoding::value_hash(&(
-                value.selection.block_count,
-                &value.selection.block_ordinals,
-                &value.message.blocks,
+                selection.block_count,
+                selection.block_ordinals,
+                &message.blocks,
             ))?)
         };
-        Ok(Self::Sparse {
-            value: Box::new(value),
+        message.blocks = Vec::new();
+        Ok(Self {
+            header: Rc::new(MessageHeader {
+                message,
+                blocks: count,
+            }),
             blocks,
+            texts: text_ids.into_iter().flatten().collect(),
         })
-    }
-
-    fn fields(&self) -> (&Message, bool) {
-        match self {
-            Self::Fields(header) => (&header.message, header.blocks > 0),
-            Self::Sparse { value, .. } => (&value.message, !value.message.blocks.is_empty()),
-        }
     }
 }
 
 /// One eligible statement and the evidence used to compare it. Its
 /// resolved placement can differ from its original stated session.
 struct Candidate<'a> {
-    position: usize,
     statement: &'a MessageStatement,
-    value: MessageCandidate,
+    header: Rc<MessageHeader>,
+    sparse: Option<&'a SparseSummary>,
     kind: Option<SessionKind>,
     session: String,
     observed: Option<i64>,
@@ -1516,8 +1550,8 @@ impl Candidate<'_> {
         reader: &mut crate::content::Reader,
     ) -> Result<bool> {
         let (current, original) = (self.statement, partial.statement);
-        let (message, _) = self.value.fields();
-        let (prior, _) = partial.value.fields();
+        let message = &self.header.message;
+        let prior = &partial.header.message;
         if self.kind != Some(SessionKind::Compaction)
             || partial.kind != Some(SessionKind::Main)
             || current.id != original.id
@@ -1563,17 +1597,14 @@ impl Candidate<'_> {
                     if !start.is_empty() && whole.len() > start.len() && whole.starts_with(start)))
     }
 
-    fn texts(&self) -> Result<Vec<i64>> {
-        match &self.value {
-            MessageCandidate::Fields(_) => text_sequence(self.statement),
-            MessageCandidate::Sparse { value, .. } => {
-                Ok(value.text_ids.iter().flatten().copied().collect())
-            }
+    fn texts(&self) -> Result<Cow<'_, [i64]>> {
+        match self.sparse {
+            Some(summary) => Ok(Cow::Borrowed(&summary.texts)),
+            None => text_sequence(self.statement).map(Cow::Owned),
         }
     }
 
     fn parse(&self) -> compose::MessageClaim<'_> {
-        let (message, has_content) = self.value.fields();
         compose::MessageClaim {
             input: &self.statement.input,
             route: self.statement.route,
@@ -1582,37 +1613,14 @@ impl Candidate<'_> {
             observed: self.observed,
             completion: self.statement.completion,
             hash: &self.statement.hash,
-            blocks: match &self.value {
-                MessageCandidate::Fields(_) => self.statement.blocks_hash.as_deref(),
-                MessageCandidate::Sparse { blocks, .. } => {
-                    blocks.as_ref().map(|hash| hash.as_slice())
-                }
+            blocks: match self.sparse {
+                Some(summary) => summary.blocks.as_ref().map(|hash| hash.as_slice()),
+                None => self.statement.blocks_hash.as_deref(),
             },
-            has_content,
-            message,
+            has_content: self.header.blocks > 0,
+            message: &self.header.message,
         }
     }
-}
-
-fn merge_sparse(
-    tx: &Connection,
-    reader: &mut crate::content::Reader,
-    hash: &[u8],
-    standing: &[MessageStatement],
-) -> Result<Option<parses::StoredParse>> {
-    let mut versions: Vec<_> = standing.iter().filter(|held| held.hash == hash).collect();
-    versions.sort_unstable_by(|a, b| {
-        (&a.input, a.chain, &a.id, &a.session).cmp(&(&b.input, b.chain, &b.id, &b.session))
-    });
-    parses::merge_version(
-        tx,
-        reader,
-        hash,
-        versions
-            .into_iter()
-            .map(|held| (held.text_keys.clone(), held.layout.clone(), held.stored))
-            .collect(),
-    )
 }
 
 struct ReducedMessage<'a> {
@@ -1625,27 +1633,27 @@ struct ReducedMessage<'a> {
 }
 
 impl<'c> CompositionWork<'_, 'c> {
-    /// A sparse statement shows every block its version's statements hold.
-    fn value(
+    fn body(
         &mut self,
         held: &MessageStatement,
-        standing: &[MessageStatement],
-    ) -> Result<ParsedMessage> {
+        versions: &SparseVersions<'_>,
+    ) -> Result<parses::StoredParse> {
         self.headers.work.full_values += 1;
-        if !held.layout.is_complete()
-            && let Some(merged) =
-                merge_sparse(self.context.tx, &mut self.reader, &held.hash, standing)?
-        {
-            return ParsedMessage::of(merged);
+        if !held.layout.is_complete() {
+            return parses::merge_version(
+                self.context.tx,
+                &mut self.reader,
+                &versions[held.hash.as_slice()],
+            );
         }
-        ParsedMessage::of(parses::read_known_parse(
+        parses::read_known_parse(
             self.context.tx,
             &mut self.reader,
             &held.text_keys,
             &held.layout,
             &held.hash,
             held.stored,
-        )?)
+        )
     }
 
     /// Compose one projection from its statements at the accepted cut,
@@ -1694,11 +1702,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 held.content_named && self.facts.newer_complete(tx, held.input_pk, held.chain)?;
         }
         candidates.retain(|&i| !retracted[i]);
-        candidates.sort_unstable_by(|&a, &b| {
-            let a = &standing[a];
-            let b = &standing[b];
-            (&a.input, a.chain, &a.id, &a.session).cmp(&(&b.input, b.chain, &b.id, &b.session))
-        });
+        candidates.sort_unstable_by_key(|&i| standing[i].source_order());
         if row.is_none() && !candidates.is_empty() {
             self.counts.inserted_messages += 1;
         } else {
@@ -1740,45 +1744,53 @@ impl<'c> CompositionWork<'_, 'c> {
         members: &[usize],
     ) -> Result<ReducedMessage<'a>> {
         let tx = self.context.tx;
+        let versions = sparse_versions(standing);
         let (main, owner, groups, mut value) = if let [only] = members {
             (
                 *only,
                 None,
                 Vec::new(),
-                self.value(&standing[*only], standing)?,
+                ParsedMessage::of(self.body(&standing[*only], &versions)?)?,
             )
         } else {
+            let mut summaries = HashMap::new();
+            for &i in members {
+                let held = &standing[i];
+                if !held.layout.is_complete()
+                    && let std::collections::hash_map::Entry::Vacant(slot) =
+                        summaries.entry(held.hash.as_slice())
+                {
+                    slot.insert(SparseSummary::of(self.body(held, &versions)?)?);
+                }
+            }
             let mut candidates = Vec::with_capacity(members.len());
             for &i in members {
                 let held = &standing[i];
                 let kind = self.facts.kind(tx, held)?;
                 let observed = self.facts.export_activity_at(tx, held)?;
-                let mut value = if held.layout.is_complete() {
+                let (mut header, sparse) = if held.layout.is_complete() {
                     let header = self.headers.read(held.stored, || {
                         crate::encoding::read_message_fields(self.reader.bytes(tx, held.stored)?)
                     })?;
                     held.layout.check_count(header.blocks)?;
-                    MessageCandidate::Fields(header)
+                    (header, None)
                 } else {
-                    MessageCandidate::sparse(self.value(held, standing)?)?
+                    let summary = &summaries[held.hash.as_slice()];
+                    (Rc::clone(&summary.header), Some(summary))
                 };
                 let session = self.ids.session(&held.session)?;
-                if let Some(parent) = &value.fields().0.parent {
+                if let Some(parent) = &header.message.parent {
                     let stated = parent.to_string();
                     let named = self.ids.named_in(&session, &stated)?;
                     if named != stated {
-                        let message = match &mut value {
-                            MessageCandidate::Fields(header) => &mut Rc::make_mut(header).message,
-                            MessageCandidate::Sparse { value, .. } => &mut value.message,
-                        };
-                        message.parent =
+                        Rc::make_mut(&mut header).message.parent =
                             Some(MessageId::parse(&named).map_err(StoreError::invalid)?);
                     }
                 }
                 candidates.push(Candidate {
-                    position: i,
                     statement: held,
-                    value,
+                    header,
+                    sparse,
                     kind,
                     session,
                     observed,
@@ -1800,6 +1812,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 let headers = &mut self.headers;
                 let known = &mut self.stated_parents;
                 let mut resolved = BTreeMap::new();
+                let mut main_texts = None;
+                let mut twins = HashMap::new();
                 compose::message::<StoreError>(
                     &inputs,
                     owner.as_deref(),
@@ -1828,9 +1842,27 @@ impl<'c> CompositionWork<'_, 'c> {
                         Ok(answer)
                     },
                     |n, main| {
-                        // Two statements without text say nothing alike.
-                        let texts = candidates[n].texts()?;
-                        Ok(!texts.is_empty() && texts == candidates[main].texts()?)
+                        // The content winner is fixed for this comparison.
+                        // Each sparse version has one ordered text sequence.
+                        let candidate = &candidates[n];
+                        let hash = candidate.statement.hash.as_slice();
+                        if candidate.sparse.is_some()
+                            && let Some(&same) = twins.get(hash)
+                        {
+                            return Ok(same);
+                        }
+                        let texts = candidate.texts()?;
+                        if texts.is_empty() {
+                            return Ok(false);
+                        }
+                        if main_texts.is_none() {
+                            main_texts = Some(candidates[main].texts()?);
+                        }
+                        let same = main_texts.as_ref() == Some(&texts);
+                        if candidate.sparse.is_some() {
+                            twins.insert(hash, same);
+                        }
+                        Ok(same)
                     },
                     |session, id| {
                         let key = (session.to_owned(), id.to_owned());
@@ -1854,21 +1886,17 @@ impl<'c> CompositionWork<'_, 'c> {
             let groups: Vec<_> = composed
                 .groups
                 .into_iter()
-                .map(|(group, n)| (group, candidates[n].statement))
+                .map(|(group, n)| (group, &standing[members[n]]))
                 .collect();
-            let placement_session = (composed.placement != composed.main)
-                .then(|| candidates[composed.placement].session.clone());
-            let owner = owner.or(placement_session);
-            let content = candidates.swap_remove(composed.main);
-            let main = content.position;
-            let chosen = content.statement;
-            let mut value = match content.value {
-                MessageCandidate::Fields(..) => self.value(chosen, standing)?,
-                MessageCandidate::Sparse { value, .. } => *value,
-            };
+            let main = members[composed.main];
+            let session =
+                owner.unwrap_or_else(|| candidates.swap_remove(composed.placement).session);
+            drop(candidates);
+            drop(summaries);
+            let mut value = ParsedMessage::of(self.body(&standing[main], &versions)?)?;
             composed.message.blocks = std::mem::take(&mut value.message.blocks);
             value.message = composed.message;
-            (main, Some(owner.unwrap_or(content.session)), groups, value)
+            (main, Some(session), groups, value)
         };
         let content = &standing[main];
         let session = match owner {
@@ -2069,7 +2097,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let claims = candidates
             .iter()
             .map(|candidate| {
-                let (message, _) = candidate.value.fields();
+                let message = &candidate.header.message;
                 Ok(compose::ChatGptPlacement {
                     session: &candidate.session,
                     message,

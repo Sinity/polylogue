@@ -7,6 +7,9 @@ use crate::{
 use crate::{CopyMode, CopyRun, PrefixSource};
 use serde::{Deserialize, Serialize};
 
+mod union;
+pub use union::BlockUnion;
+
 pub mod fragments;
 pub use fragments::{
     TextFragment, TextFragmentError, TextFragmentRange, TextFragmentRecord, TextFragmentSource,
@@ -738,59 +741,6 @@ impl ShownBlocks {
             return Err(BundleError::InvalidBlockSelection);
         }
         Ok(())
-    }
-}
-
-impl ShownBlocks {
-    /// Distinct source versions stay distinct. Compatible views of one
-    /// version union original positions; an overlap must contain equal blocks.
-    pub fn merge(
-        &self,
-        message: &Message,
-        other: &Self,
-        other_message: &Message,
-    ) -> Result<Option<(Message, Self)>, BundleError> {
-        self.validate(message.blocks.len())?;
-        other.validate(other_message.blocks.len())?;
-        if self.source_version != other.source_version {
-            return Ok(None);
-        }
-        let mut header = message.clone();
-        header.blocks.clear();
-        let mut other_header = other_message.clone();
-        other_header.blocks.clear();
-        if header != other_header || self.block_count != other.block_count {
-            return Err(BundleError::BlockSelectionConflict);
-        }
-        let mut blocks = std::collections::BTreeMap::new();
-        for (index, block) in self
-            .block_ordinals
-            .iter()
-            .zip(&message.blocks)
-            .chain(other.block_ordinals.iter().zip(&other_message.blocks))
-        {
-            if let Some(previous) = blocks.insert(*index, block.clone())
-                && previous != *block
-            {
-                return Err(BundleError::BlockSelectionConflict);
-            }
-        }
-        let ordinals = blocks.keys().copied().collect();
-        header.blocks = blocks.into_values().collect();
-        let selection = Self {
-            source_version: self.source_version,
-            block_count: self.block_count,
-            block_ordinals: ordinals,
-        };
-        if selection.block_ordinals.len() as u64 == selection.block_count
-            && header
-                .content_hash()
-                .map_err(|e| BundleError::CanonicalMessage(e.to_string()))?
-                != selection.source_version
-        {
-            return Err(BundleError::SourceVersionMismatch);
-        }
-        Ok(Some((header, selection)))
     }
 }
 

@@ -591,3 +591,220 @@ fn a_retired_complete_witness_does_not_certify_reused_bytes() {
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert_eq!(current(&w, &message.id), (partial, selection));
 }
+
+#[test]
+fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() {
+    for restates in [false, true] {
+        let w = test_archive();
+        let losing = original();
+        let mut winner = losing.clone();
+        winner.blocks = vec![Block::Text {
+            text: "preferred".into(),
+        }];
+        write(
+            &w,
+            batch("main", Route::Live, 0, vec![row(0, winner.clone())], &["s"]),
+        );
+        for (source, ordinals) in [("a", &[0, 2][..]), ("b", &[1, 3][..])] {
+            let (part, selection) = selected(&losing, ordinals);
+            let mut read = projected_batch(source, part, selection);
+            read.input.route = Route::Capture;
+            read.parse[0].repeats_whole_conversations = restates;
+            write(&w, read);
+        }
+        assert_eq!(current(&w, &winner.id), selected(&winner, &[0]));
+
+        // The first overlap agrees. Only the last, structured block
+        // contradicts the already covered version.
+        let (mut part, selection) = selected(&losing, &[0, 3]);
+        part.blocks[1] = serde_json::from_value(serde_json::json!(
+            {"type":"other","type_name":"synthetic","data":{"exact":false}}
+        ))
+        .unwrap();
+        let mut late = row(40, part);
+        late.attributes.block_selection = Some(selection);
+        let sibling = text_message("sibling", "s", Role::User, "must roll back", None);
+        let mut bad = batch("z", Route::Capture, 0, vec![row(10, sibling), late], &["s"]);
+        bad.parse[0].repeats_whole_conversations = restates;
+        let bad = w.commit_source(bad, &SOURCE_RECORD).unwrap();
+        w.writer.flush_rows().unwrap();
+        let refusal = admit_unit(&w.writer, bad).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("partial message observations conflict"),
+            "{refusal}"
+        );
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert_eq!(current(&w, &winner.id), selected(&winner, &[0]));
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        assert_eq!(
+            reader.query("SELECT i.id FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY i.id", &[]).unwrap(),
+            [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"}), serde_json::json!({"id":"main"})]
+        );
+        assert_eq!(
+            super::reparse::text_custody(&w),
+            serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
+        );
+    }
+}
+
+/// Measure just the last supplier's admission and publication. Each
+/// earlier supplier already has a standing claim at the start of the window.
+fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
+    let w = test_archive();
+    let mut header = text_message("wide", "s", Role::Assistant, "", Some("end_turn"));
+    header.blocks.clear();
+    let mut full = header.clone();
+    full.blocks = (0..suppliers)
+        .map(|i| Block::Text {
+            text: format!("{i:08}{}", "x".repeat(width - 8)),
+        })
+        .collect();
+    let version = full.content_hash().unwrap();
+    let mut expected: Option<(Message, ShownBlocks)> = None;
+    for (i, block) in full.blocks.iter().enumerate() {
+        let mut part = header.clone();
+        part.blocks.push(block.clone());
+        let selection = if distinct {
+            let mut other = part.clone();
+            other.blocks.push(Block::Text {
+                text: "unobserved".into(),
+            });
+            ShownBlocks {
+                source_version: other.content_hash().unwrap(),
+                block_count: 2,
+                block_ordinals: vec![0],
+            }
+        } else {
+            ShownBlocks {
+                source_version: version,
+                block_count: suppliers as u64,
+                block_ordinals: vec![i as u64],
+            }
+        };
+        if distinct
+            && expected
+                .as_ref()
+                .is_none_or(|(_, best)| selection.source_version < best.source_version)
+        {
+            expected = Some((part.clone(), selection.clone()));
+        }
+        let source = format!("supplier-{i:03}");
+        let read = projected_batch(&source, part, selection);
+        if i + 1 < suppliers {
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+            continue;
+        }
+        let last = w.commit_source(read, &SOURCE_RECORD).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let before = record();
+        let peak = super::whole_session_memory::peak_growth(|| {
+            w.store_reading(last, None).unwrap();
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        });
+        let after = record();
+        let versions = if distinct { suppliers } else { 1 };
+        let values = after.message_reads.full_values - before.message_reads.full_values;
+        eprintln!(
+            "suppliers={suppliers} versions={versions} bytes={} peak_bytes={peak} full_values={values} pages={} compose={:?}",
+            suppliers * width,
+            after.pages_written - before.pages_written,
+            after.compose - before.compose
+        );
+        assert_eq!(after.messages - before.messages, 1);
+        // At most one transient body per version plus the winner.
+        assert!(
+            values <= versions as u64 + 1,
+            "{values} full reads for {versions} versions"
+        );
+    }
+    let id = full.id.clone();
+    let expected = expected.unwrap_or_else(|| {
+        (
+            full,
+            ShownBlocks {
+                source_version: version,
+                block_count: suppliers as u64,
+                block_ordinals: (0..suppliers as u64).collect(),
+            },
+        )
+    });
+    assert_eq!(current(&w, &id), expected);
+    assert_eq!(
+        super::reparse::text_custody(&w),
+        serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
+    );
+}
+
+#[test]
+fn sparse_publication_reads_by_version_instead_of_by_vote() {
+    for distinct in [false, true] {
+        sparse_publication(8, 64, distinct);
+    }
+}
+
+#[test]
+#[ignore = "writer heap and publication cost for 4 MiB of sparse evidence"]
+fn sparse_publication_cost() {
+    for distinct in [false, true] {
+        sparse_publication(64, 64 * 1024, distinct);
+    }
+}
+
+#[test]
+fn only_the_same_ordered_sparse_texts_can_lend_a_model() {
+    let w = test_archive();
+    let mut full = text_message("answer", "s", Role::Assistant, "start", Some("end_turn"));
+    full.blocks.push(Block::Text { text: "end".into() });
+    let mut donor = full.clone();
+    donor.model = Some("reported".into());
+    donor.usage.output = Some(42);
+    donor.blocks.push(original().blocks.remove(3));
+    let mut reversed = donor.clone();
+    reversed.blocks.swap(0, 1);
+    reversed.model = Some("wrong-order".into());
+
+    // Each donor disagrees on non-text content. The text exception
+    // permits model credit only, even when usage would otherwise be useful.
+    for (source, version, ordinal, route) in [
+        ("z", &full, 1, Route::Live),
+        ("a", &full, 0, Route::Live),
+        ("c", &reversed, 0, Route::Capture),
+        ("d", &reversed, 1, Route::Capture),
+        ("e", &reversed, 2, Route::Capture),
+        ("f", &donor, 1, Route::Recorded),
+        ("g", &donor, 2, Route::Recorded),
+    ] {
+        let (part, selection) = selected(version, &[ordinal]);
+        let mut read = projected_batch(source, part, selection);
+        read.input.route = route;
+        write(&w, read);
+    }
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let shown = || pool.reader().unwrap().messages(&sid("s"), false).unwrap();
+    assert_eq!(shown().as_slice(), std::slice::from_ref(&full));
+    let (part, selection) = selected(&donor, &[0]);
+    let mut read = projected_batch("h", part, selection);
+    read.input.route = Route::Recorded;
+    write(&w, read);
+    // The source still has its own header, including the absent model.
+    assert_eq!(current(&w, &full.id), selected(&full, &[0, 1]));
+    full.model = donor.model;
+    assert_eq!(shown(), [full]);
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT c.id AS content, d.id AS donor, r.field_group
+             FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
+             JOIN input_key c ON c.pk=chosen.input_pk
+             JOIN message_route r ON r.message_pk=m.pk
+             JOIN message_parse p ON p.pk=r.statement_pk JOIN input_key d ON d.pk=p.input_pk",
+                &[]
+            )
+            .unwrap(),
+        [serde_json::json!({"content":"a", "donor":"f", "field_group":"model"})]
+    );
+}

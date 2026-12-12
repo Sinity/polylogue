@@ -2454,28 +2454,32 @@ fn same_slot_selects_the_version_before_union_and_rejects_equal_layout_conflicts
         );
     }
 
-    let w = test_archive();
-    let mut conflict = fragment(30, 0);
-    conflict.message.blocks = vec![Block::Text {
-        text: "disagreement".into(),
-    }];
-    let read = batch(
-        "source",
-        Route::Live,
-        0,
-        vec![fragment(10, 0), conflict],
-        &["s"],
-    );
-    let queued = w.commit_source(read, &SOURCE_RECORD).unwrap();
-    let refusal = admit_unit(&w.writer, queued).unwrap_err();
-    assert!(
-        refusal
-            .to_string()
-            .contains("partial message observations conflict"),
-        "{refusal}"
-    );
-    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    assert!(rows(&w, STATEMENTS).is_empty());
+    for restates in [false, true] {
+        for covered in [false, true] {
+            let w = test_archive();
+            let mut conflict = fragment(30, 0);
+            conflict.message.blocks = vec![Block::Text {
+                text: "disagreement".into(),
+            }];
+            let mut claims = vec![fragment(10, 0)];
+            if covered {
+                claims.push(fragment(20, 1));
+            }
+            claims.push(conflict);
+            let mut read = batch("source", Route::Live, 0, claims, &["s"]);
+            read.parse[0].repeats_whole_conversations = restates;
+            let queued = w.commit_source(read, &SOURCE_RECORD).unwrap();
+            let refusal = admit_unit(&w.writer, queued).unwrap_err();
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("partial message observations conflict"),
+                "{refusal}"
+            );
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+            assert!(rows(&w, STATEMENTS).is_empty());
+        }
+    }
 }
 
 #[test]
