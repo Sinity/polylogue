@@ -3,14 +3,29 @@ use super::*;
 use polylogue_model::bundle::{Counts, InventoryRecord, MemberKind, Record};
 use std::collections::{BTreeMap, BTreeSet};
 
+fn reader(member: &PendingMember) -> std::io::Result<impl Read + use<>> {
+    let Received::Prepared(bytes) = &member.body else {
+        return Err(std::io::Error::other(
+            "a bundle's records and inventory must be plain files",
+        ));
+    };
+    bytes.reader().map_err(std::io::Error::other)
+}
+
 fn verify(
-    member: &package::Member,
+    member: &PendingMember,
     file: &polylogue_model::bundle::FileDescriptor,
 ) -> std::io::Result<()> {
-    let mut source = member.bytes.reader().map_err(std::io::Error::other)?;
-    let mut hash = blake3::Hasher::new();
-    let size = std::io::copy(&mut source, &mut hash)?;
-    if hash.finalize().as_bytes() != &file.hash.0 || size != file.size {
+    // Deferred members have already been hashed in full. Their receiving
+    // read must agree again before the archive can take them.
+    let identity = if matches!(member.body, Received::Prepared(_)) {
+        let mut hash = blake3::Hasher::new();
+        let size = std::io::copy(&mut reader(member)?, &mut hash)?;
+        (polylogue_model::BlobHash(*hash.finalize().as_bytes()), size)
+    } else {
+        member.identity()
+    };
+    if identity != (file.hash, file.size) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -88,8 +103,8 @@ fn count(counts: &mut Counts, record: &Record) {
     }
 }
 
-pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> {
-    let is_bundle_member = |member: &package::Member| {
+pub(super) fn preflight(members: &mut [PendingMember]) -> std::io::Result<()> {
+    let is_bundle_member = |member: &PendingMember| {
         member
             .origin
             .is_some_and(|origin| origin.name == polylogue_sources::polylogue_bundle::ORIGIN)
@@ -100,10 +115,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
         .enumerate()
         .filter(|(_, member)| is_bundle_member(member))
     {
-        let file = member.bytes.reader().map_err(std::io::Error::other)?;
-        if let Some(manifest) = polylogue_sources::polylogue_bundle::manifest(file) {
-            let manifest = manifest
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if let Some(manifest) = polylogue_sources::polylogue_bundle::manifest(reader(member)?) {
             primary.push((index, manifest));
         }
     }
@@ -113,6 +125,12 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
             "a bundle is missing its primary manifest",
         ));
     }
+    if primary.is_empty() {
+        return Ok(());
+    }
+    // A captured blob might itself contain a bundle. Its enclosing
+    // manifest decides its role before any nested primary is considered.
+    primary.sort_by_key(|(index, _)| members[*index].path.components().count());
     let names: BTreeMap<_, _> = members
         .iter()
         .enumerate()
@@ -123,13 +141,17 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
         if claimed.contains(&primary) {
             continue;
         }
+        let manifest = manifest
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let root = members[primary]
             .path
             .parent()
             .unwrap_or(Path::new(""))
             .to_path_buf();
         let mut records = vec![primary];
-        let mut listed = BTreeSet::from([primary]);
+        // Keep the role with the verified member. Neither the primary nor
+        // the inventory can supply a body, even if a record names its hash.
+        let mut listed = BTreeMap::from([(primary, None)]);
         if let Some(inventory) = &manifest.inventory {
             let inventory_index = *names.get(&root.join(&inventory.path)).ok_or_else(|| {
                 std::io::Error::new(
@@ -138,14 +160,14 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
                 )
             })?;
             verify(&members[inventory_index], inventory)?;
-            listed.insert(inventory_index);
-            members[inventory_index].origin = polylogue_sources::origin::by_name(KEPT);
-            let input = std::io::BufReader::new(
-                members[inventory_index]
-                    .bytes
-                    .reader()
-                    .map_err(std::io::Error::other)?,
-            );
+            if listed.insert(inventory_index, None).is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the primary manifest cannot also be its inventory",
+                ));
+            }
+            members[inventory_index].keep();
+            let input = std::io::BufReader::new(reader(&members[inventory_index])?);
             for entry in serde_json::Deserializer::from_reader(input).into_iter::<InventoryRecord>()
             {
                 let entry = entry.map_err(std::io::Error::other)?;
@@ -158,7 +180,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
                         format!("bundle member {} is missing", entry.file.path),
                     )
                 })?;
-                if !listed.insert(index) {
+                if listed.insert(index, Some(entry.kind)).is_some() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "bundle inventory repeats a member or lists its primary/inventory",
@@ -171,7 +193,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
                         polylogue_sources::polylogue_bundle::ORIGIN,
                     );
                 } else {
-                    members[index].origin = polylogue_sources::origin::by_name(KEPT);
+                    members[index].keep();
                 }
             }
         }
@@ -179,12 +201,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
             polylogue_store::export_items::ExportItems::new().map_err(std::io::Error::other)?;
         for index in records {
             let mut first = index == primary;
-            let mut reader = std::io::BufReader::new(
-                members[index]
-                    .bytes
-                    .reader()
-                    .map_err(std::io::Error::other)?,
-            );
+            let mut reader = std::io::BufReader::new(reader(&members[index])?);
             polylogue_sources::polylogue_bundle::visit(&mut reader, |range, record, _| {
                 if first {
                     first = false;
@@ -203,11 +220,26 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
                     let member = *names
                         .get(&root.join(&blob.file.path))
                         .ok_or_else(|| format!("bundle blob {} is missing", blob.file.path))?;
-                    verify(&members[member], &blob.file).map_err(|error| error.to_string())?;
-                    if manifest.inventory.is_some() && !listed.contains(&member) {
-                        return Err("bundle blob is absent from its pinned inventory".into());
+                    match listed.get(&member) {
+                        Some(Some(MemberKind::Blob)) => {
+                            // Inventory verification already read all bytes.
+                            if members[member].identity() != (blob.file.hash, blob.file.size) {
+                                return Err("bundle blob differs from its verified member".into());
+                            }
+                        }
+                        None if manifest.inventory.is_none() => {
+                            // A single records file can declare its bodies directly.
+                            // Treat them as opaque bytes even if another reader
+                            // recognizes the file's content.
+                            verify(&members[member], &blob.file).map_err(|e| e.to_string())?;
+                            members[member].keep();
+                            listed.insert(member, Some(MemberKind::Blob));
+                        }
+                        Some(_) => return Err("bundle blob names a non-blob member".into()),
+                        None => {
+                            return Err("bundle blob is absent from its pinned inventory".into());
+                        }
                     }
-                    listed.insert(member);
                 }
                 stage_record(&mut staged, range, record)
             })
@@ -226,7 +258,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
             ));
         }
         for (index, member) in members.iter().enumerate() {
-            let container = |member: &package::Member| {
+            let container = |member: &PendingMember| {
                 member
                     .in_container
                     .as_ref()
@@ -234,7 +266,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
             };
             if member.path.starts_with(&root)
                 && container(member) == container(&members[primary])
-                && !listed.contains(&index)
+                && !listed.contains_key(&index)
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -242,7 +274,7 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
                 ));
             }
         }
-        claimed.extend(listed);
+        claimed.extend(listed.into_keys());
     }
     Ok(())
 }

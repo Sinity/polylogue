@@ -156,7 +156,7 @@ fn imported_fragments_keep_originals_and_open_only_with_native_source() {
     let w = polylogue_testkit::ClaudeHome::new();
     let path = w.dir.path().join("fragments.jsonl");
     std::fs::write(&path, &bytes).unwrap();
-    let (mut engine, _lock) = super::super::tests::engine(&w, 64);
+    let (mut engine, _lock) = crate::import::tests::engine(&w, 64);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");

@@ -63,6 +63,83 @@ fn path_bytes(member: &Member) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn declared_bodies_remain_opaque_even_when_they_are_containers() {
+    use polylogue_model::BlobHash;
+    use polylogue_model::bundle::{
+        BlobRecord, Counts, FileDescriptor, InventoryRecord, MemberKind, Record,
+    };
+    use serde_json::json;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = HomePaths::of(&scratch.path().join("encoded"));
+    let root = scratch.path().join("bundle");
+    std::fs::create_dir_all(root.join("blobs")).unwrap();
+    let upload = scratch.path().join("upload.zip");
+    zip(&upload, &[("conversations.json", CHAT.as_bytes())]);
+    let body = std::fs::read(upload).unwrap();
+    let hash = BlobHash::of(&body);
+    let file = FileDescriptor {
+        path: format!("blobs/{hash}"),
+        hash,
+        size: body.len() as u64,
+    };
+    std::fs::write(root.join(&file.path), &body).unwrap();
+    let record = Record::Blob(BlobRecord {
+        reference: format!("blob:{hash}"),
+        file: file.clone(),
+    });
+    let deliver = |kind: Option<MemberKind>| {
+        let inventory = kind.map(|kind| {
+            let bytes = serde_json::to_vec(&InventoryRecord {
+                kind,
+                reference: None,
+                file: file.clone(),
+            })
+            .unwrap();
+            std::fs::write(root.join("inventory.jsonl"), &bytes).unwrap();
+            FileDescriptor {
+                path: "inventory.jsonl".into(),
+                hash: BlobHash::of(&bytes),
+                size: bytes.len() as u64,
+            }
+        });
+        let manifest = json!({"record":"manifest","data":{
+            "format":"polylogue-bundle","version":polylogue_model::bundle::VERSION,
+            "selection":{"kind":"query","query":"0".repeat(64)},"selector":"synthetic",
+            "ran_at":"2026-01-01T00:00:00Z",
+            "read_position":{"index_instance":"synthetic","index":1,"inputs":1,"authored":0,"queries":0},
+            "counts":Counts { blobs: 1, ..Counts::default() },
+            "flags":{"format":"jsonl","with_blobs":true,"read":{"view":"transcript"}},
+            "enabled_alternates":[],"author":"operator","inventory":inventory
+        }});
+        let primary = format!("{manifest}\n{}\n", serde_json::to_string(&record).unwrap());
+        std::fs::write(root.join("records.jsonl"), primary).unwrap();
+        staged(&root, &archive, None)
+    };
+    for kind in [None, Some(MemberKind::Blob)] {
+        let members = deliver(kind).unwrap();
+        assert_eq!(members.len(), if kind.is_some() { 3 } else { 2 });
+        let kept = members
+            .iter()
+            .find(|m| m.path == root.join(&file.path))
+            .unwrap();
+        assert_eq!(kept.origin.unwrap().name, KEPT);
+        let mut received = Vec::new();
+        kept.bytes
+            .reader()
+            .unwrap()
+            .read_to_end(&mut received)
+            .unwrap();
+        assert_eq!(received, body);
+    }
+    let error = deliver(Some(MemberKind::Rendered)).err().unwrap();
+    assert!(error.to_string().contains("non-blob member"), "{error}");
+    std::fs::write(root.join(&file.path), b"different bytes").unwrap();
+    let error = deliver(Some(MemberKind::Blob)).err().unwrap();
+    assert!(error.to_string().contains("hash or size"), "{error}");
+}
+
+#[test]
 fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("export.zip");
@@ -391,7 +468,9 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
         ("plain.tar", b"plain", Some("tar")),
     ] {
         let pending = PendingMember::prepare(name.into(), &archive, OneByte(bytes), None).unwrap();
-        let staged = pending.bytes.as_ref().unwrap();
+        let Received::Prepared(staged) = &pending.body else {
+            panic!("expected prepared bytes")
+        };
         assert_eq!(staged.hash(), polylogue_model::BlobHash::of(bytes));
         let mut decoded = Vec::new();
         staged.reader().unwrap().read_to_end(&mut decoded).unwrap();
@@ -408,7 +487,7 @@ fn fragmented_container_signatures_keep_the_exact_staged_bytes() {
     )
     .unwrap();
     assert_eq!(source.0, b"\x04");
-    assert_eq!(pending.bytes.as_ref().unwrap().len(), 3);
+    assert_eq!(pending.identity().1, 3);
     assert_eq!(
         pending.format.err().unwrap().kind(),
         std::io::ErrorKind::InvalidData

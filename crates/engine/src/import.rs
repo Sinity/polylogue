@@ -10,7 +10,6 @@ use polylogue_store::staging::{PreparedBatch, StoredInput};
 use std::collections::HashSet;
 
 mod authored;
-mod bundle;
 pub(crate) mod exports;
 mod package;
 mod recognition;

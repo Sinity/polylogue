@@ -120,8 +120,8 @@
     "d669de07b6da8cb7e0d2b69f213fc6cb40140f4181cba20bbba1d57e99192955"
   ],
   "polylogue-bundle": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,polylogue-bundle=1,bundle-format=3",
-    "be1cb351b7ca4034b8280a9519b447d154d51c2e73e066c74921b09433c239ac"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,polylogue-bundle=2,bundle-format=3",
+    "5bcdcf845f7970069a7a2b88b23d83cf460ad6b26210457cd7c4f08c63d1d012"
   ],
   "polylogue-repo-lookup": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,repo-lookup=1",

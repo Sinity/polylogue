@@ -10,14 +10,16 @@
 //! held at once. A corrupt member is found in the first pass and refuses its
 //! container before anything of it is handed on.
 use super::*;
-use polylogue_store::{ContainerDirectory, InContainer, paths::HomePaths};
+
+mod bundle;
+use polylogue_store::{ContainerDirectory, InContainer, paths::HomePaths, staging::PreparedBytes};
 use std::io::{Read, Seek};
 use std::os::unix::fs::OpenOptionsExt as _;
 use zip::{ZipReadOptions, read::OwnedZipFileEntry, unstable::read::ZipIterable};
 
 pub(super) struct Member {
     pub path: PathBuf,
-    pub bytes: polylogue_store::staging::PreparedBytes,
+    pub bytes: PreparedBytes,
     pub origin: Option<&'static OriginSpec>,
     /// Where the member sits in its container, for a container's member.
     pub in_container: Option<InContainer>,
@@ -45,18 +47,19 @@ use std::os::unix::ffi::OsStrExt as _;
 /// until its package has had a chance to identify it as an attachment.
 struct PendingMember {
     path: PathBuf,
-    /// The member's prepared bytes; `None` for a file given directly that is
-    /// a container, which is read from its file and never prepared whole.
-    bytes: Option<polylogue_store::staging::PreparedBytes>,
+    body: Received,
     origin: Option<&'static OriginSpec>,
     in_container: Option<InContainer>,
     refusal: Option<String>,
     format: std::io::Result<Option<Container>>,
-    /// The encoded bytes and descriptor facts of a top-level container.
-    source: Option<(polylogue_model::BlobHash, FileFacts)>,
-    /// An attachment read from its ZIP archive only after its package is
-    /// known.
-    deferred: Option<Deferred>,
+}
+
+/// Exactly one reading supplies a member. Large source containers and
+/// deferred ZIP attachments are hashed without retaining their encoding.
+enum Received {
+    Prepared(PreparedBytes),
+    File(polylogue_model::BlobHash, FileFacts),
+    Zip(Box<Deferred>),
 }
 
 /// An attachment read in a ZIP archive's second pass: its place in the
@@ -79,19 +82,17 @@ impl PendingMember {
     ) -> Self {
         Self {
             path,
-            bytes: None,
             origin: None,
             in_container: None,
             refusal: None,
             format: Ok(None),
-            source: None,
-            deferred: Some(Deferred {
+            body: Received::Zip(Box::new(Deferred {
                 entry,
                 hash,
                 length,
                 package: None,
                 recognized: false,
-            }),
+            })),
         }
     }
 
@@ -115,22 +116,77 @@ impl PendingMember {
         })?;
         Ok(Self {
             path,
-            bytes: Some(bytes),
+            body: Received::Prepared(bytes),
             origin: None,
             in_container,
             refusal: None,
             format,
-            source: None,
-            deferred: None,
         })
     }
 
-    /// The member as handed on, once it has its prepared bytes.
-    fn into_member(self) -> std::io::Result<Member> {
+    fn identity(&self) -> (polylogue_model::BlobHash, u64) {
+        match &self.body {
+            Received::Prepared(bytes) => (bytes.hash(), bytes.len()),
+            Received::File(hash, facts) => (*hash, facts.size),
+            Received::Zip(entry) => (entry.hash, entry.length),
+        }
+    }
+
+    fn recognize(&mut self, named: Option<&str>) -> std::io::Result<()> {
+        let Received::Prepared(bytes) = &self.body else {
+            return Err(std::io::Error::other(
+                "only prepared files can be recognized",
+            ));
+        };
+        self.origin = super::recognition::declared(
+            &self.path,
+            &mut bytes.reader().map_err(std::io::Error::other)?,
+            named,
+        )?;
+        if self.origin.is_none()
+            && let Some(name) = named
+        {
+            self.refusal = Some(format!(
+                "origin {name} is not an importable origin or does not recognize this file"
+            ));
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self) {
+        self.format = Ok(None);
+        self.origin = polylogue_sources::origin::by_name(KEPT);
+        self.refusal = None;
+    }
+
+    fn into_member(self, archive: &HomePaths) -> std::io::Result<Member> {
+        let bytes = match self.body {
+            Received::Prepared(bytes) => bytes,
+            Received::Zip(_) => {
+                return Err(std::io::Error::other(
+                    "a ZIP member must be prepared before delivery",
+                ));
+            }
+            Received::File(hash, facts) => {
+                // A package kept a top-level container as an opaque file.
+                let mut file = SourceFile::open(&self.path)?;
+                let (bytes, length) = polylogue_store::staging::prepare_write(archive, |output| {
+                    Ok(std::io::copy(&mut file, output)?)
+                })
+                .map_err(std::io::Error::other)?;
+                unchanged(&file.0, facts, length)?;
+                if bytes.hash() != hash {
+                    return Err(std::io::Error::other(
+                        polylogue_store::StoreError::SourceChanged(
+                            "package member changed after its receiving read",
+                        ),
+                    ));
+                }
+                bytes
+            }
+        };
         Ok(Member {
-            bytes: self.bytes.ok_or_else(|| {
-                std::io::Error::other("a member is prepared before it is handed on")
-            })?,
+            bytes,
             path: self.path,
             origin: self.origin,
             in_container: self.in_container,
@@ -186,20 +242,14 @@ pub(super) fn walk(
     sink(Walked::Top(
         pending
             .iter()
-            .filter_map(|file| {
-                let hash = file
-                    .source
-                    .map(|(hash, _)| hash)
-                    .or_else(|| file.bytes.as_ref().map(|bytes| bytes.hash()))?;
-                Some((file.path.clone(), hash))
-            })
+            .map(|file| (file.path.clone(), file.identity().0))
             .collect(),
     ))?;
     let mut seen = Expansion::default();
     classify(&mut pending, root, origin)?;
     let (containers, files): (Vec<_>, Vec<_>) =
         pending.into_iter().partition(PendingMember::is_container);
-    hand_on_files(files, sink)?;
+    hand_on_files(files, archive, sink)?;
     for container in containers {
         check_current()?;
         let path = container.path.clone();
@@ -215,13 +265,13 @@ pub(super) fn walk(
 /// Hands on the files of one level, a bundle's members claimed together.
 fn hand_on_files(
     files: Vec<PendingMember>,
+    archive: &HomePaths,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let mut members = files
+    let members = files
         .into_iter()
-        .map(PendingMember::into_member)
+        .map(|member| member.into_member(archive))
         .collect::<std::io::Result<Vec<_>>>()?;
-    super::bundle::preflight(&mut members)?;
     for member in members {
         sink(Walked::Member(Box::new(member)))?;
     }
@@ -241,7 +291,7 @@ fn expand_members(
     classify(&mut pending, root, origin)?;
     let (containers, files): (Vec<_>, Vec<_>) =
         pending.into_iter().partition(PendingMember::is_container);
-    hand_on_files(files, sink)?;
+    hand_on_files(files, archive, sink)?;
     for container in containers {
         expand(container, archive, origin, seen, sink)?;
     }
@@ -263,22 +313,19 @@ fn prepare_source(path: PathBuf, archive: &HomePaths) -> std::io::Result<Pending
         unchanged(&source.0, before, length)?;
         return Ok(PendingMember {
             path,
-            bytes: None,
             origin: None,
             in_container: None,
             refusal: None,
             format,
-            source: Some((
+            body: Received::File(
                 polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
                 before,
-            )),
-            deferred: None,
+            ),
         });
     }
     source.rewind()?;
     let pending = PendingMember::prepare(path, archive, &mut source, None)?;
-    let length = pending.bytes.as_ref().map_or(0, |bytes| bytes.len());
-    unchanged(&source.0, before, length)?;
+    unchanged(&source.0, before, pending.identity().1)?;
     Ok(pending)
 }
 
@@ -390,46 +437,24 @@ fn expand(
 ) -> std::io::Result<()> {
     let PendingMember {
         path,
-        bytes,
-        origin: member_origin,
+        body,
         in_container,
-        refusal,
         format,
-        source,
-        deferred: _,
+        ..
     } = pending;
-    let Some(container) = format? else {
-        // A file, or a container kept whole as an attachment.
-        let bytes = match bytes {
-            Some(bytes) => bytes,
-            None => {
-                let mut file = SourceFile::open(&path)?;
-                PendingMember::prepare(path.clone(), archive, &mut file, None)?
-                    .bytes
-                    .expect("prepared")
-            }
-        };
-        return sink(Walked::Member(Box::new(Member {
-            path,
-            bytes,
-            origin: member_origin,
-            in_container,
-            refusal,
-            not_expanded: None,
-        })));
-    };
+    let container = format?.expect("only containers reach expansion");
     // The container's bytes: its own file when it was given directly, else
     // its prepared member bytes. Neither is stored.
     let mut descriptor = None;
-    let (mut file, hash, length): (Box<dyn ReadSeek>, _, _) = match &bytes {
-        Some(bytes) => (
+    let (mut file, hash, length): (Box<dyn ReadSeek>, _, _) = match body {
+        Received::Prepared(bytes) => (
             Box::new(bytes.reader().map_err(std::io::Error::other)?),
             bytes.hash(),
             bytes.len(),
         ),
-        None => {
+        Received::Zip(_) => unreachable!("a ZIP attachment is never expanded"),
+        Received::File(hash, facts) => {
             let file = SourceFile::open(&path)?;
-            let (hash, facts) = source.expect("the walk sampled its top-level container");
             unchanged(&file.0, facts, facts.size)?;
             descriptor = Some((file.0.try_clone()?, facts));
             (Box::new(file), hash, facts.size)
@@ -571,8 +596,7 @@ fn expand(
             let child =
                 PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)
                     .map_err(read_failed)?;
-            let prepared = child.bytes.as_ref().map_or(0, |bytes| bytes.len());
-            if prepared != expected {
+            if child.identity().1 != expected {
                 return Err(wrong_length());
             }
             children.push((listed, child));
@@ -683,16 +707,16 @@ fn hand_on_zip(
     classify(&mut pending, root, origin)?;
     let (deferred, prepared): (Vec<_>, Vec<_>) = pending
         .into_iter()
-        .partition(|member| member.deferred.is_some());
+        .partition(|member| matches!(member.body, Received::Zip(_)));
     let (containers, files): (Vec<_>, Vec<_>) =
         prepared.into_iter().partition(PendingMember::is_container);
-    hand_on_files(files, sink)?;
+    hand_on_files(files, archive, sink)?;
     for container in containers {
         expand(container, archive, origin, seen, sink)?;
     }
     for stub in deferred {
-        let Some(place) = stub.deferred else {
-            continue;
+        let Received::Zip(place) = stub.body else {
+            unreachable!("partitioned ZIP member");
         };
         polylogue_store::fault::check("import.member", &stub.path.to_string_lossy())
             .map_err(std::io::Error::other)?;
@@ -707,29 +731,22 @@ fn hand_on_zip(
             member.take(place.length.saturating_add(1)),
             stub.in_container,
         )?;
-        let bytes = child.bytes.as_ref().expect("prepared");
-        if bytes.hash() != place.hash || bytes.len() != place.length {
+        if child.identity() != (place.hash, place.length) {
             return Err(std::io::Error::other(
                 polylogue_store::StoreError::SourceChanged(
                     "ZIP member changed after its receiving read",
                 ),
             ));
         }
-        let alone = super::recognition::declared(
-            &child.path,
-            &mut bytes.reader().map_err(std::io::Error::other)?,
-            origin,
-        )?;
-        if alone.is_none()
-            && let Some(name) = origin
-        {
-            child.refusal = Some(format!(
-                "origin {name} is not an importable origin or does not recognize this file"
-            ));
+        if stub.origin.is_some() {
+            // The manifest already settled this member's role during the
+            // first pass. It remains opaque regardless of its contents.
+            child.origin = stub.origin;
+        } else {
+            child.recognize(origin)?;
+            classify_member(&mut child, place.package, place.recognized);
         }
-        child.origin = alone;
-        classify_member(&mut child, place.package, place.recognized);
-        sink(Walked::Member(Box::new(child.into_member()?)))?;
+        sink(Walked::Member(Box::new(child.into_member(archive)?)))?;
     }
     Ok(())
 }
@@ -815,23 +832,8 @@ fn classify(
     for member in pending.iter_mut().filter(|item| !item.is_container()) {
         // An attachment read in a ZIP archive's second pass is recognized
         // then; its name already counts here.
-        if member.deferred.is_none() {
-            let bytes = member
-                .bytes
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("a file member is prepared"))?;
-            member.origin = super::recognition::declared(
-                &member.path,
-                &mut bytes.reader().map_err(std::io::Error::other)?,
-                origin,
-            )?;
-            if member.origin.is_none()
-                && let Some(name) = origin
-            {
-                member.refusal = Some(format!(
-                    "origin {name} is not an importable origin or does not recognize this file"
-                ));
-            }
+        if !matches!(member.body, Received::Zip(_)) {
+            member.recognize(origin)?;
         }
         if Package::root_name(file_name(&member.path)) {
             package_roots.insert(member.path.parent().unwrap_or(Path::new("")).to_path_buf());
@@ -893,7 +895,6 @@ fn classify(
                 .all(|origin| origin.name == polylogue_sources::ai_studio::ORIGIN);
         packages.insert(*key, (package, group.recognized, ai_studio_folder));
     }
-    let kept = polylogue_sources::origin::by_name(KEPT);
     for (item, key) in pending.iter_mut().zip(&keys) {
         let container = item.is_container();
         let member = item;
@@ -923,19 +924,18 @@ fn classify(
                 && member.path.extension().is_none()
                 && matches!(member.format, Ok(Some(Container::Zip)));
             if attachment || folder_upload {
-                member.format = Ok(None);
-                member.origin = kept;
+                member.keep();
             }
             continue;
         }
-        if let Some(place) = &mut member.deferred {
+        if let Received::Zip(place) = &mut member.body {
             place.package = package;
             place.recognized = recognized;
             continue;
         }
         classify_member(member, package, recognized);
     }
-    Ok(())
+    bundle::preflight(pending)
 }
 
 /// Classify a member using the package and the origin it declares on its own.
